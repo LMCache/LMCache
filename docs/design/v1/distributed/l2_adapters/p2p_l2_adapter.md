@@ -171,6 +171,151 @@ On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 per timeout. Their read locks are
 left to expire by TTL; a late query gets `None` and counts as a miss.
 
+## Lookup skipping (`--p2p-lookup-skip`)
+
+Experimental. Without it, a server learns whether a peer holds a key only
+by asking: every L1 miss sends a lookup to every peer on the request's
+critical path, and most of those lookups miss. With `--p2p-lookup-skip`,
+each server lists the chunk hashes its peer-served L1 holds and polls every
+peer's list in the background, so a request asks only the peers that may
+hold a missing key. The cost moves off the request path and stops growing
+with the request rate: (N - 1) polls per server per interval instead of
+(N - 1) lookups per L1 miss.
+
+```
+server B: L1 manager --listener--> L1KeyLog (per-hash counts + change log)
+                                       |  P2PReadL1Keys(epoch=E, since=S)
+server A: p2p-l1-keys thread (1 s) <---+  snapshot, or adds/removes since S
+          one poll per peer, in parallel; PeerL1Keys.view = (sorted uint64, polled_at)
+          prefetch controller: L1 miss -> adapter.may_hold(missing keys)?
+                                          no -> skip peer, yes -> lookup RPC
+```
+
+**Serving (`l1_key_log.py`).** The P2P controller registers an `L1KeyLog` as
+a listener of the local DRAM L1, the one peer lookups read. Listeners run
+synchronously inside the L1 manager's critical section and are never
+dropped, unlike the observability event bus, so the log loses no change it is told of: a key
+becomes listed when `finish_write` or `finish_write_and_reserve_read` makes
+it resident and leaves when L1 deletes it. A delete of a key that was never
+resident (a discarded reservation, a temporary from `finish_write`) is
+ignored. Objects of several TP ranks or object groups share a chunk hash, so
+the log counts resident objects per 64-bit hash (BLAKE2b of the chunk hash,
+`peer_l1_keys.l1_key_hash`) and logs only a hash's first arrival and last
+departure. The change log keeps the last 65,536 changes (about a minute at
+1,000 per second). The `P2PReadL1Keys` RPC, on the P2P RPC port that peers
+already reach for lookups, returns what changed since the poller's `seq`, each hash once with its latest state, or a snapshot when
+the epoch differs (the server restarted), the poller is outside the log, or
+the changes would outnumber the hashes held. The answer carries the
+server's instance id. Under the log's lock the read only copies (a dict's
+keys or a deque tail, in C), so a poll holds up an L1 write for at most that
+copy. The log only sees changes after it attaches; if L1 already holds
+objects then, the server serves no log (`served` is false) rather than hide
+them.
+
+**Polling (`p2p_controller.py`, `peer_l1_keys.py`).** A thread polls every
+peer every `--p2p-lookup-skip-interval` seconds (default 1) at the
+peer's P2P RPC port, over a client channel of its own (on the peer, polls
+and lookups share the P2P server's handler threads). It sends every poll before awaiting any answer and waits at
+most half the interval in all, so one slow peer does not age the others'
+sets. A peer has at most one poll in flight: while one is unanswered the
+peer is not polled again, and an answer arriving after the cycle stopped
+waiting is applied by the next cycle with the cursor and send time of its
+poll, so a slow first snapshot is used once it arrives instead of being
+asked for again. A poll that fails (the peer is unreachable, the RPC
+deadline of 3 s passes, or the answer does not fit the cursor) drops the
+peer's set at once. An answer applies only if the poller's copy is still at the cursor
+the poll was sent from. Each answer builds a new sorted `uint64` array (`np.delete` /
+`np.insert` at `searchsorted` positions, O(K) memmove) and replaces
+`PeerL1Keys.view` whole, so the prefetch thread reads a complete set and
+the time the confirming poll was sent, without a lock. Before submitting
+lookups, the prefetch controller calls `may_hold(keys)` on every eligible
+adapter whose `has_lookup_hint()` is true, with the keys local L1 does not
+hold (an adapter without a hint costs one `has_lookup_hint()` call); `PeerL2AdapterBase` answers
+`False` only when the set holds none of them. The key list is hashed once
+for all peers; each peer then costs one `searchsorted`. The prefetch
+controller's status reports `lookups_checked_by_hint` and
+`lookups_skipped_by_hint`, and the P2P controller's status reports
+`p2p_l1_key_polls`, `p2p_l1_key_poll_failures` and `p2p_l1_key_snapshots`,
+so an operator sees whether skipping works and what it costs.
+
+Why skipping rather than a cheaper miss lookup: a faster lookup (a shorter
+`--periodic-notifier-interval-ms`, one RPC instead of two) lowers the price
+of each miss but still sends one per peer per L1 miss and waits for the
+slowest peer. The two compose: peers the hint cannot rule out are still
+asked, and a cheaper lookup speeds those up.
+
+Why peers serve their own lists rather than the coordinator: the
+coordinator would hold every server's hashes and fold changes for every
+poller, so its memory and lock time grow with the deployment, and a
+coordinator restart sends every server a snapshot at once. Served by each
+server, the cost stays with the data: a server lists only its own L1 and
+answers one small poll per peer per interval.
+
+Why the P2P RPC port rather than the HTTP frontend: peers already reach each
+other there, with the same API key, while the HTTP frontend binds 127.0.0.1
+by default and also carries administrative endpoints.
+
+Why exact lists rather than a Bloom filter per peer: at about 1,000 changes
+per second against 10^5 chunks, a delta is about 1 % of a snapshot, and an
+evicted key leaves the poller's set at the next poll. A filter must be
+resent whole to drop evictions, and its false positives compound over the
+up to 512 keys of a long prompt.
+
+Cost per server at 32 servers with 10^5 chunks each (microbenchmark, one
+core): the sets of 31 peers take 31 x 10^5 x 8 B = 25 MB, and `may_hold`
+over all 31 takes about 0.1 ms for 64 missing keys and 0.6 ms for 512,
+hashing included. The log takes 42 B per resident object plus 88 B per
+distinct chunk hash, plus at most a few MB of change log, and adds about
+1 us per stored key to the L1 critical section. A poll after 1,000 changes
+takes about 0.1 ms to read and 0.2 ms to apply, and moves 8 bytes per
+changed hash; a snapshot of 10^5 hashes takes about 2 ms each side, of
+which about 0.6 ms copies the hash table under the log's lock, where L1
+callbacks wait. Snapshots go out only on a poller's first poll, after a
+restart, or after a poller missed more changes than the log keeps (65,536)
+or than a snapshot would carry.
+
+Under load, with L1 storing and evicting 16 keys every millisecond and 31
+peer threads reading the log in the same process: the L1 callback stays at
+p99 about 45 us with 10^5 chunks, whether the peers read deltas every second
+or all take a snapshot at the same moment every second. Snapshots of 10^6
+chunks taken by 31 peers at once hold the GIL long enough to delay L1 writes
+by up to about 0.5 s; that needs a server holding 10^6 chunks while every
+peer asks it for a snapshot together (all peers restarting, or all missing
+more than 65,536 changes). A server that restarts starts with an empty L1,
+so its own snapshots are small. The server does not rate-limit polls; the
+poller sends at most one per peer per interval.
+
+The set is a hint and fails open:
+
+- A peer with no usable set gets every lookup: before the first poll,
+  after a poll fails with an RPC error or passes its 3 s deadline, an unserved answer (the peer runs
+  without the flag), an answer that does not apply (the next poll asks for
+  a snapshot) or an answer from another instance (a reused address), and
+  when no poll has succeeded for 2 x `--p2p-lookup-skip-interval`, which
+  covers a peer that stops answering. The controller logs once per failing
+  peer.
+- A false positive (two chunk hashes sharing a 64-bit hash, or keys that
+  differ only in model, rank or object group) costs the lookup that would
+  have been sent anyway.
+- A false negative costs a hit: a key stored on a peer after the last poll
+  was sent is missing from the set for up to 2 x the interval (2 s by
+  default), so a request in that window recomputes it. Objects L1 stores as
+  temporary through `finish_write` (unfull chunks with
+  `lmcache.temporary_unfull_chunk`) are never listed: L1 deletes one after
+  its first read, so a peer reading it would take it from the request it
+  was staged for.
+
+The server refuses `--p2p-lookup-skip` without P2P, and with
+`--enable-p2p-write`: a writer stores a key into a peer instead of keeping
+it, and multi-turn reuse often comes within seconds, inside the window
+above, so the writer would skip the peer that holds exactly the keys it
+moved.
+
+The design targets deployments of up to a few tens of servers per
+coordinator: every server holds every peer's set and polls every peer.
+Larger deployments would ask an index for a key's holders instead of
+replicating sets.
+
 ## Store
 
 ### Writes disabled (default)

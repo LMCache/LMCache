@@ -33,6 +33,13 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.l1_key_log import L1KeyLog
+from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.peer_l1_keys import (
+    L1KeysAnswer,
+    PeerL1Keys,
+    hashes_to_bytes,
+)
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
@@ -48,6 +55,8 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.futures import MessagingFuture
 
 logger = init_logger(__name__)
 
@@ -141,6 +150,17 @@ class _PeerInstance:
 
 
 @dataclass
+class _L1KeysPoll:
+    """A poll of a peer's L1 key log: the set it updates, and the cursor and
+    time it was sent at."""
+
+    l1_keys: PeerL1Keys
+    cursor: tuple[int, int]
+    sent_at: float
+    future: MessagingFuture[L1KeysAnswer]
+
+
+@dataclass
 class _PeerAdapter:
     """Bookkeeping for a P2P L2 adapter created for a single peer."""
 
@@ -148,6 +168,10 @@ class _PeerAdapter:
     ip: str
     p2p_advertised_url: str
     mq_port: int
+    l1_keys: PeerL1Keys | None = None
+    # Polls the peer's L1 key log; its own channel, so polls never queue
+    # behind the adapter's lookups.
+    l1_keys_client: P2PClient | None = None
     consecutive_misses: int = 0
 
 
@@ -219,8 +243,20 @@ class P2PController(DiscoverableModule):
         self._adapters: dict[str, _PeerAdapter] = {}
 
         self._instances_url = ""
+        # This server's L1 chunk hashes, served to peers by p2p_read_l1_keys.
+        self._l1_key_log: L1KeyLog | None = None
+        self._l1_manager: L1ManagerInterface | None = None
+        # Poll state, touched only by the poll thread: peers whose poll
+        # fails (logged once per outage), each peer's unanswered poll, and
+        # counters for report_status.
+        self._l1_keys_inflight: dict[str, _L1KeysPoll] = {}
+        self._l1_key_polls = 0
+        self._l1_key_poll_failures = 0
+        self._l1_key_snapshots = 0
+        self._l1_keys_failing: set[str] = set()
         self._http_client: httpx.Client | None = None
         self._poll_thread: PeriodicThread | None = None
+        self._l1_keys_thread: PeriodicThread | None = None
 
         if p2p_config.enabled:
             self._start_orchestration(coordinator_config)
@@ -256,6 +292,8 @@ class P2PController(DiscoverableModule):
             advertise_url=self._p2p_config.advertise_url,
         )
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
+        if self._p2p_config.lookup_skip:
+            self._start_l1_key_log(l1_manager)
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
         self._poll_thread = create_periodic_thread(
@@ -265,6 +303,16 @@ class P2PController(DiscoverableModule):
             level=ThreadLevel.MEDIUM,
         )
         self._poll_thread.start()
+        if self._p2p_config.lookup_skip:
+            # Separate from peer discovery: key sets go stale within seconds,
+            # while the peer set changes rarely.
+            self._l1_keys_thread = create_periodic_thread(
+                name="p2p-l1-keys-thread",
+                interval=self._p2p_config.lookup_skip_interval,
+                execute_fn=self._l1_keys_cycle,
+                level=ThreadLevel.MEDIUM,
+            )
+            self._l1_keys_thread.start()
 
     @property
     def context(self) -> MPCacheServerContext:
@@ -276,7 +324,9 @@ class P2PController(DiscoverableModule):
 
         Returns:
             Dictionary with the active lookup-job count, the P2P registration
-            state, and the set of connected peer instance ids.
+            state, the set of connected peer instance ids, and with
+            ``--p2p-lookup-skip`` the counts of answered polls of the peers'
+            L1 key logs, failed polls, and snapshots among the answers.
         """
         with self._orch_lock:
             state = self._state.value
@@ -287,10 +337,20 @@ class P2PController(DiscoverableModule):
             "p2p_state": state,
             "p2p_peer_count": len(peers),
             "p2p_peers": peers,
+            "p2p_l1_key_polls": self._l1_key_polls,
+            "p2p_l1_key_poll_failures": self._l1_key_poll_failures,
+            "p2p_l1_key_snapshots": self._l1_key_snapshots,
         }
 
     def close(self) -> None:
-        """Stop the poll thread and release peer adapters and the channel."""
+        """Stop the poll threads and release peer adapters and the channel."""
+        if self._l1_keys_thread is not None:
+            self._l1_keys_thread.stop()
+            self._l1_keys_thread = None
+        log, self._l1_key_log = self._l1_key_log, None
+        # Unserved first, so no poll reads a log that stopped following L1.
+        if log is not None and self._l1_manager is not None:
+            self._l1_manager.unregister_listener(log)
         if self._poll_thread is not None:
             self._poll_thread.stop()
             self._poll_thread = None
@@ -521,6 +581,45 @@ class P2PController(DiscoverableModule):
     # Internal helpers
     # -----------------------------------------------------------------
 
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_read_l1_keys(self, epoch: int, since: int) -> L1KeysAnswer:
+        """Answer a peer's poll of this server's L1 chunk hashes.
+
+        Args:
+            epoch: The epoch of the peer's copy (any other value gets a
+                snapshot).
+            since: The ``seq`` of the peer's copy.
+
+        Returns:
+            The changes since ``since`` or a snapshot, with ``served``
+            ``False`` when this server serves no L1 key log:
+            ``--p2p-lookup-skip`` is off, or L1 already held objects when the
+            log attached.
+        """
+        log = self._l1_key_log
+        if log is None:
+            return L1KeysAnswer(False, "", 0, 0, False, b"", b"")
+        read = log.read(epoch, since)
+        if read.snapshot is not None:
+            return L1KeysAnswer(
+                True,
+                self._instance_id,
+                read.epoch,
+                read.seq,
+                True,
+                hashes_to_bytes(read.snapshot),
+                b"",
+            )
+        return L1KeysAnswer(
+            True,
+            self._instance_id,
+            read.epoch,
+            read.seq,
+            False,
+            hashes_to_bytes(read.added),
+            hashes_to_bytes(read.removed),
+        )
+
     def _p2p_write_l1(self) -> L1ManagerInterface:
         """Return the L1 that peers write into.
 
@@ -641,6 +740,146 @@ class P2PController(DiscoverableModule):
             and inst.mq_port
         }
         return self._apply_state(_P2PState.REGISTERED, upstream)
+
+    def _start_l1_key_log(self, l1_manager: L1ManagerInterface) -> None:
+        """Attach the L1 key log that peers poll to the peer-served L1.
+
+        Args:
+            l1_manager: The local DRAM L1 that peer lookups read.
+        """
+        log = L1KeyLog()
+        l1_manager.register_listener(log)
+        self._l1_manager = l1_manager
+        # The log sees only changes after it attached. L1 is empty while the
+        # server starts; if not, serving the log would hide the objects
+        # already there, so peers keep asking this server instead.
+        used_bytes, _ = l1_manager.get_memory_usage()
+        if used_bytes:
+            l1_manager.unregister_listener(log)
+            logger.warning(
+                "L1 already held %d bytes when the P2P L1 key log attached; "
+                "not serving it, so peers ask this server on every "
+                "lookup",
+                used_bytes,
+            )
+            return
+        self._l1_key_log = log
+
+    def _l1_keys_cycle(self) -> ThreadRunSummary:
+        """Poll every peer's L1 key log at once and refresh its view.
+
+        Every poll is sent before any answer is awaited, and the cycle waits
+        at most half an interval in all, so one slow peer does not delay the
+        others. A peer has at most one poll in flight: while one is
+        unanswered the peer is not polled again, and an answer that arrives
+        after its cycle stopped waiting is applied by the next cycle, with
+        the cursor and time it was sent at.
+
+        Returns:
+            A summary naming how many answers were applied this cycle.
+        """
+        with self._orch_lock:
+            peers = [
+                (peer_id, adapter.l1_keys_client, adapter.l1_keys)
+                for peer_id, adapter in self._adapters.items()
+                if adapter.l1_keys_client is not None and adapter.l1_keys is not None
+            ]
+        # A peer removed and added again under the same ID has a new set; a
+        # poll the old one sent must not fill it.
+        self._l1_keys_inflight = {
+            peer_id: self._l1_keys_inflight[peer_id]
+            for peer_id, _, l1_keys in peers
+            if peer_id in self._l1_keys_inflight
+            and self._l1_keys_inflight[peer_id].l1_keys is l1_keys
+        }
+        sent_at = time.monotonic()
+        deadline = sent_at + self._p2p_config.lookup_skip_interval / 2
+        failures = self._l1_key_poll_failures
+        ok = 0
+        polls = []
+        for peer_id, client, l1_keys in peers:
+            late = self._l1_keys_inflight.get(peer_id)
+            if late is not None:
+                if not late.future.query():
+                    self._l1_keys_poll_failed(
+                        peer_id, TimeoutError("the previous poll is unanswered")
+                    )
+                    continue
+                del self._l1_keys_inflight[peer_id]
+                ok += self._settle_l1_keys_poll(peer_id, late)
+            cursor = l1_keys.cursor
+            try:
+                # Raises ValueError if the peer was removed (channel closed)
+                # since the list above was taken.
+                poll = _L1KeysPoll(
+                    l1_keys, cursor, sent_at, client.p2p_read_l1_keys(*cursor)
+                )
+            except ValueError as e:
+                l1_keys.drop()
+                self._l1_keys_poll_failed(peer_id, e)
+                continue
+            self._l1_keys_inflight[peer_id] = poll
+            polls.append((peer_id, l1_keys, poll))
+        for peer_id, l1_keys, poll in polls:
+            if not poll.future.wait(max(0.0, deadline - time.monotonic())):
+                # Kept in flight: the next cycle applies it if it arrives.
+                self._l1_keys_poll_failed(
+                    peer_id, TimeoutError("no answer within half an interval")
+                )
+                continue
+            del self._l1_keys_inflight[peer_id]
+            ok += self._settle_l1_keys_poll(peer_id, poll)
+        self._l1_keys_failing.intersection_update(peer[0] for peer in peers)
+        return ThreadRunSummary(
+            success=self._l1_key_poll_failures == failures,
+            message=f"applied={ok} peers={len(peers)}",
+        )
+
+    def _settle_l1_keys_poll(self, peer_id: str, poll: _L1KeysPoll) -> bool:
+        """Apply the answer of a finished poll, or drop the peer's set.
+
+        Args:
+            peer_id: The polled peer.
+            poll: The finished poll.
+
+        Returns:
+            Whether the answer was applied.
+        """
+        try:
+            answer = poll.future.result(0)
+            if not answer.served:
+                raise ValueError("it serves no L1 key log")
+            if answer.instance_id != peer_id:
+                raise ValueError(f"answer is from instance {answer.instance_id!r}")
+            poll.l1_keys.apply(answer, poll.cursor, poll.sent_at)
+        except (ConnectionError, TimeoutError, MPRequestError, ValueError) as e:
+            poll.l1_keys.drop()
+            self._l1_keys_poll_failed(peer_id, e)
+            return False
+        self._l1_key_polls += 1
+        self._l1_key_snapshots += answer.snapshot
+        if peer_id in self._l1_keys_failing:
+            self._l1_keys_failing.discard(peer_id)
+            logger.info("P2P L1 key poll of peer %s recovered", peer_id)
+        return True
+
+    def _l1_keys_poll_failed(self, peer_id: str, error: Exception) -> None:
+        """Count a failed poll of ``peer_id`` and log the first of an outage.
+
+        Args:
+            peer_id: The peer whose poll failed.
+            error: Why the poll failed.
+        """
+        self._l1_key_poll_failures += 1
+        if peer_id not in self._l1_keys_failing:
+            self._l1_keys_failing.add(peer_id)
+            logger.info(
+                "P2P L1 key poll of peer %s failed; it is asked on every "
+                "lookup once its key set is dropped or two intervals old, "
+                "until a poll succeeds (it needs --p2p-lookup-skip too): %s",
+                peer_id,
+                error,
+            )
 
     def _fetch_instances(self) -> list[_PeerInstance]:
         """Fetch and parse the coordinator's active-instance list.
@@ -777,6 +1016,13 @@ class P2PController(DiscoverableModule):
         # First Party
         from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 
+        # A set is used for at most two poll intervals: a peer that stops
+        # answering is asked again, and the hits a set can miss stay bounded.
+        l1_keys = (
+            PeerL1Keys(max_age=2 * self._p2p_config.lookup_skip_interval)
+            if self._p2p_config.lookup_skip
+            else None
+        )
         config = P2PL2AdapterConfig(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
@@ -785,11 +1031,17 @@ class P2PController(DiscoverableModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            l1_keys=l1_keys,
+        )
+        l1_keys_client = (
+            P2PClient(config.peer_mq_server_url) if l1_keys is not None else None
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
         except Exception:
             logger.exception("Failed to add P2P adapter for peer %s", inst.instance_id)
+            if l1_keys_client is not None:
+                l1_keys_client.close()
             return False
         with self._orch_lock:
             self._adapters[inst.instance_id] = _PeerAdapter(
@@ -797,6 +1049,8 @@ class P2PController(DiscoverableModule):
                 ip=inst.ip,
                 p2p_advertised_url=inst.p2p_advertised_url,
                 mq_port=inst.mq_port,
+                l1_keys=l1_keys,
+                l1_keys_client=l1_keys_client,
             )
         logger.debug(
             "Added P2P adapter %d for peer %s (%s)",
@@ -816,6 +1070,8 @@ class P2PController(DiscoverableModule):
             adapter = self._adapters.pop(peer_id, None)
         if adapter is None:
             return
+        if adapter.l1_keys_client is not None:
+            adapter.l1_keys_client.close()
         try:
             self._ctx.storage_manager.delete_l2_adapter(adapter.adapter_id)
         except Exception:

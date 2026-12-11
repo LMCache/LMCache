@@ -24,8 +24,10 @@ from lmcache.v1.multiprocess.config import (
     MPServerConfig,
     add_coordinator_args,
     add_mp_server_args,
+    add_p2p_args,
     parse_args_to_coordinator_config,
     parse_args_to_mp_server_config,
+    parse_args_to_p2p_config,
 )
 
 _COORD_ENV = (
@@ -440,3 +442,28 @@ def test_kv_load_policy_default_and_flag():
         _parse_mp(["--kv-load-policy", "my_pkg.policies:Custom"]).kv_load_policy
         == "my_pkg.policies:Custom"
     )
+
+
+def _parse_p2p(argv: list[str]):
+    parser = argparse.ArgumentParser()
+    add_p2p_args(parser)
+    return parse_args_to_p2p_config(parser.parse_args(argv))
+
+
+def test_p2p_lookup_skip_flags_are_parsed():
+    config = _parse_p2p(["--p2p-lookup-skip", "--p2p-lookup-skip-interval", "0.5"])
+    assert config.lookup_skip and config.lookup_skip_interval == 0.5
+    assert not _parse_p2p([]).lookup_skip
+
+
+def test_p2p_lookup_skip_with_p2p_write_is_rejected():
+    """A key just written into a peer is not in that peer's set yet, so the
+    writer would skip the peer and recompute the key it just moved."""
+    with pytest.raises(ValueError, match="--enable-p2p-write"):
+        _parse_p2p(["--p2p-lookup-skip", "--enable-p2p-write"])
+
+
+@pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
+def test_invalid_p2p_lookup_skip_interval_rejected(interval):
+    with pytest.raises(ValueError, match="finite number > 0"):
+        _parse_p2p(["--p2p-lookup-skip-interval", interval])
