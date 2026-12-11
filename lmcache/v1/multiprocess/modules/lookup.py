@@ -852,7 +852,8 @@ class LookupModule(DiscoverableModule):
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read_prefetched, when we touch all keys,
         #  these keys has been deleted and will not be touched.
-        self._ctx.storage_manager.touch_cached_keys(obj_keys)
+        if obj_keys:
+            self._ctx.storage_manager.touch_cached_keys(obj_keys)
 
     # -----------------------------------------------------------------
     # Internal helpers
@@ -878,17 +879,18 @@ class LookupModule(DiscoverableModule):
         Returns:
             The object keys of all groups and kv ranks for ``chunk_hashes``.
         """
-        registry = self._ctx.layout_desc_registry
-        attn_desc, shard_replication_desc = lookup_layout or (
-            registry.find_attn_desc(*layout_registry_key(key)),
-            registry.find_shard_replication_desc(*layout_registry_key(key)),
-        )
+        if lookup_layout is None:
+            geometry = self._ctx.layout_desc_registry.find_group_shard_geometry(
+                *layout_registry_key(key)
+            )
+            if geometry is None:
+                return []
+            group_ids, shards = geometry
+        else:
+            attn_desc, shards = lookup_layout
+            group_ids = tuple(range(attn_desc.num_object_groups))
         per_group = ipc_key_to_object_keys(
-            key,
-            chunk_hashes,
-            list(range(attn_desc.num_object_groups)),
-            shard_replication_desc,
-            chunk_size,
+            key, chunk_hashes, list(group_ids), shards, chunk_size
         )
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 

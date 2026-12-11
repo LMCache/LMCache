@@ -33,6 +33,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchPriority,
     PrefetchTaskSpec,
+    ShardReplicationDesc,
     get_request_tags,
     ipc_key_to_grouped_object_keys,
 )
@@ -86,6 +87,7 @@ class _CBUnifiedJob:
     handle: PrefetchHandle | None = None  # sparse handle, None if no sparse leg
     non_prefix: list[CBMatchResult] | None = None
     per_hash_obj_keys: dict | None = None
+    sparse_shards: ShardReplicationDesc | None = None
     hash_to_col: dict[bytes, int] | None = None  # sparse: chunk hash -> row column
     l1_owners: dict[ObjectKey, int] = field(default_factory=dict)
     found_rows: list[Bitmap] | None = None  # stashed when the sparse poll completes
@@ -187,7 +189,9 @@ class LookupMixin:
         matches: list[CBMatchResult],
         priority: PrefetchPriority,
         held_bytes: int = 0,
-    ) -> "tuple[PrefetchHandle, dict[bytes, list], dict[bytes, int]]":
+    ) -> tuple[
+        PrefetchHandle, dict[bytes, list], dict[bytes, int], ShardReplicationDesc
+    ]:
         """Coalesce all matches into one sparse L2->L1 prefetch (non-blocking).
 
         The caller polls ``query_prefetch_status(handle)`` then calls
@@ -201,7 +205,7 @@ class LookupMixin:
             The prefetch handle, per-hash object keys (one per blend read
             group x rank, group-major / rank-minor), and each hash's column
             in the submitted key rows (maps the per-row found bitmaps back
-            to every chunk).
+            to every chunk), and the shard geometry used to acquire the locks.
         """
         read, layouts, attn_desc = resolved
         # Dedup hashes before submit: sparse keeps one read lock per loaded
@@ -213,15 +217,11 @@ class LookupMixin:
                 hash_to_col[r.hash] = len(uniq_hashes)
                 uniq_hashes.append(r.hash)
 
+        shards = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            *engine_context.layout_registry_key(key)
+        )
         key_groups = ipc_key_to_grouped_object_keys(
-            key,
-            uniq_hashes,
-            list(read.blend_gids),
-            layouts,
-            attn_desc,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                *engine_context.layout_registry_key(key)
-            ),
+            key, uniq_hashes, list(read.blend_gids), layouts, attn_desc, shards
         )
         # "full" fetching rejects windowed rows.
         key_groups = [
@@ -241,7 +241,7 @@ class LookupMixin:
             ),
             external_request_id=key.request_id,
         )
-        return handle, per_hash_obj_keys, hash_to_col
+        return handle, per_hash_obj_keys, hash_to_col, shards
 
     @staticmethod
     def _prefix_held_bytes(
@@ -275,6 +275,7 @@ class LookupMixin:
         hash_to_col: dict[bytes, int],
         avail_rows: list[Bitmap] | None = None,
         l1_owners: dict[ObjectKey, int] | None = None,
+        shards: ShardReplicationDesc | None = None,
     ) -> list[CBMatchResult]:
         """Classify each prefetched chunk: found (every key loaded),
         skipped (exists per ``avail_rows`` but not fully staged: no strike,
@@ -309,7 +310,7 @@ class LookupMixin:
             else:
                 stale_hashes.append(r.hash)
         if partial_release_keys:
-            finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners)
+            finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners, shards)
         # Dropped chunks silently shrink coverage — log for diagnosis.
         if stale_hashes or partial_seen:
             logger.warning(
@@ -363,14 +364,16 @@ class LookupMixin:
             if prev:
                 finish_lookup_read(
                     self._ctx,
-                    key,
+                    prev["key"],
                     [k for ks in prev["per_hash"].values() for k in ks],
                     prev.get("l1_owners"),
+                    prev.get("shards"),
                 )
             session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
                 "key": key,
                 "per_hash": cache_entry,
                 "l1_owners": l1_owners,
+                "shards": shards,
             }
             session.extras["cb.sparse_l1_owners"] = l1_owners
 
@@ -666,6 +669,7 @@ class LookupMixin:
                         job.handle,
                         job.per_hash_obj_keys,
                         job.hash_to_col,
+                        job.sparse_shards,
                     ) = self._sparse_prefetch_submit(
                         key,
                         resolved,
@@ -730,6 +734,7 @@ class LookupMixin:
                 job.hash_to_col or {},
                 job.avail_rows,
                 l1_owners=job.l1_owners,
+                shards=job.sparse_shards,
             )
             # Resolve again over what actually landed (a safety net: the
             # set was already resolved before the prefetch).

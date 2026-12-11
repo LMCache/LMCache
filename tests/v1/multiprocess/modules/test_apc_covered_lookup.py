@@ -341,7 +341,8 @@ def test_server_honors_the_lookup_key_start():
     plain_ctx.storage_manager.touch_cached_keys.assert_not_called()
 
 
-def test_end_session_refreshes_both_tiers():
+@pytest.mark.parametrize("registered", [True, False])
+def test_end_session_refreshes_both_tiers(registered):
     """``end_session``'s unified touch must reach L2, not just L1.
 
     Skipping splits one request's recency in two: the covered prefix is
@@ -359,9 +360,18 @@ def test_end_session_refreshes_both_tiers():
     session.lookup_layout = None
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
+    registry = ctx.layout_desc_registry
+    registry.find_group_shard_geometry.return_value = (
+        ((0,), DEFAULT_SHARD_REPLICATION_DESC) if registered else None
+    )
+    if not registered:
+        registry.find_attn_desc.side_effect = ValueError("Registration removed")
 
     LookupModule(ctx).end_session("r")
 
+    if not registered:
+        ctx.storage_manager.touch_cached_keys.assert_not_called()
+        return
     ctx.storage_manager.touch_cached_keys.assert_called_once()
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]
     assert len(touched) == 4

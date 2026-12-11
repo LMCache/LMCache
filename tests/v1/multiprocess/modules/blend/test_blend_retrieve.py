@@ -794,7 +794,7 @@ def test_session_end_releases_unretrieved_sparse_locks():
     assert storage.outstanding() == 0
 
 
-def test_session_end_releases_whole_reservation_mla():
+def test_session_end_releases_whole_reservation_mla_after_unregister():
     """An MLA-style lookup (8 ranks share each object) reserves 8 locks per
     key; the destroy listener must release the whole reservation, not 1 per
     key."""
@@ -805,6 +805,9 @@ def test_session_end_releases_whole_reservation_mla():
     _run_unretrieved_lookup(blend, "req-mla", tp_replicas=8)
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 8
 
+    ctx.layout_desc_registry.find_shard_replication_desc.side_effect = ValueError(
+        "Registration removed"
+    )
     ctx.session_manager.remove("req-mla")
     assert storage.outstanding() == 0
 

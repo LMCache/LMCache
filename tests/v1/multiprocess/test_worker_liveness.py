@@ -759,6 +759,34 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     ] == ["stored"]
 
 
+def test_cpu_events_keep_chunk_when_other_engine_still_has_its_shards() -> None:
+    module, bus = _event_module(world_size=2)
+    registry = module.context.layout_desc_registry
+    registry.register(
+        "model",
+        2,
+        MemoryLayoutDesc([], []),
+        256,
+        "blake3",
+        shard_replication_desc=ShardReplicationDesc((2,)),
+        engine_id="replica",
+    )
+    keys = [_event_key(1, rank=rank, world_size=2) for rank in range(2)]
+    _bind_kv(bus, keys[:1])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys)
+    stored = module.read_kv_events("model", 0, 8)
+    assert [record.kind for record in stored.events] == ["stored"]
+
+    registry.unregister("model", 2)
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[1:])
+    assert module.read_kv_events("model", stored.next_cursor, 8).events == []
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[:1])
+    assert [
+        record.kind
+        for record in module.read_kv_events("model", stored.next_cursor, 8).events
+    ] == ["removed"]
+
+
 def test_cpu_events_refresh_a_committed_chunk_after_its_record_ages_out() -> None:
     """Replay loss must not permanently hide a chunk when it is stored again."""
     module, bus = _event_module(size=2)

@@ -90,11 +90,12 @@ class CommittedKVResidency:
             del self._owners[key]
         return not owners
 
-    def is_committed(self, key: ObjectKey) -> bool:
+    def is_committed(self, key: ObjectKey, *, any_engine: bool = False) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
 
         Args:
             key: Any object identifying the chunk's model, world, salt, tags and hash.
+            any_engine: Check other registrations before withdrawing an announcement.
 
         Returns:
             False for missing or empty registered geometry, or an
@@ -102,10 +103,29 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        geometry = self._layouts.find_group_shard_geometry(
-            key.model_name, world_size, get_engine_id(key.extra_attributes)
+        if not world_size:
+            return False
+        engine_id = get_engine_id(key.extra_attributes)
+        if self._has_required_shards(key, world_size, engine_id):
+            return True
+        if not any_engine:
+            return False
+        return any(
+            self._has_required_shards(key, world_size, candidate)
+            for candidate in (
+                None,
+                *self._layouts.list_engine_ids(key.model_name, world_size),
+            )
+            if candidate != engine_id
         )
-        if not world_size or geometry is None:
+
+    def _has_required_shards(
+        self, key: ObjectKey, world_size: int, engine_id: str | None
+    ) -> bool:
+        geometry = self._layouts.find_group_shard_geometry(
+            key.model_name, world_size, engine_id
+        )
+        if geometry is None:
             return False
         groups, replication = geometry
         return all(
@@ -418,7 +438,9 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 chunks[_chunk_key(key)] = key
             for chunk, key in chunks.items():
                 announced = self._announced.get(chunk)
-                if not self._residency.is_committed(key):
+                if evicted and announced is None:
+                    continue
+                if not self._residency.is_committed(key, any_engine=evicted):
                     if evicted and announced is not None:
                         del self._announced[chunk]
                         self._append_kv_event(
