@@ -653,6 +653,54 @@ def test_rows_declare_their_own_reader_count(
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
 
+    @pytest.mark.parametrize("prefer_backed", [False, True])
+    def test_fs_native_backing_changes_l1_victim(
+        self, tmp_path, basic_l1_config, basic_layout, prefer_backed
+    ):
+        """A real store completion changes the selected L1 eviction victim."""
+        config = StorageManagerConfig(
+            l1_manager_config=basic_l1_config,
+            eviction_config=EvictionConfig(
+                eviction_policy="LRU", trigger_watermark=1.0,
+                prefer_l2_backed=prefer_backed,
+            ),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[FSNativeL2AdapterConfig(base_path=str(tmp_path))]
+            ),
+        )
+        sm = StorageManager(config)
+        try:
+            pending, backed = [make_object_key(i) for i in range(2)]
+            # A temporary object remains in L1 without being sent to L2.
+            first = sm.reserve_write([pending], basic_layout, is_temporary=True)
+            assert list(first) == [pending]
+            sm.finish_write([pending], l1_owners_of(first))
+            second = sm.reserve_write([backed], basic_layout)
+            assert list(second) == [backed]
+            sm.finish_write([backed], l1_owners_of(second))
+            assert wait_for_condition(
+                lambda: any(p.is_file() for p in tmp_path.rglob("*"))
+                and sm.l1_managers()[0].is_key_evictable(backed),
+                timeout=20.0,
+            )
+            # The selected eviction action is not exposed by StorageManager.
+            controller = sm._eviction_controllers[0]
+            policy = controller._eviction_policy
+            manager = sm.l1_managers()[0]
+
+            def selected():
+                actions = policy.get_eviction_actions(0.5, manager.is_key_evictable)
+                return actions[0].keys if actions else []
+
+            expected = backed if prefer_backed else pending
+            assert wait_for_condition(lambda: selected() == [expected], timeout=10.0)
+            action = policy.get_eviction_actions(0.5, manager.is_key_evictable)[0]
+            controller.execute_eviction_action(action)
+            assert not manager.is_key_evictable(expected)
+            assert manager.is_key_evictable(pending if prefer_backed else backed)
+        finally:
+            sm.close()
+
     def test_fs_native_round_trip_with_l2_backed_preference(
         self, tmp_path, basic_l1_config, basic_layout
     ):
