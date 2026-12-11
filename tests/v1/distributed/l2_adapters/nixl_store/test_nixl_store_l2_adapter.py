@@ -9,6 +9,7 @@ Tests only use public methods and do not access private fields.
 # Standard
 from pathlib import Path
 from unittest.mock import call, patch
+import asyncio
 import errno
 import os
 import select
@@ -39,7 +40,9 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey  # noqa: E402
 from lmcache.v1.distributed.internal_api import (  # noqa: E402
     L1MemoryDesc,
     L2AdapterListener,
+    L2StoreResult,
 )
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.nixl_store_l2_adapter import (  # noqa: E402
     NixlStoreL2Adapter,
     NixlStoreL2AdapterConfig,
@@ -388,6 +391,7 @@ class TestStoreInterface:
         assert wait_for_event_fd(adpt.get_store_event_fd())
         retry_result = adpt.pop_completed_store_tasks()[retry_task_id]
         assert retry_result.is_successful()
+        assert retry_result.bytes_transferred() > 0
 
     def test_store_fails_atomically_when_batch_exceeds_pool(
         self, adapter: tuple[NixlStoreL2Adapter, torch.Tensor]
@@ -496,6 +500,84 @@ class TestStoreInterface:
         )
         assert adpt.get_usage() == usage_before
         assert listener.stored == []
+
+    def test_concurrent_stores_of_same_key_allocate_once(
+        self, adapter: tuple[NixlStoreL2Adapter, torch.Tensor]
+    ) -> None:
+        """Two in-flight stores of the same key should keep one copy.
+
+        A slow transfer lets the second task pass the existence check
+        before the first task registers the key.
+        """
+        adpt, buf = adapter
+        key = create_object_key(1)
+        obj = create_memory_obj(buf, page_index=0)
+        agent = adpt.nixl_agent
+        real_post = agent.post_non_blocking
+
+        async def slow_post(handle):
+            # Yield so the other store task runs its existence check
+            # while this transfer is still in flight.
+            await asyncio.sleep(0.05)
+            await real_post(handle)
+
+        listener = _RecordingListener()
+        adpt.register_listener(listener)
+
+        with patch.object(agent, "post_non_blocking", side_effect=slow_post):
+            task_a = adpt.submit_store_task([key], [obj])
+            task_b = adpt.submit_store_task([key], [obj])
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            while len(completed) < 2:
+                assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5.0)
+                completed.update(adpt.pop_completed_store_tasks())
+
+        assert completed[task_a].is_successful()
+        assert completed[task_b].is_successful()
+
+        # Only one copy should hold pool slots and count toward usage.
+        status = adpt.report_status()
+        assert status["pool_size"] - status["pool_free_slots"] == 1
+        assert adpt.get_usage().total_bytes_used == PAGE_SIZE
+        assert sum(keys.count(key) for keys in listener.stored) == 1
+
+        # Deleting the key should return every slot to the pool.
+        adpt.delete([key])
+        status = adpt.report_status()
+        assert status["pool_free_slots"] == status["pool_size"]
+
+    def test_waiting_store_retries_after_inflight_store_fails(
+        self, adapter: tuple[NixlStoreL2Adapter, torch.Tensor]
+    ) -> None:
+        """A store that overlaps a failed in-flight store stores the key itself."""
+        adpt, buf = adapter
+        key = create_object_key(1)
+        obj = create_memory_obj(buf, page_index=0)
+        agent = adpt.nixl_agent
+        real_post = agent.post_non_blocking
+        calls = 0
+
+        async def first_transfer_fails(handle):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            if calls == 1:
+                raise RuntimeError("injected transfer failure")
+            await real_post(handle)
+
+        with patch.object(agent, "post_non_blocking", side_effect=first_transfer_fails):
+            task_a = adpt.submit_store_task([key], [obj])
+            task_b = adpt.submit_store_task([key], [obj])
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            while len(completed) < 2:
+                assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5.0)
+                completed.update(adpt.pop_completed_store_tasks())
+
+        assert not completed[task_a].is_successful()
+        assert completed[task_b].is_successful()
+        assert completed[task_b].bytes_transferred() == PAGE_SIZE
+        status = adpt.report_status()
+        assert status["pool_size"] - status["pool_free_slots"] == 1
 
 
 # =============================================================================
