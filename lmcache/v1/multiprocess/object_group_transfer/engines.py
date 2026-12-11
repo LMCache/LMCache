@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Protocol, Sequence, cast
+from typing import Callable, Hashable, Sequence, cast
 import enum
 
 # Third Party
@@ -21,6 +21,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     StepTransfer,
     UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     current_dma_contexts,
@@ -99,29 +100,6 @@ def select_engine(
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
     return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
-
-
-class DMAEngine(Protocol):
-    """What every transfer engine implements.
-
-    An engine only moves bytes between objects and staging regions; it
-    knows nothing about chunks, block ids or kernels.
-    """
-
-    def stage(
-        self,
-        memory_objs: Sequence[MemoryObj],
-        buffers: Sequence[torch.Tensor],
-        direction: "lmcache_native.TransferDirection",
-    ) -> None:
-        """Move objects to or from their staging regions.
-
-        Args:
-            memory_objs: Objects of this engine's type.
-            buffers: One staging region per object.
-            direction: H2D fills the regions, D2H fills the objects.
-        """
-        ...
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {

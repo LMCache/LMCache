@@ -263,12 +263,12 @@ bijective block-id → bytes mapping. Consequences:
 | Compression-ratio derivation (downstream consumer) | `lmcache/v1/common/kv_layer_groups.py` |
 | vLLM block-size inflation | `vllm/platforms/interface.py` (`_align_hybrid_block_size`) |
 | vLLM kernel-page split + block-table expansion | `vllm/v1/worker/utils.py`, `vllm/v1/worker/block_table.py` |
-| Unit tests | `tests/v1/test_vllm_kv_cache_group_edits.py` |
+| Unit tests | `tests/integration/vllm/test_vllm_kv_cache_group_edits.py` |
 | End-to-end test | `.buildkite/k3_tests/multiprocess/scripts/run-single-test.sh` (`hma_lm_eval_qwen3_5`) |
 
 The end-to-end `hma_lm_eval_qwen3_5` gsm8k store-vs-retrieve check pins the
 observable contract — faithful retrieve — but needs a GPU, so it cannot gate
 *which rules fire* for a given vLLM version; the 0.26.0 regression was exactly
-that. `tests/v1/test_vllm_kv_cache_group_edits.py` covers the gap on CPU: it
-pins the matching gate per registered layout and the block-granularity
-invariant, not internal view shapes.
+that. `tests/integration/vllm/test_vllm_kv_cache_group_edits.py` covers the
+gap on CPU: it pins the matching gate per registered layout and the
+block-granularity invariant, not internal view shapes.
