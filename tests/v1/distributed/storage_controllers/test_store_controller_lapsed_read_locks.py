@@ -401,7 +401,7 @@ def test_boundary_toctou_lock_contention_preserves_new_reader_lock(
             timeout=5.0,
         )
 
-        # The deadline re-check under L1Manager._lock must have skipped unlock.
+        # The TTLLock generation check must have ignored the stale unlock.
         assert state.read_lock.is_locked()
         assert short_ttl_l1.delete([key])[key] == L1Error.KEY_IS_LOCKED
 
@@ -566,24 +566,28 @@ def test_buffer_only_late_store_defers_delete_until_new_reader_finishes(
         adapter.close()
 
 
-def test_finish_read_lock_deadline_unit(cpu_l1_factory) -> None:
-    """BaseL1Manager.finish_read honors lock_deadline under the manager lock."""
+def test_finish_read_lock_generations_unit(cpu_l1_factory) -> None:
+    """BaseL1Manager.finish_read passes lock_generations to TTLLock.unlock()."""
     l1 = cpu_l1_factory(read_ttl_seconds=30)
     key = make_object_key(9)
     write_key_to_l1(l1, key, make_layout())
 
-    err, obj = l1.reserve_read([key])[key]
+    lock_generations: dict[ObjectKey, int] = {}
+    err, obj = l1.reserve_read([key], lock_generations=lock_generations)[key]
     assert err == L1Error.SUCCESS and obj is not None
+    assert key in lock_generations
+    live_gen = lock_generations[key]
 
     state = l1.get_object_state(key)
     assert state is not None
 
-    # Elapsed deadline: skip unlock and report KEY_IN_WRONG_STATE.
-    res = l1.finish_read([key], lock_deadline=time.monotonic() - 0.01)
+    # Stale generation: TTLLock ignores unlock and finish_read reports
+    # KEY_IN_WRONG_STATE without releasing the live lock.
+    res = l1.finish_read([key], lock_generations={key: live_gen + 999})
     assert res == {key: L1Error.KEY_IN_WRONG_STATE}
     assert state.read_lock.is_locked()
 
-    # Future deadline: unlock succeeds normally.
-    res = l1.finish_read([key], lock_deadline=time.monotonic() + 10.0)
+    # Matching generation: unlock succeeds normally.
+    res = l1.finish_read([key], lock_generations=lock_generations)
     assert res == {key: L1Error.SUCCESS}
     assert not state.read_lock.is_locked()

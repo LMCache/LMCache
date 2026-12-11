@@ -452,3 +452,130 @@ class TestTTLLockEdgeCases:
 
         assert not lock1.is_locked()
         assert lock2.is_locked()
+
+
+class TestTTLLockGenerationSemantics:
+    """Test generation-guarded unlock semantics of TTLLock."""
+
+    def test_generation_shared_within_epoch_and_bumped_on_new_epoch(self):
+        """Concurrent locks in the same epoch share a generation; a fresh
+        epoch after full unlock bumps the generation."""
+        lock = TTLLock(ttl_second=10)
+
+        g1 = lock.lock()
+        g2 = lock.lock()
+        assert isinstance(g1, int) and g1 > 0
+        assert g2 == g1
+
+        assert lock.unlock(g1) is True
+        assert lock.is_locked()
+        assert lock.unlock(g2) is True
+        assert not lock.is_locked()
+
+        # Re-acquiring from unlocked state starts a new generation.
+        g3 = lock.lock()
+        assert g3 > g1
+
+        # Stale generation from prior epoch cannot unlock the new holder.
+        assert lock.unlock(g1) is False
+        assert lock.is_locked()
+
+        # Matching generation unlocks normally.
+        assert lock.unlock(g3) is True
+        assert not lock.is_locked()
+
+    def test_stale_unlock_after_ttl_expiry_preserves_new_holder(self):
+        """A holder whose TTL expired cannot unlock a subsequent holder."""
+        lock = TTLLock(ttl_second=1)
+
+        stale_gen = lock.lock()
+        assert lock.is_locked()
+
+        time.sleep(1.3)
+        assert not lock.is_locked()
+
+        live_gen = lock.lock()
+        assert live_gen > stale_gen
+        assert lock.is_locked()
+
+        # Stale unlock is ignored and leaves the live lock intact.
+        assert lock.unlock(stale_gen) is False
+        assert lock.is_locked()
+
+        # Live unlock succeeds.
+        assert lock.unlock(live_gen) is True
+        assert not lock.is_locked()
+
+    def test_unlock_after_expiry_without_relock_returns_false_and_bumps_gen(self):
+        """Calling unlock(gen) after TTL expiry reports False and advances
+        generation so the expired token cannot match later locks."""
+        lock = TTLLock(ttl_second=1)
+
+        expired_gen = lock.lock()
+        time.sleep(1.3)
+        assert not lock.is_locked()
+
+        assert lock.unlock(expired_gen) is False
+        assert not lock.is_locked()
+
+        next_gen = lock.lock()
+        assert next_gen > expired_gen
+        assert lock.unlock(expired_gen) is False
+        assert lock.is_locked()
+        assert lock.unlock(next_gen) is True
+        assert not lock.is_locked()
+
+    def test_reset_bumps_generation(self):
+        """reset() invalidates prior generation tokens."""
+        lock = TTLLock(ttl_second=10)
+
+        old_gen = lock.lock()
+        lock.reset()
+        assert not lock.is_locked()
+
+        new_gen = lock.lock()
+        assert new_gen > old_gen
+        assert lock.unlock(old_gen) is False
+        assert lock.is_locked()
+        assert lock.unlock(new_gen) is True
+        assert not lock.is_locked()
+
+    def test_unlock_none_preserves_legacy_behavior(self):
+        """Passing None (or omitting generation) unlocks unconditionally."""
+        lock = TTLLock(ttl_second=10)
+
+        lock.lock()
+        assert lock.unlock(None) is True
+        assert not lock.is_locked()
+        assert lock.unlock(None) is False
+
+    def test_concurrent_stale_unlocks_do_not_corrupt_live_holder(self):
+        """Many threads firing stale unlock(old_gen) concurrently cannot
+        release a new live holder's lock."""
+        lock = TTLLock(ttl_second=1)
+
+        stale_gen = lock.lock()
+        time.sleep(1.3)
+        assert not lock.is_locked()
+
+        live_gen = lock.lock()
+        assert live_gen > stale_gen
+
+        stale_results: list[bool] = []
+        results_lock = threading.Lock()
+
+        def spam_stale():
+            res = [lock.unlock(stale_gen) for _ in range(200)]
+            with results_lock:
+                stale_results.extend(res)
+
+        threads = [threading.Thread(target=spam_stale) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not any(stale_results)
+        assert lock.is_locked()
+        assert lock.unlock(live_gen) is True
+        assert not lock.is_locked()
