@@ -15,6 +15,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 # Third Party
 import pytest
@@ -126,6 +127,11 @@ class MockNativeConnector:
         self._store: dict[str, bytes] = {} if store is None else store
         self._next_id = 1
         self._completions: list[tuple[int, bool, str, list[bool] | None]] = []
+        self._defer_exists = False
+        self._deferred_exists: list[tuple[int, bool, str, list[bool] | None]] = []
+        self._defer_delete = False
+        self._deferred_deletes: list[tuple[int, list[str]]] = []
+        self._delete_submitted = threading.Event()
         self._lock = threading.Lock()
         self._closed = False
 
@@ -173,20 +179,82 @@ class MockNativeConnector:
         return fid
 
     def submit_batch_exists(self, keys: list[str]) -> int:
+        if not keys:
+            raise RuntimeError("keys list is empty")
         with self._lock:
             fid = self._next_id
             self._next_id += 1
+            defer_exists = self._defer_exists
 
         results = [key in self._store for key in keys]
-        self._push_completion(fid, True, "", results)
+        completion = (fid, True, "", results)
+        if defer_exists:
+            with self._lock:
+                self._deferred_exists.append(completion)
+        else:
+            self._push_completion(*completion)
 
         return fid
+
+    def defer_exists_completions(self) -> None:
+        """Hold future exists completions until explicitly released."""
+        with self._lock:
+            self._defer_exists = True
+
+    def release_next_exists_completion(self) -> None:
+        """Release one deferred exists completion."""
+        self._push_completion(*self._pop_deferred_exists_completion())
+
+    def release_next_exists_failure(self) -> None:
+        """Replace one deferred exists completion with a failed result."""
+        fid, _ok, _error, _results = self._pop_deferred_exists_completion()
+        self._push_completion(fid, False, "forced lookup failure", None)
+
+    def resume_exists_completions(self) -> None:
+        """Release all deferred exists completions and resume immediate delivery."""
+        with self._lock:
+            self._defer_exists = False
+            completions = self._deferred_exists
+            self._deferred_exists = []
+        for completion in completions:
+            self._push_completion(*completion)
 
     def submit_batch_delete(self, keys: list[str]) -> int:
         with self._lock:
             fid = self._next_id
             self._next_id += 1
+            if self._defer_delete:
+                self._deferred_deletes.append((fid, list(keys)))
+                self._delete_submitted.set()
+                return fid
 
+        self._complete_delete(fid, keys)
+        return fid
+
+    def defer_delete_completions(self) -> None:
+        """Hold future delete operations until explicitly released."""
+        with self._lock:
+            self._defer_delete = True
+
+    def wait_for_delete_submission(self, timeout: float = 5.0) -> bool:
+        """Wait until a deferred delete has been submitted."""
+        return self._delete_submitted.wait(timeout=timeout)
+
+    def release_next_delete_completion(self) -> None:
+        """Execute and complete one deferred delete operation."""
+        fid, keys = self._pop_deferred_delete()
+        self._complete_delete(fid, keys)
+
+    def resume_delete_completions(self) -> None:
+        """Execute all deferred deletes and resume immediate delivery."""
+        with self._lock:
+            self._defer_delete = False
+            deferred = self._deferred_deletes
+            self._deferred_deletes = []
+        for fid, keys in deferred:
+            self._complete_delete(fid, keys)
+
+    def _complete_delete(self, fid: int, keys: list[str]) -> None:
         results = []
         for key in keys:
             if key in self._store:
@@ -195,8 +263,6 @@ class MockNativeConnector:
             else:
                 results.append(False)
         self._push_completion(fid, True, "", results)
-
-        return fid
 
     def drain_completions(self) -> list[tuple[int, bool, str, list[bool] | None]]:
         # Drain the eventfd
@@ -225,6 +291,20 @@ class MockNativeConnector:
             self._efd.notify()
         except OSError:
             pass
+
+    def _pop_deferred_exists_completion(
+        self,
+    ) -> tuple[int, bool, str, list[bool] | None]:
+        with self._lock:
+            if not self._deferred_exists:
+                raise RuntimeError("No deferred exists completion")
+            return self._deferred_exists.pop(0)
+
+    def _pop_deferred_delete(self) -> tuple[int, list[str]]:
+        with self._lock:
+            if not self._deferred_deletes:
+                raise RuntimeError("No deferred delete")
+            return self._deferred_deletes.pop(0)
 
 
 # =============================================================================
@@ -1341,6 +1421,20 @@ class TestFSNativeL2AdapterConfig:
 # =============================================================================
 
 
+class _DeleteRecorder(L2AdapterListener):
+    def __init__(self) -> None:
+        self.deleted: list[ObjectKey] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        pass
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        self.deleted.extend(keys)
+
+
 class TestDeleteInterface:
     def test_delete_existing_key(self, adapter):
         key = create_object_key(1)
@@ -1400,6 +1494,349 @@ class TestDeleteInterface:
             assert bitmap.test(i) is True
         adapter.submit_unlock(keys[3:])
 
+    def test_delete_skips_locked_key(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(10)
+        obj = create_memory_obj(size=100, fill_value=3.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True
+
+        # Delete while locked must be skipped cleanly.
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock, then delete succeeds.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
+        tid2 = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm2 = adp.query_lookup_and_lock_result(tid2)
+        assert bm2 is not None and bm2.test(0) is False
+
+    def test_delete_skips_locked_keys_in_mixed_batch(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        keys = [create_object_key(i) for i in range(20, 23)]
+        objs = [create_memory_obj(size=100, fill_value=float(i + 1)) for i in range(3)]
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task(keys, objs)
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Lock k0 and k2; leave k1 unlocked.
+        tid = adp.submit_lookup_and_lock_task([keys[0], keys[2]], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True and bm.test(1) is True
+
+        adp.delete(keys)
+        assert recorder.deleted == [keys[1]]
+        assert adp.get_usage().total_bytes_used == 800
+
+        dsts = [create_memory_obj(size=100, fill_value=0.0) for _ in range(3)]
+        load_kept_tid = adp.submit_load_task([keys[0], keys[2]], [dsts[0], dsts[2]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        kept_bm = adp.query_load_result(load_kept_tid)
+        assert (
+            kept_bm is not None and kept_bm.test(0) is True and kept_bm.test(1) is True
+        )
+        assert torch.equal(dsts[0].tensor, objs[0].tensor)
+        assert torch.equal(dsts[2].tensor, objs[2].tensor)
+
+        load_deleted_tid = adp.submit_load_task([keys[1]], [dsts[1]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        deleted_bm = adp.query_load_result(load_deleted_tid)
+        assert deleted_bm is not None and deleted_bm.test(0) is False
+
+        adp.submit_unlock([keys[0], keys[2]])
+        adp.delete([keys[0], keys[2]])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [keys[1], keys[0], keys[2]]
+
+    def test_delete_respects_multiple_lock_refcounts(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(30)
+        obj = create_memory_obj(size=100, fill_value=7.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Acquire lock twice (refcount = 2).
+        for _ in range(2):
+            tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            bm = adp.query_lookup_and_lock_result(tid)
+            assert bm is not None and bm.test(0) is True
+
+        # Unlock once (refcount = 1): key must still remain protected.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock second time (refcount = 0): delete now removes the key.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
+
+# =============================================================================
+# Delete / Lookup Ordering Tests
+# =============================================================================
+
+
+def _keys_present(
+    adapter: NativeConnectorL2Adapter,
+    keys: list[ObjectKey],
+) -> list[bool]:
+    """Look up ``keys`` and immediately unlock, returning per-key presence."""
+    lookup_fd = adapter.get_lookup_and_lock_event_fd()
+    task_id = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
+    assert wait_for_event_fd(lookup_fd, timeout=5.0)
+    bitmap = adapter.query_lookup_and_lock_result(task_id)
+    assert bitmap is not None
+    present = [bitmap.test(i) for i in range(len(keys))]
+    adapter.submit_unlock([k for k, ok in zip(keys, present, strict=True) if ok])
+    return present
+
+
+class TestDeleteRespectsPendingLookups:
+    """Lookup submission must pin keys before completion is drained."""
+
+    def test_failed_lookup_releases_pending_pin(self) -> None:
+        client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        key = create_object_key(1)
+        try:
+            store_fd = adapter.get_store_event_fd()
+            adapter.submit_store_task([key], [create_memory_obj()])
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+
+            client.defer_exists_completions()
+            lookup_fd = adapter.get_lookup_and_lock_event_fd()
+            task_id = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            client.release_next_exists_failure()
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            bitmap = adapter.query_lookup_and_lock_result(task_id)
+            assert bitmap is not None
+            assert bitmap.test(0) is False
+
+            client.resume_exists_completions()
+            adapter.delete([key])
+            assert _keys_present(adapter, [key]) == [False]
+        finally:
+            adapter.close()
+
+    def test_overlapping_lookups_keep_independent_pending_pins(self) -> None:
+        client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        key = create_object_key(1)
+        try:
+            client.defer_exists_completions()
+            lookup_fd = adapter.get_lookup_and_lock_event_fd()
+            first_task = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            second_task = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+
+            client.release_next_exists_completion()
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            first = adapter.query_lookup_and_lock_result(first_task)
+            assert first is not None
+
+            store_fd = adapter.get_store_event_fd()
+            adapter.submit_store_task([key], [create_memory_obj()])
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+            adapter.delete([key])
+
+            client.resume_exists_completions()
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            second = adapter.query_lookup_and_lock_result(second_task)
+            assert second is not None
+            assert _keys_present(adapter, [key]) == [True]
+
+            adapter.delete([key])
+            assert _keys_present(adapter, [key]) == [False]
+        finally:
+            adapter.close()
+
+
+class TestLookupRespectsPendingDeletes:
+    """Lookups overlapping an earlier delete must not acquire stale locks."""
+
+    def test_lookup_treats_deleting_key_as_miss_in_mixed_batch(self) -> None:
+        client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        deleting_key = create_object_key(1)
+        retained_key = create_object_key(2)
+        delete_thread = threading.Thread(
+            target=adapter.delete,
+            args=([deleting_key],),
+            daemon=True,
+        )
+        try:
+            store_fd = adapter.get_store_event_fd()
+            lookup_fd = adapter.get_lookup_and_lock_event_fd()
+            adapter.submit_store_task(
+                [deleting_key, retained_key],
+                [create_memory_obj(), create_memory_obj()],
+            )
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+
+            client.defer_delete_completions()
+            delete_thread.start()
+            assert client.wait_for_delete_submission()
+
+            task_id = adapter.submit_lookup_and_lock_task(
+                [deleting_key, retained_key], {0: _EMPTY_LAYOUT}
+            )
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            bitmap = adapter.query_lookup_and_lock_result(task_id)
+            assert bitmap is not None
+            assert bitmap.test(0) is False
+            assert bitmap.test(1) is True
+            adapter.submit_unlock([retained_key])
+            assert _keys_present(adapter, [deleting_key]) == [False]
+
+            client.release_next_delete_completion()
+            delete_thread.join(timeout=5.0)
+            assert not delete_thread.is_alive()
+        finally:
+            client.resume_delete_completions()
+            if delete_thread.ident is not None:
+                delete_thread.join(timeout=5.0)
+            adapter.close()
+
+
+class TestDeleteRespectsPendingDeletes:
+    """A key with a delete in flight is not submitted for deletion again."""
+
+    def test_delete_skips_key_with_delete_in_flight(self) -> None:
+        client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        key = create_object_key(1)
+        delete_thread = threading.Thread(
+            target=adapter.delete,
+            args=([key],),
+            daemon=True,
+        )
+        repeated_delete_thread = threading.Thread(
+            target=adapter.delete,
+            args=([key],),
+            daemon=True,
+        )
+        try:
+            store_fd = adapter.get_store_event_fd()
+            adapter.submit_store_task([key], [create_memory_obj()])
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+
+            client.defer_delete_completions()
+            delete_thread.start()
+            assert client.wait_for_delete_submission()
+
+            repeated_delete_thread.start()
+            repeated_delete_thread.join(timeout=5.0)
+            assert not repeated_delete_thread.is_alive()
+            assert delete_thread.is_alive()
+
+            client.release_next_delete_completion()
+            delete_thread.join(timeout=5.0)
+            assert not delete_thread.is_alive()
+            assert _keys_present(adapter, [key]) == [False]
+        finally:
+            client.resume_delete_completions()
+            for thread in (delete_thread, repeated_delete_thread):
+                if thread.ident is not None:
+                    thread.join(timeout=5.0)
+            adapter.close()
+
+
+class TestDeleteTimeout:
+    """A timed-out delete keeps its keys missing until native completion."""
+
+    def test_timed_out_delete_keeps_key_missing_until_completion(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.l2_adapters."
+            "native_connector_l2_adapter._DELETE_TIMEOUT_SECONDS",
+            0.05,
+        )
+        client = MockNativeConnector()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        recorder = _DeleteRecorder()
+        adapter.register_listener(recorder)
+        key = create_object_key(1)
+        try:
+            store_fd = adapter.get_store_event_fd()
+            adapter.submit_store_task([key], [create_memory_obj()])
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+
+            client.defer_delete_completions()
+            adapter.delete([key])
+            assert _keys_present(adapter, [key]) == [False]
+
+            client.release_next_delete_completion()
+            deadline = time.monotonic() + 5.0
+            while recorder.deleted != [key] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert recorder.deleted == [key]
+
+            adapter.submit_store_task([key], [create_memory_obj()])
+            assert wait_for_event_fd(store_fd, timeout=5.0)
+            adapter.pop_completed_store_tasks()
+            assert _keys_present(adapter, [key]) == [True]
+        finally:
+            client.resume_delete_completions()
+            adapter.close()
+
 
 # =============================================================================
 # Delete Backward Compatibility Tests
@@ -1449,20 +1886,6 @@ class TestDeleteBackwardCompatibility:
 # =============================================================================
 # Delete After Restart Tests
 # =============================================================================
-
-
-class _DeleteRecorder(L2AdapterListener):
-    def __init__(self) -> None:
-        self.deleted: list[ObjectKey] = []
-
-    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-        pass
-
-    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
-        pass
-
-    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
-        self.deleted.extend(keys)
 
 
 class TestDeleteAfterRestart:
