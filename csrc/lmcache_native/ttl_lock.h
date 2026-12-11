@@ -2,24 +2,26 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 
 namespace lmcache {
 namespace lmcache_native {
 
 /**
- * @brief A thread-safe lock with TTL (Time-To-Live) support.
+ * @brief A thread-safe lock with TTL (Time-To-Live) and generation tracking.
  *
  * This lock maintains a counter that can be incremented (lock) and decremented
- * (unlock). The lock also has a TTL mechanism - if the TTL expires, the lock
- * is considered unlocked regardless of the counter value.
+ * (unlock). If the TTL expires, the lock is considered unlocked regardless of
+ * the counter value.
  *
- * Thread Safety:
- * - All operations are thread-safe using atomic operations.
- * - lock() and unlock() use memory_order_seq_cst for full synchronization.
- * - is_locked() uses memory_order_acquire for visibility guarantees.
+ * Each active lock epoch has a monotonically increasing generation returned by
+ * lock(). The generation advances whenever a new lock epoch starts (from an
+ * unlocked or expired state) or on reset(). Callers that pass their generation
+ * token to unlock(generation) are safely ignored if the lock has since expired
+ * or been re-acquired under a newer generation.
  */
 class TTLLock {
  public:
@@ -31,20 +33,33 @@ class TTLLock {
   explicit TTLLock(uint32_t ttl_second = 300);
 
   /**
-   * @brief Increment the lock counter by 1 and update the TTL.
+   * @brief Increment the lock counter by 1, refresh the TTL, and return the
+   * active generation token.
    *
-   * If the previous TTL has expired, the counter is reset to 1.
-   * Otherwise, the counter is incremented by 1.
+   * If the lock is currently unlocked (counter == 0) or the previous TTL has
+   * expired, the generation is incremented and the counter is reset to 1.
+   * Otherwise, the counter is incremented by 1 within the same generation.
    * The TTL is always refreshed to the current time + TTL duration.
+   *
+   * @return The generation token for this lock acquisition.
    */
-  void lock();
+  uint64_t lock();
 
   /**
    * @brief Decrement the lock counter by 1.
    *
-   * The counter will not go below 0.
+   * When @p generation is provided, the unlock only succeeds if it matches the
+   * current generation and the lock has not expired; stale generations are
+   * ignored and return false without modifying a newer holder's lock.
+   *
+   * When @p generation is std::nullopt, preserves legacy unconditional unlock
+   * behavior (decrementing down to 0).
+   *
+   * @param generation Optional generation token returned by lock().
+   * @return true if a lock count was decremented, false if ignored or already
+   *         at 0 / expired.
    */
-  void unlock();
+  bool unlock(std::optional<uint64_t> generation = std::nullopt);
 
   /**
    * @brief Check if the lock is currently held.
@@ -58,7 +73,8 @@ class TTLLock {
   bool is_locked() const;
 
   /**
-   * @brief Reset the lock to initial state (counter = 0, TTL expired).
+   * @brief Reset the lock to initial state (counter = 0, TTL expired) and
+   * advance the generation so prior holders cannot unlock subsequent locks.
    */
   void reset();
 
@@ -76,11 +92,16 @@ class TTLLock {
    */
   static int64_t to_ms(const TimePoint& tp);
 
+  mutable std::mutex mutex_;
+
   // The lock counter
-  std::atomic<int64_t> counter_;
+  int64_t counter_;
 
   // The expiration time in milliseconds since steady_clock epoch
-  std::atomic<int64_t> expiration_ms_;
+  int64_t expiration_ms_;
+
+  // Monotonically increasing generation bumped on each new/reset lock epoch
+  uint64_t generation_;
 
   // The TTL duration in milliseconds
   const int64_t ttl_ms_;

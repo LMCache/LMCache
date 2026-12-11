@@ -11,7 +11,7 @@ The controller runs a background thread with an event-driven loop that:
 
 # Standard
 from collections import Counter, OrderedDict, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import enum
 import select
 import threading
@@ -195,6 +195,10 @@ class InFlightStoreTask:
     read_locked_keys: list[ObjectKey]
     """The subset of keys for which reserve_read succeeded
     (i.e., keys holding an L1 read lock that must be released)."""
+
+    read_lock_generations: dict[ObjectKey, int] = field(default_factory=dict)
+    """TTLLock generation tokens captured at reserve_read so stale/lapsed
+    stores never unlock a later reader's lock."""
 
     l2_store_result: bool | None = None
     """L2 outcome (True=success, False=failure, None=still in flight)."""
@@ -726,7 +730,10 @@ class StoreController(StorageControllerInterface):
                 continue
 
             # Reserve read to get MemoryObj references and hold read locks
-            read_results = l1_mgr.reserve_read(target_keys)
+            read_lock_generations: dict[ObjectKey, int] = {}
+            read_results = l1_mgr.reserve_read(
+                target_keys, lock_generations=read_lock_generations
+            )
 
             successful_keys = []
             successful_objs = []
@@ -790,13 +797,20 @@ class StoreController(StorageControllerInterface):
                     adapter_index,
                     len(successful_keys),
                 )
-                l1_mgr.finish_read(successful_keys)
+                l1_mgr.finish_read(
+                    successful_keys, lock_generations=read_lock_generations
+                )
                 continue
 
             self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                read_lock_generations={
+                    k: read_lock_generations[k]
+                    for k in successful_keys
+                    if k in read_lock_generations
+                },
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 time.monotonic() + self._read_ttl_seconds
@@ -877,7 +891,9 @@ class StoreController(StorageControllerInterface):
         l1_mgr = self._l1_manager
         success = task.l2_store_result
 
-        l1_mgr.finish_read(task.read_locked_keys)
+        l1_mgr.finish_read(
+            task.read_locked_keys, lock_generations=task.read_lock_generations
+        )
         if self._budget_deadlines.pop(task_key, None) is not None:
             self._release_budget(task)
         del self._in_flight_tasks[task_key]
@@ -962,7 +978,9 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(task.read_locked_keys),
             )
-            l1_mgr.finish_read(task.read_locked_keys)
+            l1_mgr.finish_read(
+                task.read_locked_keys, lock_generations=task.read_lock_generations
+            )
         self._in_flight_tasks.clear()
         self._status_in_flight_count = 0
         self._locked_objects.clear()

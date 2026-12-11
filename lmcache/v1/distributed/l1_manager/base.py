@@ -3,7 +3,7 @@
 
 # Standard
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import count
 import threading
@@ -326,6 +326,8 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        *,
+        lock_generations: dict[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve read access for the given keys.
 
@@ -359,9 +361,12 @@ class BaseL1Manager(L1ManagerInterface):
 
             # TODO(perf): support a count argument in
             # TTLLock.lock() to avoid Python for-loop
-            # overhead (TTLLock is C++ std::atomic).
+            # overhead (TTLLock is C++).
+            gen = 0
             for _ in range(total):
-                entry.read_lock.lock()
+                gen = entry.read_lock.lock()
+            if lock_generations is not None:
+                lock_generations[key] = gen
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
@@ -411,6 +416,8 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        *,
+        lock_generations: Mapping[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1Error]:
         """Finish read access for the given keys.
 
@@ -464,9 +471,21 @@ class BaseL1Manager(L1ManagerInterface):
 
             # TODO(perf): support a count argument in
             # TTLLock.unlock() to avoid Python for-loop
-            # overhead (TTLLock is C++ std::atomic).
+            # overhead (TTLLock is C++).
+            gen = lock_generations.get(key) if lock_generations is not None else None
+            unlocked_any = False
             for _ in range(total):
-                entry.read_lock.unlock()
+                if entry.read_lock.unlock(gen):
+                    unlocked_any = True
+            if gen is not None and not unlocked_any:
+                logger.warning(
+                    "L1Manager: finish read ignored stale lock generation %s "
+                    "for key %s",
+                    gen,
+                    key,
+                )
+                ret[key] = L1Error.KEY_IN_WRONG_STATE
+                continue
             if not entry.read_lock.is_locked():
                 self._prefetch_locked.pop(key, None)
             if entry.is_temporary and not entry.read_lock.is_locked():
@@ -706,6 +725,8 @@ class BaseL1Manager(L1ManagerInterface):
         keys: list[ObjectKey],
         read_locks: int = 1,
         tag: str = "",
+        *,
+        lock_generations: dict[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Atomically finish write and acquire read lock for the given keys.
 
@@ -764,8 +785,11 @@ class BaseL1Manager(L1ManagerInterface):
                 discarded.append(entry.memory_obj)
                 resident_keys.append(key)
                 entry = resident
+            gen = 0
             for _ in range(total):
-                entry.read_lock.lock()
+                gen = entry.read_lock.lock()
+            if lock_generations is not None:
+                lock_generations[key] = gen
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
 
         self._memory_manager.free(discarded)

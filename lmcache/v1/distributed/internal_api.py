@@ -5,6 +5,7 @@ Class for distributed storage manager internal API data structures
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
@@ -297,9 +298,17 @@ class L1ManagerInterface(Protocol):
         ...
 
     def reserve_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        lock_generations: dict[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Take ``read_locks`` read locks on each resident key."""
+        """Take ``read_locks`` read locks on each resident key.
+
+        If ``lock_generations`` is provided, populates it with the
+        ``TTLLock`` generation token acquired for each resident key.
+        """
         ...
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
@@ -307,9 +316,18 @@ class L1ManagerInterface(Protocol):
         ...
 
     def finish_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        lock_generations: Mapping[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1Error]:
-        """Release ``read_locks`` read locks on each key."""
+        """Release ``read_locks`` read locks on each key.
+
+        If ``lock_generations`` is provided, each key's unlock passes its
+        recorded ``TTLLock`` generation token so stale/lapsed holders cannot
+        unlock a later reader's lock.
+        """
         ...
 
     def reserve_write(
@@ -332,7 +350,12 @@ class L1ManagerInterface(Protocol):
         ...
 
     def finish_write_and_reserve_read(
-        self, keys: list[ObjectKey], read_locks: int = 1, tag: str = ""
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        tag: str = "",
+        *,
+        lock_generations: dict[ObjectKey, int] | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Commit ``tag``'s buffers and read-lock the resident objects."""
         ...
