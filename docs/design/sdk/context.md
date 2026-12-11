@@ -61,7 +61,10 @@ LMCacheSDKContext                                                    QRingBuffer
 `connect()` builds the context, then `register_caches()` runs once (for the `QUERY` kind the
 model name is suffixed `##query`):
 
-1. HTTP `/config` → `chunk_size`.
+The selected `engine_id` scopes lookup, object layout and Q ring transfers.
+After a worker restart, the SDK reopens a ring in the same group.
+
+1. HTTP `/config` → default `chunk_size` (the registration can override it).
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.

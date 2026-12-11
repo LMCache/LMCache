@@ -13,6 +13,7 @@ ring's instance ID, so every fake ring takes a fresh instance ID.
 # Standard
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 import itertools
 import math
 import threading
@@ -33,6 +34,7 @@ from lmcache.sdk.wrapper.ring_transfer import RingSDKTransferWrapper, SDKObjectL
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.transport.qstore import QRingInfo
+import lmcache.sdk as sdk
 
 CHUNK = 8
 RING_LAYERS = 2
@@ -100,7 +102,7 @@ class FakeServer:
         self.alloc_on_call = False
         self.fail = False
 
-    def info(self) -> QRingInfo:
+    def info(self, engine_id: str | None = None) -> QRingInfo:
         return QRingInfo(
             instance_id=self.instance_id,
             worker_id=0,
@@ -110,6 +112,7 @@ class FakeServer:
             ],
             used_blocks=list(self.used),
             num_alloc=self.num_alloc,
+            engine_id=engine_id,
         )
 
     def get_q_ring(self, model_name: str, world_size: int):
@@ -369,6 +372,7 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
+    ctx._engine_id = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
@@ -406,6 +410,42 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     assert isinstance(wrapper, RingSDKTransferWrapper)
     assert wrapper._writable
     assert wrapper._layout == _kv_layout()
+
+
+@pytest.mark.parametrize("engine_id", [None, "r"])
+def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
+    """A replacement must stay in the selected group, including legacy."""
+    layout = _connect()._object_layouts[0]
+    kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
+    meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
+    rings = [FakeServer().info("r"), FakeServer().info()]
+    entries = {str(r.instance_id): dict(meta, engine_id=r.engine_id) for r in rings}
+    with (
+        patch.object(sdk.context.RequestClientFactory, "create") as create,
+        patch.object(sdk.context.requests, "get") as get,
+    ):
+        create.return_value.get_q_ring.return_value = _done(rings)
+        get.return_value.json.return_value = dict(
+            mp={"chunk_size": CHUNK},
+            cache_context_meta=entries,
+            object_layouts=[layout, dict(layout, engine_id="r")],
+        )
+        ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id=engine_id)
+        mapping = ctx.transfer_ctx._ring
+        assert mapping.ring.info.engine_id == engine_id
+        rings.remove(mapping.ring.info)
+        with pytest.raises(RingStateError, match="no Q ring"):
+            mapping.get_ring()
+        replacement = FakeServer().info(engine_id)
+        rings.append(replacement)
+        entries[str(replacement.instance_id)] = dict(meta, engine_id=engine_id)
+        mapping.connect()
+        assert mapping.ring.info.instance_id == replacement.instance_id
+
+        entries.clear()
+        entries.update(a=dict(meta, engine_id="a"), b=dict(meta, engine_id="b"))
+        with pytest.raises(sdk.context.LMCacheSDKError, match="specify engine_id"):
+            sdk.kvcache.connect("test", "http://test", "m")
 
 
 @pytest.mark.parametrize(

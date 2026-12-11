@@ -17,8 +17,9 @@ import pytest
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import TRANSFER_QUERY
+from lmcache.v1.common.custom_types import TRANSFER_QUERY, IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -32,6 +33,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.plugin_modules import qstore as qstore_mod
 from lmcache.v1.multiprocess.plugin_modules.qstore import QStoreModule
+from lmcache.v1.multiprocess.session import Session
 
 REGISTER_ARGS = ("model##query", 2)
 QSTORE_SPEC = ExtServerModuleSpec("lmcache.v1.multiprocess.plugin_modules.qstore")
@@ -74,6 +76,7 @@ def _register(
     module: QStoreModule,
     instance_id: int = 1,
     chunk_size: int | None = None,
+    engine_id: str | None = None,
 ) -> None:
     """Registers a Q ring with the module, using the stubbed
     create_cache_context."""
@@ -85,6 +88,7 @@ def _register(
         MagicMock(),
         [],
         chunk_size=chunk_size,
+        engine_id=engine_id,
     )
 
 
@@ -148,7 +152,7 @@ def test_reap_uses_two_tier_windows() -> None:
     assert module.tracked_instance_count() == 2
     cast(
         MagicMock, module.context.layout_desc_registry.unregister
-    ).assert_called_once_with(*REGISTER_ARGS)
+    ).assert_called_once_with(*REGISTER_ARGS, None)
 
 
 def test_unregister_releases_context_and_layout(monkeypatch) -> None:
@@ -178,7 +182,7 @@ def test_unregister_releases_context_and_layout(monkeypatch) -> None:
     assert calls == ["close", "empty_cache", "ipc_collect"]
     cast(
         MagicMock, module.context.layout_desc_registry.unregister
-    ).assert_called_once_with(*REGISTER_ARGS)
+    ).assert_called_once_with(*REGISTER_ARGS, None)
 
     module.unregister_q_cache(1)  # already gone -> no exception
 
@@ -485,6 +489,10 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     assert [(r.instance_id, r.worker_id) for r in rings] == [(7, 0), (3, 1)]
     assert rings[0].q_caches == module._q_rings[7].q_caches
 
+    module._q_rings[7].engine_id = "replica"
+    rings = module.get_q_ring(*REGISTER_ARGS)
+    assert [(r.instance_id, r.engine_id) for r in rings] == [(3, None), (7, "replica")]
+
 
 def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> None:
     ctx = _ctx()
@@ -567,8 +575,9 @@ def _sdk_module(stub_device, monkeypatch):
 
     ctx = _ctx()
     ctx.default_chunk_size = 4
+    ctx.session_manager.get.return_value = None
     keys = {0: ["a0", "a1", "a2"]}
-    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [
+    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher, engine_id: [
         keys[g] for g in groups
     ]
     kv_context = MagicMock(name="kv_context")
@@ -609,8 +618,8 @@ def _sdk_module(stub_device, monkeypatch):
     return module, ctx, ring_context, callbacks
 
 
-def _sdk_key() -> Any:
-    return SimpleNamespace(model_name="m", world_size=1, request_id="req")
+def _sdk_key() -> IPCCacheServerKey:
+    return IPCCacheServerKey.from_token_ids("m", 1, 0, [], request_id="req")
 
 
 def _piece(ring_context, piece_id: int):
@@ -716,13 +725,42 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage.unsafe_read.assert_not_called()
 
 
+def test_sdk_retrieve_releases_snapshot_after_ring_unregister(monkeypatch):
+    """Query and KV retire independently. The lookup outlives both."""
+    _stub_registration(monkeypatch)
+    ctx = _ctx()
+    module = _module(ctx)
+    registry = ctx.layout_desc_registry
+    registry.register("model", 2, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a")
+    kv = registry.require_registration("model", 2, "a")
+    _register(module, chunk_size=4, engine_id="a")
+    assert registry.require_registration(*REGISTER_ARGS, "a") is not kv
+
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 2, 0, range(12), end=12, request_id="req"
+    )
+    session = Session(key.request_id, kv.token_hasher)
+    session.begin_lookup(key.no_worker_id_version(), kv)
+    session.record_prefetch_result(3, (0,))
+    ctx.session_manager.get.return_value = session
+    module.unregister_q_cache(1)
+    assert registry.get_registration(*REGISTER_ARGS, "a") is None
+    assert registry.get_by_engine_id("a") is kv
+    registry.unregister("model", 2, "a")
+
+    assert module.sdk_retrieve(key, 1, [0], [], b"h") == (b"", False)
+    keys = ctx.storage_manager.prepare_read_completion.call_args.args[0]
+    assert len(keys) == 3 and all(isinstance(key, ObjectKey) for key in keys)
+    ctx.resolve_obj_keys.assert_not_called()
+
+
 def test_sdk_retrieve_without_the_kv_registration_is_rejected(
     stub_device, monkeypatch
 ) -> None:
     """Without a registration the keys cannot be resolved; the locks expire
     with the read-lock TTL."""
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
-    key = SimpleNamespace(model_name="other", world_size=1, request_id="req")
+    key = IPCCacheServerKey.from_token_ids("other", 1, 0, [], request_id="req")
 
     assert module.sdk_retrieve(key, 1, [0], [0, 1, 2, 3, 4, 5], b"h") == (
         b"",
@@ -829,8 +867,9 @@ def test_lazy_l1_objects_copy_through_the_boundary_splitting_helper(
         assert alignment == LazyMemoryAllocator.PIN_CHUNK_SIZE
 
 
+@pytest.mark.parametrize("engine_id", [None, "replica"])
 def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
-    stub_device, monkeypatch
+    stub_device, monkeypatch, engine_id
 ) -> None:
     """Query objects were stored by STORE_Q with the Q ring's registration, so
     a raw retrieve of ``<model>##query`` takes its layout from it."""
@@ -838,6 +877,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     import torch
 
     module, ctx, ring_context, callbacks = _sdk_module(stub_device, monkeypatch)
+    module._q_contexts[1].engine_id = engine_id
     ring_context.kv_layer_groups_manager.num_object_groups = 1
     ring_context.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc(
         num_chunks_in_sw=[-1], group_kinds=("attention",)
@@ -849,15 +889,16 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
         return SimpleNamespace(shapes=[torch.Size([8])], dtypes=[torch.float32])
 
     monkeypatch.setattr(qstore_mod, "get_layout_desc", layout_desc)
-    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [["q0"]]
+    ctx.resolve_obj_keys.side_effect = lambda *_: [["q0"]]
     objects = {"q0": _Obj(torch.full((8,), 7.0))}
     ctx.storage_manager.unsafe_read.side_effect = lambda keys, l1_owners: (
         keys,
         [objects[k] for k in keys],
     )
-    key = SimpleNamespace(model_name="model##query", world_size=2, request_id="r")
+    key = IPCCacheServerKey.from_token_ids("model##query", 2, 0, [], request_id="r")
 
     assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
+    assert ctx.resolve_obj_keys.call_args.args[-1] == engine_id
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
     assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == ["q0"]
@@ -909,6 +950,7 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
         {
             "model_name": name,
             "world_size": 1,
+            "engine_id": None,
             "object_groups": [
                 {
                     "object_group_idx": 0,

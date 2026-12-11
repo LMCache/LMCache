@@ -112,6 +112,7 @@ class RingMapping:
         model_name: The query model name (``<model>##query``).
         world_size: World size of the engine's registration.
         timeout: Timeout in seconds for each server call.
+        engine_id: Select rings for this engine, or legacy rings when omitted.
     """
 
     # Transferring all requests' KV cache at once slows down the transfer since
@@ -146,12 +147,15 @@ class RingMapping:
         model_name: str,
         world_size: int,
         timeout: float,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
+        self._engine_id = engine_id
 
     @property
     def req_client(self) -> RequestClient:
@@ -213,6 +217,7 @@ class RingMapping:
         rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
             timeout=self._timeout
         )
+        rings = [ring for ring in rings if ring.engine_id == self._engine_id]
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "
