@@ -32,6 +32,7 @@ smaller model and a shorter dataset to fit the T4's memory.
 | [random_token_dropping.ipynb](./random_token_dropping.ipynb) | Drops a random subset of past tokens. Uses the KV cache only. | No |
 | [snapkv_token_dropping.ipynb](./snapkv_token_dropping.ipynb) | SnapKV: keeps the first and last window, as well as the tokens the recent-window queries attend to most. Needs each request's query tensor to score importance. | Yes |
 | [rkv_token_dropping.ipynb](./rkv_token_dropping.ipynb) | R-KV: SnapKV's importance term minus a **redundancy** term, so a token is kept only if it is both attended-to and says something new. Three optimized variants live in [rkv_variants/](./rkv_variants). | Yes |
+| [experimental/knorm_colab.ipynb](./experimental/knorm_colab.ipynb) | Knorm (experimental, Colab): keeps the tokens with the smallest key norms, averaged over heads and layers so that all share one selection, plus the first and last tokens. Uses the KV cache only. | No |
 
 R-KV's redundancy term compares all pairs of keys, which is $O(n^2)$ in both
 time and memory. [rkv_token_dropping.ipynb](./rkv_token_dropping.ipynb)
