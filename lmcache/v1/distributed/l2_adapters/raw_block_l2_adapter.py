@@ -43,6 +43,7 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block import (
+    DEFAULT_BLKIO_DRIVER,
     DEFAULT_IOURING_QUEUE_DEPTH,
     RawBlockCore,
     RawBlockCoreConfig,
@@ -243,6 +244,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         iouring_queue_depth: int = DEFAULT_IOURING_QUEUE_DEPTH,
         use_uring_cmd: bool = False,
         max_data_transfer_size: int = 0,
+        blkio_driver: str = DEFAULT_BLKIO_DRIVER,
         fdp_enabled: bool = False,
         fdp_placement_ids: Optional[list[int]] = None,
         fdp_data_placement_policy: str | None = None,
@@ -271,10 +273,15 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             load_checkpoint_on_init: Whether to load existing checkpoint metadata.
             meta_verify_on_load: Whether recovery verifies slot headers.
             enable_zero_copy: Whether to use aligned direct-buffer I/O.
-            io_engine: Raw-block I/O engine: ``"posix"`` or ``"io_uring"``.
+            io_engine: Raw-block I/O engine: ``"posix"``, ``"io_uring"``, or
+                ``"libblkio"`` (requires the Rust extension built with the
+                ``blkio`` feature).
             iouring_queue_depth: Queue depth for the Rust io_uring engine.
             use_uring_cmd: Whether to use NVMe io_uring_cmd passthrough.
             max_data_transfer_size: Max data transfer size for a single request.
+            blkio_driver: libblkio driver name, used only when
+                ``io_engine="libblkio"`` (e.g. ``"io_uring"``,
+                ``"virtio-blk-vhost-user"``).
             fdp_enabled: Enable NVMe Flexible Data Placement discovery and
                 non-zero placement-identifier registration. ``cache_salt``
                 values with ``":"`` bucket prefixes use FDP placement by
@@ -316,6 +323,9 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         self.iouring_queue_depth = int(iouring_queue_depth)
         self.use_uring_cmd = bool(use_uring_cmd)
         self.max_data_transfer_size = int(max_data_transfer_size)
+        self.blkio_driver = str(blkio_driver)
+        if not self.blkio_driver:
+            raise ValueError("blkio_driver must not be empty")
         self.fdp_enabled = bool(fdp_enabled)
         if self.fdp_enabled and (
             self.io_engine != "io_uring" or not self.use_uring_cmd
@@ -387,6 +397,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         )
         use_uring_cmd = bool(d.get("use_uring_cmd", False))
         max_data_transfer_size = int(d.get("max_data_transfer_size", 0))
+        blkio_driver = str(d.get("blkio_driver") or DEFAULT_BLKIO_DRIVER)
         fdp_enabled = bool(d.get("fdp_enabled", False))
         meta_checkpoint_placement_id = d.get("meta_checkpoint_placement_id")
         raw_fdp_placement_ids = d.get("fdp_placement_ids")
@@ -458,6 +469,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             iouring_queue_depth=iouring_queue_depth,
             use_uring_cmd=use_uring_cmd,
             max_data_transfer_size=max_data_transfer_size,
+            blkio_driver=blkio_driver,
             fdp_enabled=fdp_enabled,
             fdp_placement_ids=fdp_placement_ids,
             fdp_data_placement_policy=fdp_data_placement_policy,
@@ -497,7 +509,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "(default true)\n"
             "- enable_zero_copy (bool): use aligned direct buffers when possible "
             "(default true)\n"
-            "- io_engine (str): posix or io_uring (default posix)\n"
+            "- io_engine (str): posix, io_uring, or libblkio (default posix; "
+            "libblkio requires the Rust extension built with --features blkio)\n"
             "- iouring_queue_depth (int): Rust io_uring queue depth "
             f"(default {DEFAULT_IOURING_QUEUE_DEPTH})\n"
             "- use_uring_cmd (bool): enable NVMe io_uring_cmd path "
@@ -505,6 +518,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "- max_data_transfer_size (int): for a single I/O request "
             "(0: (default) auto detect limit splitting, > 0: explicit split, "
             "< 0: auto detect limit splitting)\n"
+            "- blkio_driver (str): libblkio driver when io_engine=libblkio "
+            f"(default {DEFAULT_BLKIO_DRIVER})\n"
             "- fdp_enabled (bool): enable FDP discovery/registration; "
             "cache_salt values with ':' bucket prefixes are assigned to FDP "
             "placement identifiers by default when enabled (default false)\n"
@@ -546,6 +561,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             iouring_queue_depth=self.iouring_queue_depth,
             use_uring_cmd=self.use_uring_cmd,
             max_data_transfer_size=self.max_data_transfer_size,
+            blkio_driver=self.blkio_driver,
             meta_checkpoint_placement_id=self.meta_checkpoint_placement_id,
             fdp_slot_affinity_enabled=(
                 self.fdp_slot_reuse_policy == _FDP_SLOT_REUSE_POLICY_PID_AFFINITY

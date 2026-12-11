@@ -50,7 +50,12 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   buffers.
 - ``io_engine``: Rust raw-block I/O engine. Valid values are ``"posix"``
   (default synchronous ``pread``/``pwrite`` path), ``"io_uring"`` (direct Rust
-  io_uring syscall path).
+  io_uring syscall path), and ``"libblkio"`` (synchronous I/O through
+  `libblkio <https://gitlab.com/libblkio/libblkio>`_; requires the Rust
+  extension built with ``--features blkio``, see :doc:`raw_block_libblkio`).
+- ``blkio_driver``: libblkio driver used when ``io_engine="libblkio"``
+  (default ``"io_uring"``; e.g. ``"virtio-blk-vhost-user"``). Ignored by other
+  engines.
 - ``use_uring_cmd``: Enable NVMe passthrough via io_uring command interface
   for direct device access. Requires ``io_engine="io_uring"`` and NVMe
   character device node (e.g., ``/dev/ng0n1``).
@@ -247,6 +252,9 @@ A bare ``127.0.0.1:5555`` also selects the default gRPC request transport.
 
     # With io_uring
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "io_uring", "iouring_queue_depth": 256, "use_odirect": true}'
+
+    # With libblkio (Rust extension built with --features blkio)
+    --l2-adapter '{"type": "raw_block", "device_path": "/dev/nvme0n1", "slot_bytes": 1048576, "io_engine": "libblkio", "blkio_driver": "io_uring", "use_odirect": true}'
 
     # With io_uring_cmd (NVMe passthrough)
     --l2-adapter '{"type": "raw_block", "device_path": "/dev/ng0n1", "slot_bytes": 1048576, "io_engine": "io_uring", "use_uring_cmd": true, "iouring_queue_depth": 256, "max_data_transfer_size": 131072, "use_odirect": false}'
