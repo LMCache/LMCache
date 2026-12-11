@@ -113,17 +113,48 @@ def test_requires_the_dpcpp_compiler(tmp_path: Path) -> None:
     assert "icpx" in result.stderr
 
 
-@pytest.mark.parametrize("pins", [0, 2], ids=["no-pin", "two-pins"])
-def test_requires_exactly_one_torch_build_pin(tmp_path: Path, pins: int) -> None:
+@pytest.mark.parametrize(
+    "pyproject",
+    [
+        '[build-system]\nrequires = [\n    "wheel",\n]\n',
+        # Both pins share one line: counting lines instead of pins would miss one.
+        '[build-system]\nrequires = [\n    "wheel", "torch==2.14.0", "torch==2.14.0"\n'
+        "]\n",
+        # A runtime dependency is not the build pin.
+        '[build-system]\nrequires = ["wheel"]\n\n'
+        '[project]\ndependencies = ["torch==2.14.0"]\n',
+    ],
+    ids=["no-pin", "two-pins", "pin-outside-build-system"],
+)
+def test_requires_exactly_one_torch_build_pin(tmp_path: Path, pyproject: str) -> None:
     """An ambiguous or missing pin would build against the wrong torch."""
-    # Both pins share one line: counting lines instead of pins would miss one.
-    pinned = ", ".join(['"torch==2.14.0"'] * pins)
-    lines = ["[build-system]", "requires = [", f'    "wheel", {pinned}', "]"]
-
-    result = _before_all(tmp_path, "\n".join(lines) + "\n")
+    result = _before_all(tmp_path, pyproject)
 
     assert result.returncode != 0
     assert "torch==" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "other_table",
+    [
+        '[project]\ndependencies = ["torch==2.14.0"]\n',
+        '[[tool.example]]\nrequires = ["torch==1.0"]\n',
+        '  [tool.indented]\n  pins = ["torch==2.14.0"]\n',
+    ],
+    ids=["table", "array-of-tables", "indented-table"],
+)
+def test_leaves_torch_strings_outside_build_system_alone(
+    tmp_path: Path, other_table: str
+) -> None:
+    """Only the [build-system] pin is counted and retargeted."""
+    build_system = '[build-system]\nrequires = ["wheel", "torch==2.14.0"]\n'
+
+    result = _before_all(tmp_path, f"{build_system}\n{other_table}")
+
+    assert result.returncode == 0, result.stderr
+    retargeted = (tmp_path / "project" / "pyproject.toml").read_text()
+    pinned = build_system.replace("torch==2.14.0", f"torch=={TORCH}")
+    assert retargeted == f"{pinned}\n{other_table}"
 
 
 @pytest.mark.parametrize(

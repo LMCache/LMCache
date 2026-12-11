@@ -18,6 +18,11 @@
 [tool.cibuildwheel]
 # torch's Linux XPU wheels and PyTorch's XPU builder image are x86_64 only.
 build = "cp3*-manylinux_x86_64"
+# No free-threaded CPythons (identifiers such as cp314t-manylinux_x86_64): the
+# extensions do not declare free-threading support, so importing LMCache
+# re-enables the GIL, and those builds compile grpcio and other dependencies
+# from source.
+skip = "*t-*"
 environment-pass = [
     "TORCH_XPU_VERSION",
     "XPU_SYCL_RUNTIME_VERSION",
@@ -29,7 +34,9 @@ before-all = "bash {project}/.github/scripts/cibw_xpu_before_all.sh {project}"
 # Python must stay first. PIP_CONSTRAINT is the file before-all writes into
 # cibuildwheel's /project copy; it also pins torch in each test venv.
 environment = { BUILD_WITH_SYCL = "1", MAX_JOBS = "$(nproc)", PATH = "$PATH:/opt/intel/oneapi/compiler/latest/bin", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/xpu", PIP_CONSTRAINT = "/project/cibw-xpu-constraints.txt" }
-# dlopen each extension against the torch the wheel was built for; no GPU needed.
+# dlopen each extension of every wheel against the torch it was built for; no
+# GPU needed. The smoke job in build_xpu_artifacts.yml repeats these checks only
+# for the runtime image's Python, against that image's own torch.
 test-command = [
     "python {project}/.github/scripts/assert_native_ops.py lmcache.xpu_ops",
     "python {project}/.github/scripts/assert_native_ops.py lmcache.lmcache_native",

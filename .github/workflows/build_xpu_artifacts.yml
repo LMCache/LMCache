@@ -2,7 +2,8 @@ name: Build XPU Artifacts
 
 # Reusable workflow that builds the Intel XPU/SYCL wheels: one per CPython ABI
 # supported by both LMCache and the torch XPU release in the target vLLM XPU
-# runtime image (e.g. cp311-cp314 and cp314t for torch 2.15).
+# runtime image (e.g. cp311-cp314 for torch 2.15; xpu.toml skips free-threaded
+# CPythons).
 #
 #   resolve-xpu-toolchain  read torch, its SYCL runtime and Requires-Python
 #                          from the runtime image; resolve PyTorch's manylinux
@@ -97,13 +98,15 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-            - name: Prepare runner
-              uses: ./.github/actions/build-artifacts
+            - name: Login to DockerHub
+              if: vars.DOCKERHUB_USERNAME != ''
+              uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
               with:
-                dockerhub_login: "true"
-                dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
-                dockerhub_token: ${{ secrets.dockerhub_token }}
-                free_disk_space: "true"
+                username: ${{ vars.DOCKERHUB_USERNAME }}
+                password: ${{ secrets.dockerhub_token }}
+
+            - name: Free disk space
+              uses: ./.github/actions/free-disk-space
 
             - name: Read torch toolchain from the runtime image
               id: runtime
@@ -255,13 +258,15 @@ jobs:
             - name: Checkout code
               uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-            - name: Prepare runner
-              uses: ./.github/actions/build-artifacts
+            - name: Login to DockerHub
+              if: vars.DOCKERHUB_USERNAME != ''
+              uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
               with:
-                dockerhub_login: "true"
-                dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
-                dockerhub_token: ${{ secrets.dockerhub_token }}
-                free_disk_space: "true"
+                username: ${{ vars.DOCKERHUB_USERNAME }}
+                password: ${{ secrets.dockerhub_token }}
+
+            - name: Free disk space
+              uses: ./.github/actions/free-disk-space
 
             - name: Fetch XPU wheels
               uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0

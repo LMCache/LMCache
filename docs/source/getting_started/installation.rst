@@ -82,10 +82,10 @@ runtime, see :doc:`compatibility` before installing.
                         Each Intel XPU release ships one wheel per CPython ABI that both LMCache and
                         the torch XPU release of the upstream ``vllm/vllm-openai-xpu:latest`` image
                         support, for x86_64 Linux (``manylinux_2_28``). For torch 2.15 that is Python
-                        3.11 to 3.14 and free-threaded 3.14t: LMCache supports up to 3.14, and torch
-                        2.15 has no Python 3.10 XPU build. On 3.14t the wheel installs, but importing
-                        LMCache re-enables the GIL. The release notes name the torch version the
-                        wheels are built against. The wheels are published to a dedicated
+                        3.11 to 3.14: LMCache supports up to 3.14, and torch 2.15 has no Python 3.10
+                        XPU build. There is no wheel for free-threaded Python such as 3.14t, where
+                        importing LMCache would re-enable the GIL. The release notes name the torch
+                        version the wheels are built against. The wheels are published to a dedicated
                         `GitHub Release <https://github.com/LMCache/LMCache/releases>`__ rather than PyPI.
 
                         Install directly inside the matching upstream vLLM XPU container; pip picks the

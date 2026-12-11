@@ -7,7 +7,8 @@
 # 1. Refuse a DPC++ compiler (icpx) from another major.minor release than, or
 #    newer than, the SYCL runtime that the runtime torch pins (intel-sycl-rt).
 #    Code from a newer compiler can need libsycl symbols that runtime lacks.
-# 2. Point the one "torch==..." build-system pin at the runtime torch. That pin
+# 2. Point the one "torch==..." pin in pyproject.toml's [build-system] table at
+#    the runtime torch; torch== strings in other tables are left alone. That pin
 #    follows the CUDA release torch, and a constraint cannot widen it.
 # 3. Write that pin as the pip constraint for every isolated build and test
 #    environment; the wheel's own torch dependency is unpinned.
@@ -20,7 +21,7 @@ project=${1:?usage: cibw_xpu_before_all.sh <project_dir>}
 torch_version=${TORCH_XPU_VERSION:?TORCH_XPU_VERSION is required, e.g. 2.15.0+xpu}
 runtime=${XPU_SYCL_RUNTIME_VERSION:?XPU_SYCL_RUNTIME_VERSION is required, e.g. 2026.1.2}
 
-# Also keeps the value safe to splice into the sed replacement below.
+# Also keeps the value safe for the awk replacement below: no \, & or quote.
 if [[ ! "$torch_version" =~ ^[0-9][0-9A-Za-z.]*\+xpu$ ]]; then
     echo "TORCH_XPU_VERSION must be an XPU torch version such as 2.15.0+xpu, got: $torch_version" >&2
     exit 1
@@ -51,11 +52,21 @@ if [[ "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" != "$runtime_series" ]] ||
 fi
 
 pyproject="$project/pyproject.toml"
-pins=$({ grep -o '"torch==[^"]*"' "$pyproject" || true; } | wc -l)
+retargeted="${pyproject}.xpu"
+# Count and rewrite pins only inside the [build-system] table: a torch== string
+# in any other table is not the build pin. A line starting with "[" opens a
+# table, [[array-of-tables]] included.
+pins=$(awk -v pin="\"torch==${torch_version}\"" -v out="$retargeted" '
+    /^[[:space:]]*\[/ { in_build_system = ($0 ~ /^[[:space:]]*\[build-system\][[:space:]]*(#.*)?$/) }
+    in_build_system { pins += gsub(/"torch==[^"]*"/, pin) }
+    { print > out }
+    END { print pins + 0 }
+' "$pyproject")
 if (( pins != 1 )); then
-    echo "Expected one quoted \"torch==...\" pin in ${pyproject}, found ${pins}" >&2
+    rm -f "$retargeted"
+    echo "Expected one quoted \"torch==...\" pin in the [build-system] table of ${pyproject}, found ${pins}" >&2
     exit 1
 fi
-sed -i "s|\"torch==[^\"]*\"|\"torch==${torch_version}\"|" "$pyproject"
+mv "$retargeted" "$pyproject"
 printf 'torch==%s\n' "$torch_version" > "$project/cibw-xpu-constraints.txt"
 echo "Building against torch==${torch_version} with DPC++ ${compiler} (SYCL runtime ${runtime})"
