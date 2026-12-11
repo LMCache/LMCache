@@ -591,3 +591,83 @@ def test_finish_read_lock_generations_unit(cpu_l1_factory) -> None:
     res = l1.finish_read([key], lock_generations=lock_generations)
     assert res == {key: L1Error.SUCCESS}
     assert not state.read_lock.is_locked()
+
+
+def test_mixed_relocked_and_deleted_keys_preserve_surviving_reader_locks(
+    short_ttl_l1: DramL1Manager,
+) -> None:
+    """When a multi-key store expires and some keys are re-acquired while another
+    is deleted, stale completion must preserve the surviving readers' locks."""
+    adapter = GatedStoreAdapter()
+    ctrl = StoreController(
+        l1_manager=short_ttl_l1,
+        l2_adapters=[adapter],
+        adapter_descriptors=[make_descriptor(0)],
+        policy=DefaultStorePolicy([short_ttl_l1]),
+    )
+    ctrl.start()
+    try:
+        keys = [make_object_key(10), make_object_key(11), make_object_key(12)]
+        layout = make_layout()
+        write_res = short_ttl_l1.reserve_write(keys, [False] * len(keys), layout)
+        assert all(
+            write_res[k][0] == L1Error.SUCCESS and write_res[k][1] is not None
+            for k in keys
+        )
+        assert all(
+            err == L1Error.SUCCESS for err in short_ttl_l1.finish_write(keys).values()
+        )
+        assert adapter.submitted_event.wait(timeout=5.0)
+
+        def _all_submitted() -> bool:
+            with adapter._lock:
+                return sum(len(item[1]) for item in adapter._submitted) == len(keys)
+
+        assert wait_for_condition(_all_submitted, timeout=5.0)
+
+        states = {k: short_ttl_l1.get_object_state(k) for k in keys}
+        assert all(s is not None for s in states.values())
+        assert wait_for_condition(
+            lambda: all(
+                not s.read_lock.is_locked() for s in states.values() if s is not None
+            ),
+            timeout=3.0,
+        )
+
+        # Acquire fresh readers on the first two keys and delete the third key.
+        surviving = keys[:2]
+        deleted_key = keys[2]
+        read_res = short_ttl_l1.reserve_read(surviving)
+        assert all(
+            read_res[k][0] == L1Error.SUCCESS and read_res[k][1] is not None
+            for k in surviving
+        )
+        for k in surviving:
+            st = states[k]
+            assert st is not None and st.read_lock.is_locked()
+        assert short_ttl_l1.delete([deleted_key])[deleted_key] == L1Error.SUCCESS
+        assert short_ttl_l1.get_object_state(deleted_key) is None
+
+        # Complete the stale store and confirm surviving locks stay intact.
+        adapter.complete_all(success=True)
+        assert wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_task_count"] == 0,
+            timeout=5.0,
+        )
+
+        assert short_ttl_l1.get_object_state(deleted_key) is None
+        for k in surviving:
+            st = short_ttl_l1.get_object_state(k)
+            assert st is not None
+            assert st.read_lock.is_locked()
+            assert not short_ttl_l1.is_key_evictable(k)
+            assert short_ttl_l1.delete([k])[k] == L1Error.KEY_IS_LOCKED
+
+        # Once the surviving readers finish, deletion succeeds normally.
+        assert short_ttl_l1.finish_read(surviving) == {
+            k: L1Error.SUCCESS for k in surviving
+        }
+        assert short_ttl_l1.delete(surviving) == {k: L1Error.SUCCESS for k in surviving}
+    finally:
+        ctrl.stop()
+        adapter.close()
