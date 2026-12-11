@@ -291,3 +291,80 @@ def test_export_pins_source_events() -> None:
         backend.export_event(event, _device())
 
     assert list(backend._exported_events) == events
+
+
+def test_export_ring_evicts_oldest_and_settles_it() -> None:
+    """Aged-out events are synchronized before their last reference drops,
+    so ``aclrtDestroyEvent`` reclaims the driver resources deterministically;
+    in-window events are left untouched."""
+    backend = NpuEventIPCBackend(
+        event_module=_FakeNpuModule(), exported_event_ring_size=3
+    )
+    events = [backend.create_event(_device()) for _ in range(4)]
+    for event in events:
+        backend.export_event(event, _device())
+
+    assert list(backend._exported_events) == events[1:]
+    assert ("synchronize",) in events[0].calls
+    for event in events[1:]:
+        assert ("synchronize",) not in event.calls
+
+
+def test_export_ring_size_defaults_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``LMCACHE_NPU_EVENT_RING_SIZE`` overrides the liveness window."""
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "7")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
+    assert backend._exported_event_ring_size == 7
+
+
+def test_settle_failure_does_not_block_export() -> None:
+    """A failing ``synchronize()`` on eviction must not break the export
+    path — the reference is still dropped and the warning is logged."""
+
+    class _BrokenSettleEvent(_FakeEvent):
+        def synchronize(self) -> None:
+            raise RuntimeError("device gone")
+
+    class _BrokenSettleModule(_FakeNpuModule):
+        Event = _BrokenSettleEvent
+
+    backend = NpuEventIPCBackend(
+        event_module=_BrokenSettleModule(), exported_event_ring_size=1
+    )
+    first = backend.create_event(_device())
+    backend.export_event(first, _device())
+    second = backend.create_event(_device())
+    backend.export_event(second, _device())  # must not raise
+
+    assert list(backend._exported_events) == [second]
+    assert ("synchronize",) in first.calls
+
+
+def test_env_ring_size_ignores_empty_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``LMCACHE_NPU_EVENT_RING_SIZE`` counts as unset."""
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
+    assert backend._exported_event_ring_size == backend._DEFAULT_RING_SIZE
+
+
+def test_env_ring_size_falls_back_on_garbage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-numeric value must not take down backend construction."""
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "abc")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
+    assert backend._exported_event_ring_size == backend._DEFAULT_RING_SIZE
+
+
+def test_env_ring_size_below_one_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero and negative values surface as a clear config error."""
+    for bad in ("0", "-5"):
+        monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", bad)
+        with pytest.raises(ValueError, match=">= 1"):
+            NpuEventIPCBackend(event_module=_FakeNpuModule())
