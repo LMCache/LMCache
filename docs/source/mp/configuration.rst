@@ -1123,8 +1123,12 @@ existing matching tags, including revision and KV dtype.
 Clients which omit the ID use the existing model-name and world-size layout
 registration. A request carrying an ID requires a matching registration.
 Upgrade the vLLM connector and MP server together to enable the scoped path.
-For management prefetch against a scoped vLLM layout, pass the registered
-``engine_id`` in the request body alongside the existing matching tags.
+Management prefetch without an ID uses the legacy layout when available,
+or the only scoped layout when exactly one is registered. Pass the registered
+``engine_id`` in the request body to select among multiple scoped layouts.
+For SDK KV or query transfers, pass ``engine_id`` to ``connect()`` when
+multiple engine layouts match the model. The SDK uses that engine's layout and
+Q ring.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess.cache_control.errors import (
     Unavailable,
 )
 from lmcache.v1.multiprocess.cache_control.prefetch_service import PrefetchService
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 
 CHUNK_SIZE = 4
 CHUNKS = 2
@@ -62,6 +63,9 @@ class _Registry:
         self._attn_raises = attn_raises
         self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
 
+    def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
+        return ()
+
     def find_group_layout_descs(
         self, model_name, world_size, engine_id: str | None = None
     ):
@@ -83,7 +87,7 @@ class _Registry:
 
 @dataclass
 class _Context:
-    layout_desc_registry: _Registry
+    layout_desc_registry: _Registry | LayoutDescRegistry
 
 
 @dataclass
@@ -96,7 +100,9 @@ def _layout(width: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([width])], dtypes=[torch.float16])
 
 
-def _service(registry: _Registry) -> tuple[PrefetchService, _StorageManager]:
+def _service(
+    registry: _Registry | LayoutDescRegistry,
+) -> tuple[PrefetchService, _StorageManager]:
     storage = _StorageManager()
     engine = _Engine(context=_Context(registry), storage_manager=storage)
     return PrefetchService(engine), storage
@@ -238,3 +244,23 @@ def test_a_prefetch_by_a_key_with_no_world_size_is_a_bad_request():
     with pytest.raises(InvalidRequest, match="world size"):
         service.submit_keys([malformed], Tier.L2, Tier.L1)
     assert storage.rows == []
+
+
+def test_prefetch_without_engine_id_uses_only_unambiguous_registration() -> None:
+    registry = LayoutDescRegistry()
+    first, second = _layout(16), _layout(32)
+    registry.register("m", 2, first, CHUNK_SIZE, "blake3", engine_id="first")
+    service, storage = _service(registry)
+
+    _submit(service)
+    assert storage.rows[0].layout_desc == first
+
+    registry.register("m", 2, second, CHUNK_SIZE, "blake3", engine_id="second")
+    with pytest.raises(InvalidRequest, match="specify engine_id"):
+        _submit(service)
+    service.submit("m", 2, TOKENS, "alice", Tier.L2, Tier.L1, engine_id="second")
+    assert storage.rows[0].layout_desc == second
+
+    registry.register("m", 2, first, CHUNK_SIZE, "blake3")
+    _submit(service)
+    assert storage.rows[0].layout_desc == first

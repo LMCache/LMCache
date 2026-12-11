@@ -439,7 +439,16 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 {
                     "model_name": model_name,
                     "world_size": world_size,
-                    **({"engine_id": engine_id} if engine_id is not None else {}),
+                    **(
+                        {
+                            "engine_id": engine_id,
+                            "chunk_size": registry.get_chunk_size(
+                                model_name, world_size, engine_id
+                            ),
+                        }
+                        if engine_id is not None
+                        else {}
+                    ),
                     "object_groups": [
                         {
                             "object_group_idx": group_id,

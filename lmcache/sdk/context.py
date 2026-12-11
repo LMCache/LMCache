@@ -143,6 +143,8 @@ class LMCacheSDKContext:
         model_name: str,
         kind: LMCacheSDKCacheKind = LMCacheSDKCacheKind.KV,
         timeout: float = 60.0,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         """
         Initialize the SDK context.
@@ -154,6 +156,7 @@ class LMCacheSDKContext:
             model_name: Model name used by the running LMCache server instance.
             kind: The type of cache.
             timeout: Timeout in seconds for blocking server calls. Defaults to 60.
+            engine_id: If supplied, select this engine group and its Q ring.
 
         Returns:
             LMCacheSDKContext instance.
@@ -188,6 +191,7 @@ class LMCacheSDKContext:
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
         self._q_context_meta: dict[str, Any] = {}
+        self._requested_engine_id = engine_id
         self._engine_id: str | None = None
         # L1 read-lock TTL in seconds, from /status (the server default if absent).
         self._read_ttl = 300
@@ -262,13 +266,18 @@ class LMCacheSDKContext:
                 e
                 for e in self._engine_meta_conf.values()
                 if e.get("model_name") == self._model_name
+                and (
+                    self._requested_engine_id is None
+                    or e.get("engine_id") == self._requested_engine_id
+                )
             ),
             None,
         )
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}; start the inference engine "
+                f"model_name={self._model_name!r}, "
+                f"engine_id={self._requested_engine_id!r}; start the inference engine "
                 "with query transfer enabled first."
             )
         try:
@@ -286,7 +295,7 @@ class LMCacheSDKContext:
                     f"reports {len(kernel_groups)} kernel groups; SDK mode "
                     "supports dense models (one kernel group)"
                 )
-            self._connect_sdk(kernel_groups)
+            self._connect_sdk(kernel_groups, engine_id=self._requested_engine_id)
         except LMCacheSDKError:
             raise
         except Exception as err:
@@ -295,7 +304,12 @@ class LMCacheSDKContext:
                 f"model_name={self._model_name!r}"
             ) from err
 
-    def _connect_sdk(self, kernel_groups: Sequence[Mapping[str, Any]]) -> None:
+    def _connect_sdk(
+        self,
+        kernel_groups: Sequence[Mapping[str, Any]],
+        *,
+        engine_id: str | None = None,
+    ) -> None:
         """Set up the transfer context to transfer this kind through vLLM's Q
         ring as raw L1 objects.
 
@@ -320,9 +334,12 @@ class LMCacheSDKContext:
             for entry in self._object_layouts
             if entry.get("model_name") == self._model_name
             and int(entry.get("world_size", 0)) == self._world_size
+            and (engine_id is None or entry.get("engine_id") == engine_id)
         ]
         if len(layouts) > 1:
-            raise LMCacheSDKError(f"Multiple engine layouts match {self._model_name!r}")
+            raise LMCacheSDKError(
+                f"Multiple engine layouts match {self._model_name!r}; specify engine_id"
+            )
         object_groups = layouts[0]["object_groups"] if layouts else None
         if not object_groups:
             raise LMCacheSDKError(
@@ -330,6 +347,7 @@ class LMCacheSDKContext:
                 f"{self._model_name!r}; SDK mode needs the qstore module's "
                 "object_layouts in /status"
             )
+        self._chunk_size = int(layouts[0].get("chunk_size", self._chunk_size))
         # A hybrid model's KV has one more object group: its recurrent state.
         hybrid = is_kv and len(object_groups) == 2
         recurrent = [g for g in object_groups if hybrid and g["kind"] == "recurrent"]

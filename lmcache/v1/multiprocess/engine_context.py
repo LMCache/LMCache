@@ -318,6 +318,23 @@ class LayoutDescRegistry:
                 return None
             return entry.layout_desc
 
+    def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
+        """List explicitly scoped layouts for a model and world size.
+
+        Args:
+            model_name: Registered model name.
+            world_size: Registered KV world size.
+
+        Returns:
+            Engine IDs of matching registrations. The legacy entry has no ID.
+        """
+        with self._lock:
+            return tuple(
+                engine_id
+                for model, size, engine_id in self._registry
+                if (model, size) == (model_name, world_size) and engine_id is not None
+            )
+
     def get_chunk_size(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> int:

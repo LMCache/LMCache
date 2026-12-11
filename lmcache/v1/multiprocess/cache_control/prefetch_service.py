@@ -80,8 +80,8 @@ class PrefetchService:
             Unavailable: no layout registered for the model (not on this node).
         """
         _check_direction(source_tier, target_tier)
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            model_name, world_size, engine_id
+        engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
+            self._registered_descs(model_name, world_size, engine_id)
         )
         registry = self._engine.context.layout_desc_registry
         try:
@@ -146,8 +146,10 @@ class PrefetchService:
             chunks_to_warm = named_chunks_of_keys(keys)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
+        engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
+            self._registered_descs(
+                chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
+            )
         )
         try:
             key_groups = ipc_key_to_grouped_object_keys(
@@ -207,7 +209,9 @@ class PrefetchService:
 
     def _registered_descs(
         self, model_name: str, world_size: int, engine_id: str | None
-    ) -> tuple[dict[int, MemoryLayoutDesc], AttnWindowDesc, ShardReplicationDesc]:
+    ) -> tuple[
+        str | None, dict[int, MemoryLayoutDesc], AttnWindowDesc, ShardReplicationDesc
+    ]:
         """Read the layouts, attention windows and shard replication the model
         registered on this node.
 
@@ -227,6 +231,15 @@ class PrefetchService:
         group_layout_descs = registry.find_group_layout_descs(
             model_name, world_size, engine_id
         )
+        if group_layout_descs is None and engine_id is None:
+            candidates = registry.list_engine_ids(model_name, world_size)
+            if len(candidates) > 1:
+                raise InvalidRequest("Multiple engine layouts match; specify engine_id")
+            if candidates:
+                (engine_id,) = candidates
+                group_layout_descs = registry.find_group_layout_descs(
+                    model_name, world_size, engine_id
+                )
         if not group_layout_descs:
             raise unregistered
         try:
@@ -238,7 +251,7 @@ class PrefetchService:
             # Unregistered between the two reads: the same answer, not a
             # malformed request.
             raise unregistered from None
-        return group_layout_descs, attn_desc, shard_replication_desc
+        return engine_id, group_layout_descs, attn_desc, shard_replication_desc
 
 
 def _check_direction(source_tier: Tier, target_tier: Tier) -> None:

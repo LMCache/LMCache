@@ -444,6 +444,9 @@ class _FakeLayoutRegistry:
     layout: Optional[object] = None
     lookup_calls: list[tuple[str, int]] = field(default_factory=list)
 
+    def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
+        return ()
+
     def find_group_layout_descs(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> Optional[dict[int, object]]:

@@ -14,7 +14,12 @@ logger = init_logger(__name__)
 
 
 def connect(
-    url: str, http_url: str, model_name: str, timeout: float = 60.0
+    url: str,
+    http_url: str,
+    model_name: str,
+    timeout: float = 60.0,
+    *,
+    engine_id: str | None = None,
 ) -> LMCacheSDKContext:
     """Connect to the LMCache server and return a context for Q cache.
     The technique to get the query tensors are the same as KV cache,
@@ -25,6 +30,7 @@ def connect(
         http_url: The HTTP URL of the LMCache server.
         model_name: The original model name.
         timeout: The timeout for the connection.
+        engine_id: Select a registered engine group and its Q ring.
 
     Returns:
         An LMCacheSDKContext instance for Q cache.
@@ -35,6 +41,7 @@ def connect(
         model_name=model_name,
         kind=LMCacheSDKCacheKind.QUERY,
         timeout=timeout,
+        engine_id=engine_id,
     )
     ctx.register_caches()
     return ctx
