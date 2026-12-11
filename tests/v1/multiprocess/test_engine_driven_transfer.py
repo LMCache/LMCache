@@ -1977,6 +1977,7 @@ def test_server_page_range_uses_registered_chunk_size(
 @pytest.mark.parametrize("fails", [False, True])
 def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     """The chunks alias L1 memory, so their read locks outlive the encoding."""
+    obj_key = _group_obj_key(0, 0)
     storage = MagicMock()
     storage.read_prefetched_results.return_value.__enter__.return_value = [
         MagicMock(tensor=torch.zeros(2, 2))
@@ -1992,10 +1993,10 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     with patch.object(server_transfer, "encode_tensors", side_effect=encode):
         with pytest.raises(ValueError) if fails else nullcontext():
             strategy.prepare_retrieve(
-                _default_key(), 2, lambda _key, _hasher: ["obj"], MagicMock()
+                _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
             )
 
-    storage.finish_read_prefetched.assert_called_once_with(["obj"], l1_owners=None)
+    storage.finish_read_prefetched.assert_called_once_with([obj_key], l1_owners=None)
 
 
 @pytest.mark.parametrize("failure", ["miss", "raise"])
