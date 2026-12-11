@@ -44,8 +44,7 @@ class PrefetchRequest:
     whole chunks itself. ``keys``: each key names a chunk, which is warmed in
     every object group and rank; this reaches a chunk in the middle of a
     prompt without its prefix chunks. ``source_tier`` / ``target_tier`` are
-    request data (today only ``l2`` -> ``l1``). ``engine_id`` selects a
-    registered replica layout independently of the object identity tags.
+    request data (today only ``l2`` -> ``l1``).
 
     Raises:
         ValueError: both or neither of ``keys`` / ``token_ids`` is supplied,

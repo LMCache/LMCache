@@ -54,40 +54,34 @@ class _StorageManager:
         return _Handle(sum(len(row.keys) for row in self.rows))
 
 
-class _Registry:
+class _Registry(LayoutDescRegistry):
     """The node's per-(model, world size) layouts and windows."""
 
     def __init__(self, layouts, windows, attn_raises: bool = False) -> None:
+        super().__init__()
         self._layouts = layouts
         self._windows = windows
         self._attn_raises = attn_raises
         self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
 
-    def list_engine_ids(self, model_name: str, world_size: int) -> tuple[str, ...]:
-        return ()
-
-    def find_group_layout_descs(
-        self, model_name, world_size, engine_id: str | None = None
-    ):
+    def find_group_layout_descs(self, model_name, world_size, engine_id=None):
         return self._layouts
 
-    def find_attn_desc(self, model_name, world_size, engine_id: str | None = None):
+    def find_attn_desc(self, model_name, world_size, engine_id=None):
         if self._attn_raises:
             raise ValueError("no attention-window descriptor registered")
         return self._windows
 
-    def find_shard_replication_desc(
-        self, model_name, world_size, engine_id: str | None = None
-    ):
+    def find_shard_replication_desc(self, model_name, world_size, engine_id=None):
         return ShardReplicationDesc()
 
-    def get_token_hasher(self, model_name, world_size, engine_id: str | None = None):
+    def get_token_hasher(self, model_name, world_size, engine_id=None):
         return self._token_hasher
 
 
 @dataclass
 class _Context:
-    layout_desc_registry: _Registry | LayoutDescRegistry
+    layout_desc_registry: LayoutDescRegistry
 
 
 @dataclass
@@ -100,9 +94,7 @@ def _layout(width: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([width])], dtypes=[torch.float16])
 
 
-def _service(
-    registry: _Registry | LayoutDescRegistry,
-) -> tuple[PrefetchService, _StorageManager]:
+def _service(registry: LayoutDescRegistry) -> tuple[PrefetchService, _StorageManager]:
     storage = _StorageManager()
     engine = _Engine(context=_Context(registry), storage_manager=storage)
     return PrefetchService(engine), storage

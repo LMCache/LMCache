@@ -911,6 +911,7 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
         {
             "model_name": name,
             "world_size": 1,
+            "engine_id": None,
             "object_groups": [
                 {
                     "object_group_idx": 0,

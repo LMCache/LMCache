@@ -23,7 +23,6 @@ from lmcache.v1.common.custom_types import (
     CBMatchResult,
     CBUnifiedLookupResult,
     IPCCacheServerKey,
-    get_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
@@ -42,7 +41,10 @@ from lmcache.v1.distributed.storage_manager import PrefetchHandle
 from lmcache.v1.mp_coordinator.api import BlendNamespace
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.engine_context import finish_lookup_read
+from lmcache.v1.multiprocess.engine_context import (
+    finish_lookup_read,
+    layout_registry_key,
+)
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     _unique_token_coverage,
     covered_chunks,
@@ -168,12 +170,11 @@ class LookupMixin:
             RuntimeError: If the layout has no resolvable blend read set.
         """
         registry = self._ctx.layout_desc_registry
-        model_name, world_size = key.model_name, key.world_size
-        engine_id = get_engine_id(key.request_configs)
-        layouts = registry.find_group_layout_descs(model_name, world_size, engine_id)
+        layout_key = layout_registry_key(key)
+        layouts = registry.find_group_layout_descs(*layout_key)
         if not layouts:
             return None
-        attn_desc = registry.find_attn_desc(model_name, world_size, engine_id)
+        attn_desc = registry.find_attn_desc(*layout_key)
         read = _classify_cb_read_groups(
             attn_desc.num_object_groups, attn_desc.group_kinds
         )
@@ -221,7 +222,7 @@ class LookupMixin:
             layouts,
             attn_desc,
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size, get_engine_id(key.request_configs)
+                *layout_registry_key(key)
             ),
         )
         # "full" fetching rejects windowed rows.
@@ -398,8 +399,8 @@ class LookupMixin:
             or no full chunk (the poll then reports 0 coverage);
             ``no_gpu_context`` is True only for the former.
         """
-        rid = key.request_id
         model_name, world_size = key.model_name, key.world_size
+        rid = key.request_id
         self._event_bus.publish(
             Event(event_type=EventType.CB_PREFIX_LOOKUP_START, session_id=rid)
         )
@@ -451,7 +452,7 @@ class LookupMixin:
                 layouts,
                 attn_desc,
                 self._ctx.layout_desc_registry.find_shard_replication_desc(
-                    key.model_name, key.world_size, get_engine_id(key.request_configs)
+                    *layout_registry_key(key)
                 ),
             ),
             fetching_policy="prefix",

@@ -368,7 +368,6 @@ class TransferContext(ABC):
                 worker's own groups, which is wrong when a pipeline stage does
                 not hold the group with the largest block. Adapters that know
                 the chunk size should pass it.
-            engine_id: Optional layout routing ID shared by the engine group.
 
         Raises:
             TimeoutError: If server registration does not complete before
@@ -413,7 +412,6 @@ class TransferContext(ABC):
             mq_timeout: Timeout in seconds for synchronous request wait.
             layout_hints: Optional inference-engine-provided layout hints.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
-            engine_id: Optional layout routing ID shared with KV registration.
 
         Raises:
             NotImplementedError: If the concrete transport does not support the
@@ -627,7 +625,6 @@ class LMCacheDrivenTransferContext(TransferContext):
             engine_type: Serving engine that produced the caches.
             lmcache_chunk_tokens: Effective logical tokens per LMCache chunk,
                 or ``None`` to use the server default.
-            engine_id: Optional layout routing ID shared with the scheduler.
 
         Raises:
             RuntimeError: If event IPC is unsupported for the KV-cache device,

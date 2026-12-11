@@ -36,19 +36,7 @@ def connect(
         ValueError: If ``kind`` is not a supported cache kind.
     """
     if kind == LMCacheSDKCacheKind.KV:
-        return kvcache.connect(
-            url=url,
-            http_url=http_url,
-            model_name=model_name,
-            timeout=timeout,
-            engine_id=engine_id,
-        )
+        return kvcache.connect(url, http_url, model_name, timeout, engine_id=engine_id)
     if kind == LMCacheSDKCacheKind.QUERY:
-        return qcache.connect(
-            url=url,
-            http_url=http_url,
-            model_name=model_name,
-            timeout=timeout,
-            engine_id=engine_id,
-        )
+        return qcache.connect(url, http_url, model_name, timeout, engine_id=engine_id)
     raise ValueError(f"unsupported cache kind: {kind}")

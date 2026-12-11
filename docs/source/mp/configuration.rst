@@ -975,6 +975,15 @@ logging, tracing).
      - ``10.0``
      - Seconds between extra-logging emissions.
 
+Engine layout routing
+---------------------
+
+A replica-specific ``engine_id`` shared by workers and scheduler selects the
+layout. Cache identity is independent. Requests without an ID use the model
+name and world size. Management prefetch can also use a single scoped layout
+when no legacy registration exists. Pass ``engine_id`` to SDK ``connect()`` or
+management prefetch to select a replica explicitly.
+
 vLLM Client Configuration
 --------------------------
 
@@ -1109,26 +1118,6 @@ A revision vLLM cannot resolve (local model path, ModelScope, offline Hub
 lookup) is sent literally; pinning a commit hash keeps the identity stable
 across restarts. Engines that do not pass ``--revision`` add no tag and keep
 their existing cache namespace.
-
-vLLM layout registration
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-The vLLM MP connector sends the effective vLLM KV transfer ``engine_id`` in
-worker registrations and scheduler lookups. Each ID selects that replica's
-registered KV layout, including its chunk size and attention groups. Keep IDs
-distinct for vLLM replicas sharing an MP server. vLLM generates an ID by
-default, and the ID only selects a layout. Object keys still follow their
-existing matching tags, including revision and KV dtype.
-
-Clients which omit the ID use the existing model-name and world-size layout
-registration. A request carrying an ID requires a matching registration.
-Upgrade the vLLM connector and MP server together to enable the scoped path.
-Management prefetch without an ID uses the legacy layout when available,
-or the only scoped layout when exactly one is registered. Pass the registered
-``engine_id`` in the request body to select among multiple scoped layouts.
-For SDK KV or query transfers, pass ``engine_id`` to ``connect()`` when
-multiple engine layouts match the model. The SDK uses that engine's layout and
-Q ring.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

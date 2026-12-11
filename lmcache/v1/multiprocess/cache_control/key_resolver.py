@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 # First Party
-from lmcache.v1.common.custom_types import ENGINE_ID_CONFIG, IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, with_engine_id
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
@@ -93,7 +93,6 @@ def lookup_ipc_key(
         world_size: Tensor-parallel world size selecting the per-rank fan-out.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
-        engine_id: Optional layout routing ID carried as non-matching metadata.
 
     Returns:
         The IPC key.
@@ -108,9 +107,6 @@ def lookup_ipc_key(
         cache_salt=cache_salt,
         tags=tags or {},
     ).tags
-    configs = {f"lmcache.tag.{name}": value for name, value in matching_tags.items()}
-    if engine_id is not None:
-        configs[ENGINE_ID_CONFIG] = engine_id
     return IPCCacheServerKey.from_token_ids(
         model_name=model_name,
         world_size=world_size,
@@ -118,7 +114,10 @@ def lookup_ipc_key(
         token_ids=[],
         request_id="",
         cache_salt=cache_salt,
-        request_configs=configs,
+        request_configs=with_engine_id(
+            {f"lmcache.tag.{name}": value for name, value in matching_tags.items()},
+            engine_id,
+        ),
     )
 
 
@@ -142,7 +141,6 @@ def resolve_chunk_object_keys(
         world_size: Tensor-parallel world size selecting the per-rank fan-out.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
-        engine_id: Optional layout routing ID carried as non-matching metadata.
 
     Returns:
         ``(obj_keys, chunk_count)``: one key per (distinct chunk, rank), and
@@ -171,7 +169,6 @@ class NamedChunks:
         world_size: World size packed in the keys' ``kv_rank``.
         cache_salt: Per-tenant isolation salt.
         tags: Matching tags supplied when the content was stored.
-        engine_id: Optional layout routing ID carried as non-matching metadata.
         chunk_hashes: The distinct chunk hashes, in first-named order.
     """
 

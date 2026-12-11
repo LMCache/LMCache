@@ -398,6 +398,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 "world_size": entry.world_size,
                 "q_ring_layout": ctx.report_status(),
                 "engine_id": entry.engine_id,
+                "chunk_size": entry.chunk_size,
             }
 
         return {
@@ -439,16 +440,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 {
                     "model_name": model_name,
                     "world_size": world_size,
-                    **(
-                        {
-                            "engine_id": engine_id,
-                            "chunk_size": registry.get_chunk_size(
-                                model_name, world_size, engine_id
-                            ),
-                        }
-                        if engine_id is not None
-                        else {}
-                    ),
+                    "engine_id": engine_id,
                     "object_groups": [
                         {
                             "object_group_idx": group_id,
@@ -503,7 +495,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 (already decoded by the request transport).
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
-            engine_id: Layout routing ID shared by the Q and KV registrations.
 
         Raises:
             ValueError: If the chunk size is invalid, conflicts with an

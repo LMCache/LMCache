@@ -27,21 +27,18 @@ Key Types:
 
 
 ENGINE_ID_CONFIG = "lmcache.routing.engine_id"
-"""Request metadata selecting the engine's layout registration."""
+
+
+def with_engine_id(
+    configs: dict[str, object] | None, engine_id: str | None
+) -> dict[str, object] | None:
+    if engine_id is None:
+        return configs
+    return {**(configs or {}), ENGINE_ID_CONFIG: engine_id}
 
 
 def get_engine_id(configs: Mapping[str, object] | None) -> str | None:
-    """Read the layout routing ID from request or object metadata.
-
-    Args:
-        configs: Metadata carrying the optional engine ID.
-
-    Returns:
-        An engine ID or None for the legacy model/world registration.
-
-    Raises:
-        ValueError: If a supplied engine ID is empty or is not a string.
-    """
+    """Read the optional engine routing ID from metadata."""
     engine_id = (configs or {}).get(ENGINE_ID_CONFIG)
     if engine_id is not None and (not isinstance(engine_id, str) or not engine_id):
         raise ValueError(f"{ENGINE_ID_CONFIG} must be a non-empty string")
@@ -382,7 +379,6 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
         worker_set_id: Optional opaque lifecycle identity shared by workers.
-        engine_id: Optional layout routing identity shared with the scheduler.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then

@@ -26,12 +26,14 @@ from lmcache import device_ops, torch_dev
 from lmcache.v1.common.custom_types import (
     CBMatchResult,
     IPCCacheServerKey,
-    get_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.engine_context import finish_lookup_read
+from lmcache.v1.multiprocess.engine_context import (
+    finish_lookup_read,
+    layout_registry_key,
+)
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _cb_chunk_major_object_keys,
@@ -800,7 +802,7 @@ class RetrieveMixin:
             [r.hash for r in cb_match_result],
             read_groups.blend_gids,
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size, get_engine_id(key.request_configs)
+                *layout_registry_key(key)
             ),
         )
 

@@ -325,7 +325,6 @@ class ContextEntry:
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
-        engine_id: Layout routing identity shared with the scheduler.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
 
@@ -698,6 +697,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
                 "engine_id": entry.engine_id,
+                "chunk_size": entry.chunk_size,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }
@@ -756,7 +756,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
-            engine_id: Optional opaque layout routing ID.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -843,8 +842,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         f"Instance {instance_id} is already registered with "
                         f"model={existing.model_name!r}, "
                         f"world_size={existing.world_size}, "
-                        f"chunk_size={existing.chunk_size}, "
-                        f"engine_id={existing.engine_id!r}"
+                        f"chunk_size={existing.chunk_size}"
                     )
                 if existing.shard_geometry != shard_geometry:
                     raise InvalidRequestError(

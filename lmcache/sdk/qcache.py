@@ -30,7 +30,6 @@ def connect(
         http_url: The HTTP URL of the LMCache server.
         model_name: The original model name.
         timeout: The timeout for the connection.
-        engine_id: Select a registered engine group and its Q ring.
 
     Returns:
         An LMCacheSDKContext instance for Q cache.

@@ -146,21 +146,15 @@ class RingMapping:
         model_name: str,
         world_size: int,
         timeout: float,
+        *,
+        instance_ids: set[int] | None = None,
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
-        self._instance_ids: frozenset[int] | None = None
-
-    def restrict_instances(self, instance_ids: set[int]) -> None:
-        """Limit ring selection to the registered instances in one engine group.
-
-        Args:
-            instance_ids: IDs obtained from the server before connecting.
-        """
-        self._instance_ids = frozenset(instance_ids)
+        self._instance_ids = instance_ids
 
     @property
     def req_client(self) -> RequestClient:

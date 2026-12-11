@@ -37,7 +37,6 @@ from lmcache.v1.client.worker_transfer import (
     create_transfer_context,
 )
 from lmcache.v1.common.custom_types import (
-    ENGINE_ID_CONFIG,
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
@@ -47,6 +46,7 @@ from lmcache.v1.common.custom_types import (
     KVEventRecord,
     RequestSnapshot,
     RequestSnapshotEntry,
+    with_engine_id,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
@@ -625,7 +625,6 @@ class LMCacheMPSchedulerAdapter:
             server_urls: LMCache multiprocess request server URLs.
             context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys
-            engine_id: Optional vLLM engine ID for scheduler layout routing.
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
                 The parallel strategy, which includes `kv_world_size`,
@@ -1301,11 +1300,7 @@ class LMCacheMPSchedulerAdapter:
         """
         # NOTE: for the scheduler adapter, we don't have a worker id,
         # so we set it to None in the key.
-        if self.engine_id is not None:
-            request_configs = {
-                **(request_configs or {}),
-                ENGINE_ID_CONFIG: self.engine_id,
-            }
+        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,
@@ -1371,7 +1366,6 @@ class LMCacheMPWorkerAdapter:
             server_url: LMCache multiprocess request server URL.
             context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys.
-            engine_id: Optional vLLM engine ID shared with the scheduler.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
             parallel_strategy: Current ``ParallelStrategy`` metadata, or the
@@ -2738,11 +2732,7 @@ class LMCacheMPWorkerAdapter:
         Returns:
             IPCCacheServerKey: The constructed key.
         """
-        if self.engine_id is not None:
-            request_configs = {
-                **(request_configs or {}),
-                ENGINE_ID_CONFIG: self.engine_id,
-            }
+        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,

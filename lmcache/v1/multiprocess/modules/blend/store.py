@@ -20,11 +20,12 @@ if TYPE_CHECKING:
     )
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey, get_engine_id
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.engine_context import layout_registry_key
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _classify_cb_read_groups,
     _per_rank_read_groups,
@@ -108,9 +109,7 @@ class StoreMixin:
                         attn_desc.num_object_groups, attn_desc.group_kinds
                     ).blend_gids,
                     self._ctx.layout_desc_registry.find_shard_replication_desc(
-                        key.model_name,
-                        key.world_size,
-                        get_engine_id(key.request_configs),
+                        *layout_registry_key(key)
                     ),
                 )
         except Exception:
