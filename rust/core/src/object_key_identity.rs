@@ -168,8 +168,14 @@ impl ObjectKeyContext {
                     insert_tag(name, value)?;
                 }
             } else {
+                let invalid_pair = || PyValueError::new_err("tag items must contain exactly two elements");
                 for item in tags.items()? {
-                    let (name, value) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+                    let mut pair = item.try_iter()?;
+                    let name = pair.next().transpose()?.ok_or_else(invalid_pair)?;
+                    let value = pair.next().transpose()?.ok_or_else(invalid_pair)?;
+                    if pair.next().transpose()?.is_some() {
+                        return Err(invalid_pair());
+                    }
                     insert_tag(name, value)?;
                 }
             }

@@ -3,6 +3,7 @@
 """Compare native key batches with the current IPC-to-storage expansion."""
 
 # Standard
+from collections import UserDict
 from typing import Any
 import ctypes
 
@@ -66,6 +67,19 @@ def test_native_keys_respect_dict_subclass_items() -> None:
             return {"region": "west"}.items()
 
     tags = RegionTags(region="east")
+    identity = native.ObjectKeyIdentity(b"chunk", 0, "model", tags=tags)
+    batch = native.ObjectKeyBatch([b"chunk"], [0], "model", tags=tags)
+
+    assert identity.tags == {"region": "west"}
+    assert batch[0].tags == {"region": "west"}
+
+
+def test_native_keys_accept_mapping_items_as_lists() -> None:
+    class ListPairTags(UserDict[str, str]):
+        def items(self) -> Any:
+            return [["region", "west"]]
+
+    tags = ListPairTags(region="west")
     identity = native.ObjectKeyIdentity(b"chunk", 0, "model", tags=tags)
     batch = native.ObjectKeyBatch([b"chunk"], [0], "model", tags=tags)
 
