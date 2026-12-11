@@ -17,6 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
+    ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
@@ -41,7 +42,7 @@ from lmcache.v1.multiprocess.kv_load_policy import (
     create_kv_load_policy,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
-from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.multiprocess.session import LookupLayout, Session
 
 logger = init_logger(__name__)
 
@@ -181,12 +182,11 @@ def resolve_prefetched_obj_keys(
     hit_chunks: int,
     locked_gids: tuple,
     token_hasher: TokenHasher,
+    lookup_layout: LookupLayout | None = None,
 ) -> list[ObjectKey]:
     """Resolve the subset of a request range that lookup actually locked.
 
     ``key.worker_id=None`` resolves every KV rank for scheduler-owned cleanup.
-    The per-group windows and shard replication come from the registration for
-    ``(key.model_name, key.world_size)``.
 
     Args:
         ctx: The server context holding the registered layouts.
@@ -206,13 +206,13 @@ def resolve_prefetched_obj_keys(
 
     start_chunk = key.start // chunk_size
     end_chunk = start_chunk + len(chunk_hashes)
-    group_windows = registry.find_attn_desc(*layout_registry_key(key)).num_chunks_in_sw
-    shard_replication_desc = registry.find_shard_replication_desc(
-        *layout_registry_key(key)
+    attn_desc, shard_replication_desc = lookup_layout or (
+        registry.find_attn_desc(*layout_registry_key(key)),
+        registry.find_shard_replication_desc(*layout_registry_key(key)),
     )
 
     obj_keys: list[ObjectKey] = []
-    for group_idx, window in enumerate(group_windows):
+    for group_idx, window in enumerate(attn_desc.num_chunks_in_sw):
         if locked_gids and group_idx not in locked_gids:
             continue
         if hit_chunks < 0:
@@ -272,6 +272,7 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    shard_replication_desc: ShardReplicationDesc | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -460,7 +461,7 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key)
+        session.begin_lookup(key, (attn_desc, shard_replication_desc))
 
         group_layout_descs = registry.find_group_layout_descs(*layout_key)
         if not group_layout_descs:
@@ -602,6 +603,7 @@ class LookupModule(DiscoverableModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                shard_replication_desc=shard_replication_desc,
             )
         )
 
@@ -716,12 +718,13 @@ class LookupModule(DiscoverableModule):
         if key.start >= key.end and not extra_ranges:
             return
 
-        check_chunk_hash_key(self._ctx, key)
-        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            *layout_registry_key(key)
-        )
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is None or session.lookup_layout is None:
+            return
+        lookup_layout = session.lookup_layout
+        token_hasher = session.hasher
         chunk_size = token_hasher.chunk_size
-        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
+        check_chunk_hash_key(self._ctx, key, chunk_size)
         if session.prefetch_hit_chunks < 0:
             # The lookup result has not reached the session yet (no
             # QUERY/WAIT_PREFETCH_STATUS consumed it). Hand it over now so
@@ -766,6 +769,7 @@ class LookupModule(DiscoverableModule):
                     hit_chunks,
                     session.prefetch_locked_gids,
                     token_hasher,
+                    lookup_layout,
                 )
             )
         for range_start, range_end in extra_ranges:
@@ -781,6 +785,7 @@ class LookupModule(DiscoverableModule):
                     range_end // chunk_size,
                     session.prefetch_locked_gids,
                     token_hasher,
+                    lookup_layout,
                 )
             )
         # A key ending at the unfull chunk the lookup locked releases it too.
@@ -793,6 +798,7 @@ class LookupModule(DiscoverableModule):
                     token_hasher, key, key.end // chunk_size, [key.end]
                 ),
                 chunk_size,
+                lookup_layout,
             )
             locked_keys = session.get_prefetch_owners()
             if all(obj_key in locked_keys for obj_key in unfull_obj_keys):
@@ -801,7 +807,11 @@ class LookupModule(DiscoverableModule):
             return
 
         finish_lookup_read(
-            self._ctx, key, obj_keys, self._ctx.get_read_owners(key.request_id)
+            self._ctx,
+            key,
+            obj_keys,
+            self._ctx.get_read_owners(key.request_id),
+            lookup_layout[1],
         )
 
     @request_handler(HandlerType.BLOCKING)
@@ -835,7 +845,9 @@ class LookupModule(DiscoverableModule):
             return
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
-        obj_keys = self._all_object_keys(session.lookup_ipc_key, chunk_hashes)
+        obj_keys = self._all_object_keys(
+            session.lookup_ipc_key, chunk_hashes, lookup_layout=session.lookup_layout
+        )
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read_prefetched, when we touch all keys,
@@ -851,12 +863,11 @@ class LookupModule(DiscoverableModule):
         key: IPCCacheServerKey,
         chunk_hashes: list[bytes],
         chunk_size: int | None = None,
+        lookup_layout: LookupLayout | None = None,
     ) -> list[ObjectKey]:
         """Resolve every object key of a request across all object groups.
 
-        The object-group count and shard replication are read from the layout
-        registry for ``key``'s ``(model_name, world_size)``. The order of the
-        returned keys is unspecified.
+        The order of the returned keys is unspecified.
 
         Args:
             key: The IPC key (model/world/worker, salt).
@@ -868,9 +879,9 @@ class LookupModule(DiscoverableModule):
             The object keys of all groups and kv ranks for ``chunk_hashes``.
         """
         registry = self._ctx.layout_desc_registry
-        attn_desc = registry.find_attn_desc(*layout_registry_key(key))
-        shard_replication_desc = registry.find_shard_replication_desc(
-            *layout_registry_key(key)
+        attn_desc, shard_replication_desc = lookup_layout or (
+            registry.find_attn_desc(*layout_registry_key(key)),
+            registry.find_shard_replication_desc(*layout_registry_key(key)),
         )
         per_group = ipc_key_to_object_keys(
             key,
@@ -999,8 +1010,9 @@ class LookupModule(DiscoverableModule):
                 found_count,
                 job.attn_desc,
                 job.token_hasher,
+                session.lookup_layout[1],
             )
-            if job.unfull_chunk_lookup_key is not None
+            if job.unfull_chunk_lookup_key is not None and session.lookup_layout
             else (0, 0, {})
         )
         session.record_prefetch_result(
@@ -1065,6 +1077,7 @@ class LookupModule(DiscoverableModule):
         hit_chunks: int,
         attn_desc: AttnWindowDesc,
         token_hasher: TokenHasher,
+        shard_replication_desc: ShardReplicationDesc,
     ) -> tuple[int, int, dict[ObjectKey, int]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
@@ -1126,11 +1139,6 @@ class LookupModule(DiscoverableModule):
         if not group_layout_descs:
             return 0, 0, {}
         object_group_ids = list(range(attn_desc.num_object_groups))
-        shard_replication_desc = (
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                *layout_registry_key(key)
-            )
-        )
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
             token_hasher,
             key,
@@ -1173,10 +1181,6 @@ class LookupModule(DiscoverableModule):
 
         A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
         releases it, and releasing here too could strip another reader's lock.
-
-        Raises:
-            ValueError: If locks are handed back but the session has no
-                lookup key to release them with.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.pop(session.request_id, None)
@@ -1185,10 +1189,14 @@ class LookupModule(DiscoverableModule):
         l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
         if not l1_owners:
             return
-        if session.lookup_ipc_key is None:
-            raise ValueError(f"Session {session.request_id} has no lookup key")
+        if job.unfull_chunk_lookup_key is None:
+            raise ValueError(f"Prefetch job for {session.request_id} has no lookup key")
         finish_lookup_read(
-            self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
+            self._ctx,
+            job.unfull_chunk_lookup_key,
+            list(l1_owners),
+            l1_owners,
+            job.shard_replication_desc,
         )
 
     def _active_prefetch_count(self) -> int:

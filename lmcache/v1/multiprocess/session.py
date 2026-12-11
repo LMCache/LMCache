@@ -12,6 +12,7 @@ import threading
 import time
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
@@ -23,9 +24,11 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, ShardReplicationDesc
 
 logger = init_logger(__name__)
+
+LookupLayout = tuple[AttnWindowDesc, ShardReplicationDesc]
 
 
 @dataclass
@@ -51,6 +54,7 @@ class Session:
     client_hashed_tokens: int = 0
     created_at: float = field(default_factory=time.time)
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
+    lookup_layout: LookupLayout | None = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
@@ -226,10 +230,11 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey) -> None:
+    def begin_lookup(self, key: IPCCacheServerKey, layout: LookupLayout) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
             self.lookup_ipc_key = key
+            self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()

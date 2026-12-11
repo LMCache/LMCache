@@ -356,6 +356,7 @@ def test_end_session_refreshes_both_tiers():
     ctx = _lookup_ctx(4)
     session = MagicMock()
     session.lookup_ipc_key = _make_key(4)
+    session.lookup_layout = None
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
 

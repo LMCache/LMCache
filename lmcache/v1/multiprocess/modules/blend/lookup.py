@@ -440,6 +440,9 @@ class LookupMixin:
                 )
             )
 
+        shard_desc = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            *engine_context.layout_registry_key(key)
+        )
         # PREFIX leg reads attention + recurrent, never aux: one key row per
         # (read group, kv rank), each with its own attention window.
         spec = PrefetchTaskSpec(
@@ -449,16 +452,14 @@ class LookupMixin:
                 list(read.prefix_gids),
                 layouts,
                 attn_desc,
-                self._ctx.layout_desc_registry.find_shard_replication_desc(
-                    *engine_context.layout_registry_key(key)
-                ),
+                shard_desc,
             ),
             fetching_policy="prefix",
         )
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
         session.update_from_key(key)
-        session.begin_lookup(key)
+        session.begin_lookup(key, (attn_desc, shard_desc))
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
             external_request_id=rid,

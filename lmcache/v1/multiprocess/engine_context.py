@@ -61,7 +61,9 @@ def layout_registry_key(key: IPCCacheServerKey) -> tuple[str, int, str | None]:
     return key.model_name, key.world_size, get_engine_id(key.request_configs)
 
 
-def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
+def check_chunk_hash_key(
+    ctx: "MPCacheServerContext", key: IPCCacheServerKey, chunk_size: int | None = None
+) -> None:
     """Reject a chunk-hash key the server cannot use.
 
     KV-event and coordinator reporting bind every stored chunk to its token
@@ -90,6 +92,9 @@ def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) ->
             "without --coordinator-event-reporting or --trace-level events, "
             "or turn off client chunk hashes"
         )
+    if chunk_size is not None:
+        key.check_chunk_hash_count(chunk_size)
+        return
     registry = ctx.layout_desc_registry
     layout_key = layout_registry_key(key)
     if registry.find(*layout_key) is not None:
@@ -101,6 +106,7 @@ def finish_lookup_read(
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
     l1_owners: dict[ObjectKey, int] | None = None,
+    desc: ShardReplicationDesc | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
     count its prefetch reserved (:meth:`ShardReplicationDesc.num_kv_readers`).
@@ -111,7 +117,7 @@ def finish_lookup_read(
         obj_keys: The object keys to release.
         l1_owners: The L1 manager that holds each key, when known.
     """
-    desc = ctx.layout_desc_registry.find_shard_replication_desc(
+    desc = desc or ctx.layout_desc_registry.find_shard_replication_desc(
         *layout_registry_key(key)
     )
     by_read_locks: dict[int, list[ObjectKey]] = {}
