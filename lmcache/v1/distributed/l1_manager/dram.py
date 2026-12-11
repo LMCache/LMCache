@@ -48,6 +48,10 @@ class DramL1Manager(BaseL1Manager, L1PrefetchProbe):
 
         Returns:
             Input positions whose objects were found and read-locked.
+
+        Note:
+            As in ``reserve_read()``, only resident objects are readable.
+            A staged write becomes visible when it is admitted.
         """
         count = validate_read_locks(read_locks)
         positions: list[int] = []

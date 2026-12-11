@@ -313,6 +313,23 @@ def test_prefetch_batches_preserve_positions_and_row_lock_counts(
         controller.stop()
 
 
+def test_prefetch_probe_only_hits_admitted_writes(l1: L1ManagerInterface) -> None:
+    assert isinstance(l1, L1PrefetchProbe)
+    obj_key = key(1)
+    error, obj = l1.reserve_write([obj_key], [False], LAYOUT, tag="writer")[obj_key]
+    assert error is L1Error.SUCCESS and obj is not None and obj.tensor is not None
+
+    assert l1.reserve_prefetch_hits([obj_key], read_locks=1) == []
+    assert l1.get_prefetch_locked_bytes() == 0
+
+    obj.tensor.fill_(7.0)
+    assert l1.finish_write([obj_key], tag="writer") == {obj_key: L1Error.SUCCESS}
+    assert l1.reserve_prefetch_hits([obj_key], read_locks=1) == [0]
+    assert l1.unsafe_read([obj_key]) == {obj_key: (L1Error.SUCCESS, obj)}
+    assert l1.finish_read([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert l1.is_key_evictable(obj_key)
+
+
 def test_prefetch_probe_releases_locks_when_notification_fails(
     l1: L1ManagerInterface,
 ) -> None:
