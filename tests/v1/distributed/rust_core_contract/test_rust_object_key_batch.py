@@ -3,6 +3,7 @@
 """Compare native key batches with the current IPC-to-storage expansion."""
 
 # Standard
+from typing import Any
 import ctypes
 
 # Third Party
@@ -57,6 +58,19 @@ def test_batch_matches_ipc_expansion(worker_id: int | None) -> None:
             assert actual.object_group_id == identity.object_group_id
             assert actual.cache_salt == identity.cache_salt
             assert actual.tags == identity.tags
+
+
+def test_native_keys_respect_dict_subclass_items() -> None:
+    class RegionTags(dict[str, str]):
+        def items(self) -> Any:
+            return {"region": "west"}.items()
+
+    tags = RegionTags(region="east")
+    identity = native.ObjectKeyIdentity(b"chunk", 0, "model", tags=tags)
+    batch = native.ObjectKeyBatch([b"chunk"], [0], "model", tags=tags)
+
+    assert identity.tags == {"region": "west"}
+    assert batch[0].tags == {"region": "west"}
 
 
 def test_batch_indexing_and_slices_keep_sequence_order() -> None:
