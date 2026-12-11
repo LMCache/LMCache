@@ -280,7 +280,8 @@ mod tests {
     #[test]
     fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
         use crate::object_key_batch::ObjectKeyBatch;
-        use std::hash::{BuildHasher, RandomState};
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
 
         let context = || {
             Arc::new(ObjectKeyContext {
