@@ -100,7 +100,7 @@ class FakeServer:
         self.alloc_on_call = False
         self.fail = False
 
-    def info(self) -> QRingInfo:
+    def info(self, engine_id: str | None = None) -> QRingInfo:
         return QRingInfo(
             instance_id=self.instance_id,
             worker_id=0,
@@ -110,6 +110,7 @@ class FakeServer:
             ],
             used_blocks=list(self.used),
             num_alloc=self.num_alloc,
+            engine_id=engine_id,
         )
 
     def get_q_ring(self, model_name: str, world_size: int):
@@ -369,6 +370,7 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
+    ctx._engine_id = ctx._registration = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
@@ -406,6 +408,55 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     assert isinstance(wrapper, RingSDKTransferWrapper)
     assert wrapper._writable
     assert wrapper._layout == _kv_layout()
+
+
+def test_sdk_keeps_legacy_group_after_worker_restart(monkeypatch):
+    # First Party
+    from lmcache.sdk import LMCacheSDKCacheKind, connect, context
+
+    bare = _connect()
+    legacy, layout = bare._req_client, bare._object_layouts[0]
+    kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
+    meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
+    entries = {"scoped": dict(meta, engine_id="r"), str(legacy.instance_id): meta}
+    status = dict(
+        cache_context_meta=entries,
+        object_layouts=[dict(layout, engine_id="r"), layout],
+    )
+    rings = [FakeServer().info("r"), legacy.info()]
+    client = SimpleNamespace(get_q_ring=lambda *_: _done(rings))
+    monkeypatch.setattr(context.RequestClientFactory, "create", lambda _: client)
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: status)
+    status["mp"] = {"chunk_size": CHUNK}
+    monkeypatch.setattr(context.requests, "get", lambda *args, **kw: response)
+    ctx = connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
+    assert ctx.transfer_ctx._layout == legacy.layout
+    mapping = ctx._transfer_ctx._ring
+    assert mapping.get_ring().instance_id == legacy.instance_id
+    replacement = FakeServer().info()
+    rings[-1] = replacement
+    grown = dict(meta["kv_cache_layout"], num_blocks=32)
+    entries[str(replacement.instance_id)] = dict(meta, kv_cache_layout=grown)
+    mapping.connect()
+    assert mapping.ring.info.instance_id == replacement.instance_id
+    rings[-1] = FakeServer().info()
+    entries[str(rings[-1].instance_id)] = meta
+    changed = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
+    status["object_layouts"][-1] = dict(layout, object_groups=[changed])
+    with pytest.raises(RingStateError, match="reconnect"):
+        mapping.connect()
+    assert mapping.ring.info.instance_id == replacement.instance_id
+
+    # Omitted ID cannot pick arbitrarily between two scoped replicas.
+    entries.clear()
+    entries.update(
+        {
+            "a": dict(meta, engine_id="a", world_size=1),
+            "b": dict(meta, engine_id="b", world_size=2),
+        }
+    )
+    with pytest.raises(context.LMCacheSDKError, match="specify engine_id"):
+        connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
 
 
 @pytest.mark.parametrize(

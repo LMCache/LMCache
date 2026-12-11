@@ -31,3 +31,4 @@ class QRingInfo(msgspec.Struct):
     q_caches: list[DeviceIPCWrapper]
     used_blocks: list[int]
     num_alloc: int
+    engine_id: str | None = None

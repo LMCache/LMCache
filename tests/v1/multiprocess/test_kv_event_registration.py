@@ -328,7 +328,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
-    qstore_payload = (*payload[:7], None)
+    qstore_payload = (*payload[:7], None, None)
     assert (
         qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()

@@ -14,6 +14,8 @@ def connect(
     http_url: str,
     model_name: str,
     timeout: float = 60.0,
+    *,
+    engine_id: str | None = None,
 ) -> context.LMCacheSDKContext:
     """Connect to the LMCache server and return a context for the given kind.
     Calls ``kvcache.connect`` or ``qcache.connect`` based on ``kind``.
@@ -33,11 +35,7 @@ def connect(
         ValueError: If ``kind`` is not a supported cache kind.
     """
     if kind == LMCacheSDKCacheKind.KV:
-        return kvcache.connect(
-            url=url, http_url=http_url, model_name=model_name, timeout=timeout
-        )
+        return kvcache.connect(url, http_url, model_name, timeout, engine_id=engine_id)
     if kind == LMCacheSDKCacheKind.QUERY:
-        return qcache.connect(
-            url=url, http_url=http_url, model_name=model_name, timeout=timeout
-        )
+        return qcache.connect(url, http_url, model_name, timeout, engine_id=engine_id)
     raise ValueError(f"unsupported cache kind: {kind}")

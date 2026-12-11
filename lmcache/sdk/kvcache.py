@@ -18,6 +18,8 @@ def connect(
     http_url: str,
     model_name: str,
     timeout: float = 60.0,
+    *,
+    engine_id: str | None = None,
 ) -> "LMCacheSDKContext":
     """Create and initialize the LMCache SDK context.
 
@@ -37,6 +39,7 @@ def connect(
         model_name=model_name,
         kind=LMCacheSDKCacheKind.KV,
         timeout=timeout,
+        engine_id=engine_id,
     )
     ctx.register_caches()
     return ctx

@@ -15,6 +15,7 @@ no ring blocks.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 import dataclasses
 import threading
 import time
@@ -146,12 +147,17 @@ class RingMapping:
         model_name: str,
         world_size: int,
         timeout: float,
+        *,
+        engine_id: str | None = None,
+        validate_layout: Callable[[QRingInfo], None] | None = None,
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
+        self._engine_id = engine_id
+        self._validate_layout = validate_layout
 
     @property
     def req_client(self) -> RequestClient:
@@ -213,6 +219,7 @@ class RingMapping:
         rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
             timeout=self._timeout
         )
+        rings = [ring for ring in rings if ring.engine_id == self._engine_id]
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "
@@ -223,6 +230,8 @@ class RingMapping:
             for info in rings:
                 if info.instance_id == current.info.instance_id:
                     return info
+        if self._validate_layout is not None:
+            self._validate_layout(rings[0])
         return rings[0]
 
     def map_ring(self, info: QRingInfo) -> None:

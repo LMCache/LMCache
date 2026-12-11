@@ -70,6 +70,10 @@ model name is suffixed `##query`):
 4. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
    handles (`RingMapping`).
 
+An explicit `engine_id` selects one registration group for both layout and Q ring.
+Without it, the SDK prefers legacy and only falls back to a single scoped group.
+A replacement ring must belong to the original group and have the same transfer layout.
+
 ## Flows
 
 **retrieve**:
