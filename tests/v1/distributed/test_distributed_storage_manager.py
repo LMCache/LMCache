@@ -653,9 +653,12 @@ def test_rows_declare_their_own_reader_count(
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
 
-    @pytest.mark.parametrize("prefer_backed", [False, True])
+    @pytest.mark.parametrize(
+        ("prefer_backed", "withdraw"),
+        [(False, None), (True, None), (True, "delete"), (True, "detach")],
+    )
     def test_fs_native_backing_changes_l1_victim(
-        self, tmp_path, basic_l1_config, basic_layout, prefer_backed
+        self, tmp_path, basic_l1_config, basic_layout, prefer_backed, withdraw
     ):
         """A real store completion changes the selected L1 eviction victim."""
         config = StorageManagerConfig(
@@ -694,10 +697,19 @@ class TestStorageManagerL2Prefetch:
 
             expected = backed if prefer_backed else pending
             assert wait_for_condition(lambda: selected() == [expected], timeout=10.0)
+            if withdraw == "delete":
+                sm.l2_adapters()[0][1].delete([backed])
+                assert not any(p.is_file() for p in tmp_path.rglob("*"))
+                expected = pending
+                assert wait_for_condition(lambda: selected() == [pending], timeout=10.0)
+            elif withdraw == "detach":
+                sm.delete_l2_adapter(0)
+                expected = pending
+                assert wait_for_condition(lambda: selected() == [pending], timeout=10.0)
             action = policy.get_eviction_actions(0.5, manager.is_key_evictable)[0]
             controller.execute_eviction_action(action)
             assert not manager.is_key_evictable(expected)
-            assert manager.is_key_evictable(pending if prefer_backed else backed)
+            assert manager.is_key_evictable(backed if expected == pending else pending)
         finally:
             sm.close()
 

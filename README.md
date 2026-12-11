@@ -161,9 +161,10 @@ configuration with a single L1 manager and a single non-shared L2 adapter.
 The LRU eviction batch prefers entries with a confirmed L2 copy and then fills
 any remaining slots in LRU order. See the
 [L2-backed eviction design](docs/design/v1/distributed/storage_controllers/l2_backed_eviction.md).
-Filesystem integration coverage exercises storing and reloading objects and
-victim selection against an unbacked L1 object. Contention with an actual
-pending store and GPU throughput comparisons still need further validation.
+Filesystem integration coverage exercises storing and reloading objects,
+victim selection against an unbacked L1 object, and withdrawing that preference
+after L2 deletion or adapter removal. Contention with an actual pending store
+and GPU throughput comparisons still need further validation.
 
 ## License
 
