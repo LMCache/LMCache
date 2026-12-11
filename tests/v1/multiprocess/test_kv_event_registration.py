@@ -9,17 +9,27 @@ from unittest.mock import MagicMock
 # Third Party
 import msgspec
 import pytest
+import torch
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import EngineType, KVEventProfile
+from lmcache.v1.common.custom_types import (
+    ENGINE_ID_CONFIG,
+    EngineType,
+    IPCCacheServerKey,
+    KVEventProfile,
+)
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
+from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
+    GrpcAioMultiprocessServer,
+)
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
 from lmcache.v1.transport.grpc.method_registry import (
@@ -45,6 +55,7 @@ def _payload(
     instance: int = 1,
     profile: KVEventProfile | None = PROFILE,
     chunk_size: int | None = None,
+    engine_id: str | None = None,
 ) -> tuple[Any, ...]:
     return (
         instance,
@@ -57,6 +68,7 @@ def _payload(
         profile,
         chunk_size,
         None,
+        engine_id,
     )
 
 
@@ -308,6 +320,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         None,
         None,
         None,
+        None,
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
@@ -321,7 +334,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
-    qstore_payload = (*payload[:7], None)
+    qstore_payload = (*payload[:7], None, None)
     assert (
         qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()
@@ -334,3 +347,76 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
     assert codec.request_decoder(native) == _payload()
+
+
+def test_engine_registration_routes_lookup_prefetch_over_grpc(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker's registration selects the buffers planned for its scheduler."""
+    module, _ = registration
+    context = cast(MagicMock, module.context)
+    monkeypatch.setattr(
+        transfer,
+        "get_layout_desc",
+        lambda cache, chunk_size, object_group_id: MemoryLayoutDesc(
+            [torch.Size([chunk_size])], [torch.bfloat16]
+        ),
+    )
+    context.event_bus.has_subscribers.return_value = False
+    context.session_manager.destroy_listeners = []
+    lookup = LookupModule(context)
+    server = create_request_server(
+        [module, lookup],
+        MPServerConfig(
+            transport="grpc", host="127.0.0.1", port=0, grpc_server_mode="aio"
+        ),
+    )
+    assert isinstance(server, GrpcAioMultiprocessServer)
+    server.start()
+    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+
+    def lookup_from(engine_id: str | None, request_id: str) -> None:
+        configs = {ENGINE_ID_CONFIG: engine_id} if engine_id is not None else None
+        key = IPCCacheServerKey.from_token_ids(
+            "model",
+            2,
+            None,
+            list(range(512)),
+            end=512,
+            request_id=request_id,
+            request_configs=configs,
+        )
+        client.lookup(key, 2).result(timeout=5)
+
+    submitted = context.storage_manager.submit_prefetch_task
+    try:
+        for instance, engine_id, chunk_size in (
+            (1, None, 128),
+            (2, "a", 256),
+            (3, "b", 512),
+        ):
+            assert (
+                client.register_kv_cache(
+                    *_payload(instance, None, chunk_size, engine_id)
+                ).result(timeout=5)
+                is None
+            )
+            lookup_from(engine_id, f"lookup-{instance}")
+            group = submitted.call_args.args[0].key_groups[0]
+            assert group.layout_desc.shapes == [torch.Size([chunk_size])]
+            assert len(group.keys) == 512 // chunk_size
+            assert all(ENGINE_ID_CONFIG not in key.identity.tags for key in group.keys)
+
+        client.unregister_kv_cache(2).result(timeout=5)
+        submitted.reset_mock()
+        lookup_from("a", "unregistered-a")
+        submitted.assert_not_called()
+        lookup_from("b", "still-registered-b")
+        assert submitted.call_args.args[0].key_groups[0].layout_desc.shapes == [
+            torch.Size([512])
+        ]
+    finally:
+        client.close()
+        server.close()
+        lookup.close()

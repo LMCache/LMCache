@@ -25,7 +25,7 @@ from lmcache.sdk.wrapper.ring_transfer import (
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import ENGINE_ID_CONFIG, IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -187,6 +187,8 @@ class LMCacheSDKContext:
         # the L1 object layouts the server stores them with.
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
+        self._q_context_meta: dict[str, Any] = {}
+        self._engine_id: str | None = None
         # L1 read-lock TTL in seconds, from /status (the server default if absent).
         self._read_ttl = 300
         try:
@@ -195,6 +197,7 @@ class LMCacheSDKContext:
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
             self._object_layouts = status.get("object_layouts", [])
+            self._q_context_meta = status.get("q_context_meta", {})
             l1s = status.get("storage_manager", {}).get("l1_managers", {})
             self._read_ttl = min(
                 (
@@ -312,15 +315,15 @@ class LMCacheSDKContext:
                 ring is registered.
         """
         is_kv = self._kind is LMCacheSDKCacheKind.KV
-        object_groups = next(
-            (
-                entry["object_groups"]
-                for entry in self._object_layouts
-                if entry.get("model_name") == self._model_name
-                and int(entry.get("world_size", 0)) == self._world_size
-            ),
-            None,
-        )
+        layouts = [
+            entry
+            for entry in self._object_layouts
+            if entry.get("model_name") == self._model_name
+            and int(entry.get("world_size", 0)) == self._world_size
+        ]
+        if len(layouts) > 1:
+            raise LMCacheSDKError(f"Multiple engine layouts match {self._model_name!r}")
+        object_groups = layouts[0]["object_groups"] if layouts else None
         if not object_groups:
             raise LMCacheSDKError(
                 "the server reports no object layout for "
@@ -410,18 +413,27 @@ class LMCacheSDKContext:
             tokens_per_block=tokens_per_block if recurrent else 0,
             kernel_block_size=kernel_block_size,
         )
-        ring = RingMapping(
-            self._req_client,
-            LMCacheSDKCacheKind.QUERY.server_model_name(
-                self._kind.base_model_name(self._model_name)
-            ),
-            self._world_size,
-            self._mq_timeout,
+        engine_id = layouts[0].get("engine_id")
+        query_model = LMCacheSDKCacheKind.QUERY.server_model_name(
+            self._kind.base_model_name(self._model_name)
         )
+        ring = RingMapping(
+            self._req_client, query_model, self._world_size, self._mq_timeout
+        )
+        if engine_id is not None:
+            ring.restrict_instances(
+                {
+                    int(instance_id)
+                    for instance_id, info in self._q_context_meta.items()
+                    if info.get("engine_id") == engine_id
+                    and info.get("model_name") == query_model
+                }
+            )
         try:
             ring.connect()
         except RingStateError as err:
             raise LMCacheSDKError(str(err)) from err
+        self._engine_id = engine_id
         self._transfer_ctx = RingSDKTransferWrapper(
             ring,
             layout,
@@ -907,6 +919,11 @@ class LMCacheSDKContext:
         Returns:
             IPCCacheServerKey: The constructed key.
         """
+        if self._engine_id is not None:
+            request_configs = {
+                **(request_configs or {}),
+                ENGINE_ID_CONFIG: self._engine_id,
+            }
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
             world_size=self._world_size,

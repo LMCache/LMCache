@@ -152,6 +152,15 @@ class RingMapping:
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
+        self._instance_ids: frozenset[int] | None = None
+
+    def restrict_instances(self, instance_ids: set[int]) -> None:
+        """Limit ring selection to the registered instances in one engine group.
+
+        Args:
+            instance_ids: IDs obtained from the server before connecting.
+        """
+        self._instance_ids = frozenset(instance_ids)
 
     @property
     def req_client(self) -> RequestClient:
@@ -213,6 +222,8 @@ class RingMapping:
         rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
             timeout=self._timeout
         )
+        if self._instance_ids is not None:
+            rings = [ring for ring in rings if ring.instance_id in self._instance_ids]
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "

@@ -14,7 +14,12 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
+from lmcache.v1.common.custom_types import (
+    EngineType,
+    IPCCacheServerKey,
+    KVEventProfile,
+    get_engine_id,
+)
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
@@ -320,6 +325,7 @@ class ContextEntry:
         event_profile: Native identity contract retained until unregister, reap
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
+        engine_id: Layout routing identity shared with the scheduler.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
 
@@ -332,6 +338,7 @@ class ContextEntry:
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
+    engine_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
@@ -663,7 +670,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -690,6 +697,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }
@@ -726,6 +734,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -747,6 +756,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
+            engine_id: Optional opaque layout routing ID.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -802,10 +812,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "worker_set_id cannot change for a registered instance"
                 )
             for registered_id, entry in self._cache_contexts.items():
-                same_context = (entry.model_name, entry.world_size) == (
-                    model_name,
-                    world_size,
-                )
+                same_context = (
+                    entry.model_name,
+                    entry.world_size,
+                    entry.engine_id,
+                ) == (model_name, world_size, engine_id)
                 if same_context and entry.event_profile != event_profile:
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "
@@ -826,12 +837,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {instance_id} is already registered with "
                         f"model={existing.model_name!r}, "
                         f"world_size={existing.world_size}, "
-                        f"chunk_size={existing.chunk_size}"
+                        f"chunk_size={existing.chunk_size}, "
+                        f"engine_id={existing.engine_id!r}"
                     )
                 if existing.shard_geometry != shard_geometry:
                     raise InvalidRequestError(
@@ -889,13 +902,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                engine_id=engine_id,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
@@ -908,6 +922,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_backend=event_backend,
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
+                engine_id=engine_id,
                 shard_geometry=shard_geometry,
             )
 
@@ -1053,6 +1068,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return b"", False, []
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1442,6 +1459,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return Deferred.completed((b"", False))
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size

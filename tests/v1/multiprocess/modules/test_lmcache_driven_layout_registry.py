@@ -450,3 +450,32 @@ def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
     assert registry.find("m", 4) is None
     registry.register("m", 4, layout, 256, "blake3", shard_replication_desc=replicated)
     assert registry.find_shard_replication_desc("m", 4) == replicated
+
+
+def test_engine_layouts_are_isolated_from_each_other_and_legacy() -> None:
+    """A scheduler gets its own replica's layout and chunk size."""
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    legacy = MemoryLayoutDesc([torch.Size([8])], [torch.float32])
+    first = MemoryLayoutDesc([torch.Size([16])], [torch.bfloat16])
+    second = MemoryLayoutDesc([torch.Size([32])], [torch.bfloat16])
+    registry.register("model", 2, legacy, 128, "blake3")
+    registry.register("model", 2, first, 256, "blake3", engine_id="engine-a")
+    registry.register("model", 2, second, 512, "blake3", engine_id="engine-b")
+
+    assert registry.find("model", 2) == legacy
+    assert registry.find("model", 2, "engine-a") == first
+    assert registry.find("model", 2, "engine-b") == second
+    assert registry.get_token_hasher("model", 2, "engine-a").chunk_size == 256
+    assert registry.get_token_hasher("model", 2, "engine-b").chunk_size == 512
+    assert registry.find("model", 2, "missing") is None
+    with pytest.raises(ValueError, match="missing"):
+        registry.get_token_hasher("model", 2, "missing")
+
+    registry.unregister("model", 2, "engine-a")
+    assert registry.find("model", 2, "engine-a") is None
+    assert registry.find("model", 2, "engine-b") == second
+    assert registry.find("model", 2) == legacy

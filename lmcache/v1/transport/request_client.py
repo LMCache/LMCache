@@ -58,12 +58,14 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
         ``event_profile`` is required; pass None to retain current event output.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
         server default.
+        ``engine_id`` optionally scopes the layout to the worker group.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the
@@ -89,6 +91,7 @@ class RequestClient(Protocol):
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
         chunk_size: int | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[None]: ...
 
     @rpc_method

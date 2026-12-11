@@ -19,6 +19,7 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    get_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
@@ -66,6 +67,7 @@ class EngineDrivenContextEntry:
         last_seen: ``time.monotonic()`` of the most recent activity from this
             instance (register, PING, prepare/commit). Drives reaping.
         worker_set_id: ID shared by workers that can be unregistered together.
+        engine_id: Layout routing identity shared with the scheduler.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
     """
@@ -77,6 +79,7 @@ class EngineDrivenContextEntry:
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -331,7 +334,9 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             if obj_keys:
                 self._ctx.storage_manager.finish_read_prefetched(obj_keys)
 
-        self._ctx.layout_desc_registry.unregister(entry.model_name, entry.world_size)
+        self._ctx.layout_desc_registry.unregister(
+            entry.model_name, entry.world_size, entry.engine_id
+        )
 
     @staticmethod
     def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
@@ -405,6 +410,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
                     or existing.chunk_size != payload.chunk_size
+                    or existing.engine_id != payload.engine_id
                 ):
                     raise ValueError(
                         f"Instance {payload.instance_id} is already registered "
@@ -514,6 +520,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
+                engine_id=payload.engine_id,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -522,9 +529,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 layout_desc,
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
+                engine_id=payload.engine_id,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            payload.model_name, payload.world_size
+            payload.model_name, payload.world_size, payload.engine_id
         )
         # Build the entry and strategy outside the lock, then insert the pair
         # atomically so a concurrent reap can never strand one without the
@@ -537,6 +545,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             last_seen=now,
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
+            engine_id=payload.engine_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -652,6 +661,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 registered group or names a chunk outside the key's range.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
             if group_keys is None or len(skipped_chunks) != len(group_keys):
@@ -727,6 +738,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         chunk_size = entry.chunk_size
         last_page = chunk_count == 0
         session = self._ctx.session_manager.get_or_create(
@@ -823,6 +836,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance ID, or the page is outside the key's chunks.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
         total = (key.end - key.start) // chunk_size
@@ -989,6 +1004,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             Whether the transfer is recorded as successful.
         """
         entry, strategy = self._resolve_for_transfer(instance_id)
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise InvalidRequestError("Request engine ID does not match the worker")
         session = self._ctx.session_manager.get_or_create(
             key.request_id, entry.token_hasher
         )

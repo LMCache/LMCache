@@ -44,7 +44,8 @@ class PrefetchRequest:
     whole chunks itself. ``keys``: each key names a chunk, which is warmed in
     every object group and rank; this reaches a chunk in the middle of a
     prompt without its prefix chunks. ``source_tier`` / ``target_tier`` are
-    request data (today only ``l2`` -> ``l1``).
+    request data (today only ``l2`` -> ``l1``). ``engine_id`` selects a
+    registered replica layout independently of the object identity tags.
 
     Raises:
         ValueError: both or neither of ``keys`` / ``token_ids`` is supplied,
@@ -62,6 +63,7 @@ class PrefetchRequest:
     target_tier: Tier = Tier.L1
     tags: Mapping[str, str] = field(default_factory=dict)
     keys: list[EncodedObjectKey] = field(default_factory=list)
+    engine_id: str | None = None
 
     def __post_init__(self) -> None:
         if bool(self.keys) == bool(self.token_ids):

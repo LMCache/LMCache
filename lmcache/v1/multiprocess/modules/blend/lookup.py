@@ -23,6 +23,7 @@ from lmcache.v1.common.custom_types import (
     CBMatchResult,
     CBUnifiedLookupResult,
     IPCCacheServerKey,
+    get_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
@@ -155,7 +156,7 @@ class LookupMixin:
         return kept
 
     def _resolve_cb_read_layouts(
-        self, model_name: str, world_size: int
+        self, key: IPCCacheServerKey
     ) -> "tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], AttnWindowDesc] | None":
         """Resolve blend's read set and layouts for ``(model_name, world_size)``.
 
@@ -167,10 +168,12 @@ class LookupMixin:
             RuntimeError: If the layout has no resolvable blend read set.
         """
         registry = self._ctx.layout_desc_registry
-        layouts = registry.find_group_layout_descs(model_name, world_size)
+        model_name, world_size = key.model_name, key.world_size
+        engine_id = get_engine_id(key.request_configs)
+        layouts = registry.find_group_layout_descs(model_name, world_size, engine_id)
         if not layouts:
             return None
-        attn_desc = registry.find_attn_desc(model_name, world_size)
+        attn_desc = registry.find_attn_desc(model_name, world_size, engine_id)
         read = _classify_cb_read_groups(
             attn_desc.num_object_groups, attn_desc.group_kinds
         )
@@ -218,7 +221,7 @@ class LookupMixin:
             layouts,
             attn_desc,
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
+                key.model_name, key.world_size, get_engine_id(key.request_configs)
             ),
         )
         # "full" fetching rejects windowed rows.
@@ -401,7 +404,7 @@ class LookupMixin:
             Event(event_type=EventType.CB_PREFIX_LOOKUP_START, session_id=rid)
         )
 
-        resolved = self._resolve_cb_read_layouts(model_name, world_size)
+        resolved = self._resolve_cb_read_layouts(key)
         if resolved is None:
             logger.error(
                 "No CB GPU context for model %s ws %d during prefix lookup!",
@@ -448,7 +451,7 @@ class LookupMixin:
                 layouts,
                 attn_desc,
                 self._ctx.layout_desc_registry.find_shard_replication_desc(
-                    key.model_name, key.world_size
+                    key.model_name, key.world_size, get_engine_id(key.request_configs)
                 ),
             ),
             fetching_policy="prefix",
@@ -554,7 +557,7 @@ class LookupMixin:
             )
             # Segmented prefix is forced OFF when any prefix row is windowed:
             # only its in-window suffix is loaded, so a gap must truncate.
-            resolved_pre = self._resolve_cb_read_layouts(key.model_name, key.world_size)
+            resolved_pre = self._resolve_cb_read_layouts(key)
             use_segmented = self._segmented_prefix and not (
                 resolved_pre is not None
                 and any(
@@ -657,7 +660,7 @@ class LookupMixin:
                 candidates, prefix_tokens
             )
             if job.non_prefix:
-                resolved = self._resolve_cb_read_layouts(key.model_name, key.world_size)
+                resolved = self._resolve_cb_read_layouts(key)
                 if resolved is not None:
                     (
                         job.handle,

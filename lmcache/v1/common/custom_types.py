@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -24,6 +24,28 @@ Key Types:
   - Or, from a client that hashes itself, chunk_hashes instead of token_bytes
   - Converted to ObjectKey for storage operations via ipc_key_to_object_keys()
 """
+
+
+ENGINE_ID_CONFIG = "lmcache.routing.engine_id"
+"""Request metadata selecting the engine's layout registration."""
+
+
+def get_engine_id(configs: Mapping[str, object] | None) -> str | None:
+    """Read the layout routing ID from request or object metadata.
+
+    Args:
+        configs: Metadata carrying the optional engine ID.
+
+    Returns:
+        An engine ID or None for the legacy model/world registration.
+
+    Raises:
+        ValueError: If a supplied engine ID is empty or is not a string.
+    """
+    engine_id = (configs or {}).get(ENGINE_ID_CONFIG)
+    if engine_id is not None and (not isinstance(engine_id, str) or not engine_id):
+        raise ValueError(f"{ENGINE_ID_CONFIG} must be a non-empty string")
+    return engine_id
 
 
 @dataclass(frozen=True)
@@ -360,6 +382,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
         worker_set_id: Optional opaque lifecycle identity shared by workers.
+        engine_id: Optional layout routing identity shared with the scheduler.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
@@ -378,6 +401,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass

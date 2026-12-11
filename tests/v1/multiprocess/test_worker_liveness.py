@@ -253,7 +253,7 @@ def test_gpu_reap_two_tier_windows() -> None:
     assert module.tracked_instance_count() == 2
     cast(
         MagicMock, module._ctx.layout_desc_registry.unregister
-    ).assert_called_once_with("m", 1)
+    ).assert_called_once_with("m", 1, None)
 
 
 def test_gpu_unregister_cleans_up() -> None:
@@ -267,7 +267,7 @@ def test_gpu_unregister_cleans_up() -> None:
     assert module.tracked_instance_count() == 0
     cast(
         MagicMock, module._ctx.layout_desc_registry.unregister
-    ).assert_called_once_with("m", 1)
+    ).assert_called_once_with("m", 1, None)
 
     module.unregister_kv_cache(1)  # already gone -> no exception
 
@@ -982,9 +982,9 @@ def test_cpu_events_withdraw_all_chunks_during_registration_change(
     read_geometry = registry.find_group_shard_geometry
 
     def change_registration_after_read(
-        model_name: str, world_size: int
+        model_name: str, world_size: int, engine_id: str | None = None
     ) -> tuple[tuple[int, ...], ShardReplicationDesc] | None:
-        geometry = read_geometry(model_name, world_size)
+        geometry = read_geometry(model_name, world_size, engine_id)
         registry.unregister(model_name, world_size)
         if reregister:
             registry.register(

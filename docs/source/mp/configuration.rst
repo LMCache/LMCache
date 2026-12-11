@@ -1110,10 +1110,21 @@ lookup) is sent literally; pinning a commit hash keeps the identity stable
 across restarts. Engines that do not pass ``--revision`` add no tag and keep
 their existing cache namespace.
 
-The KV layout registry is keyed by model name and world size, so engines at two
-revisions of one model ID share the registered layout. That is correct as long
-as the revisions keep the same cache layout, which is the case for weights-only
-revisions.
+vLLM layout registration
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The vLLM MP connector sends the effective vLLM KV transfer ``engine_id`` in
+worker registrations and scheduler lookups. Each ID selects that replica's
+registered KV layout, including its chunk size and attention groups. Keep IDs
+distinct for vLLM replicas sharing an MP server. vLLM generates an ID by
+default, and the ID only selects a layout. Object keys still follow their
+existing matching tags, including revision and KV dtype.
+
+Clients which omit the ID use the existing model-name and world-size layout
+registration. A request carrying an ID requires a matching registration.
+Upgrade the vLLM connector and MP server together to enable the scoped path.
+For management prefetch against a scoped vLLM layout, pass the registered
+``engine_id`` in the request body alongside the existing matching tags.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

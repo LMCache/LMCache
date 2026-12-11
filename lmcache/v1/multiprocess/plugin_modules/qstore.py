@@ -24,7 +24,12 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev
-from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheServerKey
+from lmcache.v1.common.custom_types import (
+    TRANSFER_QUERY,
+    EngineType,
+    IPCCacheServerKey,
+    get_engine_id,
+)
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
@@ -363,7 +368,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.cache_context.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -392,6 +397,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
                 "q_ring_layout": ctx.report_status(),
+                "engine_id": entry.engine_id,
             }
 
         return {
@@ -418,18 +424,22 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             entries += self._kv_module.context_entries_snapshot().values()
         registry = self._ctx.layout_desc_registry
         layouts = []
-        for model_name, world_size in sorted(
-            {(e.model_name, e.world_size) for e in entries}
+        for model_name, world_size, engine_id in sorted(
+            {(e.model_name, e.world_size, e.engine_id) for e in entries},
+            key=lambda item: (item[0], item[1], item[2] or ""),
         ):
-            group_layouts = registry.find_group_layout_descs(model_name, world_size)
+            group_layouts = registry.find_group_layout_descs(
+                model_name, world_size, engine_id
+            )
             if group_layouts is None:
                 continue
-            attn_desc = registry.find_attn_desc(model_name, world_size)
+            attn_desc = registry.find_attn_desc(model_name, world_size, engine_id)
             kinds = attn_desc.group_kinds or ("attention",) * len(group_layouts)
             layouts.append(
                 {
                     "model_name": model_name,
                     "world_size": world_size,
+                    **({"engine_id": engine_id} if engine_id is not None else {}),
                     "object_groups": [
                         {
                             "object_group_idx": group_id,
@@ -467,6 +477,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
         chunk_size: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring tensors for a given worker instance ID.
 
@@ -483,6 +494,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 (already decoded by the request transport).
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
+            engine_id: Layout routing ID shared by the Q and KV registrations.
 
         Raises:
             ValueError: If the chunk size is invalid, conflicts with an
@@ -504,6 +516,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {instance_id} Q ring is already registered "
@@ -548,13 +561,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 chunk_size,
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
+                engine_id=engine_id,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         with self._lock:
             self._q_contexts[instance_id] = ContextEntry(
@@ -565,6 +579,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
+                engine_id=engine_id,
             )
             self._q_rings[instance_id] = _QRingState(
                 q_caches=list(q_caches),
@@ -645,6 +660,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         entry = self.get_and_touch_context_entry(instance_id)
         if entry is None:
             raise ValueError(f"No Q ring registered for instance ID {instance_id}")
+        if get_engine_id(key.request_configs) != entry.engine_id:
+            raise ValueError("Request engine ID does not match the Q ring")
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -895,21 +912,25 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
 
     # SDK transfers: the engine's L1 objects through the Q ring, as bytes.
 
-    def _layout_entry(self, model_name: str, world_size: int) -> ContextEntry | None:
+    def _layout_entry(self, key: IPCCacheServerKey) -> ContextEntry | None:
         """Return a registration of the model, for its object layout.
 
         KV objects follow the engine's KV registration; query objects
         (``<model>##query``) follow the Q ring's own, which ``store_q`` stored
-        them with. Every registration of a model has the same layout (the
-        server keeps one per model), so any matching one serves.
+        them with, in the same engine group as the transfer request.
         """
+        engine_id = get_engine_id(key.request_configs)
         kv_entries = (
             self._kv_module.context_entries_snapshot().values()
             if self._kv_module is not None
             else ()
         )
         for entry in [*kv_entries, *self.context_entries_snapshot().values()]:
-            if entry.model_name == model_name and entry.world_size == world_size:
+            if (entry.model_name, entry.world_size, entry.engine_id) == (
+                key.model_name,
+                key.world_size,
+                engine_id,
+            ):
                 return entry
         return None
 
@@ -934,7 +955,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             of range, repeated, or in a block vLLM holds.
         """
         ring = self.get_and_touch_context_entry(instance_id)
-        kv = self._layout_entry(key.model_name, key.world_size)
+        kv = self._layout_entry(key)
         used: set[int] | None = None
         with self._lock:
             state = self._q_rings.get(instance_id)
@@ -949,7 +970,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return None
-        if kv is None:
+        if kv is None or ring.engine_id != kv.engine_id:
             logger.warning(
                 "Rejecting %s for request_id=%s: no registration of %r",
                 op,
@@ -1081,7 +1102,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             key: The rejected retrieve's key.
             object_group_ids: The object groups it asked for.
         """
-        kv = self._layout_entry(key.model_name, key.world_size)
+        kv = self._layout_entry(key)
         if kv is None:
             return
         num_object_groups = kv.cache_context.kv_layer_groups_manager.num_object_groups

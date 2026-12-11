@@ -247,7 +247,12 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
 ) -> None:
     module, context, _reads, transfers = _make_checkpoint_module(monkeypatch)
     _handle, ok = module.store(
-        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+        SimpleNamespace(
+            request_id="req",
+            request_configs=None,
+            worker_id=1,
+            has_unfull_chunk=_no_unfull,
+        ),
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
         b"producer",
@@ -279,7 +284,7 @@ def test_store_skip_chunks_drops_caller_masked_chunks(
     reserved in any object group and reports False in the stored mask."""
     module, _context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
     key: Any = SimpleNamespace(
-        request_id="req", worker_id=1, has_unfull_chunk=_no_unfull
+        request_id="req", request_configs=None, worker_id=1, has_unfull_chunk=_no_unfull
     )
     _handle, ok, mask = module.store_with_chunk_mask(
         key,
@@ -315,7 +320,7 @@ def test_store_mask_checks_only_the_requested_object_groups(
     reports it stored."""
     module, _context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
     key: Any = SimpleNamespace(
-        request_id="req", worker_id=1, has_unfull_chunk=_no_unfull
+        request_id="req", request_configs=None, worker_id=1, has_unfull_chunk=_no_unfull
     )
     _handle, ok, mask = module.store_with_chunk_mask(
         key,
@@ -340,7 +345,10 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
 
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            request_configs=None,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
@@ -369,7 +377,10 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
     )
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            request_configs=None,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=[[1, 2, 3]],
@@ -403,7 +414,10 @@ def test_retrieve_never_reads_aux_groups(monkeypatch):
 
     _handle, ok = module.retrieve(
         key=SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            request_configs=None,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
@@ -432,7 +446,10 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     )
     _, ok = module.retrieve(
         SimpleNamespace(
-            request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            request_id="req",
+            request_configs=None,
+            cache_salt="salt",
+            has_unfull_chunk=_no_unfull,
         ),
         1,
         [[1, 2], [0, 3]],
@@ -464,7 +481,10 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
     with pytest.raises(UnconfirmedDMAError):
         module.retrieve(
             SimpleNamespace(
-                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+                request_id="req",
+                request_configs=None,
+                cache_salt="salt",
+                has_unfull_chunk=_no_unfull,
             ),
             1,
             [[1, 2]],
@@ -483,7 +503,12 @@ def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
     )
     with pytest.raises(UnconfirmedDMAError):
         module.store(
-            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            SimpleNamespace(
+                request_id="req",
+                request_configs=None,
+                worker_id=1,
+                has_unfull_chunk=_no_unfull,
+            ),
             1,
             [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
             b"producer",
@@ -571,6 +596,7 @@ def _end_marker_bytes(event_type: EventType) -> int:
 def _unfull_key(**kwargs):
     return SimpleNamespace(
         request_id="req",
+        request_configs=None,
         model_name="m",
         world_size=1,
         worker_id=1,

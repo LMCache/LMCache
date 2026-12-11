@@ -26,6 +26,7 @@ from lmcache import device_ops, torch_dev
 from lmcache.v1.common.custom_types import (
     CBMatchResult,
     IPCCacheServerKey,
+    get_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
@@ -799,7 +800,7 @@ class RetrieveMixin:
             [r.hash for r in cb_match_result],
             read_groups.blend_gids,
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
+                key.model_name, key.world_size, get_engine_id(key.request_configs)
             ),
         )
 

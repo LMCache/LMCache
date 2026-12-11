@@ -9,7 +9,7 @@ import time
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, get_engine_id
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -206,10 +206,10 @@ def resolve_prefetched_obj_keys(
     start_chunk = key.start // chunk_size
     end_chunk = start_chunk + len(chunk_hashes)
     group_windows = registry.find_attn_desc(
-        key.model_name, key.world_size
+        key.model_name, key.world_size, get_engine_id(key.request_configs)
     ).num_chunks_in_sw
     shard_replication_desc = registry.find_shard_replication_desc(
-        key.model_name, key.world_size
+        key.model_name, key.world_size, get_engine_id(key.request_configs)
     )
 
     obj_keys: list[ObjectKey] = []
@@ -372,6 +372,7 @@ class LookupModule(DiscoverableModule):
         """
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
+        engine_id = get_engine_id(key.request_configs)
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_REQUEST_START,
@@ -385,7 +386,9 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-        layout_desc = self._ctx.layout_desc_registry.find(model_name, world_size)
+        layout_desc = self._ctx.layout_desc_registry.find(
+            model_name, world_size, engine_id
+        )
         if layout_desc is None:
             logger.error(
                 "No GPU context found for model %s with world size %d during lookup!",
@@ -400,7 +403,7 @@ class LookupModule(DiscoverableModule):
             return
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         chunk_size = token_hasher.chunk_size
         chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
@@ -451,11 +454,11 @@ class LookupModule(DiscoverableModule):
         # Submit one key row per (object group, kv rank), each with its own
         # attention window.
         attn_desc = self._ctx.layout_desc_registry.find_attn_desc(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         shard_replication_desc = (
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                model_name, world_size
+                model_name, world_size, engine_id
             )
         )
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
@@ -470,7 +473,7 @@ class LookupModule(DiscoverableModule):
         session.begin_lookup(key)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         if not group_layout_descs:
             logger.error(
@@ -727,7 +730,7 @@ class LookupModule(DiscoverableModule):
 
         check_chunk_hash_key(self._ctx, key)
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
+            key.model_name, key.world_size, get_engine_id(key.request_configs)
         )
         chunk_size = token_hasher.chunk_size
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
@@ -877,9 +880,11 @@ class LookupModule(DiscoverableModule):
             The object keys of all groups and kv ranks for ``chunk_hashes``.
         """
         registry = self._ctx.layout_desc_registry
-        attn_desc = registry.find_attn_desc(key.model_name, key.world_size)
+        attn_desc = registry.find_attn_desc(
+            key.model_name, key.world_size, get_engine_id(key.request_configs)
+        )
         shard_replication_desc = registry.find_shard_replication_desc(
-            key.model_name, key.world_size
+            key.model_name, key.world_size, get_engine_id(key.request_configs)
         )
         per_group = ipc_key_to_object_keys(
             key,
@@ -1128,7 +1133,7 @@ class LookupModule(DiscoverableModule):
             return 0, 0, {}
         group_layout_descs = (
             self._ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs(
-                key.model_name, key.world_size
+                key.model_name, key.world_size, get_engine_id(key.request_configs)
             )
         )
         # The model may have unregistered since the lookup was submitted.
@@ -1137,7 +1142,7 @@ class LookupModule(DiscoverableModule):
         object_group_ids = list(range(attn_desc.num_object_groups))
         shard_replication_desc = (
             self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
+                key.model_name, key.world_size, get_engine_id(key.request_configs)
             )
         )
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
