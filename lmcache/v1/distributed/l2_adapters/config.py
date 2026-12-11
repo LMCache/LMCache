@@ -186,6 +186,12 @@ class L2AdapterConfigBase(ABC):
     #: several instances (e.g. one S3 bucket or shared filesystem).
     shared: bool = False
 
+    #: ``True`` when this adapter is one of several interchangeable ones of
+    #: its config type: each may hold a copy of the same objects, and their
+    #: indices carry no priority among themselves. Set by whoever creates the
+    #: adapter, never from user config, so configured order is kept.
+    interchangeable: bool = False
+
     #: Populated by ``_parse_persist_config`` after ``from_dict``.
     #: Defaults to ``PersistConfig()`` (persist enabled).
     persist_config: PersistConfig = PersistConfig()
