@@ -789,21 +789,23 @@ def test_create_does_not_switch_device_for_cpu_kv(
     fake_torch_dev.device.assert_not_called()
 
 
-def test_create_survives_device_switch_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failing device switch is logged and does not stop context creation."""
+def test_create_fails_when_device_switch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing device switch fails creation instead of using another device."""
     fake_torch_dev = MagicMock()
     fake_torch_dev.device.side_effect = RuntimeError("device switch failed")
     monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
     monkeypatch.setattr(
         worker_transfer, "get_device", lambda _t: torch.device("cuda:1")
     )
-    monkeypatch.setattr(
-        worker_transfer, "_build_engine_driven_context", lambda *_a, **_k: object()
-    )
-    ctx = worker_transfer.create_transfer_context(
-        {"layer.0": torch.zeros(1)},
-        instance_id=1,
-        req_client=MagicMock(),
-        mode="engine_driven",
-    )
-    assert ctx is not None
+    build = MagicMock()
+    monkeypatch.setattr(worker_transfer, "_build_engine_driven_context", build)
+    with pytest.raises(RuntimeError, match="device switch failed"):
+        worker_transfer.create_transfer_context(
+            {"layer.0": torch.zeros(1)},
+            instance_id=1,
+            req_client=MagicMock(),
+            mode="engine_driven",
+        )
+    build.assert_not_called()

@@ -43,9 +43,10 @@ class _FakeMusaEvent:
 
 
 class _FakeDevice:
-    """Minimal device object exposing only ``type`` for factory routing tests."""
+    """Minimal device object exposing ``type`` and ``index`` for routing tests."""
 
     type = "musa"
+    index = None
 
 
 class _FakeMusaTensor:
