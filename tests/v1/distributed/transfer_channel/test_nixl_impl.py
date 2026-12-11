@@ -22,6 +22,7 @@ an existing context's connected clients short of closing it.
 # Standard
 from unittest.mock import MagicMock
 import itertools
+import threading
 import time
 
 # Third Party
@@ -35,6 +36,7 @@ from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
+    TransferLanes,
 )
 
 _ALIGN = 256
@@ -427,3 +429,103 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+# =========================================================
+# Transfer lanes
+# =========================================================
+def test_transfer_lanes_pick_the_lane_with_fewest_bytes_in_flight():
+    lanes = TransferLanes(2)
+    try:
+        first, _ = lanes.post(100, lambda: None)
+        second, _ = lanes.post(10, lambda: None)
+        assert second != first
+        lanes.finish(first, 100)
+        assert lanes.post(5, lambda: None)[0] == first
+    finally:
+        lanes.shutdown()
+
+
+def test_transfer_lanes_post_from_one_thread_per_lane():
+    lanes = TransferLanes(2)
+    try:
+        names = {}
+        for nbytes in (1, 1, 1, 1):
+            lane, name = lanes.post(nbytes, lambda: threading.current_thread().name)
+            names.setdefault(lane, set()).add(name)
+        assert len(names) == 2
+        assert all(len(v) == 1 for v in names.values())
+        assert names[0] != names[1]
+    finally:
+        lanes.shutdown()
+
+
+def test_transfer_lanes_do_not_count_a_failed_post():
+    lanes = TransferLanes(2)
+
+    def fail():
+        raise RuntimeError("post failed")
+
+    try:
+        with pytest.raises(RuntimeError, match="post failed"):
+            lanes.post(100, fail)
+        first, _ = lanes.post(1, lambda: None)
+        assert lanes.post(1, lambda: None)[0] != first
+    finally:
+        lanes.shutdown()
+
+
+def test_transfer_lanes_move_correct_data():
+    """Reads of several sizes and a write complete with correct data."""
+    buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    buf_b = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+    desc_a = L1MemoryDesc(ptr=buf_a.data_ptr(), size=buf_a.numel(), align_bytes=_ALIGN)
+    desc_b = L1MemoryDesc(ptr=buf_b.data_ptr(), size=buf_b.numel(), align_bytes=_ALIGN)
+    url_a, url_b = _next_url(), _next_url()
+    ctx_a = NixlTransferChannelContext(
+        desc_a, listen_url=url_a, advertise_url=url_a, transfer_lanes=3
+    )
+    ctx_b = NixlTransferChannelContext(desc_b, listen_url=url_b, advertise_url=url_b)
+    try:
+        client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+        reads = ([(_ALIGN, 4 * _ALIGN), (5 * _ALIGN, 2 * _ALIGN)], [(0, _ALIGN)])
+        tasks = [
+            client.submit_read(
+                ctx_a.get_transfer_channel_address(spans),
+                ctx_b.get_transfer_channel_address(spans),
+            )
+            for spans in reads
+        ]
+        for task_id in tasks:
+            assert _wait_finished(client, task_id).is_finished() is True
+        assert torch.equal(buf_a[: 7 * _ALIGN], buf_b[: 7 * _ALIGN])
+
+        small = [(0, _ALIGN)]
+        buf_a[:_ALIGN] = 7
+        write_id = client.submit_write(
+            ctx_a.get_transfer_channel_address(small),
+            ctx_b.get_transfer_channel_address(small),
+        )
+        assert _wait_finished(client, write_id).is_finished() is True
+        assert torch.equal(buf_b[:_ALIGN], buf_a[:_ALIGN])
+    finally:
+        ctx_a.close()
+        ctx_b.close()
+
+
+def test_transfer_lanes_reject_invalid_settings():
+    buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    desc = L1MemoryDesc(ptr=buf.data_ptr(), size=buf.numel(), align_bytes=_ALIGN)
+    url = _next_url()
+    with pytest.raises(ValueError, match="must be >= 0"):
+        NixlTransferChannelContext(
+            desc, listen_url=url, advertise_url=url, transfer_lanes=-1
+        )
+    with pytest.raises(ValueError, match="UCX backend alone"):
+        NixlTransferChannelContext(
+            desc,
+            listen_url=url,
+            advertise_url=url,
+            backends=["UCX", "POSIX"],
+            transfer_lanes=2,
+        )

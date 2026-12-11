@@ -207,6 +207,29 @@ points:
   url or a blocked port therefore raises a clear `TimeoutError` instead of
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
+- **Transfer lanes (opt-in).** By default all transfers to a peer use one UCX
+  worker, so one endpoint and one QP. The NIC serves a QP in order, so a short
+  read posted after a long one waits for the long one to finish, and long
+  reads do not overlap. With `transfer_lanes = N > 1` (`--p2p-transfer-lanes`),
+  the context creates the UCX backend with `num_workers=N` and posts every
+  transfer from one of N single-thread executors (`TransferLanes`). The UCX
+  backend binds each posting thread to a worker in round-robin order
+  (`getSharedWorkerId`), and only these threads post, so each lane keeps its
+  own worker. A transfer goes to the lane with the fewest bytes in flight;
+  the bytes count until the task finishes, is cancelled or its client closes.
+  No size threshold is needed: a lane busy with a long transfer carries many
+  bytes, so the next transfer goes elsewhere. Reads and writes are routed the
+  same way. The agent uses `NIXL_THREAD_SYNC_RW` in this mode, because
+  completions are polled from the caller's thread while the lanes post. The
+  NIXL Python API has no per-transfer worker argument (the UCX backend reads
+  `worker_id` only from the C++ option arguments), which is why the lanes are
+  threads. Posting goes through a thread hop; completion polling is unchanged.
+
+  ```text
+  caller ── submit_read(512 MB) ─▶ lane 0 (512 MB in flight) ─▶ UCX worker 0 ─▶ QP 0
+         ├─ submit_read(256 MB) ─▶ lane 1 (256 MB in flight) ─▶ UCX worker 1 ─▶ QP 1
+         └─ submit_read(16 MB)  ─▶ lane 2 (idle → 16 MB)     ─▶ UCX worker 2 ─▶ QP 2
+  ```
 
 ## Extending: add a new transfer channel implementation
 

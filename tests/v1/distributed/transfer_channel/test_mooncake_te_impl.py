@@ -14,6 +14,7 @@ from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
     INVALID_BATCH_ID,
     MooncakeTeTransferChannelClient,
+    create_mooncake_te_transfer_channel_context,
 )
 
 _LOCAL_BASE = 0x1000_0000
@@ -580,3 +581,11 @@ def test_validation_errors_and_close_invalidates_pending_tasks() -> None:
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
+
+
+def test_factory_rejects_multiple_transfer_lanes() -> None:
+    desc = L1MemoryDesc(ptr=_LOCAL_BASE, size=4096, align_bytes=256)
+    with pytest.raises(ValueError, match="transfer_lanes"):
+        create_mooncake_te_transfer_channel_context(
+            desc, "127.0.0.1:1", "127.0.0.1:1", transfer_lanes=2
+        )

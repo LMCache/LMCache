@@ -679,6 +679,11 @@ def test_p2p_config_rejects_invalid_write_settings(
         P2PConfig(store_timeout=store_timeout, write_l1_usage_threshold=threshold)
 
 
+def test_p2p_config_rejects_negative_transfer_lanes():
+    with pytest.raises(ValueError, match="transfer lanes"):
+        P2PConfig(transfer_lanes=-1)
+
+
 def test_reconcile_no_op_when_peer_unchanged():
     """A still-present, unchanged peer is not re-added on the next cycle."""
     controller, ctx = _make_controller()

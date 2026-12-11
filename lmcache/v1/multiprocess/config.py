@@ -271,12 +271,19 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    transfer_lanes: int = 0
+    """Number of transfer lanes (UCX workers, each fed by its own posting
+    thread) for peer transfers. Each transfer goes to the lane with the fewest
+    bytes in flight, so a short transfer does not queue behind a long one to
+    the same peer. 0 or 1 keeps one lane. Above 1 needs the nixl transfer
+    engine with UCX."""
+
     def __post_init__(self) -> None:
         """Validate the write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout is not positive, the usage
+                threshold is outside (0, 1], or the lane count is negative.
         """
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
@@ -284,6 +291,10 @@ class P2PConfig:
             raise ValueError(
                 "P2P write L1 usage threshold must be in (0, 1], got "
                 f"{self.write_l1_usage_threshold}"
+            )
+        if self.transfer_lanes < 0:
+            raise ValueError(
+                f"P2P transfer lanes must be >= 0, got {self.transfer_lanes}"
             )
 
     @property
@@ -819,6 +830,16 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-transfer-lanes",
+        type=int,
+        default=0,
+        help="Number of transfer lanes (UCX workers) for peer transfers. Each "
+        "transfer goes to the lane with the fewest bytes in flight, so short "
+        "transfers do not queue behind long ones to the same peer. 0 "
+        "(default) or 1 keeps one lane. Above 1 needs the nixl transfer "
+        "engine with UCX.",
+    )
     return parser
 
 
@@ -843,6 +864,7 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        transfer_lanes=getattr(args, "p2p_transfer_lanes", 0),
     )
 
 

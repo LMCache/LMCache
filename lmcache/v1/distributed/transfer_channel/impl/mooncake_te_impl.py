@@ -832,10 +832,17 @@ def create_mooncake_te_transfer_channel_context(
         l1_memory_desc: Describes the L1 memory region to register.
         listen_url: ``host:port`` this peer's server binds to.
         advertise_url: ``host:port`` this peer advertises as its identity.
+        **kwargs: Other transfer-channel options. ``transfer_lanes`` above 1
+            is rejected; the rest are ignored.
 
     Returns:
         A new ``MooncakeTeTransferChannelContext`` instance.
+
+    Raises:
+        ValueError: If ``transfer_lanes`` above 1 is requested.
     """
+    if kwargs.get("transfer_lanes", 0) > 1:
+        raise ValueError("transfer_lanes > 1 is not supported by mooncake_te")
     # logger.info(l1_memory_desc, listen_url, advertise_url, kwargs.get("backends"))
     return MooncakeTeTransferChannelContext(
         l1_memory_desc=l1_memory_desc,
