@@ -267,6 +267,21 @@ def test_deferred_result_frees_the_worker_and_holds_its_key():
     pool.shutdown()
 
 
+def test_a_deferred_that_allows_overlap_does_not_hold_its_key():
+    """The same key's next task runs while it is pending; its future still
+    completes with its result."""
+    pool = AffinityThreadPool(max_workers=1)
+    deferred: Deferred[int] = Deferred()
+    deferred.allow_overlap()
+    first = pool.submit(lambda: deferred, affinity_key=0)
+    same_key = pool.submit(lambda: 2, affinity_key=0)
+    assert same_key.result(timeout=5) == 2
+    assert not first.done()
+    deferred.set_result(1)
+    assert first.result(timeout=5) == 1
+    pool.shutdown()
+
+
 def test_deferred_future_completes_on_its_worker():
     """Whoever completes the Deferred, the future's callbacks run on the
     worker, like those of a task that returned a value."""
