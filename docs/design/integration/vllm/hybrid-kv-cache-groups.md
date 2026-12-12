@@ -249,9 +249,16 @@ that share its object, whether the model is pure MLA or, like Kimi K3, mixes
 MLA with sharded KDA state:
 
 ```python
-# lmcache_mp_connector.register_kv_caches
-create_engine_group_infos_from_vllm(..., kv_tp_size=strategy.kv_tp_size)
-# -> EngineGroupInfo(tp_replicas=kv_tp_size) for the MLA group, 1 for KDA
+# lmcache_mp_connector._register_kv_caches
+create_engine_group_infos_from_vllm(
+    ...,
+    dcp_size=self._dcp_size,
+    kv_tp_size=self._kv_tp_size,
+    rank_local_cache=self._rank_local_cache,
+)
+# -> EngineGroupInfo(tp_replicas=kv_tp_size, dcp_shards=dcp_size) for the MLA
+#    group when rank_local_cache is False (PCP == 1); (1, 1) for KDA or when
+#    rank_local_cache is True (PCP > 1).
 ```
 
 `max_tp_shards` is a static property of the spec (the most TP shards the
@@ -303,6 +310,18 @@ def _lookup_kv_ranks(ipc_key, tp_replicas, dcp_shards):
 a unique shard and gets its own object, exactly as before. A replicated
 group bundled with a sharded one (no `--separate-object-groups`) also keeps
 `tp_replicas == 1`, since the bundled object is not identical across ranks.
+
+Under prefill context parallelism (`pcp_size > 1`), `ParallelStrategy.rank_local_cache`
+is `True` (supported on a single LMCache server with `PP=DP=1`, physical
+`world_size == TP * PCP`, and `dcp_size in {1, PCP, TP * PCP}`). In this mode,
+`create_engine_group_infos_from_vllm(..., rank_local_cache=True)` disables
+replicated-rank folding so every group is tagged `(tp_replicas, dcp_shards) = (1, 1)`
+while `tokens_per_block` on `dcp_sharded` groups remains scaled by `dcp_size`.
+Each of the `TP * PCP` physical ranks therefore writes and reads its own
+rank-local object (`TP * PCP` copies per chunk even for MLA/TP-replicated
+groups), isolated under the
+`{model_name}::cp-local:tp{tp}:pcp{pcp}:dcp{dcp}:pp{pp}:interleave{interleave}`
+cache namespace.
 
 For `tp_replicas > 1`, a rank sends STORE only if it is the keyed rank of at
 least one group (`group_view.is_kv_writer`: `w % tp_replicas < dcp_shards`,
