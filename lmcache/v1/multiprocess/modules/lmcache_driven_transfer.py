@@ -1132,6 +1132,44 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 num_chunks,
                 null_block_id,
             )
+            # For sliding-window / recurrent object groups, skip any chunk
+            # whose kept tail slice contains null_block_id (e.g., SWA blocks
+            # freed by SlidingWindowManager.remove_skipped_blocks) so D2H
+            # never copies freed/null GPU block garbage into shared L1.
+            kvlgm = cache_context.kv_layer_groups_manager
+            attn_desc_store = (
+                kvlgm.get_attn_desc() if hasattr(kvlgm, "get_attn_desc") else None
+            )
+            get_subchunk_sw = getattr(kvlgm, "get_subchunk_sw_size_tokens", None)
+            if attn_desc_store is not None:
+                sw_list = getattr(attn_desc_store, "num_chunks_in_sw", ())
+                for g_idx, group in enumerate(kvlgm.object_groups):
+                    if g_idx >= len(sw_list) or sw_list[g_idx] < 0:
+                        continue
+                    kg_slices = [
+                        (
+                            kg,
+                            blocks_per_chunk[kg],
+                            cache_context.calculate_num_blocks(
+                                min(chunk_size, get_subchunk_sw(kg)), kg
+                            )
+                            if get_subchunk_sw is not None
+                            else blocks_per_chunk[kg],
+                        )
+                        for kg in group.kernel_group_indices
+                    ]
+                    for i in range(num_chunks):
+                        if skipped_chunks[g_idx][i]:
+                            continue
+                        for kg, bpc, keep_bpc in kg_slices:
+                            start_b = i * bpc + max(0, bpc - keep_bpc)
+                            end_b = (i + 1) * bpc
+                            if any(
+                                b == null_block_id
+                                for b in gpu_block_ids[kg][start_b:end_b]
+                            ):
+                                skipped_chunks[g_idx][i] = True
+                                break
 
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
                 cache_context, gpu_block_ids
@@ -1553,6 +1591,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # Per object group, the prefetch only locked the in-window suffix
             # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
             # attention, where the value is < 0). Read and transfer only those.
+            # When SWA bounded replay trims trailing chunks after lookup (e.g.
+            # a full-prompt hit of N chunks trimmed to N - 1), anchor the
+            # window at max(end_chunk, session.prefetch_hit_chunks) so retrieve
+            # reads and unlocks the exact suffix that lookup locked.
             # Aux (connector-private) groups are never served by the
             # std retrieve: the lookup does not lock their keys and their
             # block-id entry is a placeholder -- reading them would be an
@@ -1561,8 +1603,28 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             skipped_groups = {
                 g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
             }
+            start_chunk = getattr(key, "start", 0) // chunk_size
+            end_chunk = start_chunk + num_chunks
+            session_mgr = getattr(self._ctx, "session_manager", None)
+            session = (
+                session_mgr.get(key.request_id) if session_mgr is not None else None
+            )
+            prefetch_hit_chunks = (
+                getattr(session, "prefetch_hit_chunks", -1)
+                if session is not None
+                else -1
+            )
+            anchor = (
+                max(end_chunk, prefetch_hit_chunks)
+                if isinstance(prefetch_hit_chunks, int)
+                and not isinstance(prefetch_hit_chunks, bool)
+                and prefetch_hit_chunks > 0
+                else end_chunk
+            )
             group_skips = [
-                0 if window < 0 else max(0, num_chunks - window)
+                0
+                if window < 0
+                else min(num_chunks, max(0, anchor - window - start_chunk))
                 for window in attn_desc.num_chunks_in_sw
             ]
             unfull_retained_keys = [
@@ -1597,8 +1659,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         continue
                     skip = group_skips[obj_group_id]
                     in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    # Only an unfull chunk: no full chunk to read.
-                    if unfull_obj_keys and (not in_window_keys):
+                    # Only an unfull chunk, or an anchored window that lies
+                    # entirely past this trimmed retrieve's end: no full chunk
+                    # to read.
+                    if not in_window_keys and (unfull_obj_keys or skip > 0):
                         continue
                     found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
                         in_window_keys, l1_owners=read_owners

@@ -144,6 +144,14 @@ def run_object_group_transfer_plan(
     if not attn_desc.is_full_attention(object_group_id) and is_h2d:
         sw_size_chunks = attn_desc.num_chunks_in_sw[object_group_id]
         num_objects_to_skip = max(0, len(memory_objs) - sw_size_chunks)
+        # Bounded SWA replay can trim trailing chunks after lookup locked
+        # [anchor - W, anchor), so retrieve() None-pads a longer prefix
+        # than len(memory_objs) - sw_size_chunks.
+        while (
+            num_objects_to_skip < len(memory_objs)
+            and memory_objs[num_objects_to_skip] is None
+        ):
+            num_objects_to_skip += 1
         logger.debug(
             "Detected sliding window for object group %d: "
             "skipping the first %d objects in the batch",
@@ -394,6 +402,14 @@ def run_staged_loop(
     if not attn_desc.is_full_attention(object_group_id) and is_h2d:
         sw_size_chunks = attn_desc.num_chunks_in_sw[object_group_id]
         num_objects_to_skip = max(0, len(memory_objs) - sw_size_chunks)
+        # Bounded SWA replay can trim trailing chunks after lookup locked
+        # [anchor - W, anchor), so retrieve() None-pads a longer prefix
+        # than len(memory_objs) - sw_size_chunks.
+        while (
+            num_objects_to_skip < len(memory_objs)
+            and memory_objs[num_objects_to_skip] is None
+        ):
+            num_objects_to_skip += 1
         logger.debug(
             "Detected sliding window for object group %d: "
             "skipping the first %d objects in the batch",
