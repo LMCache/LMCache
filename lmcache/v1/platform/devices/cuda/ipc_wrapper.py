@@ -417,10 +417,10 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
         paths (the worker reaper) where raising would abort cleanup of
         the remaining entries.
         """
-        opens = getattr(self, "_opens", 0)
-        if opens <= 0:
-            return
         with _MAPPINGS_LOCK:
+            opens = getattr(self, "_opens", 0)
+            if opens <= 0:
+                return
             self._opens = 0
             entry = _MAPPED_ALLOCATIONS.get(self._ipc_handle_reserved)
             if entry is None:
@@ -662,6 +662,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
             entry = _MAPPED_VMM_ALLOCATIONS.get(self._export_id)
             if entry is None:
                 with torch.cuda.device(device_index):
+                    self._bind_context(device_index)
                     entry = self._import_and_map(device_index)
                 _MAPPED_VMM_ALLOCATIONS[self._export_id] = entry
             entry.refcount += 1
@@ -697,43 +698,63 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         teardown paths where raising would abort cleanup of the
         remaining entries.
         """
-        fd = getattr(self, "_fd", None)
-        if fd is not None:
-            self._fd = None
-            try:
-                os.close(fd)
-            except OSError:
-                logger.warning("closing exported VMM fd %d failed", fd)
+        fd: int | None = None
+        unmap_info: tuple[int, object] | None = None
+        try:
+            with _MAPPINGS_LOCK:
+                fd = getattr(self, "_fd", None)
+                if fd is not None:
+                    self._fd = None
 
-        opens = getattr(self, "_opens", 0)
-        if opens <= 0:
-            return
-        with _MAPPINGS_LOCK:
-            self._opens = 0
-            entry = _MAPPED_VMM_ALLOCATIONS.get(self._export_id)
-            if entry is None:
-                return
-            entry.refcount -= opens
-            if entry.refcount > 0:
-                return
-            del _MAPPED_VMM_ALLOCATIONS[self._export_id]
-            base_ptr, alloc_handle = entry.base_ptr, entry.alloc_handle
-            driver = self._driver()
-            for what, result in (
-                ("cuMemUnmap", driver.cuMemUnmap(base_ptr, self._alloc_size)),
-                (
-                    "cuMemAddressFree",
-                    driver.cuMemAddressFree(base_ptr, self._alloc_size),
-                ),
-                ("cuMemRelease", driver.cuMemRelease(alloc_handle)),
-            ):
-                if result[0] != driver.CUresult.CUDA_SUCCESS:
-                    logger.warning(
-                        "%s failed during VMM mapping close: %s (ptr=0x%x)",
-                        what,
-                        result[0],
-                        base_ptr,
-                    )
+                opens = getattr(self, "_opens", 0)
+                if opens > 0:
+                    self._opens = 0
+                    entry = _MAPPED_VMM_ALLOCATIONS.get(self._export_id)
+                    if entry is not None:
+                        entry.refcount -= opens
+                        if entry.refcount <= 0:
+                            del _MAPPED_VMM_ALLOCATIONS[self._export_id]
+                            unmap_info = (entry.base_ptr, entry.alloc_handle)
+
+                if unmap_info is not None:
+                    base_ptr, alloc_handle = unmap_info
+                    driver = self._driver()
+                    device_index = self._get_device_index_from_uuid(self.device_uuid)
+                    with torch.cuda.device(device_index):
+                        self._bind_context(device_index)
+                        unmap_err = driver.cuMemUnmap(base_ptr, self._alloc_size)[0]
+                        if unmap_err != driver.CUresult.CUDA_SUCCESS:
+                            logger.warning(
+                                "cuMemUnmap failed during VMM mapping close: "
+                                "%s (ptr=0x%x)",
+                                unmap_err,
+                                base_ptr,
+                            )
+                        else:
+                            free_err = driver.cuMemAddressFree(
+                                base_ptr, self._alloc_size
+                            )[0]
+                            if free_err != driver.CUresult.CUDA_SUCCESS:
+                                logger.warning(
+                                    "cuMemAddressFree failed during VMM mapping "
+                                    "close: %s (ptr=0x%x)",
+                                    free_err,
+                                    base_ptr,
+                                )
+                        rel_err = driver.cuMemRelease(alloc_handle)[0]
+                        if rel_err != driver.CUresult.CUDA_SUCCESS:
+                            logger.warning(
+                                "cuMemRelease failed during VMM mapping close: "
+                                "%s (ptr=0x%x)",
+                                rel_err,
+                                base_ptr,
+                            )
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    logger.warning("closing exported VMM fd %d failed", fd)
 
     def __getstate__(self) -> dict[str, object]:
         """Pickle without process-local state (fd, registry references)."""
@@ -789,7 +810,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
     def _import_and_map(self, device_index: int) -> _VmmMapping:
         """Import this wrapper's shareable handle and map it.
 
-        Runs under ``_MAPPINGS_LOCK`` with the target device current.
+        Runs under ``_MAPPINGS_LOCK`` with the target device and context current.
         Unwinds partial work (reservation/mapping/handle) on failure.
 
         Args:
