@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A Device-DAX mapping whose extents belong to a memory orchestrator."""
+"""A Device-DAX mapping of bytes another party owns: a memory orchestrator's
+region, or a peer's slab of a shared CXL pool."""
 
 # Standard
 import os
@@ -25,31 +26,30 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 
 
 class SharedDevDaxRegion:
-    """Map and GPU-register orchestrator-owned bytes without a local allocator.
+    """Map and GPU-register bytes another party owns, without a local allocator.
 
     This is a mapping, not an L1 memory manager: it only provides views, range
     ownership and cleanup. The caller must drain copies before closing it.
     """
 
-    def __init__(self, config: L1MemoryManagerConfig, contract: RegionContract) -> None:
-        """Map the region at the configured device offset and GPU-register it.
+    def __init__(self, path: str, offset: int, capacity: int, alignment: int) -> None:
+        """Map [offset, offset + capacity) of a device and GPU-register it.
 
         Args:
-            config: Supplies ``devdax_path`` and ``devdax_offset_in_bytes``.
-            contract: Supplies the region's capacity and extent alignment.
+            path: The Device-DAX device or file.
+            offset: Byte offset of the range on the device.
+            capacity: Bytes in the range.
+            alignment: Extent alignment that views must keep.
 
         Raises:
-            ValueError: If ``devdax_path`` is not configured.
             RuntimeError: If the range leaves the device, breaks its alignment,
                 or cannot be GPU-registered.
             OSError: If the device cannot be opened or mapped.
         """
-        if not config.devdax_path:
-            raise ValueError("SharedDevDaxRegion requires devdax_path")
-        self._path = config.devdax_path
-        self._offset = config.devdax_offset_in_bytes
-        self._capacity = contract.capacity_bytes
-        self._alignment = contract.alignment_bytes
+        self._path = path
+        self._offset = offset
+        self._capacity = capacity
+        self._alignment = alignment
         self._fd, self._mmap, self._mmap_buffer, self._buffer = (
             DevDaxMemoryAllocator.open_devdax_mapping(
                 self._path, self._capacity, self._offset
@@ -68,6 +68,29 @@ class SharedDevDaxRegion:
         except BaseException:
             self.close()
             raise
+
+    @classmethod
+    def for_contract(
+        cls, config: L1MemoryManagerConfig, contract: RegionContract
+    ) -> "SharedDevDaxRegion":
+        """Map an orchestrator's region at the configured device offset.
+
+        Args:
+            config: Supplies devdax_path and devdax_offset_in_bytes.
+            contract: Supplies the region's capacity and extent alignment.
+
+        Raises:
+            ValueError: If devdax_path is not configured.
+            RuntimeError, OSError: As the constructor.
+        """
+        if not config.devdax_path:
+            raise ValueError("SharedDevDaxRegion requires devdax_path")
+        return cls(
+            config.devdax_path,
+            config.devdax_offset_in_bytes,
+            contract.capacity_bytes,
+            contract.alignment_bytes,
+        )
 
     def view(
         self, offset: int, length: int, layout: MemoryLayoutDesc

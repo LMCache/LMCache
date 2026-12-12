@@ -31,7 +31,10 @@ from lmcache.v1.distributed.l1_manager import (
     ShadowL1Manager,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.memory_management import BorrowedMemoryObj, TensorMemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    TensorMemoryObj,
+)
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 import lmcache.v1.memory_management as memory_management
@@ -168,6 +171,33 @@ def test_placeholder_is_invalid_until_bound_once() -> None:
     obj.release()
     obj.release()
     assert lease.releases == 1 and not obj.is_valid()
+
+
+def test_placeholder_bound_to_a_view_exposes_the_owners_bytes_until_released() -> None:
+    """Bound to a view of the owner's bytes, a placeholder reads like a
+    host-memory object; its release drops the view and ends the lease."""
+    _, (obj,) = ShadowL1MemoryManager().allocate(LAYOUT, 1)
+    assert isinstance(obj, BorrowedMemoryObj)
+    assert not obj.is_valid() and obj.raw_tensor is None and obj.tensor is None
+    owned = _bytes()
+    with pytest.raises(ValueError, match="does not match"):
+        obj.bind_view(Lease().pair, view=owned[:-1], address=0, source="peer")
+    with pytest.raises(ValueError, match="address and source"):
+        obj.bind_view(Lease().pair, view=owned, address=0, source="")
+    lease = Lease()
+    obj.bind_view(lease.pair, view=owned, address=0, source="peer")
+    assert obj.is_valid() and obj.is_bound and not obj.is_remote
+    assert obj.data_ptr == owned.data_ptr() and obj.raw_tensor is owned
+    assert obj.tensor is not None and obj.tensor.shape == LAYOUT.shapes[0]
+    assert obj.get_tensor(1) is None
+    assert bytes(obj.byte_array) == bytes([7]) * PAGE
+    with pytest.raises(RuntimeError, match="already bound"):
+        obj.bind_view(Lease().pair, view=owned, address=0, source="peer")
+    obj.release()
+    assert lease.releases == 1 and not obj.is_valid()
+    assert obj.raw_tensor is None and obj.tensor is None
+    with pytest.raises(RuntimeError, match="no local bytes"):
+        _ = obj.data_ptr
 
 
 def _placeholders(count: int) -> list[BorrowedMemoryObj]:
