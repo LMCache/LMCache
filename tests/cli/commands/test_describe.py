@@ -4,6 +4,7 @@
 # Standard
 from argparse import Namespace
 from collections.abc import Mapping
+from copy import deepcopy
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from threading import Event, Thread
@@ -19,6 +20,7 @@ import pytest
 from lmcache.cli.commands.describe import (
     DescribeCommand,
     DescribeError,
+    KVCacheDescriber,
     fetch_health,
     fetch_json,
     fetch_metric_totals,
@@ -26,6 +28,7 @@ from lmcache.cli.commands.describe import (
     normalize_url,
     safe_get,
 )
+from lmcache.v1.common.metrics import Metrics
 
 # ---------------------------------------------------------------------------
 # Sample /status payload
@@ -244,6 +247,7 @@ class TestDescribeKvcacheFields:
             output = json.loads(buf.getvalue())
 
         m = output["metrics"]
+        assert "shared_dram_budget" not in m
         assert m["health"] == "OK"
         assert m["url"] == "http://localhost:8000"
         assert m["engine_type"] == "MPCacheServer"
@@ -753,6 +757,95 @@ def _describe_json(url: str, target: str = "kvcache") -> dict:
     with patch("sys.stdout", buf):
         DescribeCommand().execute(args)
     return json.loads(buf.getvalue())["metrics"]
+
+
+@pytest.fixture
+def shared_status() -> dict:
+    status: dict = deepcopy(SAMPLE_STATUS)
+    status["device_shares_host_dram"] = {"cuda:1": True}
+    status["storage_manager"]["l1_managers"]["_default"]["residency"] = "local"
+    return status
+
+
+def _l1_report(status: dict) -> dict:
+    metrics = Metrics("test")
+    KVCacheDescriber(metrics, status, "http://localhost", {}).add_l1_storage()
+    return metrics.to_dict()["metrics"]
+
+
+@pytest.mark.parametrize(
+    "devices,residency,non_cuda",
+    [
+        ({"cuda:0": True, "cuda:1": True}, "local", []),
+        ({"cuda:1": False}, "local", []),
+        ({"cuda:1": None}, "local", []),
+        ({"cuda:1": True}, "shadow", []),
+        ({"cuda:1": True}, "local", [2]),
+    ],
+)
+def test_shared_dram_hidden(
+    shared_status: dict,
+    devices: dict[str, bool | None],
+    residency: str,
+    non_cuda: list[int],
+) -> None:
+    shared_status["device_shares_host_dram"] = devices
+    shared_status["registered_non_cuda_instance_ids"] = non_cuda
+    shared_status["storage_manager"]["l1_managers"]["_default"]["residency"] = residency
+    assert "shared_dram_budget" not in _l1_report(shared_status)
+
+
+def test_shared_dram_missing_counters(shared_status: dict) -> None:
+    storage = shared_status["storage_manager"]
+    del storage["l1_capacity_bytes_by_backend"]
+    budget = _l1_report(shared_status)["shared_dram_budget"]
+    assert budget["l1_configured_gb"] == 60.0
+    assert budget["mem_available_gb"] is None
+    assert budget["source"] is None
+    del storage["l1_managers"]["_default"]["memory_configured_bytes"]
+    assert _l1_report(shared_status)["shared_dram_budget"]["l1_configured_gb"] is None
+
+
+@pytest.mark.parametrize("backend,residency", [("dram", "shadow"), ("devdax", "local")])
+def test_mixed_shared_dram_sums_only_local_dram(
+    shared_status: dict, backend: str, residency: str
+) -> None:
+    shared_status["storage_manager"] = deepcopy(MULTI_L1_STATUS["storage_manager"])
+    managers = shared_status["storage_manager"]["l1_managers"]
+    for manager in managers.values():
+        manager["residency"] = "local"
+    managers["warm"]["memory_configured_bytes"] = 4 << 30
+    managers["warm"]["memory_used_bytes"] = 256 << 20
+    managers["peer"] = dict(
+        _l1_status(1 << 30, 8 << 30, 5), backend=backend, residency=residency
+    )
+    budget = _l1_report(shared_status)["shared_dram_budget"]
+    assert budget["l1_used_gb"] == 0.75
+    assert budget["l1_allocator_gb"] == 3.0
+    assert budget["l1_configured_gb"] == 5.0
+
+
+def test_shared_dram_terminal_and_json(
+    shared_status: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared_status["storage_manager"]["l1_capacity_bytes_by_backend"]["dram"] = 80 << 30
+    shared_status["daemon_mem_available"] = {
+        "bytes": (96 << 30) + (512 << 20),
+        "source": "/proc/meminfo MemAvailable",
+    }
+    with _StubServer(b"", json_routes={"/status": shared_status}) as server:
+        DescribeCommand().execute(
+            Namespace(target="kvcache", url=server.url, format="terminal", output=None)
+        )
+        terminal = " ".join(capsys.readouterr().out.split())
+        assert "Shared DRAM" in terminal
+        assert "Node MemAvailable estimate (GB): 96.50" in terminal
+        assert _describe_json(server.url)["shared_dram_budget"] == {
+            "device": "cuda:1",
+            "mem_available_gb": 96.5,
+            "source": "/proc/meminfo MemAvailable",
+            "l1_configured_gb": 80.0,
+        }
 
 
 _NA_HITS = {

@@ -1194,6 +1194,7 @@ class BaseL1Manager(L1ManagerInterface):
             "memory_total_bytes": total,
             "memory_configured_bytes": self.get_capacity_bytes(),
             "backend": self.backend_type.value,
+            "residency": self.get_memory_tags().residency.value,
             "memory_usage_ratio": used / total if total > 0 else 0.0,
             "write_ttl_seconds": self._write_ttl_seconds,
             "read_ttl_seconds": self._read_ttl_seconds,

@@ -413,6 +413,18 @@ contributes (so the exact key set depends on which modules are active —
 fields). Intended for operators and debugging, not for monitoring (use
 Prometheus metrics for time-series data — see :doc:`observability/index`).
 
+When the LMCache-driven transfer module is active, the management module reports
+``device_shares_host_dram`` for its registered devices, e.g. ``{"cuda:0": true}``.
+Values are true for shared physical DRAM, false for separate memory and null for
+unknown topology. An empty map means there are no registered cache devices.
+Topology and worker metadata can reflect different snapshots if a worker
+registers or unregisters during the request.
+On each status request, the daemon reads Linux ``MemAvailable`` from its own
+``/proc/meminfo``. When available, ``daemon_mem_available`` contains the node
+estimate in ``bytes`` and its ``source``.
+L1 entries include ``residency`` to distinguish a local allocator from a
+peer's shadow L1.
+
 **Response** (``200 OK``):
 
 .. code-block:: json

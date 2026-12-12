@@ -154,6 +154,38 @@ class CudaDeviceSpec(DeviceSpec):
 
         return (CudaIPCWrapper, RawCudaIPCWrapper, VmmCudaIPCWrapper)
 
+    def shares_host_dram(self, device: object) -> bool | None:
+        """Check whether a registered CUDA device shares host physical DRAM.
+
+        Reads PyTorch's ``cudaDeviceProp.is_integrated`` flag for an indexed
+        CUDA device.
+
+        Args:
+            device: The registered device object; must expose ``type == "cuda"``
+                and an integer ``index``.
+
+        Returns:
+            ``True`` when the CUDA device is integrated with host memory,
+            ``False`` for discrete device memory, or ``None`` when the backend
+            is not CUDA, ``device`` lacks a CUDA index, device properties are
+            unavailable, or ``is_integrated`` is missing or non-binary.
+        """
+        if self.backend_name != "cuda" or getattr(device, "type", None) != "cuda":
+            return None
+        index = getattr(device, "index", None)
+        if not isinstance(index, int):
+            return None
+
+        try:
+            props = self._get_torch_module().get_device_properties(index)
+        except (AssertionError, RuntimeError):
+            return None
+
+        # PyTorch exposes cudaDeviceProp::integrated as is_integrated.
+        # CUDA defines it as integration with the host memory subsystem.
+        integrated = getattr(props, "is_integrated", None)
+        return bool(integrated) if integrated in (0, 1) else None
+
     def is_available(self) -> bool:
         """Check CUDA availability without importing lmcache.__init__."""
         try:

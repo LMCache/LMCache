@@ -523,6 +523,8 @@ class TestStorageManagerRuntimeAdapters:
         try:
             status = sm.report_status()
             assert set(status["l1_managers"]) == {"_default", "shadow"}
+            assert status["l1_managers"]["_default"]["residency"] == "local"
+            assert status["l1_managers"]["shadow"]["residency"] == "shadow"
             assert set(status["store_controllers"]) == {"_default", "shadow"}
             assert set(status["l1_eviction_controllers"]) == {"_default", "shadow"}
             assert status["is_healthy"]

@@ -12,6 +12,7 @@ from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Iterable
 import argparse
 import math
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -188,6 +189,11 @@ def fetch_metric_totals(
     return {name: total for name, total in totals.items() if math.isfinite(total)}
 
 
+def _size_gb(n_bytes: object) -> float | None:
+    """Convert an available byte counter to GB for the report."""
+    return round(n_bytes / 1024**3, 2) if isinstance(n_bytes, int) else None
+
+
 def fmt_bytes(n: int) -> str:
     """Format a byte count as a human-readable string."""
     if n >= 1024**3:
@@ -295,7 +301,7 @@ class KVCacheDescriber:
         self.metrics.add("chunk_size", "Chunk size", self.data.get("chunk_size"))
 
     def add_l1_storage(self) -> None:
-        """L1 totals across all L1s, plus one section per L1 when there are several.
+        """L1 totals across all L1s, per-L1 sections, and optional shared DRAM.
 
         Reads the per-tag ``l1_managers`` and ``l1_eviction_controllers`` maps,
         which ``/status`` sends for any number of L1s. The single-L1 keys
@@ -331,6 +337,8 @@ class KVCacheDescriber:
         if len(managers) > 1:
             for tag, manager in managers.items():
                 self._add_l1_section(tag, manager, evictions[tag])
+
+        self._add_shared_dram_budget(managers)
 
     def add_cache_hits(self) -> None:
         """Lookup hit counts and rates since the server started.
@@ -511,6 +519,56 @@ class KVCacheDescriber:
         )
         sec.add("cached_objects", "Cached objects", manager["total_object_count"])
         sec.add("eviction_policy", "Eviction policy", eviction["eviction_policy"])
+
+    def _add_shared_dram_budget(self, managers: dict[str, dict]) -> None:
+        """Add node memory and local L1 sizes for a confirmed shared device.
+
+        Args:
+            managers: Per-tag L1 status dicts from ``storage_manager.l1_managers``.
+        """
+        devices = self.data.get("device_shares_host_dram")
+        if self.data.get("registered_non_cuda_instance_ids"):
+            return
+        if not isinstance(devices, dict) or len(devices) != 1:
+            return
+        device, shared = next(iter(devices.items()))
+        if shared is not True or not re.fullmatch(r"cuda:[0-9]+", device):
+            return
+
+        dram = [
+            m
+            for m in managers.values()
+            if m.get("backend") == "dram" and m.get("residency") == "local"
+        ]
+        if not dram:
+            return
+
+        sec = self.metrics.add_section("shared_dram_budget", "Shared DRAM")
+        sec.add("device", "Device sharing host DRAM", device)
+
+        sample = self.data.get("daemon_mem_available", {})
+        available_gb = _size_gb(safe_get(sample, "bytes"))
+        sec.add("mem_available_gb", "Node MemAvailable estimate (GB)", available_gb)
+        sec.add("source", "Daemon sample source", safe_get(sample, "source"))
+
+        rows = [("l1_configured", "configured size", "memory_configured_bytes")]
+        reported_limit = None
+        if len(dram) == len(managers):
+            storage = self.data.get("storage_manager", {})
+            reported_limit = safe_get(storage, "l1_capacity_bytes_by_backend", "dram")
+        else:
+            rows += [
+                ("l1_allocator", "allocator capacity", "memory_total_bytes"),
+                ("l1_used", "usage", "memory_used_bytes"),
+            ]
+        for key, label, field in rows:
+            size = reported_limit if field == "memory_configured_bytes" else None
+            if size is None:
+                try:
+                    size = sum(m[field] for m in dram)
+                except (KeyError, TypeError):
+                    size = None  # An incomplete subtotal is unknown.
+            sec.add(f"{key}_gb", f"Local DRAM L1 {label} (GB)", _size_gb(size))
 
     def _hit_tokens(self, name: str) -> int | None:
         """Return the summed counter *name* as a token count, or ``None``."""
