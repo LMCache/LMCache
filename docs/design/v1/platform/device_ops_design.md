@@ -27,7 +27,6 @@ what it accelerates and inherits the torch baseline for everything else.
 | Torch/CPU reference | `torch_ops.py` — 36 ops (migrated from former `python_ops_fallback.py`) | `lmcache/v1/platform/torch_ops.py` |
 | Shared types | `lmcache_native` owns `TransferDirection`, `EngineKVFormat`, `PageBufferShapeDesc`, `StagingCopy`, `LaunchVar`, `BatchStep`, `KernelGroupSpec`; `ops_types.py` re-exports them and adds `set_shape_desc_dtype` fallback glue | `csrc/lmcache_native/pybind.cpp`, `lmcache/v1/common/ops_types.py` |
 | MUSA ops | Python override: 1 native op, rest inherited | `lmcache/v1/platform/devices/musa/device_ops.py` |
-| Ascend NPU ops | Binds `lmcache.npu_ops` and initializes the NPU runtime on demand before Host allocation | `lmcache/v1/platform/devices/npu/device_ops.py` |
 | HPU ops | None — uses torch baseline entirely | (via `DeviceOps` inheritance) |
 | Runtime selection | `device_ops = resolve_device_ops(torch_device_type)` | `lmcache/__init__.py` |
 | Device detection | `_device_detect.py`: registry, torch device probe, `current_device_spec` | `lmcache/v1/platform/_device_detect.py` |
@@ -67,17 +66,6 @@ device's `DeviceOps` and calls its `preopen_ipc_mapping()` method. The method
 defaults to `None`, and a backend may override it with a native implementation.
 The wrapper parses its own handle, rebuilds its storage, and closes the temporary
 mapping on success or failure.
-
-L1 allocation can precede transfer-channel setup. `NpuDeviceOps.alloc_pinned_ptr`
-calls `torch.npu.init()` on demand and allocates ACL Host memory through the
-allocation/free pair selected by `acl_runtime.py`. The communication backend
-owns its registration.
-
-The NPU platform uses the same module for borrowed thread-context
-scopes. It lazily loads CANN's official `acl` Python package, checks return
-codes and preserves the calling thread's context without owning it. The
-scope and its tests live in LMCache and have no HIXL binding dependency.
-See [the NPU backend design](devices/npu/README.md).
 
 Note: LMCache DeviceOps is currently stateless and follows a strict one-device-per-process model—making classmethod/staticmethod a natural fit—but instancemethod is selected instead for now. This design choice balances two objectives: aligning with the current LMCache coding style and ensuring architectural flexibility for potential stateful operations in the future.
 
