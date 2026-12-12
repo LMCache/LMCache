@@ -651,6 +651,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
       enters vLLM's waiting queue. Disabled by default.
+    - lmcache.mp.min_retrieve_tokens: skip a retrieve that would load fewer
+      tokens than this and let vLLM compute them. Defaults to 0 (always
+      retrieve).
     - lmcache.mp.request_snapshot: report observed active requests for
       best-effort policy hints. Disabled by default.
     - lmcache.mp.request_snapshot_interval_ms: nonnegative integer milliseconds
@@ -675,6 +678,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+    # Smallest retrieve worth issuing; 0 retrieves any hit beyond vLLM's own.
+    _min_retrieve_tokens: int = 0
 
     def __init__(
         self,
@@ -815,6 +820,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._request_snapshot_next_report_time = 0.0
         # Allow the final empty report to clear server state.
         self._request_snapshot_was_active = False
+
+        min_retrieve_tokens = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lmcache.mp.min_retrieve_tokens", 0
+        )
+        # bool is a subclass of int; a JSON true must not pass as 1.
+        if (
+            isinstance(min_retrieve_tokens, bool)
+            or not isinstance(min_retrieve_tokens, int)
+            or min_retrieve_tokens < 0
+        ):
+            raise ValueError(
+                "lmcache.mp.min_retrieve_tokens must be a non-negative integer"
+            )
+        self._min_retrieve_tokens = min_retrieve_tokens
 
         # Multi-server: prefer lmcache.mp.server_urls (list or comma-separated
         # string) over the single-server lmcache.mp.host / lmcache.mp.port.
@@ -1718,6 +1737,23 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 # vLLM already holds P - 1 tokens and recomputes the last one.
                 need_to_load = 0
 
+        # A retrieve has a latency of its own, so loading a few tokens can
+        # take longer than computing them. Below the configured minimum,
+        # report no external tokens and let vLLM compute them.
+        # num_stored_tokens keeps the chunks from being stored again, and
+        # update_state_after_alloc() frees every lookup lock, as it does when
+        # vLLM's own hit already covers the LMCache hit.
+        tracker.retrieve_skipped = 0 < need_to_load < self._min_retrieve_tokens
+        if tracker.retrieve_skipped:
+            logger.debug(
+                "LMCache hit tokens: %d, but need to load: %d < min_retrieve %d, "
+                "skip retrieve but record for save skip",
+                ret,
+                need_to_load,
+                self._min_retrieve_tokens,
+            )
+            need_to_load = 0
+
         logger.debug(
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
@@ -1843,6 +1879,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     0,
                     free_end,
                 )
+
+            if tracker.retrieve_skipped:
+                # vLLM computes the skipped tokens itself. Stores count the
+                # LMCache hit as KV already in place, so drop it now that its
+                # locks are freed, or a store would run ahead of the compute.
+                tracker.num_lmcache_hit_tokens = 0
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
