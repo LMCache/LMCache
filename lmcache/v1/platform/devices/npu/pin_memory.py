@@ -3,10 +3,6 @@
 ``libascendcl`` via ctypes."""
 
 # Standard
-from typing import Protocol, cast
-import ctypes
-import ctypes.util
-import glob
 import os
 import threading
 
@@ -14,6 +10,7 @@ import threading
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import round_down, round_up
 from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
+from lmcache.v1.platform.devices.npu.acl_runtime import load_host_registration
 
 logger = init_logger(__name__)
 
@@ -27,141 +24,6 @@ try:
     _PAGE_SIZE = os.sysconf("SC_PAGESIZE")
 except (AttributeError, ValueError, OSError):
     _PAGE_SIZE = 4096
-
-
-class _AclRuntime(Protocol):
-    """``acl.rt`` surface required for host-memory registration.
-
-    Satisfied by the CANN ``acl.rt`` module and by
-    :class:`_LibascendclRuntime`. ``host_register`` returns
-    ``(dev_ptr, ret_code)`` mirroring the C out-param; the device-mapped
-    alias is unused -- torch ``copy_`` keeps addressing the original host
-    pointer.
-    """
-
-    def host_register(self, ptr: int, size: int, flags: int) -> tuple[int, int]:
-        """Register one host range; return ``(dev_ptr, ret_code)``."""
-        ...
-
-    def host_unregister(self, ptr: int) -> int:
-        """Unregister one host range; return the AscendCL status code."""
-        ...
-
-
-class _LibascendclRuntime:
-    """Adapter giving a ctypes-loaded ``libascendcl`` the ``acl.rt`` shape."""
-
-    def __init__(self, lib: ctypes.CDLL) -> None:
-        """Adapt an already symbol-bound library handle."""
-        self._lib = lib
-
-    def host_register(self, ptr: int, size: int, flags: int) -> tuple[int, int]:
-        """Call ``aclrtHostRegister``; return ``(dev_ptr, ret_code)``."""
-        dev_ptr = ctypes.c_void_p(0)
-        ret = self._lib.aclrtHostRegister(
-            ctypes.c_void_p(ptr),
-            ctypes.c_uint64(size),
-            ctypes.c_int32(flags),
-            ctypes.byref(dev_ptr),
-        )
-        return dev_ptr.value or 0, ret
-
-    def host_unregister(self, ptr: int) -> int:
-        """Call ``aclrtHostUnregister``; return the AscendCL status code."""
-        return self._lib.aclrtHostUnregister(ctypes.c_void_p(ptr))
-
-
-def _load_acl_rt() -> _AclRuntime | None:
-    """Return the CANN ``acl.rt`` runtime module for host registration.
-
-    The vendor module shares the runtime instance ``torch_npu`` already
-    loaded, so registrations issued through it are visible to
-    ``copy_(..., non_blocking=True)``.
-
-    Returns:
-        ``acl.rt``, or ``None`` when the module or its register/unregister
-        entry points are unavailable.
-    """
-    try:
-        # Third Party
-        import acl
-    except ImportError as exc:
-        logger.debug("NpuPinMemoryBackend: CANN acl module unavailable: %s", exc)
-        return None
-
-    rt = getattr(acl, "rt", None)
-    if (
-        rt is None
-        or not callable(getattr(rt, "host_register", None))
-        or not callable(getattr(rt, "host_unregister", None))
-    ):
-        logger.debug("NpuPinMemoryBackend: acl.rt host registration unavailable")
-        return None
-    return cast(_AclRuntime, rt)
-
-
-def _candidate_lib_paths() -> list[str]:
-    """Return ``libascendcl`` search candidates, most-specific first.
-
-    Honors ``$ASCEND_HOME_PATH`` and the standard CANN install layout
-    (``/usr/local/Ascend/cann*/<arch>-linux/lib64``). Filesystem probes
-    only: :func:`ctypes.util.find_library` forks ``ldconfig``.
-    """
-    home = os.environ.get("ASCEND_HOME_PATH")
-    if home:
-        return [os.path.join(home, "lib64", "libascendcl.so")]
-    return sorted(glob.glob("/usr/local/Ascend/cann*/*-linux/lib64/libascendcl.so"))
-
-
-def _bind_libascendcl(paths: list[str]) -> ctypes.CDLL | None:
-    """dlopen the first path whose register/unregister symbols bind.
-
-    ``dlopen`` returns the instance already loaded by ``torch_npu`` when one
-    exists, so the handle shares ``torch_npu``'s device context.
-
-    Returns:
-        The bound library, or ``None`` when every candidate fails.
-    """
-    for path in paths:
-        try:
-            lib = ctypes.CDLL(path)
-            lib.aclrtHostRegister.restype = ctypes.c_int32
-            lib.aclrtHostRegister.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_uint64,
-                ctypes.c_int32,
-                ctypes.POINTER(ctypes.c_void_p),
-            ]
-            lib.aclrtHostUnregister.restype = ctypes.c_int32
-            lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
-            logger.info("NpuPinMemoryBackend: loaded libascendcl from %s", path)
-            return lib
-        except (OSError, AttributeError):
-            continue
-    return None
-
-
-def _load_libascendcl() -> _AclRuntime | None:
-    """Load ``libascendcl`` via ctypes as an ``acl.rt``-shaped fallback.
-
-    The :func:`ctypes.util.find_library` probe forks ``ldconfig`` and is
-    only paid when the cheap candidates fail.
-
-    Returns:
-        The adapted runtime, or ``None`` when no usable library is found.
-    """
-    lib = _bind_libascendcl(_candidate_lib_paths())
-    if lib is None:
-        found = ctypes.util.find_library("ascendcl")
-        if found:
-            lib = _bind_libascendcl([found])
-    if lib is None:
-        logger.warning(
-            "NpuPinMemoryBackend: libascendcl not available; NPU host "
-            "pinning disabled, D2H/H2D will be synchronous"
-        )
-        return None
-    return _LibascendclRuntime(lib)
 
 
 def _torch_npu_available() -> bool:
@@ -215,7 +77,11 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         self._registered_bases: dict[int, int] = {}
         self._tls = threading.local()
         if _torch_npu_available():
-            self._rt: _AclRuntime | None = _load_acl_rt() or _load_libascendcl()
+            self._rt = load_host_registration()
+            if self._rt is None:
+                logger.warning(
+                    "ACL host registration unavailable; NPU copies will be synchronous"
+                )
         else:
             self._rt = None
 

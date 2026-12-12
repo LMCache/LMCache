@@ -9,6 +9,9 @@ optional activation hook for hardware-specific patches.  If the extension is
 missing, :meth:`ensure_native` raises :class:`ImportError`: the torch baseline
 would reconstruct pointer-mode staging buffers as CPU tensors and silently
 transfer in the wrong address space.
+
+Host allocation initializes the NPU runtime on demand before calling the
+ACL Host allocator, without changing the caller's selected device.
 """
 
 # Future
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable
+from functools import cached_property
 from typing import ClassVar
 import ctypes
 import math
@@ -30,10 +34,17 @@ from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
     transfer_with_address_kernel,
 )
+from lmcache.v1.platform.devices.npu.acl_runtime import (
+    HostAllocation,
+    check_acl_status,
+    load_host_allocation,
+)
 import lmcache.lmcache_native as lmcache_native
 
 #: Chunks per kernel launch, matching the CUDA kernel's limit.
 MAX_CHUNKS_PER_LAUNCH = 4
+
+_MAX_HOST_ADDRESS = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
 
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
@@ -113,7 +124,14 @@ class NpuDeviceOps(DeviceOps):
                 "rebuild LMCache with BUILD_WITH_ASCEND=1 (CANN + torch_npu)."
             ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
-        self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
+        self.bind_native(
+            native,
+            skip={
+                "multi_layer_block_kv_transfer",
+                "alloc_pinned_ptr",
+                "free_pinned_ptr",
+            },
+        )
         self._native_bound = True
 
     def multi_layer_block_kv_transfer(
@@ -147,6 +165,65 @@ class NpuDeviceOps(DeviceOps):
             *args,
             max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
         )
+
+    @cached_property
+    def _host_allocation(self) -> HostAllocation:
+        """Keep the selected ACL allocation/free pair together for this backend."""
+        return load_host_allocation()
+
+    def alloc_pinned_ptr(self, size: int, flags: int = 0) -> int:
+        """Initialize the NPU runtime on demand and allocate ACL Host memory.
+
+        Does not explicitly register or map the allocation for device access.
+        The caller owns the buffer and must release its original address with
+        free_pinned_ptr after all uses and communication registrations end.
+
+        Args:
+            size: Positive allocation size in bytes, representable as size_t.
+            flags: Generic allocator flags, ignored on Ascend.
+
+        Returns:
+            The nonzero Host base address as an integer.
+
+        Raises:
+            ValueError: The requested size is not positive.
+            OverflowError: The size exceeds the native size_t range.
+            RuntimeError: Runtime initialization or allocation fails, the ACL
+                allocation binding is unavailable, or the returned address is null.
+        """
+        if size <= 0:
+            raise ValueError("alloc_pinned_ptr requires a positive size")
+        if size > ctypes.c_size_t(-1).value:
+            raise OverflowError("allocation size exceeds size_t")
+        torch.npu.init()  # type: ignore[attr-defined]
+        ptr, code = self._host_allocation.malloc_host(size)
+        check_acl_status(code, f"aclrtMallocHost(size={size})")
+        if not ptr:
+            raise RuntimeError(f"aclrtMallocHost(size={size}) returned a null pointer")
+        return int(ptr)
+
+    def free_pinned_ptr(self, ptr: int) -> None:
+        """Release an owned ACL Host buffer allocated by alloc_pinned_ptr.
+
+        The caller must finish all accesses and remove registrations before
+        freeing the buffer. Repeated frees are not supported.
+
+        Args:
+            ptr: Original Host base address returned by alloc_pinned_ptr, not
+                an address inside the allocation.
+
+        Returns:
+            None after a successful release.
+
+        Raises:
+            ValueError: The pointer is outside the native address range.
+            RuntimeError: The ACL allocation binding is unavailable or freeing
+                the buffer fails.
+        """
+        if not 0 <= ptr <= _MAX_HOST_ADDRESS:
+            raise ValueError("Host pointer is outside the native address range")
+        code = self._host_allocation.free_host(ptr)
+        check_acl_status(code, f"aclrtFreeHost(ptr={ptr:#x})")
 
     def record_completion_on_stream(
         self,
