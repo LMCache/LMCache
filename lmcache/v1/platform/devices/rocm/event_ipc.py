@@ -15,7 +15,7 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
 
 logger = init_logger(__name__)
 
@@ -40,10 +40,11 @@ def is_rocm_host_event_wait_enabled() -> bool:
     )
 
 
-class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
+class RocmHostWaitEventIPCBackend(ReusingEventIPCBackend):
     """ROCm event IPC backend whose ``wait_event`` waits on the host.
 
-    Every other operation is the CUDA-style one of ``DefaultEventIPCBackend``.
+    Every other operation is the one of ``ReusingEventIPCBackend``, so events
+    are reused as without the host wait.
 
     Args:
         event_module: Object exposing the CUDA-style ``Event`` class

@@ -6,6 +6,8 @@ import pytest
 
 # First Party
 from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
+from lmcache.v1.platform.devices.cuda import CudaDeviceSpec
 from lmcache.v1.platform.devices.cuda.timeline_semaphore_event_ipc import (
     TimelineSemaphoreEventIPCBackend,
 )
@@ -143,15 +145,23 @@ def test_host_event_wait_is_enabled_by_the_environment_variable(
     assert is_rocm_host_event_wait_enabled() is enabled
 
 
-def test_rocm_device_spec_keeps_the_cuda_backend_by_default(
+def test_rocm_device_spec_reuses_events_by_default(
     monkeypatch: pytest.MonkeyPatch, restore_isolated_ipc
 ) -> None:
     monkeypatch.delenv(ENV_ROCM_HOST_EVENT_WAIT, raising=False)
     set_isolated_ipc(False)
+    spec = RocmDeviceSpec()
 
-    backend = RocmDeviceSpec().event_ipc_backend
+    backend = spec.event_ipc_backend
 
-    assert type(backend) is DefaultEventIPCBackend
+    assert type(backend) is ReusingEventIPCBackend
+    assert spec.event_ipc_backend is backend
+
+
+def test_cuda_device_spec_does_not_reuse_events(restore_isolated_ipc) -> None:
+    set_isolated_ipc(False)
+
+    assert type(CudaDeviceSpec().event_ipc_backend) is DefaultEventIPCBackend
 
 
 def test_rocm_device_spec_selects_the_host_wait_backend_when_enabled(
@@ -167,6 +177,7 @@ def test_rocm_device_spec_selects_the_host_wait_backend_when_enabled(
     backend.wait_event(event, "stream")
 
     assert isinstance(backend, RocmHostWaitEventIPCBackend)
+    assert isinstance(backend, ReusingEventIPCBackend)
     assert backend.device_type == "cuda"
     assert spec.event_ipc_backend is backend
     assert event.query() is True
@@ -186,4 +197,5 @@ def test_rocm_device_spec_ignores_the_variable_under_isolated_ipc(
     backend = RocmDeviceSpec().event_ipc_backend
 
     assert isinstance(backend, TimelineSemaphoreEventIPCBackend)
+    assert not isinstance(backend, ReusingEventIPCBackend)
     assert len(warnings) == 1

@@ -33,12 +33,15 @@ class RocmDeviceSpec(CudaDeviceSpec):
     def event_ipc_backend(self) -> EventIPCBackend:
         """Return the ROCm event IPC backend.
 
-        With ``LMCACHE_ROCM_HOST_EVENT_WAIT`` set and isolated IPC off this is
-        :class:`RocmHostWaitEventIPCBackend`, whose ``wait_event`` waits on the
-        host (see ``lmcache.v1.platform.devices.rocm.event_ipc``). Otherwise
-        the CUDA selection applies unchanged; with isolated IPC on, the
-        variable is ignored with a warning. The backend is chosen on the first
-        read and cached.
+        With isolated IPC off this is :class:`ReusingEventIPCBackend`, which
+        reuses interprocess events (see
+        ``lmcache.v1.platform.base.event_reuse``). With
+        ``LMCACHE_ROCM_HOST_EVENT_WAIT`` set it is
+        :class:`RocmHostWaitEventIPCBackend`, which reuses events too and whose
+        ``wait_event`` waits on the host (see
+        ``lmcache.v1.platform.devices.rocm.event_ipc``). With isolated IPC on,
+        the CUDA selection applies unchanged and the variable is ignored with
+        a warning. The backend is chosen on the first read and cached.
         """
         backend = self._event_backend_cache
         if backend is not None:
@@ -48,24 +51,32 @@ class RocmDeviceSpec(CudaDeviceSpec):
         # ``DeviceSpec.ops_cls``): resolving a spec must not pull backends
         # into the platform package's import graph.
         # First Party
+        from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
         from lmcache.v1.platform.devices.rocm.event_ipc import (
             ENV_ROCM_HOST_EVENT_WAIT,
             RocmHostWaitEventIPCBackend,
             is_rocm_host_event_wait_enabled,
         )
 
-        if not is_rocm_host_event_wait_enabled():
-            return super().event_ipc_backend
+        host_wait = is_rocm_host_event_wait_enabled()
         if get_ipc_policy().isolated_ipc:
-            logger.warning(
-                "%s is ignored with isolated IPC: the timeline-semaphore event "
-                "backend has no host event wait",
-                ENV_ROCM_HOST_EVENT_WAIT,
-            )
+            if host_wait:
+                logger.warning(
+                    "%s is ignored with isolated IPC: the timeline-semaphore "
+                    "event backend has no host event wait",
+                    ENV_ROCM_HOST_EVENT_WAIT,
+                )
             return super().event_ipc_backend
 
         # Third Party
         import torch
+
+        if not host_wait:
+            backend = ReusingEventIPCBackend(
+                event_module=torch.cuda, device_type=self.device_type
+            )
+            self._event_backend_cache = backend
+            return backend
 
         backend = RocmHostWaitEventIPCBackend(
             event_module=torch.cuda, device_type=self.device_type
