@@ -12,6 +12,7 @@ import pytest
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
     submit_callback_to_stream,
@@ -175,3 +176,75 @@ class TestDeadlockRegression:
             f"deadlock or drop: only {len(received)} of 200 dispatched"
         )
         assert len(received) == 200
+
+
+class TestTokenRecorder:
+    """Real-CUDA tests for the zero-serde uint64 token + CV wakeup path."""
+
+    def test_token_fifo_and_cv_wakeup(self, stream):
+        cuda_ops.wait_recorded_completion_tokens(0)
+        expected = list(range(101, 151))
+        for tok in expected:
+            cuda_ops.record_completion_token_on_stream(stream.ptr, tok)
+        stream.synchronize()
+        assert cuda_ops.wait_recorded_completion_tokens(0) == expected
+
+        # Warm up stream callback path, then verify instant CV wakeup and wake().
+        cuda_ops.record_completion_token_on_stream(stream.ptr, 1)
+        stream.synchronize()
+        assert cuda_ops.wait_recorded_completion_tokens(0) == [1]
+
+        out: list[int] = []
+        done = threading.Event()
+        t = threading.Thread(
+            target=lambda: (
+                out.extend(cuda_ops.wait_recorded_completion_tokens(50_000)),
+                done.set(),
+            ),
+            daemon=True,
+        )
+        t.start()
+        time.sleep(0.005)
+        t0 = time.perf_counter()
+        cuda_ops.record_completion_token_on_stream(stream.ptr, 2)
+        assert done.wait(timeout=1.0) and (time.perf_counter() - t0) < 0.05
+        t.join(timeout=1.0)
+        assert out == [2]
+
+        out.clear()
+        done.clear()
+        t = threading.Thread(
+            target=lambda: (
+                out.extend(cuda_ops.wait_recorded_completion_tokens(2_000_000)),
+                done.set(),
+            ),
+            daemon=True,
+        )
+        t.start()
+        time.sleep(0.01)
+        t0 = time.perf_counter()
+        cuda_ops.wake_recorded_completions()
+        assert done.wait(timeout=1.0) and (time.perf_counter() - t0) < 0.05
+        t.join(timeout=1.0)
+        assert out == []
+
+    def test_zero_serde_end_to_end_on_stream(self, dispatcher, stream):
+        key = ObjectKey(b"chunk-identity", "model", 0, 0)
+        cached_hash = hash(key)
+        payload = {key: 3}
+        seen: list[dict[ObjectKey, int]] = []
+        ready = threading.Event()
+
+        def handler(item: dict[ObjectKey, int]) -> None:
+            seen.append(item)
+            ready.set()
+
+        dispatcher.register("finish_write", handler, payload_type=dict[ObjectKey, int])
+        submit_callback_to_stream(stream, "finish_write", payload)
+        stream.synchronize()
+
+        assert ready.wait(timeout=2.0)
+        assert seen[0] is payload
+        received_key = next(iter(seen[0]))
+        assert received_key is key
+        assert received_key.__dict__["_hash_value"] == cached_hash
