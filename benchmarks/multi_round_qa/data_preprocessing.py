@@ -75,7 +75,7 @@ parser.add_argument(
     "--parse",
     type=float,
     default=1,
-    help="The percentage of data to process (0 to 1). Default is 1 (100%).",
+    help="The percentage of data to process (0 to 1). Default is 1 (100%%).",
 )
 parser.add_argument(
     "--model",
