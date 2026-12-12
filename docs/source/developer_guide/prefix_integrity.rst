@@ -51,3 +51,24 @@ To roll back, remove both settings and restart. Keep any previously
 untrusted namespace isolated. See
 ``docs/design/integration/vllm/experimental/prefix-integrity.md`` for the
 interchange, offline tests and limits.
+
+Run a preflight
+---------------
+
+From the source checkout, validate the report before starting vLLM. The
+reader runs with the Python standard library alone. Set ``MODEL`` to the
+model identifier in the report. The generated config uses a local gRPC
+MP server on port 5555. Specify ``--port`` to change the MP port and
+``--cpu`` on a CPU engine. Use ``--restore-sha256`` only with a previously
+reviewed digest for an isolated dense read experiment.
+
+.. code-block:: sh
+
+   reader=lmcache/integration/vllm/experimental/prefix_integrity.py
+   config=$(python -I -S "$reader" /srv/pia.json --model "$MODEL") || exit 1
+   vllm serve "$MODEL" --host 127.0.0.1 --no-enable-prefix-caching \
+       --kv-transfer-config "$config"
+
+The reader sends diagnostics to stderr and writes only the transfer
+configuration to stdout. It starts no processes. The scheduler checks
+the policy again at startup. Keep the report read-only.

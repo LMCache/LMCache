@@ -96,3 +96,25 @@ source blocks pinned until the issuing stream completes, and make all
 layers visible together after successful copies. On failure discard the
 unpublished allocation. This checked reference synchronizes for index
 validation and should be benchmarked separately from a fused kernel.
+
+## Preflight before model loading
+
+Run the report reader directly with the standard library. It has the same
+file, model and optional digest checks as the scheduler. Keep the file
+read-only from preflight through service startup. The direct command loads
+no model and opens no connection.
+
+```sh
+reader=lmcache/integration/vllm/experimental/prefix_integrity.py
+config=$(python -I -S "$reader" /srv/pia.json --model "$MODEL") || exit 1
+vllm serve "$MODEL" --host 127.0.0.1 --no-enable-prefix-caching \
+  --kv-transfer-config "$config"
+```
+
+On success stdout contains one vLLM transfer config. Stderr shows the
+digest and number of read-only candidates. Bad input exits 2 without
+printing any config. The default is a local gRPC MP server on port 5555.
+Use `--port` to change it and `--cpu` for a CPU engine without CUDA VMM.
+For a reviewed read-only trial supply `--restore-sha256` explicitly.
+Preflight does not grant permission based on a file it just read. Keep
+ordinary producers and selected consumers on the same report bytes.

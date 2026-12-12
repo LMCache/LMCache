@@ -4,9 +4,11 @@
 # Standard
 from dataclasses import dataclass
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import re
+import sys
 
 _RULE_FIELDS = {
     "algorithm",
@@ -123,3 +125,51 @@ class PIAReport:
             if restore_sha256 is not None and repeatable:
                 candidates.add((algorithm, config, rule["budget_k"]))
         return cls(digest, frozenset(candidates))
+
+
+def main() -> None:
+    """Validate the scheduler report and print a local vLLM transfer config.
+
+    Exit 2 on invalid arguments or policy. Never enable a read-only match
+    without a separate operator pin. This file can run under python -I -S.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--model", required=True, help="Exact vLLM model identifier")
+    parser.add_argument("--restore-sha256", help="Operator-reviewed dense read pin")
+    parser.add_argument("--port", type=int, default=5555, help="Local gRPC MP port")
+    parser.add_argument("--cpu", action="store_true", help="Disable CUDA VMM export")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    try:
+        path = args.manifest.resolve(strict=True)
+        report = PIAReport.load(path, args.model, args.restore_sha256)
+    except (OSError, ValueError, RecursionError) as exc:
+        parser.error(str(exc))
+    extra: dict[str, object] = {
+        "lmcache.mp.pia_manifest": str(path),
+        "lmcache.mp.host": "grpc://127.0.0.1",
+        "lmcache.mp.port": args.port,
+        "lmcache.mp.lazy_offload": False,
+    }
+    if args.cpu:
+        extra["lmcache.mp.use_vmm_api"] = False
+    if args.restore_sha256 is not None:
+        extra["lmcache.mp.pia_restore_sha256"] = args.restore_sha256
+    config = {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": extra,
+    }
+    print(
+        f"PIA sha256={report.digest} read_only={len(report.candidates)}",
+        file=sys.stderr,
+    )
+    print(json.dumps(config, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
