@@ -25,8 +25,9 @@ from lmcache.sdk.wrapper.ring_transfer import (
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, with_engine_id
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.qstore import QRingInfo
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -52,6 +53,10 @@ def _model_kv_heads(hf_model_name: str, world_size: int) -> tuple[int, int]:
     return max(1, num_kv_heads // world_size), head_dim
 
 
+def _reported_head_dims(shape: str) -> list[str]:
+    return shape.split("[", 1)[-1].rstrip("] ").split(",")[3:5]
+
+
 def _attention_kernel_block_size(
     group: Mapping[str, Any],
     num_kv_heads: int,
@@ -68,8 +73,7 @@ def _attention_kernel_block_size(
             f"{group['engine_kv_shape']}; the hybrid path supports "
             "NL x [NB, 2, BS, NH, HS] only"
         )
-    dims = str(group["engine_kv_concrete_shape"]).partition("[")[2].rstrip("] ")
-    heads, width = [int(size) for size in dims.split(",")][3:5]
+    heads, width = map(int, _reported_head_dims(group["engine_kv_concrete_shape"]))
     if (heads, width) == (num_kv_heads, head_dim):
         return tokens_per_block
     if heads != 1 or width != num_kv_heads * head_dim:
@@ -143,6 +147,8 @@ class LMCacheSDKContext:
         model_name: str,
         kind: LMCacheSDKCacheKind = LMCacheSDKCacheKind.KV,
         timeout: float = 60.0,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         """
         Initialize the SDK context.
@@ -187,6 +193,7 @@ class LMCacheSDKContext:
         # the L1 object layouts the server stores them with.
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
+        self._engine_id = engine_id
         # L1 read-lock TTL in seconds, from /status (the server default if absent).
         self._read_ttl = 300
         try:
@@ -254,14 +261,20 @@ class LMCacheSDKContext:
                 the model, the layout is unsupported, or no Q ring is
                 registered.
         """
-        entry = next(
-            (
-                e
-                for e in self._engine_meta_conf.values()
-                if e.get("model_name") == self._model_name
-            ),
-            None,
-        )
+        entries = [
+            entry
+            for entry in self._engine_meta_conf.values()
+            if entry.get("model_name") == self._model_name
+            and (self._engine_id is None or entry.get("engine_id") == self._engine_id)
+        ]
+        entries = [
+            entry for entry in entries if entry.get("engine_id") is None
+        ] or entries
+        if len({entry.get("engine_id") for entry in entries}) > 1:
+            raise LMCacheSDKError(
+                f"Multiple engine layouts match {self._model_name!r}; specify engine_id"
+            )
+        entry = next(iter(entries), None)
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
@@ -270,6 +283,7 @@ class LMCacheSDKContext:
             )
         try:
             self._world_size = int(entry.get("world_size", 1))
+            self._chunk_size = int(entry.get("chunk_size", self._chunk_size))
             layout = entry.get(self._kind.status_layout_field(), {})
             if not layout:
                 raise LMCacheSDKError(
@@ -283,6 +297,7 @@ class LMCacheSDKContext:
                     f"reports {len(kernel_groups)} kernel groups; SDK mode "
                     "supports dense models (one kernel group)"
                 )
+            self._registration = entry
             self._connect_sdk(kernel_groups)
         except LMCacheSDKError:
             raise
@@ -312,15 +327,16 @@ class LMCacheSDKContext:
                 ring is registered.
         """
         is_kv = self._kind is LMCacheSDKCacheKind.KV
-        object_groups = next(
-            (
-                entry["object_groups"]
-                for entry in self._object_layouts
-                if entry.get("model_name") == self._model_name
-                and int(entry.get("world_size", 0)) == self._world_size
-            ),
-            None,
-        )
+        registration = self._registration
+        engine_id = registration.get("engine_id") if registration else self._engine_id
+        layouts = [
+            entry
+            for entry in self._object_layouts
+            if entry.get("model_name") == self._model_name
+            and int(entry.get("world_size", 0)) == self._world_size
+            and entry.get("engine_id") == engine_id
+        ]
+        object_groups = layouts[0]["object_groups"] if layouts else None
         if not object_groups:
             raise LMCacheSDKError(
                 "the server reports no object layout for "
@@ -410,13 +426,49 @@ class LMCacheSDKContext:
             tokens_per_block=tokens_per_block if recurrent else 0,
             kernel_block_size=kernel_block_size,
         )
+        self._engine_id = engine_id
+        query_model = LMCacheSDKCacheKind.QUERY.server_model_name(
+            self._kind.base_model_name(self._model_name)
+        )
+
+        layout_field = self._kind.status_layout_field()
+
+        def registration_layout(entry: Mapping[str, Any]) -> dict[str, Any]:
+            groups = [
+                dict(group)
+                for group in entry.get(layout_field, {}).get("kernel_groups", [])
+            ]
+            for group in groups:
+                shape = group.pop("engine_kv_concrete_shape", "")
+                if hybrid and group.get("engine_kv_format") == "NL_X_NB_TWO_BS_NH_HS":
+                    group["heads"] = _reported_head_dims(shape)
+            return {**entry, layout_field: groups}
+
+        expected_layout = registration_layout(registration or {})
+
+        def validate_layout(info: QRingInfo) -> None:
+            try:
+                response = requests.get(
+                    f"{self._http_url}/status", timeout=self._mq_timeout
+                )
+                response.raise_for_status()
+                status = response.json()
+            except (requests.RequestException, ValueError) as err:
+                raise RingStateError("Cannot verify the Q ring layout") from err
+            entries = status.get(self._kind.status_meta_field(), {})
+            entry = entries.get(str(info.instance_id), {})
+            if registration_layout(entry) != expected_layout or layouts[
+                0
+            ] not in status.get("object_layouts", []):
+                raise RingStateError("SDK cache layout changed; reconnect the SDK")
+
         ring = RingMapping(
             self._req_client,
-            LMCacheSDKCacheKind.QUERY.server_model_name(
-                self._kind.base_model_name(self._model_name)
-            ),
+            query_model,
             self._world_size,
             self._mq_timeout,
+            engine_id=self._engine_id,
+            validate_layout=validate_layout if registration is not None else None,
         )
         try:
             ring.connect()
@@ -907,6 +959,7 @@ class LMCacheSDKContext:
         Returns:
             IPCCacheServerKey: The constructed key.
         """
+        request_configs = with_engine_id(request_configs, self._engine_id)
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
             world_size=self._world_size,

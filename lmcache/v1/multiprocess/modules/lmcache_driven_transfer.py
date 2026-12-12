@@ -701,6 +701,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
+                "chunk_size": entry.chunk_size,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }

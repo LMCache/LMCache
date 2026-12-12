@@ -926,10 +926,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "(enable_prefix_caching=True)"
             )
 
-        engine_id = None
-        if not self.transfer_intermediate_tensors:
-            engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
-
         if self.role == KVConnectorRole.SCHEDULER:
             # Banner from the scheduler role only, so tensor-parallel
             # deployments print it once rather than once per worker.
@@ -943,7 +939,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
-                engine_id=engine_id,
+                engine_id=getattr(vllm_config.kv_transfer_config, "engine_id", None),
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             # Scheduler-thread-only references, removed on finish or shutdown.
@@ -980,7 +976,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 vllm_block_size=scheduler_block_size,
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
-                engine_id=engine_id,
+                engine_id=getattr(vllm_config.kv_transfer_config, "engine_id", None),
                 required_chunk_alignment=scheduler_block_size,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
