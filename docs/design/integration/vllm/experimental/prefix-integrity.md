@@ -115,6 +115,11 @@ On success stdout contains one vLLM transfer config. Stderr shows the
 digest and number of read-only candidates. Bad input exits 2 without
 printing any config. The default is a local gRPC MP server on port 5555.
 Use `--port` to change it and `--cpu` for a CPU engine without CUDA VMM.
+For the vLLM 0.25.1 CPU engine, start the MP server with
+`--supported-transfer-mode engine_driven --no-l1-use-lazy`. The default
+server rejects the CPU worker's engine-driven registration before serving
+its first request. The reader configures the client only.
+
 For a reviewed read-only trial supply `--restore-sha256` explicitly.
 Preflight does not grant permission based on a file it just read. Keep
 ordinary producers and selected consumers on the same report bytes.
