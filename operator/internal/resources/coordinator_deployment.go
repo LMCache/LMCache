@@ -162,13 +162,6 @@ func BuildCoordinatorDeployment(coordinator *lmcachev1alpha1.LMCacheCoordinator)
 			Protocol:      corev1.ProtocolTCP,
 		},
 	}
-	if coordinatorPrometheusEnabled(spec) {
-		containerPorts = append(containerPorts, corev1.ContainerPort{
-			Name:          "metrics",
-			ContainerPort: coordinatorMetricsPort(spec),
-			Protocol:      corev1.ProtocolTCP,
-		})
-	}
 
 	httpProbe := func(period, failure int32) *corev1.Probe {
 		return &corev1.Probe{
