@@ -20,6 +20,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
 )
@@ -29,6 +30,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.shared_l1.visibility import Visibility
@@ -114,6 +116,40 @@ def test_abandon_past_local_ttl_releases_shared_lease(
         reader.finish_read_prefetched(list(owners), l1_owners=owners)
     assert usage().read_leases == 0
     assert reader.abandon_prefetch_task(expired) == {}
+
+
+@pytest.mark.parametrize(
+    ("mode", "event"),
+    [
+        (PrefetchLockMode.LOCK, "on_l1_keys_accessed"),
+        (PrefetchLockMode.NO_LOCK, "on_l1_keys_accessed"),
+        (PrefetchLockMode.NO_LOCK, "on_l1_keys_read_finished"),
+    ],
+)
+def test_failed_prefetch_notification_preserves_earlier_reader(
+    make_store: Callable[..., StorageManager],
+    usage: Callable[[], RegionUsage],
+    mode: PrefetchLockMode,
+    event: str,
+) -> None:
+    writer, reader = make_store("writer"), make_store("reader")
+    first, second = key(1), key(2)
+    put(writer, [first, second], LAYOUT)
+    manager = reader.l1_managers()[0]
+    assert manager.reserve_read([first])[first][0] == L1Error.SUCCESS
+    listener = Mock()
+    getattr(listener, event).side_effect = RuntimeError("notification failed")
+    manager.register_listener(listener)
+    rows = [
+        GroupedObjectKeys([first], 0, LAYOUT, num_kv_readers=2),
+        GroupedObjectKeys([second], 1, LAYOUT),
+    ]
+    with pytest.raises(RuntimeError, match="notification failed"):
+        reader.submit_prefetch_task(PrefetchTaskSpec(rows, lock_mode=mode))
+    manager.unregister_listener(listener)
+    assert usage().read_leases == 1
+    assert manager.finish_read([first])[first] == L1Error.SUCCESS
+    assert usage().read_leases == 0
 
 
 def test_temporary_write_skips_shared_l1(

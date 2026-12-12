@@ -518,6 +518,8 @@ def test_later_row_failure_releases_only_this_requests_locks(
     ]
     with pytest.raises(ValueError, match="incompatible layout"):
         store.submit_prefetch_task(PrefetchTaskSpec(rows))
+    # No handle reaches the caller, so it cannot abandon a stranded request ID.
+    assert not store._prefetch_controller._requests_awaiting_result
     assert manager.unsafe_read([first])[first][0] == L1Error.SUCCESS
     manager.finish_read([first])
     assert manager.is_key_evictable(first)
