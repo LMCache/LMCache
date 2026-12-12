@@ -441,6 +441,7 @@ def test_auto_non_cuda_context_does_not_require_event_ipc(
 
     class MusaDevice:
         type = "musa"
+        index = None
 
     monkeypatch.setattr(worker_transfer, "get_device", lambda _tensor: MusaDevice())
     monkeypatch.setattr(worker_transfer, "_supports_async_primitives", lambda: False)
