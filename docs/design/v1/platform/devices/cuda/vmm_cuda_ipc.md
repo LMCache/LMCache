@@ -34,6 +34,12 @@ there. Torch's `expandable_segments` is VMM-backed too. Without this wrapper,
 VMM has its own IPC: the exporter turns the allocation handle into an
 OS shareable handle, the importer maps it into its own address space.
 
+On the first import of an allocation, selecting a cold CUDA device may take
+seconds. The NVIDIA extension releases the Python GIL while entering and
+restoring the import device so other threads can handle heartbeats. The
+calling thread regains its previous device even if import fails. Builds
+without these bindings keep PyTorch's device scope.
+
 ```
 exporter (vLLM worker)                     importer (LMCache server)
 ----------------------                     -------------------------
