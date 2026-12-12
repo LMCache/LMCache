@@ -1203,10 +1203,10 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     from lmcache.v1.distributed.error import L1Error
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
-    from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+    from lmcache.v1.memory_management import MemoryFormat
+    from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
         TensorMemoryAllocator,
     )
-    from lmcache.v1.memory_management import MemoryFormat
 
     class _CpuPoolMemoryManager:
         def __init__(self) -> None:
@@ -1602,6 +1602,23 @@ def test_quarantined_bytes_logging_status_and_gauge() -> None:
         "releasing 3 quarantined object(s) (768 bytes) on close" in m
         for m in l1_info_msgs
     ), l1_info_msgs
+
+
+def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
+    """Two lookups hit one key; after the first unlock the second still loads."""
+    key = _key(0)
+    address = TransferChannelAddress(offset=100, size=10)
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=[address])
+        for _ in range(2):
+            task_id = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(task_id) is not None
+        adapter.submit_unlock([key])
+
+        adapter.submit_load_task([key], [MagicMock(shm_offset=0, shm_byte_length=10)])
+        tc_client.submit_read.assert_called_once()
+        assert tc_client.submit_read.call_args.args[1] == [address]
 
 
 @pytest.mark.parametrize(

@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime-independent argument registration for ``lmcache bench server``.
 
-Keep this module free of torch, zmq, and benchmark runtime imports so the
-lightweight CLI can show help and parse options before reporting missing
-runtime dependencies. The dtype help is checked against DTYPE_MAP in tests.
+The lightweight CLI imports this module to show help and parse options before
+loading torch or the benchmark runtime. The dtype help is checked against
+DTYPE_MAP in tests.
 """
 
 # Standard
 import argparse
+
+# First Party
+from lmcache.cli.http import add_api_key_file_arg
 
 _DEFAULT_SHAPE_SPEC = "(2,1024,16,8,128):float16:32"
 
@@ -201,6 +204,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
             "empty disables it; engine_driven mode skips HTTP checks"
         ),
     )
+    add_api_key_file_arg(parser)
 
     prof = parser.add_argument_group(
         "server profiling",

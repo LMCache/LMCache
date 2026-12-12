@@ -7,7 +7,9 @@ This document describes the current test layout under `tests/` and the baseline 
 Top-level test areas:
 
 - `tests/cli/`: tests for CLI commands and user-facing CLI behavior.
+- `tests/integration/`: engine integration tests, one directory per engine, next to the production code in `lmcache/integration/<engine>/`. Tests whose main subject is another LMCache package stay with that package.
 - `tests/lmcache_frontend/`: frontend integration tests.
+- `tests/lmcache_native/`: tests for the `lmcache.lmcache_native` Python bindings. C++-only tests are in `tests/native/`.
 - `tests/native/`: native C++ tests that build without the Python extension; `tests/native/storage_backends/hf3fs/run_tests.py` runs the HF3FS connector against an SDK double.
 - `tests/sdk/`: SDK-level tests.
 - `tests/tools/`: utility/tooling tests.
@@ -15,8 +17,9 @@ Top-level test areas:
 - Top-level files like `tests/test_*.py`: cross-cutting tests (utils, serde, telemetry, observability, and similar).
 
 - `tests/v1/inprocess_contract/`: contracts for APIs still shipped by LMCache and used by the external in-process engine. Run with `pytest -q tests/v1/inprocess_contract/`. Device-specific and shared layout tests also live with their implementations.
-- `tests/v1/platform/`: platform abstraction tests. Tests for one device vendor live in `tests/v1/platform/devices/<vendor>/`, next to the production code in `lmcache/v1/platform/devices/<vendor>/`; tests outside that directory don't depend on a specific vendor. `tests/v1/platform/devices/cuda/` also covers ROCm and MACA, which build the same `lmcache.cuda_ops` extension.
+- `tests/v1/platform/`: platform abstraction tests. Tests for `lmcache/v1/platform/base/` live in `tests/v1/platform/base/`. Tests for one device vendor live in `tests/v1/platform/devices/<vendor>/`, next to the production code in `lmcache/v1/platform/devices/<vendor>/`; tests outside that directory don't depend on a specific vendor. `tests/v1/platform/devices/cuda/` also covers ROCm and MACA, which build the same `lmcache.cuda_ops` extension.
 - `tests/v1/multiprocess/`: multiprocess runtime behavior, IPC primitives, engine-driven transfer, and process-interaction scenarios.
+- `tests/v1/transport/`: request transport code shared by clients and servers (futures, wire formats, RPC contracts, authentication). Client and server transport tests live in `tests/v1/client/transport/` and `tests/v1/multiprocess/transport/`; tests that cover both sides stay in `tests/v1/multiprocess/`.
 - `tests/v1/mp_coordinator/`: coordinator lifecycle, worker orchestration, and MP control-plane coordination checks.
 - `tests/v1/mp_observability/`: MP observability coverage, including event recording, error surfacing, and timeout/reporting behavior.
 - Other v1 areas (for example `gpu_connector`, `distributed`, etc.): specialized connector, distributed, and service-behavior tests.

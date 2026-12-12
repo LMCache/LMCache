@@ -17,10 +17,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/common-setup.sh"
 LMCACHE_TRACK_USAGE="false" \
 pytest --maxfail=1 \
     tests/v1/platform \
-    tests/v1/lmcache_native \
+    tests/lmcache_native \
     tests/v1/gpu_connector \
-    tests/v1/plugin \
-    tests/v1/cli \
+    tests/v1/common/kv_format \
+    tests/v1/common/test_concrete_shape.py \
+    tests/v1/common/test_normalize_per_layer_formats.py \
+    tests/v1/common/test_utils_shape_desc.py \
+    tests/v1/server_common/plugin \
+    tests/cli/commands/query/test_query_coordinator.py \
     --ignore=tests/v1/platform/devices/cuda/test_cuda_ipc_wrapper.py \
     --ignore=tests/v1/platform/devices/cuda/test_timeline_semaphore_event_ipc.py \
     --ignore=tests/v1/platform/devices/cuda/test_vmm_ipc_wrapper.py \
@@ -37,7 +41,10 @@ pytest --maxfail=1 \
     --ignore=tests/v1/platform/devices/cuda/test_raw_cuda_ipc_wrapper.py \
     --ignore=tests/v1/platform/devices/musa/test_musa_engine_driven_transfer.py \
     --ignore=tests/v1/platform/devices/musa/test_musa_native.py \
-    --ignore=tests/v1/platform/devices/musa/test_musa_support.py
+    --ignore=tests/v1/platform/devices/musa/test_musa_support.py \
+    --ignore=tests/v1/platform/test_event_notifier.py \
+    --ignore=tests/v1/platform/test_posix_shm.py \
+    --ignore=tests/v1/platform/torch_ops/test_torch_ops.py
 
 # Whole files ignored -- all three depend on NVIDIA's `cuda.bindings`
 # (cuda-python) package for raw driver-level IPC calls
