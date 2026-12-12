@@ -31,11 +31,10 @@ from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.hybrid_utils import (
-    deserialize_raw_passthrough,
-    is_recurrent_state_layout,
-    memory_obj_is_recurrent_state,
-    raw_layout_nbytes,
-    serialize_raw_passthrough,
+    RecurrentStateAware,
+    deserialize_recurrent_state,
+    recurrent_state_frame_nbytes,
+    serialize_recurrent_state,
 )
 from lmcache.v1.memory_management import MemoryObj
 
@@ -548,8 +547,12 @@ def _select_cuda_device(
     return _auto_select_cuda_device(required_bytes)
 
 
-class TurboQuantSerializer(Serializer):
-    """TurboQuant serializer skeleton."""
+class TurboQuantSerializer(RecurrentStateAware, Serializer):
+    """TurboQuant serializer skeleton.
+
+    Objects whose object group is declared ``"recurrent"`` are stored
+    verbatim in a versioned frame instead of being TurboQuant-compressed.
+    """
 
     def __init__(self, cfg: TurboQuantSerdeConfig):
         self._cfg = cfg
@@ -562,8 +565,8 @@ class TurboQuantSerializer(Serializer):
                 ``[2, num_layers, num_tokens, hidden_dim]``.
             dst: Destination memory object containing a ``torch.uint8`` tensor
                 used as the serialized byte buffer.
-            key: Object key for this pair (unused: TurboQuant is
-                content-agnostic).
+            key: Object key for this pair; its object group kind selects the
+                verbatim recurrent-state frame.
 
         Returns:
             The number of serialized bytes written to ``dst``.
@@ -575,8 +578,8 @@ class TurboQuantSerializer(Serializer):
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
                 memory for TurboQuant staging.
         """
-        if memory_obj_is_recurrent_state(src):
-            return serialize_raw_passthrough(src, dst)
+        if self._is_recurrent_state(key):
+            return serialize_recurrent_state(src, dst)
 
         src_tensor = src.tensor
         dst_tensor = dst.tensor
@@ -695,15 +698,21 @@ class TurboQuantSerializer(Serializer):
         return n_bytes
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
-        if is_recurrent_state_layout(layout_desc.shapes, layout_desc.dtypes):
-            return raw_layout_nbytes(layout_desc)
         total = 0
         for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=False):
             total += _serialized_nbytes_for_shape(shape, dtype, self._cfg)
         return total
 
+    def estimate_serialized_size_for_key(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
+    ) -> int:
+        """Return the framed raw size for recurrent state, else the TQ size."""
+        if self._is_recurrent_state(key):
+            return recurrent_state_frame_nbytes(layout_desc)
+        return self.estimate_serialized_size(layout_desc)
 
-class TurboQuantDeserializer(Deserializer):
+
+class TurboQuantDeserializer(RecurrentStateAware, Deserializer):
     """TurboQuant deserializer skeleton."""
 
     def __init__(self, cfg: TurboQuantSerdeConfig):
@@ -717,19 +726,20 @@ class TurboQuantDeserializer(Deserializer):
                 byte buffer as a ``torch.uint8`` tensor.
             dst: Destination memory object containing the reconstructed KV
                 tensor with shape ``[2, num_layers, num_tokens, hidden_dim]``.
-            key: Object key for this pair (unused: TurboQuant is
-                content-agnostic).
+            key: Object key for this pair; its object group kind selects the
+                verbatim recurrent-state frame.
 
         Raises:
-            ValueError: If source or destination tensors are missing, if the
+            ValueError: If source or destination tensors are missing, if a
+                recurrent-state entry is not a current-version frame, if the
                 source buffer is too small, if the source dtype is not
                 ``torch.uint8``, or if the destination KV tensor layout is
                 unsupported.
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
                 memory for TurboQuant staging.
         """
-        if memory_obj_is_recurrent_state(dst):
-            deserialize_raw_passthrough(src, dst)
+        if self._is_recurrent_state(key):
+            deserialize_recurrent_state(src, dst)
             return
 
         src_tensor = src.tensor

@@ -4,10 +4,15 @@
 # Standard
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
+import copy
 import threading
 
 # First Party
-from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.attn_window import (
+    DEFAULT_ATTN_WINDOW_DESC,
+    AttnWindowDesc,
+    GroupKind,
+)
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
@@ -467,6 +472,33 @@ class LayoutDescRegistry:
         entry = self.require_registration(model_name, world_size, engine_id)
         return entry.shard_replication_desc
 
+    def find_object_group_kind(self, key: ObjectKey) -> GroupKind | None:
+        """Look up the declared kind of ``key``'s object group.
+
+        Serde codecs use this to tell recurrent-state objects from attention
+        KV without guessing from tensor shapes.
+
+        Args:
+            key: An object key; its ``model_name`` and the world size packed
+                in ``kv_rank`` select the registration.
+
+        Returns:
+            The group's kind; ``"attention"`` when the registration predates
+            kind labels; ``None`` when the pair is not registered or the
+            group id is outside its object groups.
+        """
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        entry = self.get_registration(key.model_name, world_size)
+        if entry is None:
+            return None
+        attn_desc = entry.attn_desc
+        group_id = key.object_group_id
+        if not 0 <= group_id < attn_desc.num_object_groups:
+            return None
+        if not attn_desc.group_kinds:
+            return "attention"
+        return attn_desc.group_kinds[group_id]
+
     def require_registration(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> LayoutDescEntry:
@@ -552,7 +584,16 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        self._layout_desc_registry = LayoutDescRegistry()
+        # A shallow copy: the caller's config is also serialized (runtime
+        # plugins, trace headers), which a bound method of the registry
+        # cannot be. copy.copy, unlike dataclasses.replace, does not rerun
+        # the config's validation.
+        own_config = copy.copy(storage_manager_config)
+        own_config.object_group_kind_resolver = (
+            self._layout_desc_registry.find_object_group_kind
+        )
+        self._storage_manager = StorageManager(own_config)
         self._stores_unfull_chunks = any(
             m.config.tag == UNFULL_CHUNK_L1_TAG
             for m in self._storage_manager.l1_managers()
@@ -569,7 +610,6 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
 
     def close(self) -> None:
         """

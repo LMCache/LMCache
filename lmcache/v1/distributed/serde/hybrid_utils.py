@@ -1,42 +1,64 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Helpers for hybrid (attention + recurrent-state) serde codecs."""
+"""Helpers for hybrid (attention + recurrent-state) serde codecs.
+
+Recurrent-state objects (Mamba/GDN conv + SSM snapshots) are identified by
+their object group's declared kind (``AttnWindowDesc.group_kinds``), never by
+tensor geometry: a single-token attention chunk (``[2, L, 1, D]`` or SGLang's
+``[1, 2 * L, 1, D]``) has the same ``num_tokens == 1`` shape as a
+recurrent-state plane.
+
+Recurrent-state payloads are stored as a self-describing frame::
+
+    [magic (6 B) | version (1 B) | encoding (1 B) | payload]
+
+The header lets a deserializer reject entries written in an older or unknown
+encoding -- e.g. pre-frame entries whose FP32 recurrent state was cast to one
+FP8 byte per element -- so they surface as a load miss instead of being
+restored as corrupted state.
+"""
 
 # Standard
-from collections.abc import Sequence
 import math
 
 # Third Party
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.serde.base import ObjectGroupKindResolver
 from lmcache.v1.memory_management import MemoryObj
 
+RECURRENT_STATE_FRAME_MAGIC = b"LMCRS\x00"
+"""Leading bytes of every recurrent-state frame."""
 
-def is_recurrent_state_layout(
-    shapes: Sequence[torch.Size],
-    dtypes: Sequence[torch.dtype],
-) -> bool:
-    """Return True for single-slot 4-D recurrent-state objects (e.g., Mamba/GDN).
+RECURRENT_STATE_FRAME_VERSION = 1
+"""Bump when the frame layout changes; older frames are then rejected."""
 
-    SGLang registers recurrent state (conv + SSM) as single-slot 4-D planes
-    ``[1, num_layers, 1, elements]`` (often packed into a multi-tensor
-    ``MemoryObj`` with mixed BF16 + FP32 dtypes). Attention KV objects have
-    ``num_tokens > 1`` along axis 2.
+RECURRENT_STATE_ENCODING_RAW = 0
+"""Payload is the object's raw bytes, verbatim."""
+
+RECURRENT_STATE_FRAME_HEADER_NBYTES = 8
+"""Header size; a multiple of 8 so the payload keeps FP32/FP64 alignment."""
+
+
+class RecurrentStateAware:
+    """Mixin for codecs that route recurrent-state object groups separately.
+
+    The resolver is installed through ``set_object_group_kind_resolver``
+    (see :class:`~lmcache.v1.distributed.serde.base.Serializer`). Without
+    one, every object is treated as attention KV.
     """
-    if not shapes or len(shapes) != len(dtypes):
-        return False
-    return all(len(shape) == 4 and int(shape[2]) == 1 for shape in shapes)
 
+    _object_group_kind_resolver: ObjectGroupKindResolver | None = None
 
-def memory_obj_is_recurrent_state(obj: MemoryObj) -> bool:
-    """Check whether ``obj`` carries a recurrent-state layout without accessing
-    ``.tensor`` (which fails on multi-tensor ``TensorMemoryObj`` instances)."""
-    get_shapes = getattr(obj, "get_shapes", None)
-    get_dtypes = getattr(obj, "get_dtypes", None)
-    if not callable(get_shapes) or not callable(get_dtypes):
-        return False
-    return is_recurrent_state_layout(get_shapes(), get_dtypes())
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        """Install the resolver mapping an object key to its group's kind."""
+        self._object_group_kind_resolver = resolver
+
+    def _is_recurrent_state(self, key: ObjectKey) -> bool:
+        """Whether ``key``'s object group is declared as recurrent state."""
+        resolver = self._object_group_kind_resolver
+        return resolver is not None and resolver(key) == "recurrent"
 
 
 def raw_layout_nbytes(layout_desc: MemoryLayoutDesc) -> int:
@@ -45,6 +67,41 @@ def raw_layout_nbytes(layout_desc: MemoryLayoutDesc) -> int:
     for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True):
         total += math.prod(int(dim) for dim in shape) * dtype.itemsize
     return total
+
+
+def recurrent_state_frame_nbytes(layout_desc: MemoryLayoutDesc) -> int:
+    """Exact framed size of a recurrent-state object: header + raw bytes."""
+    return RECURRENT_STATE_FRAME_HEADER_NBYTES + raw_layout_nbytes(layout_desc)
+
+
+def _frame_header(encoding: int) -> torch.Tensor:
+    header = RECURRENT_STATE_FRAME_MAGIC + bytes(
+        (RECURRENT_STATE_FRAME_VERSION, encoding)
+    )
+    return torch.frombuffer(bytearray(header), dtype=torch.uint8)
+
+
+def _read_frame_encoding(src_bytes: torch.Tensor) -> int:
+    """Validate the frame header in ``src_bytes`` and return its encoding.
+
+    Raises:
+        ValueError: The buffer does not start with a current-version
+            recurrent-state frame (e.g. a legacy pre-frame entry).
+    """
+    n = RECURRENT_STATE_FRAME_HEADER_NBYTES
+    header = bytes(src_bytes[:n].tolist()) if src_bytes.numel() >= n else b""
+    magic_len = len(RECURRENT_STATE_FRAME_MAGIC)
+    if (
+        len(header) != n
+        or header[:magic_len] != RECURRENT_STATE_FRAME_MAGIC
+        or header[magic_len] != RECURRENT_STATE_FRAME_VERSION
+    ):
+        raise ValueError(
+            "Recurrent-state entry is not a version "
+            f"{RECURRENT_STATE_FRAME_VERSION} frame (legacy or foreign "
+            "encoding); treating it as a cache miss"
+        )
+    return header[magic_len + 1]
 
 
 def _raw_uint8_view(obj: MemoryObj, *, logical_only: bool) -> torch.Tensor:
@@ -56,31 +113,47 @@ def _raw_uint8_view(obj: MemoryObj, *, logical_only: bool) -> torch.Tensor:
         return flat
     tensor = obj.tensor
     if tensor is None:
-        raise ValueError("Serde passthrough requires raw_data or tensor")
+        raise ValueError("Recurrent-state serde requires raw_data or tensor")
     return tensor.contiguous().view(torch.uint8).flatten()
 
 
-def serialize_raw_passthrough(src: MemoryObj, dst: MemoryObj) -> int:
-    """Copy ``src``'s raw logical bytes verbatim into ``dst``."""
+def serialize_recurrent_state(src: MemoryObj, dst: MemoryObj) -> int:
+    """Write ``src``'s raw logical bytes into ``dst`` as a framed payload.
+
+    Returns:
+        Number of bytes written (header + payload).
+    """
     src_bytes = _raw_uint8_view(src, logical_only=True)
     dst_bytes = _raw_uint8_view(dst, logical_only=False)
-    n_bytes = src_bytes.numel()
+    hdr = RECURRENT_STATE_FRAME_HEADER_NBYTES
+    n_bytes = hdr + src_bytes.numel()
     if dst_bytes.numel() < n_bytes:
         raise ValueError(
             f"Destination buffer too small: got {dst_bytes.numel()} bytes, "
             f"need {n_bytes}"
         )
-    dst_bytes[:n_bytes].copy_(src_bytes)
+    dst_bytes[:hdr].copy_(_frame_header(RECURRENT_STATE_ENCODING_RAW))
+    dst_bytes[hdr:n_bytes].copy_(src_bytes)
     return n_bytes
 
 
-def deserialize_raw_passthrough(src: MemoryObj, dst: MemoryObj) -> None:
-    """Restore ``dst``'s raw logical bytes verbatim from ``src``."""
+def deserialize_recurrent_state(src: MemoryObj, dst: MemoryObj) -> None:
+    """Restore ``dst``'s raw logical bytes from a framed ``src`` payload.
+
+    Raises:
+        ValueError: ``src`` is not a current-version frame (legacy entry) or
+            uses an unknown encoding, or is too small. ``dst`` is untouched.
+    """
     src_bytes = _raw_uint8_view(src, logical_only=False)
     dst_bytes = _raw_uint8_view(dst, logical_only=True)
+    encoding = _read_frame_encoding(src_bytes)
+    if encoding != RECURRENT_STATE_ENCODING_RAW:
+        raise ValueError(f"Unknown recurrent-state frame encoding {encoding}")
+    hdr = RECURRENT_STATE_FRAME_HEADER_NBYTES
     n_bytes = dst_bytes.numel()
-    if src_bytes.numel() < n_bytes:
+    if src_bytes.numel() < hdr + n_bytes:
         raise ValueError(
-            f"Source buffer too small: got {src_bytes.numel()} bytes, need {n_bytes}"
+            f"Source buffer too small: got {src_bytes.numel()} bytes, "
+            f"need {hdr + n_bytes}"
         )
-    dst_bytes.copy_(src_bytes[:n_bytes])
+    dst_bytes.copy_(src_bytes[hdr : hdr + n_bytes])

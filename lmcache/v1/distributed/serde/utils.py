@@ -4,6 +4,7 @@ Serde helper utilities for the distributed storage controllers.
 """
 
 # Standard
+from collections.abc import Sequence
 from dataclasses import replace
 import os
 
@@ -18,14 +19,21 @@ from lmcache.v1.distributed.serde.base import SerdeProcessor
 def serialized_layout_desc(
     layout_desc: MemoryLayoutDesc,
     serde: SerdeProcessor,
+    keys: Sequence[ObjectKey] = (),
 ) -> MemoryLayoutDesc:
     """Compute a flat byte-buffer MemoryLayoutDesc for the serialized output.
 
     Returns a single-group uint8 layout whose size is determined by the
-    serde processor's ``estimate_serialized_size`` (which already includes
-    any safety margin).
+    serde processor's ``estimate_serialized_size_for_keys`` (which already
+    includes any safety margin).
+
+    Args:
+        layout_desc: Memory layout of the KV objects.
+        serde: The serde processor that sizes the output.
+        keys: Keys of the objects the buffers are for, so codecs that size
+            by object group kind (e.g. recurrent state) can size per group.
     """
-    buffer_size = serde.estimate_serialized_size(layout_desc)
+    buffer_size = serde.estimate_serialized_size_for_keys(layout_desc, keys)
     return MemoryLayoutDesc(
         shapes=[torch.Size([buffer_size])],
         dtypes=[torch.uint8],

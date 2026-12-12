@@ -138,6 +138,7 @@ class StorageManager:
         """
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
+            self._object_group_kind_resolver = config.object_group_kind_resolver
 
             # L1 Managers:
             self._l1_managers: list[L1ManagerInterface] = create_l1_managers(
@@ -1674,6 +1675,7 @@ class StorageManager:
                 inner=adapter,
                 serde=create_serde_processor(config.serde_config),
                 l1_manager=manager,
+                object_group_kind_resolver=self._object_group_kind_resolver,
             )
         descriptor = L2AdapterDescriptor(index=adapter_id, config=config)
         # Stamp the registered type name so the adapter's cache events on

@@ -10,6 +10,7 @@ runs on Linux (eventfd) and other POSIX platforms (pipe fallback).
 """
 
 # Standard
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import enum
 import threading
@@ -19,6 +20,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.base import (
     Deserializer,
+    ObjectGroupKindResolver,
     SerdeProcessor,
     SerdeTaskId,
     Serializer,
@@ -144,6 +146,28 @@ class AsyncSerdeProcessor(SerdeProcessor):
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         """Delegate to the sync serializer's estimate (includes margin)."""
         return self._serializer.estimate_serialized_size(layout_desc)
+
+    def estimate_serialized_size_for_keys(
+        self, layout_desc: MemoryLayoutDesc, keys: Sequence[ObjectKey]
+    ) -> int:
+        """Return the largest per-key estimate of the sync serializer.
+
+        Keys are deduplicated by object group (``model_name``, ``kv_rank``,
+        ``object_group_id``), the only fields a group kind depends on, so a
+        batch costs one estimate per group rather than per chunk.
+        """
+        if not keys:
+            return self.estimate_serialized_size(layout_desc)
+        per_group = {(k.model_name, k.kv_rank, k.object_group_id): k for k in keys}
+        return max(
+            self._serializer.estimate_serialized_size_for_key(layout_desc, key)
+            for key in per_group.values()
+        )
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        """Forward the resolver to the sync serializer and deserializer."""
+        self._serializer.set_object_group_kind_resolver(resolver)
+        self._deserializer.set_object_group_kind_resolver(resolver)
 
     # ----- Lifecycle -----
 
