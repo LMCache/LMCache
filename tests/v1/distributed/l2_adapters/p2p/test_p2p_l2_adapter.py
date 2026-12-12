@@ -210,6 +210,9 @@ def test_config_from_dict_roundtrip(endpoint: str) -> None:
     assert config.load_timeout_s == 6.0
     assert config.write_enabled is True
     assert config.store_timeout_s == 3.0
+    # Only the P2P controller marks discovered peers; a configured one keeps
+    # its configured order.
+    assert config.interchangeable is False
     assert config.write_l1_usage_threshold == 0.5
 
 

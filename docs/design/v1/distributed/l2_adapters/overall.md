@@ -405,7 +405,9 @@ an adapter into an L1 manager, whether it stays resident after the retrieve.
 
 `DefaultPrefetchPolicy` (`"default"`) serves each needed cell from the
 lowest-indexed tier that holds it and retains everything loaded from L2, as
-the default store policy keeps stored keys. `BufferOnlyPrefetchPolicy`
+the default store policy keeps stored keys (discovered P2P peers are an
+exception, see [Policy](../storage_controllers/prefetch_controller.md#policy)).
+`BufferOnlyPrefetchPolicy`
 (`"skip_l1"`) plans the same way and retains nothing, for buffer-only mode
 with the `"skip_l1"` store policy. `"retain"` is a deprecated alias of
 `"default"`.

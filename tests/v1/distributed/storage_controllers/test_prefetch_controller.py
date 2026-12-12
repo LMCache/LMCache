@@ -200,13 +200,16 @@ def make_controller(
     adapters: list,
     policy: PrefetchPolicy | None = None,
     inflight_watermark: float = 0.5,
+    adapter_descriptors: list[L2AdapterDescriptor] | None = None,
 ) -> PrefetchController:
     """Build a controller over one L1 manager and the given adapters."""
     return PrefetchController(
         l1_managers=[l1_manager],
         l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=make_l1_config())],
         l2_adapters=adapters,
-        adapter_descriptors=[make_descriptor(i) for i in range(len(adapters))],
+        adapter_descriptors=[make_descriptor(i) for i in range(len(adapters))]
+        if adapter_descriptors is None
+        else adapter_descriptors,
         policy=policy or BufferOnlyPrefetchPolicy(),
         inflight_watermark=inflight_watermark,
     )
@@ -2424,8 +2427,11 @@ class _PeerFuture:
             fn(self)
 
 
-def _peer_client(behavior: str, num_keys: int) -> MagicMock:
-    """A peer request client that ``holds`` the keys, or fails in one way."""
+def _peer_client(
+    behavior: str, num_keys: int, held: set[ObjectKey] | None = None
+) -> MagicMock:
+    """A peer request client that ``holds`` the keys, or fails in one way.
+    With ``held``, it holds only those keys and misses (size 0) the others."""
     client = MagicMock()
     failure = RuntimeError("peer failed")
     if behavior == "never_acks":
@@ -2436,6 +2442,22 @@ def _peer_client(behavior: str, num_keys: int) -> MagicMock:
         client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7)
     if behavior == "query_fails":
         client.p2p_query_lookup_results.return_value = _PeerFuture(exc=failure)
+    elif held is not None:
+        asked: list[list[ObjectKey]] = []
+
+        def lookup(keys: list[ObjectKey], _layouts: object) -> _PeerFuture:
+            asked.append(list(keys))
+            return _PeerFuture(value=len(asked) - 1)
+
+        client.p2p_lookup_and_lock.side_effect = lookup
+        client.p2p_query_lookup_results.side_effect = lambda lookup_id: _PeerFuture(
+            value=[
+                TransferChannelAddress(offset=i, size=1)
+                if key in held
+                else TransferChannelAddress(offset=0, size=0)
+                for i, key in enumerate(asked[lookup_id])
+            ]
+        )
     else:
         client.p2p_query_lookup_results.return_value = _PeerFuture(
             value=[TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
@@ -2446,39 +2468,57 @@ def _peer_client(behavior: str, num_keys: int) -> MagicMock:
 
 @contextmanager
 def _p2p_peers(
-    behaviors: list[str], num_keys: int
-) -> Iterator[tuple[list[P2PL2Adapter], list[MagicMock]]]:
+    behaviors: list[str],
+    num_keys: int,
+    held: list[set[ObjectKey]] | None = None,
+    interchangeable: bool = False,
+) -> Iterator[
+    tuple[list[P2PL2Adapter], list[MagicMock], MagicMock, list[L2AdapterDescriptor]]
+]:
     """P2P adapters over fake peers, with the peers' request clients; the
     real periodic notifier pulses their fds, as in a server. Reads complete
-    at once and succeed."""
-    clients = [_peer_client(b, num_keys) for b in behaviors]
+    at once and succeed. Also yields the transfer client and descriptors
+    built from the adapters' own configs."""
+    clients = [
+        _peer_client(b, num_keys, held[i] if held else None)
+        for i, b in enumerate(behaviors)
+    ]
+    read_sizes: list[int] = []
+
+    def submit_read(_local: object, remote: list[TransferChannelAddress]) -> int:
+        read_sizes.append(len(remote))
+        return len(read_sizes) - 1
+
     tc_client = MagicMock()
-    tc_client.submit_read.return_value = 1
-    tc_client.query_status.return_value = MagicMock(
-        is_finished=MagicMock(return_value=True), succeeded_mask=[True] * num_keys
+    tc_client.submit_read.side_effect = submit_read
+    tc_client.query_status.side_effect = lambda read_id: MagicMock(
+        is_finished=MagicMock(return_value=True),
+        succeeded_mask=[True] * read_sizes[read_id],
     )
     tc_ctx = MagicMock()
     tc_ctx.get_transfer_channel_client.return_value = tc_client
     tc_ctx.get_transfer_channel_address.side_effect = lambda pairs: [
         TransferChannelAddress(offset=o, size=n) for o, n in pairs
     ]
-    adapters = []
+    configs = [
+        P2PL2AdapterConfig(
+            peer_mq_server_url=f"grpc://peer{i}:5555",
+            peer_transfer_channel_server_url=f"peer{i}:7600",
+            lookup_timeout_s=30.0,
+            interchangeable=interchangeable,
+        )
+        for i in range(len(behaviors))
+    ]
     with (
         patch.object(p2p_mod, "P2PClient", side_effect=clients),
         patch.object(p2p_mod, "get_transfer_channel_context", return_value=tc_ctx),
     ):
-        for i in range(len(behaviors)):
-            adapters.append(
-                P2PL2Adapter(
-                    P2PL2AdapterConfig(
-                        peer_mq_server_url=f"grpc://peer{i}:5555",
-                        peer_transfer_channel_server_url=f"peer{i}:7600",
-                        lookup_timeout_s=30.0,
-                    )
-                )
-            )
+        adapters = [P2PL2Adapter(config) for config in configs]
+    descriptors = [
+        L2AdapterDescriptor(index=i, config=c) for i, c in enumerate(configs)
+    ]
     try:
-        yield adapters, clients
+        yield adapters, clients, tc_client, descriptors
     finally:
         for adapter in adapters:
             adapter.close()
@@ -2495,7 +2535,7 @@ class TestP2PPeerFailures:
         keys = [make_object_key(i) for i in range(4)]
         with (
             patch.object(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 0.2),
-            _p2p_peers([behavior, "holds"], len(keys)) as (adapters, _),
+            _p2p_peers([behavior, "holds"], len(keys)) as (adapters, _, _, _),
         ):
             ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
             ctrl.start()
@@ -2515,8 +2555,15 @@ class TestP2PPeerFailures:
         the read locks its lookups took, whether it was read from or not."""
         keys = [make_object_key(i) for i in range(4)]
         num_requests = 3
-        with _p2p_peers(["holds", "holds", "holds"], len(keys)) as (adapters, clients):
-            ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
+        with _p2p_peers(
+            ["holds", "holds", "holds"], len(keys), interchangeable=True
+        ) as (adapters, clients, _, descriptors):
+            ctrl = make_controller(
+                l1_manager,
+                adapters,
+                DefaultPrefetchPolicy(),
+                adapter_descriptors=descriptors,
+            )
             ctrl.start()
             try:
                 req_ids = [
@@ -2535,6 +2582,56 @@ class TestP2PPeerFailures:
             )
             assert locked == num_requests * len(keys)
             assert unlocked == locked
+
+    def test_a_full_copy_serves_a_hybrid_request_and_partial_locks_return(
+        self, l1_manager: DramL1Manager
+    ) -> None:
+        """A full-attention row and a windowed row; one discovered peer holds
+        only the full row, another holds both. One read takes every needed
+        cell from the full holder, and each peer gets back exactly the keys
+        it locked."""
+        full_keys = [make_object_key(i, gid=0) for i in range(3)]
+        sw_keys = [make_object_key(i, gid=1) for i in range(3)]
+        held = [set(full_keys), set(full_keys + sw_keys)]
+        with _p2p_peers(["holds"] * 2, 6, held, interchangeable=True) as (
+            adapters,
+            clients,
+            tc_client,
+            descriptors,
+        ):
+            ctrl = make_controller(
+                l1_manager,
+                adapters,
+                DefaultPrefetchPolicy(),
+                adapter_descriptors=descriptors,
+            )
+            ctrl.start()
+            try:
+                req_id = ctrl.submit_prefetch_request(
+                    make_spec(
+                        [
+                            make_group(full_keys, gid=0),
+                            make_group(sw_keys, gid=1, window=2),
+                        ]
+                    )
+                )
+                result = wait_for_result(ctrl, req_id, timeout=5.0)
+            finally:
+                ctrl.stop()
+        assert row_bits(result, 0) == [0, 1, 2]
+        assert row_bits(result, 1) == [1, 2]
+        # One read of all five needed cells: only peer 1 holds them all.
+        (read,) = tc_client.submit_read.call_args_list
+        assert len(read.args[1]) == 5
+        for client, peer_held in zip(clients, held, strict=True):
+            asked = client.p2p_lookup_and_lock.call_args_list
+            locked = [str(k) for c in asked for k in c.args[0] if k in peer_held]
+            unlocked = [
+                str(k)
+                for c in client.p2p_unlock_objects.call_args_list
+                for k in c.args[0]
+            ]
+            assert sorted(unlocked) == sorted(locked)
 
 
 # =============================================================================
