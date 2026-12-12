@@ -775,14 +775,14 @@ class StorageManagerConfig:
     (in flight, or loaded but not yet consumed) before new prefetch requests
     wait. """
 
-    prefetch_load_timeout: float | None = None
-    """L2 prefetch budget (seconds), including queueing and lookup; None disables."""
-
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
 
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
+
+    prefetch_load_timeout: float | None = None
+    """L2 prefetch budget (seconds), including queueing and lookup; None disables."""
 
     def __post_init__(self) -> None:
         if not self.l1_manager_configs:

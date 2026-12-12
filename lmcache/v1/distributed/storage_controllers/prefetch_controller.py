@@ -20,7 +20,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 import enum
 import itertools
 import math
@@ -1813,25 +1813,25 @@ class PrefetchController(StorageControllerInterface):
             if adapter_idx not in signaled_adapters:
                 continue
             task_id = request.inflight_load_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_load_result(task_id)
-            if result is None:
-                continue
-
-            # The load task was submitted with the keys of ``planned`` in
-            # row-major order, so ``result`` is a flat bitmap over them.
             planned = states.l2_locked_keys[adapter_idx]
-            loaded = _scatter_bitmaps(planned, result)
-            failed = planned - loaded
             l1_idx = self._get_l2_affinity_manager(adapter_idx)
             l1_manager = self._l1_managers[l1_idx]
-
-            loaded_keys = _gather_keys(request.key_groups, loaded)
-            failed_keys = _gather_keys(request.key_groups, failed)
-
-            if request.resource_state is ResourceState.DRAINING:
-                if loaded_keys:
+            try:
+                result = self._l2_adapters[adapter_idx].query_load_result(task_id)
+                if result is None:
+                    continue
+                loaded = _scatter_bitmaps(planned, result)
+                loaded_keys = _gather_keys(request.key_groups, loaded)
+                if request.resource_state is ResourceState.DRAINING and loaded_keys:
                     l1_manager.finish_prefetch(loaded_keys, tag=tag)
-            else:
+            except Exception:
+                # Other adapters may still be writing into the same L1 pool.
+                logger.exception("L2 adapter %d failed load %d", adapter_idx, task_id)
+                loaded = planned.zeros_like()
+                loaded_keys = []
+
+            failed_keys = _gather_keys(request.key_groups, planned - loaded)
+            if request.resource_state is ResourceState.ACTIVE:
                 for row, keys in _gather_keys_by_row(request.key_groups, loaded):
                     if keys:
                         l1_manager.finish_write_and_reserve_read(
@@ -2004,6 +2004,12 @@ class PrefetchController(StorageControllerInterface):
                 request.resource_state is not ResourceState.DRAINING
             ),
         )
+        self._publish_miss(request, timed_out=False)
+        self._retire_request(request)
+
+    def _publish_miss(
+        self, request: InFlightPrefetchRequest, *, timed_out: bool
+    ) -> None:
         empty = Bitmap2D.zeros(len(request.key_groups), len(request.key_groups[0].keys))
         self._publish_result(
             request,
@@ -2012,9 +2018,8 @@ class PrefetchController(StorageControllerInterface):
                 l1_hit_cells=empty.zeros_like().to_list(),
                 l2_hit_cells=empty.zeros_like().to_list(),
             ),
-            timed_out=False,
+            timed_out=timed_out,
         )
-        self._retire_request(request)
 
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
         """Remove a finished request from in-flight tracking once."""
@@ -2098,20 +2103,18 @@ class PrefetchController(StorageControllerInterface):
                 self._finish_drain(request)
 
         # Armed deadlines are ordered within each queue.
-        expired: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
         for queue in (self._high_priority_queue, self._pending_queue):
             exempt: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
             while queue:
-                queued_deadline = queue[0][1].deadline_at
-                if queued_deadline is None:
+                request_id, spec = queue[0]
+                if spec.deadline_at is None:
                     exempt.append(queue.popleft())
-                elif queued_deadline <= now:
-                    expired.append(queue.popleft())
+                elif spec.deadline_at <= now:
+                    queue.popleft()
+                    self._expire_queued_request(request_id, spec)
                 else:
                     break
             queue.extendleft(reversed(exempt))
-        for request_id, spec in expired:
-            self._expire_queued_request(request_id, spec)
 
     def _expire_queued_request(
         self,
@@ -2119,9 +2122,8 @@ class PrefetchController(StorageControllerInterface):
         spec: PrefetchTaskSpec,
     ) -> None:
         """Publish an expired queued request's L1 hits without starting L2 I/O."""
-        flattened_keys = list(
-            itertools.chain.from_iterable(group.keys for group in spec.key_groups)
-        )
+        request = _build_request(request_id, spec)
+        flattened_keys = request.get_flattened_keys()
         self._event_bus.publish(
             Event(
                 event_type=EventType.L2_PREFETCH_LOOKUP_SUBMITTED,
@@ -2135,21 +2137,29 @@ class PrefetchController(StorageControllerInterface):
                 },
             )
         )
-        request = _build_request(request_id, spec)
-        self._lock_l1_keys(request)
-        hit_length = self._finish_request(request, timed_out=True)
+        self._finish_timeout(request, "queued", self._clock())
         request.resource_state = ResourceState.RETIRED
-        self._status_deadline_timeouts += 1
-        self._emit_deadline_timeout("queued", request, hit_length, self._clock())
 
-    def _emit_deadline_timeout(
+    def _finish_timeout(
         self,
-        phase: str,
         request: InFlightPrefetchRequest,
-        retained_chunks: int,
+        phase: Literal["queued", "lookup", "load"],
         now: float,
     ) -> None:
-        """Report deadline phase, elapsed time, and retained/missed chunks."""
+        """Return a miss if fallback fails, leaving pending I/O alone."""
+        try:
+            if phase == "queued":
+                self._lock_l1_keys(request)
+            retained_chunks = self._finish_request(request, timed_out=True)
+        except Exception:
+            logger.exception(
+                "Prefetch %d failed during %s fallback", request.request_id, phase
+            )
+            self._release_l1_read_locks(request)
+            self._publish_miss(request, timed_out=True)
+            retained_chunks = 0
+
+        self._status_deadline_timeouts += 1
         budget = self._l2_load_timeout
         elapsed = (
             now - (request.deadline_at - budget)
@@ -2192,15 +2202,10 @@ class PrefetchController(StorageControllerInterface):
                     self._l2_adapters[adapter_idx].submit_unlock(keys)
             request.key_states.l2_locked_keys = MapState()
 
-        hit_length = self._finish_request(request, timed_out=True)
-        request.resource_state = ResourceState.DRAINING
-        self._status_deadline_timeouts += 1
-        self._emit_deadline_timeout(
-            "lookup" if phase is PrefetchPhase.LOOKUP else "load",
-            request,
-            hit_length,
-            now,
+        self._finish_timeout(
+            request, "lookup" if phase is PrefetchPhase.LOOKUP else "load", now
         )
+        request.resource_state = ResourceState.DRAINING
 
     def _finish_drain(self, request: InFlightPrefetchRequest) -> None:
         """Retire completed drain work without releasing caller-owned locks."""

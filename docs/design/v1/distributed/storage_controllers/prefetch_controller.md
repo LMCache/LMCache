@@ -221,11 +221,10 @@ resident and evictable. Which locked cells are in the hit is the policy's
 decision: under `prefix` the fold, under `full` every locked cell, under
 `whole_chunk` the columns locked in every row.
 
-**Errors.** Any exception while advancing a request aborts it
-(`_abort_request`): the three maps are walked to return L2 locks, delete
-staging buffers and release L1 read locks, an all-zero result is published,
-and the request is retired. `stop()` does the same for every in-flight
-request. Outstanding adapter tasks are left to complete on their own.
+**Errors.** A failed load result affects only that adapter's keys. Other
+loads keep their buffers and locks. If a deadline fallback fails, the caller
+receives a miss and the controller continues with the next request.
+Other errors abort the request and release its tracked resources.
 
 ## Load deadline
 

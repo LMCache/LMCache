@@ -280,19 +280,24 @@ class TestLoadDeadline:
             adapter.close()
 
     def test_drain_error_preserves_published_read_locks(self, l1_manager, monkeypatch):
-        """A late adapter error cannot release the timeout caller's cache hit."""
+        """A failed load must leave the caller and the other writer alone."""
+        failing = make_gated_adapter()
         slow = make_gated_adapter()
         fast = make_gated_adapter()
         fast.release_loads()
         clock = FakeClock()
-        ctrl = make_controller_multi(l1_manager, [slow, fast], clock, timeout=5.0)
-        keys = [make_object_key(i) for i in range(2)]
+        ctrl = make_controller_multi(
+            l1_manager, [failing, slow, fast], clock, timeout=5.0
+        )
+        keys = [make_object_key(i) for i in range(3)]
         layout = make_layout()
         ctrl.start()
         try:
             store_keys_in_l2(fast, keys[:1], layout)
-            store_keys_in_l2(slow, keys[1:], layout)
+            store_keys_in_l2(failing, keys[1:2], layout)
+            store_keys_in_l2(slow, keys[2:], layout)
             req = submit(ctrl, keys)
+            assert failing.load_entered.wait(10.0)
             assert slow.load_entered.wait(10.0)
             assert fast.load_result_consumed.wait(10.0)
             clock.advance(10.0)
@@ -301,7 +306,7 @@ class TestLoadDeadline:
             assert result is not None
             assert result.hit_cells[0].get_indices_list() == [0]
 
-            original_query = slow.query_load_result
+            original_query = failing.query_load_result
 
             def fail_after_load(task_id):
                 result = original_query(task_id)
@@ -309,14 +314,21 @@ class TestLoadDeadline:
                     raise RuntimeError("late adapter result error")
                 return result
 
-            monkeypatch.setattr(slow, "query_load_result", fail_after_load)
+            monkeypatch.setattr(failing, "query_load_result", fail_after_load)
+            failing.release_loads()
+            assert wait_for_condition(lambda: failing.debug_get_locked_key_count() == 0)
+            assert slow.debug_get_locked_key_count() == 1
+            assert l1_manager.report_status()["staging_object_count"] == 1
             slow.release_loads()
             assert wait_for_condition(lambda: in_flight_count(ctrl) == 0)
+            assert wait_for_condition(lambda: slow.debug_get_locked_key_count() == 0)
+            assert l1_manager.report_status()["staging_object_count"] == 0
             assert ctrl.query_prefetch_result(req) is None
             assert l1_manager.unsafe_read(keys[:1])[keys[0]][0] == L1Error.SUCCESS
             l1_manager.finish_read(keys[:1])
         finally:
             ctrl.stop()
+            failing.close()
             slow.close()
             fast.close()
 
@@ -434,7 +446,7 @@ class TestLoadDeadline:
             l1_manager, adapter, clock, timeout=0.005, inflight_watermark=1e-6
         )
         layout = make_layout()
-        busy, warm, queued = [make_object_key(i) for i in range(3)]
+        busy, warm, queued, bad = [make_object_key(i) for i in range(4)]
         store_keys_in_l2(adapter, [busy, warm], layout)
         write_keys_to_l1(l1_manager, [queued], layout)
         touch = Mock(wraps=l1_manager.touch_keys)
@@ -452,11 +464,26 @@ class TestLoadDeadline:
                 )
             )
             assert wait_for_condition(lambda: ctrl.report_status()[queue_size] == 1)
+            reserve_read = l1_manager.reserve_read
+
+            def fail_one_lookup(keys, read_locks):
+                if keys == [bad]:
+                    raise RuntimeError("queued lookup failed")
+                return reserve_read(keys, read_locks)
+
+            monkeypatch.setattr(l1_manager, "reserve_read", fail_one_lookup)
             poller.poll.reset_mock()
+            failed_req = ctrl.submit_prefetch_request(
+                single_row_spec([bad], priority=PrefetchPriority.HIGH)
+            )
             queued_req = ctrl.submit_prefetch_request(
                 single_row_spec([queued], priority=priority)
             )
-            assert wait_for_condition(lambda: ctrl.report_status()[queue_size] == 2)
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["pending_queue_size"]
+                + ctrl.report_status()["high_priority_queue_size"]
+                == 3
+            )
             assert wait_for_condition(
                 lambda: any(
                     0 < call.args[0] < 20 for call in poller.poll.call_args_list
@@ -464,12 +491,14 @@ class TestLoadDeadline:
             )
             clock.advance(1)
             assert wait_for_condition(lambda: result_ready(ctrl, queued_req))
+            failed = ctrl.query_prefetch_result(failed_req)
+            assert failed is not None and failed.hit_cells[0].popcount() == 0
             result = ctrl.query_prefetch_result(queued_req)
             assert result is not None and result.l1_hit_count == 1
             assert result.l1_owners == {queued: l1_manager.l1_manager_id}
             touch.assert_any_call([queued])
             assert not result_ready(ctrl, warm_req)
-            assert ctrl.report_status()["deadline_timeout_count"] == 2
+            assert ctrl.report_status()["deadline_timeout_count"] == 3
             assert wait_for_condition(
                 lambda: any(
                     e.event_type == EventType.L2_PREFETCH_DEADLINE
