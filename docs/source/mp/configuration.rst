@@ -975,6 +975,8 @@ logging, tracing).
      - ``10.0``
      - Seconds between extra-logging emissions.
 
+An optional ``engine_id`` scopes layout selection to one engine replica.
+
 vLLM Client Configuration
 --------------------------
 
@@ -1109,11 +1111,6 @@ A revision vLLM cannot resolve (local model path, ModelScope, offline Hub
 lookup) is sent literally; pinning a commit hash keeps the identity stable
 across restarts. Engines that do not pass ``--revision`` add no tag and keep
 their existing cache namespace.
-
-The KV layout registry is keyed by model name and world size, so engines at two
-revisions of one model ID share the registered layout. That is correct as long
-as the revisions keep the same cache layout, which is the case for weights-only
-revisions.
 
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

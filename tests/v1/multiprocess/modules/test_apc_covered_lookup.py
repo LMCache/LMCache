@@ -356,8 +356,13 @@ def test_end_session_refreshes_both_tiers():
     ctx = _lookup_ctx(4)
     session = MagicMock()
     session.lookup_ipc_key = _make_key(4)
+    session.lookup_layout = None
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
+    ctx.layout_desc_registry.find_group_shard_geometry.return_value = (
+        (0,),
+        DEFAULT_SHARD_REPLICATION_DESC,
+    )
 
     LookupModule(ctx).end_session("r")
 

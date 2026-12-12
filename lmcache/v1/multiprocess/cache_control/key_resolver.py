@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, with_engine_id
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
@@ -78,6 +78,7 @@ def lookup_ipc_key(
     cache_salt: str,
     *,
     tags: Mapping[str, str] | None = None,
+    engine_id: str | None = None,
 ) -> IPCCacheServerKey:
     """Build the lookup-side IPC key for a parallel setup.
 
@@ -113,9 +114,10 @@ def lookup_ipc_key(
         token_ids=[],
         request_id="",
         cache_salt=cache_salt,
-        request_configs={
-            f"lmcache.tag.{name}": value for name, value in matching_tags.items()
-        },
+        request_configs=with_engine_id(
+            {f"lmcache.tag.{name}": value for name, value in matching_tags.items()},
+            engine_id,
+        ),
     )
 
 

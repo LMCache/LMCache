@@ -45,6 +45,7 @@ def _payload(
     instance: int = 1,
     profile: KVEventProfile | None = PROFILE,
     chunk_size: int | None = None,
+    engine_id: str | None = None,
 ) -> tuple[Any, ...]:
     return (
         instance,
@@ -57,6 +58,7 @@ def _payload(
         profile,
         chunk_size,
         None,
+        engine_id,
     )
 
 
@@ -282,6 +284,10 @@ def test_registration_errors_reach_client_and_leave_server_usable(
         client.unregister_kv_cache(1).result(timeout=5)
         client.unregister_kv_cache(2).result(timeout=5)
         assert client.register_kv_cache(*_payload(3, None)).result(timeout=5) is None
+        registry = module.context.layout_desc_registry
+        client.register_kv_cache(*_payload(4, None, 512, "replica")).result(timeout=5)
+        assert registry.get_chunk_size("model", 2, "replica") == 512
+        assert registry.get_chunk_size("model", 2) == 256
     finally:
         client.close()
         server.close()
@@ -305,6 +311,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         EngineType.VLLM,
         {},
         [],
+        None,
         None,
         None,
         None,

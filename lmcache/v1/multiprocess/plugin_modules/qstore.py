@@ -900,8 +900,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
 
         KV objects follow the engine's KV registration; query objects
         (``<model>##query``) follow the Q ring's own, which ``store_q`` stored
-        them with. Every registration of a model has the same layout (the
-        server keeps one per model), so any matching one serves.
+        them with. Legacy transfers use the unscoped registration.
         """
         kv_entries = (
             self._kv_module.context_entries_snapshot().values()
@@ -909,6 +908,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             else ()
         )
         for entry in [*kv_entries, *self.context_entries_snapshot().values()]:
+            if entry.engine_id is not None:
+                continue
             if entry.model_name == model_name and entry.world_size == world_size:
                 return entry
         return None

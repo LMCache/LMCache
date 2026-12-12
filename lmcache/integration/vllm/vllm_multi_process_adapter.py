@@ -46,6 +46,7 @@ from lmcache.v1.common.custom_types import (
     KVEventRecord,
     RequestSnapshot,
     RequestSnapshotEntry,
+    with_engine_id,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
@@ -601,6 +602,8 @@ def _connector_request_api_key(extra_config: dict[str, Any] | None) -> str | Non
 
 
 class LMCacheMPSchedulerAdapter:
+    engine_id: str | None = None
+
     def __init__(
         self,
         server_urls: list[str],
@@ -615,6 +618,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        engine_id: str | None = None,
     ):
         """
         Args:
@@ -679,6 +683,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -1295,6 +1300,7 @@ class LMCacheMPSchedulerAdapter:
         """
         # NOTE: for the scheduler adapter, we don't have a worker id,
         # so we set it to None in the key.
+        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,
@@ -1337,6 +1343,8 @@ class LMCacheMPSchedulerAdapter:
 
 
 class LMCacheMPWorkerAdapter:
+    engine_id: str | None = None
+
     def __init__(
         self,
         server_url: str,
@@ -1350,6 +1358,7 @@ class LMCacheMPWorkerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
+        engine_id: str | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
 
@@ -1505,6 +1514,7 @@ class LMCacheMPWorkerAdapter:
         self._returned_finished: set[str] = set()
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
 
         # Read chunk size from lmcache
@@ -1772,6 +1782,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                engine_id=self.engine_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
@@ -2721,6 +2732,7 @@ class LMCacheMPWorkerAdapter:
         Returns:
             IPCCacheServerKey: The constructed key.
         """
+        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,

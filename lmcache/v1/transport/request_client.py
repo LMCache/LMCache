@@ -58,6 +58,7 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 

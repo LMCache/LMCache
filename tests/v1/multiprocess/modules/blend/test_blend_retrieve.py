@@ -6,6 +6,7 @@ wave slotting, and the fallback gates (non-lazy objects, compressed groups).
 Moved from test_blend_load_store_opts.py in the blend package split."""
 
 # Standard
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,11 +15,13 @@ import pytest
 
 # First Party
 from lmcache import device_ops  # noqa: F401
+from lmcache.v1.common import custom_types
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import (
-    DEFAULT_SHARD_REPLICATION_DESC,
+    MemoryLayoutDesc,
     ShardReplicationDesc,
 )
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
@@ -710,7 +713,6 @@ def _unretrieved_ctx(
 ) -> MagicMock:
     """Mock server context with a REAL SessionManager (no cleanup thread)."""
     # First Party
-    from lmcache.v1.common.attn_window import AttnWindowDesc
     from lmcache.v1.multiprocess.session import SessionManager
 
     ctx = MagicMock()
@@ -719,14 +721,7 @@ def _unretrieved_ctx(
     ctx.event_bus.has_subscribers.return_value = False
     # Prefix leg: no full chunk hashes -> handle None -> 0 coverage.
     ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
-    # One registered attention-only object group.
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1], world_size=1, group_kinds=("attention",)
-    )
+    ctx.layout_desc_registry = LayoutDescRegistry()
     ctx.session_manager = SessionManager(
         hasher=MagicMock(), ttl=ttl, cleanup_interval=None
     )
@@ -739,16 +734,20 @@ def _unretrieved_blend(ctx: MagicMock):
     return BlendModule(ctx, lmcache_driven_transfer=MagicMock())
 
 
-def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
-    """Register ``_UNRETRIEVED_N_CHUNKS`` fingerprints and run a lookup that
-    finds them all shifted (prefix coverage 0), i.e. the sparse leg locks
-    every chunk once per rank sharing it (``tp_replicas``). Returns the
-    lookup key."""
-    # First Party
-    from lmcache.v1.common.custom_types import IPCCacheServerKey
-
-    blend._ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        ShardReplicationDesc(group_tp_replicas=(tp_replicas,))
+def _run_unretrieved_lookup(
+    blend, request_id: str, tp_replicas: int = 1, engine_id: str | None = None
+):
+    """Return the lookup key and shifted matches whose locks the session owns."""
+    registry = blend._ctx.layout_desc_registry
+    shards = ShardReplicationDesc((tp_replicas,))
+    registry.register(
+        "m",
+        tp_replicas,
+        MemoryLayoutDesc([], []),
+        _UNRETRIEVED_CHUNK,
+        "blake3",
+        shard_replication_desc=shards,
+        engine_id=engine_id,
     )
 
     n_tokens = _UNRETRIEVED_N_CHUNKS * _UNRETRIEVED_CHUNK
@@ -762,20 +761,21 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
     assert indexed == _UNRETRIEVED_N_CHUNKS
 
     query = list(range(50_000, 50_128)) + stored_tokens
-    key = IPCCacheServerKey(
+    key = custom_types.IPCCacheServerKey(
         model_name="m",
-        world_size=1,
+        world_size=tp_replicas,
         worker_id=None,
         token_bytes=pack_token_ids(query),
         start=0,
         end=len(query),
         request_id=request_id,
+        request_configs=custom_types.with_engine_id(None, engine_id),
     )
-    result = blend.cb_unified_lookup(key, tp_size=1)
+    result = blend.cb_unified_lookup(key, tp_size=tp_replicas)
     assert result is not None
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
-    return key
+    return key, result.non_prefix_segments
 
 
 def test_session_end_releases_unretrieved_sparse_locks():
@@ -794,18 +794,28 @@ def test_session_end_releases_unretrieved_sparse_locks():
     assert storage.outstanding() == 0
 
 
-def test_session_end_releases_whole_reservation_mla():
-    """An MLA-style lookup (8 ranks share each object) reserves 8 locks per
-    key; the destroy listener must release the whole reservation, not 1 per
-    key."""
+def test_failed_retrieve_after_unregister_releases_read_locks_at_session_end():
     storage = _LockCountingStorageManager()
     ctx = _unretrieved_ctx(storage)
     blend = _unretrieved_blend(ctx)
+    key, matches = _run_unretrieved_lookup(blend, "req-mla", 2, "a")
+    registry = ctx.layout_desc_registry
+    registry.register("m", 2, MemoryLayoutDesc([], []), 256, "blake3", engine_id="b")
+    assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
-    _run_unretrieved_lookup(blend, "req-mla", tp_replicas=8)
-    assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 8
-
-    ctx.session_manager.remove("req-mla")
+    _, gpu_context, rope, _ = _build_plan_engine_and_context(num_groups=1)
+    blend._transfer_module.get_and_touch_context_entry.return_value.cache_context = (
+        gpu_context
+    )
+    blend._cb_rope_state[1] = rope
+    registry.unregister("m", 2, "a")
+    blocks = [[0] * (key.end // 4)]
+    with pytest.raises(ValueError, match="engine ID 'a'"):
+        blend.cb_retrieve_pre_computed(
+            replace(key, worker_id=0), matches, blocks, 1, b""
+        )
+    assert registry.list_engine_ids("m", 2) == ("b",)
+    ctx.session_manager.remove(key.request_id)
     assert storage.outstanding() == 0
 
 
@@ -817,12 +827,12 @@ def test_repeat_lookup_releases_superseded_stash():
     ctx = _unretrieved_ctx(storage)
     blend = _unretrieved_blend(ctx)
 
-    key = _run_unretrieved_lookup(blend, "req-repeat", tp_replicas=2)
+    key, _ = _run_unretrieved_lookup(blend, "req-repeat", tp_replicas=2)
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
     # Repeat lookup: a fresh reservation is taken and the previous stash's
     # reservation is released at overwrite — never both held.
-    result = blend.cb_unified_lookup(key, tp_size=1)
+    result = blend.cb_unified_lookup(key, tp_size=2)
     assert result is not None
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 

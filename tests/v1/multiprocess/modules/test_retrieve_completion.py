@@ -160,7 +160,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         TokenHasher(_CHUNK_SIZE),
         event_backend=cast(Any, backend),
     )
-    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda iid: entry)
+    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda iid, key: entry)
     key = SimpleNamespace(
         request_id="r", cache_salt="", end=2, has_unfull_chunk=lambda size: False
     )
@@ -296,7 +296,7 @@ def test_a_reaped_entry_is_not_kept_alive_by_its_pending_retrieve(
         )
     ]
     monkeypatch.setattr(
-        harness.module, "get_and_touch_context_entry", lambda iid: registered[0]
+        harness.module, "get_and_touch_context_entry", lambda iid, key: registered[0]
     )
     response = harness.retrieve()
     entry = weakref.ref(registered[0])

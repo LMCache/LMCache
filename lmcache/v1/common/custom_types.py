@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -24,6 +24,24 @@ Key Types:
   - Or, from a client that hashes itself, chunk_hashes instead of token_bytes
   - Converted to ObjectKey for storage operations via ipc_key_to_object_keys()
 """
+
+
+ENGINE_ID_CONFIG = "lmcache.routing.engine_id"
+
+
+def with_engine_id(
+    configs: dict[str, object] | None, engine_id: str | None
+) -> dict[str, object] | None:
+    if engine_id is None:
+        return configs
+    return {**(configs or {}), ENGINE_ID_CONFIG: engine_id}
+
+
+def get_engine_id(configs: Mapping[str, object] | None) -> str | None:
+    engine_id = (configs or {}).get(ENGINE_ID_CONFIG)
+    if engine_id is not None and (not isinstance(engine_id, str) or not engine_id):
+        raise ValueError(f"{ENGINE_ID_CONFIG} must be a non-empty string")
+    return engine_id
 
 
 @dataclass(frozen=True)
@@ -378,6 +396,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass

@@ -308,7 +308,9 @@ class BlendModule(
             return
         keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"))
+        finish_lookup_read(
+            self._ctx, stash["key"], keys, stash.get("l1_owners"), stash.get("shards")
+        )
         logger.info(
             "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),

@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess.cache_control.errors import (
     Unavailable,
 )
 from lmcache.v1.multiprocess.cache_control.prefetch_service import PrefetchService
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 
 CHUNK_SIZE = 4
 CHUNKS = 2
@@ -53,33 +54,34 @@ class _StorageManager:
         return _Handle(sum(len(row.keys) for row in self.rows))
 
 
-class _Registry:
+class _Registry(LayoutDescRegistry):
     """The node's per-(model, world size) layouts and windows."""
 
     def __init__(self, layouts, windows, attn_raises: bool = False) -> None:
+        super().__init__()
         self._layouts = layouts
         self._windows = windows
         self._attn_raises = attn_raises
         self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
 
-    def find_group_layout_descs(self, model_name, world_size):
+    def find_group_layout_descs(self, model_name, world_size, engine_id=None):
         return self._layouts
 
-    def find_attn_desc(self, model_name, world_size):
+    def find_attn_desc(self, model_name, world_size, engine_id=None):
         if self._attn_raises:
             raise ValueError("no attention-window descriptor registered")
         return self._windows
 
-    def find_shard_replication_desc(self, model_name, world_size):
+    def find_shard_replication_desc(self, model_name, world_size, engine_id=None):
         return ShardReplicationDesc()
 
-    def get_token_hasher(self, model_name, world_size):
+    def get_token_hasher(self, model_name, world_size, engine_id=None):
         return self._token_hasher
 
 
 @dataclass
 class _Context:
-    layout_desc_registry: _Registry
+    layout_desc_registry: LayoutDescRegistry
 
 
 @dataclass
@@ -92,7 +94,7 @@ def _layout(width: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([width])], dtypes=[torch.float16])
 
 
-def _service(registry: _Registry) -> tuple[PrefetchService, _StorageManager]:
+def _service(registry: LayoutDescRegistry) -> tuple[PrefetchService, _StorageManager]:
     storage = _StorageManager()
     engine = _Engine(context=_Context(registry), storage_manager=storage)
     return PrefetchService(engine), storage
@@ -136,7 +138,11 @@ def test_a_registered_group_without_a_layout_is_a_bad_request():
 def test_a_model_without_separate_groups_still_warms_its_one_group():
     """The ordinary case is one group; it must come out exactly as before."""
     windows = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
-    service, storage = _service(_Registry({0: _layout(8)}, windows))
+    registry = LayoutDescRegistry()
+    registry.register(
+        "m", 2, _layout(8), CHUNK_SIZE, "blake3", attn_desc=windows, engine_id="replica"
+    )
+    service, storage = _service(registry)
 
     _submit(service)
 

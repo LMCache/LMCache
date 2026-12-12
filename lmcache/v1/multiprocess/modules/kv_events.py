@@ -15,6 +15,7 @@ from lmcache.v1.common.custom_types import (
     KV_EVENT_MEDIUM_CPU,
     KVEventBatch,
     KVEventRecord,
+    get_engine_id,
 )
 from lmcache.v1.distributed.api import ObjectKey, get_kv_worker_ids
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -79,24 +80,21 @@ class CommittedKVResidency:
         """
         self._owners.setdefault(key, set()).add(l1_tag)
 
-    def evict(self, key: ObjectKey, l1_tag: str) -> None:
-        """Forget one L1 copy, removing owner state when its final copy is gone.
-
-        Args:
-            key: The object removed from L1.
-            l1_tag: The L1 manager that removed it. Unknown copies are ignored.
-        """
+    def evict(self, key: ObjectKey, l1_tag: str) -> bool:
+        """Remove an owner and report whether the object has no known copies."""
         owners = self._owners.get(key)
         if owners is not None:
             owners.discard(l1_tag)
             if not owners:
                 del self._owners[key]
+        return not owners
 
-    def is_committed(self, key: ObjectKey) -> bool:
+    def is_committed(self, key: ObjectKey, *, any_engine: bool = False) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
 
         Args:
             key: Any object identifying the chunk's model, world, salt, tags and hash.
+            any_engine: Check other registrations before withdrawing an announcement.
 
         Returns:
             False for missing or empty registered geometry, or an
@@ -104,8 +102,27 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
-        if not world_size or geometry is None:
+        if not world_size:
+            return False
+        engine_id = get_engine_id(key.extra_attributes)
+        if self._has_required_shards(key, world_size, engine_id):
+            return True
+        return any_engine and any(
+            self._has_required_shards(key, world_size, other)
+            for other in (
+                None,
+                *self._layouts.list_engine_ids(key.model_name, world_size),
+            )
+            if other != engine_id
+        )
+
+    def _has_required_shards(
+        self, key: ObjectKey, world_size: int, engine_id: str | None
+    ) -> bool:
+        geometry = self._layouts.find_group_shard_geometry(
+            key.model_name, world_size, engine_id
+        )
+        if geometry is None:
             return False
         groups, replication = geometry
         return all(
@@ -411,20 +428,23 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             chunks: dict[_ChunkKey, ObjectKey] = {}
             for key in keys:
                 if evicted:
-                    self._residency.evict(key, l1_tag)
+                    if not self._residency.evict(key, l1_tag):
+                        continue
                 else:
                     self._residency.commit(key, l1_tag)
                 chunks[_chunk_key(key)] = key
             for chunk, key in chunks.items():
                 announced = self._announced.get(chunk)
-                if not self._residency.is_committed(key):
-                    if announced is not None:
+                if evicted:
+                    if announced is not None and not self._residency.is_committed(
+                        key, any_engine=True
+                    ):
                         del self._announced[chunk]
                         self._append_kv_event(
                             KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]
                         )
                     continue
-                if evicted:
+                if not self._residency.is_committed(key):
                     continue
                 # Refresh aged-out records on a new commit so replay can recover.
                 if announced is not None and announced >= self._kv_event_log[0].seq:

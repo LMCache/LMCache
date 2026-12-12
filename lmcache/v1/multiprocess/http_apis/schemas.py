@@ -62,6 +62,7 @@ class PrefetchRequest:
     target_tier: Tier = Tier.L1
     tags: Mapping[str, str] = field(default_factory=dict)
     keys: list[EncodedObjectKey] = field(default_factory=list)
+    engine_id: str | None = None
 
     def __post_init__(self) -> None:
         if bool(self.keys) == bool(self.token_ids):

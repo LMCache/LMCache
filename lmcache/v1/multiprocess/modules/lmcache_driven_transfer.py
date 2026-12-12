@@ -14,6 +14,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev
+from lmcache.v1.common import custom_types
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -332,6 +333,7 @@ class ContextEntry:
     event_backend: EventIPCBackend | None = None
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
+    engine_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
@@ -539,7 +541,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Return the shared engine context. Exposed for testing only."""
         return self._ctx
 
-    def get_and_touch_context_entry(self, instance_id: int) -> ContextEntry | None:
+    def get_and_touch_context_entry(
+        self, instance_id: int, key: IPCCacheServerKey | None = None
+    ) -> ContextEntry | None:
         """Return the entry for ``instance_id``, refreshing its last-seen time.
 
         The refresh keeps an actively transferring worker from being reaped
@@ -556,6 +560,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             entry = self._cache_contexts.get(instance_id)
             if entry is not None:
+                if key is not None and entry.engine_id != custom_types.get_engine_id(
+                    key.request_configs
+                ):
+                    raise InvalidRequestError("Worker engine ID mismatch")
                 entry.last_seen = now
             return entry
 
@@ -663,7 +671,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -685,7 +693,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
 
-        for instance_id, entry in self.context_entries_snapshot().items():
+        entries = self.context_entries_snapshot().items()
+        for instance_id, entry in sorted(
+            entries, key=lambda item: item[1].engine_id is not None
+        ):
             registered_gpu_ids.append(instance_id)
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
@@ -726,6 +737,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -802,10 +814,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "worker_set_id cannot change for a registered instance"
                 )
             for registered_id, entry in self._cache_contexts.items():
-                same_context = (entry.model_name, entry.world_size) == (
-                    model_name,
-                    world_size,
-                )
+                same_context = (
+                    entry.model_name,
+                    entry.world_size,
+                    entry.engine_id,
+                ) == (model_name, world_size, engine_id)
                 if same_context and entry.event_profile != event_profile:
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "
@@ -826,6 +839,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {instance_id} is already registered with "
@@ -889,13 +903,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                engine_id=engine_id,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
@@ -908,6 +923,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_backend=event_backend,
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
+                engine_id=engine_id,
                 shard_geometry=shard_geometry,
             )
 
@@ -1040,7 +1056,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
+        entry = self.get_and_touch_context_entry(instance_id, key)
         if entry is None:
             # The worker can reconnect to a replacement server before its next
             # registration probe. No device work was submitted in that window,
@@ -1432,7 +1448,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id)
+        entry = self.get_and_touch_context_entry(instance_id, key)
         if entry is None:
             # See store(): there is no completion event because no device work
             # was submitted. The False result lets the caller recover or
