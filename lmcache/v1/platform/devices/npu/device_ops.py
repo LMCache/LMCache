@@ -35,6 +35,16 @@ import lmcache.lmcache_native as lmcache_native
 #: Chunks per kernel launch, matching the CUDA kernel's limit.
 MAX_CHUNKS_PER_LAUNCH = 4
 
+# Same allow-list as prepare_group in csrc/ascend/mp_mem_kernels.cpp.
+_NATIVE_BLOCK_TRANSFER_FORMATS: frozenset[lmcache_native.EngineKVFormat] = frozenset(
+    {
+        lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS,
+        lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS,
+        lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS,
+        lmcache_native.EngineKVFormat.NL_X_NP_X_NB_BS_ONE_HS,
+    }
+)
+
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
     """Synchronize a raw NPU stream pointer through the CANN runtime.
@@ -139,7 +149,14 @@ class NpuDeviceOps(DeviceOps):
             engine_kv_format,
             skip_prefix_n_blocks,
         )
-        if self._block_transfer_kernel is None:
+        is_tensor_transfer = bool(lmcache_objects_ptrs) and all(
+            isinstance(chunk, torch.Tensor) for chunk in lmcache_objects_ptrs
+        )
+        # shortcut: {2,13,16,17} stay on npu_ops; widen only for unaligned tensors.
+        if self._block_transfer_kernel is None or (
+            engine_kv_format not in _NATIVE_BLOCK_TRANSFER_FORMATS
+            and is_tensor_transfer
+        ):
             super().multi_layer_block_kv_transfer(*args)
             return
         transfer_with_address_kernel(
