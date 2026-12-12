@@ -63,9 +63,14 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
-from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.transport.errors import (
+    REQUEST_FAILURES,
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.rpc_context import rpc_context
 
 if TYPE_CHECKING:
     # First Party
@@ -166,6 +171,55 @@ _EXTRA_CONFIG_KEY_PREFIX = "lmcache.mp."
 # default 10 s heartbeat interval (3 x 10 s); the adapter warns at startup
 # when 3 x heartbeat_interval exceeds it (server timeout must be raised too).
 _SERVER_REAP_TIMEOUT_FLOOR_SECONDS: float = 30.0
+
+# Bounded monotonic lease (and RPC deadline) attached to each STORE/RETRIEVE.
+# Guarantees the server rejects any late RPC arriving after lease expiry so
+# degraded-mode callers can safely fence GPU block reuse without blocking.
+_DEFAULT_TRANSFER_LEASE_S: float = 15.0
+
+
+@dataclass
+class _PendingDegradedStore:
+    future: Any
+    lease_until_ns: int
+    event: "_IpcEvent | None" = None
+    locally_cancelled: bool = False
+
+
+@dataclass
+class _PendingDegradedRetrieve:
+    future: Any
+    block_ids: list[int]
+    lease_until_ns: int
+    event: "_IpcEvent | None" = None
+    locally_cancelled: bool = False
+
+
+@dataclass
+class _PendingDegradedPin:
+    future: Any
+    lease_until_ns: int
+    locally_cancelled: bool = False
+
+
+def _future_completed_on_server(future: Any) -> bool:
+    """Return True if ``future`` definitively completed or was rejected by
+    the server (as opposed to still pending or only cancelled locally).
+    """
+    cancelled_fn = getattr(future, "cancelled", None)
+    if callable(cancelled_fn) and cancelled_fn() is True:
+        return False
+    try:
+        if not future.query():
+            return False
+        future.result(timeout=0)
+        return True
+    except MPRequestError:
+        return True
+    except MPServerUnavailableError:
+        return False
+    except TimeoutError:
+        return False
 
 
 def _coerce_extra_config_value(default: Any, raw: Any) -> Any:
@@ -1504,6 +1558,18 @@ class LMCacheMPWorkerAdapter:
         # Prevents re-reporting the same ID after drain clears tracking sets.
         self._returned_finished: set[str] = set()
 
+        # Monotonic registration epoch and per-RPC lease fence for degraded-mode
+        # GPU block UAF safety.
+        self._epoch_lock = threading.Lock()
+        self._registration_epoch: int = 0
+        self._transfer_lease_s: float = _DEFAULT_TRANSFER_LEASE_S
+        self._store_leases: dict[str, int] = {}
+        self._retrieve_leases: dict[str, int] = {}
+        self._pinned_store_leases: dict[int, int] = {}
+        self._pending_degraded_stores: dict[str, _PendingDegradedStore] = {}
+        self._pending_degraded_retrieves: dict[str, _PendingDegradedRetrieve] = {}
+        self._pending_degraded_pins: dict[int, _PendingDegradedPin] = {}
+
         self.model_name = model_name
         self.parallel_strategy = parallel_strategy
 
@@ -1764,22 +1830,31 @@ class LMCacheMPWorkerAdapter:
         self.kv_caches = kv_caches
         transfer_ctx = self._create_transfer_context(kv_caches)
         layout_hints = self._layout_hints
+        self._ensure_fence_state()
+        with self._epoch_lock:
+            self._registration_epoch += 1
+            epoch = self._registration_epoch
         try:
             # Register before publishing: a context becomes visible to the
             # transfer paths only once its transport exists, so a store
             # arriving mid-recovery keeps using the context it replaces
             # instead of meeting a half-built one.
-            transfer_ctx.register(
-                kv_caches,
-                self.model_name,
-                self.world_size,
-                self.blocks_in_chunk,
-                self._mq_timeout,
-                layout_hints=layout_hints,
-                engine_group_infos=self.engine_group_infos,
-                engine_type=EngineType.VLLM,
-                lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
-            )
+            with rpc_context(
+                reg_epoch=epoch,
+                timeout_s=float(self._mq_timeout),
+                wait_for_ready=True,
+            ):
+                transfer_ctx.register(
+                    kv_caches,
+                    self.model_name,
+                    self.world_size,
+                    self.blocks_in_chunk,
+                    self._mq_timeout,
+                    layout_hints=layout_hints,
+                    engine_group_infos=self.engine_group_infos,
+                    engine_type=EngineType.VLLM,
+                    lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
             # context that failed to register (it holds an SHM mapping but no
@@ -1844,8 +1919,52 @@ class LMCacheMPWorkerAdapter:
             )
             heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
             heartbeat.register_probe_callback(self._probe_registration)
+            if hasattr(heartbeat, "register_unhealthy_callback"):
+                heartbeat.register_unhealthy_callback(self._on_unhealthy_transition)
             heartbeat.start()
             self._heartbeat = heartbeat
+
+    def _ensure_fence_state(self) -> None:
+        """Lazily initialize epoch/lease fence fields for __new__ test doubles."""
+        if not hasattr(self, "_epoch_lock"):
+            self._epoch_lock = threading.Lock()
+        if not hasattr(self, "_registration_epoch"):
+            self._registration_epoch = 0
+        if not hasattr(self, "_transfer_lease_s"):
+            self._transfer_lease_s = _DEFAULT_TRANSFER_LEASE_S
+        if not hasattr(self, "_store_leases"):
+            self._store_leases = {}
+        if not hasattr(self, "_retrieve_leases"):
+            self._retrieve_leases = {}
+        if not hasattr(self, "_pinned_store_leases"):
+            self._pinned_store_leases = {}
+        if not hasattr(self, "_pending_degraded_stores"):
+            self._pending_degraded_stores = {}
+        if not hasattr(self, "_pending_degraded_retrieves"):
+            self._pending_degraded_retrieves = {}
+        if not hasattr(self, "_pending_degraded_pins"):
+            self._pending_degraded_pins = {}
+
+    def _on_unhealthy_transition(self) -> None:
+        """Advance epoch and cancel in-flight RPCs on transition to degraded mode."""
+        self._ensure_fence_state()
+        with self._epoch_lock:
+            if self._registration_epoch > 0:
+                self._registration_epoch += 1
+        for _ in range(3):
+            try:
+                store_futs = list(self.store_futures.values())
+                retrieve_futs = [fut for fut, _ in list(self.retrieve_futures.values())]
+                pin_futs = list(getattr(self, "_pinned_store_futures", {}).values())
+                break
+            except RuntimeError:
+                continue
+        else:
+            return
+        for fut in (*store_futs, *retrieve_futs, *pin_futs):
+            cancel = getattr(fut, "cancel", None)
+            if callable(cancel):
+                cancel()
 
     def _probe_registration(self) -> bool | None:
         """Probe primary KV state, except while the engine has released it."""
@@ -1865,8 +1984,18 @@ class LMCacheMPWorkerAdapter:
             else "register_kv_cache"
         )
         deadline = time.monotonic() + self._heartbeat_interval
+        self._ensure_fence_state()
+        with self._epoch_lock:
+            epoch = self._registration_epoch
         try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
+            with rpc_context(
+                reg_epoch=epoch,
+                timeout_s=float(self._heartbeat_interval),
+                wait_for_ready=False,
+            ):
+                probe = self.req_client.ping_registered(
+                    self.instance_id, registration_type
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -1877,7 +2006,11 @@ class LMCacheMPWorkerAdapter:
         if time.monotonic() >= deadline:
             return None
         try:
-            capabilities = self.req_client.get_experimental()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            with rpc_context(timeout_s=remaining, wait_for_ready=False):
+                capabilities = self.req_client.get_experimental()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -2049,19 +2182,37 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting store requests")
-        future = transfer_ctx.submit_store(
-            request_id,
-            key,
-            self.kv_caches,
-            self._block_ids_per_group(op),
-            event,
-            self.blocks_in_chunk,
+        self._ensure_fence_state()
+        with self._epoch_lock:
+            epoch = self._registration_epoch
+        lease_until_ns = (
+            time.monotonic_ns() + int(self._transfer_lease_s * 1_000_000_000)
+            if epoch > 0
+            else 0
         )
+        with rpc_context(
+            reg_epoch=epoch,
+            lease_until_ns=lease_until_ns,
+            timeout_s=self._transfer_lease_s,
+            wait_for_ready=False,
+        ):
+            future = transfer_ctx.submit_store(
+                request_id,
+                key,
+                self.kv_caches,
+                self._block_ids_per_group(op),
+                event,
+                self.blocks_in_chunk,
+            )
         self.store_futures[request_id] = future
+        if lease_until_ns > 0:
+            self._store_leases[request_id] = lease_until_ns
         if event is not None:
             self.store_events[request_id] = event
         if op.pin_id is not None:
             self._pinned_store_futures[op.pin_id] = future
+            if lease_until_ns > 0:
+                self._pinned_store_leases[op.pin_id] = lease_until_ns
 
     def pop_ended_pins(self) -> list[int]:
         """Return the pins whose store ended on this rank since the last call.
@@ -2069,20 +2220,53 @@ class LMCacheMPWorkerAdapter:
         A store ends as in :meth:`get_finished`: when its future is done,
         successful or failed, or at once when this rank sends nothing (it
         writes no group, or the server is unhealthy). Once the server is
-        unhealthy every running store ends. Each pin is returned once.
+        unhealthy, running stores with an active monotonic lease are cancelled
+        and fenced until their lease expires or the server confirms completion.
+        Each pin is returned once.
 
         Returns:
             The ``op.pin_id`` of each ended store submitted with one.
         """
-        drain = not self.is_healthy
-        for pin_id, future in list(self._pinned_store_futures.items()):
-            try:
-                ended = drain or future.query()
-            except REQUEST_FAILURES:
-                ended = True
-            if ended:
-                del self._pinned_store_futures[pin_id]
+        self._ensure_fence_state()
+        now_ns = time.monotonic_ns()
+        if not self.is_healthy:
+            for pin_id, future in list(self._pinned_store_futures.items()):
+                self._pinned_store_futures.pop(pin_id, None)
+                lease_until_ns = self._pinned_store_leases.pop(pin_id, 0)
+                already_settled = _future_completed_on_server(future)
+                cancelled_fn = getattr(future, "cancelled", None)
+                locally_cancelled = callable(cancelled_fn) and cancelled_fn() is True
+                if not already_settled and not locally_cancelled:
+                    cancel = getattr(future, "cancel", None)
+                    if callable(cancel) and cancel() is True:
+                        locally_cancelled = True
+                self._pending_degraded_pins[pin_id] = _PendingDegradedPin(
+                    future=future,
+                    lease_until_ns=0 if already_settled else lease_until_ns,
+                    locally_cancelled=locally_cancelled,
+                )
+        else:
+            for pin_id, future in list(self._pinned_store_futures.items()):
+                try:
+                    ended = future.query()
+                except REQUEST_FAILURES:
+                    ended = True
+                if ended:
+                    del self._pinned_store_futures[pin_id]
+                    self._pinned_store_leases.pop(pin_id, None)
+                    self._ended_pins.append(pin_id)
+
+        for pin_id, pending_pin in list(self._pending_degraded_pins.items()):
+            lease_expired = (
+                pending_pin.lease_until_ns <= 0 or now_ns >= pending_pin.lease_until_ns
+            )
+            settled = not pending_pin.locally_cancelled and _future_completed_on_server(
+                pending_pin.future
+            )
+            if lease_expired or settled:
+                self._pending_degraded_pins.pop(pin_id, None)
                 self._ended_pins.append(pin_id)
+
         ended_pins, self._ended_pins = self._ended_pins, []
         return ended_pins
 
@@ -2132,16 +2316,32 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting retrieve requests")
-        future = transfer_ctx.submit_retrieve(
-            request_id,
-            key,
-            self.kv_caches,
-            self._block_ids_per_group(op),
-            event,
-            self.blocks_in_chunk,
-            skip_first_n_tokens=op.skip_first_n_tokens,
+        self._ensure_fence_state()
+        with self._epoch_lock:
+            epoch = self._registration_epoch
+        lease_until_ns = (
+            time.monotonic_ns() + int(self._transfer_lease_s * 1_000_000_000)
+            if epoch > 0
+            else 0
         )
+        with rpc_context(
+            reg_epoch=epoch,
+            lease_until_ns=lease_until_ns,
+            timeout_s=self._transfer_lease_s,
+            wait_for_ready=False,
+        ):
+            future = transfer_ctx.submit_retrieve(
+                request_id,
+                key,
+                self.kv_caches,
+                self._block_ids_per_group(op),
+                event,
+                self.blocks_in_chunk,
+                skip_first_n_tokens=op.skip_first_n_tokens,
+            )
         self.retrieve_futures[request_id] = (future, self._load_error_block_ids(op))
+        if lease_until_ns > 0:
+            self._retrieve_leases[request_id] = lease_until_ns
         if event is not None:
             self.retrieve_events[request_id] = event
 
@@ -2243,18 +2443,102 @@ class LMCacheMPWorkerAdapter:
                 request_configs=request_configs,
             )
 
+    def _move_inflight_to_pending_degraded(self) -> None:
+        """Cancel active futures and stage them behind their monotonic leases."""
+        self._ensure_fence_state()
+        for request_id, s_future in list(self.store_futures.items()):
+            self.store_futures.pop(request_id, None)
+            event = self.store_events.pop(request_id, None)
+            lease_until_ns = self._store_leases.pop(request_id, 0)
+            already_settled = _future_completed_on_server(s_future)
+            cancelled_fn = getattr(s_future, "cancelled", None)
+            locally_cancelled = callable(cancelled_fn) and cancelled_fn() is True
+            if not already_settled and not locally_cancelled:
+                cancel = getattr(s_future, "cancel", None)
+                if callable(cancel) and cancel() is True:
+                    locally_cancelled = True
+            self._pending_degraded_stores[request_id] = _PendingDegradedStore(
+                future=s_future,
+                lease_until_ns=0 if already_settled else lease_until_ns,
+                event=event,
+                locally_cancelled=locally_cancelled,
+            )
+
+        for request_id, (r_future, r_block_ids) in list(self.retrieve_futures.items()):
+            self.retrieve_futures.pop(request_id, None)
+            event = self.retrieve_events.pop(request_id, None)
+            lease_until_ns = self._retrieve_leases.pop(request_id, 0)
+            already_settled = _future_completed_on_server(r_future)
+            cancelled_fn = getattr(r_future, "cancelled", None)
+            locally_cancelled = callable(cancelled_fn) and cancelled_fn() is True
+            if not already_settled and not locally_cancelled:
+                cancel = getattr(r_future, "cancel", None)
+                if callable(cancel) and cancel() is True:
+                    locally_cancelled = True
+            self._pending_degraded_retrieves[request_id] = _PendingDegradedRetrieve(
+                future=r_future,
+                block_ids=r_block_ids,
+                lease_until_ns=0 if already_settled else lease_until_ns,
+                event=event,
+                locally_cancelled=locally_cancelled,
+            )
+
+    def _drain_pending_degraded(self) -> tuple[set[str], set[str]]:
+        """Release degraded transfers whose lease expired or server settled.
+
+        Non-blocking: transfers whose monotonic lease has not yet expired and
+        whose server completion is unconfirmed remain fenced in
+        ``_pending_degraded_stores`` / ``_pending_degraded_retrieves`` until a
+        later poll observes expiry or server settlement.
+        """
+        self._ensure_fence_state()
+        now_ns = time.monotonic_ns()
+        released_stores: set[str] = set()
+        released_retrieves: set[str] = set()
+
+        for request_id, pending_s in list(self._pending_degraded_stores.items()):
+            lease_expired = (
+                pending_s.lease_until_ns <= 0 or now_ns >= pending_s.lease_until_ns
+            )
+            settled = not pending_s.locally_cancelled and _future_completed_on_server(
+                pending_s.future
+            )
+            if lease_expired or settled:
+                self._pending_degraded_stores.pop(request_id, None)
+                released_stores.add(request_id)
+
+        for request_id, pending_r in list(self._pending_degraded_retrieves.items()):
+            lease_expired = (
+                pending_r.lease_until_ns <= 0 or now_ns >= pending_r.lease_until_ns
+            )
+            settled = not pending_r.locally_cancelled and _future_completed_on_server(
+                pending_r.future
+            )
+            if lease_expired or settled:
+                self._pending_degraded_retrieves.pop(request_id, None)
+                released_retrieves.add(request_id)
+                self.error_block_ids.update(pending_r.block_ids)
+                self._failed_request_ids.add(request_id)
+
+        return released_stores, released_retrieves
+
     def _process_finished_stores(
         self,
         finished_req_ids_from_lmcache: set[str],
         finished_req_ids_from_engine: set[str],
     ) -> set[str]:
         """Merge LMCache-side and engine-side finished store info."""
+        self._ensure_fence_state()
         self.finished_stores.update(finished_req_ids_from_lmcache)
         ret_stores = set()
         for req_id in finished_req_ids_from_engine:
             if req_id in self._returned_finished:
                 continue
-            if req_id in self.finished_stores or req_id in self.store_futures:
+            if (
+                req_id in self.finished_stores
+                or req_id in self.store_futures
+                or req_id in self._pending_degraded_stores
+            ):
                 self.previously_finished.add(req_id)
             else:
                 ret_stores.add(req_id)
@@ -2295,21 +2579,11 @@ class LMCacheMPWorkerAdapter:
                 finished_req_ids=finished_req_ids_from_engine,
             )
 
-        # If unhealthy, drain all pending futures immediately
+        # If unhealthy, cancel in-flight RPCs and enforce the non-blocking
+        # monotonic lease fence before releasing GPU blocks back to vLLM.
         if not self.is_healthy:
-            finished_stores = set(self.store_futures.keys())
-            finished_retrieves = set()
-            for request_id, (
-                _r_future,
-                r_block_ids,
-            ) in self.retrieve_futures.items():
-                finished_retrieves.add(request_id)
-                self.error_block_ids.update(r_block_ids)
-                self._failed_request_ids.add(request_id)
-            self.store_futures.clear()
-            self.retrieve_futures.clear()
-            self.store_events.clear()
-            self.retrieve_events.clear()
+            self._move_inflight_to_pending_degraded()
+            finished_stores, finished_retrieves = self._drain_pending_degraded()
 
             # Retrieves dropped at submit time still must be reported,
             # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
@@ -2331,6 +2605,7 @@ class LMCacheMPWorkerAdapter:
             ret_stores -= finished_retrieves
             return ret_stores, finished_retrieves
 
+        degraded_stores, degraded_retrieves = self._drain_pending_degraded()
         finished_stores = set()
         finished_retrieves = set()
         for request_id, s_future in self.store_futures.items():
@@ -2368,9 +2643,14 @@ class LMCacheMPWorkerAdapter:
         for request_id in finished_stores:
             self.store_futures.pop(request_id, None)
             self.store_events.pop(request_id, None)
+            self._store_leases.pop(request_id, None)
         for request_id in finished_retrieves:
             self.retrieve_futures.pop(request_id, None)
             self.retrieve_events.pop(request_id, None)
+            self._retrieve_leases.pop(request_id, None)
+
+        finished_stores.update(degraded_stores - self.store_futures.keys())
+        finished_retrieves.update(degraded_retrieves)
 
         # Retrieves dropped while unhealthy still must be reported,
         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
@@ -2383,6 +2663,7 @@ class LMCacheMPWorkerAdapter:
         ret_stores = self._process_finished_stores(
             finished_stores, finished_req_ids_from_engine
         )
+        ret_stores -= degraded_retrieves
 
         # the invocation of `get_finished` means that
         # these requests' KV caches are already fully stored.
@@ -2422,21 +2703,11 @@ class LMCacheMPWorkerAdapter:
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "reclaim")
 
-        # If unhealthy, drain all pending futures immediately
+        # If unhealthy, cancel in-flight RPCs and enforce the non-blocking
+        # monotonic lease fence before releasing GPU blocks back to vLLM.
         if not self.is_healthy:
-            finished_stores = set(self.store_futures.keys())
-            finished_retrieves = set()
-            for request_id, (
-                _r_future,
-                r_block_ids,
-            ) in self.retrieve_futures.items():
-                finished_retrieves.add(request_id)
-                self.error_block_ids.update(r_block_ids)
-                self._failed_request_ids.add(request_id)
-            self.store_futures.clear()
-            self.retrieve_futures.clear()
-            self.store_events.clear()
-            self.retrieve_events.clear()
+            self._move_inflight_to_pending_degraded()
+            finished_stores, finished_retrieves = self._drain_pending_degraded()
 
             # Retrieves dropped at submit time still must be reported,
             # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
@@ -2453,6 +2724,11 @@ class LMCacheMPWorkerAdapter:
                 # be assumed stored.
                 self._failed_store_requests.add(req_id)
             return None, finished_retrieves
+
+        degraded_stores, degraded_retrieves = self._drain_pending_degraded()
+        for req_id in degraded_stores:
+            self._completed_store_requests[req_id] = 1
+            self._failed_store_requests.add(req_id)
 
         finished_stores = set()
         finished_retrieves = set()
@@ -2492,9 +2768,13 @@ class LMCacheMPWorkerAdapter:
         for request_id in finished_stores:
             self.store_futures.pop(request_id, None)
             self.store_events.pop(request_id, None)
+            self._store_leases.pop(request_id, None)
         for request_id in finished_retrieves:
             self.retrieve_futures.pop(request_id, None)
             self.retrieve_events.pop(request_id, None)
+            self._retrieve_leases.pop(request_id, None)
+
+        finished_retrieves.update(degraded_retrieves)
 
         # Retrieves dropped while unhealthy still must be reported,
         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS. No
@@ -2673,6 +2953,7 @@ class LMCacheMPWorkerAdapter:
             request. A failed transfer counts as done. One still running at
             the deadline is logged.
         """
+        self._ensure_fence_state()
         futures = [
             *self.store_futures.values(),
             *(future for future, _block_ids in self.retrieve_futures.values()),
@@ -2692,6 +2973,21 @@ class LMCacheMPWorkerAdapter:
                     self._mq_timeout,
                 )
                 return
+        pending_leases = [
+            lease_ns
+            for lease_ns in (
+                *(e.lease_until_ns for e in self._pending_degraded_stores.values()),
+                *(e.lease_until_ns for e in self._pending_degraded_retrieves.values()),
+                *(e.lease_until_ns for e in self._pending_degraded_pins.values()),
+            )
+            if lease_ns > 0
+        ]
+        if pending_leases:
+            max_lease_ns = max(pending_leases)
+            remaining_lease_s = (max_lease_ns - time.monotonic_ns()) / 1_000_000_000
+            budget_s = max(0.0, deadline - time.monotonic())
+            if remaining_lease_s > 0:
+                time.sleep(min(remaining_lease_s, budget_s))
 
     def _update_and_get_finished_store(
         self,
@@ -2699,8 +2995,12 @@ class LMCacheMPWorkerAdapter:
         """Converge the internal states about finished stores
         and returns the 'safe finished store request ids' back
         """
-        safe_finished_s = self.finished_stores.intersection(self.previously_finished)
-        self.finished_stores.difference_update(self.previously_finished)
+        self._ensure_fence_state()
+        safe_finished_s = (
+            self.finished_stores.intersection(self.previously_finished)
+            - self._pending_degraded_stores.keys()
+        )
+        self.finished_stores.difference_update(safe_finished_s)
         self.previously_finished.difference_update(safe_finished_s)
 
         return safe_finished_s

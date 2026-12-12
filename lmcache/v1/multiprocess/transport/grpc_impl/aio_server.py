@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 import asyncio
+import contextvars
 import threading
 
 # Third Party
@@ -29,6 +30,11 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
+from lmcache.v1.transport.rpc_context import (
+    parse_rpc_metadata,
+    reset_rpc_context,
+    set_rpc_context,
+)
 
 logger = init_logger(__name__)
 
@@ -151,11 +157,17 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             )
             raise RuntimeError("gRPC context abort unexpectedly returned")
         loop = asyncio.get_running_loop()
+        rpc_ctx = parse_rpc_metadata(context.invocation_metadata())
+        token = set_rpc_context(rpc_ctx)
+        try:
+            exec_ctx = contextvars.copy_context()
+        finally:
+            reset_rpc_context(token)
         try:
             payloads = registered.request_decoder(request)
             if registered.handler_type is HandlerType.SERIALIZED:
                 result = await loop.run_in_executor(
-                    self._serialized_pool, handler, *payloads
+                    self._serialized_pool, exec_ctx.run, handler, *payloads
                 )
             elif registered.handler_type is not HandlerType.BLOCKING:
                 raise NotImplementedError(
@@ -164,6 +176,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             elif registered.requires_client_affinity:
                 # Only the loop thread submits, so this needs no submit lock.
                 future = self._affinity_pool.submit(
+                    exec_ctx.run,
                     handler,
                     *payloads,
                     affinity_key=client_affinity_key(context),
@@ -171,7 +184,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
                 result = await asyncio.wrap_future(future)
             else:
                 result = await loop.run_in_executor(
-                    self._normal_pool, handler, *payloads
+                    self._normal_pool, exec_ctx.run, handler, *payloads
                 )
         except InvalidRequestError as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))

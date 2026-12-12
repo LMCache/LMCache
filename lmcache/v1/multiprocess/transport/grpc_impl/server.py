@@ -3,6 +3,7 @@
 
 # Standard
 from typing import Any, Callable
+import contextvars
 import threading
 
 # Third Party
@@ -27,6 +28,11 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.grpc.descriptors import ServiceBinding
+from lmcache.v1.transport.rpc_context import (
+    parse_rpc_metadata,
+    reset_rpc_context,
+    set_rpc_context,
+)
 
 logger = init_logger(__name__)
 
@@ -101,6 +107,8 @@ class _GeneratedServicer:
         request: Any,
         context: grpc.ServicerContext,
     ) -> Any:
+        rpc_ctx = parse_rpc_metadata(context.invocation_metadata())
+        token = set_rpc_context(rpc_ctx)
         try:
             if registered.handler is None:
                 context.abort(
@@ -116,8 +124,10 @@ class _GeneratedServicer:
                 registered.requires_client_affinity
             ):
                 affinity_key = client_affinity_key(context)
+                exec_ctx = contextvars.copy_context()
                 with self._affinity_submit_lock:
                     future = self._affinity_pool.submit(
+                        exec_ctx.run,
                         registered.handler,
                         *payloads,
                         affinity_key=affinity_key,
@@ -141,6 +151,8 @@ class _GeneratedServicer:
         except NotImplementedError as exc:
             context.abort(grpc.StatusCode.UNIMPLEMENTED, str(exc))
             raise RuntimeError("gRPC context abort unexpectedly returned") from exc
+        finally:
+            reset_rpc_context(token)
 
 
 class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
