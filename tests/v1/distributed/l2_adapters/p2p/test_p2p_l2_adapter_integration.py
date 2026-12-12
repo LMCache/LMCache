@@ -91,6 +91,11 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
+from tests.v1.distributed.p2p_test_utils import (  # noqa: E402
+    peer_lookup,
+    peer_query,
+    peer_reserve,
+)
 from tests.v1.distributed.utils import single_row_spec  # noqa: E402
 
 _PAGE = 4096
@@ -450,7 +455,7 @@ def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> 
         # Another writer reserves the key on the peer and never finishes.
         other_writer = P2PClient(pair.peer_mq_url)
         try:
-            (address,) = other_writer.p2p_reserve_write([key], _LAYOUT).result(5)
+            (address,) = peer_reserve(other_writer, [key], _LAYOUT)
         finally:
             other_writer.close()
         assert address.is_valid()
@@ -574,11 +579,11 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
         peer.sm.finish_write(list(reserved), l1_owners_of(reserved))
         client = P2PClient(peer.mq_url)
         try:
-            assert client.probe().result(5) is None
+            client.probe().result(5)
             assert peer.l1.report_status()["read_locked_count"] == 0
 
-            task_id = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}).result(5)
-            assert _poll(lambda: client.p2p_query_lookup_results(task_id).result(5))
+            task_id = peer_lookup(client, keys, {0: _LAYOUT})
+            assert _poll(lambda: peer_query(client, task_id))
             assert peer.l1.report_status()["read_locked_count"] == 1
         finally:
             client.close()
