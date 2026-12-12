@@ -1,4 +1,4 @@
-0.35.0rc1.dev807+gb94097132
-short_sha=b94097132
-full_sha=b94097132064dde40977bb3fd8d4dc211c30f623
-archive_index_url=https://wheels.vllm.ai/b94097132064dde40977bb3fd8d4dc211c30f623/cu132
+0.35.0rc1.dev866+gc6a0f5563
+short_sha=c6a0f5563
+full_sha=c6a0f5563f33f071335ab1956f5b27dbfa4b9102
+archive_index_url=https://wheels.vllm.ai/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/cu132
