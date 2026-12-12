@@ -9,16 +9,25 @@ do not need an BaseL1Manager or GPU; they verify the pure transform logic.
 # Standard
 from dataclasses import dataclass
 from typing import Optional
+import time
 
 # Third Party
 import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.serde.base import ObjectGroupKindResolver, SerdeConfig
+from lmcache.v1.distributed.serde.factory import create_serde_processor
 from lmcache.v1.distributed.serde.fp8 import (
     Fp8QuantizationDeserializer,
     Fp8QuantizationSerializer,
+)
+from lmcache.v1.distributed.serde.hybrid_utils import (
+    RECURRENT_STATE_FRAME_HEADER_NBYTES,
+    RECURRENT_STATE_FRAME_MAGIC,
+    RECURRENT_STATE_FRAME_VERSION,
 )
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
@@ -218,3 +227,263 @@ def test_deserialize_raises_on_missing_tensor() -> None:
     dst = _FakeMemoryObj(tensor=None)
     with pytest.raises(ValueError):
         deserializer.deserialize(src, dst, _TEST_KEY)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# Hybrid recurrent-state (Mamba / GDN) routing by object group kind
+# =============================================================================
+
+_ATTN_GROUP = 0
+_RECURRENT_GROUP = 1
+
+
+def _group_kind(key: ObjectKey) -> GroupKind | None:
+    """Resolver for a model whose group 0 is attention and group 1 recurrent."""
+    return {_ATTN_GROUP: "attention", _RECURRENT_GROUP: "recurrent"}.get(
+        key.object_group_id
+    )
+
+
+def _key(object_group_id: int) -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=b"\x01" * 32,
+        model_name="hybrid",
+        kv_rank=0,
+        object_group_id=object_group_id,
+    )
+
+
+def _codec_pair(
+    resolver: ObjectGroupKindResolver | None = _group_kind,
+) -> tuple[Fp8QuantizationSerializer, Fp8QuantizationDeserializer]:
+    serializer = Fp8QuantizationSerializer()
+    deserializer = Fp8QuantizationDeserializer()
+    if resolver is not None:
+        serializer.set_object_group_kind_resolver(resolver)
+        deserializer.set_object_group_kind_resolver(resolver)
+    return serializer, deserializer
+
+
+class _MultiTensorRecurrentObj:
+    """Stand-in mimicking a multi-tensor ``TensorMemoryObj`` for SGLang Mamba
+    state where ``.tensor`` would raise ``RuntimeError`` on reshape."""
+
+    def __init__(
+        self,
+        raw_data: torch.Tensor,
+        shapes: list[torch.Size],
+        dtypes: list[torch.dtype],
+    ) -> None:
+        self.raw_data = raw_data
+        self._shapes = shapes
+        self._dtypes = dtypes
+        self._size = sum(
+            s.numel() * d.itemsize for s, d in zip(shapes, dtypes, strict=False)
+        )
+
+    def get_shapes(self) -> list[torch.Size]:
+        return self._shapes
+
+    def get_dtypes(self) -> list[torch.dtype]:
+        return self._dtypes
+
+    def get_size(self) -> int:
+        return self._size
+
+    @property
+    def tensor(self) -> torch.Tensor:
+        raise RuntimeError(
+            f"shape '{list(self._shapes[0])}' is invalid for multi-tensor buffer"
+        )
+
+
+def _recurrent_roundtrip(
+    shapes: list[torch.Size], dtypes: list[torch.dtype]
+) -> tuple[torch.Tensor, _MultiTensorRecurrentObj, int]:
+    """Serialize random recurrent state of a recurrent group, then restore it.
+
+    Returns:
+        The source raw bytes, the restored object and the bytes written.
+    """
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+    raw = torch.cat(
+        [
+            (torch.randn(shape, dtype=dtype) * 1e-4).view(torch.uint8).flatten()
+            for shape, dtype in zip(shapes, dtypes, strict=True)
+        ]
+    )
+    serializer, deserializer = _codec_pair()
+    buf_bytes = serializer.estimate_serialized_size_for_key(
+        layout, _key(_RECURRENT_GROUP)
+    )
+    temp = _FakeMemoryObj(tensor=torch.zeros(buf_bytes, dtype=torch.uint8))
+    src = _MultiTensorRecurrentObj(raw.clone(), shapes, dtypes)
+    written = serializer.serialize(src, temp, _key(_RECURRENT_GROUP))  # type: ignore[arg-type]
+    dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), shapes, dtypes)
+    deserializer.deserialize(temp, dst, _key(_RECURRENT_GROUP))  # type: ignore[arg-type]
+    return raw, dst, written
+
+
+@pytest.mark.parametrize(
+    "shapes,dtypes",
+    [
+        # Multi-tensor conv (BF16) + SSM (FP32) state.
+        (
+            [torch.Size([1, 4, 1, 64]), torch.Size([1, 4, 1, 256])],
+            [torch.bfloat16, torch.float32],
+        ),
+        # Single-tensor FP32 SSM state.
+        ([torch.Size([1, 4, 1, 256])], [torch.float32]),
+    ],
+)
+def test_fp8_recurrent_group_is_framed_and_bit_exact(
+    shapes: list[torch.Size], dtypes: list[torch.dtype]
+) -> None:
+    """A recurrent object group is stored verbatim (no unscaled FP8 cast)
+    behind the frame header, without touching the multi-tensor ``.tensor``."""
+    raw, dst, written = _recurrent_roundtrip(shapes, dtypes)
+
+    assert written == RECURRENT_STATE_FRAME_HEADER_NBYTES + raw.numel()
+    assert torch.equal(dst.raw_data, raw)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        torch.Size([2, 4, 1, 256]),  # LMCache [2, L, T=1, D]
+        torch.Size([1, 8, 1, 256]),  # SGLang separate-K/V [1, 2*L, T=1, D]
+    ],
+)
+@pytest.mark.parametrize("with_resolver", [True, False])
+def test_fp8_single_token_attention_kv_is_fp8_quantized(
+    shape: torch.Size, with_resolver: bool
+) -> None:
+    """Single-token attention KV shares the recurrent ``T == 1`` geometry but
+    belongs to an attention group, so it stays on the 1-byte FP8 path."""
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    serializer, deserializer = _codec_pair(_group_kind if with_resolver else None)
+    key = _key(_ATTN_GROUP)
+
+    assert serializer.estimate_serialized_size_for_key(layout, key) == shape.numel()
+
+    kv = torch.randn(shape, dtype=torch.float32)
+    temp = _FakeMemoryObj(tensor=torch.zeros(shape.numel(), dtype=torch.uint8))
+    written = serializer.serialize(_FakeMemoryObj(tensor=kv), temp, key)  # type: ignore[arg-type]
+    expected = kv.to(torch.float8_e4m3fn).view(torch.uint8).flatten()
+    assert written == shape.numel()
+    assert torch.equal(temp.tensor, expected)
+
+    dst = _FakeMemoryObj(tensor=torch.zeros(shape, dtype=torch.float32))
+    deserializer.deserialize(temp, dst, key)  # type: ignore[arg-type]
+    assert torch.equal(dst.tensor, kv.to(torch.float8_e4m3fn).to(torch.float32))
+
+
+def test_fp8_routes_identical_layouts_by_group_kind() -> None:
+    """The same ``[1, L, 1, E]`` FP32 layout is sized as framed raw bytes for a
+    recurrent group and as one FP8 byte per element for an attention group."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    serializer, _ = _codec_pair()
+
+    assert serializer.estimate_serialized_size_for_key(
+        layout, _key(_RECURRENT_GROUP)
+    ) == (RECURRENT_STATE_FRAME_HEADER_NBYTES + shape.numel() * 4)
+    assert (
+        serializer.estimate_serialized_size_for_key(layout, _key(_ATTN_GROUP))
+        == shape.numel()
+    )
+
+
+def _legacy_fp8_entry(ssm: torch.Tensor, buf_bytes: int) -> _FakeMemoryObj:
+    """An L2 entry as the pre-frame codec wrote it: one unscaled FP8 byte per
+    element, loaded into a temp buffer of ``buf_bytes``."""
+    legacy = ssm.to(torch.float8_e4m3fn).view(torch.uint8).flatten()
+    buf = torch.zeros(buf_bytes, dtype=torch.uint8)
+    buf[: legacy.numel()] = legacy
+    return _FakeMemoryObj(tensor=buf)
+
+
+def test_fp8_legacy_one_byte_recurrent_entry_is_rejected() -> None:
+    """A legacy FP8-cast FP32 recurrent entry is rejected (a load miss), never
+    restored as four-byte state, and leaves the destination untouched."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    serializer, deserializer = _codec_pair()
+    buf_bytes = serializer.estimate_serialized_size_for_key(
+        layout, _key(_RECURRENT_GROUP)
+    )
+    ssm = torch.randn(shape, dtype=torch.float32)
+    sentinel = torch.full((shape.numel() * 4,), 0xAB, dtype=torch.uint8)
+    dst = _MultiTensorRecurrentObj(sentinel.clone(), [shape], [torch.float32])
+
+    with pytest.raises(ValueError, match="legacy"):
+        deserializer.deserialize(
+            _legacy_fp8_entry(ssm, buf_bytes),  # type: ignore[arg-type]
+            dst,  # type: ignore[arg-type]
+            _key(_RECURRENT_GROUP),
+        )
+    assert torch.equal(dst.raw_data, sentinel)
+
+
+def test_fp8_recurrent_frame_of_other_version_is_rejected() -> None:
+    """A frame from a different format version is rejected, not decoded."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    serializer, deserializer = _codec_pair()
+    key = _key(_RECURRENT_GROUP)
+    raw = torch.randn(shape, dtype=torch.float32).view(torch.uint8).flatten()
+    temp = _FakeMemoryObj(
+        tensor=torch.zeros(
+            serializer.estimate_serialized_size_for_key(layout, key),
+            dtype=torch.uint8,
+        )
+    )
+    src = _MultiTensorRecurrentObj(raw.clone(), [shape], [torch.float32])
+    serializer.serialize(src, temp, key)  # type: ignore[arg-type]
+    assert temp.tensor is not None
+    temp.tensor[len(RECURRENT_STATE_FRAME_MAGIC)] = RECURRENT_STATE_FRAME_VERSION + 1
+
+    dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), [shape], [torch.float32])
+    with pytest.raises(ValueError):
+        deserializer.deserialize(temp, dst, key)  # type: ignore[arg-type]
+
+
+def test_async_fp8_sizes_mixed_batch_and_fails_legacy_load() -> None:
+    """Through ``AsyncSerdeProcessor``: a batch mixing groups gets a buffer that
+    fits its largest member, and a legacy recurrent entry fails the
+    deserialize task (reported to the L2 wrapper as a load miss)."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    processor = create_serde_processor(SerdeConfig(type="fp8"))
+    processor.set_object_group_kind_resolver(_group_kind)
+    try:
+        framed = RECURRENT_STATE_FRAME_HEADER_NBYTES + shape.numel() * 4
+        assert (
+            processor.estimate_serialized_size_for_keys(layout, [_key(_ATTN_GROUP)])
+            == shape.numel()
+        )
+        assert (
+            processor.estimate_serialized_size_for_keys(
+                layout, [_key(_ATTN_GROUP), _key(_RECURRENT_GROUP)]
+            )
+            == framed
+        )
+
+        ssm = torch.randn(shape, dtype=torch.float32)
+        dst = _MultiTensorRecurrentObj(
+            torch.zeros(shape.numel() * 4, dtype=torch.uint8), [shape], [torch.float32]
+        )
+        task = processor.submit_deserialize(
+            [_legacy_fp8_entry(ssm, framed)],  # type: ignore[list-item]
+            [dst],  # type: ignore[list-item]
+            [_key(_RECURRENT_GROUP)],
+        )
+        result = None
+        for _ in range(500):
+            result = processor.query_deserialize_result(task)
+            if result is not None:
+                break
+            time.sleep(0.01)
+        assert result is False
+    finally:
+        processor.close()

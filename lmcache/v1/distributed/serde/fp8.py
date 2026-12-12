@@ -17,23 +17,49 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
+from lmcache.v1.distributed.serde.hybrid_utils import (
+    RecurrentStateAware,
+    deserialize_recurrent_state,
+    recurrent_state_frame_nbytes,
+    serialize_recurrent_state,
+)
 from lmcache.v1.memory_management import MemoryObj
 
 
-class Fp8QuantizationSerializer(Serializer):
+class Fp8QuantizationSerializer(RecurrentStateAware, Serializer):
     """Quantize KV cache tensors to fp8 for L2 storage.
+
+    Objects whose object group is declared ``"recurrent"`` (Mamba/GDN conv +
+    FP32 SSM state) are stored verbatim in a versioned frame instead: unscaled
+    FP8 would corrupt them.
 
     Args:
         fp8_dtype: torch fp8 dtype to use. Defaults to float8_e4m3fn
             (4-bit exponent, 3-bit mantissa, finite-only — good range
             for inference activations).
+        mamba_int8: If True, compress multi-tensor ``[conv, ssm_fp32]``
+            recurrent states using CPU per-row-128 symmetric INT8 on the FP32
+            SSM tensor while preserving conv state verbatim. Defaults to False
+            (lossless verbatim passthrough).
     """
 
-    def __init__(self, fp8_dtype: torch.dtype = torch.float8_e4m3fn):
+    def __init__(
+        self,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mamba_int8: bool = False,
+    ):
         self._fp8_dtype = fp8_dtype
+        self._mamba_int8 = mamba_int8
 
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
-        """Cast src tensor to fp8 and copy bytes into dst buffer (key unused)."""
+        """Cast src tensor to fp8 and copy bytes into dst buffer.
+
+        ``key`` selects the verbatim recurrent-state frame when its object
+        group is declared recurrent.
+        """
+        if self._is_recurrent_state(key):
+            return serialize_recurrent_state(src, dst, mamba_int8=self._mamba_int8)
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:
@@ -70,15 +96,39 @@ class Fp8QuantizationSerializer(Serializer):
             total_elements += n
         return total_elements
 
+    def estimate_serialized_size_for_key(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
+    ) -> int:
+        """Return the framed recurrent-state size (INT8 SSM when
+        ``mamba_int8`` applies) for recurrent state, else the fp8 size."""
+        if self._is_recurrent_state(key):
+            return recurrent_state_frame_nbytes(
+                layout_desc, mamba_int8=self._mamba_int8
+            )
+        return self.estimate_serialized_size(layout_desc)
 
-class Fp8QuantizationDeserializer(Deserializer):
+
+class Fp8QuantizationDeserializer(RecurrentStateAware, Deserializer):
     """Dequantize fp8 bytes back into the dst's original dtype."""
 
     def __init__(self, fp8_dtype: torch.dtype = torch.float8_e4m3fn):
         self._fp8_dtype = fp8_dtype
 
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
-        """Read fp8 bytes from src, cast to dst's dtype, copy into dst (key unused)."""
+        """Read fp8 bytes from src, cast to dst's dtype, copy into dst.
+
+        Recurrent-state objects (selected by ``key``'s object group kind) are
+        restored from their versioned frame.
+
+        Raises:
+            ValueError: A recurrent-state entry is not a current-version frame,
+                e.g. a legacy entry stored as one FP8 byte per element; the
+                wrapper reports it as a load miss.
+        """
+        if self._is_recurrent_state(key):
+            deserialize_recurrent_state(src, dst)
+            return
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:
@@ -103,8 +153,9 @@ def _create_fp8_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         raise ValueError(f"Unknown torch dtype: {dtype_name!r}")
 
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
+    mamba_int8 = bool(kwargs.get("mamba_int8", False))
     return AsyncSerdeProcessor(
-        Fp8QuantizationSerializer(fp8_dtype),
+        Fp8QuantizationSerializer(fp8_dtype, mamba_int8=mamba_int8),
         Fp8QuantizationDeserializer(fp8_dtype),
         max_workers=max_workers,
     )

@@ -103,6 +103,12 @@ classes and register a factory.
 - Must only depend on `layout_desc` (shapes + dtypes). The wrapper
   uses the first object's layout to size temps for the whole batch,
   so a data-dependent estimate would break all-or-nothing allocation.
+- The wrapper actually calls
+  `SerdeProcessor.estimate_serialized_size_for_keys(layout_desc, keys)`,
+  which `AsyncSerdeProcessor` answers with the largest
+  `Serializer.estimate_serialized_size_for_key(layout_desc, key)` over the
+  batch's object groups. The per-key default ignores `key`; codecs that size
+  by object group kind (see below) override it.
 
 ### `Deserializer.deserialize(src, dst, key) -> None`
 
@@ -184,6 +190,40 @@ instance.
 - `estimate_serialized_size` returns `int(total_elements × 1.5)` — the
   exact fp8 size is `num_elements × 1 byte`, and the 1.5× headroom
   absorbs future format changes or alignment padding.
+
+## Recurrent state (hybrid models)
+
+`fp8` and `turboquant` must not quantize Mamba/GDN recurrent state (unscaled
+FP8 underflows small FP32 SSM values). They tell it apart from attention KV
+by the **object group's declared kind** (`AttnWindowDesc.group_kinds`), not
+by shape: single-token attention KV (`[2, L, 1, D]`, SGLang
+`[1, 2 * L, 1, D]`) has the same `num_tokens == 1` geometry.
+
+```
+MPCacheServerContext
+  └─ StorageManager(object_group_kind_resolver=registry.find_object_group_kind)
+       └─ SerdeL2AdapterWrapper ─► SerdeProcessor.set_object_group_kind_resolver
+            └─ Serializer / Deserializer: resolver(key) == "recurrent"?
+```
+
+`LayoutDescRegistry.find_object_group_kind(key)` resolves the kind from
+`(model_name, world size packed in kv_rank, object_group_id)`. Without a
+resolver every object is treated as attention KV.
+
+Recurrent-state objects are stored as a versioned frame:
+
+```
+[b"LMCRS\0" (6 B) | version (1 B) | encoding (1 B) | payload]
+```
+
+`encoding` is `0` (verbatim) or `1` (opt-in `mamba_int8`: verbatim conv +
+CPU per-row-128 symmetric INT8 FP32 SSM + one FP32 scale per row, ~3.64x
+smaller). The reader dispatches on the stored encoding, so toggling
+`mamba_int8` never misreads an entry. The deserializer rejects any other
+header with `ValueError`, which the wrapper
+reports as a load miss. This invalidates entries written before the frame
+existed (FP32 recurrent state cast to one FP8 byte per element) instead of
+restoring them as corrupted state; bump the version on any layout change.
 
 ## Extension Guide
 

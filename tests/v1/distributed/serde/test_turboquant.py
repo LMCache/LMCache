@@ -17,6 +17,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
@@ -35,7 +36,11 @@ from lmcache.v1.distributed.serde import (
     create_serde_processor,
     get_registered_serde_types,
 )
+from lmcache.v1.distributed.serde.hybrid_utils import (
+    RECURRENT_STATE_FRAME_HEADER_NBYTES,
+)
 from lmcache.v1.distributed.serde.turboquant import (
+    TurboQuantDeserializer,
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
@@ -242,6 +247,136 @@ def test_estimate_serialized_size_rejects_bad_head_dim() -> None:
 
     with pytest.raises(ValueError, match="must be divisible"):
         serializer.estimate_serialized_size(layout)
+
+
+def test_estimate_serialized_size_sglang_separate_kv_matches_combined() -> None:
+    """SGLang NHD separate-K/V layout [1, 2*L, T, D] matches [2, L, T, D]."""
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k8v4",
+        head_dim=256,
+        block_size=16,
+        skip_first_layers=0,
+        skip_last_layers=0,
+    )
+    serializer = TurboQuantSerializer(cfg)
+
+    combined = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 10, 512, 512])],
+        dtypes=[torch.bfloat16],
+    )
+    separate = MemoryLayoutDesc(
+        shapes=[torch.Size([1, 20, 512, 512])],
+        dtypes=[torch.bfloat16],
+    )
+    assert serializer.estimate_serialized_size(
+        separate
+    ) == serializer.estimate_serialized_size(combined)
+
+
+def _tq_group_kind(key: ObjectKey) -> GroupKind | None:
+    """Resolver for a model whose group 0 is attention and group 1 recurrent."""
+    return "recurrent" if key.object_group_id == 1 else "attention"
+
+
+def _tq_codec_pair() -> tuple[TurboQuantSerializer, TurboQuantDeserializer]:
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k8v4",
+        head_dim=256,
+        block_size=16,
+        skip_first_layers=0,
+        skip_last_layers=0,
+    )
+    serializer = TurboQuantSerializer(cfg)
+    deserializer = TurboQuantDeserializer(cfg)
+    serializer.set_object_group_kind_resolver(_tq_group_kind)
+    deserializer.set_object_group_kind_resolver(_tq_group_kind)
+    return serializer, deserializer
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        torch.Size([2, 4, 1, 512]),  # LMCache [2, L, T=1, D]
+        torch.Size([1, 8, 1, 512]),  # SGLang separate-K/V [1, 2*L, T=1, D]
+    ],
+)
+def test_turboquant_single_token_attention_kv_is_not_passthrough(
+    shape: torch.Size,
+) -> None:
+    """Single-token attention KV of an attention group is sized for
+    TurboQuant compression, not as recurrent-state raw bytes."""
+    serializer, _ = _tq_codec_pair()
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.bfloat16])
+    attn_key = ObjectKey(
+        chunk_hash=b"\x01" * 32, model_name="qwen36", kv_rank=0, object_group_id=0
+    )
+
+    size = serializer.estimate_serialized_size_for_key(layout, attn_key)
+
+    assert size == serializer.estimate_serialized_size(layout)
+    assert size != (
+        RECURRENT_STATE_FRAME_HEADER_NBYTES + shape.numel() * torch.bfloat16.itemsize
+    )
+
+
+def test_turboquant_recurrent_group_multi_tensor_passthrough() -> None:
+    """A recurrent object group's multi-tensor Mamba/GDN state is stored
+    verbatim in a versioned frame, without CUDA or ``.tensor`` access."""
+    serializer, deserializer = _tq_codec_pair()
+
+    shapes = [torch.Size([1, 4, 1, 64]), torch.Size([1, 4, 1, 256])]
+    dtypes = [torch.bfloat16, torch.float32]
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+
+    conv = torch.randn(shapes[0], dtype=dtypes[0])
+    ssm = torch.randn(shapes[1], dtype=dtypes[1])
+    raw = torch.cat([conv.view(torch.uint8).flatten(), ssm.view(torch.uint8).flatten()])
+    key = ObjectKey(
+        chunk_hash=b"\x01" * 32, model_name="qwen36", kv_rank=0, object_group_id=1
+    )
+    framed_bytes = RECURRENT_STATE_FRAME_HEADER_NBYTES + raw.numel()
+    assert serializer.estimate_serialized_size_for_key(layout, key) == framed_bytes
+
+    class _RecurrentObj:
+        def __init__(self, buf: torch.Tensor) -> None:
+            self.raw_data = buf
+
+        def get_shapes(self) -> list[torch.Size]:
+            return shapes
+
+        def get_dtypes(self) -> list[torch.dtype]:
+            return dtypes
+
+        def get_size(self) -> int:
+            return raw.numel()
+
+        @property
+        def tensor(self) -> torch.Tensor:
+            raise RuntimeError("multi-tensor view not supported")
+
+    class _BufObj:
+        def __init__(self, buf: torch.Tensor) -> None:
+            self.raw_data = buf
+            self.tensor = buf
+
+        def get_shapes(self) -> list[torch.Size]:
+            return [torch.Size([self.raw_data.numel()])]
+
+        def get_dtypes(self) -> list[torch.dtype]:
+            return [torch.uint8]
+
+        def get_size(self) -> int:
+            return self.raw_data.numel()
+
+    src = _RecurrentObj(raw.clone())
+    tmp = _BufObj(torch.zeros(framed_bytes, dtype=torch.uint8))
+    dst = _RecurrentObj(torch.zeros_like(raw))
+
+    assert serializer.serialize(cast(MemoryObj, src), cast(MemoryObj, tmp), key) == (
+        framed_bytes
+    )
+    deserializer.deserialize(cast(MemoryObj, tmp), cast(MemoryObj, dst), key)
+    assert torch.equal(dst.raw_data, raw)
 
 
 # =============================================================================
