@@ -22,11 +22,10 @@ Since the first revision of #5899, the standalone ``SharedL1Manager`` is gone,
 Setup
 -----
 
-Run one orchestrator per region, on any host the servers can reach, then make
-the shared L1 the first ``--l1-manager`` of every server: the default write
-policy places every store in the first L1 (see :doc:`multi_l1`). A private L1
-listed after it receives no engine stores; it is the L1 of L2 adapters, which
-cannot bind to the shared region.
+Run one orchestrator per region on a host the servers can reach. List
+the shared L1 first on every server so the default write policy places
+full chunks there (see :doc:`multi_l1`). L2 adapters can bind to a private
+L1 listed after the shared region.
 
 .. code-block:: bash
 
@@ -71,13 +70,18 @@ Limits
   frees space: deleted, aborted and expired extents stay consumed, so once the
   region is full stores reserve nothing (``L1_ALLOCATION_FAILED`` events)
   until the region is reset. Leases taken before a delete stay readable until
-  released.
+  released. A shared read lease has no local expiry. Abandoning a lookup
+  returns the lease even after the private L1 read TTL. A failed read
+  notification releases only the leases acquired by that call.
 - There is no authentication or tenant isolation: every attached server reads
   every object. Attach servers of one trust domain only.
 
-The shared L1 skips temporary writes, including a trailing partial chunk
-requested with ``lmcache.temporary_unfull_chunk``. Full chunks can still be
-stored and reused by a peer.
+By default, MP servers skip partial trailing chunks. Set
+``--unfull-chunk-l1-size-gb`` to a positive value to cache tails in a
+dedicated local L1. The request option ``lmcache.temporary_unfull_chunk``
+makes a local tail readable once. Peers can reuse the full chunks in the
+shared region. A temporary key sent directly to shared L1 returns
+``KEY_NOT_WRITABLE`` and consumes no space.
 
 Prefill/decode handoff
 ----------------------

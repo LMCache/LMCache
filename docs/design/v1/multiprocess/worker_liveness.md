@@ -59,7 +59,7 @@ with KV events disabled. Event-enabled schedulers pass their UUID-derived
 subscription identity; the event module refreshes the subscription without
 creating a transfer registration. PING keeps its BLOCKING
 dispatch on the NORMAL thread pool. SERIALIZED dispatch was considered but rejected:
-SERIALIZED runs on the MQ main loop, where a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
+SERIALIZED handlers run one at a time, so a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
 block PING and make a live worker look dead. Sharing the NORMAL pool is in fact
 desirable — if the pool cannot answer PING within the heartbeat timeout, the
 worker *should* enter degraded mode (the same back-pressure signal). The payload
@@ -89,7 +89,7 @@ path, so a worker mid-transfer is never reaped; traffic never latches the flag.
 ### 5.2 Locking
 
 The reaper runs on its own thread, so the per-instance dicts are now mutated off
-the MQ handler threads. Each transfer module gains one `threading.Lock` so the
+the request handler threads. Each transfer module gains one `threading.Lock` so the
 reaper's scan-and-pop cannot race a concurrent register/unregister/transfer (which
 would otherwise corrupt the dict or hand out a half-removed entry). In
 `EngineDrivenTransferModule` the context and strategy dicts mutate as a pair under

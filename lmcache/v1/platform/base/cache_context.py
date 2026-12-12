@@ -220,7 +220,8 @@ class BaseCacheContext(ABC):
         Args:
             slots: Number of slots; each holds one chunk, laid out like the
                 context's own slots.
-            alignment: Each slot starts on a multiple of this many bytes.
+            alignment: Byte boundary each object group starts on, e.g. 4096
+                for page-aligned I/O. 1 packs them with no padding.
 
         Returns:
             The slots, in one allocation the DMA may register with its driver.

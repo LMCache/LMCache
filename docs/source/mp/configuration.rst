@@ -476,6 +476,12 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - *required without* ``--l1-manager``
      - Size of the L1 tier in GB. Sizes the pinned-DRAM L1 by default, or the
        GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
+   * - ``--unfull-chunk-l1-size-gb``
+     - ``0``
+     - Size in GB of a separate host DRAM pool that stores unfull chunks
+       (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
+       stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
+       no pool, and the server stores no unfull chunks.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -752,6 +758,12 @@ through openEuler ``libnds.so`` and the ``nds_p2p`` driver
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
        ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+   * - ``--gds-l1-io-concurrency``
+     - ``0``
+     - Aligned GDS transfers a GPU cache context keeps in flight at once, 0
+       to 4, each on its own stream. Needs cuFile and direct IO; 0 keeps
+       transfers in order on the context's stream. In the JSON L1 form the
+       key is ``io_concurrency``.
 
 L1 Manager TTLs
 ----------------
@@ -1132,6 +1144,12 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.save_decode_cache``
      - ``false``
      - Cache generated tokens in addition to prompt tokens.
+   * - ``lmcache.mp.rebuild_sliding_window``
+     - ``false``
+     - Opt into vLLM's bounded SWA replay for DeepSeek-V4 on ROCm. With PCP
+       size 1 and replay enabled in vLLM, LMCache stores the compressed KV
+       and vLLM approximately rebuilds the SWA and compressor state after a
+       prefix hit.
    * - ``lmcache.mp.save_unfull_chunk``
      - ``false``
      - Also cache the trailing partial chunk of each prompt, covering the
@@ -1147,8 +1165,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only, never offloaded to L2; a server whose store
-       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       Served from the server's unfull-chunk L1 only, never offloaded to
+       L2; the server needs ``--unfull-chunk-l1-size-gb`` above ``0``,
+       otherwise it stores no partial chunks. Requires the ``lmcache_driven``
        transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
        compressed-attention models with a per-request ring (DeepSeek-V4.1,
        GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /

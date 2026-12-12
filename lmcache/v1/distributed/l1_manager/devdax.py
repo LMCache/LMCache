@@ -24,7 +24,7 @@ from lmcache.v1.distributed.l1_manager.base import (
     validate_read_locks,
 )
 from lmcache.v1.distributed.memory_manager import DevDaxL1MemoryManager
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxArenaStatus,
     DevDaxRemoveMode,
@@ -263,12 +263,9 @@ class DevDaxL1Manager(BaseL1Manager):
         """Reserve reads, checking imported views against the caller's layout."""
         if self._shared is None:
             return super().reserve_read(keys, read_locks, layout_desc=layout_desc)
-        ret = self._shared.reserve_read(
-            keys, validate_read_locks(read_locks), layout_desc=layout_desc
-        )
-        leased = self._own(ret)
-        with self._lock:
-            self._report_read_reserved(leased)
+        count = validate_read_locks(read_locks)
+        ret = self._shared.reserve_read(keys, count, layout_desc=layout_desc)
+        self._notify_shared_reads(ret, count)
         return ret
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
@@ -335,14 +332,34 @@ class DevDaxL1Manager(BaseL1Manager):
             key: (err, None) for key, err in errors.items() if err != L1Error.SUCCESS
         }
         ret.update(self._shared.reserve_read(done, count))
-        # Report only what succeeded: a commit whose lease failed is written,
-        # not read-reserved.
-        leased = self._own(ret)
-        unleased = [key for key in done if ret[key][0] != L1Error.SUCCESS]
-        with self._lock:
-            self._report_write_and_read_reserved(leased)
-            self._report_write_finished(unleased)
+        self._notify_shared_reads(ret, count, committed=done)
         return ret
+
+    def _notify_shared_reads(
+        self,
+        result: dict[ObjectKey, L1OperationResult],
+        count: int,
+        *,
+        committed: list[ObjectKey] | None = None,
+    ) -> None:
+        """Release this call's leases if notification prevents their handoff."""
+        assert self._shared is not None
+        leased = self._own(result)
+        try:
+            with self._lock:
+                if committed is None:
+                    self._report_read_reserved(leased)
+                else:
+                    self._report_write_and_read_reserved(leased)
+                    self._report_write_finished(
+                        [k for k in committed if result[k][0] != L1Error.SUCCESS]
+                    )
+        except BaseException:
+            # Finish the lease RPC outside the notification lock. Committed
+            # objects stay published even if the combined notification fails.
+            result.clear()  # A retained traceback must not pin the mapped views.
+            self._shared.finish_read(leased, count)
+            raise
 
     def delete(
         self, keys: list[ObjectKey], force: bool = False

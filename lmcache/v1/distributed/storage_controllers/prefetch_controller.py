@@ -1368,16 +1368,17 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
+                # Rollback must see earlier rows if the next reservation raises.
                 locked = Bitmap2D.zeros(num_rows, num_cols)
                 request.key_states.l1_locked_keys[l1_idx] = locked
                 locked_keys: list[ObjectKey] = []
-                for row_idx, row in enumerate(request.key_groups):
+                for row, bitmap in zip(request.key_groups, locked, strict=True):
                     result = l1_manager.reserve_read(
                         row.keys, row.num_kv_readers, layout_desc=row.layout_desc
                     )
                     for col, key in enumerate(row.keys):
                         if result[key][0] == L1Error.SUCCESS:
-                            locked[row_idx].set(col)
+                            bitmap.set(col)
                             locked_keys.append(key)
                 if locked_keys:
                     l1_manager.track_prefetch_locked(locked_keys)

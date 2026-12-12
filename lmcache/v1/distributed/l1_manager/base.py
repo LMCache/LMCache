@@ -374,7 +374,14 @@ class BaseL1Manager(L1ManagerInterface):
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
-        self._report_read_reserved(successful_keys)
+        try:
+            self._report_read_reserved(successful_keys)
+        except BaseException:
+            # The caller cannot release a row it never received.
+            for key in successful_keys:
+                for _ in range(total):
+                    self._objects[key].read_lock.unlock()
+            raise
         return ret
 
     @l1_mgr_synchronized

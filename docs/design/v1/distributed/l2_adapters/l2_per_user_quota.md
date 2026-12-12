@@ -855,6 +855,6 @@ The feature PR. Depends on PR1a + PR1b + PR2 + PR3 + PR4.
 | `lmcache/v1/distributed/storage_controllers/eviction_controller.py` | `QuotaManager`; per-user branch using `is_user_level` + `bytes_by_cache_salt` |
 | `lmcache/v1/distributed/storage_manager.py` | Create `QuotaManager`; wire to controller + HTTP |
 | `lmcache/v1/multiprocess/http_server.py` | Quota CRUD endpoints |
-| `tests/v1/distributed/test_isolated_lru_eviction_policy.py` (new) | Unit tests |
+| `tests/v1/distributed/eviction_policy/test_isolated_lru_eviction_policy.py` (new) | Unit tests |
 | `tests/v1/distributed/test_quota_manager.py` (new) | Unit tests |
 | `tests/v1/distributed/test_per_user_l2_eviction.py` (new) | Integration tests |

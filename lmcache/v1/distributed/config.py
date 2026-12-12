@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Literal, TypeVar, cast
 import argparse
 import json
 import math
@@ -166,6 +166,59 @@ def _parse_l1_common(
     )
 
 
+def _unfull_chunk_l1_size_in_bytes(args: argparse.Namespace) -> int:
+    """Return ``--unfull-chunk-l1-size-gb`` in bytes (0 when absent).
+
+    Raises:
+        ValueError: If the size is negative or not finite.
+    """
+    size_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0) or 0.0
+    if not math.isfinite(size_gb) or size_gb < 0:
+        raise ValueError(f"--unfull-chunk-l1-size-gb must be >= 0, got {size_gb}")
+    return int(size_gb * (1 << 30))
+
+
+def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig":
+    """Build the configuration of the unfull-chunk L1.
+
+    A DRAM pool of its own with the first L1's lock TTLs and allocation
+    settings (lazy allocation, initial size, alignment), no shared memory, no
+    hugepages and no Device-DAX. Its eviction
+    is fixed: FIFO (a read does not refresh a tail; the request reading one
+    replaces it with a newer tail soon after) with a high watermark and a
+    small ratio, since a tail store that finds no room only skips that tail.
+
+    Args:
+        config: The storage manager configuration, with
+            ``unfull_chunk_l1_size_in_bytes`` above 0.
+
+    Returns:
+        The unfull-chunk L1's configuration.
+    """
+    first = config.l1_manager_config
+    memory = first.memory_config
+    defaults = config.eviction_config
+    return L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
+            use_lazy=memory.use_lazy,
+            init_size_in_bytes=memory.init_size_in_bytes,
+            align_bytes=memory.align_bytes,
+            shm_name="",
+        ),
+        write_ttl_seconds=first.write_ttl_seconds,
+        read_ttl_seconds=first.read_ttl_seconds,
+        tag=UNFULL_CHUNK_L1_TAG,
+        eviction=EvictionConfig(
+            eviction_policy="FIFO",
+            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
+            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
+            extra_logging_enabled=defaults.extra_logging_enabled,
+            extra_logging_interval=defaults.extra_logging_interval,
+        ),
+    )
+
+
 # 2 MiB hugepage size (MAP_HUGE_2MB). MP-mode L1 memory is shared across
 # processes, so when hugepages are requested the bytes must come from the
 # pre-allocated 2 MiB pool rather than regular 4 KiB pinned memory.
@@ -178,12 +231,6 @@ _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 # Backends whose host registration keeps pages movable (KFD / xe userptr), so a
 # migrated L1 page stalls the GPU (ROCm) or makes it drop the mapping (XPU).
 _MLOCK_BACKENDS = ("rocm", "xpu")
-
-
-_SINGLE_REGION_L2_ADAPTERS = {
-    "nixl_store",
-    "nixl_store_dynamic",
-}
 
 
 def unwrap_l2_adapter_config(
@@ -211,14 +258,7 @@ def requires_single_l1_memory_region(
     """Return the adapter type requiring a single L1 memory region, if any."""
     adapter_config = unwrap_l2_adapter_config(adapter_config)
     type_name = get_type_name_for_config(adapter_config)
-    if type_name in _SINGLE_REGION_L2_ADAPTERS:
-        return type_name
-    if (
-        type_name == "mooncake_store"
-        and getattr(adapter_config, "setup_config", {}).get("protocol") == "rdma"
-    ):
-        return type_name
-    return None
+    return type_name if adapter_config.requires_single_l1_memory_region() else None
 
 
 def _check_hugepage_availability(size_in_bytes: int) -> None:
@@ -391,6 +431,15 @@ class GdsL1Config:
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
 
+    io_concurrency: int = 0
+    """Aligned transfers a cache context overlaps, 0 to 4; 0 keeps them in
+    order. Needs cuFile and use_direct_io."""
+
+    def __post_init__(self) -> None:
+        """Raise ValueError unless io_concurrency is an integer from 0 to 4."""
+        if type(self.io_concurrency) is not int or not 0 <= self.io_concurrency <= 4:
+            raise ValueError("GDS io_concurrency must be an integer from 0 to 4")
+
 
 @dataclass(frozen=True)
 class SharedDevDaxConfig:
@@ -494,7 +543,7 @@ class EvictionConfig:
     The configuration for eviction policies (L1 and optionally L2).
     """
 
-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop"]
+    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
     """ The eviction policy to use. """
 
     trigger_watermark: float = field(default=0.8)
@@ -659,7 +708,12 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             ValueError: A field is unknown, malformed, or incompatible.
         """
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "backend", "direct_io"}
+            cls,
+            values,
+            defaults,
+            read_ttl,
+            write_ttl,
+            {"path", "backend", "direct_io", "io_concurrency"},
         )
         if config.memory_config.align_bytes < 4096:
             raise ValueError("GDS align_bytes must be at least 4096")
@@ -672,6 +726,7 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             _l1_bool(values, "direct_io", True),
             backend,
             config.memory_config.align_bytes,
+            cast(int, values.get("io_concurrency", 0)),
         )
         return config
 
@@ -751,6 +806,16 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
         )
 
 
+UNFULL_CHUNK_L1_TAG = "_unfull_chunks"
+"""Tag of the unfull-chunk L1; reserved, no configured L1 may use it."""
+
+UNFULL_CHUNK_L1_TRIGGER_WATERMARK = 0.95
+"""Usage of the unfull-chunk L1 at which its eviction runs."""
+
+UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
+"""Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
+
+
 @dataclass
 class StorageManagerConfig:
     """
@@ -788,11 +853,38 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    unfull_chunk_l1_size_in_bytes: int = 0
+    """Size of the unfull-chunk L1, a DRAM pool of its own for the objects of
+    unfull chunks (keys for which ``is_unfull_chunk`` is true). Above 0,
+    initialization appends its configuration, tagged ``UNFULL_CHUNK_L1_TAG``,
+    to ``l1_manager_configs``; the default write policy places the marked
+    keys there. 0 creates none, and the server then stores no unfull
+    chunks."""
+
     def __post_init__(self) -> None:
+        if self.unfull_chunk_l1_size_in_bytes < 0:
+            raise ValueError(
+                "unfull_chunk_l1_size_in_bytes must be >= 0, got "
+                f"{self.unfull_chunk_l1_size_in_bytes}"
+            )
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
             self.l1_manager_config = self.l1_manager_configs[0]
+        has_unfull_chunk_l1 = any(
+            c.tag == UNFULL_CHUNK_L1_TAG for c in self.l1_manager_configs
+        )
+        if self.unfull_chunk_l1_size_in_bytes == 0 and has_unfull_chunk_l1:
+            raise ValueError(
+                f"L1 tag {UNFULL_CHUNK_L1_TAG!r} is reserved for the "
+                "unfull-chunk L1; set unfull_chunk_l1_size_in_bytes instead"
+            )
+        # Already present when the config is initialized again (replace()).
+        if self.unfull_chunk_l1_size_in_bytes > 0 and not has_unfull_chunk_l1:
+            self.l1_manager_configs = [
+                *self.l1_manager_configs,
+                _unfull_chunk_l1_config(self),
+            ]
         tags = [c.tag for c in self.l1_manager_configs]
         if any(not isinstance(tag, str) or not tag.strip() for tag in tags):
             raise ValueError("L1 tags must be non-empty strings")
@@ -868,7 +960,7 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     for l1 in by_tag.values():
         if l1.gds_l1_config is not None and l1.memory_config.devdax_path:
             raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
-    # A device range belongs to exactly one owner, an L1 or a dax L2 adapter;
+    # A device range belongs to exactly one owner, an L1 or an L2 adapter;
     # reject the overlap here, before the mapping fails deep inside startup.
     l1_devices = {
         (c.memory_config.devdax_path, c.memory_config.devdax_offset_in_bytes)
@@ -877,15 +969,14 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     }
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
-        if get_type_name_for_config(device_config) != "dax":
-            continue
-        for device in cast(Any, device_config).devices:
-            if (device.device_path, device.offset_bytes) in l1_devices:
+        for device_range in device_config.get_device_ranges():
+            if (device_range.device_path, device_range.offset_bytes) in l1_devices:
+                adapter_type = get_type_name_for_config(device_config)
                 raise ValueError(
-                    f"Device-DAX range {device.device_path}@{device.offset_bytes} "
-                    "is both an L1 and a dax L2 adapter device. Hybrid DRAM + "
-                    "Device-DAX overflow is gone: give the DAX L1 its own "
-                    "--l1-manager entry and keep the adapter on another range."
+                    f"Device range {device_range.device_path}"
+                    f"@{device_range.offset_bytes} is both an L1 and a "
+                    f"{adapter_type} L2 adapter device. Configure the adapter "
+                    "to use a different device range."
                 )
 
 
@@ -957,6 +1048,15 @@ def add_storage_manager_args(
         type=float,
         default=None,
         help="The size of L1 memory in GB.",
+    )
+    memory_group.add_argument(
+        "--unfull-chunk-l1-size-gb",
+        type=float,
+        default=0.0,
+        help="Size in GB of a separate host DRAM pool that stores unfull "
+        "chunks (the partial last chunk of a prompt, stored when the "
+        "connector sets lmcache.mp.save_unfull_chunk), in addition to "
+        "--l1-size-gb. 0 (default) stores no unfull chunks.",
     )
     memory_group.add_argument(
         "--l1-use-lazy",
@@ -1049,6 +1149,14 @@ def add_storage_manager_args(
         default="auto",
         choices=("auto", *available_backends()),
         help="GDS backend. auto selects the default for this environment.",
+    )
+    gds_group.add_argument(
+        "--gds-l1-io-concurrency",
+        type=int,
+        default=0,
+        choices=range(5),
+        help="Aligned GDS transfers a GPU cache context overlaps, each on its "
+        "own stream (cuFile with direct IO). 0 keeps them in order. Default 0.",
     )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
@@ -1260,6 +1368,7 @@ def parse_args_to_config(
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+            unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
@@ -1316,6 +1425,7 @@ def parse_args_to_config(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_direct_io=args.gds_l1_use_direct_io,
             backend=args.gds_l1_backend,
+            io_concurrency=args.gds_l1_io_concurrency,
         )
 
     l1_manager_config = L1ManagerConfig(
@@ -1343,6 +1453,7 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
     )
     return config
 

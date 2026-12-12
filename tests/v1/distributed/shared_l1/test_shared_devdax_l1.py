@@ -43,14 +43,14 @@ from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.platform import current_device_spec
+from tests.v1.distributed.l1_manager.test_l1_interface import (
+    assert_unregister_waits_for_active_read_callback,
+)
 from tests.v1.distributed.shared_l1.utils import (
     CAPACITY,
     key,
     region_file,
     shared_config,
-)
-from tests.v1.distributed.test_l1_interface import (
-    assert_unregister_waits_for_active_read_callback,
 )
 from tests.v1.memory_orchestrator.harness import Orchestrator
 
@@ -431,6 +431,42 @@ def test_failed_read_releases_only_the_new_lease(
     assert usage().read_leases == 1
     reader.finish_read([key(1)])
     assert usage().read_leases == 0
+
+
+def test_failed_read_notification_preserves_existing_lease(
+    make_manager: Factory, usage: Usage
+) -> None:
+    writer, reader = make_manager("writer"), make_manager("reader")
+    store(writer)
+    keys = [key(1)]
+    existing = reader.reserve_read(keys)
+    assert usage().read_leases == 1
+    listener = Mock()
+    listener.on_l1_keys_reserved_read.side_effect = RuntimeError("listener failed")
+    reader.register_listener(listener)
+    with pytest.raises(RuntimeError, match="listener failed"):
+        reader.reserve_read(keys, read_locks=2, layout_desc=LAYOUT)
+    assert usage().read_leases == 1
+    assert reader.unsafe_read(keys) == existing
+    reader.finish_read(keys)
+    del existing
+    assert usage().read_leases == 0
+
+
+def test_failed_commit_notification_releases_reads_but_keeps_publication(
+    make_manager: Factory, usage: Usage
+) -> None:
+    writer = make_manager("writer")
+    assert write(writer)[0] is L1Error.SUCCESS
+    listener = Mock()
+    listener.on_l1_keys_finish_write_and_reserve_read.side_effect = RuntimeError(
+        "listener failed"
+    )
+    writer.register_listener(listener)
+    with pytest.raises(RuntimeError, match="listener failed"):
+        writer.finish_write_and_reserve_read([key(1)], read_locks=2)
+    state = usage()
+    assert (state.valid, state.writing, state.read_leases) == (1, 0, 0)
 
 
 def test_private_devdax_l1_never_contacts_an_orchestrator(

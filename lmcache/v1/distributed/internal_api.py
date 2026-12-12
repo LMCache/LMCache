@@ -295,8 +295,8 @@ class L1ManagerInterface(Protocol):
 
         Grouped prefetch supplies the reader's ``layout_desc``. A manager
         importing peer views validates them against that layout before
-        returning them. A layout mismatch raises ValueError and releases
-        the reservations acquired by this call.
+        making their bytes visible. On a layout mismatch, raise ValueError.
+        If the call raises, release its reservations and preserve earlier readers.
         """
         ...
 

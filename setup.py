@@ -95,7 +95,8 @@ class _EggInfoWithNixlConnector(_egg_info):
 if __name__ == "__main__":
     policy = BuildPolicy()
     profile = policy.resolve_profile()
-    if os.environ.get("LMCACHE_CLIENT_BUILD") == "1":
+    client_build = os.environ.get("LMCACHE_CLIENT_BUILD") == "1"
+    if client_build:
         ext_modules, cmdclass = policy.collect_client_extensions(profile)
         req_file = None
     else:
@@ -123,11 +124,44 @@ if __name__ == "__main__":
                 ROOT_DIR / "requirements" / extra_req_file
             )
 
+    rust_options = {}
+    if (
+        os.environ.get("LMCACHE_BUILD_RUST_CORE") == "1"
+        and not client_build
+        and not BuildProfile.is_native_ext_disabled()
+        and not BuildProfile.is_building_sdist()
+    ):
+        # CLI and client builds use separate pyprojects without this dependency.
+        # Third Party
+        from setuptools_rust import Binding, RustExtension
+
+        # Wheel test dependencies still need the builder's default Cargo.
+        rust_bin = os.environ.get("LMCACHE_RUST_CORE_BIN")
+        rust_env = None
+        if rust_bin:
+            rust_env = os.environ.copy()
+            rust_env["PATH"] = os.pathsep.join(
+                (rust_bin, rust_env.get("PATH", os.defpath))
+            )
+        rust_options["rust_extensions"] = [
+            RustExtension(
+                "lmcache.v1.distributed._rust_core",
+                path="rust/core/Cargo.toml",
+                binding=Binding.PyO3,
+                cargo_manifest_args=["--locked"],
+                env=rust_env,
+            )
+        ]
+
     setup(
         packages=find_packages(exclude=("csrc",)),
         ext_modules=ext_modules,
         cmdclass=cmdclass,
         include_package_data=True,
         install_requires=install_requires,
+        # Separate the wheel staging trees so the default build cannot pick up
+        # a previously compiled Rust extension.
+        options={"build": {"build_base": "build/rust-core"}} if rust_options else {},
+        **rust_options,
         extras_require=extras_require,
     )

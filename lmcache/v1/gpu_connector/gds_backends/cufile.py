@@ -64,6 +64,8 @@ def _check(err: "CUfileError", op: str) -> None:
 
 
 _STREAM_REGISTER_FLAGS = 0x7
+# Plus 0x8: buffer offset, file offset and size are all 4 KiB aligned.
+_ALIGNED_STREAM_REGISTER_FLAGS = 0xF
 
 
 class Backend(FileGDSBackend):
@@ -128,16 +130,24 @@ class Backend(FileGDSBackend):
             "cuFileBufDeregister",
         )
 
-    def register_stream(self, raw_stream: int) -> None:
+    def supports_aligned_streams(self) -> bool:
+        """cuFile takes the page-aligned stream flag."""
+        return True
+
+    def register_aligned_stream(self, raw_stream: int) -> None:
+        """Register with the FIXED_* flags and page-aligned inputs (0xF)."""
+        self.register_stream(raw_stream, _ALIGNED_STREAM_REGISTER_FLAGS)
+
+    def register_stream(
+        self, raw_stream: int, flags: int = _STREAM_REGISTER_FLAGS
+    ) -> None:
         """Use cuFile's FIXED_* flags (0x7) for per-submission IO parameters."""
         # Third Party
         from cufile.bindings import libcufile
 
         self._ensure_driver_open()
         _check(
-            libcufile.cuFileStreamRegister(
-                ctypes.c_void_p(raw_stream), _STREAM_REGISTER_FLAGS
-            ),
+            libcufile.cuFileStreamRegister(ctypes.c_void_p(raw_stream), flags),
             "cuFileStreamRegister",
         )
 

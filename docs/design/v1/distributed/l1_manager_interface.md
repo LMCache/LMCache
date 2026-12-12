@@ -43,10 +43,6 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - Implementations are built by `create_l1_manager(config)` /
   `create_l1_managers(configs)` (`l1_manager/factory.py`), which pick the
   subclass from the config; callers never name a subclass.
-- Prefetch passes the row's `num_kv_readers` and `layout_desc` to
-  `reserve_read`. The layout is optional for ordinary key-based reads.
-  Managers importing peer data validate its shapes and dtypes before adopting
-  the row's leases. A rejected lookup preserves leases from other requests.
 - Lifecycle callbacks finish before `unregister_listener` returns. A shared
   Device-DAX manager takes the manager lock for notification after its
   orchestrator RPC and visibility fence complete.
@@ -62,6 +58,21 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
 
+## Reserving rows
+
+Grouped prefetch calls `reserve_read(row.keys, row.num_kv_readers,
+layout_desc=row.layout_desc)` for every eligible manager. Existing callers
+may omit the keyword. A key identifies a prefix, but two peers can represent
+that prefix with different tensor shapes or dtypes. A manager importing a
+view checks the expected layout before acquiring visibility. Managers using
+their own resident objects already know the layout from the write.
+
+A reservation that raises, including during listener notification, releases
+only the locks it acquired. The controller records each completed row in its
+manager's bitmap immediately. If a later row fails, the controller releases
+those earlier hits with their original reader counts. A reservation held by
+another request survives both kinds of rollback.
+
 ## Addressing a particular L1
 
 Callers never hold a "the L1" reference. `StorageManager.l1_managers()`
@@ -74,7 +85,7 @@ Device-DAX reconfigure routes use it to find the `(CXL, LOCAL)` L1.
 
 ## Tests
 
-`tests/v1/distributed/test_l1_interface.py` runs the contract against
+`tests/v1/distributed/l1_manager/test_l1_interface.py` runs the contract against
 `DramL1Manager`: write, commit, read and release with listener notifications;
 an aborted write is never readable; `finish_write_and_reserve_read` hands back
 a locked object; tags are independent writers; the medium-specific names are

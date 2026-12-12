@@ -97,6 +97,25 @@ def test_shared_region_cannot_overlap_a_private_arena(
         storage(*([shared, private] if shared_first else [private, shared]))
 
 
+def test_abandon_past_local_ttl_releases_shared_lease(
+    make_store: Callable[..., StorageManager], usage: Callable[[], RegionUsage]
+) -> None:
+    writer, reader = make_store("writer"), make_store("reader")
+    keys = [key(1)]
+    put(writer, keys, LAYOUT)
+    handle = reader.submit_prefetch_task(single_row_spec(keys, LAYOUT))
+    assert reader.wait_prefetch_status(handle, timeout=10)
+    assert usage().read_leases == 1
+
+    ttl = reader.l1_managers()[0].config.read_ttl_seconds
+    expired = replace(handle, submit_time=handle.submit_time - ttl - 1)
+    owners = reader.abandon_prefetch_task(expired)
+    if owners:
+        reader.finish_read_prefetched(list(owners), l1_owners=owners)
+    assert usage().read_leases == 0
+    assert reader.abandon_prefetch_task(expired) == {}
+
+
 def test_temporary_write_skips_shared_l1(
     make_store: Callable[..., StorageManager], usage: Callable[[], RegionUsage]
 ) -> None:

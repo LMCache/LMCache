@@ -96,7 +96,8 @@ L1[id].reserve_write(keys, ...)    per id; OUT_OF_MEMORY stays the key's result
 `StorePolicy`: an ABC plus a registry (`register_write_policy`,
 `create_write_policy`), selected by `StorageManagerConfig.write_policy`
 (default `"default"`; there is no CLI flag yet). `DefaultWritePolicy` sends
-every key to the first L1 in placement order. The policy sees the live L1
+every key to the first L1 in placement order, and unfull-chunk keys
+(`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
 touching any L1. Objects carry their owner id, so completion
@@ -160,7 +161,7 @@ so the routes never reach it). See
 
 ## Tests
 
-`tests/v1/distributed/test_l1_manager_factory.py` (medium per config,
+`tests/v1/distributed/l1_manager/test_l1_manager_factory.py` (medium per config,
 placement order, GDS + DAX rejected, overlapping DAX ranges rejected with the
 earlier managers closed), `test_l1_interface.py` (contract against
 `DramL1Manager`; the medium-specific names are absent from the interface),

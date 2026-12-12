@@ -7,7 +7,8 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Iterator, Optional, cast
+from typing import Iterator, Optional, cast
+import math
 import threading
 import time
 
@@ -78,11 +79,6 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     create_write_policy,
 )
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
-    DevDaxArenaState,
-    DevDaxArenaStatus,
-    DevDaxRemoveMode,
-)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -93,6 +89,11 @@ from lmcache.v1.mp_observability.trace.decorator import (
     publish_call_event,
 )
 from lmcache.v1.platform import HAS_EVENTFD
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxArenaState,
+    DevDaxArenaStatus,
+    DevDaxRemoveMode,
+)
 
 logger = init_logger(__name__)
 
@@ -152,6 +153,15 @@ class StorageManager:
                 cleanup.callback(manager.close)
 
             self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
+            # The topology is fixed. Orchestrator leases have no local read deadline.
+            self._read_lock_ttls = {
+                owner: (
+                    manager.config.read_ttl_seconds
+                    if get_shared_devdax_config(manager.config) is None
+                    else math.inf
+                )
+                for owner, manager in self._l1_managers_by_id.items()
+            }
             self._l1_by_tag = {m.config.tag: m for m in self._l1_managers}
 
             self._write_policy = create_write_policy(config.write_policy)
@@ -193,7 +203,7 @@ class StorageManager:
             cleanup.callback(PeriodicEventNotifier.shutdown)
 
             for ac in config.l2_adapter_config.adapters:
-                self._check_dax_devices_unowned(ac)
+                self._check_l2_device_ranges_unowned(ac)
                 adapter_id, adapter, descriptor = self._build_l2_adapter(ac)
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
@@ -657,6 +667,7 @@ class StorageManager:
             Keys of a task older than their L1 manager's read-lock TTL are
             left out: the lock has expired or been extended by other
             readers, and releasing it could take a later reader's lock.
+            Explicit leases stay releasable regardless of the task's age.
         """
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
@@ -665,7 +676,7 @@ class StorageManager:
         return {
             key: owner
             for key, owner in l1_owners.items()
-            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
+            if task_age < self._read_lock_ttls[owner]
         }
 
     def wait_prefetch_status(
@@ -1219,7 +1230,7 @@ class StorageManager:
                     "Device-DAX arena); remove the additional Device-DAX "
                     "regions before adding it"
                 )
-            self._check_dax_devices_unowned(config)
+            self._check_l2_device_ranges_unowned(config)
             adapter_id, adapter, descriptor = self._build_l2_adapter(config)
             for listener in self._registered_l2_listeners:
                 adapter.register_listener(listener)
@@ -1734,8 +1745,8 @@ class StorageManager:
 
         return None
 
-    def _check_dax_devices_unowned(self, config: L2AdapterConfigBase) -> None:
-        """Reject a dax adapter config whose device range is already mapped.
+    def _check_l2_device_ranges_unowned(self, config: L2AdapterConfigBase) -> None:
+        """Reject an L2 adapter config whose device range is already mapped.
 
         Runs before the adapter constructor maps anything. The caller holds
         ``_lifecycle_lock`` or runs single-threaded in ``__init__``.
@@ -1744,15 +1755,15 @@ class StorageManager:
             ValueError: If L1 or another L2 adapter maps an overlapping range.
         """
         device_config = unwrap_l2_adapter_config(config)
-        if get_type_name_for_config(device_config) != "dax":
-            return
-        for device in cast(Any, device_config).devices:
+        for device_range in device_config.get_device_ranges():
             owners = self._device_owner_names(
-                device.device_path, device.offset_bytes, device.max_dax_size_bytes
+                device_range.device_path,
+                device_range.offset_bytes,
+                device_range.size_bytes,
             )
             if owners:
                 raise ValueError(
-                    f"device {device.device_path} is already mapped by "
+                    f"device {device_range.device_path} is already mapped by "
                     f"{', '.join(owners)}"
                 )
 
