@@ -1,8 +1,24 @@
 # LMCache Rust core
 
-The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
-six identity fields used by LMCache. The existing Python dataclass and server
-keep their current implementation.
+The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity` and
+`ObjectKeyBatch`. The existing Python dataclass and server keep their current
+implementation.
+
+`ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
+cache_salt=None, tags=None)` holds the identities for one object group. It
+orders keys first by the supplied chunk hashes, then by the supplied KV ranks.
+The batch owns packed hash bytes, ranks, and the group's shared identity
+fields. Indexing and iteration create identities on demand. Slices share the
+Rust storage and keep it alive independently of the original batch. Native
+consumers can borrow a key for the batch's lifetime without copying its hash
+or rank. Only consumers that retain a key need to convert it to an owned key.
+
+The Rust batch represents identity fields. Callers still own request metadata
+such as `ObjectKey.extra_attributes`. Equality and hashing apply within
+each identity type. An L1 implementation must convert incoming keys to one
+representation before indexing. Native DRAM L1 memory handles must retain
+buffers through async use and prevent reuse until those accesses finish.
+The L1 implementation will test this boundary alongside its locks and allocator.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
@@ -34,6 +50,6 @@ the LMCache Python test dependencies installed:
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
+    python -m pytest tests/v1/distributed/rust_core_contract
 )
 ```
