@@ -947,6 +947,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # Requests whose request_finished returned True, sent to the
             # workers with the next step's metadata.
             self._delay_free_req_ids: set[str] = set()
+            # Requests aborted while in WAITING_FOR_LOAD before RETRIEVE was
+            # emitted, sent to workers so get_finished reports finished_recving.
+            self._aborted_load_req_ids: set[str] = set()
+            # Requests whose END_SESSION is deferred until an in-flight worker
+            # RETRIEVE completes (finished_recving).
+            self._deferred_end_sessions_recving: set[str] = set()
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
@@ -979,6 +985,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
+            # Requests aborted before RETRIEVE submission; reported once in
+            # finished_recving on the next get_finished() poll.
+            self._aborted_load_req_ids = set()
             # The ordering event recorded when the current step's metadata was
             # bound, until the step's load takes it (bind_connector_metadata).
             self._bound_load_event: Any = None
@@ -1129,8 +1138,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             connector_metadata, LMCacheMPConnectorMetadata
         ):
             return
+        aborted_loads = connector_metadata.aborted_load_req_ids
+        if aborted_loads:
+            if not hasattr(self, "_aborted_load_req_ids"):
+                self._aborted_load_req_ids = set()
+            self._aborted_load_req_ids.update(aborted_loads)
         if not any(
-            meta.direction == "RETRIEVE" for meta in connector_metadata.requests
+            meta.direction == "RETRIEVE" and meta.request_id not in aborted_loads
+            for meta in connector_metadata.requests
         ):
             return
         try:
@@ -1224,6 +1239,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, LMCacheMPConnectorMetadata)
         self._delay_free_req_ids.update(metadata.delay_free_req_ids)
+        aborted_loads = metadata.aborted_load_req_ids
+        if aborted_loads:
+            if not hasattr(self, "_aborted_load_req_ids"):
+                self._aborted_load_req_ids = set()
+            self._aborted_load_req_ids.update(aborted_loads)
 
         request_ids = []
         ops = []
@@ -1232,6 +1252,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         for meta in metadata.requests:
             if meta.direction != "RETRIEVE":
+                continue
+            if meta.request_id in aborted_loads:
                 continue
             request_ids.append(meta.request_id)
             ops.append(meta.op)
@@ -1376,18 +1398,34 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             The finished saves/sends req ids must belong to a set provided in a
             call to this method (this call or a prior one).
         """
+        aborted_loads = getattr(self, "_aborted_load_req_ids", None)
+        if aborted_loads:
+            self._aborted_load_req_ids = set()
+        else:
+            aborted_loads = set()
+
         if self.lazy_offload:
-            val = self.worker_adapter.get_finished_with_lazy_offload()
+            finished_sending, finished_receiving = (
+                self.worker_adapter.get_finished_with_lazy_offload()
+            )
+            if aborted_loads:
+                finished_receiving = set(finished_receiving or ()) | aborted_loads
+            val = (finished_sending, finished_receiving)
         else:
             # The adapter reports engine-finished IDs even without a STORE.
             # Consumers never delay frees for saves, but must still poll retrieves.
             finished_sending, finished_receiving = self.worker_adapter.get_finished(
                 finished_req_ids if self._can_store else set()
             )
+            finished_receiving = set(finished_receiving or ()) | aborted_loads
             # Report only requests whose request_finished returned True: vLLM
             # asserts on a finished_sending report for a request it freed.
             finished_sending = set(finished_sending or ()) & self._delay_free_req_ids
-            self._delay_free_req_ids -= finished_sending
+            # Never report the same request in both finished_sending and
+            # finished_recving on the same step: vLLM processes finished_recving
+            # first and deletes the request from its tracking map.
+            finished_sending -= finished_receiving
+            self._delay_free_req_ids -= finished_sending | finished_receiving
             val = (finished_sending, finished_receiving)
         # logger.error("Finished req ids: %s, %s", val[0], val[1])
         return val
@@ -1862,6 +1900,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
         metadata.delay_free_req_ids = self._delay_free_req_ids
         self._delay_free_req_ids = set()
+        aborted_loads = getattr(self, "_aborted_load_req_ids", None)
+        if aborted_loads:
+            metadata.aborted_load_req_ids = aborted_loads
+            self._aborted_load_req_ids = set()
 
         self._process_retrieve_requests(metadata)
         self._process_new_requests(scheduler_output, metadata)
@@ -1925,6 +1967,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         for request_id in connector_output.finished_sending or ():
             store_pins.release_request(request_id)
 
+        deferred_recving = getattr(self, "_deferred_end_sessions_recving", None)
+        trackers = getattr(self, "request_trackers", {})
+        for request_id in getattr(connector_output, "finished_recving", None) or ():
+            tracker = trackers.get(request_id)
+            if tracker is not None:
+                tracker.retrieve_in_flight = False
+            if deferred_recving is not None and request_id in deferred_recving:
+                deferred_recving.discard(request_id)
+                self.scheduler_adapter.end_session(request_id)
+
         if not self.lazy_offload or not isinstance(meta, LMCacheMPWorkerMetadata):
             return
         actions = self._lazy_offload_manager.on_store_results(
@@ -1932,7 +1984,62 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             meta.completed_store_requests,
         )
         for request_id in actions.sessions_to_end:
+            if deferred_recving is not None and request_id in deferred_recving:
+                continue
             self.scheduler_adapter.end_session(request_id)
+
+    def _free_unsubmitted_lookup_locks(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Release lookup read locks still held by a request before RETRIEVE."""
+        pending_free = list(tracker.pending_free_ranges)
+        if tracker.state == LMCacheMPRequestState.PREFETCHING:
+            free_start = tracker.apc_covered_tokens
+            free_end = tracker.num_lmcache_hit_tokens
+        else:
+            chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+            free_start = tracker.num_vllm_hit_tokens // chunk * chunk
+            free_end = tracker.num_lmcache_hit_tokens
+
+        if free_end > free_start or pending_free:
+            self.scheduler_adapter.free_lookup_locks(
+                packed_token_ids=tracker.packed_token_ids(),
+                start=free_start,
+                end=free_end,
+                request_id=tracker.request_id,
+                cache_salt=tracker.cache_salt,
+                request_configs=tracker.request_configs,
+                extra_ranges=tuple(pending_free),
+            )
+            tracker.pending_free_ranges = []
+
+    def cancel_unsubmitted_load(self, req_id: str) -> bool:
+        """Cancel a request whose external KV load has not been submitted yet.
+
+        Releases any lookup read locks still held by the request, cleans up
+        its tracker and lookup state, and ends its LMCache session. Returns
+        ``False`` once ``build_connector_meta`` has already emitted the
+        request's ``RETRIEVE`` metadata to workers.
+
+        Args:
+            req_id: Request ID to cancel.
+
+        Returns:
+            True if an unsubmitted load tracker existed and was cancelled,
+            False otherwise.
+        """
+        tracker = self.request_trackers.get(req_id)
+        if tracker is None or tracker.state not in (
+            LMCacheMPRequestState.PREFETCHING,
+            LMCacheMPRequestState.WAITING_FOR_LOAD,
+        ):
+            return False
+
+        if getattr(self, "_request_snapshot_enabled", False):
+            self._observed_requests.pop(req_id, None)
+        self._free_unsubmitted_lookup_locks(tracker)
+        self._cleanup_request_tracker(req_id)
+        self.scheduler_adapter.cleanup_lookup_result(req_id)
+        self.scheduler_adapter.end_session(req_id)
+        return True
 
     def request_finished(
         self,
@@ -1991,6 +2098,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # request starts over with a new tracker on its next lookup.
         tracker = self.request_trackers.get(request.request_id)
         delay_free = tracker is not None and tracker.store_scheduled
+        was_waiting_for_load = (
+            tracker is not None
+            and tracker.state == LMCacheMPRequestState.WAITING_FOR_LOAD
+        )
+        if tracker is not None and tracker.state in (
+            LMCacheMPRequestState.PREFETCHING,
+            LMCacheMPRequestState.WAITING_FOR_LOAD,
+        ):
+            self._free_unsubmitted_lookup_locks(tracker)
+        retrieve_in_flight = bool(
+            tracker is not None and getattr(tracker, "retrieve_in_flight", False)
+        )
 
         # Clean up request tracker to prevent memory leak
         self._cleanup_request_tracker(request.request_id)
@@ -2000,12 +2119,27 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # and the lazy path need this, so it runs before they diverge.
         self.scheduler_adapter.cleanup_lookup_result(request.request_id)
 
+        if was_waiting_for_load:
+            # update_state_after_alloc already parked this request in vLLM's
+            # WAITING_FOR_REMOTE_KVS, but build_connector_meta has not emitted
+            # a RETRIEVE yet. Notify workers so get_finished() reports it once
+            # in finished_recving and vLLM frees its blocks cleanly instead of
+            # leaking them and spinning EngineCore.
+            if not hasattr(self, "_aborted_load_req_ids"):
+                self._aborted_load_req_ids = set()
+            self._aborted_load_req_ids.add(request.request_id)
+
         if self.lazy_offload:
             # Blocks return to the free queue (False) and remain observable;
             # the manager ends the LMCache session after all deferred stores
             # have either completed or been dropped.
             actions = self._lazy_offload_manager.on_request_finished(request.request_id)
             for request_id in actions.sessions_to_end:
+                if retrieve_in_flight and request_id == request.request_id:
+                    if not hasattr(self, "_deferred_end_sessions_recving"):
+                        self._deferred_end_sessions_recving = set()
+                    self._deferred_end_sessions_recving.add(request_id)
+                    continue
                 self.scheduler_adapter.end_session(request_id)
             return False, (return_params or None)
 
@@ -2015,8 +2149,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # finished_sending, so it still delays.
         delay_free = delay_free or self._store_pins.has_pins(request.request_id)
 
-        # Notify LMCache to end the session for this request
-        self.scheduler_adapter.end_session(request.request_id)
+        if retrieve_in_flight:
+            # Defer END_SESSION while a worker RETRIEVE is still in flight so
+            # queued receives never lose their server session or recreate a
+            # zombie session.
+            if not hasattr(self, "_deferred_end_sessions_recving"):
+                self._deferred_end_sessions_recving = set()
+            self._deferred_end_sessions_recving.add(request.request_id)
+        else:
+            # Notify LMCache to end the session for this request
+            self.scheduler_adapter.end_session(request.request_id)
         if delay_free:
             self._delay_free_req_ids.add(request.request_id)
         return delay_free, (return_params or None)
@@ -2202,6 +2344,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if r_metadata is not None:
                 metadata.add_request_metadata(r_metadata)
+                request_tracker.retrieve_in_flight = True
             request_tracker.state = LMCacheMPRequestState.READY
 
     def _process_new_requests(

@@ -1471,8 +1471,10 @@ class LMCacheMPWorkerAdapter:
         # engine may have released the KV caches' memory meanwhile.
         self._kv_caches_released = False
 
-        # Request futures
-        self.store_futures: dict[str, MessagingFuture[StoreResult]] = {}
+        # Request futures (per-request list for stores so chunked prefill or
+        # same-step multi-chunk stores never overwrite an earlier in-flight
+        # chunk's future or IPC event).
+        self.store_futures: dict[str, list[MessagingFuture[StoreResult]]] = {}
         # Stores that read blocks the scheduler pinned, by ``op.pin_id``,
         # until they end; then the pin ids until pop_ended_pins reports them.
         self._pinned_store_futures: dict[int, MessagingFuture[StoreResult]] = {}
@@ -1483,7 +1485,7 @@ class LMCacheMPWorkerAdapter:
         ] = {}
         # The IPC handle is not enough by itself; CUDA needs the exporting
         # event object to stay alive until the consumer is done with it.
-        self.store_events: dict[str, _IpcEvent] = {}
+        self.store_events: dict[str, list[_IpcEvent]] = {}
         self.retrieve_events: dict[str, _IpcEvent] = {}
 
         # Alternative error reports, drained together by either public getter.
@@ -1495,13 +1497,11 @@ class LMCacheMPWorkerAdapter:
         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
         self._dropped_retrieves: set[str] = set()
 
-        # The store requests that have finished execution in LMCache
-        self.finished_stores: set[str] = set()
-        # The finished request ids that are passed via vLLM and also
-        # have corresponding store requests submitted to LMCache before
-        self.previously_finished: set[str] = set()
+        # Request IDs reported finished by vLLM whose stores are still draining.
+        self.engine_finished_reqs: set[str] = set()
         # Request IDs already returned as finished_sending to the scheduler.
-        # Prevents re-reporting the same ID after drain clears tracking sets.
+        # Prevents re-reporting the same ID on repeated engine-finished notices
+        # (e.g. async scheduling) or after drain clears tracking sets.
         self._returned_finished: set[str] = set()
 
         self.model_name = model_name
@@ -2057,9 +2057,24 @@ class LMCacheMPWorkerAdapter:
             event,
             self.blocks_in_chunk,
         )
-        self.store_futures[request_id] = future
+        returned_finished = getattr(self, "_returned_finished", None)
+        if returned_finished is not None:
+            returned_finished.discard(request_id)
+        existing_futures = self.store_futures.get(request_id)
+        if existing_futures is None:
+            self.store_futures[request_id] = [future]
+        elif isinstance(existing_futures, list):
+            existing_futures.append(future)
+        else:
+            self.store_futures[request_id] = [existing_futures, future]
         if event is not None:
-            self.store_events[request_id] = event
+            existing_events = self.store_events.get(request_id)
+            if existing_events is None:
+                self.store_events[request_id] = [event]
+            elif isinstance(existing_events, list):
+                existing_events.append(event)
+            else:
+                self.store_events[request_id] = [existing_events, event]
         if op.pin_id is not None:
             self._pinned_store_futures[op.pin_id] = future
 
@@ -2243,22 +2258,67 @@ class LMCacheMPWorkerAdapter:
                 request_configs=request_configs,
             )
 
+    def _poll_store_futures(self, *, record_failures: bool) -> set[str]:
+        """Poll per-request store futures and return fully completed request IDs.
+
+        A request may have multiple in-flight store futures (for example from
+        chunked prefill or full + unfull chunk stores). Only report a request
+        completed once every in-flight store future for it finishes, keeping
+        each pending chunk's exporting IPC event alive until then.
+        """
+        finished_stores: set[str] = set()
+        for request_id, raw_futures in list(self.store_futures.items()):
+            futures = raw_futures if isinstance(raw_futures, list) else [raw_futures]
+            raw_events = self.store_events.get(request_id)
+            events = (
+                raw_events
+                if isinstance(raw_events, list)
+                else ([raw_events] if raw_events is not None else None)
+            )
+            aligned_events = events is not None and len(events) == len(futures)
+            remaining_futures: list[MessagingFuture[StoreResult]] = []
+            remaining_events: list[_IpcEvent] = []
+            for idx, s_future in enumerate(futures):
+                done, s_result = _poll_transfer(request_id, s_future)
+                if not done:
+                    remaining_futures.append(s_future)
+                    if aligned_events:
+                        assert events is not None
+                        remaining_events.append(events[idx])
+                    continue
+                if not s_result:
+                    logger.error(
+                        "Something went wrong when processing the "
+                        "store request for request_id=%s",
+                        request_id,
+                    )
+                    if record_failures:
+                        self._failed_store_requests.add(request_id)
+            if remaining_futures:
+                self.store_futures[request_id] = remaining_futures
+                if aligned_events:
+                    self.store_events[request_id] = remaining_events
+            else:
+                self.store_futures.pop(request_id, None)
+                self.store_events.pop(request_id, None)
+                finished_stores.add(request_id)
+        return finished_stores
+
     def _process_finished_stores(
         self,
         finished_req_ids_from_lmcache: set[str],
         finished_req_ids_from_engine: set[str],
     ) -> set[str]:
         """Merge LMCache-side and engine-side finished store info."""
-        self.finished_stores.update(finished_req_ids_from_lmcache)
-        ret_stores = set()
+        del finished_req_ids_from_lmcache
+        if not hasattr(self, "engine_finished_reqs"):
+            self.engine_finished_reqs = set()
+        if not hasattr(self, "_returned_finished"):
+            self._returned_finished = set()
         for req_id in finished_req_ids_from_engine:
-            if req_id in self._returned_finished:
-                continue
-            if req_id in self.finished_stores or req_id in self.store_futures:
-                self.previously_finished.add(req_id)
-            else:
-                ret_stores.add(req_id)
-        ret_stores.update(self._update_and_get_finished_store())
+            if req_id not in self._returned_finished:
+                self.engine_finished_reqs.add(req_id)
+        ret_stores = self._update_and_get_finished_store()
         self._returned_finished.update(ret_stores)
         return ret_stores
 
@@ -2331,23 +2391,10 @@ class LMCacheMPWorkerAdapter:
             ret_stores -= finished_retrieves
             return ret_stores, finished_retrieves
 
-        finished_stores = set()
+        finished_stores = self._poll_store_futures(record_failures=False)
         finished_retrieves = set()
-        for request_id, s_future in self.store_futures.items():
-            done, s_result = _poll_transfer(request_id, s_future)
-            if not done:
-                continue
 
-            finished_stores.add(request_id)
-
-            if not s_result:
-                logger.error(
-                    "Something went wrong when processing the "
-                    "store request for request_id=%s",
-                    request_id,
-                )
-
-        for request_id, (r_future, r_block_ids) in self.retrieve_futures.items():
+        for request_id, (r_future, r_block_ids) in list(self.retrieve_futures.items()):
             done, r_result = _poll_transfer(request_id, r_future)
             if not done:
                 continue
@@ -2364,10 +2411,7 @@ class LMCacheMPWorkerAdapter:
                     r_result,
                 )
 
-        # Remove the finished requests from the tracking dicts
-        for request_id in finished_stores:
-            self.store_futures.pop(request_id, None)
-            self.store_events.pop(request_id, None)
+        # Remove the finished retrieve requests from the tracking dicts
         for request_id in finished_retrieves:
             self.retrieve_futures.pop(request_id, None)
             self.retrieve_events.pop(request_id, None)
@@ -2383,6 +2427,11 @@ class LMCacheMPWorkerAdapter:
         ret_stores = self._process_finished_stores(
             finished_stores, finished_req_ids_from_engine
         )
+        # Never report the same request in both finished_sending and
+        # finished_recving on the same step: vLLM processes finished_recving
+        # first and deletes the request, so also reporting it in
+        # finished_sending triggers an AssertionError in scheduler cleanup.
+        ret_stores -= finished_retrieves
 
         # the invocation of `get_finished` means that
         # these requests' KV caches are already fully stored.
@@ -2454,24 +2503,10 @@ class LMCacheMPWorkerAdapter:
                 self._failed_store_requests.add(req_id)
             return None, finished_retrieves
 
-        finished_stores = set()
+        finished_stores = self._poll_store_futures(record_failures=True)
         finished_retrieves = set()
-        for request_id, s_future in self.store_futures.items():
-            done, s_result = _poll_transfer(request_id, s_future)
-            if not done:
-                continue
 
-            finished_stores.add(request_id)
-
-            if not s_result:
-                logger.error(
-                    "Something went wrong when processing the "
-                    "store request for request_id=%s",
-                    request_id,
-                )
-                self._failed_store_requests.add(request_id)
-
-        for request_id, (r_future, r_block_ids) in self.retrieve_futures.items():
+        for request_id, (r_future, r_block_ids) in list(self.retrieve_futures.items()):
             done, r_result = _poll_transfer(request_id, r_future)
             if not done:
                 continue
@@ -2488,10 +2523,7 @@ class LMCacheMPWorkerAdapter:
                     r_result,
                 )
 
-        # Remove the finished requests from the tracking dicts
-        for request_id in finished_stores:
-            self.store_futures.pop(request_id, None)
-            self.store_events.pop(request_id, None)
+        # Remove the finished retrieve requests from the tracking dicts
         for request_id in finished_retrieves:
             self.retrieve_futures.pop(request_id, None)
             self.retrieve_events.pop(request_id, None)
@@ -2674,7 +2706,11 @@ class LMCacheMPWorkerAdapter:
             the deadline is logged.
         """
         futures = [
-            *self.store_futures.values(),
+            *(
+                fut
+                for flist in self.store_futures.values()
+                for fut in (flist if isinstance(flist, list) else [flist])
+            ),
             *(future for future, _block_ids in self.retrieve_futures.values()),
         ]
         deadline = time.monotonic() + self._mq_timeout
@@ -2696,13 +2732,15 @@ class LMCacheMPWorkerAdapter:
     def _update_and_get_finished_store(
         self,
     ) -> set[str]:
-        """Converge the internal states about finished stores
-        and returns the 'safe finished store request ids' back
-        """
-        safe_finished_s = self.finished_stores.intersection(self.previously_finished)
-        self.finished_stores.difference_update(self.previously_finished)
-        self.previously_finished.difference_update(safe_finished_s)
-
+        """Return engine-finished requests with no remaining in-flight stores."""
+        if not hasattr(self, "engine_finished_reqs"):
+            self.engine_finished_reqs = set()
+        safe_finished_s = {
+            req_id
+            for req_id in self.engine_finished_reqs
+            if req_id not in self.store_futures
+        }
+        self.engine_finished_reqs.difference_update(safe_finished_s)
         return safe_finished_s
 
     def _create_key(
