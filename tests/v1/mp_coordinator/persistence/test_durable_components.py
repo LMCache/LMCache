@@ -45,7 +45,9 @@ def _pipeline() -> tuple[
     reads it for the same batch (as ``create_app`` orders them)."""
     usage_manager = CacheUsageManager()
     controller = FleetEvictionController(
-        usage_manager=usage_manager, registry=InstanceRegistry()
+        usage_manager=usage_manager,
+        registry=InstanceRegistry(),
+        key_directory=KeyDirectory(),
     )
     broadcaster = CacheEventBroadcaster()
     broadcaster.register_consumer(usage_manager)

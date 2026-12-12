@@ -49,7 +49,9 @@ class _Coordinator:
         self.directory = KeyDirectory()
         self.usage = CacheUsageManager()
         self.controller = FleetEvictionController(
-            usage_manager=self.usage, registry=InstanceRegistry()
+            usage_manager=self.usage,
+            registry=InstanceRegistry(),
+            key_directory=self.directory,
         )
         broadcaster = CacheEventBroadcaster()
         broadcaster.register_consumer(self.directory)
