@@ -31,9 +31,9 @@ from lmcache.cli.commands.bench.server_bench.buffers import KVCacheBuffers
 from lmcache.cli.commands.bench.server_bench.helpers import (
     _build_token_ids,
     _make_key,
-    _poll_prefetch_status,
     _query_checksum,
     _send_lookup,
+    _wait_prefetch_status,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import IPCCacheServerKey
@@ -789,14 +789,14 @@ class TestAllocateKVCache:
 
 
 # ------------------------------------------------------------------ #
-#  _send_lookup / _poll_prefetch_status (protocol regression)          #
+#  _send_lookup / _wait_prefetch_status (protocol regression)          #
 # ------------------------------------------------------------------ #
 
 
-def test_lookup_and_poll_prefetch_over_grpc() -> None:
-    """A void lookup succeeds and subsequent polls use its request ID."""
+def test_lookup_and_wait_prefetch_over_grpc() -> None:
+    """A void lookup succeeds and the blocking wait uses its request ID."""
     key = _make_key((1, 9906, 9906), request_id="req-42")
-    polls = iter((None, 5))
+    deadlines: list[float] = []
 
     class Lookup:
         @request_handler()
@@ -804,9 +804,12 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
             pass
 
         @request_handler()
-        def query_prefetch_status(self, request_id: str) -> int | None:
-            assert request_id == key.request_id
-            return next(polls)
+        def wait_prefetch_status(self, request_id: str, timeout: float) -> int | None:
+            deadlines.append(timeout)
+            if request_id == key.request_id:
+                return 5
+            # The prefetch was still running when the deadline passed.
+            return None
 
     config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode="sync")
     server = build_grpc_request_server([cast(EngineModule, Lookup())], config)
@@ -814,9 +817,11 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
     try:
         assert _send_lookup(client, key)
-        assert (
-            _poll_prefetch_status(client, "req-42", max_polls=2, poll_interval=0) == 5
-        )
+        assert _wait_prefetch_status(client, "req-42", timeout_s=1.5) == 5
+        assert _wait_prefetch_status(client, "req-slow", timeout_s=1.5) is None
+        # The deadline reaches the server in bounded slices: a completion
+        # stops at the first slice, a slow prefetch consumes the budget.
+        assert deadlines == [1.0, 1.0, 0.5]
     finally:
         client.close()
         server.close()
@@ -1052,6 +1057,7 @@ class TestClientMultiWorker:
         tp_size: int,
         transfer_mode: str = "lmcache_driven",
         client_index: int = 0,
+        prefetch_never_completes: bool = False,
     ) -> tuple[
         list[tuple[str, tuple[Any, ...]]],
         list[tuple[Any, ...]],
@@ -1081,7 +1087,19 @@ class TestClientMultiWorker:
 
             def query_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("query_prefetch_status", payloads))
-                return SimpleNamespace(result=lambda timeout=None: 0)
+                return SimpleNamespace(
+                    result=lambda timeout=None: (
+                        None if prefetch_never_completes else 0
+                    )
+                )
+
+            def wait_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
+                request_calls.append(("wait_prefetch_status", payloads))
+                return SimpleNamespace(
+                    result=lambda timeout=None: (
+                        None if prefetch_never_completes else 0
+                    )
+                )
 
             def end_session(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("end_session", payloads))
@@ -1377,6 +1395,27 @@ class TestClientMultiWorker:
             "LOOKUP payload tp_size must equal simulated tp "
             "(is_mla=%s, tp=%d, got=%s)" % (is_mla, tp, lookups[0][1][1])
         )
+
+    def test_lookup_reports_prefetch_timeout_as_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A prefetch that outlasts its deadline is an error, not a miss.
+
+        Regression test for #6743: the server may still be moving the hit
+        from L2 to L1 when the bench stops waiting, so the lookup must
+        surface ``error="timeout"`` instead of counting as a 0-hit miss.
+        """
+        _request_calls, _transfer_calls, (lookup, _store, _retrieve) = self._run(
+            monkeypatch,
+            is_mla=False,
+            tp_size=1,
+            prefetch_never_completes=True,
+        )
+        assert lookup.error == "timeout"
+        assert not lookup.succeeded
+        assert lookup.hit_chunks == 0
+        assert not lookup.is_full_miss
 
 
 class _ExportedEvent:
