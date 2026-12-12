@@ -85,7 +85,10 @@ class _FakeTorchDev:
         self._gather_gate = gather_gate
 
     def Stream(self) -> object:
-        return object()
+        return SimpleNamespace(device=0)
+
+    def set_device(self, device: int) -> None:
+        pass
 
     def stream(self, stream: object) -> object:
         return nullcontext(stream)
@@ -149,6 +152,89 @@ def test_submit_store_returns_pending_future_until_gather_and_commit(
     assert not future.query()
     gather_gate.set()
     assert future.result(timeout=1) is True
+    ctx.close()
+
+
+class _DeviceTrackingTorchDev(_FakeTorchDev):
+    """Fake accelerator whose current device is per thread and starts at 0."""
+
+    def __init__(self, gather_gate: threading.Event):
+        super().__init__(gather_gate)
+        self._local = threading.local()
+        self.devices_on_stream_entry: list[int] = []
+
+    def current_device(self) -> int:
+        return getattr(self._local, "device", 0)
+
+    def set_device(self, device: int) -> None:
+        self._local.device = device
+
+    def Stream(self) -> object:
+        return SimpleNamespace(device=self.current_device())
+
+    def stream(self, stream: object) -> object:
+        self.devices_on_stream_entry.append(self.current_device())
+        return nullcontext(stream)
+
+
+def test_commit_threads_start_on_the_copy_stream_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit thread enters the copy stream from the engine's device.
+
+    A new thread starts on device 0. If it enters the copy stream from there,
+    leaving the stream restores device 0 and creates a context on it."""
+    gather_gate = threading.Event()
+    gather_gate.set()
+    fake_torch_dev = _DeviceTrackingTorchDev(gather_gate)
+    fake_torch_dev.set_device(1)  # the engine thread lives on device 1
+    monkeypatch.setattr(async_engine_driven, "torch_dev", fake_torch_dev)
+    _install_fake_gather(monkeypatch)
+    ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
+    ctx._engine_driven_context = (
+        _FakeStoreContext(commit_impl=lambda _c: True)  # type: ignore[assignment]
+    )
+
+    future = ctx.submit_store(
+        "r1", object(), {"k": torch.zeros(1)}, [[0]], _FakeEvent(gather_gate), 1
+    )
+    assert future.result(timeout=1) is True
+    ctx.close()
+
+    assert fake_torch_dev.devices_on_stream_entry
+    assert set(fake_torch_dev.devices_on_stream_entry) == {1}
+
+
+class _SetDeviceFailsTorchDev(_FakeTorchDev):
+    """Fake accelerator whose ``set_device`` always raises."""
+
+    def set_device(self, device: int) -> None:
+        raise RuntimeError("set_device failed")
+
+
+def test_store_resolves_when_commit_thread_set_device_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing set_device() in a commit thread does not hang the store.
+
+    An exception in a thread-pool initializer breaks the pool and drops the
+    queued task, so flush_inflight_stores() would wait forever."""
+    gather_gate = threading.Event()
+    gather_gate.set()
+    monkeypatch.setattr(
+        async_engine_driven, "torch_dev", _SetDeviceFailsTorchDev(gather_gate)
+    )
+    _install_fake_gather(monkeypatch)
+    ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
+    ctx._engine_driven_context = (
+        _FakeStoreContext(commit_impl=lambda _c: True)  # type: ignore[assignment]
+    )
+
+    future = ctx.submit_store(
+        "r1", object(), {"k": torch.zeros(1)}, [[0]], _FakeEvent(gather_gate), 1
+    )
+    assert future.result(timeout=1) is True
+    ctx.flush_inflight_stores()
     ctx.close()
 
 
@@ -657,3 +743,69 @@ def test_flush_inflight_stores_waits_for_pending_multigroup_gather(
     assert flushed.is_set()
     assert future.result(timeout=1) is True
     ctx.close()
+
+
+def _create_context_on(monkeypatch: pytest.MonkeyPatch, device: str) -> MagicMock:
+    """Create an engine-driven context for KV caches reported to be on ``device``.
+
+    Args:
+        monkeypatch: Pytest fixture for replacing the accelerator module.
+        device: Device the KV caches are reported to be on.
+
+    Returns:
+        The fake accelerator module that saw the calls.
+    """
+    fake_torch_dev = MagicMock()
+    monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
+    monkeypatch.setattr(worker_transfer, "get_device", lambda _t: torch.device(device))
+    monkeypatch.setattr(
+        worker_transfer, "_build_engine_driven_context", lambda *_a, **_k: object()
+    )
+    worker_transfer.create_transfer_context(
+        {"layer.0": torch.zeros(1)},
+        instance_id=1,
+        req_client=MagicMock(),
+        mode="engine_driven",
+    )
+    return fake_torch_dev
+
+
+def test_create_builds_context_on_kv_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A context for cuda:1 is built inside ``torch_dev.device(1)``."""
+    fake_torch_dev = _create_context_on(monkeypatch, "cuda:1")
+    fake_torch_dev.device.assert_called_once_with(1)
+    guard = fake_torch_dev.device.return_value
+    guard.__enter__.assert_called_once()
+    guard.__exit__.assert_called_once()
+
+
+def test_create_does_not_switch_device_for_cpu_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU KV caches have no accelerator device to switch to."""
+    fake_torch_dev = _create_context_on(monkeypatch, "cpu")
+    fake_torch_dev.device.assert_not_called()
+
+
+def test_create_fails_when_device_switch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing device switch fails creation instead of using another device."""
+    fake_torch_dev = MagicMock()
+    fake_torch_dev.device.side_effect = RuntimeError("device switch failed")
+    monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
+    monkeypatch.setattr(
+        worker_transfer, "get_device", lambda _t: torch.device("cuda:1")
+    )
+    build = MagicMock()
+    monkeypatch.setattr(worker_transfer, "_build_engine_driven_context", build)
+    with pytest.raises(RuntimeError, match="device switch failed"):
+        worker_transfer.create_transfer_context(
+            {"layer.0": torch.zeros(1)},
+            instance_id=1,
+            req_client=MagicMock(),
+            mode="engine_driven",
+        )
+    build.assert_not_called()
