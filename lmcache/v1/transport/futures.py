@@ -25,10 +25,12 @@ def clear_exception_traceback(exc: BaseException) -> None:
     prevents failed requests from pinning worker stack frames and their local
     variables until cyclic GC runs.
     """
-    pending: list[BaseException] = [exc]
+    pending: list[object] = [exc]
     seen: set[int] = set()
     while pending:
         cur = pending.pop()
+        if not isinstance(cur, BaseException):
+            continue
         obj_id = id(cur)
         if obj_id in seen:
             continue

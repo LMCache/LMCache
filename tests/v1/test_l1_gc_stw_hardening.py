@@ -5,11 +5,14 @@
 from collections.abc import Iterator
 from dataclasses import fields, replace
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 import copy
 import gc
 import importlib
+import os
 import pickle  # noqa: TID251
+import subprocess
 import sys
 import types
 import weakref
@@ -572,29 +575,48 @@ def test_configure_server_gc_no_freeze_and_missing_freeze_api() -> None:
 
 
 def test_configure_and_restore_server_gc_real_runtime() -> None:
-    original = gc.get_threshold()
-    state = configure_server_gc()
-    try:
-        if sys.version_info >= (3, 14):
-            assert gc.get_threshold()[:2] == DEFAULT_GC_THRESHOLDS_INCREMENTAL
-        else:
-            assert gc.get_threshold() == DEFAULT_GC_THRESHOLDS_3GEN
+    # Run real gc.freeze()/gc.unfreeze() in an isolated child interpreter so
+    # this test never perturbs GC generations or frozen objects in the shared
+    # pytest session.
+    script = """
+import gc, sys, weakref
+from lmcache.v1.mp_observability.gc_monitor import (
+    DEFAULT_GC_THRESHOLDS_3GEN,
+    DEFAULT_GC_THRESHOLDS_INCREMENTAL,
+    configure_server_gc,
+    restore_server_gc,
+)
 
-        # GC must still collect genuine newly created cycles cleanly.
-        class _Node:
-            pass
+original = gc.get_threshold()
+state = configure_server_gc()
+try:
+    if sys.version_info >= (3, 14):
+        assert gc.get_threshold()[:2] == DEFAULT_GC_THRESHOLDS_INCREMENTAL
+    else:
+        assert gc.get_threshold() == DEFAULT_GC_THRESHOLDS_3GEN
 
-        a, b = _Node(), _Node()
-        a.peer = b  # type: ignore[attr-defined]
-        b.peer = a  # type: ignore[attr-defined]
-        ref = weakref.ref(a)
-        del a, b
-        gc.collect()
-        assert ref() is None
-    finally:
-        restore_server_gc(state)
+    class _Node:
+        pass
 
-    assert gc.get_threshold() == original
+    a, b = _Node(), _Node()
+    a.peer = b
+    b.peer = a
+    ref = weakref.ref(a)
+    del a, b
+    gc.collect()
+    assert ref() is None
+finally:
+    restore_server_gc(state)
+
+assert gc.get_threshold() == original
+"""
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    )
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30)
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +645,21 @@ def test_clear_exception_traceback_clears_chained_exceptions() -> None:
     assert caught.__cause__.__traceback__ is None
     assert str(caught) == "outer"
     assert isinstance(caught.__cause__, KeyError)
+
+
+def test_clear_exception_traceback_ignores_non_exception_objects() -> None:
+    # A mock or non-BaseException object whose attributes synthesize new
+    # objects on access must not loop in clear_exception_traceback.
+    class _RecursiveAttr:
+        @property
+        def __cause__(self) -> "_RecursiveAttr":
+            return _RecursiveAttr()
+
+        @property
+        def __context__(self) -> "_RecursiveAttr":
+            return _RecursiveAttr()
+
+    clear_exception_traceback(_RecursiveAttr())  # type: ignore[arg-type]
 
 
 def test_affinity_pool_error_breaks_frame_cycles_without_cyclic_gc() -> None:

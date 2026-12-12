@@ -507,12 +507,14 @@ def _start_cache_server(
             )
         else:
             torch_dev.init()
+        gc_state = configure_server_gc()
+        startup_resources.callback(restore_server_gc, gc_state)
         server.start()
         if p2p_server is not None:
             p2p_server.start()
         startup_resources.pop_all()
 
-    engine.attach_gc_state(configure_server_gc())
+    engine.attach_gc_state(gc_state)
 
     logger.info("LMCache cache server is running...")
 
