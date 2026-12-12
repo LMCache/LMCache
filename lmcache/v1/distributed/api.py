@@ -569,6 +569,18 @@ class ObjectKey:
         """
         return (kv_rank >> 24) & 0xFF
 
+    @staticmethod
+    def GlobalRankFromKVRank(kv_rank: int) -> int:
+        """Recover the global rank :meth:`ComputeKVRank` packed into a rank.
+
+        Args:
+            kv_rank: A ``kv_rank`` produced by :meth:`ComputeKVRank`.
+
+        Returns:
+            The worker's global rank, from 0 to world size - 1.
+        """
+        return (kv_rank >> 16) & 0xFF
+
 
 @dataclass(frozen=True)
 class EncodedObjectKey:

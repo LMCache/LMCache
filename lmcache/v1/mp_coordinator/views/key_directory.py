@@ -373,6 +373,35 @@ class KeyDirectory(View):
                 )
             return list(stored_copies)
 
+    def get_stored_keys_of_hashes(self, chunk_hashes: list[bytes]) -> list[ObjectKey]:
+        """Return every stored key whose chunk hash is listed.
+
+        Reads the chunk-hash index alone: any model, cache salt, tags, world
+        size, object group and kv rank.
+
+        Args:
+            chunk_hashes: The chunks' hashes; a repeated hash counts once.
+
+        Returns:
+            The stored keys of each hash in first-named order, each hash's
+            keys ordered by ``(world_size, object_group_id, kv_rank)``; none
+            for a hash stored nowhere.
+        """
+        with self._lock:
+            return [
+                key
+                for chunk_hash in dict.fromkeys(chunk_hashes)
+                if (binding := self._token_bindings.get(chunk_hash)) is not None
+                for key in sorted(
+                    binding.keys,
+                    key=lambda key: (
+                        ObjectKey.WorldSizeFromKVRank(key.kv_rank),
+                        key.object_group_id,
+                        key.kv_rank,
+                    ),
+                )
+            ]
+
     def get_keys_across_object_groups(self, keys: list[ObjectKey]) -> list[ObjectKey]:
         """Return each key with its stored copies in other object groups.
 
@@ -519,6 +548,7 @@ class KeyDirectory(View):
         backend: str = "",
         offset: int = 0,
         limit: int = 1000,
+        chunk_hash: bytes | None = None,
     ) -> tuple[int, dict[ObjectKey, list[Placement]]]:
         """List keys whose placements match the filters, one page at a time.
 
@@ -534,6 +564,9 @@ class KeyDirectory(View):
                 backend).
             offset: Matching keys to skip.
             limit: Maximum keys to return.
+            chunk_hash: Keep only keys of this chunk hash, of any model,
+                cache salt, tags, world size, object group and rank (None
+                keeps every key).
 
         Returns:
             ``(total, page)``: the number of keys with at least one
@@ -552,6 +585,8 @@ class KeyDirectory(View):
             total = 0
             page: dict[ObjectKey, list[Placement]] = {}
             for key, record in self._directory.items():
+                if chunk_hash is not None and key.chunk_hash != chunk_hash:
+                    continue
                 placements = [
                     p
                     for p in record.placements
@@ -565,6 +600,69 @@ class KeyDirectory(View):
                     page[key] = placements
                 total += 1
             return total, page
+
+    def list_chunks(
+        self,
+        tier: Tier = Tier.ALL,
+        instance_id: str = "",
+        backend: str = "",
+        offset: int = 0,
+        limit: int = 1000,
+    ) -> tuple[int, list[dict[ObjectKey, list[Placement]]]]:
+        """List chunks with a placement matching the filters, one page at a
+        time.
+
+        A chunk groups every key that shares its chunk hash, model, cache
+        salt and tags, so a chunk stored on several ranks, object groups or
+        world sizes is one entry, never split across pages. A snapshot for
+        inspection, like :meth:`list_keys`: pages of a changing directory
+        may skip or repeat chunks.
+
+        Args:
+            tier: Keep placements on this tier (``all`` keeps every tier).
+            instance_id: Keep placements reported by this instance
+                (empty keeps every instance).
+            backend: Keep placements on this backend (empty keeps every
+                backend).
+            offset: Matching chunks to skip.
+            limit: Maximum chunks to return.
+
+        Returns:
+            ``(total, page)``: the number of chunks with at least one
+            matching placement, and the ``[offset, offset + limit)`` slice
+            of them in the order their first key entered the directory. Each
+            chunk is an ordered mapping of its matching keys to their
+            matching placements, as :meth:`list_keys` returns keys.
+
+        Raises:
+            ValueError: If ``offset`` or ``limit`` is negative.
+        """
+        if offset < 0:
+            raise ValueError(f"offset must be >= 0 (got {offset})")
+        if limit < 0:
+            raise ValueError(f"limit must be >= 0 (got {limit})")
+        with self._lock:
+            # A chunk's keys need not be adjacent in the directory, so every
+            # matching chunk is gathered before the page is cut.
+            chunks: dict[tuple, dict[ObjectKey, list[Placement]]] = {}
+            for key, record in self._directory.items():
+                placements = [
+                    p
+                    for p in record.placements
+                    if (tier == Tier.ALL or p.tier == tier)
+                    and (not instance_id or p.instance_id == instance_id)
+                    and (not backend or p.backend == backend)
+                ]
+                if not placements:
+                    continue
+                chunk_id = (
+                    key.chunk_hash,
+                    key.model_name,
+                    key.cache_salt,
+                    tuple(sorted(key.identity.tags.items())),
+                )
+                chunks.setdefault(chunk_id, {})[key] = placements
+            return len(chunks), list(chunks.values())[offset : offset + limit]
 
     def fence_instance(self, instance_id: str) -> None:
         """Remove every **L1** placement reported by ``instance_id``.

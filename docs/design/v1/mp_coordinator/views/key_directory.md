@@ -214,13 +214,24 @@ reach the rest without the coordinator knowing how many groups there are:
   which adds each resolved key's stored copies in other groups. Delete uses
   `get_stored_keys_of_chunks`, which adds the stored copies in any group and
   on any rank of the key's world size, because a key names its whole chunk
-  and a chunk missing one rank's share is unusable. A chunk in two groups is
-  looked up and deleted in two.
+  and a chunk missing one rank's share is unusable. A chunk in two groups is looked up and deleted in two.
 - **Pins** match regardless of group and rank: the pin table stores each
   chunk under its rank-0 key in group `0` and maps every entry and check to
   that key. One pin covers the chunk in every group and on every rank of its
   world size, including copies not stored yet, so neither eviction nor a
   delete can take part of a pinned chunk.
+
+Chunk hashes sent without a world size read `get_stored_keys_of_hashes`,
+which returns every stored key under the hashes with no filter. The HTTP
+layer (`directory_api.get_stored_world_sizes`) keeps the request's model,
+salt and tags (and, for prefetch, the target instance's copies) and groups
+the hashes by world size. Lookup, pin, unpin and delete then resolve each
+group at its world size (`resolve_chunk_keys_at_stored_world_sizes`),
+exactly as one request per world size would; the pin table needs nothing
+new, but a pin taken this way covers only the world sizes stored at the
+time. A prefetch warms one layout, so it uses the world size of the
+target's own copies and needs the caller's choice when there is not
+exactly one.
 
 Blend matching also omits `object_group_id` from its fleet namespace. After a
 content match, the serving Blend instance expands the chunk into the object
@@ -235,23 +246,47 @@ Duplicates and stale batches are counted in the response, not errors.
 See [ingest.md](../ingest.md).
 - `POST /directory/lookup` — resolve content to placements **and** token
 ids, in either direction (POST because the payload rides in the body).
-Supply exactly one of: `keys` (resolve keys directly) or `token_ids`
+Supply exactly one of: `keys` (resolve keys directly), `token_ids`
 (prefix-exact resolution via the fleet `TokenHasher` + per-rank fan-out,
 expanded to every stored object group -- see *Object groups* above;
 requires `model_name` / `world_size` / `cache_salt`
 since key identity includes them — and the sequence must be the
-request's whole prefix, since chunk hashes are prefix-chained). One
+request's whole prefix, since chunk hashes are prefix-chained), or
+`chunk_hashes` (the same fan-out and group expansion for chunks named by
+hash, so a mid-prompt chunk resolves without its prefix; `model_name`
+required; without a `world_size` a hash resolves at each world size its
+chunk is stored at). One
 result per resolved key, request order, with placements, token ids,
 and `access_count`. Unknown keys get empty lists and `0`.
 Position-independent token matching arrives with the content index
 (M2).
 - `GET /directory/keys` — paginated listing (`offset`/`limit`) with
-`tier`/`instance_id`/`backend` filters; each row carries the key, its
-matching placements, recency, `access_count`, and `num_tokens` — a
+`tier`/`instance_id`/`backend` filters and a `chunk_hash` filter (one
+chunk's keys across ranks, groups, world sizes and tenants); each row
+carries the key, its `world_size` and `rank` decoded from `kv_rank` (as
+lookup rows do), its matching placements, recency, `access_count`, and `num_tokens` — a
 cheap indicator of whether the chunk's tokens are known. Full token ids
 are deliberately not inlined (a page repeats each chunk across its
 ranks/groups; fetch content via `/directory/lookup` for exactly the keys
 that need it).
+- `GET /directory/chunks` — the same listing one row per chunk
+(`list_chunks`): keys sharing a chunk hash, model, cache salt and tags,
+whatever their rank, object group or world size. Each row carries its
+keys, each with its decoded `world_size` and `rank` and its own placements
+(a chunk's keys may be spread, e.g. each node holding its own ranks, so
+this says which key is where; a key's world size is the one a prefetch of
+the chunk on an instance holding it uses), `num_tokens`, and the highest
+`access_count` of its keys -- a heuristic for how often the chunk was
+read in its busiest setup. Keys are counted apart and can differ: other
+world sizes serve other requests, a windowed group skips out-of-window
+chunks, an L2 load adds an access, a re-stored key restarts at 0, and a
+node's event gap undercounts its ranks. Summing would count one read once
+per rank. A chunk's keys need not be adjacent in the
+directory, so `list_chunks` groups every matching key before cutting the
+page and returns each chunk as `{key: placements}`, like `list_keys`;
+the endpoint shapes the row, reading tokens and access counts through
+`get_token_ids` / `get_access_counts` as `/directory/keys` does. Pages
+hold whole chunks, and each row's hash feeds the `chunk_hashes` form.
 - `GET /directory/stats` — key/placement counts, per-tier placement counts and
 reported logical bytes, per-instance L1 key counts (the fencing index), and the
 blend-index counts; per-key L2 detail lives on the keys listing endpoint.

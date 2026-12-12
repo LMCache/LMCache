@@ -4,6 +4,7 @@ ingestion, placement lookup, and stats)."""
 
 # Third Party
 from fastapi.testclient import TestClient
+import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
@@ -428,6 +429,183 @@ def test_list_keys_endpoint_filters_and_paginates():
         assert client.get("/directory/keys", params={"offset": -1}).status_code == 422
 
 
+def test_list_keys_by_chunk_hash_gives_each_key_of_that_hash_with_its_placements():
+    """``chunk_hash`` keeps the keys of one hash -- every rank, object group,
+    world size and tenant -- each with its own placements, so a caller sees
+    which key of a chunk is held where; the other filters still apply."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        data = client.get("/directory/keys", params={"chunk_hash": "aa"}).json()
+
+        assert data["total"] == 6
+        held_at = {
+            (
+                row["world_size"],
+                row["key"]["object_group_id"],
+                row["rank"],
+                row["key"]["cache_salt"],
+            ): {(p["instance_id"], p["tier"]) for p in row["placements"]}
+            for row in data["keys"]
+        }
+        assert held_at == {
+            (2, 0, 0, ""): {("node-a", "l1")},
+            (2, 0, 1, ""): {("node-a", "l1"), ("node-b", "l1")},
+            (2, 1, 0, ""): {("node-a", "l1")},
+            (2, 1, 1, ""): {("node-a", "l1")},
+            (1, 0, 0, ""): {("node-a", "l1"), ("node-a", "l2")},
+            (1, 0, 0, "bob"): {("node-a", "l1")},
+        }
+
+        on_b = client.get(
+            "/directory/keys", params={"chunk_hash": "aa", "instance_id": "node-b"}
+        ).json()
+        assert on_b["total"] == 1
+        assert client.get("/directory/keys", params={"chunk_hash": "cc"}).json() == {
+            "total": 0,
+            "keys": [],
+        }
+        assert (
+            client.get("/directory/keys", params={"chunk_hash": "zz"}).status_code
+            == 422
+        )
+
+
+def _stored_at_two_world_sizes() -> list[dict]:
+    """Chunk ``aa`` stored at TP=2 (both ranks, object groups 0 and 1) and
+    at TP=1 on node-a's L1, plus once in L2, with rank 1 of TP=2 also on
+    node-b; the same hash for another tenant; and chunk ``bb``."""
+    tp2 = [
+        {**_key(h="aa", rank=rank, world_size=2), "object_group_id": group}
+        for group in (0, 1)
+        for rank in (0, 1)
+    ]
+    return [
+        _batch(
+            seq=1,
+            entries=[
+                *({"key": key, "size_bytes": 10} for key in tp2),
+                {"key": _key(h="aa"), "size_bytes": 5, "token_ids": [1, 2]},
+                {"key": _key(h="aa", salt="bob"), "size_bytes": 5},
+                {"key": _key(h="bb"), "size_bytes": 5},
+            ],
+        ),
+        _batch(
+            seq=2,
+            tier="l2",
+            backend="fs",
+            entries=[{"key": _key(h="aa"), "size_bytes": 5}],
+        ),
+        _batch(
+            instance_id="node-b",
+            entries=[{"key": _key(h="aa", rank=1, world_size=2), "size_bytes": 10}],
+        ),
+    ]
+
+
+def test_list_chunks_gives_one_row_per_chunk_whatever_its_keys():
+    """A chunk's keys on every rank, object group and world size are one
+    row, each key with its world size, rank and own placements -- keys of
+    one chunk may sit in different places, such as each node's ranks; the
+    same hash for another tenant is another chunk. A key's world size says
+    which setup the instances holding it can prefetch the chunk at, and the
+    row's hash and those world sizes name every copy in the chunk-hash form,
+    one request per world size."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        data = client.get("/directory/chunks").json()
+
+        assert data["total"] == 3
+        rows = {(c["chunk_hash_hex"], c["cache_salt"]): c for c in data["chunks"]}
+        assert set(rows) == {("aa", ""), ("aa", "bob"), ("bb", "")}
+        aa = rows[("aa", "")]
+        assert aa["model_name"] == MODEL
+        assert aa["tags"] == {}
+        assert aa["num_tokens"] == 2
+        assert "placements" not in aa
+        held_at = {
+            (k["world_size"], k["key"]["object_group_id"], k["rank"]): {
+                (p["instance_id"], p["tier"]) for p in k["placements"]
+            }
+            for k in aa["keys"]
+        }
+        assert len(aa["keys"]) == len(held_at) == 5
+        assert held_at == {
+            (2, 0, 0): {("node-a", "l1")},
+            (2, 0, 1): {("node-a", "l1"), ("node-b", "l1")},
+            (2, 1, 0): {("node-a", "l1")},
+            (2, 1, 1): {("node-a", "l1")},
+            (1, 0, 0): {("node-a", "l1"), ("node-a", "l2")},
+        }
+        copies = [
+            result
+            for world_size in sorted({k["world_size"] for k in aa["keys"]})
+            for result in client.post(
+                "/directory/lookup",
+                json={
+                    "chunk_hashes": [aa["chunk_hash_hex"]],
+                    "model_name": MODEL,
+                    "world_size": world_size,
+                },
+            ).json()["results"]
+        ]
+        assert len(copies) == 5
+
+
+def test_list_chunks_filters_placements_and_pages_whole_chunks():
+    """Filters keep only matching placements and drop chunks left with
+    none; a page holds whole chunks, so paging never splits one."""
+    with _client() as client:
+        _post_events(client, _stored_at_two_world_sizes())
+
+        l2 = client.get("/directory/chunks", params={"tier": "l2"}).json()
+        assert l2["total"] == 1
+        [row] = l2["chunks"]
+        assert row["chunk_hash_hex"] == "aa"
+        [key] = row["keys"]
+        assert key["world_size"] == 1
+        assert [p["backend"] for p in key["placements"]] == ["fs"]
+
+        pages = [
+            client.get("/directory/chunks", params={"offset": i, "limit": 1}).json()
+            for i in range(3)
+        ]
+        assert [page["total"] for page in pages] == [3, 3, 3]
+        assert [len(page["chunks"]) for page in pages] == [1, 1, 1]
+        first = pages[0]["chunks"][0]
+        assert (first["chunk_hash_hex"], first["cache_salt"]) == ("aa", "")
+        assert len(first["keys"]) == 5
+        assert client.get("/directory/chunks", params={"limit": 0}).status_code == 422
+
+
+def test_list_chunks_counts_accesses_once_per_chunk():
+    """A chunk's access count is its most-accessed key's: adding them would
+    count one read once per rank."""
+    rank0, rank1 = (_key(h="aa", rank=rank, world_size=2) for rank in (0, 1))
+
+    def _access(seq: int, *keys: dict) -> dict:
+        return _batch(
+            seq=seq,
+            event_type="access",
+            backend="",
+            entries=[{"key": key} for key in keys],
+        )
+
+    with _client() as client:
+        _post_events(
+            client,
+            [
+                _batch(seq=1, entries=[{"key": rank0}, {"key": rank1}]),
+                _access(2, rank0, rank1),
+                _access(3, rank0),
+            ],
+        )
+
+        [row] = client.get("/directory/chunks").json()["chunks"]
+        assert row["access_count"] == 2
+
+
 def test_lookup_keys_form_returns_placements_and_tokens():
     with _client() as client:
         entry = {"key": _key(h="aa"), "size_bytes": 1, "token_ids": [1, 2, 3]}
@@ -444,6 +622,67 @@ def test_lookup_keys_form_returns_placements_and_tokens():
         assert len(results[0]["placements"]) == 1
         assert results[1]["token_ids"] == []  # unknown chunk
         assert results[1]["placements"] == []
+
+
+def test_lookup_by_chunk_hash_reports_every_rank_and_group_of_that_chunk():
+    """A chunk named by hash resolves like the token form, without its prefix:
+    one result per rank, across every object group the directory holds, all
+    counted as one chunk. Other chunks are left out."""
+    with _client() as client:
+        stored = [
+            {**_key(h="aa", rank=rank, world_size=2), "object_group_id": group}
+            for group in (0, 1)
+            for rank in (0, 1)
+        ]
+        other = _key(h="bb", world_size=2)
+        entries = [{"key": key, "size_bytes": 1} for key in [*stored, other]]
+        _post_events(client, [_batch(entries=entries)])
+
+        resp = client.post(
+            "/directory/lookup",
+            json={"chunk_hashes": ["aa"], "model_name": MODEL, "world_size": 2},
+        )
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["chunks"] == 1
+        found = [
+            (r["key"]["object_group_id"], r["key"]["kv_rank"]) for r in body["results"]
+        ]
+        assert sorted(found) == sorted(
+            (key["object_group_id"], key["kv_rank"]) for key in stored
+        )
+        assert all(len(r["placements"]) == 1 for r in body["results"])
+
+
+def test_lookup_by_chunk_hash_without_a_world_size_reports_each_stored_one():
+    """Without a world size a hash resolves at each world size its chunk is
+    stored at; a chunk stored nowhere has no results."""
+    with _client() as client:
+        stored = [
+            _key(h="aa", rank=rank, world_size=world_size)
+            for world_size in (1, 2)
+            for rank in range(world_size)
+        ]
+        entries = [{"key": key, "size_bytes": 1} for key in stored]
+        _post_events(client, [_batch(entries=entries)])
+
+        resp = client.post(
+            "/directory/lookup",
+            json={"chunk_hashes": ["aa", "ff"], "model_name": MODEL},
+        )
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["chunks"] == 2
+        assert sorted(r["key"]["kv_rank"] for r in body["results"]) == sorted(
+            key["kv_rank"] for key in stored
+        )
+        assert sorted((r["world_size"], r["rank"]) for r in body["results"]) == [
+            (1, 0),
+            (2, 0),
+            (2, 1),
+        ]
 
 
 def test_lookup_and_listing_report_access_counts():
@@ -493,6 +732,49 @@ def test_lookup_requires_exactly_one_form():
         assert neither.status_code == 422
         no_model = client.post("/directory/lookup", json={"token_ids": [1, 2]})
         assert no_model.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"chunk_hashes": ["aa"], "world_size": 1}, id="no-model"),
+        pytest.param(
+            {"chunk_hashes": ["aa"], "model_name": "m", "world_size": 0},
+            id="zero-world-size",
+        ),
+        pytest.param(
+            {"chunk_hashes": ["zz"], "model_name": "m", "world_size": 1},
+            id="not-hex",
+        ),
+        pytest.param(
+            {"chunk_hashes": [""], "model_name": "m", "world_size": 1},
+            id="empty-hash",
+        ),
+        pytest.param(
+            {
+                "chunk_hashes": ["aa"],
+                "keys": [_key()],
+                "model_name": "m",
+                "world_size": 1,
+            },
+            id="with-keys",
+        ),
+        pytest.param(
+            {
+                "chunk_hashes": ["aa"],
+                "token_ids": [1],
+                "model_name": "m",
+                "world_size": 1,
+            },
+            id="with-token-ids",
+        ),
+    ],
+)
+def test_lookup_rejects_a_malformed_chunk_hash_form(body: dict):
+    """The chunk form needs model_name, a world_size given is at least 1,
+    and it excludes the other forms; each hash must be non-empty hex."""
+    with _client() as client:
+        assert client.post("/directory/lookup", json=body).status_code == 422
 
 
 # -- Request validation ------------------------------------------------------

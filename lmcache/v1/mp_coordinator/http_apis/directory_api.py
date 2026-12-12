@@ -3,34 +3,43 @@
 
 The ``/directory`` surface, thin over the :class:`KeyDirectory` carried
 on the typed :class:`CoordinatorContext`: placement lookup, fragment
-(blend) lookup, key/token-id listing, and stats — all read-only. The
+(blend) lookup, key, chunk and token-id listing, and stats — all read-only. The
 directory is written by the cache-event stream, which arrives on
 ``POST /events`` (see :mod:`events_api`). See
 ``docs/design/v1/mp_coordinator/views/key_directory.md``.
 """
 
 # Standard
+from collections.abc import Mapping
+from typing import cast
 import asyncio
 
 # Third Party
 from fastapi import APIRouter, HTTPException, Query, Request
 
 # First Party
-from lmcache.v1.distributed.api import Tier
+from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import BlendMatch, BlendNamespace
 from lmcache.v1.mp_coordinator.http_apis.dependencies import get_context
 from lmcache.v1.mp_coordinator.schemas import (
     BlendLookupRequest,
     BlendLookupResponse,
     BlendMatchModel,
+    DirectoryChunkInfo,
+    DirectoryChunkListResponse,
     DirectoryKeyInfo,
     DirectoryKeyPlacements,
+    DirectoryKeyRow,
     DirectoryListResponse,
     DirectoryLookupRequest,
     DirectoryLookupResponse,
     decode_tokens,
 )
-from lmcache.v1.mp_coordinator.views.key_directory import DirectoryStats, KeyDirectory
+from lmcache.v1.mp_coordinator.views.key_directory import (
+    DirectoryStats,
+    KeyDirectory,
+    Placement,
+)
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     hash_token_ids,
     resolve_chunk_object_keys,
@@ -43,17 +52,21 @@ router = APIRouter()
 async def lookup_placements(
     body: DirectoryLookupRequest, request: Request
 ) -> DirectoryLookupResponse:
-    """Resolve keys — or a request's token sequence — to placements.
+    """Resolve keys — or a request's token sequence, or chunk hashes — to
+    placements.
 
     The tokens form hashes ``token_ids`` with the fleet's token hasher
     and expands each complete chunk into its per-rank object keys.
     Chunk hashes are prefix-chained, so ``token_ids`` must be the
     request's full sequence from position 0; trailing incomplete chunks
-    are ignored.
+    are ignored. The chunk-hash form expands each named chunk the same
+    way, so a chunk in the middle of a prompt is reached without its
+    prefix; without a world size, at each world size the directory holds
+    the chunk at. Both then reach every object group the directory holds.
 
     Args:
-        body: Either the keys to resolve or the token sequence and its
-            key-resolution parameters.
+        body: The keys to resolve, or the token sequence or chunk hashes
+            and their key-resolution parameters.
 
     Returns:
         Chunk count plus one result per resolved key, in request order,
@@ -62,7 +75,8 @@ async def lookup_placements(
 
     Raises:
         HTTPException: 400 when the token sequence exceeds the
-            per-request cap or a key field is invalid.
+            per-request cap or a key field is invalid (tokens and
+            chunk-hash forms).
     """
     ctx = get_context(request)
     directory = ctx.views.get(KeyDirectory)
@@ -72,13 +86,33 @@ async def lookup_placements(
         chunks = len(obj_keys)
     else:
         try:
-            obj_keys, chunks = resolve_chunk_object_keys(
-                hash_token_ids(ctx.token_hasher, body.token_ids),
-                body.model_name,
-                body.world_size,
-                body.cache_salt,
-                tags=body.tags,
-            )
+            if body.chunk_hashes and body.world_size is None:
+                obj_keys = resolve_chunk_keys_at_stored_world_sizes(
+                    directory,
+                    body.chunk_hashes,
+                    body.model_name,
+                    body.cache_salt,
+                    body.tags,
+                )
+                chunks = len(set(body.chunk_hashes))
+            elif body.chunk_hashes:
+                obj_keys, chunks = resolve_chunk_object_keys(
+                    body.chunk_hashes,
+                    body.model_name,
+                    # The branch above takes chunk hashes without one.
+                    cast(int, body.world_size),
+                    body.cache_salt,
+                    tags=body.tags,
+                )
+            else:
+                obj_keys, chunks = resolve_chunk_object_keys(
+                    hash_token_ids(ctx.token_hasher, body.token_ids),
+                    body.model_name,
+                    # The tokens form defaults to a single-GPU setup.
+                    body.world_size or 1,
+                    body.cache_salt,
+                    tags=body.tags,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         obj_keys = directory.get_keys_across_object_groups(obj_keys)
@@ -89,7 +123,7 @@ async def lookup_placements(
         for key, key_placements in zip(obj_keys, placements, strict=True)
         if key_placements
     ]
-    # By tokens, a chunk counts once across its ranks and object groups.
+    # By tokens or hash, a chunk counts once across its ranks and object groups.
     chunks_found = (
         len(keys_with_placements)
         if body.keys
@@ -179,6 +213,7 @@ async def list_directory_keys(
     backend: str = "",
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=1000, ge=1, le=10000),
+    chunk_hash: str = "",
 ) -> DirectoryListResponse:
     """List directory keys and their placements, one page at a time.
 
@@ -194,17 +229,31 @@ async def list_directory_keys(
             backend).
         offset: Matching keys to skip.
         limit: Maximum keys to return.
+        chunk_hash: Keep keys of this hex-encoded chunk hash, as
+            ``GET /directory/chunks`` lists it, on any rank, object group,
+            world size or tenant (empty keeps every key).
 
     Returns:
         The number of keys matching the filters plus the requested page,
         each key with its matching placements, the number of token ids
         known for its chunk, and its access count.
+
+    Raises:
+        HTTPException: 422 when ``chunk_hash`` is not hex.
     """
     directory = get_context(request).views.get(KeyDirectory)
+    try:
+        chunk_hash_bytes = bytes.fromhex(chunk_hash) if chunk_hash else None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"chunk_hash is not hex: {chunk_hash!r}"
+        ) from exc
 
     def _scan() -> DirectoryListResponse:
         """Page the directory and shape the rows for the wire."""
-        total, page = directory.list_keys(tier, instance_id, backend, offset, limit)
+        total, page = directory.list_keys(
+            tier, instance_id, backend, offset, limit, chunk_hash=chunk_hash_bytes
+        )
         token_ids = directory.get_token_ids([key.chunk_hash for key in page])
         access_counts = directory.get_access_counts(list(page))
         return DirectoryListResponse(
@@ -226,6 +275,59 @@ async def list_directory_keys(
     return await asyncio.to_thread(_scan)
 
 
+@router.get("/directory/chunks")
+async def list_directory_chunks(
+    request: Request,
+    tier: Tier = Tier.ALL,
+    instance_id: str = "",
+    backend: str = "",
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=10000),
+) -> DirectoryChunkListResponse:
+    """List directory chunks and where they are held, one page at a time.
+
+    One entry per chunk -- every key sharing its hash, model, cache salt
+    and tags, on any rank, object group or world size -- so a caller gets
+    the ``chunk_hash_hex`` values the ``chunk_hashes`` form takes without
+    grouping ``GET /directory/keys`` rows itself. A snapshot for
+    inspection: pages of a changing directory may skip or repeat chunks.
+
+    Args:
+        request: The FastAPI request carrying the coordinator context.
+        tier: Keep placements on this tier (``all`` keeps every tier).
+        instance_id: Keep placements reported by this instance (empty
+            keeps every instance).
+        backend: Keep placements on this backend (empty keeps every
+            backend).
+        offset: Matching chunks to skip.
+        limit: Maximum chunks to return.
+
+    Returns:
+        The number of chunks matching the filters plus the requested page.
+    """
+    directory = get_context(request).views.get(KeyDirectory)
+
+    def _scan() -> DirectoryChunkListResponse:
+        """Page the directory's chunks and shape the rows for the wire."""
+        total, page = directory.list_chunks(tier, instance_id, backend, offset, limit)
+        token_ids = directory.get_token_ids(
+            [next(iter(chunk)).chunk_hash for chunk in page]
+        )
+        access_counts = iter(
+            directory.get_access_counts([key for chunk in page for key in chunk])
+        )
+        return DirectoryChunkListResponse(
+            total=total,
+            chunks=[
+                _chunk_info(chunk, len(tokens), [next(access_counts) for _ in chunk])
+                for chunk, tokens in zip(page, token_ids, strict=True)
+            ],
+        )
+
+    # ``total`` walks every matching record -- keep the scan off the event loop.
+    return await asyncio.to_thread(_scan)
+
+
 @router.get("/directory/stats")
 async def directory_stats(request: Request) -> DirectoryStats:
     """Return a point-in-time summary of directory contents.
@@ -237,6 +339,38 @@ async def directory_stats(request: Request) -> DirectoryStats:
         exposed yet.
     """
     return get_context(request).views.get(KeyDirectory).stats()
+
+
+def _chunk_info(
+    chunk: dict[ObjectKey, list[Placement]],
+    num_tokens: int,
+    access_counts: list[int],
+) -> DirectoryChunkInfo:
+    """Shape one listed chunk for the wire.
+
+    Args:
+        chunk: The chunk's matching keys and their matching placements.
+        num_tokens: Token ids known for the chunk.
+        access_counts: Each key's access count, in ``chunk`` order.
+
+    Returns:
+        The row: the chunk's identity from its first key, each key with its
+        own placements, and the highest access count. Counts are not added,
+        since one read reaches every rank's key.
+    """
+    first = next(iter(chunk))
+    return DirectoryChunkInfo(
+        chunk_hash_hex=first.chunk_hash.hex(),
+        model_name=first.model_name,
+        cache_salt=first.cache_salt,
+        tags=dict(first.identity.tags),
+        keys=[
+            DirectoryKeyRow(key=key.to_encoded_object_key(), placements=key_placements)
+            for key, key_placements in chunk.items()
+        ],
+        num_tokens=num_tokens,
+        access_count=max(access_counts),
+    )
 
 
 def _covered_chunks(matches: list[BlendMatch], chunk_size: int) -> int:
@@ -263,3 +397,88 @@ def _covered_chunks(matches: list[BlendMatch], chunk_size: int) -> int:
             covered_tokens += end - start
             covered_until = end
     return covered_tokens // chunk_size
+
+
+def get_stored_world_sizes(
+    directory: KeyDirectory,
+    chunk_hashes: list[bytes],
+    model_name: str,
+    cache_salt: str,
+    tags: Mapping[str, str],
+    instance_id: str = "",
+) -> dict[int, list[bytes]]:
+    """Group chunk hashes by the world sizes the directory holds them at.
+
+    A chunk-hash request that names no world size acts on each world size
+    its chunks are stored at, so it resolves each group at its world size.
+
+    Args:
+        directory: The key directory.
+        chunk_hashes: The chunks' hashes; a repeated hash counts once.
+        model_name: Model the chunks were stored for.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the chunks were stored.
+        instance_id: Count only copies with a placement this instance
+            reported (empty counts every copy).
+
+    Returns:
+        ``{world_size: hashes stored at it}`` in ascending world size, each
+        list in first-named order. A hash stored at several world sizes
+        appears under each; a hash stored nowhere, under none.
+    """
+    keys = [
+        key
+        for key in directory.get_stored_keys_of_hashes(chunk_hashes)
+        if key.model_name == model_name
+        and key.cache_salt == cache_salt
+        and dict(key.identity.tags) == dict(tags)
+    ]
+    if instance_id:
+        keys = [
+            key
+            for key, placements in zip(keys, directory.lookup(keys), strict=True)
+            if any(placement.instance_id == instance_id for placement in placements)
+        ]
+    hashes_by_world_size: dict[int, dict[bytes, None]] = {}
+    for key in keys:
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        hashes_by_world_size.setdefault(world_size, {})[key.chunk_hash] = None
+    return {
+        world_size: list(hashes)
+        for world_size, hashes in sorted(hashes_by_world_size.items())
+    }
+
+
+def resolve_chunk_keys_at_stored_world_sizes(
+    directory: KeyDirectory,
+    chunk_hashes: list[bytes],
+    model_name: str,
+    cache_salt: str,
+    tags: Mapping[str, str],
+) -> list[ObjectKey]:
+    """Resolve chunks named by hash at each world size the directory holds
+    them at, as one request per world size would.
+
+    Args:
+        directory: The key directory.
+        chunk_hashes: The chunks' hashes.
+        model_name: Model the chunks were stored for.
+        cache_salt: Per-tenant isolation salt.
+        tags: Matching tags supplied when the chunks were stored.
+
+    Returns:
+        :func:`resolve_chunk_object_keys`'s keys for each stored world size,
+        in ascending world size.
+
+    Raises:
+        ValueError: A key field (e.g. ``cache_salt``) is invalid.
+    """
+    return [
+        key
+        for world_size, hashes in get_stored_world_sizes(
+            directory, chunk_hashes, model_name, cache_salt, tags
+        ).items()
+        for key in resolve_chunk_object_keys(
+            hashes, model_name, world_size, cache_salt, tags=tags
+        )[0]
+    ]

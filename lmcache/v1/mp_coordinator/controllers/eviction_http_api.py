@@ -19,7 +19,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 # Third Party
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -30,15 +30,19 @@ import httpx
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
+    CoordinatorContext,
     get_context,
     get_outbound_client,
+)
+from lmcache.v1.mp_coordinator.http_apis.directory_api import (
+    resolve_chunk_keys_at_stored_world_sizes,
 )
 from lmcache.v1.mp_coordinator.persistence.durable_component import DurableComponent
 from lmcache.v1.mp_coordinator.persistence.metadata import MetadataWriteError
 from lmcache.v1.mp_coordinator.schemas import (
+    CacheContentRequest,
     DeleteRequest,
     DeleteResponse,
-    KeysOrTokensRequest,
     PinListResponse,
     PinnedKeyInfo,
     PinRequest,
@@ -62,7 +66,6 @@ from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATC
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.common.token_hasher import TokenHasher
     from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
         FleetEvictionController,
     )
@@ -340,14 +343,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
     async def request_pin(body: PinRequest, request: Request) -> PinResponse:
         """Pin keys in the L2 eviction plan.
 
-        Pins the chunks the body's ``keys`` name, or resolves its token
-        sequence to object keys locally, and records them so they are
+        Pins the chunks the body's ``keys`` or ``chunk_hashes`` name, or
+        resolves its token sequence to object keys locally, and records them so they are
         excluded from the L2 eviction plan (fleet-wide, per ``cache_salt``).
         A pin covers its chunk in every object group and on every rank of its
         world size. No MP-server round-trip.
 
         Args:
-            body: ``keys``, or model/world_size, token_ids, cache_salt.
+            body: ``keys``, or model/world_size, cache_salt with token_ids
+                or chunk_hashes.
 
         Returns:
             ``PinResponse`` with ``requested`` distinct chunks and
@@ -356,9 +360,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        resolved, chunks = _resolve_request_keys(
-            body, get_context(request).token_hasher
-        )
+        resolved, chunks = _resolve_request_keys(body, get_context(request))
         before = controller.capture()
         controller.pin(resolved)
         _save_or_undo(request, controller, before)
@@ -372,11 +374,12 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
     async def request_unpin(body: PinRequest, request: Request) -> PinResponse:
         """Unpin keys from the L2 eviction plan.
 
-        Symmetric with pin: takes the same two forms and releases the keys,
+        Symmetric with pin: takes the same three forms and releases the keys,
         making them eligible for L2 eviction again.
 
         Args:
-            body: ``keys``, or model/world_size, token_ids, cache_salt.
+            body: ``keys``, or model/world_size, cache_salt with token_ids
+                or chunk_hashes.
 
         Returns:
             ``PinResponse`` with ``requested`` distinct chunks and
@@ -385,9 +388,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is invalid.
         """
-        resolved, chunks = _resolve_request_keys(
-            body, get_context(request).token_hasher
-        )
+        resolved, chunks = _resolve_request_keys(body, get_context(request))
         before = controller.capture()
         controller.unpin(resolved)
         _save_or_undo(request, controller, before)
@@ -437,7 +438,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
     @router.post("/cache/delete")
     async def request_delete(body: DeleteRequest, request: Request) -> DeleteResponse:
-        """Delete keys, or a token sequence's keys, on one MP server, per
+        """Delete chunks named by key, hash or token sequence on one MP server, per
         ``body.tier``.
 
         ``body.tier`` is ``l1``, ``l2`` or ``all``. When the delete touches L2,
@@ -447,8 +448,8 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         eviction controller serves its own.
 
         Args:
-            body: Target instance, ``keys`` or model/world_size, token_ids,
-                cache_salt, and tier, force.
+            body: Target instance, ``keys`` or model/world_size, cache_salt
+                with token_ids or chunk_hashes, and tier, force.
 
         Returns:
             ``DeleteResponse`` with ``requested`` distinct chunks,
@@ -473,7 +474,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             if body.token_ids
             else frozenset()
         )
-        resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
+        resolved, chunks = _resolve_request_keys(body, ctx)
         resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
             resolved, optional_tags=optional_tags
         )
@@ -562,24 +563,47 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
 
 def _resolve_request_keys(
-    body: KeysOrTokensRequest, token_hasher: TokenHasher
+    body: CacheContentRequest, ctx: CoordinatorContext
 ) -> tuple[list[ObjectKey], int]:
     """Return a pin or delete body's keys and the count reported as
     ``requested``: whole chunks, so for the keys form the distinct chunks the
     keys name (one chunk's keys on several ranks or groups count once).
 
+    Chunk hashes without a world size resolve at each world size the
+    directory holds their chunks at; a chunk stored nowhere resolves to no
+    keys but still counts.
+
     Raises:
         HTTPException: 400 if the token cap is exceeded or a key field is
-            invalid (tokens form).
+            invalid (tokens and chunk-hash forms).
     """
     if body.keys:
         keys = [encoded.to_object_key() for encoded in body.keys]
         return keys, len({key.chunk_hash for key in keys})
     try:
+        if body.chunk_hashes:
+            if body.world_size is None:
+                directory = ctx.views.get(KeyDirectory)
+                keys = resolve_chunk_keys_at_stored_world_sizes(
+                    directory,
+                    body.chunk_hashes,
+                    body.model_name,
+                    body.cache_salt,
+                    body.tags,
+                )
+                return keys, len(set(body.chunk_hashes))
+            return resolve_chunk_object_keys(
+                body.chunk_hashes,
+                body.model_name,
+                body.world_size,
+                body.cache_salt,
+                tags=body.tags,
+            )
         return resolve_chunk_object_keys(
-            hash_token_ids(token_hasher, body.token_ids),
+            hash_token_ids(ctx.token_hasher, body.token_ids),
             body.model_name,
-            body.world_size,
+            # The schema requires a world size with token_ids.
+            cast(int, body.world_size),
             body.cache_salt,
             tags=body.tags,
         )
