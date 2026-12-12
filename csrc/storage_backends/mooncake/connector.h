@@ -31,6 +31,15 @@ struct WorkerMooncakeConn {
   mooncake::RealClient* client{nullptr};
 };
 
+// L1 requirements that can be checked before allocating memory or connecting.
+struct L1Requirements {
+  bool requires_registration;
+  bool requires_hugepages;
+  bool pad_buffers_to_alignment;
+};
+
+L1Requirements get_l1_requirements(ConfigDict config);
+
 struct L1RegistrationConfig {
   bool enabled{false};
   std::uintptr_t base{0};
@@ -45,6 +54,7 @@ class MooncakeConnector : public ConnectorBase<WorkerMooncakeConn> {
                     L1RegistrationConfig l1_registration = {},
                     WorkerPoolConfig worker_pool_config = {});
   ~MooncakeConnector() override;
+  size_t nof_alignment() const { return nof_alignment_; }
 
  protected:
   WorkerMooncakeConn create_connection() override;
@@ -83,8 +93,10 @@ class MooncakeConnector : public ConnectorBase<WorkerMooncakeConn> {
 
   // The original config dict (kept for diagnostics).
   ConfigDict config_;
+  mooncake::ReplicateConfig write_config_;
   L1RegistrationConfig l1_registration_;
   size_t preregistered_block_size_{0};
+  size_t nof_alignment_{0};
 };
 
 }  // namespace connector

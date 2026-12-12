@@ -144,6 +144,10 @@ get_wanted_l1_memory_tags() -> tuple[MemoryTags, ...]  # adapter config
   which binds it to the configured shadow L1 of its segment
   (`../l1_manager/l1-manager-types.md`, "Shadow L1"). See `../memory_tags.md`
   for the rules and the scope restriction.
+- Before allocating the pools, LMCache calls the unwrapped adapter config's
+  `validate_l1_hugepages()` with whether any configured L1 uses hugepages.
+  The default accepts either setting. An adapter that requires hugepages
+  also checks the selected L1 descriptor when it is built.
 
 ## StoreController
 
