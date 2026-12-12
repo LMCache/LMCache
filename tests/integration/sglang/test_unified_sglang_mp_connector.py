@@ -45,6 +45,7 @@ def _store_connector(
     *,
     revision: str | None = None,
     client: Mock | None = None,
+    hybrid: bool = False,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
@@ -55,6 +56,16 @@ def _store_connector(
             "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
         )
     ]
+    if hybrid:
+        adapter.resolve_registered_groups.return_value.append(
+            SGLangKVComponentGroup(
+                "swa",
+                (torch.empty(32, 2, 3),),
+                sliding_window_size=8,
+                tokens_per_block=4,
+                slots_per_block=4,
+            )
+        )
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
@@ -125,6 +136,48 @@ def _submit_store(
     )
     assert operation is not None
     return operation
+
+
+def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None:
+    """Verify lookup decisions on two ranks with FULL and SWA groups."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(True, 16)
+        with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
+            connector,
+            _,
+            _,
+        ):
+            for request_id, local_hit_tokens in (
+                ("covered", 16),
+                ("mixed", 16 - 4 * rank),
+                ("cold", 0),
+            ):
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                    lookup = connector.submit_lookup(
+                        request_id,
+                        list(range(20)),
+                        local_hit_tokens=local_hit_tokens,
+                        cache_salt="",
+                    )
+
+                assert connector.poll_lookup(lookup) is None
+                assert connector.poll_lookup(lookup) == 16
+                assert client.lookup.call_count == int(rank == 0)
+                # Submission needs one collective to share the leader's status.
+                reduce.assert_called_once()
+                connector.finish_request(request_id)
+                client.lookup.reset_mock()
+    finally:
+        dist.destroy_process_group()
 
 
 def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
@@ -335,6 +388,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._control_futures = []
     connector.tp_size = 1
     connector.pp_size = 1
+    connector.kv_world_size = 1
     connector.tp_group = None
     connector.pp_group = None
     return connector
@@ -1615,6 +1669,50 @@ class TestSGLangStoreRetry(unittest.TestCase):
         future.result.return_value = success
         self.transfer.submit_store.return_value = future
         return _submit_store(self.connector, end, request_id)
+
+
+class TestSGLangLocallyCoveredLookup:
+    """Exercise local coverage through the lookup and store entry points."""
+
+    @pytest.mark.skipif(
+        not dist.is_available() or not dist.is_gloo_available(),
+        reason="requires CPU Gloo process groups",
+    )
+    @pytest.mark.parametrize("parallel_axis", ["tp", "pp"])
+    def test_parallel_hybrid_lookup_preserves_leader_submission(
+        self, tmp_path: Path, parallel_axis: str
+    ) -> None:
+        """All ranks use the leader's lookup result for any GPU coverage."""
+        mp.spawn(
+            _run_parallel_lookup,
+            args=((tmp_path / "lookup").as_uri(), parallel_axis),
+            nprocs=2,
+            join=True,
+        )
+
+    def test_fully_covered_chunks_need_no_external_lookup(self) -> None:
+        """A partial trailing chunk needs no query or remote session."""
+        client = Mock()
+        with _store_connector(client=client) as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "warm", list(range(20)), local_hit_tokens=16, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            connector.finish_request("warm")
+
+        client.lookup.assert_not_called()
+        client.query_prefetch_status.assert_not_called()
+        client.end_session.assert_not_called()
+
+    def test_skipped_lookup_leaves_prefix_eligible_for_store(self) -> None:
+        """A GPU prefix hit alone cannot advance LMCache's store cursor."""
+        with _store_connector() as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "warm", list(range(20)), local_hit_tokens=16, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            store = _submit_store(connector, 20, request_id="warm")
+            assert (store.start, store.end) == (0, 16)
 
 
 class TestSGLangRecovery:

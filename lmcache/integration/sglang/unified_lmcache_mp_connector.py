@@ -754,12 +754,14 @@ class UnifiedLMCacheMPConnector:
             local_hit_tokens=int(local_hit_tokens),
             cache_salt=cache_salt,
         )
-        self._lookups[request_id] = operation
         aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
-        if aligned_end == 0:
+        if aligned_end == 0 or (
+            self.kv_world_size == 1 and operation.local_hit_tokens >= aligned_end
+        ):
             operation.total_hit_tokens = 0
             return operation
 
+        self._lookups[request_id] = operation
         submitted = True
         # The existing submission consensus propagates leader health without
         # adding a second collective to every lookup.
