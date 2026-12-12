@@ -7,6 +7,7 @@ from __future__ import annotations
 # Standard
 from typing import Any
 import os
+import re
 import uuid
 
 # First Party
@@ -20,6 +21,11 @@ from lmcache.v1.distributed.l2_adapters.nixl_store_agents.dynamic_nixl_store_age
 )
 
 logger = init_logger(__name__)
+
+#: Name of an in-flight store: ``<final name>.tmp.<uuid4 hex>``. Only names
+#: that end exactly like this are temp files; a salt or model name may itself
+#: contain ``.tmp.``.
+_TMP_NAME_RE = re.compile(r"\.tmp\.[0-9a-f]{32}$")
 
 FILE_DYNAMIC_BACKENDS = ("GDS", "GDS_MT", "POSIX", "HF3FS", "IBM_SCALE")
 
@@ -144,7 +150,7 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
             return None
 
     def cleanup(self) -> None:
-        """Remove leftover ``*.tmp.*`` files in the storage directory.
+        """Remove leftover ``*.tmp.<uuid4 hex>`` files in the storage directory.
 
         These can be left behind if a store crashed between opening the
         temp file and the atomic rename. Called at shutdown as a best-effort
@@ -154,8 +160,8 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         """
         for root, _dirs, files in os.walk(self.file_path):
             for name in files:
-                # Temp suffix format: "<final_name>.tmp.<hex>"
-                if ".tmp." in name:
+                # Temp suffix format: "<final_name>.tmp.<uuid4 hex>"
+                if _TMP_NAME_RE.search(name):
                     try:
                         os.unlink(os.path.join(root, name))
                     except FileNotFoundError:
