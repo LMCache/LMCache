@@ -765,6 +765,58 @@ def test_load_reads_into_local_objects():
         assert bitmap.test(1) is False
 
 
+def test_status_counts_only_the_objects_read():
+    keys = [_key(0), _key(1)]
+    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        adapter._remote_addresses[keys[1]] = TransferChannelAddress(offset=200, size=20)
+        objects = [
+            MagicMock(shm_offset=1000, shm_byte_length=10),
+            MagicMock(shm_offset=2000, shm_byte_length=20),
+        ]
+        task_id = adapter.submit_load_task(keys, objects)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False, succeeded_mask=[False, False]
+        )
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 0
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False, True]
+        )
+        adapter.query_load_result(task_id)
+        assert adapter.report_status()["loaded_bytes"] == 20
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True, True]
+        )
+        adapter.query_load_result(adapter.submit_load_task(keys, objects))
+
+        status = adapter.report_status()
+        assert status["loaded_objects"] == 3
+        assert status["loaded_bytes"] == 50
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 3
+        assert adapter.report_status()["loaded_bytes"] == 50
+
+
+def test_status_does_not_count_a_timed_out_load():
+    keys = [_key(0)]
+    with _adapter(load_timeout_s=0.0) as (adapter, _mq, _tc_ctx, tc_client, _n):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        objects = [MagicMock(shm_offset=1000, shm_byte_length=10)]
+        task_id = adapter.submit_load_task(keys, objects)
+        time.sleep(0.01)
+
+        assert adapter.query_load_result(task_id).test(0) is False
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+
+
 def test_load_not_finished_returns_none():
     keys = [_key(0)]
     with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
