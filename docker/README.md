@@ -265,8 +265,9 @@ docker pull lmcache/standalone:latest
 ```
 
 The default CUDA 13 `lmcache/vllm-openai`, `lmcache/standalone`, and
-`lmcache/lmcache-payload` release and nightly tags, and the `lmcache/sglang`
-release tags, are multi-platform images
+`lmcache/lmcache-payload` release and nightly tags, the
+`lmcache/lmcache-client-payload` release tags (for example `latest-py3.12`),
+and the `lmcache/sglang` release tags, are multi-platform images
 for `linux/amd64` and `linux/arm64`. The `lmcache/vllm-openai:lightweight`
 release image supports both platforms as well. Docker selects the matching image automatically. The
 ARM64 variant targets NVIDIA Grace/SBSA systems; it is not a Jetson/L4T image.
