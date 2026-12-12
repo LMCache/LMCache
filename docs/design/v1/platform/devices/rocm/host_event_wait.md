@@ -42,24 +42,58 @@ enqueue copies                               queued on the stream
   importing process's own streams, which says nothing about the producer.
 - Polling starts at 50 us and backs off to 1 ms, so a transfer starts at most
   1 ms after its event completes.
-- If the event is still pending after 10 s, `wait_event` logs a warning and
-  queues the stream wait, as the default backend does. Ordering is kept; only
-  that transfer loses the workaround. 10 s is far above an engine step (well
-  under a second), so reaching it means the producer is stuck or gone. See
-  [Limitation](#limitation-rocm-before-714) for ROCm before 7.14.
+- If the event is still pending after 10 s, the wait times out; see
+  [Timeout](#timeout). 10 s is far above an engine step (well under a second),
+  so reaching it means the producer is stuck or gone.
 
 Every other operation is inherited from `DefaultEventIPCBackend` over
 `torch.cuda`.
 
-## Limitation: ROCm before 7.14
+## Timeout
 
-Before ROCm 7.14 a stream wait on an imported event is a kernel that holds a
-compute unit. After the fallback at the timeout, a producer kernel that needs
-every compute unit still cannot run.
+What a timed-out wait does depends on how the loaded HIP runtime implements a
+stream wait on an imported event:
 
-From ROCm 7.14 on the stream wait is a barrier in the command processor
-([rocm-systems#5575](https://github.com/ROCm/rocm-systems/pull/5575)) instead
-of a kernel, so the fallback does not block such a kernel.
+| HIP runtime | HIP stream wait on an imported event | LMCache operation at the timeout |
+|---|---|---|
+| 7.14 and newer | A barrier in the command processor ([rocm-systems#5575](https://github.com/ROCm/rocm-systems/pull/5575)) | A warning is logged and the stream wait is queued, as the default backend does. Ordering is kept; only that transfer loses the workaround. |
+| Before 7.14 | A kernel that polls the event and holds a compute unit until the event completes | `wait_event` raises `LMCacheTimeoutError` and queues nothing. |
+
+Before 7.14 the fallback would bring back the problem the host wait avoids
+for kernels that need every compute unit at once (a persistent kernel with one
+workgroup per unit): such a kernel cannot start while the polling kernel holds
+a unit, and the polling kernel waits for an event recorded after it.
+
+The version is read when a wait times out, by calling `hipRuntimeGetVersion`
+through `ctypes` in the `libamdhip64` that `/proc/self/maps` lists for the
+process.
+
+### A failed wait fails only its operation
+
+Every server operation that waits for an engine event (LMCache-driven store and
+retrieve, CacheBlend retrieve, Q store, SDK store and retrieve) handles a
+`wait_event` that raises by failing only that operation. It queues no copy and
+returns `False` with a recorded completion event, as for a failed copy:
+
+- a retrieve waits inside the block that cleans up after a failure, so it
+  releases the read locks its lookup took and closes its span;
+- the LMCache-driven store and `store_q` wait before they announce the store,
+  and return there like their block-ID underflow check: nothing is reserved
+  and no store event is published;
+- the SDK store waits inside its cleanup block before it reserves anything.
+
+The engine sees a failed transfer for that request. Other requests are not
+affected beyond the 10 s the poll held the worker thread (see [Cost](#cost)).
+
+Releasing an imported event that is still pending also blocks the releasing
+thread until the event completes on these runtimes, which is never if the
+producer died. The backend therefore keeps every timed-out event for the life
+of the process, so that the operation's thread is free when it returns. The
+event is kept before the runtime version is read, so it is kept even if that
+read fails, and released only on the 7.14+ fallback. An
+engine step that has not completed after 10 s is taken to have a dead
+producer, so these events are not expected to complete; each costs one small
+object.
 
 ## Selection
 
