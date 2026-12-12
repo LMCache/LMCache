@@ -52,7 +52,10 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.quota_manager import QuotaManager
-from lmcache.v1.distributed.serde import create_serde_processor
+from lmcache.v1.distributed.serde import (
+    ObjectGroupKindResolver,
+    create_serde_processor,
+)
 from lmcache.v1.distributed.storage_controllers import (
     L1EvictionController,
     L2AdapterEvictionState,
@@ -125,12 +128,20 @@ def _validate_write_targets(
 
 
 class StorageManager:
-    def __init__(self, config: StorageManagerConfig) -> None:
+    def __init__(
+        self,
+        config: StorageManagerConfig,
+        object_group_kind_resolver: ObjectGroupKindResolver | None = None,
+    ) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
 
         Args:
             config: L1 managers, L2 adapters, eviction, policy and notifier
                 settings.
+            object_group_kind_resolver: Maps an object key to its object
+                group's kind; handed to every serde-wrapped L2 adapter so
+                codecs can tell recurrent state from attention KV. ``None``
+                treats every object as attention KV.
 
         Raises:
             ValueError: An L1 configuration is invalid or maps a Device-DAX
@@ -139,6 +150,7 @@ class StorageManager:
         """
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
+            self._object_group_kind_resolver = object_group_kind_resolver
 
             # L1 Managers:
             self._l1_managers: list[L1ManagerInterface] = create_l1_managers(
@@ -1668,6 +1680,7 @@ class StorageManager:
                 inner=adapter,
                 serde=create_serde_processor(config.serde_config),
                 l1_manager=manager,
+                object_group_kind_resolver=self._object_group_kind_resolver,
             )
         descriptor = L2AdapterDescriptor(index=adapter_id, config=config)
         # Stamp the registered type name so the adapter's cache events on

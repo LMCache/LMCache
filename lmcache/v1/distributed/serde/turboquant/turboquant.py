@@ -30,6 +30,12 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
 from lmcache.v1.distributed.serde.factory import register_serde_factory
+from lmcache.v1.distributed.serde.hybrid_utils import (
+    RecurrentStateAware,
+    deserialize_recurrent_state,
+    recurrent_state_frame_nbytes,
+    serialize_recurrent_state,
+)
 from lmcache.v1.memory_management import MemoryObj
 
 TQ_PRESETS: dict[str, dict[str, object]] = {
@@ -158,17 +164,37 @@ class TurboQuantSerdeConfig:
         return s + (s % 2)
 
 
+def _normalize_kv_shape(shape: torch.Size) -> torch.Size:
+    """Normalize SGLang ``[1, 2*L, T, hidden_dim]`` separate-K/V layout to
+    ``[2, L, T, hidden_dim]``.
+
+    SGLang registers NHD MHA pools as ``(*k_buffer, *v_buffer)`` so all ``L``
+    key layers precede all ``L`` value layers along axis 1; viewing as
+    ``[2, L, T, hidden_dim]`` is zero-copy.
+    """
+    if (
+        len(shape) == 4
+        and int(shape[0]) == 1
+        and int(shape[1]) > 0
+        and int(shape[1]) % 2 == 0
+    ):
+        return torch.Size([2, int(shape[1]) // 2, int(shape[2]), int(shape[3])])
+    return shape
+
+
 def _validate_layout_shape(
     shape: torch.Size, cfg: TurboQuantSerdeConfig
 ) -> tuple[int, int, int, int]:
     """Validate LMCache KV layout and return L, T, H, D.
 
     Expected input shape:
-        [2, num_layers, num_tokens, hidden_dim]
+        ``[2, num_layers, num_tokens, hidden_dim]`` or SGLang separate-K/V
+        ``[1, 2 * num_layers, num_tokens, hidden_dim]``.
 
     Returns:
         num_layers, num_tokens, num_heads, head_dim
     """
+    shape = _normalize_kv_shape(shape)
     if len(shape) != 4:
         raise ValueError(
             "TurboQuant serde expects 4D KV tensor "
@@ -521,8 +547,12 @@ def _select_cuda_device(
     return _auto_select_cuda_device(required_bytes)
 
 
-class TurboQuantSerializer(Serializer):
-    """TurboQuant serializer skeleton."""
+class TurboQuantSerializer(RecurrentStateAware, Serializer):
+    """TurboQuant serializer skeleton.
+
+    Objects whose object group is declared ``"recurrent"`` are stored
+    verbatim in a versioned frame instead of being TurboQuant-compressed.
+    """
 
     def __init__(self, cfg: TurboQuantSerdeConfig):
         self._cfg = cfg
@@ -535,8 +565,8 @@ class TurboQuantSerializer(Serializer):
                 ``[2, num_layers, num_tokens, hidden_dim]``.
             dst: Destination memory object containing a ``torch.uint8`` tensor
                 used as the serialized byte buffer.
-            key: Object key for this pair (unused: TurboQuant is
-                content-agnostic).
+            key: Object key for this pair; its object group kind selects the
+                verbatim recurrent-state frame.
 
         Returns:
             The number of serialized bytes written to ``dst``.
@@ -548,10 +578,14 @@ class TurboQuantSerializer(Serializer):
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
                 memory for TurboQuant staging.
         """
+        if self._is_recurrent_state(key):
+            return serialize_recurrent_state(src, dst)
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:
             raise ValueError("TurboQuant serde requires src and dst to have tensors")
+        src_tensor = src_tensor.view(_normalize_kv_shape(src_tensor.shape))
 
         n_bytes = _serialized_nbytes_for_shape(
             src_tensor.shape, src_tensor.dtype, self._cfg
@@ -669,8 +703,16 @@ class TurboQuantSerializer(Serializer):
             total += _serialized_nbytes_for_shape(shape, dtype, self._cfg)
         return total
 
+    def estimate_serialized_size_for_key(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
+    ) -> int:
+        """Return the framed raw size for recurrent state, else the TQ size."""
+        if self._is_recurrent_state(key):
+            return recurrent_state_frame_nbytes(layout_desc)
+        return self.estimate_serialized_size(layout_desc)
 
-class TurboQuantDeserializer(Deserializer):
+
+class TurboQuantDeserializer(RecurrentStateAware, Deserializer):
     """TurboQuant deserializer skeleton."""
 
     def __init__(self, cfg: TurboQuantSerdeConfig):
@@ -684,21 +726,27 @@ class TurboQuantDeserializer(Deserializer):
                 byte buffer as a ``torch.uint8`` tensor.
             dst: Destination memory object containing the reconstructed KV
                 tensor with shape ``[2, num_layers, num_tokens, hidden_dim]``.
-            key: Object key for this pair (unused: TurboQuant is
-                content-agnostic).
+            key: Object key for this pair; its object group kind selects the
+                verbatim recurrent-state frame.
 
         Raises:
-            ValueError: If source or destination tensors are missing, if the
+            ValueError: If source or destination tensors are missing, if a
+                recurrent-state entry is not a current-version frame, if the
                 source buffer is too small, if the source dtype is not
                 ``torch.uint8``, or if the destination KV tensor layout is
                 unsupported.
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
                 memory for TurboQuant staging.
         """
+        if self._is_recurrent_state(key):
+            deserialize_recurrent_state(src, dst)
+            return
+
         src_tensor = src.tensor
         dst_tensor = dst.tensor
         if src_tensor is None or dst_tensor is None:
             raise ValueError("TurboQuant serde requires src and dst to have tensors")
+        dst_tensor = dst_tensor.view(_normalize_kv_shape(dst_tensor.shape))
 
         n_bytes = _serialized_nbytes_for_shape(
             dst_tensor.shape, dst_tensor.dtype, self._cfg

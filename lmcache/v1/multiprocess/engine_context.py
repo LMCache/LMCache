@@ -7,7 +7,11 @@ from typing import TypedDict
 import threading
 
 # First Party
-from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.attn_window import (
+    DEFAULT_ATTN_WINDOW_DESC,
+    AttnWindowDesc,
+    GroupKind,
+)
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -423,6 +427,34 @@ class LayoutDescRegistry:
         with self._lock:
             return self._registered_entry(model_name, world_size).shard_replication_desc
 
+    def find_object_group_kind(self, key: ObjectKey) -> GroupKind | None:
+        """Look up the declared kind of ``key``'s object group.
+
+        Serde codecs use this to tell recurrent-state objects from attention
+        KV without guessing from tensor shapes.
+
+        Args:
+            key: An object key; its ``model_name`` and the world size packed
+                in ``kv_rank`` select the registration.
+
+        Returns:
+            The group's kind; ``"attention"`` when the registration predates
+            kind labels; ``None`` when the pair is not registered or the
+            group id is outside its object groups.
+        """
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        with self._lock:
+            entry = self._registry.get((key.model_name, world_size))
+            if entry is None:
+                return None
+            attn_desc = entry.attn_desc
+        group_id = key.object_group_id
+        if not 0 <= group_id < attn_desc.num_object_groups:
+            return None
+        if not attn_desc.group_kinds:
+            return "attention"
+        return attn_desc.group_kinds[group_id]
+
     def _registered_entry(self, model_name: str, world_size: int) -> _LayoutDescEntry:
         """The pair's registration; ``ValueError`` if none. Call under
         ``_lock``."""
@@ -477,7 +509,11 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        self._layout_desc_registry = LayoutDescRegistry()
+        self._storage_manager = StorageManager(
+            storage_manager_config,
+            object_group_kind_resolver=self._layout_desc_registry.find_object_group_kind,
+        )
         self._stores_unfull_chunks = any(
             m.config.tag == UNFULL_CHUNK_L1_TAG
             for m in self._storage_manager.l1_managers()
@@ -494,7 +530,6 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
 
     def close(self) -> None:
         """

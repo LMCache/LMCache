@@ -274,6 +274,46 @@ def test_registry_derives_group_layout_descs_when_not_given() -> None:
     assert registry.find_group_layout_descs("m2", 1) == {0: layout, 1: layout}
 
 
+def test_registry_resolves_object_group_kind_from_key() -> None:
+    """find_object_group_kind maps a key to its object group's declared kind
+    through the model name, the world size packed in kv_rank, and the group
+    id; serde codecs rely on it to tell recurrent state from attention KV."""
+    # First Party
+    from lmcache.v1.common.attn_window import AttnWindowDesc
+    from lmcache.v1.distributed.api import ObjectKey
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    def key(model: str, world_size: int, group: int) -> ObjectKey:
+        return ObjectKey(
+            chunk_hash=b"\x00" * 32,
+            model_name=model,
+            kv_rank=ObjectKey.ComputeKVRank(world_size, 1, world_size, 1),
+            object_group_id=group,
+        )
+
+    registry = LayoutDescRegistry()
+    registry.register(
+        "hybrid",
+        2,
+        _layout(),
+        chunk_size=256,
+        hash_algorithm="blake3",
+        attn_desc=AttnWindowDesc(
+            num_chunks_in_sw=[-1, 1], group_kinds=("attention", "recurrent")
+        ),
+    )
+    registry.register("legacy", 2, _layout(), chunk_size=256, hash_algorithm="blake3")
+
+    assert registry.find_object_group_kind(key("hybrid", 2, 0)) == "attention"
+    assert registry.find_object_group_kind(key("hybrid", 2, 1)) == "recurrent"
+    # A registration without kind labels is all attention.
+    assert registry.find_object_group_kind(key("legacy", 2, 0)) == "attention"
+    # Unknown world size, model, or group id.
+    assert registry.find_object_group_kind(key("hybrid", 4, 1)) is None
+    assert registry.find_object_group_kind(key("missing", 2, 0)) is None
+    assert registry.find_object_group_kind(key("hybrid", 2, 2)) is None
+
+
 def test_registry_attn_desc_raises_when_unregistered() -> None:
     """find_attn_desc raises for an unknown (model, world_size) pair."""
     # First Party

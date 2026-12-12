@@ -56,6 +56,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2TaskId,
 )
 from lmcache.v1.distributed.serde import (
+    ObjectGroupKindResolver,
     SerdeProcessor,
     SerdeTaskId,
     make_temp_key,
@@ -112,6 +113,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         inner: The wrapped L2 adapter doing the actual storage.
         serde: The SerdeProcessor used to (de)serialize KV data.
         l1_manager: L1 manager used to allocate temp byte buffers.
+        object_group_kind_resolver: Maps an object key to its object group's
+            kind, so codecs can tell recurrent state from attention KV.
+            ``None`` treats every object as attention KV.
     """
 
     def __init__(
@@ -119,11 +123,14 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         inner: L2AdapterInterface,
         serde: SerdeProcessor,
         l1_manager: L1ManagerInterface,
+        object_group_kind_resolver: ObjectGroupKindResolver | None = None,
     ) -> None:
         super().__init__()
         self._inner = inner
         self._serde = serde
         self._l1_manager = l1_manager
+        if object_group_kind_resolver is not None:
+            serde.set_object_group_kind_resolver(object_group_kind_resolver)
 
         # Our own notifiers for store/load completion. Lookup passes the
         # inner adapter's fd straight through (no chaining needed there).
@@ -627,7 +634,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         dtype_0 = objects[0].get_dtypes()
         temp_keys = [make_temp_key(k) for k in keys]
         layout = serialized_layout_desc(
-            MemoryLayoutDesc(shapes=shape_0, dtypes=dtype_0), self._serde
+            MemoryLayoutDesc(shapes=shape_0, dtypes=dtype_0), self._serde, keys
         )
         results = self._l1_manager.reserve_write(
             keys=temp_keys,
