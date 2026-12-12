@@ -907,7 +907,9 @@ Source: ``lmcache/v1/distributed/config.py``
      - L2 prefetch policy.  Determines which adapter loads each key
        when multiple adapters have it.
        The ``default`` policy picks the first adapter (lowest index) and
-       keeps prefetched keys in L1.
+       keeps prefetched keys in L1; when several discovered P2P peers have a
+       key, a peer holding every key still needed is preferred, then peers
+       are ranked by a hash of the request.
        The ``skip_l1`` policy uses the same load plan, but prefetched keys
        are temporary (deleted after the reader finishes);
        ``--enable-p2p-write`` selects it automatically.

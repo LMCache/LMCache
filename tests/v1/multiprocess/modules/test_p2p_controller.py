@@ -634,6 +634,7 @@ def test_reconcile_adds_new_peer() -> None:
     assert isinstance(config, P2PL2AdapterConfig)
     assert config.peer_mq_server_url == "grpc://10.0.0.2:5555"
     assert config.peer_transfer_channel_server_url == "tc-host:9"
+    assert config.interchangeable
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 

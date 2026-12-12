@@ -42,8 +42,11 @@ P2P involves three pieces:
 
 On a cache miss, a node asks the peer that owns the prefix to *lock and locate*
 it, receives the remote addresses, RDMA-reads the KV into its own L1, and serves
-the request from there. Peers are discovered and connected automatically as
-they join, and disconnected automatically as they leave — no static peer lists.
+the request from there. When several peers hold the prefix, a peer holding all
+of it is preferred and peers are ranked by a hash of the request's last chunk,
+so the reads of requests with different last chunks spread over the holders. Peers are
+discovered and connected automatically as they join, and disconnected
+automatically as they leave — no static peer lists.
 
 Requirements
 ------------

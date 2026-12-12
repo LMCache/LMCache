@@ -785,6 +785,9 @@ class P2PController(DiscoverableModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            # Discovered peers are indexed in coordinator order, which every
+            # server shares, so that order is no priority to keep.
+            interchangeable=True,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)

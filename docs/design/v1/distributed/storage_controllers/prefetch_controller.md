@@ -238,6 +238,23 @@ L2 for a request the L1 hits alone serve.
 
 - `"default"`: serve each needed cell from the lowest-indexed tier that holds
   it (L1 managers before L2 adapters); everything loaded from L2 stays in L1.
+  P2P peers that the P2P controller discovers are the exception: it marks
+  their configs `interchangeable`, because their indices follow coordinator
+  discovery order, which every server shares, so lowest-index-first would
+  send a whole fleet to one holder. Peers configured with `--l2-adapter` are
+  not marked and keep their configured order. Within a run of consecutive
+  marked adapters of one config type, an adapter holding every cell still
+  needed comes first (one copy is read whole, not split), and ties are
+  ranked by a rendezvous hash of a per-server salt, the request's last chunk
+  hash and the adapter index. A run never crosses another adapter, so
+  configured priorities between adapters hold. Across requests whose last
+  chunks differ, the reads of a copy held by several peers spread over them
+  statistically; a request is planned again the same way only by the same
+  policy instance (same salt), with the same last chunk, peer indices and
+  hits.
+  Lookups and their locks are unchanged: every peer is still asked, and the
+  locks of unchosen peers are released after planning. Indices are local to a
+  server, so a peer that reconnects gets a new index and a new rank.
 - `"skip_l1"`: same plan; nothing loaded from L2 is retained. Temporary
   objects are deleted once the retrieve that requested them finishes.
 - `"retain"`: deprecated alias of `"default"`; logs a warning.
