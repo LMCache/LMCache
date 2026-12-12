@@ -490,6 +490,7 @@ def _make_scheduler_and_worker(
     scheduler._store_pins = store_pins_cls(num_workers=1)
     scheduler._delay_free_req_ids = set()
     scheduler._aborted_load_req_ids = set()
+    scheduler._inflight_retrieve_req_ids = set()
     scheduler._deferred_end_sessions_recving = set()
     scheduler.request_trackers = {}
     scheduler.scheduler_adapter = scheduler_adapter
@@ -939,3 +940,196 @@ def test_connector_get_finished_dedups_sending_against_recving_and_clears_delay_
     assert sending == set()
     assert recving == {"req-both"}
     assert "req-both" not in worker._delay_free_req_ids
+
+
+# =============================================================================
+# (d) Lazy-offload END_SESSION deferral & in-flight PREFETCHING lock cleanup
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "emit_from", ["update_connector_output", "build_connector_meta"]
+)
+def test_lazy_offload_defers_end_session_while_retrieve_inflight_after_request_finished(
+    mp_mods: Any,
+    emit_from: str,
+) -> None:
+    """With lazy_offload=True and both an in-flight RETRIEVE and lazy store,
+    end_session must still defer when the lazy store finishes or is dropped
+    before finished_recving arrives."""
+    scheduler, _worker, sched_adapter, _ctx = _make_scheduler_and_worker(
+        mp_mods, lazy_offload=True
+    )
+    request = _make_request(mp_mods, "req-lazy-both", num_tokens=1024)
+    sched_adapter.check_lookup_result.return_value = 512
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (512, True)
+    blocks = MagicMock(get_block_ids=lambda: (list(range(1, 33)),))
+    scheduler.update_state_after_alloc(request, blocks, 512)
+    meta = scheduler.build_connector_meta(_empty_scheduler_output())
+    assert [(m.request_id, m.direction) for m in meta.requests] == [
+        ("req-lazy-both", "RETRIEVE")
+    ]
+    assert "req-lazy-both" in scheduler._inflight_retrieve_req_ids
+
+    # Simulate an active lazy store: on_request_finished does not emit
+    # sessions_to_end yet, and request_finished deletes the request tracker.
+    scheduler._lazy_offload_manager.on_request_finished.side_effect = None
+    scheduler._lazy_offload_manager.on_request_finished.return_value = SimpleNamespace(
+        stores_to_submit=[], sessions_to_end=[]
+    )
+    assert scheduler.request_finished(request, list(range(1, 33))) == (False, None)
+    assert "req-lazy-both" not in scheduler.request_trackers
+    sched_adapter.end_session.assert_not_called()
+
+    # Later, the lazy store completes (update_connector_output) or is dropped
+    # (build_connector_meta) before finished_recving arrives.
+    if emit_from == "update_connector_output":
+        scheduler._lazy_offload_manager.on_store_results.return_value = SimpleNamespace(
+            stores_to_submit=[], sessions_to_end=["req-lazy-both"]
+        )
+        worker_meta = mp_mods.metadata_mod.LMCacheMPWorkerMetadata(
+            completed_store_requests={"req-lazy-both"},
+            failed_store_requests=set(),
+        )
+        scheduler.update_connector_output(
+            mp_mods.KVConnectorOutput(kv_connector_worker_meta=worker_meta)
+        )
+    else:
+        scheduler._lazy_offload_manager.on_scheduler_step.return_value = (
+            SimpleNamespace(stores_to_submit=[], sessions_to_end=["req-lazy-both"])
+        )
+        scheduler.build_connector_meta(_empty_scheduler_output())
+
+    # END_SESSION must stay deferred while RETRIEVE is still in flight.
+    sched_adapter.end_session.assert_not_called()
+    assert "req-lazy-both" in scheduler._deferred_end_sessions_recving
+
+    # Once finished_recving arrives, END_SESSION fires exactly once.
+    scheduler._lazy_offload_manager.on_store_results.return_value = SimpleNamespace(
+        stores_to_submit=[], sessions_to_end=[]
+    )
+    scheduler.update_connector_output(
+        mp_mods.KVConnectorOutput(finished_recving={"req-lazy-both"})
+    )
+    sched_adapter.end_session.assert_called_once_with("req-lazy-both")
+    assert "req-lazy-both" not in scheduler._inflight_retrieve_req_ids
+    assert "req-lazy-both" not in scheduler._deferred_end_sessions_recving
+
+
+def test_lazy_offload_defers_end_session_from_on_request_arrived(
+    mp_mods: Any,
+) -> None:
+    """on_request_arrived sessions_to_end also defers while RETRIEVE is in flight."""
+    scheduler, _worker, sched_adapter, _ctx = _make_scheduler_and_worker(
+        mp_mods, lazy_offload=True
+    )
+    req1 = _make_request(mp_mods, "req-old", num_tokens=1024)
+    sched_adapter.check_lookup_result.return_value = 512
+    assert scheduler.get_num_new_matched_tokens(req1, 0) == (512, True)
+    scheduler.update_state_after_alloc(
+        req1, MagicMock(get_block_ids=lambda: (list(range(1, 33)),)), 512
+    )
+    scheduler.build_connector_meta(_empty_scheduler_output())
+    assert "req-old" in scheduler._inflight_retrieve_req_ids
+
+    scheduler._lazy_offload_manager.on_request_arrived.return_value = SimpleNamespace(
+        stores_to_submit=[], sessions_to_end=["req-old"]
+    )
+    req2 = _make_request(mp_mods, "req-new", num_tokens=512)
+    scheduler._get_or_create_request_tracker(req2)
+
+    sched_adapter.end_session.assert_not_called()
+    scheduler.update_connector_output(
+        mp_mods.KVConnectorOutput(finished_recving={"req-old"})
+    )
+    sched_adapter.end_session.assert_called_once_with("req-old")
+
+
+@pytest.mark.parametrize("via", ["eager_prefetch", "deferred_lookup"])
+@pytest.mark.parametrize("abort_api", ["cancel_unsubmitted_load", "request_finished"])
+def test_abort_in_prefetching_with_inflight_lookup_frees_locks(
+    mp_mods: Any,
+    via: str,
+    abort_api: str,
+) -> None:
+    """Cancelling while LOOKUP is in flight (num_lmcache_hit_tokens == 0) still
+    releases lookup read locks across the submitted range."""
+    scheduler, _worker, sched_adapter, _ctx = _make_scheduler_and_worker(mp_mods)
+    request = _make_request(mp_mods, "req-inflight-lookup", num_tokens=1024)
+
+    if via == "eager_prefetch":
+        scheduler._eager_prefetch = True
+        request.resumable = False
+        scheduler.on_new_request(request)
+        expected_start = 0
+    else:
+        sched_adapter.check_lookup_result.return_value = None
+        assert scheduler.get_num_new_matched_tokens(request, 256) == (None, True)
+        expected_start = 256
+
+    tracker = scheduler.request_trackers["req-inflight-lookup"]
+    assert tracker.num_lmcache_hit_tokens == 0
+    assert tracker.lookup_started_at is not None
+
+    if abort_api == "cancel_unsubmitted_load":
+        assert scheduler.cancel_unsubmitted_load("req-inflight-lookup") is True
+    else:
+        request.status = mp_mods.RequestStatus.FINISHED_ABORTED
+        assert scheduler.request_finished(request, []) == (False, None)
+
+    sched_adapter.free_lookup_locks.assert_called_once()
+    kwargs = sched_adapter.free_lookup_locks.call_args.kwargs
+    assert (kwargs["start"], kwargs["end"]) == (expected_start, 1024)
+    assert kwargs["request_id"] == "req-inflight-lookup"
+    sched_adapter.end_session.assert_called_once_with("req-inflight-lookup")
+
+
+def test_scheduler_adapter_cancel_pending_lookup_drains_and_returns_bounds(
+    mp_mods: Any,
+) -> None:
+    """LMCacheMPSchedulerAdapter.cancel_pending_lookup drains in-flight RPCs
+    and distinguishes resolved hits, confirmed misses, and drain timeouts."""
+    adapter_cls = mp_mods.adapter_mod.LMCacheMPSchedulerAdapter
+    adapter = adapter_cls.__new__(adapter_cls)
+    adapter._lookups = {}
+    health_ev = MagicMock()
+    health_ev.is_set.return_value = True
+    adapter._health_events = {"grpc://localhost:5555": health_ev}
+    adapter._server_urls = ["grpc://localhost:5555"]
+    adapter._mark_lookup_timed_out = MagicMock()
+
+    # 1. In-flight lookup: drain runs and submitted (start, end) is returned.
+    inflight_lookup = MagicMock()
+    inflight_lookup.get_result.return_value = None
+    inflight_lookup.drain.return_value = None
+    inflight_lookup._key = SimpleNamespace(start=256, end=1024)
+    adapter._lookups["req-inflight"] = inflight_lookup
+    assert adapter.cancel_pending_lookup("req-inflight") == (256, 1024)
+    inflight_lookup.drain.assert_called_once_with()
+    assert "req-inflight" not in adapter._lookups
+
+    # 2. Already-resolved hit: exact hit returned without draining.
+    hit_lookup = MagicMock()
+    hit_lookup.get_result.return_value = 768
+    hit_lookup._key = SimpleNamespace(start=256, end=1024)
+    adapter._lookups["req-hit"] = hit_lookup
+    assert adapter.cancel_pending_lookup("req-hit") == (256, 768)
+    hit_lookup.drain.assert_not_called()
+
+    # 3. Confirmed 0-token miss: returns (0, 0) so caller skips FREE_LOOKUP_LOCKS.
+    miss_lookup = MagicMock()
+    miss_lookup.get_result.return_value = 0
+    miss_lookup._key = SimpleNamespace(start=0, end=1024)
+    adapter._lookups["req-miss"] = miss_lookup
+    assert adapter.cancel_pending_lookup("req-miss") == (0, 0)
+    miss_lookup.drain.assert_not_called()
+
+    # 4. Drain timeout marks server unhealthy and returns None.
+    timeout_lookup = MagicMock()
+    timeout_lookup.get_result.return_value = None
+    timeout_lookup.drain.return_value = "grpc://localhost:5555"
+    timeout_lookup._key = SimpleNamespace(start=0, end=1024)
+    adapter._lookups["req-timeout"] = timeout_lookup
+    assert adapter.cancel_pending_lookup("req-timeout") is None
+    adapter._mark_lookup_timed_out.assert_called_once_with("grpc://localhost:5555")

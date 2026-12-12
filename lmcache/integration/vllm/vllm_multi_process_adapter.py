@@ -975,6 +975,43 @@ class LMCacheMPSchedulerAdapter:
         if lookup is not None:
             lookup.close()
 
+    def cancel_pending_lookup(self, request_id: str) -> tuple[int, int] | None:
+        """Stop and drain a tracked lookup, returning the ``(start, end)``
+        token range whose server-side read locks may have been acquired.
+
+        If the lookup already resolved to a hit count, returns that exact
+        range (or ``(0, 0)`` on a confirmed miss). If the lookup is still in
+        flight, waits for its in-flight RPC so the server sees the subsequent
+        ``FREE_LOOKUP_LOCKS`` after ``LOOKUP`` and before ``END_SESSION``,
+        returning the submitted ``(start, end)`` upper bound (the server clamps
+        lock release to the actual hit length).
+
+        Args:
+            request_id: The ID of the cancelled request.
+
+        Returns:
+            ``(start, end)`` token bounds to pass to ``free_lookup_locks``, or
+            ``None`` if no lookup was tracked, the adapter is unhealthy, or
+            draining timed out.
+        """
+        lookup = self._lookups.pop(request_id, None)
+        if lookup is None:
+            return None
+
+        resolved = lookup.get_result()
+        if resolved is not None:
+            return (lookup._key.start, resolved) if resolved > 0 else (0, 0)
+
+        if not self.is_healthy:
+            lookup.close()
+            return None
+
+        url = lookup.drain()
+        if url is not None:
+            self._mark_lookup_timed_out(url)
+            return None
+        return (lookup._key.start, lookup._key.end)
+
     def reset_cache(self) -> bool:
         """Ask every backing LMCache server to best-effort clear idle cache.
 
