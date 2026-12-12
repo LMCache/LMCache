@@ -8,12 +8,14 @@ key moves. These tests pin that equivalence at each layer that hashes.
 
 # Standard
 from array import array
+import random
 import struct
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.common import token_codec
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import (
     TOKEN_STRIDE,
@@ -63,6 +65,39 @@ class TestTokenCodec:
     def test_token_too_wide_rejected(self) -> None:
         with pytest.raises(OverflowError):
             pack_token_ids([2**32])
+
+    @pytest.mark.parametrize("native_u32", [True, False])
+    def test_unpack_range_slice_bounds(
+        self, monkeypatch: pytest.MonkeyPatch, native_u32: bool
+    ) -> None:
+        monkeypatch.setattr(token_codec, "_NATIVE_U32", native_u32)
+        tokens = [0, 1, 127, 258, 65_535, 128_255, 2**24 + 7, 2**32 - 1]
+        raw = pack_token_ids(tokens)
+        bounds: tuple[tuple[int, int | None], ...] = (
+            (0, None),
+            (2, 6),
+            (-3, None),
+            (-5, -1),
+            (-100, 100),
+            (6, 2),
+            (0, 0),
+        )
+        for start, end in bounds:
+            assert unpack_token_ids(raw, start, end) == tokens[start:end]
+        assert unpack_token_ids(b"", 0, 0) == unpack_token_ids(b"", -2, 5) == []
+
+    def test_unpack_ragged_and_random_ranges(self) -> None:
+        for start, end in ((0, 0), (5, 2), (10, 20), (-2, -5)):
+            with pytest.raises(ValueError, match="not a multiple"):
+                unpack_token_ids(b"\x00\x00\x00", start, end)
+        rng = random.Random(2026)
+        for _ in range(100):
+            length = rng.randint(0, 64)
+            tokens = [rng.randint(0, 2**32 - 1) for _ in range(length)]
+            raw = pack_token_ids(tokens)
+            lo = rng.randint(-length - 5, length + 5)
+            hi = None if rng.random() < 0.2 else rng.randint(-length - 5, length + 5)
+            assert unpack_token_ids(raw, lo, hi) == tokens[lo:hi]
 
 
 class TestPackedHashingMatchesTokenList:

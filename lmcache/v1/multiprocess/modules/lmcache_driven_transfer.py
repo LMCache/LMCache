@@ -18,7 +18,7 @@ from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEven
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import num_packed_tokens, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
@@ -1709,15 +1709,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # position of each chunk's first token. Prefix-chained chunk hashes
         # imply a position without revealing it, so it is reported here. A
         # trailing partial chunk has no stored KV to bind to.
-        token_ids = unpack_token_ids(key.token_bytes)
-        effective_len = min(len(token_ids), key.end)
+        effective_len = min(num_packed_tokens(key.token_bytes), key.end)
         num_complete = effective_len - effective_len % chunk_size
         token_offsets = list(range(key.start, num_complete, chunk_size))
-        token_chunks = [
-            token_ids[offset : offset + chunk_size] for offset in token_offsets
-        ]
-        if not token_chunks:
+        if not token_offsets:
+            unpack_token_ids(key.token_bytes, 0, 0)
             return
+        base_offset = token_offsets[0] if token_offsets[0] >= 0 else 0
+        end_offset = token_offsets[-1] + chunk_size if token_offsets[0] >= 0 else None
+        token_ids = unpack_token_ids(
+            key.token_bytes,
+            start=base_offset,
+            end=end_offset,
+        )
+        token_chunks = [
+            token_ids[offset - base_offset : offset - base_offset + chunk_size]
+            for offset in token_offsets
+        ]
         if len(obj_keys) != len(token_chunks):
             logger.warning(
                 "Skipping token bindings for request %s: %d resolved keys "

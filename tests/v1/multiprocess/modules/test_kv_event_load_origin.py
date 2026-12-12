@@ -27,6 +27,7 @@ import torch
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey, KVEventRecord
+from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -47,6 +48,8 @@ from lmcache.v1.mp_observability import event_bus as event_bus_module
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer_module
+from lmcache.v1.multiprocess.modules import lookup as lookup_module
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 
@@ -314,3 +317,85 @@ def test_lookup_publishes_no_binding_when_it_cannot_lead_to_an_announcement(
 
     assert EventType.MP_LOOKUP_PREFETCH_START in published
     assert EventType.MP_TOKENS not in published
+
+
+def _spy_unpack(
+    monkeypatch: pytest.MonkeyPatch, module: object
+) -> list[tuple[int, int | None]]:
+    calls: list[tuple[int, int | None]] = []
+
+    def spy(
+        packed: bytes,
+        start: int = 0,
+        end: int | None = None,
+    ) -> list[int]:
+        calls.append((start, end))
+        return unpack_token_ids(packed, start=start, end=end)
+
+    monkeypatch.setattr(module, "unpack_token_ids", spy)
+    return calls
+
+
+def test_lookup_unpacks_only_uncovered_suffix(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LookupModule binds L2 suffix chunks without unpacking covered prefixes."""
+    tokens = _tokens(4)
+    harness.seed_l2(tokens)
+    server = harness.server()
+    hashes = _chunk_hashes(tokens)
+    calls = _spy_unpack(monkeypatch, lookup_module)
+
+    start = 2 * CHUNK
+    assert server.load(tokens, "sliced-lookup", start=start) == len(tokens)
+    assert calls == [(start, len(tokens))]
+    assert [
+        (r.block_hashes, r.parent_block_hash, r.token_ids) for r in server.records()
+    ] == [
+        ([hashes[i]], hashes[i - 1], tokens[i * CHUNK : (i + 1) * CHUNK])
+        for i in range(2, 4)
+    ]
+
+
+def test_publish_token_bindings_range_sliced_and_edge_cases(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_publish_token_bindings unpacks only target range and preserves invariants."""
+    server = harness.server(shares_l2=False)
+    transfer = object.__new__(transfer_module.LMCacheDrivenTransferModule)
+    transfer._ctx = server.ctx
+    calls = _spy_unpack(monkeypatch, transfer_module)
+    published: list[Event] = []
+    monkeypatch.setattr(harness.bus, "publish", published.append)
+
+    obj_keys = _object_keys(_tokens(4))
+    for seq, start, n_keys, expected_call, offsets in [
+        (_tokens(4), 2 * CHUNK, 2, (2 * CHUNK, 4 * CHUNK), [2 * CHUNK, 3 * CHUNK]),
+        (list(range(1, 3 * CHUNK + 6)), 3, 3, (3, 35 + CHUNK), [3, 19, 35]),
+        (_tokens(2), -CHUNK, 3, (0, None), [-CHUNK, 0, CHUNK]),
+    ]:
+        calls.clear()
+        published.clear()
+        key = IPCCacheServerKey.from_token_ids(
+            MODEL, 1, 0, seq, start=start, end=len(seq), request_id="store-case"
+        )
+        transfer._publish_token_bindings(key, obj_keys[:n_keys], CHUNK)
+        assert calls == [expected_call]
+        assert len(published) == 1
+        assert published[0].metadata["token_offsets"] == offsets
+        assert published[0].metadata["token_chunks"] == [
+            seq[o : o + CHUNK] if o >= 0 else [] for o in offsets
+        ]
+
+    # Empty range and ragged buffers still validate via unpack_token_ids(..., 0, 0).
+    calls.clear()
+    published.clear()
+    key = IPCCacheServerKey(MODEL, 1, 0, b"", start=0, end=0, request_id="store-empty")
+    transfer._publish_token_bindings(key, [], CHUNK)
+    assert calls == [(0, 0)] and published == []
+
+    calls.clear()
+    object.__setattr__(key, "token_bytes", b"\x00\x00\x00")
+    with pytest.raises(ValueError, match="not a multiple"):
+        transfer._publish_token_bindings(key, [], CHUNK)
+    assert calls == [(0, 0)]
