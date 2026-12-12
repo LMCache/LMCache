@@ -259,14 +259,14 @@ PYBIND11_MODULE(lmcache_native, m) {
            "When multiple end patterns exist after a start pattern, matches "
            "the first one (minimal range).");
 
-  py::class_<PeriodicEventNotifier>(m, "PeriodicEventNotifier")
+  py::class_<PeriodicEventNotifier, std::shared_ptr<PeriodicEventNotifier>>(
+      m, "PeriodicEventNotifier")
       .def_static("create", &PeriodicEventNotifier::create,
                   py::call_guard<py::gil_scoped_release>(),
                   py::arg("interval_ms"), py::arg("use_eventfd"),
                   "Create the singleton PeriodicEventNotifier. "
                   "Idempotent -- second call is a no-op.")
       .def_static("get", &PeriodicEventNotifier::get,
-                  py::return_value_policy::reference,
                   "Get the singleton instance, or None if not created.")
       .def_static("shutdown", &PeriodicEventNotifier::shutdown,
                   py::call_guard<py::gil_scoped_release>(),
@@ -274,7 +274,8 @@ PYBIND11_MODULE(lmcache_native, m) {
       .def("register_fd", &PeriodicEventNotifier::register_fd, py::arg("fd"),
            "Register a file descriptor for periodic signaling.")
       .def("unregister_fd", &PeriodicEventNotifier::unregister_fd,
-           py::arg("fd"), "Unregister a file descriptor.")
+           py::call_guard<py::gil_scoped_release>(), py::arg("fd"),
+           "Unregister a file descriptor.")
       .def("set_interval_ms", &PeriodicEventNotifier::set_interval_ms,
            py::arg("interval_ms"),
            "Change the notification interval in milliseconds.");
