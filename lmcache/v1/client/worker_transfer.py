@@ -9,6 +9,7 @@ from math import lcm
 from typing import Any, Callable, Protocol, cast
 import os
 import threading
+import time
 
 # Third Party
 import torch
@@ -670,13 +671,15 @@ class LMCacheDrivenTransferContext(TransferContext):
         Raises:
             RuntimeError: If :meth:`register` has not completed.
         """
-        if self._device is None or self._event_backend is None:
+        device = self._device
+        event_backend = self._event_backend
+        if self._is_closed() or device is None or event_backend is None:
             raise RuntimeError(
                 "LMCache-driven transfer context is not registered. "
                 "Call register() before creating transfer events."
             )
-        event = self._event_backend.create_event(self._device)
-        self._event_backend.record_event(event, torch_dev.current_stream())
+        event = event_backend.create_event(device)
+        event_backend.record_event(event, torch_dev.current_stream())
         return cast(IPCEvent, event)
 
     def unregister(self) -> MessagingFuture[Any] | None:
@@ -741,19 +744,21 @@ class LMCacheDrivenTransferContext(TransferContext):
             RuntimeError: If the context is not registered or event IPC is
                 unsupported.
         """
-        if self._device is None or self._event_backend is None:
+        device = self._device
+        event_backend = self._event_backend
+        if self._is_closed() or device is None or event_backend is None:
             raise RuntimeError(
                 "LMCache-driven transfer context is not registered. "
                 "Call register() before submit_store()."
             )
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
-        event_ipc_handle = self._event_backend.export_event(event, self._device)
+        event_ipc_handle = event_backend.export_event(event, device)
         future = self._req_client.store(
             key, self._instance_id, block_ids, event_ipc_handle
         ).to_device_future(
-            device=self._device,
-            event_backend=self._event_backend,
+            device=device,
+            event_backend=event_backend,
         )
         with self._inflight_lock:
             self._inflight_stores = [
@@ -771,17 +776,19 @@ class LMCacheDrivenTransferContext(TransferContext):
         event: IPCEvent,
         _blocks_in_chunk: int,
     ) -> MessagingFuture:
-        if self._device is None or self._event_backend is None:
+        device = self._device
+        event_backend = self._event_backend
+        if self._is_closed() or device is None or event_backend is None:
             raise RuntimeError(
                 "LMCache-driven transfer context is not registered. "
                 "Call register() before submit_q_store()."
             )
-        event_ipc_handle = self._event_backend.export_event(event, self._device)
+        event_ipc_handle = event_backend.export_event(event, device)
         return self._req_client.store_q(
             key, self._instance_id, block_ids, event_ipc_handle
         ).to_device_future(
-            device=self._device,
-            event_backend=self._event_backend,
+            device=device,
+            event_backend=event_backend,
         )
 
     def submit_retrieve(
@@ -813,14 +820,16 @@ class LMCacheDrivenTransferContext(TransferContext):
             RuntimeError: If the context is not registered or event IPC is
                 unsupported.
         """
-        if self._device is None or self._event_backend is None:
+        device = self._device
+        event_backend = self._event_backend
+        if self._is_closed() or device is None or event_backend is None:
             raise RuntimeError(
                 "LMCache-driven transfer context is not registered. "
                 "Call register() before submit_retrieve()."
             )
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
-        event_ipc_handle = self._event_backend.export_event(event, self._device)
+        event_ipc_handle = event_backend.export_event(event, device)
         return self._req_client.retrieve(
             key,
             self._instance_id,
@@ -828,8 +837,8 @@ class LMCacheDrivenTransferContext(TransferContext):
             event_ipc_handle,
             skip_first_n_tokens,
         ).to_device_future(
-            device=self._device,
-            event_backend=self._event_backend,
+            device=device,
+            event_backend=event_backend,
         )
 
     def close(self) -> None:
@@ -838,7 +847,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         self._device = None
         self._event_backend = None
 
-    def flush_inflight_stores(self) -> None:
+    def flush_inflight_stores(self, timeout: float | None = None) -> None:
         """Block until the server has finished reading the engine KV blocks.
 
         In this mode the server copies the blocks on its own stream after the
@@ -848,22 +857,50 @@ class LMCacheDrivenTransferContext(TransferContext):
         whose forward pass would overwrite blocks the server is still reading
         and commit the wrong KV under the preempted request's keys.
 
-        A timeout is logged rather than raised, so a slow server degrades to a
-        possibly stale store instead of a crashed engine.
+        Wait time is bounded by ``timeout`` (clamped to ``mq_timeout``) or
+        ``min(mq_timeout, 30.0)`` seconds across all pending futures. Any
+        futures still unsettled on timeout are retained in ``_inflight_stores``
+        so subsequent flushes do not lose track of active device transfers.
         """
+        if self._is_closed():
+            return
         with self._inflight_lock:
             pending = [f for f in self._inflight_stores if not self._store_settled(f)]
             self._inflight_stores = []
-        for future in pending:
+        if not pending:
+            return
+        if timeout is not None:
+            budget = min(float(self._mq_timeout), max(float(timeout), 0.0))
+        else:
+            budget = min(float(self._mq_timeout), 30.0)
+        deadline = time.monotonic() + budget
+        unsettled: list[MessagingFuture] = []
+        for idx, future in enumerate(pending):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "In-flight stores did not finish within %.1fs flush budget "
+                    "(%d remaining); retaining unsettled futures",
+                    budget,
+                    len(pending) - idx,
+                )
+                unsettled.extend(pending[idx:])
+                break
             try:
-                if not future.wait(timeout=self._mq_timeout):
+                if not future.wait(timeout=remaining):
                     logger.warning(
                         "A store did not finish within %.1fs; its KV blocks may "
                         "be overwritten while the server is still reading them",
-                        self._mq_timeout,
+                        budget,
                     )
+                    unsettled.append(future)
             except Exception:
                 logger.exception("Failed waiting for an in-flight store")
+        if unsettled:
+            with self._inflight_lock:
+                still_pending = [f for f in unsettled if not self._store_settled(f)]
+                if still_pending:
+                    self._inflight_stores = still_pending + self._inflight_stores
 
 
 class EngineDrivenTransferContext(TransferContext):

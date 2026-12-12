@@ -13,6 +13,7 @@ import time
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
+from lmcache.v1.transport.errors import MPRequestError, MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -20,6 +21,24 @@ logger = init_logger(__name__)
 
 _QueryPrefetchStatusFuture = MessagingFuture[int | None]
 _RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
+_MAX_CONSECUTIVE_RPC_ERRORS = 2
+_FATAL_RPC_CODES = frozenset(
+    {
+        "DEADLINE_EXCEEDED",
+        "UNAVAILABLE",
+        "CANCELLED",
+        "INVALID_ARGUMENT",
+        "UNIMPLEMENTED",
+    }
+)
+
+
+def _is_fatal_lookup_error(exc: BaseException) -> bool:
+    if isinstance(exc, (MPServerUnavailableError, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, MPRequestError) and exc.code in _FATAL_RPC_CODES:
+        return True
+    return False
 
 
 class _Phase(enum.Enum):
@@ -65,6 +84,12 @@ class _Server:
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
+    consecutive_errors: int = 0
+    """Consecutive RPC failures observed for this server."""
+
+    timeout_reported: bool = False
+    """Whether a timeout/fatal failure has already been reported."""
+
 
 class LookupState:
     """One request's lookup on every LMCache server, from LOOKUP to the
@@ -88,9 +113,9 @@ class LookupState:
           callback only if a scheduler check ran since it was sent; otherwise
           the next check re-sends it. So each server gets **at most one** new
           QUERY_PREFETCH_STATUS per scheduler check.
-        - An RPC's deadline counts from when it is sent, so time spent waiting
-          for a scheduler check to re-send a query never counts against the
-          server.
+        - The entire lookup chain shares a single overall deadline anchored at
+          ``submit()``, and fails fast on fatal RPC errors or consecutive RPC
+          failures so a failing or stalled server cannot livelock retries.
         - Once the result is final (all servers resolved, a deadline passed,
           or ``close``), no further RPC is sent.
         - RPC operations are thread-safe because they may happen in different
@@ -123,6 +148,7 @@ class LookupState:
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
         self._blocking_lookup = blocking_lookup
+        self._overall_deadline = time.monotonic() + self._timeout
 
         # Progress of every server, keyed by URL.
         self._servers = {url: _Server(client) for url, client in clients.items()}
@@ -135,13 +161,13 @@ class LookupState:
 
     def submit(self) -> None:
         """Send LOOKUP to every server."""
-        deadline = time.monotonic() + self._timeout
+        self._overall_deadline = time.monotonic() + self._timeout
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
                 future = server.client.lookup(self._key, self._tp_size)
                 server.future = future
-                server.deadline = deadline
+                server.deadline = self._overall_deadline
                 sent_lookups.append((url, future))
 
         for url, future in sent_lookups:
@@ -239,7 +265,7 @@ class LookupState:
         """
         with self._lock:
             if self._result is not None:
-                return []
+                return self._consume_unreported_timeouts()
 
             for server in self._servers.values():
                 if server.phase is _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT:
@@ -248,11 +274,17 @@ class LookupState:
             sent_queries = self._handle_completed_rpcs()
 
             for url, server in self._servers.items():
+                if self._result is not None:
+                    break
                 if server.phase is _Phase.NEEDS_REQUERY:
-                    sent_queries.append(self._send_query_prefetch_status(url, server))
+                    sent = self._send_query_prefetch_status(url, server)
+                    if sent is not None:
+                        sent_queries.append(sent)
+                    else:
+                        self._result = 0
 
             queries_to_wait: list[tuple[_RpcFuture, float]] = []
-            if self._blocking_lookup:
+            if self._blocking_lookup and self._result is None:
                 queries_to_wait = [
                     (server.future, server.deadline)
                     for server in self._servers.values()
@@ -267,7 +299,7 @@ class LookupState:
 
         with self._lock:
             if self._result is not None:
-                return []
+                return self._consume_unreported_timeouts()
 
             sent_queries = self._handle_completed_rpcs()
 
@@ -277,9 +309,10 @@ class LookupState:
                 self._servers[url].future = None
             if expired_urls:
                 self._result = 0
+            reported_urls = self._consume_unreported_timeouts()
 
         self._add_query_prefetch_status_callbacks(sent_queries)
-        return expired_urls
+        return reported_urls
 
     def get_result(self) -> int | None:
         """Return the matched token count.
@@ -315,14 +348,30 @@ class LookupState:
     ) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Send QUERY_PREFETCH_STATUS after the LOOKUP; caller holds the lock."""
         if future.exception_ is not None:
+            server.consecutive_errors += 1
             logger.warning(
-                "LOOKUP for request %s to %s failed: %s; querying its status anyway",
+                "LOOKUP for request %s to %s failed: %s",
                 self._key.request_id,
                 url,
                 future.exception_,
             )
+            if (
+                _is_fatal_lookup_error(future.exception_)
+                or server.consecutive_errors >= _MAX_CONSECUTIVE_RPC_ERRORS
+                or time.monotonic() >= self._overall_deadline
+            ):
+                server.phase = _Phase.TIMED_OUT
+                server.future = None
+                self._result = 0
+                return []
+        else:
+            server.consecutive_errors = 0
 
-        return [self._send_query_prefetch_status(url, server)]
+        sent = self._send_query_prefetch_status(url, server)
+        if sent is None:
+            self._result = 0
+            return []
+        return [sent]
 
     def _handle_query_prefetch_status_reply(
         self, url: str, server: _Server, future: _RpcFuture
@@ -330,13 +379,24 @@ class LookupState:
         """Resolve the server or re-query it after a QUERY_PREFETCH_STATUS
         reply; caller holds the lock."""
         if future.exception_ is not None:
+            server.consecutive_errors += 1
             logger.warning(
-                "QUERY_PREFETCH_STATUS for request %s to %s failed: %s; re-querying",
+                "QUERY_PREFETCH_STATUS for request %s to %s failed: %s",
                 self._key.request_id,
                 url,
                 future.exception_,
             )
+            if (
+                _is_fatal_lookup_error(future.exception_)
+                or server.consecutive_errors >= _MAX_CONSECUTIVE_RPC_ERRORS
+                or time.monotonic() >= self._overall_deadline
+            ):
+                server.phase = _Phase.TIMED_OUT
+                server.future = None
+                self._result = 0
+                return []
         else:
+            server.consecutive_errors = 0
             reply = future.result(timeout=0)
             if reply is not None:
                 server.phase = _Phase.RESOLVED
@@ -345,8 +405,18 @@ class LookupState:
                 self._maybe_resolve_lookup_result()
                 return []
 
+        if time.monotonic() >= self._overall_deadline:
+            server.phase = _Phase.TIMED_OUT
+            server.future = None
+            self._result = 0
+            return []
+
         if server.scheduler_checked:
-            return [self._send_query_prefetch_status(url, server)]
+            sent = self._send_query_prefetch_status(url, server)
+            if sent is None:
+                self._result = 0
+                return []
+            return [sent]
 
         server.phase = _Phase.NEEDS_REQUERY
         server.future = None
@@ -354,12 +424,16 @@ class LookupState:
 
     def _send_query_prefetch_status(
         self, url: str, server: _Server
-    ) -> tuple[str, _QueryPrefetchStatusFuture]:
+    ) -> tuple[str, _QueryPrefetchStatusFuture] | None:
         """Send QUERY_PREFETCH_STATUS to one server; caller holds the lock."""
+        if self._overall_deadline - time.monotonic() <= 0:
+            server.phase = _Phase.TIMED_OUT
+            server.future = None
+            return None
         future = server.client.query_prefetch_status(self._key.request_id)
         server.phase = _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT
         server.future = future
-        server.deadline = time.monotonic() + self._timeout
+        server.deadline = self._overall_deadline
         server.scheduler_checked = False
         return url, future
 
@@ -400,15 +474,29 @@ class LookupState:
 
         self._result = common_tokens
 
+    def _consume_unreported_timeouts(self) -> list[str]:
+        """Return servers in TIMED_OUT phase not yet reported; caller holds lock."""
+        failed: list[str] = []
+        for url, server in self._servers.items():
+            if server.phase is _Phase.TIMED_OUT and not server.timeout_reported:
+                server.timeout_reported = True
+                failed.append(url)
+        return failed
+
     def _get_expired_servers(self, now: float) -> list[str]:
-        """Return the servers whose LOOKUP or QUERY_PREFETCH_STATUS is still
-        unanswered at its deadline; caller holds the lock."""
+        """Return servers whose lookup passed its deadline; caller holds the lock."""
         return [
             url
             for url, server in self._servers.items()
-            if server.future is not None
-            and not server.future.query()
-            and now >= server.deadline
+            if server.phase not in (_Phase.RESOLVED, _Phase.TIMED_OUT)
+            and (
+                now >= self._overall_deadline
+                or (
+                    server.future is not None
+                    and not server.future.query()
+                    and now >= server.deadline
+                )
+            )
         ]
 
     def _add_query_prefetch_status_callbacks(

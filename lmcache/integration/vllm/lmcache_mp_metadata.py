@@ -138,6 +138,11 @@ class LMCacheMPRequestTracker:
     # Lock ranges left by abandoned lookups, released with the next FREE.
     pending_free_ranges: list[tuple[int, int]] = field(default_factory=list)
 
+    # Request's num_preemptions when this tracker was created, used to
+    # distinguish a genuine new preemption from a failed-retrieve demotion
+    # back to PREEMPTED status.
+    last_preemption_count: int = 0
+
     mm_adjusted_prompt_ids: list[int] = field(default_factory=list)
 
     # Packed prefix of the logical token sequence, grown in place. A request
@@ -178,6 +183,7 @@ class LMCacheMPRequestTracker:
         self.apc_covered_tokens = 0
         self.need_full_lookup = False
         self.pending_free_ranges = []
+        self.last_preemption_count = int(getattr(request, "num_preemptions", 0) or 0)
         self.state = LMCacheMPRequestState.PREFETCHING
         self.packed_tokens = bytearray()
         self.mm_adjusted_prompt_ids = []

@@ -438,7 +438,7 @@ def test_status_deadline_does_not_restart_on_poll(
     assert client.queries == ["r"]
 
 
-def test_long_wait_for_a_check_keeps_a_responsive_server_healthy(
+def test_wait_within_overall_deadline_resolves_and_exceeding_times_out(
     make_adapter: AdapterFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = [10.0]
@@ -448,15 +448,23 @@ def test_long_wait_for_a_check_keeps_a_responsive_server_healthy(
     client.replies = deque([ready(None), requery])
     submit(adapter, [client])
 
-    # The scheduler does not check the waiting request for longer than the
-    # timeout; the server already answered the first query.
-    now[0] = 70.0
+    # Waiting within the overall deadline re-queries and keeps the server healthy.
+    now[0] = 13.0
     assert adapter.check_lookup_result("r") is None
     assert adapter.is_healthy
     assert client.queries == ["r", "r"]
 
     requery.set_result(2 * 64)
     assert adapter.check_lookup_result("r") == 128
+
+    # Exceeding the overall deadline while waiting to re-query expires cleanly.
+    adapter.cleanup_lookup_result("r")
+    client.ack = CheckedFuture()
+    client.replies = deque([ready(None)])
+    submit(adapter, [client])
+    now[0] = 20.0
+    assert adapter.check_lookup_result("r") == 0
+    assert not adapter.is_healthy
 
 
 def test_status_exception_is_requeried_without_raising(
