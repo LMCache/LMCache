@@ -71,7 +71,7 @@ class MemoryFormat(Enum):
         return 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MemoryObjMetadata:
     # TODO(chunxiaozheng): use shapes and dtypes to replace shape and dtype
     # The 'logical' shape of the tensor
@@ -152,6 +152,8 @@ class MemoryObj(metaclass=abc.ABCMeta):
     """
     MemoryObj interface.
     """
+
+    __slots__ = ("meta", "_l1_manager_id")
 
     # subclasses should expose raw_data differently
     raw_data: Any

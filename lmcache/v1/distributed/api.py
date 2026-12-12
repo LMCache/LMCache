@@ -329,8 +329,20 @@ class CapacitySnapshot:
     modules: tuple["ModuleMemoryCapacity", ...]
 
 
-@dataclass(frozen=True, init=False)
-class ObjectKey:
+class _ObjectKeyHashCache:
+    """Slot-only holder for ``ObjectKey``'s lazily cached hash.
+
+    Keeping this slot on a private non-dataclass base omits it from
+    ``dataclasses.fields``, ``repr``, equality, and ``msgspec`` encoding
+    while avoiding a per-instance ``__dict__`` on ``ObjectKey``.
+    """
+
+    __slots__ = (_OBJECT_KEY_HASH_ATTR,)
+    _hash_value: int | None
+
+
+@dataclass(frozen=True, init=False, slots=True)
+class ObjectKey(_ObjectKeyHashCache):
     """
     The unique identifier for an object in the distributed storage manager
     """
@@ -424,6 +436,7 @@ class ObjectKey:
             "extra_attributes",
             dict(extra_attributes) if extra_attributes is not None else {},
         )
+        object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, None)
 
     def __hash__(self) -> int:
         """Hash the identity, computing it at most once per object.
@@ -432,31 +445,37 @@ class ObjectKey:
             The hash of ``identity``; ``extra_attributes`` never contributes.
 
         Note:
-            The value is kept as a non-field instance attribute, so it stays
-            out of ``repr``, equality, ``dataclasses.fields`` and msgspec
-            encoding. It is set lazily because msgspec decoding bypasses
-            ``__init__``.
+            The value is kept in a non-field slot, so it stays out of ``repr``,
+            equality, ``dataclasses.fields`` and msgspec encoding. It is
+            populated lazily because msgspec decoding bypasses ``__init__``.
         """
-        # A miss is the common first call, so avoid raising KeyError for it.
-        value = self.__dict__.get(_OBJECT_KEY_HASH_ATTR)
+        try:
+            value = self._hash_value
+        except AttributeError:
+            value = None
         if value is None:
             value = hash(self.identity)
-            self.__dict__[_OBJECT_KEY_HASH_ATTR] = value
+            object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, value)
         return value
 
-    def __getstate__(self) -> dict[str, object]:
+    def __getstate__(self) -> tuple[ObjectKeyIdentity, dict[str, object]]:
         """Return the pickling and copying state without the kept hash.
 
         Returns:
-            The instance attributes except the kept hash value.
+            ``(identity, extra_attributes)`` excluding the cached hash value.
 
         Note:
             ``str`` and ``bytes`` hashes differ between processes, so a kept
             hash must never travel with a pickled key.
         """
-        state = dict(self.__dict__)
-        state.pop(_OBJECT_KEY_HASH_ATTR, None)
-        return state
+        return (self.identity, self.extra_attributes)
+
+    def __setstate__(self, state: tuple[ObjectKeyIdentity, dict[str, object]]) -> None:
+        """Restore pickled or copied state with an uncached hash slot."""
+        identity, extra_attributes = state
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "extra_attributes", extra_attributes)
+        object.__setattr__(self, _OBJECT_KEY_HASH_ATTR, None)
 
     @property
     def chunk_hash(self) -> bytes:

@@ -76,7 +76,7 @@ def synchronized(lock_attr_name):
     return decorator
 
 
-@dataclass
+@dataclass(slots=True)
 class FreeBlock:
     """Metadata class used by the memory allocators"""
 
@@ -298,6 +298,15 @@ class TensorMemoryObj(MemoryObj):
     """
     Wraps a raw flat tensor with some metadata
     """
+
+    __slots__ = (
+        "raw_data",
+        "valid",
+        "lock",
+        "parent_allocator",
+        "_used_size_override",
+        "group_prefix_sum",
+    )
 
     def __init__(
         self,
@@ -577,6 +586,8 @@ class BytesBufferMemoryObj(MemoryObj):
     Wraps a raw flat tensor with some metadata
     """
 
+    __slots__ = ("raw_data", "valid")
+
     def __init__(self, raw_bytes: bytes, metadata: Optional[MemoryObjMetadata] = None):
         self.raw_data = raw_bytes
         if metadata is None:
@@ -708,6 +719,8 @@ class GDSMemoryObject(MemoryObj):
     / ``meta.phy_size``) and is otherwise a placeholder: ``tensor`` is always
     ``None`` and ``byte_array`` / ``data_ptr`` raise.
     """
+
+    __slots__ = ("valid",)
 
     def __init__(self, metadata: MemoryObjMetadata) -> None:
         super().__init__(metadata)
@@ -858,6 +871,8 @@ class BorrowedMemoryObj(MemoryObj):
     report no local bytes. ``is_valid()`` is False before binding, after
     :meth:`release`, and once the lease ended.
     """
+
+    __slots__ = ("valid", "_lock", "_lease", "_read_many", "_source")
 
     def __init__(self, metadata: MemoryObjMetadata) -> None:
         super().__init__(metadata)
