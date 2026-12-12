@@ -16,11 +16,13 @@ import torch
 # First Party
 from lmcache.cli.commands.trace._dispatch import ReplayContext, build_default_dispatcher
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -29,7 +31,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1OperationResult
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -483,6 +485,43 @@ def test_overlapping_reads_preserve_each_selected_owner(
     assert fallback.report_status()["read_locked_count"] == 1
     store.finish_read_by_owner(store.prepare_read_completion([key(1)], first.l1_owners))
     assert fallback.report_status()["read_locked_count"] == 0
+
+
+def test_later_row_failure_releases_only_this_requests_locks(
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, (manager,) = storage_factory((8192,))
+    first, second = key(1), key(2)
+    reserved = store.reserve_write([first, second], LAYOUT)
+    store.finish_write(list(reserved), l1_owners_of(reserved))
+    assert manager.reserve_read([first])[first][0] == L1Error.SUCCESS
+    other = MemoryLayoutDesc([torch.Size([512])], [torch.float16])
+    reserve = manager.reserve_read
+    seen: list[tuple[MemoryLayoutDesc | None, int]] = []
+
+    def reserve_row(
+        keys: list[ObjectKey],
+        read_locks: int,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        seen.append((layout_desc, read_locks))
+        if keys == [second]:
+            raise ValueError("incompatible layout")
+        return reserve(keys, read_locks, layout_desc=layout_desc)
+
+    monkeypatch.setattr(manager, "reserve_read", reserve_row)
+    rows = [
+        GroupedObjectKeys([first], 0, LAYOUT, num_kv_readers=2),
+        GroupedObjectKeys([second], 1, other),
+    ]
+    with pytest.raises(ValueError, match="incompatible layout"):
+        store.submit_prefetch_task(PrefetchTaskSpec(rows))
+    assert manager.unsafe_read([first])[first][0] == L1Error.SUCCESS
+    manager.finish_read([first])
+    assert manager.is_key_evictable(first)
+    assert seen == [(LAYOUT, 2), (other, 1)]
 
 
 def test_failed_peer_lookup_releases_earlier_locks(

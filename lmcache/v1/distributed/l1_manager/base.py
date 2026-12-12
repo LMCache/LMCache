@@ -326,6 +326,8 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve read access for the given keys.
 
@@ -336,6 +338,8 @@ class BaseL1Manager(L1ManagerInterface):
                 one per worker that consumes a read lock
                 for the same key (e.g. MLA models with
                 TP > 1).
+            layout_desc: Expected layout when importing a peer view. Local
+                objects retain their layout from write reservation.
 
         Returns:
             A dictionary mapping each object key to a tuple
@@ -365,7 +369,14 @@ class BaseL1Manager(L1ManagerInterface):
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
-        self._report_read_reserved(successful_keys)
+        try:
+            self._report_read_reserved(successful_keys)
+        except BaseException:
+            # The caller cannot release a row it never received.
+            for key in successful_keys:
+                for _ in range(total):
+                    self._objects[key].read_lock.unlock()
+            raise
         return ret
 
     @l1_mgr_synchronized

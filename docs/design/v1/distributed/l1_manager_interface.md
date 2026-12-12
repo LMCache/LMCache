@@ -54,6 +54,21 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
 
+## Reserving rows
+
+Grouped prefetch calls `reserve_read(row.keys, row.num_kv_readers,
+layout_desc=row.layout_desc)` for every eligible manager. Existing callers
+may omit the keyword. A key identifies a prefix, but two peers can represent
+that prefix with different tensor shapes or dtypes. A manager importing a
+view checks the expected layout before acquiring visibility. Managers using
+their own resident objects already know the layout from the write.
+
+A reservation that raises, including during listener notification, releases
+only the locks it acquired. The controller records each completed row in its
+manager's bitmap immediately. If a later row fails, the controller releases
+those earlier hits with their original reader counts. A reservation held by
+another request survives both kinds of rollback.
+
 ## Addressing a particular L1
 
 Callers never hold a "the L1" reference. `StorageManager.l1_managers()`
