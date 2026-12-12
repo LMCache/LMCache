@@ -32,6 +32,19 @@ impl ObjectKeyBatch {
         context: Arc<ObjectKeyContext>,
     ) -> Option<Self> {
         let len = chunk_hashes.len().checked_mul(kv_ranks.len())?;
+        if len == 0 {
+            return Some(Self {
+                data: Arc::new(ObjectKeyBatchData {
+                    hashes: Vec::new(),
+                    hash_offsets: Vec::new(),
+                    kv_ranks: Vec::new(),
+                    context,
+                }),
+                start: 0,
+                step: 1,
+                len: 0,
+            });
+        }
         let len = isize::try_from(len).ok()?;
         let mut hashes = Vec::new();
         let mut hash_offsets = Vec::with_capacity(chunk_hashes.len() + 1);
