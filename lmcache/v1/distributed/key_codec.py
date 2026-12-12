@@ -5,6 +5,7 @@
 from collections.abc import Callable, Mapping
 import base64
 import hashlib
+import re
 import urllib.parse
 
 # Third Party
@@ -152,13 +153,46 @@ def decode_storage_key(
     )
 
 
+def _decode_fs_model(model: str) -> str:
+    return model.replace("-SEP-", "/")
+
+
 def decode_fs_filename(filename: str) -> ObjectKey:
     """Recover a Python/native FS key; reject invalid suffixes and fields."""
     if not filename.endswith(".data"):
         raise ValueError("invalid ObjectKey filename extension")
-    return decode_storage_key(
-        filename[:-5], model_decoder=lambda model: model.replace("-SEP-", "/")
+    return decode_storage_key(filename[:-5], model_decoder=_decode_fs_model)
+
+
+#: Suffix of the sidecar that records the key of a digest-named FS object.
+FS_SIDECAR_SUFFIX = ".key"
+
+#: A long FS name replaced by its digest: ``l-<sha256>.data``.
+_DIGEST_FS_NAME_RE = re.compile(r"l-[0-9a-f]{64}\.data")
+
+
+def is_digest_fs_name(filename: str) -> bool:
+    """Return whether *filename* is a digest name that carries no key."""
+    return _DIGEST_FS_NAME_RE.fullmatch(filename) is not None
+
+
+def encode_key_sidecar(key: ObjectKey) -> str:
+    """Return the reversible storage name kept next to a digest-named object."""
+    return format_storage_key(
+        key,
+        "{model}@{rank}@{group}@{hash}{suffix}",
+        model_separator="-SEP-",
+        rank_format="#010x",
     )
+
+
+def decode_key_sidecar(payload: str) -> ObjectKey:
+    """Recover a key from a sidecar payload.
+
+    Raises:
+        ValueError: The payload is not a valid storage name.
+    """
+    return decode_storage_key(payload, model_decoder=_decode_fs_model)
 
 
 def try_decode_fs_filename(filename: str) -> ObjectKey | None:
