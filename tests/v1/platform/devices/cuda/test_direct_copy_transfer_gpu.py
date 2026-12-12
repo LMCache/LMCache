@@ -525,22 +525,28 @@ def test_direct_rejects_out_of_range_block_and_short_object() -> None:
     device = torch.device("cuda:0")
     g = _GEOMETRIES["mla"]
     paged = [_paged_tensors(g, device)]
-    host = torch.zeros(_object_bytes(g, _CHUNK_TOKENS), dtype=torch.uint8).pin_memory()
+    before = [t.clone() for t in paged[0]]
+    host = torch.full(
+        (_object_bytes(g, _CHUNK_TOKENS),), 0x5A, dtype=torch.uint8
+    ).pin_memory()
 
-    bad_ids = [0, 1, 2, _NB]  # last id is one past the pool
-    spec = cuda_ops.DirectCopyGroupSpec(
-        [t.data_ptr() for t in paged[0]],
-        _shape_desc(g),
-        g.fmt,
-        _CHUNK_TOKENS,
-        0,
-        bad_ids,
-    )
-    obj = cuda_ops.DirectCopyObject(host.data_ptr(), 0, host.nbytes, 0, [0])
-    with pytest.raises(RuntimeError, match="block id"):
-        cuda_ops.execute_direct_copy_transfer(
-            H2D, device, _PIN_ALIGNMENT, [spec], [obj]
+    for bad_tail in (_NB, -1):
+        spec = cuda_ops.DirectCopyGroupSpec(
+            [t.data_ptr() for t in paged[0]],
+            _shape_desc(g),
+            g.fmt,
+            _CHUNK_TOKENS,
+            0,
+            [0, 1, 2, bad_tail],
         )
+        obj = cuda_ops.DirectCopyObject(host.data_ptr(), 0, host.nbytes, 0, [0])
+        with pytest.raises(RuntimeError, match="block id"):
+            cuda_ops.execute_direct_copy_transfer(
+                H2D, device, _PIN_ALIGNMENT, [spec], [obj]
+            )
+    torch_dev.synchronize(device)
+    for orig, cur in zip(before, paged[0], strict=True):
+        assert _bitwise_equal(orig, cur)
 
     spec_ok = cuda_ops.DirectCopyGroupSpec(
         [t.data_ptr() for t in paged[0]],
@@ -588,3 +594,102 @@ def test_format_eligibility_table(nh: int) -> None:
     for fmt in Fmt.__members__.values():
         supported = cuda_ops.direct_copy_format_supported(fmt, _probe(nh))
         assert supported == (fmt in eligible), fmt
+
+
+def _run_direct_vs_kernel(
+    groups: list[_Geometry],
+    paged_kernel: list[list[torch.Tensor]],
+    paged_direct: list[list[torch.Tensor]],
+    host_kernel: list[torch.Tensor],
+    block_ids: list[list[int]],
+    direction,
+    device: torch.device,
+) -> int:
+    host_direct = (
+        [t.clone().pin_memory() for t in host_kernel]
+        if direction == H2D
+        else _pinned_objects(groups, fill=False)
+    )
+    _kernel_reference(groups, paged_kernel, host_kernel, block_ids, direction, device)
+    num_copies = _direct(
+        groups, paged_direct, host_direct, block_ids, direction, device, 1 << 30
+    )
+    if direction == H2D:
+        for a, b in zip(
+            _flat_paged(paged_kernel), _flat_paged(paged_direct), strict=True
+        ):
+            assert _bitwise_equal(a, b)
+    else:
+        for a, b in zip(host_kernel, host_direct, strict=True):
+            assert _bitwise_equal(a, b)
+    return num_copies
+
+
+@pytest.mark.parametrize(
+    ("name", "should_coalesce"),
+    [
+        ("vllm_nhd", True),
+        ("mla", True),
+        ("cs_nhd", True),
+        ("sglang_component", True),
+        ("mla_padded", False),
+        ("flashinfer", False),
+    ],
+)
+@pytest.mark.parametrize("direction", [H2D, D2H], ids=["retrieve", "store"])
+def test_direct_coalesces_contiguous_blocks_and_preserves_padded_stride(
+    name: str, should_coalesce: bool, direction
+) -> None:
+    """Sequential physical block ids coalesce on tight 1-D layouts (fewer ops),
+    never coalesce on padded/interleaved strides, and remain bit-exact."""
+    device = torch.device("cuda:0")
+    g = _GEOMETRIES[name]
+    blocks_per_chunk = _CHUNK_TOKENS // g.bs
+    block_ids = [list(range(_NUM_CHUNKS * blocks_per_chunk))]
+    if g.block_stride_elems:
+        raw_k = [
+            _rand([_NB, g.block_stride_elems], g.dtype, device) for _ in range(g.nl)
+        ]
+        raw_d = [t.clone() for t in raw_k]
+        paged_k = [[t[:, : g.tight_block_elems].view(_NB, g.bs, g.hs) for t in raw_k]]
+        paged_d = [[t[:, : g.tight_block_elems].view(_NB, g.bs, g.hs) for t in raw_d]]
+    else:
+        raw_k = raw_d = []
+        paged_k = [_paged_tensors(g, device)]
+        paged_d = _clone_paged(paged_k)
+    host_k = _pinned_objects([g], fill=(direction == H2D))
+    num_copies = _run_direct_vs_kernel(
+        [g], paged_k, paged_d, host_k, block_ids, direction, device
+    )
+    uncoalesced = (
+        g.kv_size * g.nl * (_NUM_CHUNKS * blocks_per_chunk - _SKIP_BLOCKS_FIRST_CHUNK)
+    )
+    coalesced = g.kv_size * g.nl * _NUM_CHUNKS
+    assert num_copies == (coalesced if should_coalesce else uncoalesced)
+    if direction == H2D:
+        for a, b in zip(raw_k, raw_d, strict=True):
+            assert _bitwise_equal(a, b)
+
+
+@pytest.mark.parametrize("direction", [H2D, D2H], ids=["retrieve", "store"])
+def test_direct_duplicate_block_ids_not_coalesced(direction) -> None:
+    """Duplicate block ids (e.g. [2, 2, 3, 4]) are never coalesced together."""
+    device = torch.device("cuda:0")
+    g = _GEOMETRIES["mla"]
+    # Chunk 0: 3 runs; chunk 1 ([2, 2, 3, 4]): 2 runs; chunk 2 ([20..23]): 1 run.
+    block_ids = [[10, 12, 14, 16, 2, 2, 3, 4, 20, 21, 22, 23]]
+    paged_k = [_paged_tensors(g, device)]
+    paged_d = _clone_paged(paged_k)
+    host_k = _pinned_objects([g], fill=(direction == H2D))
+    if direction == H2D:
+        blk_bytes = g.tight_block_elems * g.dtype.itemsize
+        layer_bytes = (_CHUNK_TOKENS // g.bs) * blk_bytes
+        for layer in range(g.nl):
+            base = layer * layer_bytes
+            host_k[1][base + blk_bytes : base + 2 * blk_bytes].copy_(
+                host_k[1][base : base + blk_bytes]
+            )
+    num_copies = _run_direct_vs_kernel(
+        [g], paged_k, paged_d, host_k, block_ids, direction, device
+    )
+    assert num_copies == (3 + 2 + 1) * g.nl

@@ -56,10 +56,12 @@ void execute_object_group_transfer(
 // contiguous run identical to LMCache's [bs, nh*hs] rows: each (kv, block)
 // of an object is copied straight between the pinned host object and the
 // paged buffer -- as one 2-D copy over all layers when the layers sit at a
-// constant pitch, else one entry per layer -- so no staging buffer and no SM
-// kernel are involved. At most one cudaMemcpyBatchAsync and one
-// cudaMemcpy3DBatchAsync are issued per object, in stream order. Requires
-// CUDA runtime and driver >= 12.8, or HIP >= 7.15 (1-D entries only).
+// constant pitch, else one entry per layer (coalescing consecutive physical
+// block ids into one contiguous run when blocks are tightly packed) -- so no
+// staging buffer and no SM kernel are involved. At most one
+// cudaMemcpyBatchAsync and one cudaMemcpy3DBatchAsync are issued per object,
+// in stream order. Requires CUDA runtime and driver >= 12.8, or HIP >= 7.15
+// (1-D entries only).
 // ---------------------------------------------------------------------------
 
 /**
@@ -92,8 +94,10 @@ bool direct_copy_format_supported(EngineKVFormat engine_kv_format,
  * side), that is one 2-D copy per (kv plane, block): width = tight block
  * bytes, height = layers, device pitch = layer spacing, host pitch = one
  * layer's region of the object. Otherwise each (kv plane, layer, block) is a
- * 1-D (host, device, tight block bytes) entry. Copies are split at
- * `host_buffer_alignment` boundaries of the allocator's virtual offset (a
+ * 1-D (host, device, tight block bytes) entry; when device blocks are tightly
+ * packed (block_stride == block_bytes), consecutive physical block ids within
+ * a (kv plane, layer) are coalesced into a single 1-D entry. Copies are split
+ * at `host_buffer_alignment` boundaries of the allocator's virtual offset (a
  * copy may not span two cudaHostRegister regions). Per object, 1-D entries
  * go to one cudaMemcpyBatchAsync and 2-D copies to one
  * cudaMemcpy3DBatchAsync, both on the current stream of `device`.
@@ -105,8 +109,8 @@ bool direct_copy_format_supported(EngineKVFormat engine_kv_format,
  * @param group_specs           Per-kernel-group invariants
  * @param objects               Memory objects to copy, in stream order
  *
- * @return Number of copy operations submitted (1-D entries plus 2-D copies,
- *         after pin-boundary splits).
+ * @return Number of copy operations submitted (1-D entries after coalescing
+ *         plus 2-D copies, after pin-boundary splits).
  * @throws c10::Error if batch_memcpy_supported() is false, a format is not
  *         eligible, a block id or host range is out of bounds, or the CUDA
  *         call fails.

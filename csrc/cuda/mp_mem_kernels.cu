@@ -418,7 +418,8 @@ void append_2d_split(std::vector<cudaMemcpy3DBatchOp>& ops, uintptr_t host,
                      uintptr_t dev, size_t width, size_t height,
                      size_t host_pitch, size_t dev_pitch,
                      size_t host_virtual_offset, size_t host_buffer_alignment,
-                     bool is_h2d) {
+                     unsigned align_shift, bool is_h2d) {
+  if (height == 0 || width == 0) return;
   auto emit = [&](uintptr_t h, uintptr_t d, size_t w, size_t rows) {
     cudaMemcpy3DBatchOp op{};
     cudaMemcpy3DOperand host_op{};
@@ -437,11 +438,21 @@ void append_2d_split(std::vector<cudaMemcpy3DBatchOp>& ops, uintptr_t host,
     op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     ops.push_back(op);
   };
+  // O(1) fast path: since row virtual offsets increase monotonically, every
+  // byte across all rows lies in one cudaHostRegister pin chunk iff the first
+  // byte of row 0 and the last byte of row (height - 1) share the same chunk.
+  const size_t last_v =
+      host_virtual_offset + (height - 1) * host_pitch + width - 1;
+  if ((host_virtual_offset >> align_shift) == (last_v >> align_shift)) {
+    emit(host, dev, width, height);
+    return;
+  }
+  const size_t align_mask = host_buffer_alignment - 1;
   // Consecutive rows inside one pin chunk accumulate into a pending 2-D op:
   // `run_start` is the first row of the pending op, `run_rows` is how many
   // rows it has (0 = nothing pending), and `run_chunk` is the index of the
-  // cudaHostRegister chunk (virtual offset / host_buffer_alignment) that all
-  // of its rows lie in. flush() emits the pending op.
+  // cudaHostRegister chunk (virtual offset >> align_shift) that all of its
+  // rows lie in. flush() emits the pending op.
   size_t run_start = 0;
   size_t run_rows = 0;
   size_t run_chunk = 0;
@@ -455,14 +466,14 @@ void append_2d_split(std::vector<cudaMemcpy3DBatchOp>& ops, uintptr_t host,
   for (size_t r = 0; r < height; ++r) {
     // Pin chunks holding the first and the last byte of row r.
     const size_t v = host_virtual_offset + r * host_pitch;
-    const size_t first_chunk = v / host_buffer_alignment;
-    const size_t last_chunk = (v + width - 1) / host_buffer_alignment;
+    const size_t first_chunk = v >> align_shift;
+    const size_t last_chunk = (v + width - 1) >> align_shift;
     if (first_chunk != last_chunk) {
       flush();
       size_t off = 0;
       while (off < width) {
         const size_t boundary =
-            ((v + off) / host_buffer_alignment + 1) * host_buffer_alignment;
+            ((v + off) & ~align_mask) + host_buffer_alignment;
         const size_t end = std::min(width, boundary - v);
         emit(host + r * host_pitch + off, dev + r * dev_pitch + off, end - off,
              1);
@@ -559,6 +570,10 @@ size_t execute_direct_copy_transfer(
   size_t num_ops = 0;
 #if LMC_HAS_BATCH_MEMCPY
   const bool is_h2d = (direction == TransferDirection::H2D);
+  #if LMC_HAS_2D_BATCH_MEMCPY
+  const unsigned align_shift = static_cast<unsigned>(
+      __builtin_ctzll(static_cast<unsigned long long>(host_buffer_alignment)));
+  #endif
 
   // --- Per-group addressing, resolved once ---
   std::vector<BlockAddressing> addressing(group_specs.size());
@@ -569,6 +584,10 @@ size_t execute_direct_copy_transfer(
   // the engine KV cache; non-zero means one 2-D copy moves the block of every
   // layer (see uniform_layer_pitch).
   std::vector<size_t> engine_layer_pitch(group_specs.size());
+  size_t per_obj_1d_est = 0;
+  #if LMC_HAS_2D_BATCH_MEMCPY
+  size_t per_obj_2d_est = 0;
+  #endif
   for (size_t g = 0; g < group_specs.size(); ++g) {
     const DirectCopyGroupSpec& spec = group_specs[g];
     const PageBufferShapeDesc& sd = spec.shape_desc;
@@ -592,7 +611,16 @@ size_t execute_direct_copy_transfer(
                 " paged layer pointers, needs ", ptrs_needed);
   #if LMC_HAS_2D_BATCH_MEMCPY
     engine_layer_pitch[g] = uniform_layer_pitch(addressing[g], spec);
+    if (engine_layer_pitch[g] > 0) {
+      per_obj_2d_est += static_cast<size_t>(sd.kv_size) * blocks_per_chunk[g];
+    } else
   #endif
+    {
+      const bool can_coalesce =
+          addressing[g].block_stride == addressing[g].block_bytes;
+      per_obj_1d_est += static_cast<size_t>(sd.kv_size) * sd.nl *
+                        (can_coalesce ? 1 : blocks_per_chunk[g]);
+    }
   }
 
   const at::cuda::OptionalCUDAGuard device_guard(device);
@@ -611,13 +639,18 @@ size_t execute_direct_copy_transfer(
 
   // Entry tables are rebuilt per object and reused across objects: the CUDA
   // call consumes the host arrays before it returns. 1-D entries (one per
-  // kv plane, layer and block) go to cudaMemcpyBatchAsync; 2-D ops (one per
-  // kv plane and block, covering every layer) to cudaMemcpy3DBatchAsync.
+  // kv plane, layer and contiguous block run) go to cudaMemcpyBatchAsync;
+  // 2-D ops (one per kv plane and block, covering every layer) to
+  // cudaMemcpy3DBatchAsync.
   std::vector<void*> dsts;
   std::vector<void*> srcs;
   std::vector<size_t> sizes;
+  dsts.reserve(per_obj_1d_est);
+  srcs.reserve(per_obj_1d_est);
+  sizes.reserve(per_obj_1d_est);
   #if LMC_HAS_2D_BATCH_MEMCPY
   std::vector<cudaMemcpy3DBatchOp> ops;
+  ops.reserve(per_obj_2d_est);
   #endif
 
   for (const DirectCopyObject& obj : objects) {
@@ -659,6 +692,12 @@ size_t execute_direct_copy_transfer(
       // With a uniform layer pitch, one 2-D copy starting at layer 0 covers
       // every layer of a block, so the layer loop runs once.
       const int layers_per_copy = engine_layer_pitch[g] > 0 ? sd.nl : 1;
+      // Within a single (kv, layer) plane, blocks b .. b + run - 1 are
+      // contiguous on the host. When device blocks are also tight
+      // (block_stride == block_bytes) and copied 1-D, consecutive physical
+      // block ids form one contiguous range in the same paged layer tensor.
+      const bool can_coalesce_blocks =
+          (layers_per_copy == 1) && (addr.block_stride == addr.block_bytes);
       for (int kv = 0; kv < sd.kv_size; ++kv) {
         for (int layer = 0; layer < sd.nl; layer += layers_per_copy) {
           const uintptr_t dev_base = select_base(addr, spec, kv, layer) +
@@ -668,12 +707,13 @@ size_t execute_direct_copy_transfer(
               obj.host_ptr + spec.byte_offset_in_object +
               (static_cast<size_t>(kv) * sd.nl + layer) *
                   lmcache_layer_bytes[g];
-          for (int b = skip; b < bpc; ++b) {
+          for (int b = skip; b < bpc;) {
             const int64_t block_id = spec.block_ids[block_base + b];
             TORCH_CHECK(block_id >= 0 && block_id < sd.nb, "block id ",
                         block_id, " out of range [0, ", sd.nb, ") for group ",
                         g);
-            const uintptr_t host = host_base + b * addr.block_bytes;
+            const uintptr_t host =
+                host_base + static_cast<size_t>(b) * addr.block_bytes;
             const uintptr_t dev =
                 dev_base + static_cast<size_t>(block_id) * addr.block_stride;
   #if LMC_HAS_2D_BATCH_MEMCPY
@@ -681,13 +721,28 @@ size_t execute_direct_copy_transfer(
               append_2d_split(ops, host, dev, addr.block_bytes, sd.nl,
                               lmcache_layer_bytes[g], engine_layer_pitch[g],
                               obj.host_offset + (host - obj.host_ptr),
-                              host_buffer_alignment, is_h2d);
+                              host_buffer_alignment, align_shift, is_h2d);
+              ++b;
               continue;
             }
   #endif
-            append_split(dsts, srcs, sizes, host, dev, addr.block_bytes,
+            int run = 1;
+            if (can_coalesce_blocks) {
+              while (b + run < bpc) {
+                const int64_t next_id = spec.block_ids[block_base + b + run];
+                TORCH_CHECK(next_id >= 0 && next_id < sd.nb, "block id ",
+                            next_id, " out of range [0, ", sd.nb,
+                            ") for group ", g);
+                if (next_id != block_id + run) break;
+                ++run;
+              }
+            }
+            const size_t copy_bytes =
+                static_cast<size_t>(run) * addr.block_bytes;
+            append_split(dsts, srcs, sizes, host, dev, copy_bytes,
                          obj.host_offset + (host - obj.host_ptr),
                          host_buffer_alignment, is_h2d);
+            b += run;
           }
         }
       }
