@@ -107,8 +107,15 @@ class Backend(FileGDSBackend):
         return torch.version.xpu is not None and _xpu_shim_discoverable()
 
     def validate_environment(self) -> None:
-        """Accept a CUDA/XPU build. XPU reuses the same cuFile API/ABI."""
-        if torch.version.cuda is not None or torch.version.xpu is not None:
+        """Accept a CUDA build, or an XPU build with the xFile cuFile shim.
+
+        Explicit selection skips :meth:`is_default`, so XPU repeats its shim
+        check here. Otherwise a missing shim or NVIDIA's libcufile would pass
+        and fail only when the slab opens the driver.
+        """
+        if torch.version.cuda is not None:
+            return
+        if torch.version.xpu is not None and _xpu_shim_discoverable():
             return
         raise ValueError(
             "cufile requires a CUDA PyTorch build, or an XPU build with a "

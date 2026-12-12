@@ -15,6 +15,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.config import GdsL1Config
+from lmcache.v1.gpu_connector._gds_backends import create_backend
 from lmcache.v1.gpu_connector.gds_backends.cufile import AsyncHandle
 from lmcache.v1.gpu_connector.gds_backends.cufile import Backend as CuFileBackend
 from lmcache.v1.gpu_connector.gds_context import GDSContext
@@ -115,6 +116,37 @@ def test_is_default_needs_bindings_and_xfile_library_on_xpu(
     )
     monkeypatch.setattr(ctypes, "CDLL", _fake_cdll(library))
     assert not CuFileBackend.is_default()
+
+
+@pytest.mark.parametrize(
+    ("bindings", "library", "accepted"),
+    [
+        (True, _XFILE, True),
+        (True, None, False),
+        (True, _NVIDIA, False),
+        (False, _XFILE, False),
+    ],
+    ids=["xfile-shim", "no-library", "nvidia-libcufile", "no-bindings"],
+)
+def test_explicit_selection_requires_shim_on_xpu(
+    monkeypatch: pytest.MonkeyPatch,
+    bindings: bool,
+    library: object | None,
+    accepted: bool,
+) -> None:
+    """``--gds-l1-backend cufile`` rejects XPU without the shim before I/O."""
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "xpu", "20250201")
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if bindings else None
+    )
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll(library))
+    if accepted:
+        assert create_backend("cufile").name == "cufile"
+    else:
+        with pytest.raises(ValueError, match="xFile shim"):
+            create_backend("cufile")
 
 
 @pytest.mark.parametrize(
