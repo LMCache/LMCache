@@ -16,6 +16,9 @@ import array
 import struct
 import sys
 
+# Third Party
+import numpy as np
+
 TOKEN_STRIDE = 4
 """Bytes per packed token id (big-endian ``uint32``)."""
 
@@ -48,21 +51,27 @@ def pack_token_ids(
     Notes:
         Some buffer-backed sequences expose slices as ``list[int]`` for
         compatibility. Reading native integer arrays through the buffer
-        protocol preserves their packed representation.
+        protocol avoids materializing Python integers. Signed 64-bit arrays
+        are range-checked before narrowing to 32 bits.
     """
     if end is None:
         end = len(token_ids)
-    if (
-        _NATIVE_U32
-        and isinstance(token_ids, array.array)
-        and token_ids.itemsize == TOKEN_STRIDE
-        and token_ids.typecode in ("i", "I")
-    ):
-        words = array.array("I")
-        words.frombytes(memoryview(token_ids)[start:end].cast("B"))
-        if _SWAP:
-            words.byteswap()
-        return words.tobytes()
+    if isinstance(token_ids, array.array):
+        if token_ids.typecode == "q":
+            tokens = np.asarray(token_ids)[start:end]
+            if tokens.size and (tokens.min() < 0 or tokens.max() > 0xFFFFFFFF):
+                raise OverflowError("LMCache token IDs must fit in uint32")
+            return tokens.astype(">u4", copy=False).tobytes()
+        if (
+            _NATIVE_U32
+            and token_ids.itemsize == TOKEN_STRIDE
+            and token_ids.typecode in ("i", "I")
+        ):
+            words = array.array("I")
+            words.frombytes(memoryview(token_ids)[start:end].cast("B"))
+            if _SWAP:
+                words.byteswap()
+            return words.tobytes()
 
     # Preserve the original no-slice path for full-sequence callers.
     token_slice = (

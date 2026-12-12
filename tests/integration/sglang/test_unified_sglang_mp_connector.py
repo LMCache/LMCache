@@ -2,6 +2,7 @@
 """Contract and CPU distributed tests for the unified SGLang MP connector."""
 
 # Standard
+from array import array
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
@@ -27,10 +28,11 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
+    pack_token_prefix,
 )
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import detect_format
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ipc_key_to_object_keys,
@@ -125,6 +127,80 @@ def _submit_store(
     )
     assert operation is not None
     return operation
+
+
+@pytest.mark.parametrize("use_packed", [False, True], ids=["list", "packed"])
+def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) -> None:
+    """Both input formats produce the same token ranges and wire cache keys."""
+    client = Mock()
+    client.lookup.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.result.return_value = 24
+    tokens = list(range(18))
+    extended = list(range(26))
+    packed = pack_token_ids(tokens)
+    packed_extended = pack_token_ids(extended)
+
+    with _store_connector(client=client, revision="revision") as (
+        connector,
+        transfer,
+        _,
+    ):
+        lookup = connector.submit_lookup(
+            "request",
+            pack_token_prefix(array("q", [*tokens, 2**40]), len(tokens))
+            if use_packed
+            else tokens,
+            local_hit_tokens=8,
+            cache_salt="tenant",
+        )
+        assert connector.poll_lookup(lookup) is None
+        assert connector.poll_lookup(lookup) == 16
+        connector.free_lookup_locks("request", start=0, end=8)
+        connector.submit_load(lookup, torch.arange(4, 12), local_hit_tokens=8)
+        store = connector.submit_store(
+            "request",
+            pack_token_prefix(array("q", extended), len(extended))
+            if use_packed
+            else extended,
+            torch.arange(12, 20),
+            device_indices_start=16,
+            cache_salt="tenant",
+        )
+        assert store is not None
+
+        keys = (
+            client.lookup.call_args.args[0],
+            client.free_lookup_locks.call_args.args[0],
+            transfer.submit_retrieve.call_args.args[1],
+            transfer.submit_store.call_args.args[1],
+        )
+        assert [(key.start, key.end, key.token_bytes) for key in keys] == [
+            (0, 16, packed),
+            (0, 8, packed),
+            (8, 16, packed),
+            (16, 24, packed_extended),
+        ]
+        assert all(key.cache_salt == "tenant" for key in keys)
+        assert all(
+            key.request_configs["lmcache.tag.revision"] == "revision" for key in keys
+        )
+
+
+def test_incomplete_packed_token_is_rejected_before_rpc() -> None:
+    """Lookup and store reject packed buffers ending in a partial token."""
+    client = Mock()
+    with _store_connector(client=client) as (connector, transfer, _):
+        with pytest.raises(ValueError, match="whole uint32 words"):
+            connector.submit_lookup(
+                "lookup", b"\x00", local_hit_tokens=0, cache_salt=""
+            )
+        with pytest.raises(ValueError, match="whole uint32 words"):
+            connector.submit_store(
+                "store", b"\x00", torch.empty(0), device_indices_start=0, cache_salt=""
+            )
+        client.lookup.assert_not_called()
+        transfer.submit_store.assert_not_called()
 
 
 def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:

@@ -36,6 +36,7 @@ from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
     kv_dtype_tag_code,
 )
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
 
 if TYPE_CHECKING:
     # First Party
@@ -46,6 +47,42 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MQ_TIMEOUT_SECONDS = 300.0
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+
+def pack_token_prefix(token_ids: Sequence[int], end: int) -> bytes:
+    """Encode a token prefix for the SGLang connector's lookup and store APIs.
+
+    Args:
+        token_ids: The token IDs backing the prefix.
+        end: Exclusive token index, using Python slice semantics.
+
+    Returns:
+        The packed token prefix accepted by the SGLang connector.
+
+    Raises:
+        OverflowError: If a selected token ID does not fit in the wire format.
+    """
+    return pack_token_ids(token_ids, end=end)
+
+
+def _token_count(token_ids: Sequence[int] | bytes) -> int:
+    """Count tokens in an unpacked sequence or a packed prefix.
+
+    Args:
+        token_ids: Token IDs or their big-endian uint32 wire representation.
+
+    Returns:
+        The number of tokens in the prefix.
+
+    Raises:
+        ValueError: If a packed buffer ends with an incomplete token.
+    """
+    if isinstance(token_ids, bytes):
+        count, remainder = divmod(len(token_ids), TOKEN_STRIDE)
+        if remainder:
+            raise ValueError("Packed SGLang tokens must contain whole uint32 words")
+        return count
+    return len(token_ids)
 
 
 class _ImmediateFuture:
@@ -715,6 +752,7 @@ class UnifiedLMCacheMPConnector:
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
     ) -> IPCCacheServerKey:
+        """Build the RPC key for a token range of the full prefix."""
         if self._model_revision:
             request_configs = {
                 **(request_configs or {}),
@@ -726,11 +764,14 @@ class UnifiedLMCacheMPConnector:
                 **(request_configs or {}),
                 KV_DTYPE_TAG_NAME: dtype_tag,
             }
-        return IPCCacheServerKey.from_token_ids(
+        token_ids = operation.token_ids
+        return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.kv_world_size,
             worker_id=worker_id,
-            token_ids=operation.token_ids,
+            token_bytes=(
+                token_ids if isinstance(token_ids, bytes) else pack_token_ids(token_ids)
+            ),
             start=start,
             end=end,
             request_id=operation.request_id,
@@ -741,21 +782,36 @@ class UnifiedLMCacheMPConnector:
     def submit_lookup(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         *,
         local_hit_tokens: int,
         cache_salt: str,
     ) -> LMCacheLookupOperation:
+        """Submit a lookup and retain the prefix for retrieve and lock release.
+
+        Args:
+            request_id: Request that owns the lookup.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+                Unpacked token IDs are copied before being retained.
+            local_hit_tokens: Tokens already present in the SGLang cache.
+            cache_salt: Salt used to namespace cache keys.
+
+        Returns:
+            The lookup to poll for the aligned hit length.
+
+        Raises:
+            ValueError: If a packed buffer ends with an incomplete token.
+        """
         self._ensure_heartbeat_started()
 
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
         operation = LMCacheLookupOperation(
             request_id=request_id,
-            token_ids=list(token_ids),
+            token_ids=token_ids if isinstance(token_ids, bytes) else list(token_ids),
             local_hit_tokens=int(local_hit_tokens),
             cache_salt=cache_salt,
         )
         self._lookups[request_id] = operation
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
         if aligned_end == 0:
             operation.total_hit_tokens = 0
             return operation
@@ -833,7 +889,9 @@ class UnifiedLMCacheMPConnector:
         result = self._sync_leader_int(result)
         if result < 0:
             return None
-        aligned_end = len(operation.token_ids) // self.chunk_size * self.chunk_size
+        aligned_end = (
+            _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
+        )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
@@ -1163,21 +1221,38 @@ class UnifiedLMCacheMPConnector:
     def submit_store(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         device_indices: list[torch.Tensor] | torch.Tensor,
         *,
         device_indices_start: int,
         cache_salt: str,
     ) -> Optional[LMCacheStoreOperation]:
+        """Submit the next chunk-aligned KV range for a request.
+
+        Args:
+            request_id: Request whose KV cache is being stored.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+            device_indices: Device slots for each KV group, or one tensor for
+                a single group.
+            device_indices_start: Chunk-aligned token offset of the slots.
+            cache_salt: Salt used to namespace cache keys.
+
+        Returns:
+            The operation to complete, or None if no range can be submitted.
+
+        Raises:
+            ValueError: If the packed prefix has an incomplete token or the
+                store offset and device indices do not cover the store range.
+        """
         self._ensure_heartbeat_started()
 
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
         start = self.get_store_start(request_id, aligned_end)
         if aligned_end <= start:
             return None
         lookup = LMCacheLookupOperation(
             request_id=request_id,
-            token_ids=list(token_ids),
+            token_ids=token_ids if isinstance(token_ids, bytes) else list(token_ids),
             local_hit_tokens=0,
             cache_salt=cache_salt,
         )
