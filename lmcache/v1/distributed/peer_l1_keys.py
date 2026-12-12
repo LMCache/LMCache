@@ -172,8 +172,9 @@ class PeerL1Keys:
             polled_at: ``time.monotonic()`` when the poll was sent.
 
         Raises:
-            ValueError: If the copy moved since the poll was sent, the
-                answer goes back in ``seq``, holds changes for another epoch
+            ValueError: If the copy moved since the poll was sent, a change
+                list goes back in ``seq`` (a snapshot replaces the copy
+                whatever its ``seq``), holds changes for another epoch
                 or without a set to apply them to, or is malformed. The set
                 is dropped first.
         """

@@ -117,3 +117,29 @@ class P2pFinishWriteResponse(_message.Message):
     COMMITTED_FIELD_NUMBER: _ClassVar[int]
     committed: _containers.RepeatedScalarFieldContainer[bool]
     def __init__(self, committed: _Optional[_Iterable[bool]] = ...) -> None: ...
+
+class P2pReadL1KeysRequest(_message.Message):
+    __slots__ = ("epoch", "since")
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    SINCE_FIELD_NUMBER: _ClassVar[int]
+    epoch: int
+    since: int
+    def __init__(self, epoch: _Optional[int] = ..., since: _Optional[int] = ...) -> None: ...
+
+class P2pReadL1KeysResponse(_message.Message):
+    __slots__ = ("served", "instance_id", "epoch", "seq", "snapshot", "added", "removed")
+    SERVED_FIELD_NUMBER: _ClassVar[int]
+    INSTANCE_ID_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    ADDED_FIELD_NUMBER: _ClassVar[int]
+    REMOVED_FIELD_NUMBER: _ClassVar[int]
+    served: bool
+    instance_id: str
+    epoch: int
+    seq: int
+    snapshot: bool
+    added: bytes
+    removed: bytes
+    def __init__(self, served: bool = ..., instance_id: _Optional[str] = ..., epoch: _Optional[int] = ..., seq: _Optional[int] = ..., snapshot: bool = ..., added: _Optional[bytes] = ..., removed: _Optional[bytes] = ...) -> None: ...

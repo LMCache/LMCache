@@ -1789,3 +1789,26 @@ def test_may_hold_follows_the_peer_key_set():
         assert not adapter.may_hold([other])
         assert adapter.may_hold([other, held])
         assert not adapter.may_hold([])
+
+
+def test_an_unhealthy_peer_is_looked_up_to_probe_it() -> None:
+    """While the peer is marked unhealthy its key set does not skip the
+    lookup, so the lookup sends the probe that brings the peer back."""
+    other = _key(1)
+    l1_keys = PeerL1Keys(max_age=3.0)
+    with _adapter(l1_keys=l1_keys) as (adapter, req_client, *_):
+        l1_keys.view = (np.array([], dtype=np.uint64), time.monotonic())
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(
+            exc=MPServerUnavailableError("UNAVAILABLE", "peer down")
+        )
+        adapter.submit_lookup_and_lock_task([other], {0: _LAYOUT})
+        assert adapter.report_status()["is_healthy"] is False
+
+        assert adapter.may_hold([other])
+        probe = _PendingFuture()
+        req_client.probe.return_value = probe
+        adapter.submit_lookup_and_lock_task([other], {0: _LAYOUT})
+        assert req_client.probe.call_count == 1
+        probe.resolve()
+        assert adapter.report_status()["is_healthy"] is True
+        assert not adapter.may_hold([other])

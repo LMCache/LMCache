@@ -761,7 +761,11 @@ class HintedAdapter(MockL2Adapter):
         self.asked.append(list(keys))
         return any(key in self.held for key in keys)
 
-    def submit_lookup_and_lock_task(self, keys, group_layout_descs):
+    def submit_lookup_and_lock_task(
+        self,
+        keys: list[ObjectKey],
+        group_layout_descs: dict[int, MemoryLayoutDesc],
+    ) -> L2TaskId:
         self.lookups += 1
         return super().submit_lookup_and_lock_task(keys, group_layout_descs)
 

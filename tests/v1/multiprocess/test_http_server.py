@@ -271,6 +271,14 @@ def test_p2p_write_without_p2p_is_rejected(monkeypatch: pytest.MonkeyPatch) -> N
         _start_server_with_p2p(monkeypatch, P2PConfig(enable_write=True))
 
 
+def test_p2p_lookup_skip_without_p2p_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without P2P there are no peers to skip; the flag is a mistake."""
+    with pytest.raises(ValueError, match="--p2p-lookup-skip requires P2P"):
+        _start_server_with_p2p(monkeypatch, P2PConfig(lookup_skip=True))
+
+
 def _make_kv_tensors(
     num_layers: int = 2,
     num_blocks: int = 4,

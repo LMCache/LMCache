@@ -28,6 +28,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.peer_l1_keys import L1KeysAnswer
 from lmcache.v1.mp_observability.config import ObservabilityConfig
 from lmcache.v1.multiprocess import server as server_module
 from lmcache.v1.multiprocess.config import (
@@ -200,6 +201,7 @@ def test_independent_peer_channel(
         TransferChannelAddress(offset=-1, size=0),
     ]
     unlocked = []
+    l1_keys = L1KeysAnswer(True, "peer", 0, 0, False, b"\x01" * 8, b"\x02" * 16)
 
     class Peer(P2PController):
         @request_handler(HandlerType.BLOCKING)
@@ -234,6 +236,10 @@ def test_independent_peer_channel(
         ) -> list[bool]:
             assert [key.chunk_hash for key in keys] == [b"a", b"b"]
             return [not flag for flag in succeeded]
+
+        @request_handler(HandlerType.BLOCKING)
+        def p2p_read_l1_keys(self, epoch: int, since: int) -> L1KeysAnswer:
+            return replace(l1_keys, epoch=epoch, seq=since + 1)
 
     class Worker:
         def close(self) -> None:
@@ -295,6 +301,9 @@ def test_independent_peer_channel(
             False,
             True,
         ]
+        assert client.p2p_read_l1_keys(-1, 41).result(5) == replace(
+            l1_keys, epoch=-1, seq=42
+        )
         with pytest.raises(MPRequestError, match="UNAUTHENTICATED"):
             unauthorized.p2p_query_lookup_results(41).result(5)
         peer_server.close(wait=True)

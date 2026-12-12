@@ -76,6 +76,25 @@ message P2pFinishWriteResponse {
   repeated bool committed = 1;
 }
 
+message P2pReadL1KeysRequest {
+  // The epoch and seq of the caller's copy; any other epoch gets a snapshot.
+  int64 epoch = 1;
+  int64 since = 2;
+}
+
+message P2pReadL1KeysResponse {
+  // False when the peer serves no L1 key log (--p2p-lookup-skip is off).
+  bool served = 1;
+  string instance_id = 2;
+  int64 epoch = 3;
+  int64 seq = 4;
+  // True: added holds every L1 chunk hash; False: changes since the caller's.
+  bool snapshot = 5;
+  // Little-endian uint64 chunk hashes (lmcache.v1.distributed.peer_l1_keys).
+  bytes added = 6;
+  bytes removed = 7;
+}
+
 service P2PService {
   rpc P2PLookupAndLock(P2pLookupAndLockRequest)
       returns (P2pLookupAndLockResponse);
@@ -87,4 +106,6 @@ service P2PService {
       returns (P2pReserveWriteResponse);
   rpc P2PFinishWrite(P2pFinishWriteRequest)
       returns (P2pFinishWriteResponse);
+  rpc P2PReadL1Keys(P2pReadL1KeysRequest)
+      returns (P2pReadL1KeysResponse);
 }

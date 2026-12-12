@@ -13,6 +13,7 @@ import grpc
 # First Party
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.peer_l1_keys import L1KeysAnswer
 from lmcache.v1.transport.auth import (
     load_request_client_api_key,
 )
@@ -54,6 +55,9 @@ _reserve_write_result = compile_response_decoder_for_type(
 )
 _finish_write_result = compile_response_decoder_for_type(
     pb.P2pFinishWriteResponse, list[bool]
+)
+_read_l1_keys_result = compile_response_decoder_for_type(
+    pb.P2pReadL1KeysResponse, L1KeysAnswer
 )
 
 
@@ -156,6 +160,29 @@ class P2PClient:
                 _finish_write_request((keys, succeeded), {}), wait_for_ready=True
             ),
             _finish_write_result,
+        )
+
+    @rpc_method
+    def p2p_read_l1_keys(self, epoch: int, since: int) -> MessagingFuture[L1KeysAnswer]:
+        """Read the peer's L1 chunk hashes since ``(epoch, since)``.
+
+        Fails at the lookup deadline rather than waiting for a down peer: a
+        poll that cannot be answered leaves the peer asked on every lookup.
+
+        Args:
+            epoch: The epoch of the caller's copy; ``-1`` for none.
+            since: The ``seq`` of the caller's copy.
+
+        Returns:
+            A future of the peer's answer: changes since ``since`` or a
+            snapshot, or ``served`` false if the peer keeps no log.
+        """
+        return _future(
+            self._stub.P2PReadL1Keys.future(
+                pb.P2pReadL1KeysRequest(epoch=epoch, since=since),
+                timeout=LOOKUP_RPC_TIMEOUT_S,
+            ),
+            _read_l1_keys_result,
         )
 
     def probe(self) -> MessagingFuture[None]:

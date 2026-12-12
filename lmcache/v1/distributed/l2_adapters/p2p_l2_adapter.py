@@ -490,10 +490,13 @@ class PeerL2AdapterBase(L2AdapterInterface):
             keys: The keys a lookup on this peer could still add to the plan.
 
         Returns:
-            ``True`` without a usable key set (none fetched yet, the peer is
-            not tracked, or the poll is stale) or when the set may hold any
-            of ``keys``.
+            ``True`` while the peer is marked unhealthy, so the lookup sends
+            the probe that clears the mark; without a usable key set (none
+            fetched yet, the peer is not tracked, or the poll is stale); or
+            when the set may hold any of ``keys``.
         """
+        if not self._health.is_healthy:
+            return True
         l1_keys = self._config.l1_keys
         return l1_keys is None or not l1_keys.excludes_all(keys)
 
