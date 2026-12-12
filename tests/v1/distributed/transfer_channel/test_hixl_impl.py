@@ -489,6 +489,26 @@ def test_failed_submission_allows_later_submission_and_query(
     assert client.query_status(task).succeeded_mask == [True, True]
 
 
+def test_delete_retries_finalize_after_acl_entry_failure(
+    context: HixlTransferChannelContext, native_sdk: SimpleNamespace
+) -> None:
+    """Preserve the context when ACL entry fails before finalization."""
+    native_sdk.runtime.use_acl_context.side_effect = [
+        nullcontext(),
+        RuntimeError("ACL unavailable"),
+        nullcontext(),
+    ]
+
+    with pytest.raises(RuntimeError, match="ACL unavailable"):
+        delete_transfer_channel_context()
+    assert get_transfer_channel_context() is context
+    native_sdk.engine.finalize.assert_not_called()
+
+    delete_transfer_channel_context()
+    native_sdk.engine.deregister_mem.assert_called_once_with(7)
+    native_sdk.engine.finalize.assert_called_once()
+
+
 @pytest.mark.parametrize("operation", ["disconnect", "deregister_mem"])
 def test_cleanup_status_error_is_logged_and_finalize_still_runs(
     context: HixlTransferChannelContext,

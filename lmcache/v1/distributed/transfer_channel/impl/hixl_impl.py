@@ -899,6 +899,10 @@ class HixlTransferChannelContext(TransferChannelContext):
 
         Call after local and remote transfers have stopped; this does not drain
         transfers or release the caller's L1 memory and ACL runtime.
+
+        Raises:
+            RuntimeError: If ACL scope entry fails before finalization. Keep L1
+                and the ACL runtime alive and retry close() after recovery.
         """
         with self._engine_lock:
             self._closed = True
@@ -949,18 +953,17 @@ class HixlTransferChannelContext(TransferChannelContext):
                         "Failed to deregister HIXL L1 range at %d",
                         self._l1_memory_desc.ptr,
                     )
-            try:
-                with self._use_acl_context(self._acl_context):
-                    try:
-                        self._engine.finalize()
-                    finally:
-                        self._mem_handle = None
-                        self._engine = None
-                        self._connections.clear()
-            except RuntimeError:
-                logger.exception(
-                    "Failed to finalize HIXL engine %s", self._config.engine_id
-                )
+            with self._use_acl_context(self._acl_context):
+                try:
+                    self._engine.finalize()
+                except RuntimeError:
+                    logger.exception(
+                        "Failed to finalize HIXL engine %s", self._config.engine_id
+                    )
+                finally:
+                    self._mem_handle = None
+                    self._engine = None
+                    self._connections.clear()
 
     ############################################################
     # Helper functions
