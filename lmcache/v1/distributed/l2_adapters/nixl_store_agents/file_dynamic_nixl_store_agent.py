@@ -71,7 +71,7 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
     async def dynamic_store(self, mem_indices: list[int], key: ObjectKey) -> None:
         """Write-to-temp-then-rename to publish the final file atomically.
 
-        The DMA write goes to ``<file_path>.tmp.<uuid>`` in the same
+        The DMA write goes to ``.tmp.<uuid>`` in the final file's parent
         directory. Only after the transfer completes successfully is the
         temp file atomically renamed to the final path, ensuring that
         concurrent readers (including other processes sharing the same
@@ -80,7 +80,8 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         file_path = self._get_file_path_for_key(key)
         page_size = self.l1_align_bytes
         file_size = len(mem_indices) * page_size
-        tmp_path = f"{file_path}.tmp.{uuid.uuid4().hex}"
+        # Keep the staging basename bounded so final names up to NAME_MAX work.
+        tmp_path = os.path.join(os.path.dirname(file_path), f".tmp.{uuid.uuid4().hex}")
         # With sharding, create the subdir once per bucket (cached). Flat layout
         # needs nothing here — the base dir is created at init.
         if self.shard_dirs:
