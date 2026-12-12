@@ -58,6 +58,28 @@ _L2_ADAPTER_FACTORY_REGISTRY: dict[str, L2AdapterFactory] = {}
 
 _PENDING_MODULES: list[str] = []
 
+# -----------------------------------------------------------------
+# Diagnostics only: module path -> ImportError text for modules
+# skipped because a third-party dependency is missing.  Bulk
+# enumeration drains _PENDING_MODULES, so without this record a
+# later lookup can only report "unknown adapter type" even though
+# the real cause is an uninstalled dependency.
+# -----------------------------------------------------------------
+
+_SKIPPED_IMPORTS: dict[str, str] = {}
+
+
+def _missing_dep_hint(exc: ImportError) -> str:
+    """Return an install hint naming the missing dependency, if known."""
+    name = getattr(exc, "name", None)
+    if not name:
+        return ""
+    if "." in name:
+        # A dotted name is not a distribution name (e.g. google.cloud.bigtable
+        # comes from google-cloud-bigtable), so do not guess a pip target.
+        return " Install the package providing %s." % name
+    return " Install it with: pip install %s." % name
+
 
 def register_l2_adapter_factory(
     name: str,
@@ -117,6 +139,7 @@ def ensure_adapter_loaded(name: str) -> None:
         try:
             importlib.import_module(mod_path)
         except ImportError as exc:
+            _SKIPPED_IMPORTS[mod_path] = str(exc)
             logger.debug(
                 "Skipping module %s (import failed: %s)",
                 mod_path,
@@ -134,13 +157,32 @@ def ensure_adapter_loaded(name: str) -> None:
     if last_err is not None and name not in _L2_ADAPTER_FACTORY_REGISTRY:
         raise last_err
 
+    # Bulk enumeration may already have drained _PENDING_MODULES, so the
+    # loop above never ran and last_err is None.  Without this the caller
+    # can only report "unknown adapter type" for a type whose module was
+    # in fact skipped on a missing dependency.
+    if name not in _L2_ADAPTER_FACTORY_REGISTRY and _SKIPPED_IMPORTS:
+        logger.warning(
+            "Adapter type %r is unavailable: %d adapter module(s) were "
+            "skipped on a missing dependency (%s). This is not an unknown "
+            "adapter type; install the missing package(s) to enable it.",
+            name,
+            len(_SKIPPED_IMPORTS),
+            "; ".join(
+                "%s: %s" % (m, e) for m, e in sorted(_SKIPPED_IMPORTS.items())
+            ),
+        )
+
 
 def load_all_adapters() -> None:
     """Attempt each currently pending adapter module for CLI enumeration.
 
-    Missing dependencies are skipped. Import-time ``TypeError`` failures,
-    such as incompatible protobuf descriptors, are logged and left pending
-    so explicit adapter loading still raises the original error.
+    Missing dependencies are skipped, but reported at WARNING level with the
+    missing package named.  Bulk enumeration drains ``_PENDING_MODULES``, so a
+    later explicit lookup would otherwise only be able to report "unknown
+    adapter type". Import-time ``TypeError`` failures, such as incompatible
+    protobuf descriptors, are logged and left pending so explicit adapter
+    loading still raises the original error.
 
     Returns:
         None. Successfully imported modules populate the registries.
@@ -149,10 +191,14 @@ def load_all_adapters() -> None:
         mod_path = _PENDING_MODULES.pop(0)
         try:
             importlib.import_module(mod_path)
-        except ImportError:
-            logger.debug(
-                "Skipping module %s during bulk load",
+        except ImportError as exc:
+            _SKIPPED_IMPORTS[mod_path] = str(exc)
+            logger.warning(
+                "Skipping module %s during bulk load: %s.%s Its adapter "
+                "types will be missing from the known-type list.",
                 mod_path,
+                exc,
+                _missing_dep_hint(exc),
             )
         except TypeError:
             logger.exception(
