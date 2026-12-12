@@ -231,6 +231,29 @@ class TestL2StoreMetrics:
         assert delta["lmcache_mp.l2_store_completed"] == 1
         assert delta["lmcache_mp.l2_store_completed_objects"] == 20
 
+    def test_store_completed_bytes(self, bus, subscriber, snapshot):
+        """Bytes come from ``bytes_transferred``; a failed task adds none."""
+        bus.start()
+        for written, succeeded, failed in ((4096, 2, 0), (0, 0, 2)):
+            bus.publish(
+                Event(
+                    event_type=EventType.L2_STORE_COMPLETED,
+                    metadata={
+                        "adapter_index": 0,
+                        "l2_name": "mock",
+                        "bytes_transferred": written,
+                        "succeeded_count": succeeded,
+                        "failed_count": failed,
+                    },
+                )
+            )
+        time.sleep(_DRAIN_WAIT)
+        bus.stop()
+
+        delta = snapshot()
+        assert delta["lmcache_mp.l2_store_completed"] == 2
+        assert delta["lmcache_mp.l2_store_completed_bytes"] == 4096
+
 
 # ---------------------------------------------------------------------------
 # Prefetch events
