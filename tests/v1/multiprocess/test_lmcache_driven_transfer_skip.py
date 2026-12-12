@@ -657,7 +657,7 @@ def test_store_skips_an_unfull_chunk_that_does_not_fit_the_staging_buffer(
     _handle, ok, _mask = module.store_with_chunk_mask(
         _unfull_key(request_configs=None),
         1,
-        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        [[0, 1, 5], [0, 1, 6], [2, 3, 7]],
         b"producer",
     )
 
@@ -677,7 +677,7 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
         _unfull_key(request_configs=None),
         1,
         # Two blocks per full chunk, then the unfull chunk's block.
-        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        [[0, 1, 5], [0, 1, 6], [2, 3, 7]],
         b"producer",
     )
 
@@ -709,7 +709,7 @@ def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
     _handle, ok, mask = module.store_with_chunk_mask(
         _unfull_key(request_configs=None),
         1,
-        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        [[0, 1, 5], [0, 1, 6], [2, 3, 7]],
         b"producer",
     )
 
