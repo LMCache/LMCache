@@ -11,7 +11,7 @@ Happy-path round trips through ``StorageManager`` live in
 """
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import select
 import threading
 import time
@@ -22,6 +22,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import (
     KeyListPage,
     MemoryLayoutDesc,
@@ -36,7 +37,11 @@ from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
-from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
+from lmcache.v1.distributed.serde import (
+    ObjectGroupKindResolver,
+    SerdeProcessor,
+    SerdeTaskId,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import consume_fd, create_event_notifier
 import lmcache.v1.memory_management as memory_management
@@ -276,6 +281,8 @@ class FakeSerde(SerdeProcessor):
 
         self.serialize_calls: list[list[ObjectKey]] = []
         self.deserialize_calls: list[list[ObjectKey]] = []
+        self.estimate_calls: list[list[ObjectKey]] = []
+        self.resolver: ObjectGroupKindResolver | None = None
         self.deserialize_submitted = threading.Event()
 
         self._serialize_notifier = create_event_notifier()
@@ -334,6 +341,15 @@ class FakeSerde(SerdeProcessor):
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         return SERIALIZED_BYTES
+
+    def estimate_serialized_size_for_keys(
+        self, layout_desc: MemoryLayoutDesc, keys: Sequence[ObjectKey]
+    ) -> int:
+        self.estimate_calls.append(list(keys))
+        return SERIALIZED_BYTES
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        self.resolver = resolver
 
     def close(self) -> None:
         self._serialize_notifier.close()
@@ -457,6 +473,32 @@ def test_store_success_reports_inner_bytes_and_releases_temps(
     assert serde.serialize_calls == [keys]
     assert inner.store_calls == [keys]
     assert l1_usage(l1) == baseline
+
+
+def test_wrapper_hands_group_kind_resolver_to_serde_and_sizes_per_key(
+    l1: DramL1Manager, inner: FakeInnerAdapter
+) -> None:
+    """The wrapper installs the object-group kind resolver on its serde and
+    sizes temp buffers from the keys being stored, so codecs can size
+    recurrent-state groups differently from attention groups."""
+
+    def resolver(key: ObjectKey) -> GroupKind | None:
+        return "recurrent"
+
+    serde = FakeSerde()
+    adapter = SerdeL2AdapterWrapper(
+        inner, serde, l1, object_group_kind_resolver=resolver
+    )
+    try:
+        assert serde.resolver is resolver
+        keys, objs = commit_objects(l1, 2)
+
+        task_id = adapter.submit_store_task(keys, objs)
+
+        assert wait_for_store_result(adapter, task_id).is_successful()
+        assert serde.estimate_calls == [keys]
+    finally:
+        adapter.close()
 
 
 # =============================================================================
