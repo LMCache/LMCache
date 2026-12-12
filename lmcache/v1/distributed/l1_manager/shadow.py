@@ -135,7 +135,7 @@ class ShadowL1Manager(BaseL1Manager):
             None)`` when ``tag`` already stages the key.
         """
         self._sweep_lapsed_locked()
-        resident = [key for key in keys if key in self._objects]
+        resident = list(dict.fromkeys(key for key in keys if key in self._objects))
         resident_set = set(resident)
         fresh = [key for key in keys if key not in resident_set]
         ret: dict[ObjectKey, L1OperationResult] = {}
