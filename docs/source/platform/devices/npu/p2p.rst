@@ -44,8 +44,9 @@ fixed, contiguous ACL Host L1 buffer in ``lmcache_driven`` mode:
    --no-l1-use-lazy --shm-name "" --l1-align-bytes 65536
 
 When using ``--l1-manager`` JSON, set ``"use_lazy": false``, ``"shm_name": ""``
-and ``"use_hugepages": false`` on the DRAM entry. Selecting ``hixl`` does not
-override these flags automatically.
+and ``"use_hugepages": false`` on the DRAM entry. With HIXL P2P enabled,
+the MP server rejects lazy allocation, named SHM and hugepages before
+allocating L1. Selecting ``hixl`` does not override these settings.
 
 * Do not enable hugepages, NUMA-specific allocators, GDS, Device-DAX, or named
   SHM (``engine_driven`` is not supported by this recipe).
