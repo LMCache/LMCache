@@ -913,6 +913,12 @@ Source: ``lmcache/v1/distributed/config.py``
        ``--enable-p2p-write`` selects it automatically.
        Choices: ``default``, ``skip_l1``.  ``retain`` is a deprecated alias
        of ``default``.
+   * - ``--l2-prefetch-load-timeout``
+     - *(not set)*
+     - Read-locked L2 prefetch budget in seconds, including queueing and lookup.
+       On expiry, return usable hits for recompute fallback. ``NO_LOCK``
+       prefetches are exempt. Must be finite and positive; unset disables it.
+       Keep ``lmcache.mp.mq_timeout`` larger so the RPC does not time out first.
    * - ``--l2-prefetch-inflight-watermark``
      - ``0.5``
      - Fraction of L1 capacity, in (0, 1], that in-flight prefetch
