@@ -102,6 +102,16 @@ so running them one at a time removes the need for the per-device transfer
 lock (which risked deadlocking with the implicit CUDA driver lock). Handlers
 sharing the key never overlap -- that is the whole contract.
 
+An affinity handler may return a `Deferred[T]`
+(`lmcache/v1/multiprocess/deferred.py`) when its answer is not known yet. Its
+worker then serves other clients, and the reply is sent when the `Deferred`
+completes. The contract still holds: the pool keeps the same client's later
+affinity handlers waiting until then. The sync and aio servers send the
+reply from the worker; the native server sends it from the thread that
+completes the `Deferred`. If the server closes first, the request and
+those waiting behind it fail.
+Handlers without client affinity may not return a `Deferred`.
+
 Ordering is neither guaranteed nor needed. When two requests are causally
 related -- `prepare_store` before `commit_store`, or a lookup followed by the
 retrieve that consumes its result -- the client waits for the first response
@@ -241,7 +251,9 @@ methods since the front serves them.
 An ordinary RPC requires three changes:
 
 1. Add one typed `@rpc_method` to `RequestClient`.
-2. Add the protobuf request, response, and service method.
+2. Add the protobuf request, response, and service method under
+   `lmcache/v1/transport/grpc/protos/`, in the directory for its caller:
+   `cache_server/client/` or `cache_server/p2p/`.
 3. Add a same-named `@request_handler` method to a business module.
 
 No request enum, Python protocol-definition registry,

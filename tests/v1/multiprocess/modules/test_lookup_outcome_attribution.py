@@ -131,7 +131,7 @@ def _end_metadata(
     # result before ``begin_lookup`` resets it.
     _sess = ctx.session_manager.get_or_create.return_value
     _sess.take_prefetch_release.return_value = None
-    ctx.default_chunk_size = CHUNK_SIZE
+    ctx.default_token_hasher.chunk_size = CHUNK_SIZE
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = MagicMock() if layout_found else None
     ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
@@ -145,7 +145,7 @@ def _end_metadata(
         if group_layouts_found
         else {}
     )
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
