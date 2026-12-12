@@ -13,11 +13,13 @@ The scheduled nightly builds an XPU CI candidate from the current
 `requirements/common.txt`, `requirements/test.txt`, and MP extras
 (`lm-eval[api]`, pandas, matplotlib), but does not install LMCache.
 Job setup still resolves requirements so PR dependency changes are applied.
-During nightly validation, both XPU pipelines install the wheel
+During nightly validation, both XPU pipelines install a wheel
 built by this run. They download the GitHub Actions artifact by ID, verify
-its SHA-256, and install it with its declared runtime dependencies using
-`uv pip install` in the same immutable candidate image. Dependency resolution
-may change installed package versions, as with source installs.
+its SHA-256, take the wheel built for the candidate image's Python (the
+artifact holds one per CPython ABI), and install it with its declared runtime
+dependencies using `uv pip install` in the same immutable candidate image.
+Dependency resolution may change installed package versions, as with source
+installs.
 Wheel validation uses a temporary import directory linking the repository's
 `tests`, `benchmarks`, and `setup_extensions`, followed by site-packages;
 the checkout itself is not on `PYTHONPATH`. Spawned workers can import test
