@@ -921,9 +921,9 @@ class LMCacheSDKContext:
             request_configs=request_configs,
         ).no_worker_id_version()
         try:
-            self._req_client.free_lookup_locks(
-                lock_key, self._world_size
-            ).result(timeout=self._mq_timeout)
+            self._req_client.free_lookup_locks(lock_key, self._world_size).result(
+                timeout=self._mq_timeout
+            )
         except TimeoutError:
             logger.warning(
                 "FREE_LOOKUP_LOCKS timed out for request_id=%s",
