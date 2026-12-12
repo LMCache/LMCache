@@ -499,33 +499,45 @@ class UnifiedLMCacheMPConnector:
     def ready_prefix_count(
         self, operations: Sequence[LMCacheLoadOperation | LMCacheStoreOperation]
     ) -> int:
-        """Return the cross-rank count of ready leading operations.
+        """Return the cross-rank count of ready leading operations."""
+        return self.ready_prefix_counts(operations)[0]
 
-        Synchronize store progress resets across TP/PP ranks.
+    def ready_prefix_counts(
+        self, *operation_groups: Sequence[LMCacheLoadOperation | LMCacheStoreOperation]
+    ) -> tuple[int, ...]:
+        """Agree on the ready prefix of each operation group in one collective.
+
+        Every rank supplies groups in the same order. Each count stops at the
+        first unready operation in its group. Communicate a store progress
+        reset in the same reduction, even when all groups are empty.
         """
-        count = 0
-        for operation in operations:
-            try:
-                ready = operation.query()
-            except Exception:
-                logger.exception(
-                    "LMCache operation readiness polling failed for %s",
-                    operation.request_id,
-                )
-                ready = True
-            if not ready:
-                break
-            count += 1
+        counts = []
+        for operations in operation_groups:
+            count = 0
+            for operation in operations:
+                try:
+                    ready = operation.query()
+                except Exception:
+                    logger.exception(
+                        "LMCache operation readiness polling failed for %s",
+                        operation.request_id,
+                    )
+                    ready = True
+                if not ready:
+                    break
+                count += 1
+            counts.append(count)
         with self._heartbeat_lock:
             keep_store_progress = not self._needs_store_progress_reset
             self._needs_store_progress_reset = False
         tensor = torch.tensor(
-            [count, int(keep_store_progress)], dtype=torch.int64, device="cpu"
+            [*counts, int(keep_store_progress)], dtype=torch.int64, device="cpu"
         )
         self._parallel_all_reduce(tensor, dist.ReduceOp.MIN)
-        if not tensor[1].item():
+        counts = tensor.tolist()
+        if not counts.pop():
             self._store_submitted_tokens.clear()
-        return int(tensor[0].item())
+        return tuple(counts)
 
     def _sync_leader_int(self, value: int) -> int:
         tensor = torch.tensor([value], dtype=torch.int64, device="cpu")

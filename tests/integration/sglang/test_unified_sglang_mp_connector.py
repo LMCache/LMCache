@@ -621,6 +621,23 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertEqual(calls, ["heartbeat", "unregister"])
         self.assertFalse(connector.is_healthy)
 
+    def test_ready_prefix_counts_keep_load_and_store_order(self) -> None:
+        with _store_connector() as (connector, _, _):
+
+            def operation(request_id: str, ready: bool) -> LMCacheStoreOperation:
+                future = Mock()
+                future.query.return_value = ready
+                return LMCacheStoreOperation(request_id, 0, 8, future)
+
+            loads = [operation("load-1", True), operation("load-2", False)]
+            stores = [
+                operation("store-1", True),
+                operation("store-2", True),
+                operation("store-3", False),
+            ]
+            assert connector.ready_prefix_counts(loads, stores) == (1, 2)
+            assert connector.ready_prefix_counts([], stores) == (0, 2)
+
     def test_readiness_polling_failure_still_reaches_collective(self) -> None:
         connector = _new_connector()
         connector._store_submitted_tokens = {"request": 8}
