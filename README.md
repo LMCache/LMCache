@@ -153,6 +153,32 @@ LMCache builds on research in KV cache management, including cache reuse, offloa
 
 </details>
 
+
+### Prioritize L2-backed L1 eviction (opt-in)
+
+On the MP server, add `--l1-evict-l2-backed-first` to an existing LRU
+configuration with a single L1 manager and a single non-shared L2 adapter.
+The LRU eviction batch prefers entries with a confirmed L2 copy and then fills
+any remaining slots in LRU order. See the
+[L2-backed eviction design](docs/design/v1/distributed/storage_controllers/l2_backed_eviction.md).
+Filesystem integration coverage exercises storing and reloading objects,
+victim selection against an unbacked L1 object, withdrawing that preference
+after L2 deletion or adapter removal, and a deliberately delayed pending
+store. Runtime reconfiguration also clears backing hints for wrapped adapters;
+a regression test covers the wrapper identity used for detachment. When enabled, the LRU tracks backed entries by recency so sparse backing
+does not require scanning the full L1. A GPU comparison on code at commit
+`b7452637` (40 sessions, three turns, 1 GiB L1) measured 273.99 and 259.10
+output tokens/s with the option off, and 248.68 and 261.76 with it on. All
+four runs completed 120 requests and recorded cache reads. This small sample
+does not establish a throughput improvement; larger workloads need further
+validation. Third-turn outputs varied between repeated runs even when the
+option was unchanged. Two no-LMCache control runs also differed at the same
+token position for two requests; the frequency difference remains unexplained.
+In a 100,000-key CPU microbenchmark, maintaining the enabled recency index
+increased the median time for 500,000 touches from 0.103 s to 0.237 s; with
+the option disabled it was 0.102 s. This measures a synthetic operation, not
+end-to-end serving overhead.
+
 ## License
 
 The LMCache codebase is licensed under Apache License 2.0. See the [LICENSE](LICENSE) file for details.

@@ -8,6 +8,9 @@ from collections import OrderedDict
 from collections.abc import Callable
 import threading
 
+# Third Party
+from sortedcontainers import SortedDict
+
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.eviction import EvictionPolicy
@@ -38,6 +41,7 @@ class LRUEvictionPolicy(EvictionPolicy):
     def __init__(
         self,
         default_destination: EvictionDestination = EvictionDestination.DISCARD,
+        track_l2_backing: bool = True,
     ):
         """
         Initialize the LRU eviction policy.
@@ -45,12 +49,18 @@ class LRUEvictionPolicy(EvictionPolicy):
         Args:
             default_destination: The default destination for evicted objects.
                 Defaults to DISCARD.
+            track_l2_backing: Maintain the index for L2-backed preference.
         """
         # Lock for thread-safe operations
         self._lock = threading.Lock()
 
         # OrderedDict to maintain LRU order - keys at the beginning are oldest
         self._order: OrderedDict[ObjectKey, None] = OrderedDict()
+        self._track_l2_backing = track_l2_backing
+        self._positions: dict[ObjectKey, int] = {}
+        self._next_position = 0
+        self._l2_backed: dict[ObjectKey, int] = {}
+        self._backed_order: SortedDict[int, ObjectKey] = SortedDict()
 
         # List of registered eviction destinations
         self._destinations: list[EvictionDestination] = []
@@ -90,6 +100,8 @@ class LRUEvictionPolicy(EvictionPolicy):
                 else:
                     # Add new key at the end (most recently used)
                     self._order[key] = None
+                if self._track_l2_backing:
+                    self._update_position(key)
 
     def on_keys_touched(self, keys: list[ObjectKey]):
         """
@@ -108,6 +120,8 @@ class LRUEvictionPolicy(EvictionPolicy):
                 if key in self._order:
                     # Move to end (most recently used)
                     self._order.move_to_end(key)
+                    if self._track_l2_backing:
+                        self._update_position(key)
 
     def on_keys_removed(self, keys: list[ObjectKey]):
         """
@@ -124,6 +138,41 @@ class LRUEvictionPolicy(EvictionPolicy):
                 # Remove from LRU order tracking
                 if key in self._order:
                     del self._order[key]
+                    self._positions.pop(key, None)
+                    position = self._l2_backed.pop(key, None)
+                    if position is not None:
+                        del self._backed_order[position]
+
+    def mark_l2_backed(self, keys: list[ObjectKey]) -> None:
+        """Prefer evicting tracked keys whose L2 store completed successfully.
+
+        Args:
+            keys: Keys confirmed by the backing adapter.
+        """
+        with self._lock:
+            for key in keys:
+                if key in self._positions and key not in self._l2_backed:
+                    position = self._positions[key]
+                    self._l2_backed[key] = position
+                    self._backed_order[position] = key
+
+    def remove_l2_backing(self, keys: list[ObjectKey]) -> None:
+        """Withdraw preference for keys deleted from the backing adapter.
+
+        Args:
+            keys: Keys whose backing copy was deleted.
+        """
+        with self._lock:
+            for key in keys:
+                position = self._l2_backed.pop(key, None)
+                if position is not None:
+                    del self._backed_order[position]
+
+    def clear_l2_backing(self) -> None:
+        """Withdraw backing preferences when the tracked adapter detaches."""
+        with self._lock:
+            self._l2_backed.clear()
+            self._backed_order.clear()
 
     def get_eviction_actions(
         self,
@@ -133,7 +182,8 @@ class LRUEvictionPolicy(EvictionPolicy):
     ) -> list[EvictionAction]:
         """
         Get the eviction actions to evict objects from L1 cache.
-        Returns keys in LRU order (least recently used first).
+        Eligible backed keys come first when their L2 copies are known.
+        Each group remains in least-recently-used order.
 
         Args:
             expected_ratio (float): A hint indicating approximately what fraction
@@ -174,19 +224,21 @@ class LRUEvictionPolicy(EvictionPolicy):
             if target_count == 0:
                 return []
 
-            # Get keys in LRU order (from beginning - least recently used),
-            # skipping keys that fail the filter (e.g. locked keys).
             keys_to_evict: list[ObjectKey] = []
-
-            for key in self._order:
-                if key_eligible_filter is not None and not key_eligible_filter(key):
-                    # Skip keys that are not eligible for eviction
-                    # (e.g. currently locked by read/write operations)
-                    continue
-                keys_to_evict.append(key)
-                if len(keys_to_evict) >= target_count:
-                    break
-
+            for key in self._backed_order.values():
+                if key_eligible_filter is None or key_eligible_filter(key):
+                    keys_to_evict.append(key)
+                    if len(keys_to_evict) == target_count:
+                        break
+            if len(keys_to_evict) < target_count:
+                for key in self._order:
+                    if key in self._l2_backed:
+                        continue
+                    if key_eligible_filter is not None and not key_eligible_filter(key):
+                        continue
+                    keys_to_evict.append(key)
+                    if len(keys_to_evict) == target_count:
+                        break
             if not keys_to_evict:
                 return []
 
@@ -202,6 +254,17 @@ class LRUEvictionPolicy(EvictionPolicy):
     # Methods below are NOT part of the EvictionPolicy interface.
     # They are provided for testing and debugging purposes only.
     # =========================================================================
+
+    def _update_position(self, key: ObjectKey) -> None:
+        """Keep the backed-key index in the same order as L1 recency."""
+        position = self._l2_backed.get(key)
+        if position is not None:
+            del self._backed_order[position]
+        self._next_position += 1
+        self._positions[key] = self._next_position
+        if position is not None:
+            self._l2_backed[key] = self._next_position
+            self._backed_order[self._next_position] = key
 
     def get_num_tracked_keys(self) -> int:
         """
