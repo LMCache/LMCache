@@ -149,14 +149,6 @@ def _parse_l1_common(
     if policy not in ("LRU", "ARC", "IsolatedLRU", "noop"):
         raise ValueError("An eviction policy is required for each L1")
     eviction = replace(defaults or EvictionConfig(policy), **raw)
-    for name in ("trigger_watermark", "eviction_ratio"):
-        value = getattr(eviction, name)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not 0 <= value <= 1
-        ):
-            raise ValueError(f"{name} must be between zero and one")
     return cls(
         L1MemoryManagerConfig(size, False, align_bytes=align, shm_name=""),
         tag=tag,
@@ -588,6 +580,21 @@ class EvictionConfig:
 
     extra_logging_interval: float = field(default=10.0)
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
+
+    def __post_init__(self) -> None:
+        """Raise ValueError unless both fractions are numbers from 0 to 1.
+
+        A percent such as 80 would keep usage below the watermark forever,
+        so eviction would silently never run.
+        """
+        for name in ("trigger_watermark", "eviction_ratio"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 <= value <= 1
+            ):
+                raise ValueError(f"{name} must be between zero and one")
 
 
 @dataclass
