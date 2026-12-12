@@ -37,18 +37,36 @@ use io_uring::{opcode, IoUring};
 
 mod align;
 mod aligned_buf;
+mod device;
+mod error;
 
 use align::round_up;
 use aligned_buf::AlignedBuf;
+use device::Device;
+use error::DeviceError;
 mod posix;
 mod sys;
 
-use posix::{fd_size_bytes, is_character_device, pread_into, pwrite_from_ptr, FdGuard};
+use posix::{fd_size_bytes, is_character_device, FdGuard};
 use sys::{
     check_nvme_ioctl_result, os_err, NvmeIdNs, NvmeUringCmd, NVME_ADMIN_IDENTIFY,
     NVME_IDENTIFY_CNS_NS, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID, NVME_IOCTL_IO_CMD,
     NVME_IO_MGMT_RECV, NVME_IO_READ, NVME_IO_WRITE, NVME_URING_CMD_IO,
 };
+
+impl From<DeviceError> for PyErr {
+    fn from(err: DeviceError) -> Self {
+        device_error_to_pyerr(err)
+    }
+}
+
+fn device_error_to_pyerr(err: DeviceError) -> PyErr {
+    match err {
+        DeviceError::Io { errno, message } => PyOSError::new_err((errno, message)),
+        DeviceError::Runtime(message) => PyRuntimeError::new_err(message),
+        DeviceError::Value(message) => PyValueError::new_err(message),
+    }
+}
 
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
@@ -1272,9 +1290,8 @@ impl Default for IoSubmission {
 /// Higher-level policies (slotting, manifests, etc.) live in Python.
 #[pyclass]
 struct RawBlockDevice {
-    fd: RawFd,           // raw file descriptor
-    size: u64,           // cached device size in bytes
-    closed: AtomicBool,  // avoid double-close
+    device: Device,      // synchronous descriptor + cached size
+    closed: AtomicBool,  // uring drain/re-entry gate; FdGuard owns the fd
     use_odirect: bool,   // enforce alignment + bypass page cache
     alignment: usize,    // required alignment in bytes
     use_iouring: bool,   // Enable io_uring
@@ -2142,8 +2159,7 @@ impl RawBlockDevice {
         let fd = fd_guard.disarm();
 
         Ok(Self {
-            fd,
-            size,
+            device: Device::new(fd, size),
             closed: AtomicBool::new(false),
             use_odirect,
             alignment,
@@ -2231,7 +2247,7 @@ impl RawBlockDevice {
 
     // Expose cached size to Python.
     fn size_bytes(&self) -> PyResult<u64> {
-        Ok(self.size)
+        Ok(self.device.size())
     }
 
     /// Return the terminal io_uring submission error, or None if none occurred.
@@ -2275,7 +2291,7 @@ impl RawBlockDevice {
         let nsid = self
             .nvme_nsid
             .ok_or_else(|| PyRuntimeError::new_err("NVMe namespace ID not available"))?;
-        fetch_fdp_status(self.fd, nsid)
+        fetch_fdp_status(self.device.fd(), nsid)
     }
 
     /// Return a consistent snapshot of fixed-buffer registration.
@@ -2531,7 +2547,7 @@ impl RawBlockDevice {
             release_pybuffer(view);
         }
 
-        let fd = self.fd;
+        let fd = self.device.fd();
         let use_odirect = self.use_odirect;
         let alignment = self.alignment;
         let use_uring_cmd = self.use_uring_cmd;
@@ -2867,7 +2883,7 @@ impl RawBlockDevice {
         let res = if !use_bounce {
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: ptr as usize,
@@ -2899,7 +2915,7 @@ impl RawBlockDevice {
             let bounce_ptr = bounce_arc.as_mut_ptr();
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: bounce_ptr as usize,
@@ -3026,7 +3042,7 @@ impl RawBlockDevice {
         let res = if prepared.bounce.is_none() {
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: prepared.ptr_addr,
@@ -3059,7 +3075,7 @@ impl RawBlockDevice {
             let bounce = prepared.bounce;
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: prepared.ptr_addr,
@@ -3188,7 +3204,7 @@ impl RawBlockDevice {
             release_pybuffer(view);
         }
 
-        let fd = self.fd;
+        let fd = self.device.fd();
         let use_odirect = self.use_odirect;
         let use_uring_cmd = self.use_uring_cmd;
         let alignment = self.alignment;
@@ -3364,7 +3380,6 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        let fd = self.fd;
 
         let view = get_pybuffer(py, data, false)?;
         let ptr = view.buf as *const u8;
@@ -3389,7 +3404,8 @@ impl RawBlockDevice {
         }
 
         let align = self.alignment;
-        if self.use_odirect {
+        let use_odirect = self.use_odirect;
+        if use_odirect {
             #[allow(clippy::manual_is_multiple_of)]
             if (offset as usize) % align != 0 {
                 release_pybuffer(view);
@@ -3406,18 +3422,19 @@ impl RawBlockDevice {
         // to `allow_threads` must own plain data and cannot borrow `view`.
         // We still keep `view` alive until I/O finishes, then release it below.
         let ptr_usize = ptr as usize;
+        let device = &self.device;
         let res = py.allow_threads(move || {
             let src = ptr_usize as *const u8;
             let src_aligned = (src as usize).is_multiple_of(align);
-            if total_len == payload_len && !self.use_odirect {
+            if total_len == payload_len && !use_odirect {
                 // direct write without padding
-                return pwrite_from_ptr(fd, offset, src, payload_len);
+                return unsafe { device.write(offset, src, payload_len) };
             }
 
-            if self.use_odirect && src_aligned {
+            if use_odirect && src_aligned {
                 if total_len == payload_len {
                     // Fully aligned fast path: no copies.
-                    return pwrite_from_ptr(fd, offset, src, total_len);
+                    return unsafe { device.write(offset, src, total_len) };
                 }
 
                 // Hybrid path for O_DIRECT with padding:
@@ -3429,14 +3446,14 @@ impl RawBlockDevice {
                 // This keeps copy cost proportional to tail size, not payload size.
                 let aligned_prefix = payload_len / align * align;
                 if aligned_prefix > 0 {
-                    pwrite_from_ptr(fd, offset, src, aligned_prefix)?;
+                    unsafe { device.write(offset, src, aligned_prefix) }?;
                 }
                 let tail_payload = payload_len - aligned_prefix;
                 let tail_total = total_len - aligned_prefix;
                 if tail_total > 0 {
                     let tail_offset = offset
                         .checked_add(aligned_prefix as u64)
-                        .ok_or_else(|| PyValueError::new_err("offset overflow"))?;
+                        .ok_or_else(|| DeviceError::value("offset overflow"))?;
                     let bounce = AlignedBuf::new(tail_total, align)?;
                     unsafe {
                         if tail_payload > 0 {
@@ -3454,7 +3471,7 @@ impl RawBlockDevice {
                             );
                         }
                     }
-                    pwrite_from_ptr(fd, tail_offset, bounce.as_ptr(), tail_total)?;
+                    unsafe { device.write(tail_offset, bounce.as_ptr(), tail_total) }?;
                 }
                 return Ok(());
             }
@@ -3477,12 +3494,12 @@ impl RawBlockDevice {
                     );
                 }
             }
-            pwrite_from_ptr(fd, offset, bounce.as_ptr(), total_len)
+            unsafe { device.write(offset, bounce.as_ptr(), total_len) }
         });
         // Always release the CPython buffer view once the blocking I/O closure
         // completes. This decrements exporter-side view count correctly.
         release_pybuffer(view);
-        res?;
+        res.map_err(device_error_to_pyerr)?;
         Ok(())
     }
 
@@ -3501,7 +3518,6 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        let fd = self.fd;
         let view = get_pybuffer(py, out, true)?;
         if view.readonly != 0 {
             release_pybuffer(view);
@@ -3530,7 +3546,8 @@ impl RawBlockDevice {
         }
 
         let align = self.alignment;
-        if self.use_odirect {
+        let use_odirect = self.use_odirect;
+        if use_odirect {
             #[allow(clippy::manual_is_multiple_of)]
             if (offset as usize) % align != 0 {
                 release_pybuffer(view);
@@ -3546,17 +3563,18 @@ impl RawBlockDevice {
         // Same pattern as write path: move raw address into closure-safe value
         // while retaining `view` lifetime until closure completion.
         let dst_usize = ptr as usize;
+        let device = &self.device;
         let res = py.allow_threads(move || {
             let dst = dst_usize as *mut u8;
             let dst_aligned = (dst as usize).is_multiple_of(align);
-            if total_len == payload_len && !self.use_odirect {
-                return pread_into(fd, offset, dst, payload_len);
+            if total_len == payload_len && !use_odirect {
+                return unsafe { device.read(offset, dst, payload_len) };
             }
 
-            if self.use_odirect && dst_aligned {
+            if use_odirect && dst_aligned {
                 if cap >= total_len {
                     // Fully aligned fast path: no copies.
-                    return pread_into(fd, offset, dst, total_len);
+                    return unsafe { device.read(offset, dst, total_len) };
                 }
 
                 // Hybrid path for O_DIRECT with smaller destination capacity:
@@ -3568,16 +3586,16 @@ impl RawBlockDevice {
                 // honoring O_DIRECT aligned read requirements.
                 let aligned_prefix = payload_len / align * align;
                 if aligned_prefix > 0 {
-                    pread_into(fd, offset, dst, aligned_prefix)?;
+                    unsafe { device.read(offset, dst, aligned_prefix) }?;
                 }
                 let tail_payload = payload_len - aligned_prefix;
                 let tail_total = total_len - aligned_prefix;
                 if tail_total > 0 {
                     let tail_offset = offset
                         .checked_add(aligned_prefix as u64)
-                        .ok_or_else(|| PyValueError::new_err("offset overflow"))?;
+                        .ok_or_else(|| DeviceError::value("offset overflow"))?;
                     let bounce = AlignedBuf::new(tail_total, align)?;
-                    pread_into(fd, tail_offset, bounce.as_mut_ptr(), tail_total)?;
+                    unsafe { device.read(tail_offset, bounce.as_mut_ptr(), tail_total) }?;
                     unsafe {
                         if tail_payload > 0 {
                             libc::memcpy(
@@ -3595,7 +3613,7 @@ impl RawBlockDevice {
             // read aligned size into temporary aligned memory, then copy the
             // requested payload portion to Python output buffer.
             let bounce = AlignedBuf::new(round_up(total_len, align), align)?;
-            pread_into(fd, offset, bounce.as_mut_ptr(), total_len)?;
+            unsafe { device.read(offset, bounce.as_mut_ptr(), total_len) }?;
             unsafe {
                 libc::memcpy(
                     dst as *mut libc::c_void,
@@ -3606,7 +3624,7 @@ impl RawBlockDevice {
             Ok(())
         });
         release_pybuffer(view);
-        res?;
+        res.map_err(device_error_to_pyerr)?;
         Ok(())
     }
 
@@ -3676,10 +3694,7 @@ impl RawBlockDevice {
             let _ = handle.join();
         }
 
-        let rc = unsafe { libc::close(self.fd) };
-        if rc != 0 {
-            return Err(os_err("close failed"));
-        }
+        self.device.close().map_err(device_error_to_pyerr)?;
         self.closed.store(true, Ordering::Relaxed);
         Ok(())
     }

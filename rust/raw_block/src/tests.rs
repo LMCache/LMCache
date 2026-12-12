@@ -7,13 +7,17 @@ use super::{
     MAX_FIXED_BUFFER_REGION_SIZE, SUBMISSION_RETRY_INITIAL_DELAY, SUBMISSION_RETRY_MAX_DELAY,
     SUBMISSION_STALL_TIMEOUT,
 };
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::io;
+use std::os::unix::io::RawFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 enum ShutdownMethod {
     Close,
@@ -496,4 +500,137 @@ fn build_fixed_buffer_regions_rejects_invalid_inputs() {
 
     let too_many = usize::from(u16::MAX) + 2;
     assert!(build_fixed_buffer_regions(&vec![1; too_many], &vec![1; too_many]).is_err());
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "lmcache-rawblock-{tag}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+fn open_temp(path: &PathBuf) -> RawFd {
+    let cpath = CString::new(path.to_str().unwrap()).unwrap();
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            0o600,
+        )
+    };
+    assert!(fd >= 0, "open failed: {}", io::Error::last_os_error());
+    fd
+}
+
+#[test]
+fn device_error_mapping_preserves_exception_type_and_errno() {
+    pyo3::prepare_freethreaded_python();
+    Python::with_gil(|py| {
+        let err = super::device_error_to_pyerr(super::DeviceError::Io {
+            errno: 5,
+            message: "pwrite failed".into(),
+        });
+        assert!(err.is_instance_of::<PyOSError>(py));
+        let args: (i32, String) = err.value(py).getattr("args").unwrap().extract().unwrap();
+        assert_eq!(args, (5, "pwrite failed".to_string()));
+
+        let runtime =
+            super::device_error_to_pyerr(super::DeviceError::Runtime("unexpected EOF".into()));
+        assert!(runtime.is_instance_of::<PyRuntimeError>(py));
+
+        let value = super::device_error_to_pyerr(super::DeviceError::Value("bad input".into()));
+        assert!(value.is_instance_of::<PyValueError>(py));
+    });
+}
+
+#[test]
+fn fd_guard_close_is_idempotent_and_disarm_transfers_ownership() {
+    let path = temp_path("guard");
+    let fd = open_temp(&path);
+    let mut guard = crate::posix::FdGuard::new(fd);
+    guard.close().unwrap();
+    assert_eq!(guard.fd(), -1);
+    guard.close().unwrap();
+    drop(guard);
+
+    let fd = open_temp(&path);
+    let guard = crate::posix::FdGuard::new(fd);
+    let raw = guard.disarm();
+    assert!(unsafe { libc::fcntl(raw, libc::F_GETFD) } >= 0);
+    unsafe {
+        libc::close(raw);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn device_read_past_eof_is_a_runtime_error() {
+    let path = temp_path("eof");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 4);
+    let payload = b"abcd";
+    unsafe {
+        device.write(0, payload.as_ptr(), payload.len()).unwrap();
+        let mut buffer = [0u8; 8];
+        let err = device
+            .read(0, buffer.as_mut_ptr(), buffer.len())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::error::DeviceError::Runtime("unexpected EOF".into())
+        );
+        device.close().unwrap();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn device_round_trip_covers_multiple_offsets_and_lengths() {
+    let path = temp_path("roundtrip");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 9);
+    let chunks: [&[u8]; 3] = [b"abc", b"defg", b"hi"];
+    let offsets = [0u64, 3, 7];
+    unsafe {
+        for (chunk, offset) in chunks.iter().zip(offsets) {
+            device.write(offset, chunk.as_ptr(), chunk.len()).unwrap();
+        }
+        let mut out = [0u8; 9];
+        device.read(0, out.as_mut_ptr(), out.len()).unwrap();
+        assert_eq!(&out, b"abcdefghi");
+        device.close().unwrap();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn fd_size_bytes_uses_fstat_fallback_for_regular_file() {
+    let path = temp_path("size");
+    let fd = open_temp(&path);
+    let payload = vec![7u8; 123];
+    unsafe {
+        assert_eq!(
+            libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len()),
+            payload.len() as isize
+        );
+    }
+    assert_eq!(
+        crate::posix::fd_size_bytes(fd).unwrap(),
+        payload.len() as u64
+    );
+    unsafe {
+        libc::close(fd);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn sync_retry_policy_only_retries_eintr() {
+    assert!(crate::posix::retryable_sync_errno(libc::EINTR));
+    assert!(!crate::posix::retryable_sync_errno(libc::EIO));
+    assert!(!crate::posix::retryable_sync_errno(libc::EAGAIN));
 }
