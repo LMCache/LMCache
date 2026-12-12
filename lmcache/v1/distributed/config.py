@@ -965,11 +965,23 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     Raises:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
             managers share a shared-memory name, a ``dax`` L2 adapter maps
-            the device range of a Device-DAX L1, or more than one shared
-            Device-DAX L1 or an unsupported one is configured, or an L2
-            adapter's L1 hugepage requirement cannot be met.
+            the device range of a Device-DAX L1, more than one shared
+            Device-DAX L1 or an unsupported one is configured, an L2
+            adapter's L1 hugepage requirement cannot be met, or an L1
+            selects the ``IsolatedLRU`` eviction policy.
     """
     by_tag = {c.tag: c for c in config.l1_manager_configs}
+    # IsolatedLRU only evicts for a given cache_salt, chosen from the quotas
+    # the L2 eviction controller reads. L1 eviction is watermark-driven and
+    # has no salt to pass, so its loop would raise on the first eviction.
+    for l1 in by_tag.values():
+        if (l1.eviction or config.eviction_config).eviction_policy == "IsolatedLRU":
+            raise ValueError(
+                f"L1 {l1.tag!r} cannot use the IsolatedLRU eviction policy: "
+                "per-cache_salt quotas are enforced on L2 only. Use LRU, ARC "
+                "or noop for L1 and set IsolatedLRU in an L2 adapter's "
+                "eviction config"
+            )
     shared = [
         c
         for c in by_tag.values()
@@ -1215,12 +1227,12 @@ def add_storage_manager_args(
     eviction_group.add_argument(
         "--eviction-policy",
         type=str,
-        choices=["LRU", "ARC", "IsolatedLRU", "noop"],
+        choices=["LRU", "ARC", "noop"],
         default=None,
-        help="The eviction policy to use ('LRU', 'ARC', 'IsolatedLRU', or 'noop'). "
+        help="The L1 eviction policy to use ('LRU', 'ARC', or 'noop'). "
         "'ARC' balances recent and frequently reused keys adaptively. "
-        "'IsolatedLRU' maintains one LRU list per cache_salt and requires "
-        "quotas keyed by cache_salt to be configured via the HTTP API.",
+        "Per-cache_salt quotas ('IsolatedLRU') are an L2 setting: select "
+        "them in the eviction config of an --l2-adapter spec.",
     )
     eviction_group.add_argument(
         "--eviction-trigger-watermark",

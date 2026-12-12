@@ -854,19 +854,16 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-policy``
      - *required*
      - Eviction policy.
-       Choices: ``LRU``, ``ARC``, ``IsolatedLRU``, ``noop``.
+       Choices: ``LRU``, ``ARC``, ``noop``.
        ``ARC`` adaptively balances recently created keys and frequently
        accessed keys. It keeps key-only ghost history for completed policy
        evictions; no KV data is retained in the ghost lists.
        Use ``noop`` for buffer-only mode where L1 acts as a pure
        write buffer (data is deleted from L1 after L2 store).
-       ``IsolatedLRU`` maintains one LRU list per ``cache_salt``
-       and requires per-``cache_salt`` quotas to be configured at
-       runtime via the ``/quota`` HTTP endpoints
-       (see :ref:`mp-http-quota-api`); a ``cache_salt`` with no
-       registered quota has an effective limit of ``0`` bytes,
-       so its data is evicted at the next eviction cycle
-       (allowlist semantics).
+       This flag configures L1 only. Per-``cache_salt`` quotas
+       (``IsolatedLRU``) are enforced on L2: select them in an
+       ``--l2-adapter`` spec's ``"eviction"`` object
+       (see :ref:`mp-http-quota-api`).
    * - ``--eviction-trigger-watermark``
      - ``0.8``
      - Memory usage ratio (0.0--1.0) that triggers eviction.

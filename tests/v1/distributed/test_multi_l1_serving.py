@@ -263,12 +263,19 @@ def test_devdax_only_l1_hosts_l2_adapter(tmp_path: Path) -> None:
         ({"use_lazy": "false"}, "boolean"),
         ({"extra_field": 1}, "Unknown L1 fields"),
         ({"eviction": {"trigger_watermark": 2}}, "between zero and one"),
+        ({"eviction": {"eviction_policy": "IsolatedLRU"}}, "IsolatedLRU"),
     ],
 )
 def test_invalid_l1_json(changes: dict[str, object], error: str) -> None:
     spec = {"type": "DRAM", "tag": "_default", "size_gb": 1, **changes}
     with pytest.raises(ValueError, match=error):
         parse_args(_args([spec]))
+
+
+def test_legacy_l1_flags_reject_isolated_lru() -> None:
+    """IsolatedLRU evicts against per-salt quotas, which L1 does not have."""
+    with pytest.raises(SystemExit):
+        parse_args(["--l1-size-gb", "1", "--eviction-policy", "IsolatedLRU"])
 
 
 def test_duplicate_tags_gds_limit_and_shared_memory_names() -> None:

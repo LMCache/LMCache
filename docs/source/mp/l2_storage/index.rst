@@ -214,12 +214,9 @@ policy evicts a fraction of the least-recently-used keys.
      - Description
    * - ``--eviction-policy``
      - *(required)*
-     - Policy name: ``LRU``, ``ARC``, ``IsolatedLRU``, or ``noop``. ``ARC``
+     - Policy name: ``LRU``, ``ARC``, or ``noop``. ``ARC``
        balances recent and frequent keys using key-only ghost history.
-       ``IsolatedLRU``
-       maintains one LRU list per ``cache_salt`` and relies on per-salt
-       quotas registered via the ``/quota`` HTTP endpoints; see
-       :doc:`/mp/configuration` for the full description.
+       See :doc:`/mp/configuration` for the full description.
    * - ``--eviction-trigger-watermark``
      - ``0.8``
      - L1 usage fraction [0, 1] above which eviction is triggered.
