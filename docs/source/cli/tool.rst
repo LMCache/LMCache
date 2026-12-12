@@ -23,8 +23,12 @@ Three tools are available: ``cache-simulator`` replays lookup logs,
 cache-simulator
 ---------------
 
-Replay LMCache lookup-hash JSONL logs through an LRU cache to measure the
-KV-cache token hit rate. It has three actions:
+Replay LMCache lookup-hash JSONL logs to measure the KV-cache token hit
+rate. The simulator uses a fixed-capacity LRU cache. At the end of each
+request it refreshes the chunks still cached from that request, leaving
+the earliest chunks most recent. Capacity is enforced on each insert.
+
+The tool has three actions:
 
 .. code-block:: bash
 

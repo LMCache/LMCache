@@ -454,3 +454,36 @@ class TestPrintStatistics:
             line for line in stat2.splitlines() if line.strip().startswith("p99")
         )
         assert p99.endswith(": 99")
+
+
+@pytest.mark.parametrize(
+    "capacity,requests,expected",
+    [
+        (2, [["A", "B"], ["X"], ["A", "B"]], [0, 0, 1]),
+        (2, [["A"], ["A", "B"], ["X"], ["A", "B"]], [0, 1, 0, 1]),
+        (3, [["A", "B"], ["A", "B"], ["X", "Y"], ["A", "B"]], [0, 2, 0, 1]),
+        (2, [["A", "B", "C"], ["A", "B", "C"]], [0, 2]),
+        (2, [["A"], ["A", "B", "C"], ["A"]], [0, 1, 0]),
+        (0, [["A", "B"], ["A", "B"]], [0, 0]),
+    ],
+)
+def test_prefix_lru_order(
+    capacity: int, requests: list[list[str]], expected: list[int]
+) -> None:
+    events = [
+        {"chunk_hashes": hashes, "seq_len": len(hashes), "chunk_size": 1}
+        for hashes in requests
+    ]
+    detailed = simulate(events, capacity, 1)
+    fast = simulate(events, capacity, 1, fast=True)
+    assert detailed["hit_prefix_lengths"] == expected
+    for key in (
+        "total_requests",
+        "total_tokens",
+        "total_hit_tokens",
+        "total_miss_tokens",
+        "token_hit_rate",
+        "eviction_count",
+        "cache_size_at_end_chunks",
+    ):
+        assert fast[key] == detailed[key]
