@@ -32,6 +32,7 @@ The feature is off by default. With it off, nothing changes.
 | What | Where | Example |
 |---|---|---|
 | Turn the feature on | vLLM `kv_connector_extra_config` | `"lmcache.mp.save_unfull_chunk": true` |
+| Give the server an L1 for tails (required; it adds to `--l1-size-gb`) | `lmcache server` flag | `--unfull-chunk-l1-size-gb 250` |
 | Make vLLM's hit grid finer than the chunk (Mamba hybrids) | `vllm serve` flag | `--prefix-match-unit 32` |
 | Make one request's unfull chunk read-once (optional) | the request's `kv_transfer_params` | `"lmcache.temporary_unfull_chunk": true` |
 
@@ -115,13 +116,17 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. The `L1_ONLY_ATTRIBUTE` (`"_lmcache_internal.l1_only"`) mark is transfer metadata that keeps the tail out of L2. `resolve_obj_keys` floors `end` to a full chunk boundary. |
+| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. Each key has `extra_attributes[UNFULL_CHUNK_ATTRIBUTE]` (`"_lmcache_internal.unfull_chunk"`) set to `True`: the write policy places it in the unfull-chunk L1, and the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` floors `end` to a full chunk boundary. |
+| `api` | New `UNFULL_CHUNK_ATTRIBUTE` and `is_unfull_chunk(key)`; it replaces `L1_ONLY_ATTRIBUTE`. `is_l1_only(key)` keeps its meaning (the object must never be stored to L2) and is true for unfull-chunk keys. |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |
-| `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. |
-| `MPCacheServerContext` | New `stores_unfull_chunks`: `False` under the `skip_l1` store policy, where `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
-| `StoreController` | Never queues a key marked `L1_ONLY_ATTRIBUTE` (`is_l1_only`), so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
+| `StorageManager` | `reserve_write` gets `is_temporary: bool = False`. It creates the unfull-chunk L1 (see [Where tails live](#where-tails-live)) after the configured L1s, through the same path. |
+| `DefaultWritePolicy` | Places unfull-chunk keys (`is_unfull_chunk`) in the L1 tagged `_unfull_chunks` and the rest in the first L1, as before. Without that L1 it logs a warning and places unfull-chunk keys in the first L1; callers store tails only when `stores_unfull_chunks` is `True`, so this does not happen in serving. |
+| `StoreController` | Never queues a key for which `is_l1_only` is true, so no store policy sends a tail to L2. The `StorePolicy` interface is unchanged. |
+| `config` | New `--unfull-chunk-l1-size-gb` (default `0`) and `StorageManagerConfig.unfull_chunk_l1_size_in_bytes`: above 0, initialization appends the unfull-chunk L1's configuration (reserved tag `_unfull_chunks`) to `l1_manager_configs`. |
+| `eviction_policy` | New `FIFOEvictionPolicy`: LRU bookkeeping that ignores touches. Used by the unfull-chunk L1 only; not a `--eviction-policy` choice. |
+| `MPCacheServerContext` | New `stores_unfull_chunks`: `True` when the server has an unfull-chunk L1. Without one `LMCacheDrivenTransfer` writes no tail (the STORE mask reports it unstored) and still writes the full chunks. |
 | `group_view.slice_block_ids_per_group` | New keyword `include_unfull_chunk`: `end` may be unaligned, and the slice keeps the block holding the last token (ceil instead of floor). |
 | `BaseCacheContext` (CPU, CUDA, NPU, MUSA) | New `get_temp_staging_buffer(num_bytes)`: the start of the transfer staging buffer as one flat region (GDS-registered where the buffer is), or `None` if the buffer is smaller. Tail objects with a lead block stage there. |
 | `object_group_transfer` | New functions: `has_unfull_chunk_lead_block`, `get_unfull_chunk_layout_desc`, `trim_unfull_chunk_block_ids`, `DeferredBlockIds`, `get_unfull_chunk_staging_buffer`, `transfer_unfull_chunk`, `split_unfull_chunk_block_ids`; in `direct_copy`, `run_unfull_chunk_direct_transfer`, offered through `DMAContext.maybe_execute_unfull_chunk_transfer`. The CUDA copy kernel and the direct-copy executor are **unchanged**. |
@@ -210,8 +215,16 @@ STORE [kC, B)                         blocks: ceil(B / T)        one object per 
   stores run in order on the server.
 - **Pinning**: a boundary-state block is not in the request's block table and
   vLLM would free it once the request moves on. The connector pins it
-  (`BlockPool.touch`) when it queues the store and unpins it when the request
-  shows up in `finished_sending`. One block per Mamba group per request.
+  (`BlockPool.touch`) when it queues the store, through its own
+  `StorePins` (in `lmcache_mp_metadata.py`, so the adapter stays free of
+  vLLM types), and the store carries the pin's id (`LoadStoreOp.pin_id`). Each worker reports the id once its store ended,
+  in the connector's worker metadata (`LMCacheMPWorkerMetadata.ended_pins`,
+  summed over the workers by `aggregate()`), and the block is unpinned once
+  every worker has reported it: one to a few steps after the store, not
+  after the request's decode. Whatever a request still pins is unpinned when
+  it shows up in `finished_sending`. The detached Mamba checkpoint a
+  full-chunk store reads in place of its table slot is pinned and released
+  the same way.
 - Each tail is stored once (`tracker.unfull_chunk_boundaries`), and not at
   all if the request's own lookup already hit it.
 - Blocks below `B` must not change after the store is sent. Attention rows
@@ -457,11 +470,51 @@ multiple of `T`.)
   need a lead block. The lead block matters for models whose grid is finer
   than their window blocks, and for exact tails.
 
+### Where tails live
+
+- Tails go to an L1 of their own, the *unfull-chunk L1*. When
+  `--unfull-chunk-l1-size-gb` is above 0, `StorageManagerConfig`
+  initialization appends its configuration (tag `_unfull_chunks`) to
+  `l1_manager_configs`, and everything else follows the multi-L1 code path:
+  the storage manager creates it with the other L1s, with an eviction
+  controller and a store controller, the prefetch controller looks keys up
+  in it, and owner-routed reads, deletes and status cover it. Its size is in
+  addition to `--l1-size-gb`. Without it the server stores no tails.
+- The write policy selects it by the key's unfull-chunk mark
+  (`UNFULL_CHUNK_ATTRIBUTE`): `DefaultWritePolicy` places those keys there
+  and every other key in the first L1. Tail keys have their own hashes, so a
+  lookup finds a tail only there. `LMCacheDrivenTransfer` only marks keys and
+  keeps no state.
+- With it the server has two L1s, so the multi-L1 behaviour applies: reads
+  are routed by the L1 owners the lookup recorded, `report_status` lists the
+  L1s by tag, and the engine-driven SHM transfer pool is off, as for any
+  multi-L1 configuration (tails need the `lmcache_driven` transfer mode,
+  which does not use it). P2P is not supported with an unfull-chunk L1: it
+  needs exactly one local DRAM L1 and refuses to start with two (see
+  Limits).
+- Tail keys are L1-only (`is_l1_only`), and its store controller never
+  queues such a key, so tails never reach L2 under any store policy, and its own eviction frees them, so tails also
+  work under `skip_l1` and `noop` eviction, neither of which would free a
+  tail from the main L1.
+- Eviction is fixed: FIFO, from 95% full, 5% of the pool at a time. A read
+  does not refresh a tail: in a chat the request that reads a tail stores a
+  newer one seconds later, so refreshing on read would keep exactly the
+  tails nobody reads again. In a replay of an eight-hour Kimi K3.1 Pro agent
+  trace (8 ranks, a 250 GiB pool) store order lost 360 next-round tail hits
+  an hour (7.8%) where LRU lost 402, both at 95% / 5%. A tail store that
+  finds the pool full is skipped (the STORE mask reports it unstored). The
+  5% above the watermark is a thin margin (about 11 tails in that replay),
+  so this relies on the eviction controller's 1 s check: no store failed at
+  that period, but stores started to fail at 5 s.
+- DRAM only, with the main L1's lock TTLs, alignment and lazy allocation
+  setting (with its initial size);
+  no shared memory, hugepages or Device-DAX.
+
 ### Temporary tails and locks
 
 - `"lmcache.temporary_unfull_chunk": true` stores the request's tail as
-  temporary. L1 deletes it when its last read lock is released and never
-  copies it to L2. If nobody reads it, it is evicted like any other object.
+  temporary. L1 deletes it when its last read lock is released. If nobody
+  reads it, the unfull-chunk L1 evicts it in store order like any other tail.
 - Tail read locks are released by:
   - each worker's retrieve, one lock per key;
   - FREE_LOOKUP_LOCKS whose `end` equals the tail length (no retrieve is
@@ -475,16 +528,18 @@ multiple of `T`.)
   keys of the open compression group, which vLLM keeps in a per-request ring
   (`CircularBufferSpec`) that LMCache does not store (#5042). Storing the ring
   is a follow-up.
-- Tails are served from L1 only, so they are never offloaded to L2: their
-  keys are marked `L1_ONLY_ATTRIBUTE` and the store controller never queues an
-  L1-only key for an adapter (#6747). Under `default` and `p2p`, a tail stays
-  in L1 until eviction removes it like any other object. Under `skip_l1`, L1
-  is only a write buffer that the L2 store empties, so nothing would free a
-  tail: the server does not write tails at all, and tail lookups miss. Tails
-  are not shared over P2P L1 either. Tails an older version already copied to
-  L2 are not read by the tail lookup; only L2 eviction, where configured,
-  removes them. Looking tails up in L2 (which would let `skip_l1` store them
-  again), and P2P lookup of tails for LMCache-native PD, are follow-ups.
+- Tails are served from the unfull-chunk L1 only (see
+  [Where tails live](#where-tails-live)), so they are never offloaded to L2
+  and are not shared over P2P L1. Tails an older version already copied to L2
+  are not read by the tail lookup; only L2 eviction, where configured,
+  removes them. Looking tails up in L2, and P2P lookup of tails for
+  LMCache-native PD, are follow-ups.
+- P2P does not start on a server with an unfull-chunk L1, so tails and P2P
+  cannot be used together yet. Letting P2P use the first local DRAM L1 is a
+  follow-up.
+- A tail reserves the lead blocks of its narrow-window groups even when the
+  engine already holds them and they are not written; not reserving them
+  would let the same unfull-chunk L1 hold more tails. A follow-up.
 - A lookup tries up to `C / g` tail lengths, one L1-only prefetch (and one
   hash) each. The count is in `MP_LOOKUP_PREFETCH_END` (`unfull_chunk_probes`).
 - Requests with `max_tokens == 1` always store an exact tail. Without PD

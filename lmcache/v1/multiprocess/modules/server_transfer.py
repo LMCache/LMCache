@@ -3,7 +3,8 @@
 
 # Standard
 from _thread import LockType
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 import abc
 
@@ -430,63 +431,56 @@ class InlineTransferStrategy(TransferStrategy):
             else None
         )
 
+        with self._read_groups(group_keys, owners) as group_chunks:
+            if group_chunks is None:
+                return PrepareRetrieveResponse(success=False, data=b"", context={})
+            if grouped:
+                firsts = list(group_first_chunk) or [0] * len(group_keys)
+                data = encode_grouped_tensors(
+                    [
+                        (list(range(first, first + len(chunks))), chunks)
+                        for first, chunks in zip(firsts, group_chunks, strict=True)
+                    ]
+                )
+            else:
+                data = encode_tensors(group_chunks[0])
+        return PrepareRetrieveResponse(success=True, data=data, context={})
+
+    @contextmanager
+    def _read_groups(
+        self,
+        group_keys: list[list[ObjectKey]],
+        owners: "dict[ObjectKey, int] | None",
+    ) -> Iterator[list[list[torch.Tensor]] | None]:
+        """Yield every group's prefetched chunks, or None if any is missing.
+
+        The chunks alias L1 memory and are valid only inside the ``with``
+        block, which releases the read locks of all ``group_keys`` on exit.
+        """
         group_chunks: list[list[torch.Tensor]] = []
+        release_keys: list[ObjectKey] = []
         gid = -1
         try:
             for gid, g_keys in enumerate(group_keys):
-                chunks = self._read_group(g_keys, owners)
-                if chunks is None:
-                    return PrepareRetrieveResponse(success=False, data=b"", context={})
+                if not g_keys:
+                    group_chunks.append([])
+                    continue
+                with self._storage_manager.read_prefetched_results(
+                    g_keys, l1_owners=owners
+                ) as memory_objs:
+                    if not memory_objs or len(memory_objs) != len(g_keys):
+                        break
+                release_keys.extend(g_keys)
+                chunks = [o.tensor.cpu() for o in memory_objs if o.tensor is not None]
+                if len(chunks) != len(g_keys):
+                    break
                 group_chunks.append(chunks)
+            yield group_chunks if len(group_chunks) == len(group_keys) else None
         finally:
-            if len(group_chunks) < len(group_keys):
-                unread = [k for g_keys in group_keys[gid + 1 :] for k in g_keys]
-                if unread:
-                    self._storage_manager.finish_read_prefetched(
-                        unread, l1_owners=owners
-                    )
-
-        if grouped:
-            firsts = list(group_first_chunk) or [0] * len(group_keys)
-            data = encode_grouped_tensors(
-                [
-                    (list(range(first, first + len(chunks))), chunks)
-                    for first, chunks in zip(firsts, group_chunks, strict=True)
-                ]
-            )
-        else:
-            data = encode_tensors(group_chunks[0])
-        return PrepareRetrieveResponse(success=True, data=data, context={})
-
-    def _read_group(
-        self, g_keys: list[ObjectKey], owners: "dict[ObjectKey, int] | None"
-    ) -> list[torch.Tensor] | None:
-        """Copy one group's prefetched chunks and release their read locks.
-
-        Returns:
-            The chunks, or None if any of them is missing.
-        """
-        if not g_keys:
-            return []
-        prefetched_keys: list[ObjectKey] = []
-        try:
-            read_ctx = self._storage_manager.read_prefetched_results(
-                g_keys, l1_owners=owners
-            )
-            with read_ctx as maybe_memory_objs:
-                if not maybe_memory_objs or len(maybe_memory_objs) != len(g_keys):
-                    return None
-                prefetched_keys = g_keys[: len(maybe_memory_objs)]
-                chunks: list[torch.Tensor] = []
-                for memory_obj in maybe_memory_objs:
-                    if memory_obj.tensor is None:
-                        return None
-                    chunks.append(memory_obj.tensor.cpu().clone())
-                return chunks
-        finally:
-            if prefetched_keys:
+            release_keys += [k for g_keys in group_keys[gid + 1 :] for k in g_keys]
+            if release_keys:
                 self._storage_manager.finish_read_prefetched(
-                    prefetched_keys, l1_owners=owners
+                    release_keys, l1_owners=owners
                 )
 
     def commit_retrieve(

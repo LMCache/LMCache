@@ -13,7 +13,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 num-bigint = "0.4"
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310", "num-bigint"] }
+# CUDA release wheels include free-threaded CPython 3.14 (cp314t).
+pyo3 = { version = "0.26", features = ["extension-module", "abi3-py310", "num-bigint"] }
 
 [build-dependencies]
-pyo3-build-config = "0.24"
+pyo3-build-config = "0.26"
