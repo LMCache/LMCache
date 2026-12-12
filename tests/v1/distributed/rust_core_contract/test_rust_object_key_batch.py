@@ -131,6 +131,12 @@ def test_sequence_c_api_normalizes_negative_index_once() -> None:
     with pytest.raises(IndexError):
         get_item(batch, -len(batch) - 1)
 
+    reverse_iter = reversed(batch)
+    assert iter(reverse_iter) is reverse_iter
+    assert [key.chunk_hash for key in reverse_iter] == [b"c", b"b", b"a"]
+    assert [key.chunk_hash for key in reversed(batch[::-2])] == [b"a", b"c"]
+    assert list(reversed(batch[:0])) == []
+
 
 def test_batch_snapshots_inputs_and_retains_keys_after_it_is_released() -> None:
     hashes = [b"first", b"last"]

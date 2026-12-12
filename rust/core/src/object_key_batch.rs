@@ -5,7 +5,7 @@ use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyMapping, PySlice, PyString};
+use pyo3::types::{PyBytes, PyIterator, PyMapping, PySlice, PyString};
 use std::sync::Arc;
 
 struct ObjectKeyBatchData {
@@ -131,6 +131,21 @@ impl ObjectKeyBatch {
 
     fn __len__(&self) -> usize {
         self.len()
+    }
+
+    fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        let start = if self.len == 0 {
+            self.start
+        } else {
+            self.start + (self.len - 1) * self.step
+        };
+        let view = Self {
+            data: Arc::clone(&self.data),
+            start,
+            step: -self.step,
+            len: self.len,
+        };
+        Py::new(py, view)?.bind(py).as_any().try_iter()
     }
 
     fn __getitem__(&self, item: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
