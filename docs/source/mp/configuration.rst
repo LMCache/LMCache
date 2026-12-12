@@ -476,6 +476,12 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - *required without* ``--l1-manager``
      - Size of the L1 tier in GB. Sizes the pinned-DRAM L1 by default, or the
        GDS slab file when ``--gds-l1-path`` is set (see *GDS L1 Tier* below).
+   * - ``--unfull-chunk-l1-size-gb``
+     - ``0``
+     - Size in GB of a separate host DRAM pool that stores unfull chunks
+       (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
+       stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
+       no pool, and the server stores no unfull chunks.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -672,6 +678,19 @@ to load. Follow the
 to build ``libphoenix.so``, load the ``phoenixfs`` kernel module, and
 verify the installation.
 
+**OpenDS** (``libopends_aisio.so``) is a fifth opt-in backend selected
+with ``--gds-l1-backend opends``.
+`OpenDS <https://github.com/xnvme/opends>`_ is a vendor-neutral
+accelerator direct storage API modeled on cuFile. Its ``aisio`` backend moves
+data between NVMe and GPU memory by PCIe P2P DMA through xNVMe, with no kernel
+driver in the data path. LMCache needs OpenDS 0.3.0 or
+later and its ``opends`` Python package, which loads the library. Like cuFile
+it uses a filesystem slab: ``--gds-l1-path`` names an NVMe directory and the
+slab file can share the disk with other data. Unlike cuFile,
+LMCache does not create the slab file (see the note below). OpenDS
+registers only ``O_DIRECT`` descriptors, so
+``--no-gds-l1-use-direct-io`` is rejected.
+
 **NDS** (``libnds.so``) is the Ascend backend. Select it with
 ``--gds-l1-backend nds``. ``auto`` selects it when ``torch.npu`` is available
 and no earlier backend is the default: a CUDA build claims cuFile, a ROCm
@@ -729,6 +748,47 @@ through openEuler ``libnds.so`` and the ``nds_p2p`` driver
    GPUs; other platforms require a matching ``libphoenix`` build and are not
    yet tested.
 
+.. note::
+
+   OpenDS requires a CUDA PyTorch build, ``libopends_aisio.so`` reachable
+   through the loader, and the ``opends`` Python package of the same OpenDS
+   release. Install the package from the OpenDS source tree with
+   ``pip install <opends>/python``. The ``opends`` project on PyPI is a
+   different one.
+
+   The OpenDS stack must run before the LMCache server starts: xNVMe's
+   ``homi`` holds the NVMe controller, ``qublk`` exports the drive for the
+   slab's filesystem, and ``xal-server`` publishes that filesystem's extent
+   index. `Getting started <https://github.com/xnvme/opends/tree/v0.3.0#getting-started>`_
+   in the OpenDS README lists what the machine needs and brings the stack up.
+   The LMCache server takes the two variables that guide sets for an
+   application, ``OPENDS_XAL_SHM`` and ``OPENDS_HOMI_MNT``; the README also
+   describes the other ``OPENDS_*`` settings (IO threads, queue depth, CPU
+   mask). aisio captures the CUDA context current when the slab opens,
+   PyTorch's primary context, and accepts IO from every thread on it.
+
+   aisio reads through the extent index that ``xal-server`` takes when it
+   starts, and blocks allocated later are not in it. LMCache therefore opens
+   an existing slab and never creates or resizes one. Preallocate
+   ``<path>/lmcache_gds_slab.bin`` at the size of ``--l1-size-gb`` before the
+   step of that guide that starts ``xal-server``, or restart ``xal-server``
+   afterwards. The slab stays usable across restarts until its size changes.
+   With the drive mounted at ``/mnt/nvme``:
+
+   .. code-block:: bash
+
+      # before xal-server starts
+      fallocate -l 100G /mnt/nvme/lmcache/lmcache_gds_slab.bin
+
+      # with the stack up
+      export OPENDS_XAL_SHM=/xal_dev0 OPENDS_HOMI_MNT=/mnt/nvme
+      lmcache server --l1-size-gb 100 --eviction-policy LRU \
+          --gds-l1-path /mnt/nvme/lmcache --gds-l1-backend opends
+
+   This is a limit of the current OpenDS release. Once OpenDS resolves the
+   extents of a file when the file is used, LMCache can create the slab
+   itself, as it does for the other file backends.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 15 55
@@ -740,18 +800,19 @@ through openEuler ``libnds.so`` and the ``nds_p2p`` driver
      - Not set
      - NVMe directory for the GDS L1 slab, or the raw device path when
        ``--gds-l1-backend ugds`` is used. Setting this enables the GDS L1
-       tier. cuFile, hipFile, phx, and NDS keep one shared slab per process
-       at ``<path>/lmcache_gds_slab.bin``.
+       tier. cuFile, hipFile, phx, NDS, and OpenDS keep one shared slab per
+       process at ``<path>/lmcache_gds_slab.bin``.
    * - ``--gds-l1-backend``
      - ``auto``
      - GDS implementation: ``auto``, ``cufile``, ``hipfile``, ``mufile``,
-       ``nds``, ``ugds``, or ``phx``. ``auto`` selects cuFile on CUDA,
-       hipFile on ROCm, muFile on MUSA, and NDS on Ascend when none of
+       ``nds``, ``ugds``, ``phx``, or ``opends``. ``auto`` selects cuFile on
+       CUDA, hipFile on ROCm, muFile on MUSA, and NDS on Ascend when none of
        those builds is the default.
    * - ``--gds-l1-use-direct-io`` / ``--no-gds-l1-use-direct-io``
      - ``True``
      - Open the slab with ``O_DIRECT`` (required for the GDS DMA fast path on
-       ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely.
+       ext4). Ignored by ``ugds``, whose IO bypasses the kernel entirely;
+       required by ``opends``.
    * - ``--gds-l1-io-concurrency``
      - ``0``
      - Aligned GDS transfers a GPU cache context keeps in flight at once, 0
@@ -1159,8 +1220,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        with a one-block chunk (Qwen3.8-27B: 832 tokens) only exact tails are
        then stored. Set a finer grid with ``vllm serve --prefix-match-unit``
        (e.g. ``32``; it must divide every KV cache group's block size).
-       Served from L1 only, never offloaded to L2; a server whose store
-       policy is ``skip_l1`` stores no partial chunks. Requires the ``lmcache_driven``
+       Served from the server's unfull-chunk L1 only, never offloaded to
+       L2; the server needs ``--unfull-chunk-l1-size-gb`` above ``0``,
+       otherwise it stores no partial chunks. Requires the ``lmcache_driven``
        transfer mode; not supported with ``lmcache.mp.lazy_offload`` or
        compressed-attention models with a per-request ring (DeepSeek-V4.1,
        GLM-5.3, Qwen3.8-Flash-Next) yet. With speculative decoding (EAGLE /

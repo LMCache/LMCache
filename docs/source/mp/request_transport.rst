@@ -84,8 +84,11 @@ endpoint parsing, the client-ID metadata key and the protobuf schemas from
 ``lmcache/v1/transport/grpc``. They expose the named
 ``RequestClient`` operations and annotated engine-module handlers, with
 protobuf defining the gRPC wire format. Schemas live in
-``lmcache/v1/transport/grpc/protos``, and package builds generate their Python
-bindings under ``lmcache/v1/transport/grpc/_proto_gen``.
+``lmcache/v1/transport/grpc/protos``, grouped by server and then by caller:
+``cache_server/client/`` for the engine and SDK APIs, ``cache_server/p2p/``
+for traffic between cache servers, and ``common.proto`` for shared messages.
+Package builds generate their Python bindings under
+``lmcache/v1/transport/grpc/_proto_gen`` with the same layout.
 
 After changing a schema, regenerate and validate all bindings with:
 
