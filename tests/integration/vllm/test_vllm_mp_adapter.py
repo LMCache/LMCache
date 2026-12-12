@@ -1027,7 +1027,7 @@ def test_submit_store_request_tracks_returned_future(fake_adapter, monkeypatch):
         "lmcache.skip_save": True
     }
     assert transfer_ctx.submit_store.call_args.args[3] == [[0]]
-    assert adapter.store_futures["req-1"] is fake_future
+    assert adapter.store_futures["req-1"] == [fake_future]
 
 
 def test_submit_store_request_expands_block_ids_to_views(fake_adapter, monkeypatch):
@@ -1726,7 +1726,7 @@ def test_failed_transfers_end_instead_of_raising(
     down: it ends as failed, and a failed retrieve flags its blocks."""
     adapter, _send_mock, _ = fake_adapter
     adapter.lazy_offload = lazy_offload
-    adapter.store_futures["store"] = _FailedFuture(raises_in)
+    adapter.store_futures["store"] = [_FailedFuture(raises_in)]  # type: ignore[list-item]
     adapter.retrieve_futures["retrieve"] = (_FailedFuture(raises_in), [3, 4])
 
     if lazy_offload:
@@ -1748,7 +1748,7 @@ def test_unexpected_transfer_error_stays_fatal(fake_adapter) -> None:
     adapter, _send_mock, _ = fake_adapter
     future = MagicMock()
     future.query.side_effect = ValueError("bad event handle")
-    adapter.store_futures["store"] = future
+    adapter.store_futures["store"] = [future]
 
     with pytest.raises(ValueError):
         adapter.get_finished({"store"})
