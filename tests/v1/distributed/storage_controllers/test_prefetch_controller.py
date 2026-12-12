@@ -66,6 +66,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
+    _get_max_load_bytes,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     BufferOnlyPrefetchPolicy,
@@ -1113,6 +1114,16 @@ class TestAdmission:
             ctrl.stop()
             adapter.close()
             l1_manager.close()
+
+    def test_windowed_row_counts_only_its_window(self):
+        """Admission counts what a hit can load: a two-chunk request with a
+        window-1 row needs three objects, not four."""
+        rows = [
+            make_group([make_object_key(i, gid=0) for i in range(2)], window=1),
+            make_group([make_object_key(i, gid=1) for i in range(2)], gid=1),
+        ]
+        object_bytes = 100 * 2 * 512 * 2
+        assert _get_max_load_bytes(rows) == 3 * object_bytes
 
     def test_two_sequential_requests(self, l1_manager):
         """Back-to-back requests complete independently."""
