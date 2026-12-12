@@ -484,6 +484,9 @@ class DaxL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         """Submit an asynchronous L1-to-DAX store task.
 
+        Keys already in the cache refresh their eviction recency without
+        writing data or charging another slot.
+
         Args:
             keys: Object keys to store.
             objects: Caller-owned memory objects containing the payloads.
@@ -1220,25 +1223,29 @@ class DaxL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> None:
-        per_key_results: list[bool] = []
+        success = True
         stored_keys: list[ObjectKey] = []
+        accessed_keys: list[ObjectKey] = []
 
         try:
             for key, obj in zip(keys, objects, strict=True):
                 try:
                     with self._device_lock:
-                        ok = self._store_one_locked(key, obj)
+                        existing = self._find_device_for_key_locked(key, lock=False)
+                        if existing is not None:
+                            accessed_keys.append(key)
+                        elif self._store_new_key_locked(key, obj):
+                            stored_keys.append(key)
+                        else:
+                            success = False
                 except Exception:
                     logger.exception("DAX L2 store failed for key %s", key)
-                    ok = False
-                per_key_results.append(ok)
-                if ok:
-                    stored_keys.append(key)
+                    success = False
         finally:
             bytes_transferred = self._config.slot_bytes * len(stored_keys)
             with self._lock:
                 self._completed_store_tasks[task_id] = L2StoreResult(
-                    all(per_key_results), bytes_transferred
+                    success, bytes_transferred
                 )
                 self._inflight_store_tasks -= 1
 
@@ -1247,6 +1254,8 @@ class DaxL2Adapter(L2AdapterInterface):
                     stored_keys,
                     [self._config.slot_bytes] * len(stored_keys),
                 )
+            if accessed_keys:
+                self._notify_keys_accessed(accessed_keys)
             self._signal_eventfd(self._store_efd)
 
     def _execute_lookup_task(
@@ -1380,19 +1389,10 @@ class DaxL2Adapter(L2AdapterInterface):
                 self._notify_keys_accessed(loaded_keys)
             self._signal_eventfd(self._load_efd)
 
-    def _store_one_locked(self, key: ObjectKey, obj: MemoryObj) -> bool:
-        mapped_entry = self._get_mapped_device_locked(key)
-        if mapped_entry is not None and mapped_entry.state in _WRITABLE_STATES:
-            ok = mapped_entry.core.put_many([key], [obj])[0]
-            if ok:
-                self._key_to_device[key] = mapped_entry.device_id
-                return True
-
+    def _store_new_key_locked(self, key: ObjectKey, obj: MemoryObj) -> bool:
+        """Try to place an uncached key on a writable device."""
         for entry in self._writable_devices_by_usage_locked(exclude_device_id=None):
-            if entry is mapped_entry:
-                continue
-            ok = entry.core.put_many([key], [obj])[0]
-            if ok:
+            if entry.core.put_many([key], [obj])[0]:
                 self._key_to_device[key] = entry.device_id
                 return True
         return False
