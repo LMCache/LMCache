@@ -28,6 +28,7 @@ import numpy as np
 # First Party
 from lmcache.v1.distributed.api import EncodedObjectKey  # noqa: F401  re-exported
 from lmcache.v1.distributed.api import Tier, validate_identity_tags
+from lmcache.v1.distributed.quota_manager import MAX_QUOTA_LIMIT_GB
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
 from lmcache.v1.mp_coordinator.views.key_directory import Placement
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
@@ -195,11 +196,11 @@ class SetQuotaRequest(BaseModel):
     """Body of ``PUT /quota/{cache_salt}``.
 
     Attributes:
-        limit_gb: Non-negative byte budget in GiB.
+        limit_gb: Byte budget in GiB, from 0 to ``MAX_QUOTA_LIMIT_GB``.
         tier: Cache tier the quota applies to (only ``l2`` is supported today).
     """
 
-    limit_gb: float = Field(ge=0.0)
+    limit_gb: float = Field(ge=0.0, le=MAX_QUOTA_LIMIT_GB)
     tier: Tier = Tier.L2
 
 
@@ -222,12 +223,12 @@ class QuotaConfigRequest(BaseModel):
 
     Attributes:
         default_limit_gb: Byte budget in GiB applied to salts with no
-            explicit quota entry. ``None`` (default) leaves unquota'd
-            salts exempt from eviction.
+            explicit quota entry, bounded like ``SetQuotaRequest.limit_gb``.
+            ``None`` (default) leaves unquota'd salts exempt from eviction.
         tier: Cache tier the config applies to (only ``l2`` today).
     """
 
-    default_limit_gb: float | None = Field(default=None, ge=0.0)
+    default_limit_gb: float | None = Field(default=None, ge=0.0, le=MAX_QUOTA_LIMIT_GB)
     tier: Tier = Tier.L2
 
 
