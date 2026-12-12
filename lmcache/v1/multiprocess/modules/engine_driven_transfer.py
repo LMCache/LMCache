@@ -885,6 +885,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         session = self._ctx.session_manager.get_or_create(
             key.request_id, entry.token_hasher
         )
+        session.claim_retrieve_locks(getattr(key, "worker_id", None) or 0)
         if chunk_start == 0:
             session.extras["retrieve_start_time"] = time.perf_counter()
             if response.success:

@@ -1093,6 +1093,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             for group_keys in self._ctx.resolve_obj_keys(key, groups, kv.token_hasher)
             for obj_key in group_keys
         ]
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is not None:
+            session.claim_retrieve_locks(getattr(key, "worker_id", None) or 0)
         storage_manager = self._ctx.storage_manager
         storage_manager.finish_read_by_owner(
             storage_manager.prepare_read_completion(
@@ -1181,6 +1184,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         event_backend = ring.event_backend
         assert event_backend is not None
         storage_manager = self._ctx.storage_manager
+        session = self._ctx.session_manager.get(key.request_id)
+        if session is not None:
+            session.claim_retrieve_locks(getattr(key, "worker_id", None) or 0)
         read_owners = self._ctx.get_read_owners(key.request_id)
         retained = [obj_key for group in plan for obj_key in group.keys]
         read_completion = storage_manager.prepare_read_completion(retained, read_owners)

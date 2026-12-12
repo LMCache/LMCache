@@ -5,7 +5,7 @@ in the multiprocess cache server.
 """
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, overload
 import threading
@@ -54,6 +54,9 @@ class Session:
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    retrieve_locks_claimed: bool = False
+    _claimed_retrieve_workers: set[int] = field(default_factory=set, repr=False)
+    _released_lookup_keys: set[ObjectKey] = field(default_factory=set, repr=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -233,6 +236,9 @@ class Session:
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()
+            self.retrieve_locks_claimed = False
+            self._claimed_retrieve_workers.clear()
+            self._released_lookup_keys.clear()
 
     def record_prefetch_result(
         self,
@@ -245,11 +251,42 @@ class Session:
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
+            self.retrieve_locks_claimed = False
+            self._claimed_retrieve_workers.clear()
+            self._released_lookup_keys.clear()
 
     def get_prefetch_owners(self) -> dict[ObjectKey, int]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
+
+    def claim_retrieve_locks(self, worker_id: int = 0) -> bool:
+        """Atomically claim one-shot ownership of this worker's lookup read locks."""
+        with self._lock:
+            if worker_id in self._claimed_retrieve_workers:
+                return False
+            self._claimed_retrieve_workers.add(worker_id)
+            self.retrieve_locks_claimed = True
+            return True
+
+    def mark_lookup_keys_released(self, keys: Sequence[ObjectKey]) -> None:
+        """Record keys whose lookup read locks were released by FREE_LOOKUP_LOCKS."""
+        with self._lock:
+            self._released_lookup_keys.update(keys)
+
+    def consume_unreleased_prefetch_owners(self) -> dict[ObjectKey, int]:
+        """Atomically claim consumed prefetch read locks not yet retrieved or freed."""
+        with self._lock:
+            if self.retrieve_locks_claimed or self.prefetch_hit_chunks < 0:
+                return {}
+            self.retrieve_locks_claimed = True
+            if not self._prefetch_owners:
+                return {}
+            return {
+                k: v
+                for k, v in self._prefetch_owners.items()
+                if k not in self._released_lookup_keys
+            }
 
 
 class SessionManager:
