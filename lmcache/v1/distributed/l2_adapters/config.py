@@ -516,9 +516,15 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
 
         if type_name not in _L2_ADAPTER_CONFIG_REGISTRY:
             known = ", ".join(sorted(_L2_ADAPTER_CONFIG_REGISTRY)) or "(none)"
+            # First Party
+            from lmcache.v1.distributed.l2_adapters.factory import (  # noqa: PLC0415
+                unavailable_dependency_note,
+            )
+
             raise ValueError(
                 f"--l2-adapter #{i + 1}: unknown adapter type "
                 f"{type_name!r}. Known: {known}"
+                + unavailable_dependency_note(type_name)
             )
 
         config_cls = _L2_ADAPTER_CONFIG_REGISTRY[type_name]
