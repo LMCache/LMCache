@@ -1343,8 +1343,14 @@ class UnifiedLMCacheMPConnector:
         if start >= end:
             return
 
-        if self.is_lookup_leader:
-            key = self._create_key(operation, start=start, end=end, worker_id=None)
+        # The server releases an unfull chunk at any unaligned end, and this
+        # lookup's chunk-aligned hit locked none: send whole chunks only. The
+        # chunk holding ``end`` stays locked for the retrieve.
+        release_end = end // self.chunk_size * self.chunk_size
+        if self.is_lookup_leader and start < release_end:
+            key = self._create_key(
+                operation, start=start, end=release_end, worker_id=None
+            )
             self._track_control_future(
                 self._req_client.free_lookup_locks(key, self.kv_world_size)
             )

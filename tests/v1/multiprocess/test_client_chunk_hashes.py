@@ -354,11 +354,11 @@ def test_caller_hashes_must_cover_whole_chunks_to_end(
         scheduler.maybe_submit_lookup_request("req", [], chunk_hashes=b"x")
     with pytest.raises(ValueError, match="expected 3"):
         scheduler.free_lookup_locks([], 0, 3 * CHUNK + 5, "req", chunk_hashes=hashes)
-    # A partial last chunk adds no hash.
+    # A partial last chunk adds no hash, and the release stops before it.
     scheduler.free_lookup_locks(
         [], CHUNK, 3 * CHUNK + 5, "req", chunk_hashes=hashes[: 3 * CHUNK_HASH_BYTES]
     )
-    assert client.free_lookup_locks.call_args.args[0].end == 3 * CHUNK + 5
+    assert client.free_lookup_locks.call_args.args[0].end == 3 * CHUNK
 
 
 def test_caller_hashes_need_client_chunk_hashes(

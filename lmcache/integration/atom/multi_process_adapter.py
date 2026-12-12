@@ -262,8 +262,12 @@ class AtomMPSchedulerAdapter:
 
         ``chunk_hashes`` (``lmcache_chunk_hashes`` of the prompt's complete
         chunks in ``[0, end)``) name the prompt in place of ``token_ids``;
-        requires ``client_chunk_hashes=True``.
+        requires ``client_chunk_hashes=True``. An ``end`` inside a chunk
+        releases only the whole chunks below it: the lookup's chunk-aligned
+        hit locked no unfull chunk, and the server releases one at any
+        unaligned end.
         """
+        end = end // self.lmcache_tokens_per_chunk * self.lmcache_tokens_per_chunk
         if chunk_hashes is not None:
             chunk_hashes = _caller_chunk_hashes(
                 chunk_hashes,
