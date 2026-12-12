@@ -1141,6 +1141,53 @@ def test_blend_compact_id_reuse_resets_same_hash_row(
     assert matches[0].old_st == 23
 
 
+@pytest.mark.parametrize("dedup_content", [False, True])
+def test_blend_duplicate_token_hash_within_batch_does_not_leak_compact_id(
+    dedup_content: bool,
+) -> None:
+    """Duplicate token_hashes within one batch must be registered once so no
+    compact ID is orphaned and leaked across evictions."""
+    matcher = _SmallTableBlendTokenRangeMatcher(
+        chunk_size=1, dedup_content=dedup_content
+    )
+
+    for token_id in range(1, 2 * COMPACT_ID_TEST_TABLE_SIZE + 1):
+        token_hash = ObjectKey.IntHash2Bytes(token_id)
+        assert (
+            matcher.on_new_token_hashes([token_id, token_id], [token_hash, token_hash])
+            == 1
+        )
+        matches = matcher.match_sub_sequence([token_id])
+        assert [match.hash for match in matches] == [token_hash]
+        assert matches[0].old_st == 0
+
+        assert matcher.remove_chunks([token_hash]) == 1
+        assert matcher.match_sub_sequence([token_id]) == []
+
+
+@pytest.mark.parametrize("dedup_content", [False, True])
+def test_blend_duplicate_token_hash_within_batch_leaves_no_orphaned_slot(
+    dedup_content: bool,
+) -> None:
+    """A duplicate token_hash with different content in the same batch must
+    not leave an orphaned compact ID that causes phantom matches after removal
+    and re-registration."""
+    matcher = _SmallTableBlendTokenRangeMatcher(
+        chunk_size=1, dedup_content=dedup_content
+    )
+    token_hash = ObjectKey.IntHash2Bytes(42)
+
+    assert matcher.on_new_token_hashes([1, 2], [token_hash, token_hash]) == 1
+    assert matcher.remove_chunks([token_hash]) == 1
+    assert matcher.on_new_token_hashes([3], [token_hash], position_offset=99) == 1
+
+    assert matcher.match_sub_sequence([1]) == []
+    assert matcher.match_sub_sequence([2]) == []
+    matches = matcher.match_sub_sequence([3])
+    assert [match.hash for match in matches] == [token_hash]
+    assert matches[0].old_st == 99
+
+
 # -- Config -------------------------------------------------------------------
 
 
