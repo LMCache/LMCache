@@ -6,11 +6,23 @@ from unittest.mock import MagicMock, patch
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.v1.common.custom_types import (
+    IPCCacheServerKey,
+    RegisterEngineDrivenContextPayload,
+)
+from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import MemoryLayoutDesc, PrefetchResult
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+    EngineDrivenTransferModule,
+)
+from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.server import MPCacheServer
+from lmcache.v1.transport.tensor_wire import encode_tensors
 
 
 def _storage_manager_config() -> MagicMock:
@@ -73,3 +85,106 @@ def test_server_status_reports_default_chunk_size() -> None:
         assert status["chunk_size"] == 256
         assert status["hash_algorithm"] == "blake3"
         assert status["active_sessions"] == 0
+
+
+@pytest.mark.parametrize("chunk_size", [320, 512])
+def test_lookup_early_exit_preserves_registered_token_hasher(
+    chunk_size: int,
+) -> None:
+    """Empty-chunk-hash early exits must keep the registered token hasher."""
+    layout = MemoryLayoutDesc(
+        shapes=[torch.Size([2, 1, chunk_size, 4])], dtypes=[torch.float32]
+    )
+    with (
+        patch("lmcache.v1.multiprocess.engine_context.StorageManager") as storage_mgr,
+        patch("lmcache.v1.multiprocess.engine_context.get_event_bus") as get_bus,
+    ):
+        get_bus.return_value.has_subscribers.return_value = False
+        storage_mgr.return_value.query_prefetch_status.return_value = PrefetchResult(
+            hit_cells=[], l1_hit_cells=[], l2_hit_cells=[]
+        )
+        ctx = _context(chunk_size=256)
+        module = LookupModule(ctx)
+        try:
+            ctx.layout_desc_registry.register(
+                "model-a", 1, layout, chunk_size, "blake3"
+            )
+            short_key = IPCCacheServerKey.from_token_ids(
+                "model-a", 1, None, list(range(100)), start=0, end=0, request_id="req-1"
+            )
+            module.lookup(short_key, tp_size=1)
+            assert module.query_prefetch_status("req-1") == 0
+            store_key = IPCCacheServerKey.from_token_ids(
+                "model-a", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-1"
+            )
+            expected = TokenHasher(chunk_size, "blake3").compute_packed_chunk_hashes(
+                store_key.token_bytes
+            )
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-a", 1)
+            assert [
+                k.chunk_hash for k in ctx.resolve_obj_keys(store_key, [0], hasher)[0]
+            ] == expected
+        finally:
+            module.close()
+            ctx.close()
+
+
+@pytest.mark.parametrize("chunk_size", [320, 512])
+def test_engine_driven_inline_transfer_uses_registered_token_hasher(
+    chunk_size: int,
+) -> None:
+    """Engine-driven prepare/commit must pass the registered token hasher."""
+    with (
+        patch("lmcache.v1.multiprocess.engine_context.StorageManager") as storage_mgr,
+        patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
+    ):
+        mgr = storage_mgr.return_value
+        mgr.is_multi_l1 = False
+        mgr.reserve_write.return_value = {}
+        mgr.read_prefetched_results.return_value.__enter__.return_value = []
+        ctx = _context(chunk_size=256)
+        module = EngineDrivenTransferModule(ctx)
+        try:
+            module.register_kv_cache_engine_driven_context(
+                RegisterEngineDrivenContextPayload(
+                    instance_id=1,
+                    model_name="model-b",
+                    world_size=1,
+                    block_size=16,
+                    num_layers=1,
+                    hidden_dim_size=4,
+                    dtype_str="float32",
+                    use_mla=False,
+                    chunk_size=chunk_size,
+                    num_physical_slots=chunk_size,
+                )
+            )
+            key = IPCCacheServerKey.from_token_ids(
+                "model-b", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-ed"
+            )
+            payload = encode_tensors([torch.zeros((2, 1, chunk_size, 4))])
+            expected = TokenHasher(chunk_size, "blake3").compute_packed_chunk_hashes(
+                key.token_bytes
+            )
+            module.prepare_store(key, instance_id=1)
+            assert module.commit_store(key, instance_id=1, cpu_data=payload) is True
+            assert [
+                k.chunk_hash for k in mgr.reserve_write.call_args.args[0]
+            ] == expected
+            ctx.session_manager.remove("req-ed")
+            mgr.reserve_write.reset_mock()
+            assert module.commit_store(key, instance_id=1, cpu_data=payload) is True
+            assert [
+                k.chunk_hash for k in mgr.reserve_write.call_args.args[0]
+            ] == expected
+            ctx.session_manager.remove("req-ed")
+            module.prepare_retrieve(key, instance_id=1)
+            ctx.session_manager.remove("req-ed")
+            assert module.commit_retrieve(key, instance_id=1) is True
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-b", 1)
+            assert [
+                k.chunk_hash for k in ctx.resolve_obj_keys(key, [0], hasher)[0]
+            ] == expected
+        finally:
+            module.close()
+            ctx.close()

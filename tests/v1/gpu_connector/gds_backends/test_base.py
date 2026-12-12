@@ -106,6 +106,7 @@ def extra_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         ("12.9", None, "hipfile", "ROCm"),
         (None, None, "ugds", "ROCm or CUDA"),
         (None, None, "phx", "ROCm or CUDA"),
+        (None, "6.3", "opends", "CUDA"),
         (None, None, "auto", "no default GDS backend"),
     ],
 )
@@ -118,6 +119,7 @@ def test_existing_backend_restrictions_are_preserved(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", cuda_version)
     monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(torch, "npu", None, raising=False)
     with pytest.raises(ValueError, match=error):
         create_backend(name)
 
@@ -143,6 +145,7 @@ def test_new_backend_needs_no_public_platform_or_dispatch_change(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch, "npu", None, raising=False)
     backend = create_backend(selection)
     assert isinstance(backend, OtherBackend)
     ctx = GDSContext(backend)
@@ -243,3 +246,10 @@ def test_context_keeps_submission_until_completion_and_closes_in_order(
         "close_handle",
         "close_driver",
     ]
+
+
+def test_a_backend_has_no_aligned_streams_unless_it_says_so() -> None:
+    backend = OtherBackend()
+    assert not backend.supports_aligned_streams()
+    with pytest.raises(NotImplementedError):
+        backend.register_aligned_stream(7)

@@ -18,7 +18,6 @@ import time
 import grpc
 import pytest
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.kv_event_subscriber import (
@@ -383,31 +382,6 @@ def test_module_annotations_cover_and_match_generated_grpc_methods() -> None:
         validate_method_handler(codec, handlers[codec.operation])
 
 
-def test_grpc_imports_do_not_load_zmq_runtime() -> None:
-    """The gRPC transport imports without loading the ZMQ runtime."""
-    script = r"""
-import importlib.abc
-import sys
-
-banned = (
-    "lmcache.v1.multiprocess.transport.zmq_impl",
-)
-
-
-class LegacyProtocolBlocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if any(fullname == name or fullname.startswith(name + ".") for name in banned):
-            raise ImportError(f"gRPC imported legacy module: {fullname}")
-        return None
-
-
-sys.meta_path.insert(0, LegacyProtocolBlocker())
-import lmcache.v1.client.transport.grpc_impl.client
-import lmcache.v1.multiprocess.transport.grpc_impl.server
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
 def test_grpc_client_import_does_not_load_server_implementation() -> None:
     """Creating a gRPC request client loads no server code, lazily or not."""
     script = r"""
@@ -481,7 +455,7 @@ def test_generated_protobuf_type_stubs_are_available() -> None:
     """Generated protobuf modules include static type information."""
     module_names = (
         "common_pb2",
-        "p2p_service_pb2",
+        "cache_server.p2p.p2p_service_pb2",
     )
     package = "lmcache.v1.transport.grpc._proto_gen"
 
@@ -636,7 +610,7 @@ def test_service_message_codec_registry_round_trips_custom_types() -> None:
         "lmcache.v1.transport.grpc._proto_gen.common_pb2"
     )
     p2p_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.p2p_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2"
     )
 
     wrapper = CpuShmTensorWrapper(
@@ -663,7 +637,7 @@ def test_response_encoder_compiles_its_codec_once(
 ) -> None:
     """Encoding many responses compiles the structural codec only once."""
     kv_event_service_pb2 = importlib.import_module(
-        "lmcache.v1.transport.grpc._proto_gen.kv_event_service_pb2"
+        "lmcache.v1.transport.grpc._proto_gen.cache_server.client.kv_event_service_pb2"
     )
     compiled: list[Any] = []
     compile_message_codec = proto_codec._compile_message_codec
@@ -687,23 +661,13 @@ def test_response_encoder_compiles_its_codec_once(
     assert len(compiled) == after_first
 
 
-def test_tcp_alias_preserves_caller_context() -> None:
-    """A ``tcp://`` endpoint reaches a gRPC server and leaves caller context open."""
+def test_tcp_alias_reaches_grpc_server() -> None:
+    """A ``tcp://`` endpoint reaches a gRPC server."""
 
     class Health:
         @request_handler()
         def ping(self, instance_id: int | None) -> bool:
             return instance_id is None
-
-    class CallerContext:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-        def term(self) -> None:
-            self.closed = True
 
     server = GrpcMultiprocessServer(
         "grpc://127.0.0.1:0",
@@ -711,14 +675,12 @@ def test_tcp_alias_preserves_caller_context() -> None:
         max_gpu_workers=1,
         grpc_server_workers=1,
     )
-    context = CallerContext()
     with closing(server):
         server.add_modules([Health()])
         server.start()
         url = f"tcp://127.0.0.1:{server.bound_port}"
-        with closing(RequestClientFactory.create(url, context=context)) as client:
+        with closing(RequestClientFactory.create(url)) as client:
             assert client.ping(None).result(timeout=5) is True
-        assert not context.closed
 
 
 def test_generated_grpc_services_communicate_end_to_end(
@@ -1146,28 +1108,3 @@ def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
 
 def _affinity_workers() -> int:
     return sum(t.name.startswith("grpc-affinity") for t in threading.enumerate())
-
-
-def test_client_reports_a_zmq_server_instead_of_waiting() -> None:
-    """Unary and streaming calls to a ZMQ server fail with a clear error
-    instead of waiting for a gRPC server that never comes, including calls
-    already in flight."""
-    router = zmq.Context.instance().socket(zmq.ROUTER)
-    port = router.bind_to_random_port("tcp://127.0.0.1")
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
-    try:
-        in_flight = client.noop()
-        stream = client.subscribe_kv_events(1, "model", 0, 16)
-        with pytest.raises(ConnectionError, match="speaks ZMQ"):
-            in_flight.result(timeout=10)
-        with pytest.raises(ConnectionError, match="speaks ZMQ"):
-            next(stream)
-        with pytest.raises(ConnectionError, match="--transport grpc") as first:
-            client.noop().result(timeout=1)
-        assert "tcp://" not in str(first.value)
-        with pytest.raises(ConnectionError, match="speaks ZMQ") as second:
-            client.noop().result(timeout=1)
-        assert first.value is not second.value
-    finally:
-        client.close()
-        router.close(linger=0)

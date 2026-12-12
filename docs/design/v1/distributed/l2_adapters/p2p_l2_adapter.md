@@ -238,8 +238,8 @@ the peer to discard the buffers it reserved, so they do not stay reserved
 until the peer's write TTL.
 
 Why callbacks and not polling or waiting: the original store-path implementation
-was measured across two nodes with about 1 GB per task over ZMQ (median
-per-task latency):
+was measured across two nodes with about 1 GB per task (median per-task
+latency):
 
 | Object size × count | Poll every step on the 5 ms pulse | Wait for the reservation in `submit_store_task` | Callbacks |
 |---|---|---|---|

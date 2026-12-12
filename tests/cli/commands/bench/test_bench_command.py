@@ -602,6 +602,7 @@ class TestBenchCommandOrchestrator:
         mock_resolve.assert_called_once_with(
             "http://localhost:8080",
             "test-model",
+            {},
         )
 
     @patch(

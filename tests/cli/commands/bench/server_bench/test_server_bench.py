@@ -671,6 +671,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is not None
         assert result == {"layer_0": ["a" * 32, "b" * 32]}
@@ -689,6 +690,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is None
 
@@ -938,7 +940,7 @@ class TestClientMultiWorker:
         )
         bench = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-bench-group-support",
+                rpc_url="grpc+unix:///tmp/test-bench-group-support",
                 http_url="",
                 mode=mode,
                 transfer_mode=transfer_mode,
@@ -1020,7 +1022,7 @@ class TestClientMultiWorker:
         monkeypatch.setattr(worker_transfer, "wrap_kv_caches", lambda caches: [])
         bench_client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-runtime-rollback",
+                rpc_url="grpc+unix:///tmp/test-runtime-rollback",
                 http_url="",
                 mode="cpu",
                 transfer_mode=transfer_mode,
@@ -1199,7 +1201,7 @@ class TestClientMultiWorker:
         kv_size = 1 if is_mla else 2
         bench_client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-runtime",
+                rpc_url="grpc+unix:///tmp/test-runtime",
                 http_url="",
                 mode="cpu",
                 transfer_mode=transfer_mode,
@@ -1463,7 +1465,7 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: None)
     bench = ServerBenchClient(
         BenchConfig(
-            rpc_url="ipc:///tmp/test-bench-event-lifetime",
+            rpc_url="grpc+unix:///tmp/test-bench-event-lifetime",
             http_url="",
             mode="cpu",
             transfer_mode="lmcache_driven",

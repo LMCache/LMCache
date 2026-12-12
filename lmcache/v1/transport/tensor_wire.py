@@ -106,9 +106,7 @@ def _encode_frames(
         shape = tuple(tensor.shape)
         if len(shape) > 16:
             raise ValueError("Inline tensor rank exceeds 16")
-        raw = memoryview(
-            tensor.detach().contiguous().view(torch.uint8).numpy().tobytes()
-        )
+        raw = tensor.detach().contiguous().view(torch.uint8).flatten().numpy().data
         if len(raw) > _MAX_TENSOR_BYTES:
             raise ValueError("Inline tensor exceeds 2 GiB")
         total_bytes += len(raw)
