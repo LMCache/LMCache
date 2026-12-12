@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Callable
+from dataclasses import replace
 import asyncio
 import time
 
@@ -18,6 +19,7 @@ from lmcache.v1.mp_coordinator.api import (
     CacheEventEntry,
     CacheEventType,
 )
+from lmcache.v1.mp_coordinator.background_loops import BackgroundLoops
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.controllers import build_controllers
 from lmcache.v1.mp_coordinator.controllers.base import ControllerRuntime
@@ -386,6 +388,7 @@ async def test_execute_evictions_dispatches_to_registered_instance():
                 "kv_rank": 0,
                 "object_group_id": 0,
                 "cache_salt": "alice",
+                "tags": {},
             }
         ]
     }
@@ -631,7 +634,8 @@ def test_list_pins_reflects_unpin_and_drop():
     ctrl, _, _ = _setup()
     k1 = _make_key("a", h="01")
     k2 = _make_key("a", h="02")
-    ctrl.pin([k1, k1, k2])
+    ctrl.pin([k1, k2])
+    ctrl.pin([k1])
 
     ctrl.unpin([k1])
     assert ctrl.list_pins("", "", 0, 10) == (2, [PinnedKey(k1, 1), PinnedKey(k2, 1)])
@@ -808,15 +812,39 @@ async def test_the_loop_evicts_on_each_tick_until_stopped():
     k = _make_key("alice", h="aa")
     _store(ctrl, kd, k, 100)
     qs.set_quota("alice", 0)  # ratio=1.0 → full eviction
-    dispatched, handler = _recorder()
+    dispatched: list[str] = []
+    arrived = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        dispatched.append(str(request.url))
+        arrived.set()
+        return httpx.Response(200, json={"requested": 1, "adapter": "s3", "ok": True})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         async with ctrl.run(ControllerRuntime(http_client=client)):
-            # Long enough for several ticks, short enough to keep the test fast.
-            await asyncio.sleep(0.1)
+            await asyncio.wait_for(arrived.wait(), timeout=5.0)
 
     assert dispatched, "the loop never dispatched an eviction"
     assert dispatched[0] == "http://10.0.0.1:8000/cache/objects"
+
+
+def _ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"requested": 0, "adapter": "s3", "ok": True})
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_is_reported_as_the_eviction_background_loop():
+    ctrl, _, _ = _setup(eviction_ratio=1.0, check_interval=0.01)
+    loops = BackgroundLoops()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ok)) as client:
+        async with ctrl.run(
+            ControllerRuntime(http_client=client, background_loops=loops)
+        ):
+            while not loops.stats()["eviction"].passes_ok:
+                await asyncio.sleep(0.005)
+
+    assert loops.stats()["eviction"].interval_seconds == 0.01
 
 
 @pytest.mark.asyncio
@@ -906,3 +934,126 @@ async def test_the_controller_dispatches_to_the_shared_membership_view():
         await ctrl.wait_for_in_flight_dispatches()
 
     assert dispatched == ["http://10.9.9.9:8000/cache/objects"]
+
+
+# -- Pins across object groups ------------------------------------------------
+#
+# A pin protects a chunk, and under --separate-object-groups a chunk is stored
+# once per object group, so a pin on any group's key covers all of them.
+
+
+def _in_group(key: ObjectKey, group: int) -> ObjectKey:
+    return replace(key, identity=replace(key.identity, object_group_id=group))
+
+
+def test_a_pin_covers_its_chunk_in_every_object_group():
+    ctrl, _, kd = _setup(eviction_ratio=1.0)
+    k = _make_key("a")
+    for group in (0, 1, 2):
+        _store(ctrl, kd, _in_group(k, group), 100)
+
+    ctrl.pin([k])
+
+    assert ctrl.compute_eviction_plan() == {}
+    assert ctrl.filter_unpinned([_in_group(k, 1), _in_group(k, 2)]) == []
+
+
+def test_pins_on_different_groups_of_one_chunk_share_a_count():
+    """One entry per chunk, so pins taken through different groups add up
+    and each needs its own unpin."""
+    ctrl, _, _ = _setup()
+    k = _make_key("a")
+
+    ctrl.pin([_in_group(k, 1)])
+    ctrl.pin([_in_group(k, 2)])
+    ctrl.unpin([k])
+
+    assert ctrl.filter_unpinned([k]) == []
+    assert ctrl.list_pins("", "", 0, 10)[0] == 1
+
+
+def test_drop_pins_clears_every_group():
+    ctrl, _, _ = _setup()
+    k = _make_key("a")
+    ctrl.pin([k])
+
+    ctrl.drop_pins([_in_group(k, 2)])
+
+    assert ctrl.filter_unpinned([k, _in_group(k, 1)]) == [k, _in_group(k, 1)]
+
+
+def test_restored_pins_on_other_groups_merge_into_one_entry():
+    """A captured table with entries for several groups of one chunk loads
+    as one entry carrying their combined count, so it takes that many
+    unpins to release."""
+    source, _, _ = _setup()
+    k = _make_key("a")
+    source.pin([k])
+    entry = dict(source.capture()["entries"][0])
+    other_group = {**entry, "key": {**entry["key"], "object_group_id": 2}}
+
+    ctrl, _, _ = _setup()
+    ctrl.restore({"entries": [entry, other_group]})
+
+    total, pins = ctrl.list_pins("", "", 0, 10)
+    assert total == 1
+    ctrl.unpin([k])
+    assert ctrl.filter_unpinned([k]) == []  # one of the two pins remains
+    ctrl.unpin([k])
+    assert ctrl.filter_unpinned([k]) == [k]
+
+
+# -- Pins across ranks ----------------------------------------------------------
+#
+# A TP=2 chunk is stored once per rank. A pin on any rank's key covers every
+# rank of that world size: otherwise eviction or a delete could take one rank's
+# share and leave the pinned chunk unusable.
+
+
+def _on_rank(key: ObjectKey, world_size: int, rank: int) -> ObjectKey:
+    kv_rank = ObjectKey.ComputeKVRank(world_size, rank, world_size, rank)
+    return replace(key, identity=replace(key.identity, kv_rank=kv_rank))
+
+
+def test_a_pin_covers_its_chunk_on_every_rank_of_its_world_size():
+    ctrl, _, kd = _setup(eviction_ratio=1.0)
+    k = _make_key("a")
+    rank0, rank1 = _on_rank(k, 2, 0), _on_rank(k, 2, 1)
+    other_setup = _on_rank(k, 1, 0)
+    for key in (rank0, rank1, other_setup):
+        _store(ctrl, kd, key, 100)
+
+    ctrl.pin([rank0])
+
+    assert ctrl.compute_eviction_plan()["a"] == [other_setup]
+    assert ctrl.filter_unpinned([rank1, other_setup]) == [other_setup]
+
+
+def test_one_pin_call_counts_each_chunk_once():
+    """A tokens-form pin at TP=2 names each chunk once per rank; it counts
+    once, so one unpin, by any rank's key, releases it."""
+    ctrl, _, _ = _setup()
+    rank0, rank1 = _on_rank(_make_key("a"), 2, 0), _on_rank(_make_key("a"), 2, 1)
+
+    ctrl.pin([rank0, rank1])
+    ctrl.unpin([rank1])
+
+    assert ctrl.filter_unpinned([rank0, rank1]) == [rank0, rank1]
+
+
+def test_restored_per_rank_pins_load_as_one_pin():
+    """A table saved while pins were per rank holds one entry per rank of a
+    chunk, written by the same pin calls; they load as one pin, not their sum,
+    so the matching unpins still release it."""
+    source, _, _ = _setup()
+    rank0, rank1 = _on_rank(_make_key("a"), 2, 0), _on_rank(_make_key("a"), 2, 1)
+    source.pin([rank0])
+    entry = dict(source.capture()["entries"][0])
+    rank1_entry = {**entry, "key": {**entry["key"], "kv_rank": rank1.kv_rank}}
+
+    ctrl, _, _ = _setup()
+    ctrl.restore({"entries": [entry, rank1_entry]})
+
+    assert ctrl.list_pins("", "", 0, 10)[0] == 1
+    ctrl.unpin([rank0])
+    assert ctrl.filter_unpinned([rank1]) == [rank1]

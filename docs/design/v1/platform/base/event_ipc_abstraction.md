@@ -110,6 +110,7 @@ lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
 lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
 lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
 ```
@@ -134,6 +135,15 @@ it to `torch.cuda`. Other accelerators must explicitly register a compatible
 backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
+
+### ROCm backend
+
+ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
+waits for the event on the host instead of queueing a stream wait, and falls
+back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
+a kernel that holds a compute unit; from 7.14 on it is a command-processor
+barrier. See `../devices/rocm/host_event_wait.md`.
 
 ### MUSA backend
 
@@ -187,7 +197,8 @@ backend works across containers that share no host IPC namespace or
 `/dev/shm` (see `../cuda/timeline_semaphore_event_ipc.md`), while
 `DefaultEventIPCBackend` uses CUDA interprocess event handles. The switch is
 set at process initialization from `lmcache.mp.isolated_ipc` (vLLM connector
-extra_config) and `--isolated-ipc` (MP server CLI), before the first backend
+extra_config), `--isolated-ipc` (MP server CLI) and `lmcache bench server
+--isolated-ipc`, before the first backend
 resolution; the selection is module-level, not spec-instance state, so every
 `DeviceSpec` instance in the process resolves identically.
 
@@ -218,8 +229,8 @@ or support probing for each event operation.
 The following generic modules use only the platform API:
 
 - `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py`
-- `lmcache/v1/multiprocess/futures.py`
-- `lmcache/v1/multiprocess/transfer_context/worker_transfer.py`
+- `lmcache/v1/transport/futures.py`
+- `lmcache/v1/client/worker_transfer.py`
 
 `DeviceMessagingFuture` is the device-neutral implementation. The old
 `CUDAMessagingFuture` name remains an alias, and `to_cuda_future()` remains an

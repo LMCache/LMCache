@@ -154,8 +154,9 @@ class CudaProfile(BuildProfile):
                 "lmcache.cuda_ops",
                 sources=cuda_sources,
                 include_dirs=[CSRC_DIR],
+                define_macros=[("LMCACHE_TORCH_CUDA_GIL_FREE_OPS", "1")],
                 extra_compile_args={
-                    "cxx": [flag_cxx_abi, "-std=c++17"],
+                    "cxx": [flag_cxx_abi],
                     "nvcc": nvcc_flags,
                 },
             ),

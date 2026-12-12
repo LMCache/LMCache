@@ -4,8 +4,14 @@ Eviction policies for L1 cache management
 """
 
 # First Party
+from lmcache.v1.distributed.eviction_policy.arc import (
+    ARCEvictionPolicy,
+)
 from lmcache.v1.distributed.eviction_policy.factory import (
     CreateEvictionPolicy,
+)
+from lmcache.v1.distributed.eviction_policy.fifo import (
+    FIFOEvictionPolicy,
 )
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
@@ -18,6 +24,8 @@ from lmcache.v1.distributed.eviction_policy.noop import (
 )
 
 __all__ = [
+    "ARCEvictionPolicy",
+    "FIFOEvictionPolicy",
     "LRUEvictionPolicy",
     "NoOpEvictionPolicy",
     "IsolatedLRUEvictionPolicy",

@@ -1,11 +1,11 @@
 lmcache server
 ==============
 
-The ``lmcache server`` command launches the standalone LMCache
-Multi-Process (MP) server, which exposes a configurable ZMQ or gRPC request
-endpoint and an HTTP frontend (status, healthcheck, cache-clear, checksum
-APIs). It is the server that ``lmcache describe``, ``lmcache ping kvcache``,
-``lmcache kvcache``, and ``lmcache bench server`` talk to.
+The ``lmcache server`` command launches the standalone LMCache Multi-Process
+(MP) server, which exposes a gRPC request endpoint and an HTTP frontend (status,
+healthcheck, cache-clear, checksum APIs). It is the server that
+``lmcache describe``, ``lmcache ping kvcache``, ``lmcache kvcache``, and
+``lmcache bench server`` talk to.
 
 .. note::
 
@@ -47,18 +47,22 @@ Commonly used flags include:
 
    * - Flag
      - Description
-   * - ``--transport {zmq,grpc}``
-     - Request transport exposed by the server (default: ``zmq``).
+   * - ``--transport``
+     - Request transport exposed by the server (default: ``grpc``).
+       See :doc:`/mp/request_transport`.
    * - ``--host HOST``
      - Bind address for the server.
    * - ``--port PORT``
      - Request-transport port.
    * - ``--chunk-size N``
-     - KV cache chunk size in tokens.
+     - Minimum KV cache chunk size in tokens. MP integrations can resolve a
+       larger effective size per model and world size. CacheBlend and
+       Coordinator require the configured size to match every model's
+       effective size. See :doc:`/mp/chunk_size_negotiation`.
    * - ``--l1-size-gb GB``
      - L1 (CPU/DRAM) cache capacity in GB.
    * - ``--eviction-policy POLICY``
-     - L1 eviction policy (e.g. ``LRU``).
+     - L1 eviction policy (``LRU``, ``ARC``, ``IsolatedLRU``, or ``noop``).
    * - ``--eviction-trigger-watermark RATIO``
      - L1 fill ratio at which eviction begins.
    * - ``--eviction-ratio RATIO``
@@ -67,6 +71,15 @@ Commonly used flags include:
      - Base number of request worker threads.
    * - ``--grpc-server-workers N``
      - gRPC dispatch threads (used only with ``--transport grpc``).
+   * - ``--grpc-server-mode {auto,sync,aio,native}``
+     - gRPC server implementation (used with ``--transport grpc`` and by
+       the P2P listener).
+       Default is ``auto``, which picks ``native`` when the
+       ``pygrpc-native`` package is installed and ``aio`` otherwise.
+   * - ``--api-key-file PATH``
+     - Read a key accepted by the HTTP API and the request transport. Repeat
+       during key rotation. The gRPC server enforces it; see
+       :doc:`/mp/request_transport`.
    * - ``--coordinator-url URL``
      - Register with an MP coordinator at this base URL (e.g.
        ``http://coordinator:9300``). Opt-in; enables fleet registration. See
@@ -83,6 +96,18 @@ Commonly used flags include:
        and eviction, and the blend index behind fleet CacheBlend matching.
    * - ``--coordinator-event-flush-interval SECONDS``
      - Seconds between cache-event batch flushes (``> 0``, default ``1``).
+   * - ``--coordinator-event-transport {http,kafka}``
+     - Cache-event transport (default ``http``). ``kafka`` publishes each
+       batch to a Kafka topic instead of ``POST /events``; it needs the
+       optional ``lmcache[kafka]`` extra. See :doc:`/mp/coordinator`.
+   * - ``--coordinator-kafka-bootstrap-servers SERVERS``
+     - Comma-separated Kafka bootstrap servers. Required with
+       ``--coordinator-event-transport kafka``.
+   * - ``--coordinator-kafka-topic TOPIC``
+     - Kafka topic receiving cache events (default ``lmcache-cache-events``).
+   * - ``--coordinator-kafka-delivery-timeout SECONDS``
+     - Seconds the producer retries a record before dropping it (``> 0``,
+       default ``300``).
    * - ``--p2p-advertise-url HOST:PORT``
      - Enable P2P KV cache sharing and advertise this server's
        transfer-channel endpoint to peers (e.g. ``10.0.0.1:8500``). Setting it
@@ -92,6 +117,11 @@ Commonly used flags include:
      - Address the transfer-channel server binds to. Defaults to
        ``--p2p-advertise-url``. Set it when the advertised address differs from
        the bind address (e.g. bind ``0.0.0.0`` while advertising a routable IP).
+   * - ``--p2p-rpc-port PORT``
+     - Independent P2P gRPC control port, bound on ``--host`` (default ``0``:
+       OS-assigned). Pin and allow this port when a firewall, Docker port
+       mapping, or NetworkPolicy restricts reachable ports; allowing only
+       the worker ``--port`` is insufficient.
    * - ``--p2p-lookup-timeout SECONDS``
      - Deadline for a peer lookup before it counts as a miss (default ``30``).
    * - ``--p2p-load-timeout SECONDS``
@@ -99,8 +129,13 @@ Commonly used flags include:
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
-   * - ``--trace-level {storage}``
-     - Enable storage-level trace recording (see :doc:`trace`).
+   * - ``--server-module JSON``
+     - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
+       See :doc:`/developer_guide/extending_lmcache/server_modules`.
+   * - ``--trace-level {storage,events}``
+     - Enable trace recording: ``storage`` records StorageManager calls for
+       replay, ``events`` records the cache-event stream emitted for the
+       coordinator, with or without one configured (see :doc:`trace`).
    * - ``--trace-output PATH``
      - Destination for recorded ``.lct`` trace files.
 

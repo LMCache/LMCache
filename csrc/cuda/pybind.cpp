@@ -16,11 +16,49 @@
 #include <torch/torch.h>
 #include <torch/extension.h>
 #include <iostream>
+#include <memory>
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  #include <c10/cuda/CUDACachingAllocator.h>
+  #include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace py = pybind11;
 
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+namespace {
+
+struct CudaIpcMapping {
+  std::shared_ptr<void> mapping;
+};
+
+CudaIpcMapping preopen_cuda_ipc_mapping(c10::DeviceIndex device_index,
+                                        const std::string& handle) {
+  namespace allocator = c10::cuda::CUDACachingAllocator;
+  if (allocator::name() != "native") {
+    return {};
+  }
+  const c10::cuda::CUDAGuard device_guard(device_index);
+  // The allocator caches a weak reference. Keep it alive until Torch's
+  // storage takes its own reference to the same mapping.
+  return {allocator::getIpcDevPtr(handle)};
+}
+
+}  // namespace
+#endif
+
 PYBIND11_MODULE(cuda_ops, m) {
   py::module_::import("lmcache.lmcache_native");
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  py::class_<CudaIpcMapping>(m, "_CudaIpcMapping")
+      .def(
+          "close", [](CudaIpcMapping& mapping) { mapping.mapping.reset(); },
+          py::call_guard<py::gil_scoped_release>());
+  m.def("preopen_ipc_mapping", &preopen_cuda_ipc_mapping,
+        py::arg("device_index"), py::arg("handle"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
 
   // NOTE: ``TransferDirection`` / ``EngineKVFormat`` plus the portable
   // descriptors (``PageBufferShapeDesc``, ``KernelGroupSpec``) live in
@@ -48,16 +86,6 @@ PYBIND11_MODULE(cuda_ops, m) {
       py::arg("block_size") = 0, py::arg("head_size") = 0,
       py::arg("skip_prefix_n_tokens") = 0, py::arg("block_stride_elems") = 0,
       py::call_guard<py::gil_scoped_release>());
-  m.def("multi_layer_kv_transfer_unilateral",
-        [](torch::Tensor& key_value, const torch::Tensor& key_value_ptrs,
-           const torch::Tensor& slot_mapping,
-           const torch::Device& paged_memory_device, const int page_buffer_size,
-           int direction, int engine_kv_format) {
-          return multi_layer_kv_transfer_unilateral(
-              key_value, key_value_ptrs, slot_mapping, paged_memory_device,
-              page_buffer_size, static_cast<TransferDirection>(direction),
-              static_cast<EngineKVFormat>(engine_kv_format));
-        });
   m.def(
       "single_layer_kv_transfer",
       [](torch::Tensor& lmc_key_value_cache,
@@ -71,20 +99,6 @@ PYBIND11_MODULE(cuda_ops, m) {
       py::arg("lmc_key_value_cache"), py::arg("vllm_key_value_cache"),
       py::arg("slot_mapping"), py::arg("direction"),
       py::arg("engine_kv_format"), py::arg("token_major") = false);
-  m.def(
-      "single_layer_kv_transfer_sgl",
-      [](torch::Tensor& lmc_key_value_cache, torch::Tensor& sgl_key_cache,
-         torch::Tensor& sgl_value_cache, torch::Tensor& slot_mapping,
-         int direction, const bool token_major = false) {
-        return single_layer_kv_transfer_sgl(
-            lmc_key_value_cache, sgl_key_cache, sgl_value_cache, slot_mapping,
-            static_cast<TransferDirection>(direction), token_major);
-      },
-      py::arg("lmc_key_value_cache"), py::arg("sgl_key_cache"),
-      py::arg("sgl_value_cache"), py::arg("slot_mapping"), py::arg("direction"),
-      py::arg("token_major") = false);
-  m.def("load_and_reshape_flash", &load_and_reshape_flash);
-  m.def("reshape_and_cache_back_flash", &reshape_and_cache_back_flash);
   m.def(
       "lmcache_memcpy_async",
       [](uintptr_t dest, uintptr_t src, size_t nbytes, int direction,
@@ -119,6 +133,7 @@ PYBIND11_MODULE(cuda_ops, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("free_shm_pinned_ptr", &free_shm_pinned_ptr,
         py::call_guard<py::gil_scoped_release>());
+  m.def("pinned_registration_span", &pinned_registration_span, py::arg("size"));
   m.def("batched_memcpy", &batched_memcpy, py::arg("src_ptrs"),
         py::arg("dst_ptrs"), py::arg("sizes"),
         py::call_guard<py::gil_scoped_release>());
@@ -130,7 +145,7 @@ PYBIND11_MODULE(cuda_ops, m) {
   m.def(
       "multi_layer_block_kv_transfer",
       [](const torch::Tensor& paged_buffer_ptrs_tensor,
-         std::vector<int64_t> lmcache_objects_ptrs,
+         std::vector<uintptr_t> lmcache_objects_ptrs,
          const torch::Tensor& block_ids, const torch::Device& device,
          int direction, PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
          int engine_kv_format, int skip_prefix_n_blocks) {
@@ -206,6 +221,53 @@ PYBIND11_MODULE(cuda_ops, m) {
       "Pop completed (phase, direction, device_index, elapsed_ms, nbytes, "
       "session_id, start_time_s, end_time_s) samples recorded by "
       "execute_object_group_transfer.");
+  // Direct copy-engine plan types (see transfer_plan_types.cuh). Built on
+  // the Python side and consumed by execute_direct_copy_transfer.
+  py::class_<DirectCopyGroupSpec>(m, "DirectCopyGroupSpec")
+      .def(py::init([](std::vector<uintptr_t> paged_layer_ptrs,
+                       PageBufferShapeDesc shape_desc, int engine_kv_format,
+                       int slots_per_chunk, size_t byte_offset_in_object,
+                       std::vector<int64_t> block_ids) {
+             return DirectCopyGroupSpec{
+                 std::move(paged_layer_ptrs),
+                 shape_desc,
+                 static_cast<EngineKVFormat>(engine_kv_format),
+                 slots_per_chunk,
+                 byte_offset_in_object,
+                 std::move(block_ids)};
+           }),
+           py::arg("paged_layer_ptrs"), py::arg("shape_desc"),
+           py::arg("engine_kv_format"), py::arg("slots_per_chunk"),
+           py::arg("byte_offset_in_object"), py::arg("block_ids"));
+  py::class_<DirectCopyObject>(m, "DirectCopyObject")
+      .def(py::init([](uintptr_t host_ptr, size_t host_offset, size_t nbytes,
+                       int chunk_idx, std::vector<int> skip_prefix_n_blocks) {
+             return DirectCopyObject{host_ptr, host_offset, nbytes, chunk_idx,
+                                     std::move(skip_prefix_n_blocks)};
+           }),
+           py::arg("host_ptr"), py::arg("host_offset"), py::arg("nbytes"),
+           py::arg("chunk_idx"), py::arg("skip_prefix_n_blocks"));
+  m.def("batch_memcpy_supported", &batch_memcpy_supported);
+  m.def(
+      "direct_copy_format_supported",
+      [](int engine_kv_format, const PageBufferShapeDesc& shape_desc) {
+        return direct_copy_format_supported(
+            static_cast<EngineKVFormat>(engine_kv_format), shape_desc);
+      },
+      py::arg("engine_kv_format"), py::arg("shape_desc"));
+  m.def(
+      "execute_direct_copy_transfer",
+      [](int direction, const torch::Device& device,
+         size_t host_buffer_alignment,
+         const std::vector<DirectCopyGroupSpec>& group_specs,
+         const std::vector<DirectCopyObject>& objects) {
+        return execute_direct_copy_transfer(
+            static_cast<TransferDirection>(direction), device,
+            host_buffer_alignment, group_specs, objects);
+      },
+      py::arg("direction"), py::arg("device"), py::arg("host_buffer_alignment"),
+      py::arg("group_specs"), py::arg("objects"),
+      py::call_guard<py::gil_scoped_release>());
   // CB retrieve plan spec (see blend_kernels.cuh). Built on the Python side
   // (blend.cb_retrieve_pre_computed) and consumed by
   // execute_cb_retrieve_plan_flat.
@@ -219,28 +281,19 @@ PYBIND11_MODULE(cuda_ops, m) {
                  int64_t slot_mapping_capacity, uintptr_t cos_sin_cache,
                  int rot_dim, int rope_num_kv_heads, int64_t rope_head_stride,
                  int key_scalar_type, bool is_neox, int64_t rope_base_offset,
-                 int64_t block_stride_elems) {
+                 int64_t block_stride_elems, int cache_scalar_type) {
                 return CBGroupSpec{
-                    paged_kv_ptrs,
-                    std::move(temp_buffer_ptrs),
-                    num_layers,
-                    slot_tokens,
-                    hidden_elems,
-                    element_size,
+                    paged_kv_ptrs, std::move(temp_buffer_ptrs), num_layers,
+                    slot_tokens, hidden_elems, element_size,
                     static_cast<EngineKVFormat>(engine_kv_format),
-                    page_buffer_size,
-                    block_size,
-                    head_size,
-                    block_stride_elems,
-                    slot_mapping_base,
-                    slot_mapping_capacity,
-                    cos_sin_cache,
-                    rot_dim,
-                    rope_num_kv_heads,
-                    rope_head_stride,
+                    page_buffer_size, block_size, head_size, block_stride_elems,
+                    slot_mapping_base, slot_mapping_capacity, cos_sin_cache,
+                    rot_dim, rope_num_kv_heads, rope_head_stride,
                     key_scalar_type,
-                    is_neox,
-                    rope_base_offset};
+                    // Pre-fp8 planners pass no cache type: the cache dtype
+                    // then equals the KV dtype.
+                    cache_scalar_type < 0 ? key_scalar_type : cache_scalar_type,
+                    is_neox, rope_base_offset};
               }),
           py::arg("paged_kv_ptrs"), py::arg("temp_buffer_ptrs"),
           py::arg("num_layers"), py::arg("slot_tokens"),
@@ -251,7 +304,8 @@ PYBIND11_MODULE(cuda_ops, m) {
           py::arg("cos_sin_cache"), py::arg("rot_dim"),
           py::arg("rope_num_kv_heads"), py::arg("rope_head_stride"),
           py::arg("key_scalar_type"), py::arg("is_neox"),
-          py::arg("rope_base_offset") = 0, py::arg("block_stride_elems") = 0)
+          py::arg("rope_base_offset") = 0, py::arg("block_stride_elems") = 0,
+          py::arg("cache_scalar_type") = -1)
       // Mutable so the Python planner can cache one spec per (context, group)
       // and re-stamp only the per-request slot-mapping tensor between calls;
       // every other field is invariant for the life of the paged registration.
@@ -261,7 +315,7 @@ PYBIND11_MODULE(cuda_ops, m) {
   // The whole plan arrives as four int64 numpy tables and is unpacked into
   // CBRetrieveStep vectors in C++ (microseconds), replacing ~5 pybind object
   // constructions per chunk on the Python side. Tables:
-  //   staging  [n_staging, 4]: dest, src, nbytes, host_offset
+  //   staging  [n_staging, 4]: dest, src, nbytes, host_offset (-1 = D2D)
   //   ropes    [n_ropes,  4]: group_idx, slot_idx, old_st, cur_st
   //   scatters [n_scatter,4]: group_idx, slot_idx, slot_mapping_offset, n_tok
   //   step_offsets [n_steps, 3]: end index into each table (exclusive,

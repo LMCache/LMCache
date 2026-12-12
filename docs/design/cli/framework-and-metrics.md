@@ -57,17 +57,37 @@ everything up automatically.
 
 ### How command discovery works
 
-1. `lmcache <cmd> ...` invokes `main()` in `main.py`.
-2. `main.py` imports `ALL_COMMANDS` from `commands/__init__.py`.
-3. At import time, `__init__.py` imports each command class and instantiates
-   it into the `ALL_COMMANDS` list.  Instantiation validates that all abstract
-   methods are implemented (`TypeError` on failure).
-4. `main.py` iterates `ALL_COMMANDS` and calls `cmd.register(subparsers)`.
-5. `BaseCommand.register()` creates an argparse subparser (using `name()` and
+1. `lmcache <cmd> ...` invokes `main(argv)` in `main.py`.
+2. `main(argv)` passes the invocation tokens as an explicit *route* to
+   `register_commands(subparsers, route)` in `commands/__init__.py`.
+   Importing the package imports no concrete command wrapper modules;
+   command classes are discovered on demand (instantiation validates
+   that all abstract methods are implemented — `TypeError` on failure).
+   Only the route-selected path is fully registered (recursively through
+   composites); unselected siblings bind name + short help only, so
+   root/bare/composite help and "invalid choice" listings stay complete
+   while summaries never dispatch.
+3. `BaseCommand.register()` creates an argparse subparser (using `name()` and
    `help()`), calls `add_arguments()` to wire up flags, and sets
    `parser.set_defaults(func=self.execute)`.
-6. After parsing, `main.py` dispatches via `args.func(args)`, which calls the
+4. After parsing, `main.py` dispatches via `args.func(args)`, which calls the
    matched command's `execute()`.
+
+Grammar and constraints:
+
+- Root and composite parsers take no options before the subcommand slot
+  except argparse's `-h`/`--help`, so the route head is the first token
+  per level and any option token stops deeper registration
+  (`lmcache bench --help l2`). The assembled argparse tree performs the
+  final, authoritative parse; no option parser is emulated.
+- Every invocation imports the top-level wrapper modules, and a selected
+  composite its immediate child wrappers; only full registration —
+  `add_arguments` and the runtime chains they defer — stays directed.
+  Keep wrapper modules lightweight (heavy imports belong in
+  `add_arguments` or `execute`).
+- `ALL_COMMANDS` is a transitional lazy shim (PEP 562): the full,
+  argv-independent registry resolves on first attribute access and is
+  cached for the process. New code should not depend on it.
 
 ### How to add a new subcommand
 
@@ -164,7 +184,7 @@ Metrics ──emit()──▶ Handler (destination) ──▶ Formatter (renderi
 ### File layout
 
 ```
-lmcache/cli/metrics/
+lmcache/v1/common/metrics/
 ├── __init__.py       # re-exports
 ├── metrics.py        # Metrics collector
 ├── section.py        # Section data class
@@ -178,7 +198,7 @@ Each metric has a **machine key** (used in JSON output) and a **human-readable
 label** (used in terminal output). Sections work the same way.
 
 ```python
-from lmcache.cli.metrics import Metrics, StreamHandler, TerminalFormatter
+from lmcache.v1.common.metrics import Metrics, StreamHandler, TerminalFormatter
 
 metrics = Metrics(title="Bench KV Cache Result (30s)")
 
@@ -379,3 +399,54 @@ flag as needed.
 
 Commands print errors to stderr and return exit code 1. The dispatcher catches
 exceptions from `args.func(args)` and prints a clean error message.
+
+### Authenticating to LMCache services
+
+An MP server or coordinator started with an API key answers `401` on every
+route except its liveness check. A command that calls one of them registers
+`--api-key-file` and sends the key on every request:
+
+```python
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
+
+def add_arguments(self, parser):
+    parser.add_argument("--url", ...)
+    add_api_key_file_arg(parser)
+
+def execute(self, args):
+    headers = lmcache_auth_headers(args)  # {} when no key is configured
+    fetch_json(f"{url}/status", headers=headers)
+```
+
+`lmcache_auth_headers` reads `--api-key-file`, then `LMCACHE_API_KEY_FILE` /
+`LMCACHE_API_KEY`, through `lmcache.v1.transport.auth.request_client_auth_headers`,
+the same loader the server and coordinator use to call each other. An
+unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
+the `401` error so users learn how to supply the key.
+
+A command that also opens a request-transport client
+(`RequestClientFactory.create`) passes `lmcache_api_key(args)` as its
+`api_key`. Without it the client reads only the environment variables, so a
+key given with `--api-key-file` would reach the HTTP requests but not the
+RPCs, which the server rejects:
+
+```python
+api_key = lmcache_api_key(args)  # None when no key is configured
+client = RequestClientFactory.create(rpc_url, api_key=api_key)
+```
+
+The LMCache key is a credential for LMCache only:
+
+- A command that calls only an inference engine (`describe engine`,
+  `query engine`, `ping engine`) does not register the option.
+- A command that calls both (`bench engine` with `--lmcache-url`,
+  `bench quality run` with `--capture-blend-metrics`) registers it and sends
+  the headers on the LMCache requests only.
+- The key never goes into a config that is written to a results directory
+  or printed. `bench server` keeps it in a `repr=False` field for that
+  reason.
+
+A request that sends no key is easy to miss in review, since it works against
+an unauthenticated server. When adding a call, check every `urlopen`,
+`httpx`, `requests` and `RequestClientFactory.create` call in `lmcache/cli`
+that reaches the same service.

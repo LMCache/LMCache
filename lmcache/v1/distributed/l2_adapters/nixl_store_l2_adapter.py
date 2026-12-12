@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 import asyncio
 import os
@@ -22,8 +22,8 @@ from nixl._api import (
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -33,10 +33,36 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
 )
+from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
+    nixl_backend_memory_tags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+
+def _remove_storage_files(fds: list[int], paths: list[str]) -> None:
+    """Close the given storage fds and delete the files at ``paths``.
+
+    Every fd and path is attempted; failures are logged rather than raised
+    so one bad file does not leak the rest.
+
+    Args:
+        fds: File descriptors to close.
+        paths: Files to delete.
+    """
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            logger.exception("Failed to close nixl_store pool fd %d", fd)
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            logger.exception("Failed to delete nixl_store pool file %s", path)
+
 
 # Main class
 
@@ -46,6 +72,9 @@ class NixlStoreObj:
     """
     The object stored in Nixl L2 cache.
     Can be used for both file and object.
+
+    ``pin_count`` is adapter-shared state: every read and transition
+    holds the owning adapter's ``_lock``.
     """
 
     page_indices: list[int]
@@ -55,23 +84,20 @@ class NixlStoreObj:
     layout: Optional[MemoryLayoutDesc] = None
 
     pin_count: int = 0
-    _lock: threading.Lock = field(
-        default_factory=threading.Lock, repr=False, compare=False
-    )
 
-    def increase_pin_count(self):
-        with self._lock:
-            self.pin_count += 1
+    def increase_pin_count(self) -> None:
+        """Increment the pin count (caller holds the adapter lock)."""
+        self.pin_count += 1
 
-    def decrease_pin_count(self):
-        with self._lock:
-            if self.pin_count > 0:
-                self.pin_count -= 1
-            else:
-                logger.warning(
-                    "Trying to decrease pin count of object at page indices %s below 0",
-                    self.page_indices,
-                )
+    def decrease_pin_count(self) -> None:
+        """Decrement the pin count, floored at zero (caller holds the adapter lock)."""
+        if self.pin_count > 0:
+            self.pin_count -= 1
+        else:
+            logger.warning(
+                "Trying to decrease pin count of object at page indices %s below 0",
+                self.page_indices,
+            )
 
 
 class NixlObjPool:
@@ -171,6 +197,9 @@ class NixlStorageAgent:
         self.backend_params = backend_params
 
         self.l1_align_bytes = l1_memory_desc.align_bytes
+        # Only file backends fill these; object backends keep them empty.
+        self.storage_fds: list[int] = []
+        self.storage_paths: list[str] = []
 
         self.agent_name = "NixlAgent_" + str(uuid.uuid4())
         nixl_conf = NixlAgentConfig(backends=[])
@@ -185,7 +214,7 @@ class NixlStorageAgent:
             device_id=0,  # 0 indicates cpu
         )
 
-        if self.backend in ["GDS", "GDS_MT", "POSIX", "HF3FS"]:
+        if self.backend in _FILE_BACKENDS:
             file_size = int(
                 self.backend_params.get("file_size", l1_memory_desc.align_bytes)
             )
@@ -265,6 +294,7 @@ class NixlStorageAgent:
 
         # Create file descriptors for Nixl to register
         fds: list[int] = []
+        paths: list[str] = []
         flags = os.O_CREAT | os.O_RDWR
         if use_direct_io:
             if hasattr(os, "O_DIRECT"):
@@ -274,30 +304,38 @@ class NixlStorageAgent:
                     "use_direct_io is True, but O_DIRECT is not available on "
                     "this system. Falling back to buffered I/O."
                 )
-        for i in range(num_files):
-            filename = f"obj_{i}_{uuid.uuid4().hex[0:4]}.bin"
-            tmp_path = os.path.join(file_path, filename)
-            fd = os.open(tmp_path, flags)
-            fds.append(fd)
+        try:
+            for i in range(num_files):
+                filename = f"obj_{i}_{uuid.uuid4().hex[0:4]}.bin"
+                tmp_path = os.path.join(file_path, filename)
+                fd = os.open(tmp_path, flags)
+                fds.append(fd)
+                paths.append(tmp_path)
 
-        # Register each file covering the full file_size.
-        # Build one xfer_desc entry per page slot (page index i maps to
-        # offset (i % pages_per_file) * page_size inside fd[i // pages_per_file]).
-        reg_list = []
-        xfer_desc = []
-        for fd in fds:
-            reg_list.append((0, file_size, fd, ""))
-        for page_idx in range(num_pages):
-            fd = fds[page_idx // pages_per_file]
-            offset = (page_idx % pages_per_file) * page_size
-            xfer_desc.append((offset, page_size, fd))
-        reg_descs = self.nixl_agent.register_memory(reg_list, mem_type="FILE")
-        xfer_descs = self.nixl_agent.get_xfer_descs(xfer_desc, mem_type="FILE")
-        xfer_handler = self.nixl_agent.prep_xfer_dlist(
-            self.agent_name, xfer_descs, mem_type="FILE"
-        )
+            # Register each file covering the full file_size.
+            # Build one xfer_desc entry per page slot (page index i maps to
+            # offset (i % pages_per_file) * page_size inside
+            # fd[i // pages_per_file]).
+            reg_list = []
+            xfer_desc = []
+            for fd in fds:
+                reg_list.append((0, file_size, fd, ""))
+            for page_idx in range(num_pages):
+                fd = fds[page_idx // pages_per_file]
+                offset = (page_idx % pages_per_file) * page_size
+                xfer_desc.append((offset, page_size, fd))
+            reg_descs = self.nixl_agent.register_memory(reg_list, mem_type="FILE")
+            xfer_descs = self.nixl_agent.get_xfer_descs(xfer_desc, mem_type="FILE")
+            xfer_handler = self.nixl_agent.prep_xfer_dlist(
+                self.agent_name, xfer_descs, mem_type="FILE"
+            )
+        except Exception:
+            # No agent is returned to close, so remove the files here.
+            _remove_storage_files(fds, paths)
+            raise
 
         self.storage_fds = fds
+        self.storage_paths = paths
         self.storage_reg_descs = reg_descs
         self.storage_xfer_descs = xfer_descs
         self.storage_xfer_handler = xfer_handler
@@ -368,20 +406,35 @@ class NixlStorageAgent:
             raise RuntimeError("NIXL transfer failed")
 
     async def post_non_blocking(self, handle: NixlXferHandle) -> None:
-        """Post a Nixl transfer handle and await until the transfer is done."""
+        """Post a Nixl transfer handle and await until the transfer is done.
 
+        Spin-checks up to 20 times without yielding before falling back to a
+        1 ms cooperative sleep.  io_uring-backed backends (IBM_SCALE, GDS)
+        typically complete in <1 ms and will be "DONE" during the spin,
+        eliminating the 10 ms floor that the old unconditional sleep imposed.
+
+        The sleep is placed *before* check_xfer_state in the back-off loop
+        (not after) so that a transfer completing on the first check exits
+        immediately without paying an extra sleep on the way out.
+        """
         state = self.nixl_agent.transfer(handle)
-
+        # Fast path: spin-check without yielding for io_uring-backed backends.
+        if state != "DONE" and state != "ERR":
+            for _ in range(20):
+                try:
+                    state = self.nixl_agent.check_xfer_state(handle)
+                except nixlBind.nixlBackendError:
+                    raise
+                if state == "DONE" or state == "ERR":
+                    break
+        # Back-off path: sleep *before* each check so we exit immediately
+        # once "DONE" is returned without paying an extra sleep on the way out.
         while state != "DONE" and state != "ERR":
+            await asyncio.sleep(0.001)
             try:
                 state = self.nixl_agent.check_xfer_state(handle)
             except nixlBind.nixlBackendError:
                 raise
-
-            # TODO(Jiayi): Tune this for better perf
-            if state != "DONE" and state != "ERR":
-                await asyncio.sleep(0.01)
-
         if state == "ERR":
             raise RuntimeError("NIXL transfer failed")
 
@@ -409,13 +462,23 @@ class NixlStorageAgent:
     def release_handle(self, handle):
         self.nixl_agent.release_xfer_handle(handle)
 
-    def close(self):
-        self.nixl_agent.release_dlist_handle(self.storage_xfer_handler)
-        self.nixl_agent.release_dlist_handle(self.mem_xfer_handler)
-        self.nixl_agent.deregister_memory(self.storage_reg_descs)
-        self.nixl_agent.deregister_memory(self.mem_reg_descs)
-        for fd in getattr(self, "storage_fds", []):
-            os.close(fd)
+    def close(self) -> None:
+        """Release NIXL handles and registrations, then delete the pool files.
+
+        Pool files are removed exactly once, even if a NIXL release raises.
+
+        Raises:
+            Exception: Whatever a NIXL release or deregistration raises.
+        """
+        try:
+            self.nixl_agent.release_dlist_handle(self.storage_xfer_handler)
+            self.nixl_agent.release_dlist_handle(self.mem_xfer_handler)
+            self.nixl_agent.deregister_memory(self.storage_reg_descs)
+            self.nixl_agent.deregister_memory(self.mem_reg_descs)
+        finally:
+            fds, paths = self.storage_fds, self.storage_paths
+            self.storage_fds, self.storage_paths = [], []
+            _remove_storage_files(fds, paths)
 
 
 class NixlStoreL2Adapter(L2AdapterInterface):
@@ -456,6 +519,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
+        self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
 
         # Task ID management
         self._next_task_id: L2TaskId = 0
@@ -546,12 +610,11 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         def _unlock_keys(keys: list[ObjectKey]) -> None:
-            """
-            Unlock keys in the event loop thread.
-            """
-            for key in keys:
-                if (obj := self._memory_objects.get(key)) is not None:
-                    obj.decrease_pin_count()
+            """Unlock keys on the event loop thread under the adapter lock."""
+            with self._lock:
+                for key in keys:
+                    if (obj := self._memory_objects.get(key)) is not None:
+                        obj.decrease_pin_count()
 
         # Schedule the unlock operation in the event loop thread
         self._loop.call_soon_threadsafe(_unlock_keys, keys)
@@ -578,6 +641,10 @@ class NixlStoreL2Adapter(L2AdapterInterface):
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._lock:
             return self._completed_load_tasks.pop(task_id, None)
+
+    def get_memory_tags(self) -> MemoryTags:
+        """Return the memory tags of this adapter's NIXL backend."""
+        return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
     def close(self) -> None:
         """Close the adapter and release its event-loop and NIXL resources."""
@@ -678,7 +745,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             "backend": self._config.backend,
             "stored_object_count": stored_object_count,
             "pinned_object_count": pinned_object_count,
-            "pool_size": self._config.pool_size,
+            "pool_size": pool.total_objs,
             "pool_free_slots": pool_free_slots,
             "event_loop_alive": self._loop_thread.is_alive(),
         }
@@ -724,9 +791,16 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
         For each key-object pair, memory page indices are mapped to storage
         slot indices and a single batched DMA write is issued. On success the
-        key-to-storage mapping is recorded in ``_memory_objects``. On transfer
-        failure, all allocated storage slots are freed and the task is marked
-        as failed.
+        key-to-storage mapping is recorded in ``_memory_objects``. On preparation
+        or transfer failure, all allocated storage slots are freed and the
+        task is marked as failed.
+
+        Before allocating slots, the task waits for any other task that is
+        still storing one of its keys. A key is added to ``_inflight_stores``
+        once it has been allocated storage slots, and removed when the task
+        commits or fails, which wakes the waiters. A waiter skips keys that
+        are now stored and stores the rest itself, so it never reports success
+        for a key that was not stored.
 
         Args:
             keys: Keys identifying each object to store.
@@ -737,15 +811,16 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         """
         success = True
         try:
+            await self._wait_for_inflight_stores(keys)
             # Get memory page indices and storage slot indices
             mem_indices_flat = []
             storage_indices_flat = []
             stored_keys = []
             storage_objs = []
             for key, obj in zip(keys, objects, strict=False):
-                # Skip if key already exists to avoid leaking pool slots
+                # Skip keys already stored or still being stored by another task
                 with self._lock:
-                    if key in self._memory_objects:
+                    if key in self._memory_objects or key in self._inflight_stores:
                         continue
 
                 mem_addr = obj.meta.address
@@ -755,12 +830,16 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                     num_objs=len(mem_indices)
                 )
 
-                if storage_indices == []:
-                    break
+                if not storage_indices:
+                    raise RuntimeError("Insufficient NIXL storage capacity")
 
                 mem_indices_flat.extend(mem_indices)
                 storage_indices_flat.extend(storage_indices)
 
+                with self._lock:
+                    self._inflight_stores[key] = (
+                        asyncio.get_running_loop().create_future()
+                    )
                 stored_keys.append(key)
                 storage_objs.append(
                     NixlStoreObj(
@@ -775,7 +854,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                 )
 
             if not mem_indices_flat:
-                # Nothing to store (all keys already existed or pool empty)
+                # Nothing to store because all keys already existed
                 with self._lock:
                     self._completed_store_tasks[task_id] = L2StoreResult(True, 0)
                 self._signal_store_event()
@@ -785,30 +864,30 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                 mem_indices_flat,
                 storage_indices_flat,
             )
-
-            await self.nixl_agent.post_non_blocking(handle)
-            self.nixl_agent.release_handle(handle)
+            try:
+                await self.nixl_agent.post_non_blocking(handle)
+            finally:
+                self.nixl_agent.release_handle(handle)
 
             with self._lock:
                 for key, storage_obj in zip(stored_keys, storage_objs, strict=False):
                     self._memory_objects[key] = storage_obj
                     storage_obj.decrease_pin_count()
-            # ``stored_keys`` and ``storage_objs`` are built together in the
-            # pre-alloc loop above, so the size lists stay aligned even
-            # when the pool ran out of slots mid-batch.
+            self._finish_inflight_stores(stored_keys)
             if stored_keys:
                 stored_sizes = [obj.size for obj in storage_objs]
                 self._notify_keys_stored(stored_keys, stored_sizes)
             bytes_transferred = sum(obj.size for obj in storage_objs)
 
-        # success is only set to false for transfer failures
         except Exception:
             logger.exception("NIXL store task %d failed", task_id)
             success = False
             bytes_transferred = 0
 
-            # free storage indices if transfer fails
+            # Free storage indices after preparation or transfer failures.
             self.nixl_agent.pool.batched_free(storage_indices_flat)
+
+            self._finish_inflight_stores(stored_keys)
 
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
@@ -816,6 +895,27 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             )
 
         self._signal_store_event()
+
+    async def _wait_for_inflight_stores(self, keys: list[ObjectKey]) -> None:
+        """Wait until no key in ``keys`` is being stored by another task."""
+        while True:
+            with self._lock:
+                pending = {
+                    self._inflight_stores[key]
+                    for key in keys
+                    if key in self._inflight_stores
+                }
+            if not pending:
+                return
+            await asyncio.wait(pending)
+
+    def _finish_inflight_stores(self, keys: list[ObjectKey]) -> None:
+        """Remove ``keys`` from the in-flight set and wake their waiters."""
+        with self._lock:
+            for key in keys:
+                waiter = self._inflight_stores.pop(key, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(None)
 
     def _signal_lookup_event(self) -> None:
         """Signal the lookup event fd to notify completion."""
@@ -876,6 +976,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         try:
             mem_indices_flat = []
             storage_indices_flat = []
+            loaded_indices: list[int] = []
 
             with self._lock:
                 for i, key in enumerate(keys):
@@ -887,17 +988,21 @@ class NixlStoreL2Adapter(L2AdapterInterface):
 
                     mem_indices_flat.extend(mem_indices)
                     storage_indices_flat.extend(storage_obj.page_indices)
-
-                    bitmap.set(i)
-                    accessed_keys.append(key)
+                    loaded_indices.append(i)
 
             if mem_indices_flat:
                 handle = self.nixl_agent.get_storage_to_mem_handle(
                     mem_indices_flat,
                     storage_indices_flat,
                 )
-                await self.nixl_agent.post_non_blocking(handle)
-                self.nixl_agent.release_handle(handle)
+                try:
+                    await self.nixl_agent.post_non_blocking(handle)
+                finally:
+                    self.nixl_agent.release_handle(handle)
+
+                for i in loaded_indices:
+                    bitmap.set(i)
+                    accessed_keys.append(keys[i])
         except Exception:
             logger.exception("NIXL load task %d failed", task_id)
 
@@ -919,8 +1024,9 @@ _VALID_NIXL_BACKENDS = (
     "HF3FS",
     "OBJ",
     "AZURE_BLOB",
+    "IBM_SCALE",
 )
-_FILE_BACKENDS = ("GDS", "GDS_MT", "POSIX", "HF3FS")
+_FILE_BACKENDS = ("GDS", "GDS_MT", "POSIX", "HF3FS", "IBM_SCALE")
 
 
 class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
@@ -962,6 +1068,10 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
         self.backend = backend
         self.backend_params = backend_params
         self.pool_size = pool_size
+
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether the adapter registers a single L1 memory region."""
+        return True
 
     @classmethod
     def from_dict(cls, d: dict) -> "NixlStoreL2AdapterConfig":

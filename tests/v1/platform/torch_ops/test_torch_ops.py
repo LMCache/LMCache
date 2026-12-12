@@ -1,0 +1,1585 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standard
+from typing import Any
+import ctypes
+import os
+import sys
+import time
+import unittest.mock
+
+# Third Party
+import pytest
+import torch
+
+# First Party
+from lmcache.v1.multiprocess.native_completion import (
+    DeviceHostFuncDispatcher,
+    submit_callback_to_stream,
+)
+from lmcache.v1.platform import resolve_device_ops
+from lmcache.v1.platform import torch_ops as _py_ops
+import lmcache.lmcache_native as lmcache_native
+import lmcache.v1.platform as platform_pkg
+
+tensor_from_ptr = sys.modules["lmcache.v1.platform.torch_ops._tensor_from_ptr"]
+
+# ==========================================
+# 0. utils functions.
+# ==========================================
+
+
+# Device utility functions
+def device_sync(device: str) -> None:
+    """Synchronize device operations.
+
+    Args:
+        device: Device string ("cuda", "xpu", or "cpu")
+
+    CPU requires no synchronization.
+    """
+    platform_pkg.synchronize_device(torch.device(device))
+
+
+# ==========================================
+# 1. Backend Configuration
+# ==========================================
+
+
+def _build_backend_params() -> list:
+    """Build pytest parameter list for the backend fixture.
+
+    Returns one entry per available backend configuration:
+    - cuda_ops: uses lmcache.cuda_ops (requires CUDA)
+    - cuda_py_ops: uses lmcache.v1.platform.torch_ops with GPU visible
+    - cpy_py_ops: uses lmcache.v1.platform.torch_ops with GPU mocked away
+    - xpu_sycl_ops: uses resolved XpuDeviceOps (native xpu_ops + fallbacks)
+    - xpu_py_ops: uses lmcache.v1.platform.torch_ops with XPU visible
+    """
+    params = []
+    cuda_spec = platform_pkg.get_device_spec("cuda")
+    cuda_available = cuda_spec is not None and cuda_spec.is_available()
+
+    params.append(pytest.param(("cpu_py_ops", _py_ops, "cpu"), id="cpu_py_ops"))
+
+    if cuda_available:
+        try:
+            # First Party
+            import lmcache.cuda_ops as cuda_ops
+
+            cuda_ops.PageBufferShapeDesc = lmcache_native.PageBufferShapeDesc
+            params.append(pytest.param(("cuda_ops", cuda_ops, "cuda"), id="cuda_ops"))
+        except ImportError:
+            pass
+
+        if _py_ops._get_copy_lib() is not None:
+            params.append(
+                pytest.param(("cuda_py_ops", _py_ops, "cuda"), id="cuda_cuda_py_ops")
+            )
+        else:
+            params.append(
+                pytest.param(("cuda_py_ops", _py_ops, "cpu"), id="cuda_cpu_py_ops")
+            )
+
+    xpu_spec = platform_pkg.get_device_spec("xpu")
+    if xpu_spec is not None and xpu_spec.is_available():
+        try:
+            params.append(
+                pytest.param(
+                    ("xpu_sycl_ops", resolve_device_ops("xpu"), "xpu"),
+                    id="xpu_sycl_ops",
+                )
+            )
+        except (ImportError, RuntimeError):
+            pass
+
+    return params
+
+
+_BACKEND_PARAMS = _build_backend_params()
+
+# Module-level storage: (scenario_name, backend_id) -> {result_key: tensor}
+_results: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+@pytest.fixture(scope="module", params=_BACKEND_PARAMS)
+def backend(request: pytest.FixtureRequest) -> Any:
+    """Yield (backend_id, ops_module, device) for each backend config.
+
+    For the cpu_py_ops variant, CUDA availability is patched to
+    return False so the scenario code behaves as if no GPU is present.
+    """
+    backend_id, ops, device = request.param
+    if backend_id == "cpu_py_ops":
+        cuda_spec = platform_pkg.get_device_spec("cuda")
+        assert cuda_spec is not None
+        with unittest.mock.patch.object(
+            getattr(torch, cuda_spec.torch_module_name),
+            "is_available",
+            return_value=False,
+        ):
+            yield backend_id, ops, device
+    else:
+        yield backend_id, ops, device
+
+
+# ==========================================
+# 2. Scenario functions
+# ==========================================
+
+
+def scenario_lmcache_memcpy_async(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test lmcache_memcpy_async for H2D and D2H memory transfers.
+
+    Tests both pointer mode (int pointers) and tensor mode (torch.Tensor objects).
+    Uses pointer mode for CPU/CUDA devices and tensor mode for other devices.
+
+    Exercises multiple boundary conditions to verify correct behaviour for
+    both the CUDA DeviceOps backend (which chunks at alignment boundaries via
+    cudaMemcpyAsync) and the Python fallback backend (which issues a single
+    synchronous copy):
+      - copy spanning exactly one aligned block
+      - copy entirely within one aligned block (no boundary crossing)
+      - copy crossing a single alignment boundary
+      - copy crossing multiple alignment boundaries
+      - copy starting exactly at an alignment boundary
+      - copy with an unaligned start offset crossing many boundaries
+    Both H2D and D2H directions are verified for each boundary condition.
+    """
+    torch.manual_seed(42)
+
+    # Buffer large enough for all boundary test cases (max offset+nbytes = 16+200 = 216)
+    buf_size = 256
+    alignment = 64  # boundary interval in bytes (must be a power of two)
+
+    src_host = torch.randint(0, 256, (buf_size,), dtype=torch.uint8)
+    gpu_buffer = torch.zeros(buf_size, dtype=torch.uint8, device=device)
+
+    dst_host = torch.zeros(buf_size, dtype=torch.uint8)
+    if device in ("cuda", "xpu"):
+        dst_host = dst_host.pin_memory()
+
+    h2d_dir = lmcache_native.TransferDirection.H2D
+    d2h_dir = lmcache_native.TransferDirection.D2H
+
+    # Decide mode based on the running device.
+    # The native CUDA/XPU backend only accepts a tensor of uint64 pointers;
+    # only the Python fallback supports list[Tensor].
+    use_tensor_mode = device not in ("cpu", "cuda", "xpu")
+
+    # (host_buffer_offset, nbytes) boundary test cases:
+    #   (0,  64): exactly one aligned block from the start
+    #   (32, 32): entirely within one block, no boundary crossing
+    #   (32, 64): crosses one boundary — [32..64) then [64..96)
+    #   (0, 192): three full aligned blocks (boundaries at 64 and 128)
+    #   (64, 128): starts at alignment boundary, spans two full blocks
+    #   (16, 200): unaligned start, crosses multiple boundaries
+    test_cases = [
+        (0, 64),
+        (32, 32),
+        (32, 64),
+        (0, 192),
+        (64, 128),
+        (16, 200),
+    ]
+
+    all_results: list[torch.Tensor] = []
+
+    for offset, nbytes in test_cases:
+        gpu_buffer.zero_()
+        dst_host.zero_()
+        expected = src_host[offset : offset + nbytes].clone()
+
+        device_sync(device)
+
+        if use_tensor_mode:
+            ops.lmcache_memcpy_async(
+                gpu_buffer[offset : offset + nbytes],
+                src_host[offset : offset + nbytes],
+                nbytes,
+                h2d_dir,
+                0,
+                alignment,
+            )
+            device_sync(device)
+            ops.lmcache_memcpy_async(
+                dst_host[offset : offset + nbytes],
+                gpu_buffer[offset : offset + nbytes],
+                nbytes,
+                d2h_dir,
+                0,
+                alignment,
+            )
+        else:
+            ops.lmcache_memcpy_async(
+                gpu_buffer.data_ptr() + offset,
+                src_host.data_ptr() + offset,
+                nbytes,
+                h2d_dir,
+                offset,
+                alignment,
+            )
+            device_sync(device)
+            ops.lmcache_memcpy_async(
+                dst_host.data_ptr() + offset,
+                gpu_buffer.data_ptr() + offset,
+                nbytes,
+                d2h_dir,
+                offset,
+                alignment,
+            )
+
+        device_sync(device)
+
+        result = dst_host[offset : offset + nbytes].cpu()
+        assert torch.equal(result, expected), (
+            f"Boundary test (offset={offset}, nbytes={nbytes}, alignment={alignment}): "
+            f"data corrupted, max diff = "
+            f"{(result.float() - expected.float()).abs().max().item()}"
+        )
+        all_results.append(result)
+
+    return {"lmcache_memcpy_async": torch.cat(all_results)}
+
+
+def scenario_alloc_free_pinned_ptr(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test alloc_pinned_ptr and free_pinned_ptr round-trip."""
+    alloc_size = 4096
+    flags = 0  # cudaHostAllocDefault
+
+    # 1. Allocate
+    ptr = ops.alloc_pinned_ptr(alloc_size, flags)
+    assert isinstance(ptr, int), f"Expected int, got {type(ptr)}"
+    assert ptr != 0, "alloc_pinned_ptr returned null"
+
+    # 2. Free
+    ops.free_pinned_ptr(ptr)
+
+    return {"alloc_free_pinned_ptr": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_alloc_free_numa_ptr(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test alloc_numa_ptr and free_numa_ptr round-trip."""
+    alloc_size = 4096
+    node = 0  # NUMA node 0 (always exists)
+
+    # 1. Allocate
+    ptr = ops.alloc_numa_ptr(alloc_size, node)
+    assert isinstance(ptr, int), f"Expected int, got {type(ptr)}"
+    assert ptr != 0, "alloc_numa_ptr returned null"
+
+    # 2. Free (must pass same size as alloc)
+    ops.free_numa_ptr(ptr, alloc_size)
+
+    return {"alloc_free_numa_ptr": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_alloc_free_pinned_numa_ptr(
+    ops: Any, device: str
+) -> dict[str, torch.Tensor]:
+    """Test alloc_pinned_numa_ptr and free_pinned_numa_ptr round-trip."""
+    alloc_size = 4096
+    node = 0  # NUMA node 0
+
+    # 1. Allocate (NUMA + cudaHostRegister)
+    ptr = ops.alloc_pinned_numa_ptr(alloc_size, node)
+    assert isinstance(ptr, int), f"Expected int, got {type(ptr)}"
+    assert ptr != 0, "alloc_pinned_numa_ptr returned null"
+
+    # 2. Free (cudaHostUnregister + munmap)
+    ops.free_pinned_numa_ptr(ptr, alloc_size)
+
+    return {"alloc_free_pinned_numa_ptr": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_alloc_free_shm_pinned_ptr(
+    ops: Any, device: str
+) -> dict[str, torch.Tensor]:
+    """Test alloc_shm_pinned_ptr and free_shm_pinned_ptr round-trip."""
+    alloc_size = 4096
+    shm_name = "/test_lmcache_shm"
+
+    # 1. Allocate
+    ptr = ops.alloc_shm_pinned_ptr(alloc_size, shm_name)
+    assert isinstance(ptr, int), f"Expected int, got {type(ptr)}"
+    assert ptr != 0, "alloc_shm_pinned_ptr returned null"
+
+    # 2. Free
+    ops.free_shm_pinned_ptr(ptr, alloc_size, shm_name)
+
+    return {"alloc_free_shm_pinned_ptr": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_transfer_direction_enum(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test TransferDirection enum has distinct H2D and D2H members."""
+    # 1. Verify enum members exist
+    td = lmcache_native.TransferDirection
+    assert hasattr(td, "H2D"), "Missing TransferDirection.H2D"
+    assert hasattr(td, "D2H"), "Missing TransferDirection.D2H"
+
+    # 2. Verify values are distinct
+    assert td.H2D != td.D2H, "H2D and D2H should be distinct"
+
+    # 3. Extract int value (compatible with both
+    #    pybind11 enum and Python enum)
+    h2d = td.H2D
+    d2h = td.D2H
+    h2d_val = h2d.value if hasattr(h2d, "value") else int(h2d)
+    d2h_val = d2h.value if hasattr(d2h, "value") else int(d2h)
+
+    return {
+        "transfer_direction_enum": torch.tensor(
+            [h2d_val, d2h_val],
+            dtype=torch.int32,
+        )
+    }
+
+
+def scenario_record_drain_completion(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test record_completion_on_stream / drain_recorded_completions contracts.
+
+    Verified backend-agnostic: native cuda_ops uses cudaLaunchHostFunc on the
+    default stream (ptr=0), which fires synchronously after device_sync; the
+    fallback enqueues immediately. Both paths satisfy every assertion below.
+    """
+    ops.drain_recorded_completions()  # clear residual global state
+
+    assert ops.drain_recorded_completions() == []
+
+    ops.record_completion_on_stream(0, "kind-a", b"payload-a")
+    ops.record_completion_on_stream(0, "kind-b", b"payload-b")
+    device_sync(device)
+    result = ops.drain_recorded_completions()
+    assert result == [("kind-a", b"payload-a"), ("kind-b", b"payload-b")]
+    assert all(isinstance(k, str) and isinstance(p, bytes) for k, p in result)
+
+    assert ops.drain_recorded_completions() == []
+
+    # Multiple records on the default stream (ptr=0) must all enqueue.
+    # Note: ptr=0 is the only value safe on both backends — the fallback
+    # ignores the field, but the native path casts it to cudaStream_t, so
+    # arbitrary values like -1 / 2**32 would be invalid there.
+    for _ in range(3):
+        ops.record_completion_on_stream(0, "k", b"v")
+    device_sync(device)
+    assert len(ops.drain_recorded_completions()) == 3
+
+    return {"record_drain_completion": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_dispatcher_integration(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test submit_callback_to_stream -> DeviceHostFuncDispatcher -> handler.
+
+    Works on all backends: submit_callback_to_stream only reads stream.ptr, so
+    _FakeStream(ptr=0) is accepted; the native path routes through the CUDA
+    default stream which fires before the dispatcher's drain loop polls.
+    """
+    # First Party
+    import lmcache.v1.multiprocess.native_completion as nc
+
+    original = nc._device_ops
+    nc._device_ops = ops
+    try:
+        ops.drain_recorded_completions()
+
+        class _FakeStream:
+            ptr: int = 0
+
+        dispatcher = DeviceHostFuncDispatcher(drain_interval_seconds=0.001)
+        received: list[list[bytes]] = []
+        dispatcher.register("finish_write", received.append, payload_type=list[bytes])
+        dispatcher.start()
+        try:
+            submit_callback_to_stream(_FakeStream(), "finish_write", [b"k0", b"k1"])
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not received:
+                time.sleep(0.01)
+        finally:
+            dispatcher.stop()
+
+        assert received == [[b"k0", b"k1"]]
+    finally:
+        nc._device_ops = original
+
+    return {"dispatcher_integration": torch.tensor([1], dtype=torch.int32)}
+
+
+def scenario_multi_layer_block_kv_transfer(
+    ops: Any, device: str
+) -> dict[str, torch.Tensor]:
+    """Test multi_layer_block_kv_transfer across all GPU KV formats.
+
+    Exercises the block-based transfer path for:
+    - NHD per-layer format (D2H and H2D round-trip)
+    - FlashInfer NHD per-layer format (interleaved K/V)
+    - HND per-layer format (with permute)
+    - FlashInfer HND per-layer format (interleaved K/V)
+    - MLA per-layer format (no K/V split)
+    - Cross-layer NHD (single tensor [NB, NL, 2, BS, NH, HS])
+    - Cross-layer HND (single tensor [NB, NL, 2, NH, BS, HS])
+    - non-sequential block_ids and list[int] block_ids input
+    - skip_prefix_n_blocks > 0
+    - num_blocks > blocks_per_chunk (multi-chunk)
+    """
+    results = {}
+
+    # C++ bindings (cuda_ops, xpu_sycl_ops) expect uint64 pointer tensors for
+    # paged_buffer_ptrs_tensor and list[int] for lmcache_objects_ptrs.
+    # The Python fallback also supports both modes on cpu/cuda (pointer inputs
+    # are reconstructed internally via _tensor_from_ptr).
+    use_tensor_list = device not in ("cpu", "cuda", "xpu")
+
+    def _alloc_chunks(shape: tuple[int, ...], count: int) -> list[torch.Tensor]:
+        chunks = [torch.zeros(shape, dtype=dtype) for _ in range(count)]
+        if device in ("cuda", "xpu"):
+            chunks = [chunk.pin_memory() for chunk in chunks]
+        return chunks
+
+    # --- NHD per-layer ---
+    torch.manual_seed(123)
+    num_layers, num_blocks, block_size = 2, 8, 4
+    num_heads, head_size = 2, 8
+    blocks_per_chunk = 4
+    chunk_tokens = blocks_per_chunk * block_size
+    hidden_dim = num_heads * head_size
+    dtype = torch.float32
+
+    paged_layers = [
+        torch.randn(2, num_blocks, block_size, num_heads, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    shape_desc = ops.PageBufferShapeDesc()
+    shape_desc.nl = num_layers
+    shape_desc.nb = num_blocks
+    shape_desc.bs = block_size
+    shape_desc.nh = num_heads
+    shape_desc.hs = head_size
+    shape_desc.element_size = dtype.itemsize
+    shape_desc.kv_size = 2
+    engine_kv_format = lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
+    num_chunks = num_blocks // blocks_per_chunk
+    d2h_chunks = _alloc_chunks((2, num_layers, chunk_tokens, hidden_dim), num_chunks)
+    block_ids = list(range(num_blocks))
+
+    ops.multi_layer_block_kv_transfer(
+        paged_layers
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks if use_tensor_list else [c.data_ptr() for c in d2h_chunks],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format,
+        0,
+    )
+    paged_h2d = [torch.zeros_like(layer) for layer in paged_layers]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d], dtype=torch.uint64, device=device
+        ),
+        d2h_chunks if use_tensor_list else [c.data_ptr() for c in d2h_chunks],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers[i].cpu()
+        recon = paged_h2d[i].cpu()
+        results[f"nhd_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"NHD Layer {i} round-trip mismatch"
+        )
+
+    # --- FlashInfer NHD per-layer ---
+    torch.manual_seed(234)
+    paged_layers_fi_nhd = [
+        torch.randn(num_blocks, 2, block_size, num_heads, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    engine_kv_format_fi_nhd = lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS
+    d2h_chunks_fi_nhd = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_fi_nhd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_fi_nhd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_fi_nhd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_fi_nhd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_fi_nhd,
+        0,
+    )
+    paged_h2d_fi_nhd = [torch.zeros_like(layer) for layer in paged_layers_fi_nhd]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_fi_nhd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_fi_nhd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_fi_nhd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_fi_nhd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_fi_nhd,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_fi_nhd[i].cpu()
+        recon = paged_h2d_fi_nhd[i].cpu()
+        results[f"flashinfer_nhd_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"FlashInfer NHD Layer {i} round-trip mismatch"
+        )
+
+    # --- HND per-layer ---
+    torch.manual_seed(456)
+    paged_layers_hnd = [
+        torch.randn(2, num_blocks, num_heads, block_size, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    engine_kv_format_hnd = lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS
+    d2h_chunks_hnd = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_hnd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_hnd if use_tensor_list else [c.data_ptr() for c in d2h_chunks_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_hnd,
+        0,
+    )
+    paged_h2d_hnd = [torch.zeros_like(layer) for layer in paged_layers_hnd]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_hnd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_hnd if use_tensor_list else [c.data_ptr() for c in d2h_chunks_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_hnd,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_hnd[i].cpu()
+        recon = paged_h2d_hnd[i].cpu()
+        results[f"hnd_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"HND Layer {i} round-trip mismatch"
+        )
+
+    # --- FlashInfer HND per-layer ---
+    torch.manual_seed(567)
+    paged_layers_fi_hnd = [
+        torch.randn(num_blocks, 2, num_heads, block_size, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    engine_kv_format_fi_hnd = lmcache_native.EngineKVFormat.NL_X_NB_TWO_NH_BS_HS
+    d2h_chunks_fi_hnd = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_fi_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_fi_hnd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_fi_hnd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_fi_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_fi_hnd,
+        0,
+    )
+    paged_h2d_fi_hnd = [torch.zeros_like(layer) for layer in paged_layers_fi_hnd]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_fi_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_fi_hnd],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_fi_hnd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_fi_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_fi_hnd,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_fi_hnd[i].cpu()
+        recon = paged_h2d_fi_hnd[i].cpu()
+        results[f"flashinfer_hnd_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"FlashInfer HND Layer {i} round-trip mismatch"
+        )
+
+    # --- MLA per-layer ---
+    torch.manual_seed(789)
+    mla_hidden = 16
+    paged_layers_mla = [
+        torch.randn(num_blocks, block_size, mla_hidden, dtype=dtype).to(device)
+        for _ in range(num_layers)
+    ]
+    shape_desc_mla = ops.PageBufferShapeDesc()
+    shape_desc_mla.nl = num_layers
+    shape_desc_mla.nb = num_blocks
+    shape_desc_mla.bs = block_size
+    shape_desc_mla.nh = 1
+    shape_desc_mla.hs = mla_hidden
+    shape_desc_mla.element_size = dtype.itemsize
+    shape_desc_mla.kv_size = 1
+    engine_kv_format_mla = lmcache_native.EngineKVFormat.NL_X_NB_BS_HS
+    d2h_chunks_mla = _alloc_chunks((num_layers, chunk_tokens, mla_hidden), num_chunks)
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_mla
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_mla],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_mla if use_tensor_list else [c.data_ptr() for c in d2h_chunks_mla],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc_mla,
+        chunk_tokens,
+        engine_kv_format_mla,
+        0,
+    )
+    paged_h2d_mla = [torch.zeros_like(layer) for layer in paged_layers_mla]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_mla
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_mla],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_mla if use_tensor_list else [c.data_ptr() for c in d2h_chunks_mla],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc_mla,
+        chunk_tokens,
+        engine_kv_format_mla,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_mla[i].cpu()
+        recon = paged_h2d_mla[i].cpu()
+        results[f"mla_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"MLA Layer {i} round-trip mismatch"
+        )
+
+    # --- Cross-layer NHD ---
+    torch.manual_seed(101)
+    paged_cross_nhd = torch.randn(
+        num_blocks,
+        num_layers,
+        2,
+        block_size,
+        num_heads,
+        head_size,
+        dtype=dtype,
+    ).to(device)
+    engine_kv_format_cross_nhd = lmcache_native.EngineKVFormat.NB_NL_TWO_BS_NH_HS
+    d2h_chunks_cross_nhd = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_cross_nhd
+        if use_tensor_list
+        else torch.tensor(
+            [paged_cross_nhd.data_ptr()], dtype=torch.uint64, device=device
+        ),
+        d2h_chunks_cross_nhd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_cross_nhd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_cross_nhd,
+        0,
+    )
+    paged_h2d_cross_nhd = torch.zeros_like(paged_cross_nhd)
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_cross_nhd
+        if use_tensor_list
+        else torch.tensor(
+            [paged_h2d_cross_nhd.data_ptr()], dtype=torch.uint64, device=device
+        ),
+        d2h_chunks_cross_nhd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_cross_nhd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_cross_nhd,
+        0,
+    )
+    orig = paged_cross_nhd.cpu()
+    recon = paged_h2d_cross_nhd.cpu()
+    results["cross_nhd"] = torch.stack([orig, recon])
+    assert torch.allclose(orig, recon, atol=1e-6), "Cross-layer NHD mismatch"
+
+    # --- Cross-layer HND ---
+    torch.manual_seed(202)
+    paged_cross_hnd = torch.randn(
+        num_blocks,
+        num_layers,
+        2,
+        num_heads,
+        block_size,
+        head_size,
+        dtype=dtype,
+    ).to(device)
+    engine_kv_format_cross_hnd = lmcache_native.EngineKVFormat.NB_NL_TWO_NH_BS_HS
+    d2h_chunks_cross_hnd = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_cross_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [paged_cross_hnd.data_ptr()], dtype=torch.uint64, device=device
+        ),
+        d2h_chunks_cross_hnd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_cross_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_cross_hnd,
+        0,
+    )
+    paged_h2d_cross_hnd = torch.zeros_like(paged_cross_hnd)
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_cross_hnd
+        if use_tensor_list
+        else torch.tensor(
+            [paged_h2d_cross_hnd.data_ptr()], dtype=torch.uint64, device=device
+        ),
+        d2h_chunks_cross_hnd
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_cross_hnd],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_cross_hnd,
+        0,
+    )
+    orig = paged_cross_hnd.cpu()
+    recon = paged_h2d_cross_hnd.cpu()
+    results["cross_hnd"] = torch.stack([orig, recon])
+    assert torch.allclose(orig, recon, atol=1e-6), "Cross-layer HND mismatch"
+
+    # --- vLLM per-layer (K, V) tuple format ---
+    # This format (NL_X_TWO_X_NB_BS_NH_HS) is implemented only in the Python
+    # fallback; the compiled c_ops/xpu_ops backends have no transfer for it,
+    # so exercise it solely on the Python-fallback backend (any device).
+    if ops is _py_ops:
+        torch.manual_seed(707)
+        paged_tuple = [
+            (
+                torch.randn(
+                    num_blocks, block_size, num_heads, head_size, dtype=dtype
+                ).to(device),
+                torch.randn(
+                    num_blocks, block_size, num_heads, head_size, dtype=dtype
+                ).to(device),
+            )
+            for _ in range(num_layers)
+        ]
+        engine_kv_format_tuple = ops.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS
+        d2h_chunks_tuple = _alloc_chunks(
+            (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+        )
+        ops.multi_layer_block_kv_transfer(
+            paged_tuple,
+            d2h_chunks_tuple,
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            ops.TransferDirection.D2H,
+            shape_desc,
+            chunk_tokens,
+            engine_kv_format_tuple,
+            0,
+        )
+        paged_tuple_h2d = [
+            (torch.zeros_like(k), torch.zeros_like(v)) for k, v in paged_tuple
+        ]
+        ops.multi_layer_block_kv_transfer(
+            paged_tuple_h2d,
+            d2h_chunks_tuple,
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            ops.TransferDirection.H2D,
+            shape_desc,
+            chunk_tokens,
+            engine_kv_format_tuple,
+            0,
+        )
+        for i in range(num_layers):
+            for kv in range(2):
+                assert torch.allclose(
+                    paged_tuple[i][kv], paged_tuple_h2d[i][kv], atol=1e-6
+                ), f"Per-layer (K,V) tuple Layer {i} kv={kv} round-trip mismatch"
+
+        # --- vLLM-Ascend MLA/DSA plane tuples (NL_X_NP_X_NB_BS_ONE_HS) ---
+        # Concatenated last-axis slabs into rank-3 [L, tokens, sum(W)].
+        # Same Python-fallback-only constraint as (K, V) tuples above.
+        # (6,) is the NP=1 degenerate case.
+        engine_mla_tuple = ops.EngineKVFormat.NL_X_NP_X_NB_BS_ONE_HS
+        for widths in ((6,), (6, 2), (6, 2, 4)):
+            width_sum = sum(widths)
+            paged_mla = [
+                tuple(
+                    torch.randn(num_blocks, block_size, 1, w, dtype=dtype).to(device)
+                    for w in widths
+                )
+                for _ in range(num_layers)
+            ]
+            shape_mla = ops.PageBufferShapeDesc()
+            shape_mla.nl = num_layers
+            shape_mla.nb = num_blocks
+            shape_mla.bs = block_size
+            shape_mla.nh = 1
+            shape_mla.hs = width_sum
+            shape_mla.element_size = dtype.itemsize
+            shape_mla.kv_size = 1
+            shape_mla.dtype = dtype
+            d2h_mla = _alloc_chunks((num_layers, chunk_tokens, width_sum), num_chunks)
+            objs_mla = d2h_mla if use_tensor_list else [c.data_ptr() for c in d2h_mla]
+            ops.multi_layer_block_kv_transfer(
+                paged_mla,
+                objs_mla,
+                torch.tensor(block_ids, dtype=torch.int64, device=device),
+                torch.device(device),
+                ops.TransferDirection.D2H,
+                shape_mla,
+                chunk_tokens,
+                engine_mla_tuple,
+                0,
+            )
+            paged_mla_h2d = [
+                tuple(torch.zeros_like(p) for p in layer) for layer in paged_mla
+            ]
+            ops.multi_layer_block_kv_transfer(
+                paged_mla_h2d,
+                objs_mla,
+                torch.tensor(block_ids, dtype=torch.int64, device=device),
+                torch.device(device),
+                ops.TransferDirection.H2D,
+                shape_mla,
+                chunk_tokens,
+                engine_mla_tuple,
+                0,
+            )
+            for i in range(num_layers):
+                for plane_idx, (orig, recon) in enumerate(
+                    zip(paged_mla[i], paged_mla_h2d[i], strict=True)
+                ):
+                    assert torch.allclose(orig, recon, atol=1e-6), (
+                        f"MLA tuple widths={widths} layer={i} plane={plane_idx}"
+                    )
+
+        # int8 latent + float16 scale packs by bytes, not element widths.
+        latent_w, scale_w = 8, 1
+        hidden_bytes = latent_w + scale_w * 2
+        paged_mixed = [
+            (
+                torch.randint(
+                    -8, 8, (num_blocks, block_size, 1, latent_w), dtype=torch.int8
+                ).to(device),
+                (torch.randn(num_blocks, block_size, 1, scale_w) * 0.5)
+                .to(dtype=torch.float16)
+                .to(device),
+            )
+            for _ in range(num_layers)
+        ]
+        shape_mixed = ops.PageBufferShapeDesc()
+        shape_mixed.nl = num_layers
+        shape_mixed.nb = num_blocks
+        shape_mixed.bs = block_size
+        shape_mixed.nh = 1
+        shape_mixed.hs = hidden_bytes
+        shape_mixed.element_size = 1
+        shape_mixed.kv_size = 1
+        shape_mixed.dtype = torch.int8
+        d2h_mixed = [
+            torch.zeros(num_layers, chunk_tokens, hidden_bytes, dtype=torch.int8)
+            for _ in range(num_chunks)
+        ]
+        if device in ("cuda"):
+            d2h_mixed = [chunk.pin_memory() for chunk in d2h_mixed]
+        objs_mixed = d2h_mixed if use_tensor_list else [c.data_ptr() for c in d2h_mixed]
+        ops.multi_layer_block_kv_transfer(
+            paged_mixed,
+            objs_mixed,
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            ops.TransferDirection.D2H,
+            shape_mixed,
+            chunk_tokens,
+            engine_mla_tuple,
+            0,
+        )
+        paged_mixed_h2d = [
+            (torch.zeros_like(a), torch.zeros_like(b)) for a, b in paged_mixed
+        ]
+        ops.multi_layer_block_kv_transfer(
+            paged_mixed_h2d,
+            objs_mixed,
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            ops.TransferDirection.H2D,
+            shape_mixed,
+            chunk_tokens,
+            engine_mla_tuple,
+            0,
+        )
+        for i in range(num_layers):
+            assert torch.equal(paged_mixed[i][0], paged_mixed_h2d[i][0]), (
+                f"mixed-dtype latent layer={i}"
+            )
+            assert torch.equal(paged_mixed[i][1], paged_mixed_h2d[i][1]), (
+                f"mixed-dtype scale layer={i}"
+            )
+
+    # --- skip_prefix_n_blocks > 0 ---
+    torch.manual_seed(505)
+    skip_n = 2
+    paged_layers_skip = [
+        torch.randn(2, num_blocks, block_size, num_heads, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    engine_kv_format_nhd = lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
+    # With skip=2, effective blocks start at index 2.
+    # Object 0 occupies flat indices [0, blocks_per_chunk), skipping first 2.
+    # Object 1 occupies flat indices [blocks_per_chunk, 2*blocks_per_chunk).
+    d2h_chunks_skip = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_skip
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_skip],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_skip if use_tensor_list else [c.data_ptr() for c in d2h_chunks_skip],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        skip_n,
+    )
+    paged_h2d_skip = [torch.zeros_like(layer) for layer in paged_layers_skip]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_skip
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_skip],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_skip if use_tensor_list else [c.data_ptr() for c in d2h_chunks_skip],
+        torch.tensor(block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        skip_n,
+    )
+    # Blocks [skip_n:num_blocks] should round-trip at their original positions
+    for layer_idx in range(num_layers):
+        for kv in range(2):
+            orig_blocks = paged_layers_skip[layer_idx][kv, skip_n:num_blocks]
+            recon_blocks = paged_h2d_skip[layer_idx][kv, skip_n:num_blocks]
+            key = f"skip_l{layer_idx}_kv{kv}"
+            results[key] = torch.stack([orig_blocks.cpu(), recon_blocks.cpu()])
+            assert torch.allclose(orig_blocks, recon_blocks, atol=1e-6), (
+                f"Skip mismatch at layer={layer_idx} kv={kv}"
+            )
+    # Skipped blocks [0:skip_n] should remain zero
+    for layer_idx in range(num_layers):
+        for kv in range(2):
+            skipped = paged_h2d_skip[layer_idx][kv, :skip_n]
+            assert torch.all(skipped == 0), (
+                f"Skipped blocks not zero at layer={layer_idx} kv={kv}"
+            )
+    assert torch.all(d2h_chunks_skip[0][:, :, : skip_n * block_size] == 0), (
+        "Skipped D2H chunk region should remain zero"
+    )
+
+    # --- Non-sequential block_ids ---
+    torch.manual_seed(515)
+    paged_layers_permuted = [
+        torch.randn(2, num_blocks, block_size, num_heads, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    generator = torch.Generator(device="cpu").manual_seed(616)
+    permuted_block_ids = torch.randperm(num_blocks, generator=generator).tolist()
+    d2h_chunks_permuted = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_permuted
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_permuted],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_permuted
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_permuted],
+        torch.tensor(permuted_block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        0,
+    )
+    paged_h2d_permuted = [torch.zeros_like(layer) for layer in paged_layers_permuted]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_permuted
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_permuted],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_permuted
+        if use_tensor_list
+        else [c.data_ptr() for c in d2h_chunks_permuted],
+        torch.tensor(permuted_block_ids, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_permuted[i].cpu()
+        recon = paged_h2d_permuted[i].cpu()
+        results[f"permuted_nhd_layer{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"Permuted NHD Layer {i} round-trip mismatch"
+        )
+
+    # --- Multi-chunk (num_blocks > blocks_per_chunk) ---
+    torch.manual_seed(606)
+    num_blocks_mc = 12
+    paged_layers_mc = [
+        torch.randn(2, num_blocks_mc, block_size, num_heads, head_size, dtype=dtype).to(
+            device
+        )
+        for _ in range(num_layers)
+    ]
+    shape_desc_mc = ops.PageBufferShapeDesc()
+    shape_desc_mc.nl = num_layers
+    shape_desc_mc.nb = num_blocks_mc
+    shape_desc_mc.bs = block_size
+    shape_desc_mc.nh = num_heads
+    shape_desc_mc.hs = head_size
+    shape_desc_mc.element_size = dtype.itemsize
+    shape_desc_mc.kv_size = 2
+    num_chunks_mc = num_blocks_mc // blocks_per_chunk  # 3 chunks
+    d2h_chunks_mc = _alloc_chunks(
+        (2, num_layers, chunk_tokens, hidden_dim), num_chunks_mc
+    )
+    block_ids_mc = list(range(num_blocks_mc))
+    ops.multi_layer_block_kv_transfer(
+        paged_layers_mc
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_layers_mc],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_mc if use_tensor_list else [c.data_ptr() for c in d2h_chunks_mc],
+        torch.tensor(block_ids_mc, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.D2H,
+        shape_desc_mc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        0,
+    )
+    paged_h2d_mc = [torch.zeros_like(layer) for layer in paged_layers_mc]
+    ops.multi_layer_block_kv_transfer(
+        paged_h2d_mc
+        if use_tensor_list
+        else torch.tensor(
+            [layer.data_ptr() for layer in paged_h2d_mc],
+            dtype=torch.uint64,
+            device=device,
+        ),
+        d2h_chunks_mc if use_tensor_list else [c.data_ptr() for c in d2h_chunks_mc],
+        torch.tensor(block_ids_mc, dtype=torch.int64, device=device),
+        torch.device(device),
+        lmcache_native.TransferDirection.H2D,
+        shape_desc_mc,
+        chunk_tokens,
+        engine_kv_format_nhd,
+        0,
+    )
+    for i in range(num_layers):
+        orig = paged_layers_mc[i].cpu()
+        recon = paged_h2d_mc[i].cpu()
+        results[f"multi_chunk_l{i}"] = torch.stack([orig, recon])
+        assert torch.allclose(orig, recon, atol=1e-6), (
+            f"Multi-chunk Layer {i} round-trip mismatch"
+        )
+
+    # --- Fused-K/V blocks-first (HND and NHD) ---
+    # kv_size == 1 and hs == 2 * head_size: the K/V pair stays packed inside
+    # each head copy, and the object is a single plane [NL, T, NH * 2 * HS].
+    torch.manual_seed(707)
+    fused_hs = 2 * head_size
+    shape_desc_fused = ops.PageBufferShapeDesc()
+    shape_desc_fused.nl = num_layers
+    shape_desc_fused.nb = num_blocks
+    shape_desc_fused.bs = block_size
+    shape_desc_fused.nh = num_heads
+    shape_desc_fused.hs = fused_hs
+    shape_desc_fused.element_size = dtype.itemsize
+    shape_desc_fused.kv_size = 1
+    for fused_key, fused_fmt, fused_shape in (
+        (
+            "fused_hnd",
+            lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_TWO_HS,
+            (num_blocks, num_heads, block_size, fused_hs),
+        ),
+        (
+            "fused_nhd",
+            lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_TWO_HS,
+            (num_blocks, block_size, num_heads, fused_hs),
+        ),
+        (
+            "cs_hnd",
+            lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS,
+            (num_blocks, num_heads, block_size, fused_hs),
+        ),
+        (
+            "cs_nhd",
+            lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS,
+            (num_blocks, block_size, num_heads, fused_hs),
+        ),
+        (
+            "sglang_component",
+            lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_HS,
+            (num_blocks, block_size, num_heads, fused_hs),
+        ),
+    ):
+        paged_fused = [
+            torch.randn(*fused_shape, dtype=dtype).to(device) for _ in range(num_layers)
+        ]
+        d2h_chunks_fused = _alloc_chunks(
+            (num_layers, chunk_tokens, num_heads * fused_hs), num_chunks
+        )
+        ops.multi_layer_block_kv_transfer(
+            paged_fused
+            if use_tensor_list
+            else torch.tensor(
+                [layer.data_ptr() for layer in paged_fused],
+                dtype=torch.uint64,
+                device=device,
+            ),
+            d2h_chunks_fused
+            if use_tensor_list
+            else [c.data_ptr() for c in d2h_chunks_fused],
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            lmcache_native.TransferDirection.D2H,
+            shape_desc_fused,
+            chunk_tokens,
+            fused_fmt,
+            0,
+        )
+        paged_fused_h2d = [torch.zeros_like(layer) for layer in paged_fused]
+        ops.multi_layer_block_kv_transfer(
+            paged_fused_h2d
+            if use_tensor_list
+            else torch.tensor(
+                [layer.data_ptr() for layer in paged_fused_h2d],
+                dtype=torch.uint64,
+                device=device,
+            ),
+            d2h_chunks_fused
+            if use_tensor_list
+            else [c.data_ptr() for c in d2h_chunks_fused],
+            torch.tensor(block_ids, dtype=torch.int64, device=device),
+            torch.device(device),
+            lmcache_native.TransferDirection.H2D,
+            shape_desc_fused,
+            chunk_tokens,
+            fused_fmt,
+            0,
+        )
+        for i in range(num_layers):
+            orig = paged_fused[i].cpu()
+            recon = paged_fused_h2d[i].cpu()
+            results[f"{fused_key}_l{i}"] = torch.stack([orig, recon])
+            assert torch.allclose(orig, recon, atol=1e-6), (
+                f"{fused_key} layer {i} round-trip mismatch"
+            )
+        # Pin the object byte layout itself: the fallback and the device
+        # kernel must write bit-identical chunks or caches would not be
+        # portable across backends. (The .cpu() reads above synced the
+        # stream, so the pinned chunks are safe to snapshot here.)
+        for c_idx, c in enumerate(d2h_chunks_fused):
+            results[f"{fused_key}_chunk{c_idx}"] = c.clone()
+
+    return results
+
+
+def scenario_record_drain_event(ops: Any, device: str) -> dict[str, torch.Tensor]:
+    """Test record_event_on_stream / drain_recorded_events contracts.
+
+    Verified backend-agnostic: native cuda_ops uses cudaLaunchHostFunc on the
+    default stream (ptr=0), which fires synchronously after device_sync; the
+    fallback enqueues immediately with time.time(). Both paths satisfy every
+    assertion below.
+    """
+    # ``drain_recorded_events`` owns a process-global native buffer. Earlier
+    # observability tests can leave an EventBus drain thread running; stop it
+    # before this low-level test so it cannot consume a callback between the
+    # stream synchronization and the assertions below.
+    # First Party
+    from lmcache.v1.mp_observability.event_bus import (
+        EventBusConfig,
+        get_event_bus,
+        init_event_bus,
+    )
+
+    get_event_bus().stop()
+    init_event_bus(EventBusConfig(enabled=False))
+    ops.drain_recorded_events()  # clear residual global state
+
+    assert ops.drain_recorded_events() == []
+
+    ops.record_event_on_stream(
+        0, "mp.store.start", "sess-1", {"device": "cuda:0"}, {"count": 10}
+    )
+    ops.record_event_on_stream(
+        0, "mp.store.end", "sess-1", {"device": "cuda:0"}, {"count": 10}
+    )
+    device_sync(device)
+    result = ops.drain_recorded_events()
+    assert len(result) == 2
+
+    # Each element is (event_type_name, session_id, timestamp, str_meta, int_meta)
+    name0, sid0, ts0, str_meta0, int_meta0 = result[0]
+    name1, sid1, ts1, str_meta1, int_meta1 = result[1]
+
+    assert name0 == "mp.store.start"
+    assert name1 == "mp.store.end"
+    assert sid0 == "sess-1"
+    assert sid1 == "sess-1"
+    assert ts0 > 0.0
+    assert ts1 >= ts0  # timestamps must be monotonically non-decreasing
+    assert str_meta0 == {"device": "cuda:0"}
+    assert int_meta0 == {"count": 10}
+    assert str_meta1 == {"device": "cuda:0"}
+    assert int_meta1 == {"count": 10}
+
+    # Drain clears the buffer
+    assert ops.drain_recorded_events() == []
+
+    # Multiple records on the default stream (ptr=0) must all enqueue.
+    for i in range(5):
+        ops.record_event_on_stream(0, f"mp.test.{i}", f"sess-{i}", {}, {"idx": i})
+    device_sync(device)
+    events = ops.drain_recorded_events()
+    assert len(events) == 5
+    for i, (name, sid, ts, str_meta, int_meta) in enumerate(events):
+        assert name == f"mp.test.{i}"
+        assert sid == f"sess-{i}"
+        assert int_meta == {"idx": i}
+        assert ts > 0.0
+
+    return {"record_drain_event": torch.tensor([1], dtype=torch.int32)}
+
+
+# ==========================================
+# 3. Registry
+# ==========================================
+
+# cover the torch baseline surface mirrored by the native pybind modules
+SCENARIO_REGISTRY = {
+    "transfer_direction_enum": scenario_transfer_direction_enum,
+    "multi_layer_block_kv_transfer": scenario_multi_layer_block_kv_transfer,
+    "lmcache_memcpy_async": scenario_lmcache_memcpy_async,
+    "alloc_free_pinned_ptr": scenario_alloc_free_pinned_ptr,
+    "alloc_free_pinned_numa_ptr": scenario_alloc_free_pinned_numa_ptr,
+    "alloc_free_numa_ptr": scenario_alloc_free_numa_ptr,
+    "alloc_free_shm_pinned_ptr": scenario_alloc_free_shm_pinned_ptr,
+    "record_drain_completion": scenario_record_drain_completion,
+    "dispatcher_integration": scenario_dispatcher_integration,
+    "record_drain_event": scenario_record_drain_event,
+}
+
+
+# ==========================================
+# 4. Test functions pytest sees
+# ==========================================
+
+
+class TestScenarios:
+    """Test class to ensure test_scenario runs before test_compare.
+
+    **Execution Order Guarantee:**
+    By grouping tests in a class and using alphabetically ordered method names
+    (test_1_scenario, test_2_compare), pytest will execute all scenario tests
+    before any compare tests, ensuring _results dict is fully populated.
+
+    """
+
+    @pytest.mark.parametrize("name,fn", list(SCENARIO_REGISTRY.items()))
+    def test_1_scenario(
+        self,
+        backend: tuple,
+        name: str,
+        fn: Any,
+    ) -> None:
+        """Run a single scenario with a specific backend configuration.
+
+        Each (scenario, backend) pair is a separate pytest test case, giving
+        per-scenario per-backend failure reporting without subprocess indirection.
+
+        Results are stored in the module-level _results dict for later comparison
+        by test_2_compare.
+        """
+        backend_id, ops, device = backend
+        result = fn(ops, device)
+        if result is not None:
+            _results[(name, backend_id)] = result
+
+    @pytest.mark.parametrize("name", list(SCENARIO_REGISTRY.keys()))
+    def test_2_compare(self, name: str) -> None:
+        """Compare results across backends for a single scenario.
+
+        When multiple backends ran (CUDA available), asserts that python
+        fallback equivalents produce numerically identical results to cuda_ops.
+        When only one backend ran (no CUDA), simply verifies results were stored.
+
+        This test runs after test_1_scenario due to alphabetical ordering of
+        method names within the TestScenarios class.
+        """
+        available = [p.values[0][0] for p in _BACKEND_PARAMS]  # list of backend_ids
+        backend_results = {
+            bid: _results[(name, bid)] for bid in available if (name, bid) in _results
+        }
+
+        assert len(backend_results) >= 1, (
+            f"{name}: no results collected — were all test_1_scenario tests skipped?"
+        )
+
+        if len(backend_results) < 2:
+            # Only one backend available (no CUDA); just verify results exist
+            return
+
+        # Collect all result keys across all backends for this scenario
+        all_keys: set[str] = set()
+        for res in backend_results.values():
+            all_keys.update(res.keys())
+
+        base_bid = next(iter(backend_results))  # first available backend as reference
+
+        for key in sorted(all_keys):
+            base_val = backend_results[base_bid].get(key)
+            if base_val is None:
+                continue
+
+            for bid, res in backend_results.items():
+                if bid == base_bid:
+                    continue
+                val = res.get(key)
+                if val is None:
+                    pytest.fail(
+                        f"{name}/{key}: backend '{bid}' has no result "
+                        f"(reference backend '{base_bid}' does)"
+                    )
+                    continue
+
+                if isinstance(val, torch.Tensor):
+                    v_current = val.detach().cpu().float()
+                    v_base = base_val.detach().cpu().float()
+                    if not torch.allclose(v_current, v_base, rtol=1e-4, atol=1e-4):
+                        max_diff = (v_current - v_base).abs().max().item()
+                        pytest.fail(
+                            f"{name}/{key}: '{bid}' vs '{base_bid}' mismatch, "
+                            f"max diff = {max_diff:.2e}"
+                        )
+                else:
+                    if val != base_val:
+                        pytest.fail(
+                            f"{name}/{key}: '{bid}'={val} != '{base_bid}'={base_val}"
+                        )
+
+
+# ==========================================
+# Allocation page alignment
+# ==========================================
+#
+# Rust raw-block backend with O_DIRECT requires page-aligned buffer
+# pointers; CUDA path gets this for free via cudaHostAlloc, and the
+# non-CUDA fallback in lmcache.non_cuda_equivalents shall mirror the same
+# guarantee.
+
+_PINNED_ALLOC_SIZES = [1, 4095, 4096, 8192, 1024 * 1024]
+
+
+@pytest.mark.parametrize("size", _PINNED_ALLOC_SIZES)
+def test_alloc_pinned_ptr_is_page_aligned(size: int) -> None:
+    page_size = os.sysconf("SC_PAGESIZE")
+    ptr = _py_ops.alloc_pinned_ptr(size)
+    try:
+        assert ptr != 0
+        if ptr % page_size != 0:
+            raise AssertionError(
+                f"alloc_pinned_ptr({size}) returned non-page-aligned ptr "
+                f"{hex(ptr)} (page size {page_size})"
+            )
+        # Touch every byte in the requested region through the raw pointer
+        # to confirm the registered view covers the full requested size
+        # (an undersized view would corrupt adjacent memory or segfault).
+        buf = (ctypes.c_uint8 * size).from_address(ptr)
+        for i in range(size):
+            buf[i] = (i & 0xFF) ^ 0xA5
+        for i in range(size):
+            assert buf[i] == ((i & 0xFF) ^ 0xA5)
+    finally:
+        _py_ops.free_pinned_ptr(ptr)
+
+
+def test_tensor_from_ptr_routes_through_device_ops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pointer construction delegates to the resolved DeviceOps strategy."""
+
+    class FakeDevice:
+        """Minimal fake device type for hosts without TorchMUSA installed."""
+
+        def __init__(self, value: object) -> None:
+            self.type = str(value).split(":", maxsplit=1)[0]
+
+    captured: dict[str, object] = {}
+
+    class FakeDeviceOps:
+        def tensor_from_ptr(
+            self,
+            ptr: int,
+            shape: tuple[int, ...],
+            dtype: torch.dtype,
+            device: Any,
+        ) -> torch.Tensor:
+            captured.update(
+                ptr=ptr,
+                shape=shape,
+                dtype=dtype,
+                device_type=device.type,
+            )
+            return torch.empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(tensor_from_ptr.torch, "device", FakeDevice)
+    monkeypatch.setattr(
+        platform_pkg,
+        "resolve_device_ops",
+        lambda _device_type: FakeDeviceOps(),
+    )
+
+    tensor = _py_ops._tensor_from_ptr(0x1000, (2, 3), torch.float16, "musa:0")
+
+    assert tensor.shape == (2, 3)
+    assert captured == {
+        "ptr": 0x1000,
+        "shape": (2, 3),
+        "dtype": torch.float16,
+        "device_type": "musa",
+    }

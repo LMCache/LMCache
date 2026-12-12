@@ -12,9 +12,10 @@ requires = [
     "packaging>=24.2",
     "setuptools>=77.0.3,<81.0.0",
     "setuptools_scm>=8",
+    "setuptools-rust>=1.11,<2",
     "grpcio==1.78.0",
     "grpcio-tools==1.78.0",
-    "torch==2.13.0",
+    "torch==2.14.0",
     "wheel",
 ]
 build-backend = "setuptools.build_meta"
@@ -34,6 +35,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: Implementation :: CPython",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
@@ -41,13 +43,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.10,<3.15"
 dynamic = ["dependencies", "optional-dependencies", "version"]
 
 [project.scripts]
 lmcache="lmcache.cli.main:main"
-lmcache_server="lmcache.v1.server.__main__:main"
-lmcache_controller="lmcache.v1.api_server.__main__:main"
 
 [project.urls]
 homepage = "https://docs.lmcache.ai"
@@ -58,7 +58,7 @@ issues = "https://github.com/LMCache/LMCache"
 version_file = "lmcache/_version.py"
 # do not include +gREV local version, required for Test PyPI upload
 local_scheme = "no-local-version"
-# only treat vX.Y.Z-style tags as version anchors; ignores nightly/nightly-cu129 tags
+# only treat vX.Y.Z-style tags as version anchors; ignores nightly tags
 tag_regex = "^v?(?P<version>\\d+\\.\\d+\\.\\d+.*)$"
 git_describe_command = ["git", "describe", "--tags", "--long", "--match", "v[0-9]*.[0-9]*", "--exclude", "v*-*"]
 
@@ -95,6 +95,8 @@ select = [
     "SLF",
     # pylint: logging call has more arguments than format placeholders
     "PLE1205",
+    # flake8-tidy-imports: banned API imports
+    "TID251",
 ]
 ignore = [
     # star imports
@@ -119,76 +121,7 @@ ignore = [
 # why mixed directories are listed file by file, and "<dir>/**" is used only
 # where every file below the directory still violates the rule.
 # Tracking issue: https://github.com/LMCache/LMCache/issues/5118
-".buildkite/correctness/async_request.py" = ["G004"]
-"benchmarks/multi_round_qa/multi-round-qa.py" = ["G004"]
-"benchmarks/multi_round_qa/utils.py" = ["G004"]
-"benchmarks/rag/rag.py" = ["G004"]
-"benchmarks/rag/utils.py" = ["G004"]
-"benchmarks/storage_backend_io/**" = ["G004"]
-"examples/disagg_prefill/**" = ["G004"]
-"examples/disagg_prefill_mp/**" = ["G004"]
-"examples/token_dropping/random_token_dropping.ipynb" = ["G004"]
-"examples/token_dropping/rkv_colab.ipynb" = ["G004"]
-"examples/token_dropping/rkv_token_dropping.ipynb" = ["G004"]
-"examples/token_dropping/rkv_variants/**" = ["G004"]
-"examples/token_dropping/snapkv_colab.ipynb" = ["G004"]
-"examples/token_dropping/snapkv_token_dropping.ipynb" = ["G004"]
-"lmcache/integration/vllm/utils.py" = ["G004"]
-"lmcache/observability.py" = ["G004"]
-"lmcache/sdk/context.py" = ["G004"]
-"lmcache/storage_backend/serde/cachegen_basics.py" = ["G004"]
-"lmcache/utils.py" = ["G004"]
-"lmcache/v1/api_server/__main__.py" = ["G004"]
-"lmcache/v1/cache_controller/controller_manager.py" = ["G004"]
-"lmcache/v1/cache_controller/executor.py" = ["G004"]
-"lmcache/v1/cache_controller/worker.py" = ["G004"]
-"lmcache/v1/cache_engine.py" = ["G004"]
-"lmcache/v1/check/__init__.py" = ["G004"]
-"lmcache/v1/compute/attention/triton_sparse.py" = ["G004"]
-"lmcache/v1/compute/attention/utils.py" = ["G004"]
-"lmcache/v1/compute/blend/blender.py" = ["G004"]
-"lmcache/v1/compute/blend/utils.py" = ["G004"]
-"lmcache/v1/compute/models/utils.py" = ["G004"]
-"lmcache/v1/config.py" = ["G004"]
-"lmcache/v1/config_base.py" = ["G004"]
-"lmcache/v1/distributed/l2_adapters/bigtable_l2_adapter.py" = ["G004"]
-"lmcache/v1/distributed/transfer_channel/impl/mooncake_te_impl.py" = ["G004"]
-"lmcache/v1/gpu_connector/utils.py" = ["G004"]
-"lmcache/v1/health_monitor/checks/remote_backend_check.py" = ["G004"]
-"lmcache/v1/lookup_client/hit_limit_lookup_client.py" = ["G004"]
-"lmcache/v1/memory_management.py" = ["G004"]
-"lmcache/v1/server/__main__.py" = ["G004"]
-"lmcache/v1/standalone/__main__.py" = ["G004"]
-"lmcache/v1/storage_backend/__init__.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/__init__.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/audit_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/azure_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/azure_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/base_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/eic_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/external_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/hf3fs_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/infinistore_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/infinistore_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/instrumented_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/lm_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/mock_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/mooncakestore_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/redis_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/redis_connector.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/s3_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/connector/sagemaker_hyperpod_adapter.py" = ["G004"]
-"lmcache/v1/storage_backend/nixl_storage_backend.py" = ["G004"]
-"lmcache/v1/storage_backend/p2p_backend.py" = ["G004"]
-"lmcache/v1/storage_backend/path_sharder.py" = ["G004"]
-"lmcache/v1/storage_backend/pd_backend.py" = ["G004"]
-"lmcache/v1/storage_backend/pd_backend_async.py" = ["G004"]
-"lmcache/v1/transfer_channel/nixl_channel.py" = ["G004"]
-"tests/disagg/test_nixl_cache_engine.py" = ["G004"]
-"tests/disagg/test_nixl_channel.py" = ["G004"]
-"tests/v1/shm_allocator/test_shm_allocator.py" = ["G004"]
-"tests/v1/storage_backend/test_p2p_backend_with_controller.py" = ["G004"]
-"tests/v1/storage_backend/test_raw_block_uring_cmd.py" = ["G004"]
+"tests/v1/platform/base/test_ipc_wire.py" = ["TID251"]
 
 [tool.ruff.lint.isort]
 # same as .isort.cfg
@@ -199,6 +132,9 @@ from-first = true
 # import-heading-thirdparty=Third Party
 # import-heading-firstparty=First Party
 # import-heading-localfolder=Local
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pickle".msg = "Use a data-only serialization format instead."
 
 [tool.mypy]
 
@@ -236,13 +172,14 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 module = [
-    "lmcache.v1.multiprocess.transport.grpc_impl._proto_gen.*",
+    "lmcache.v1.transport.grpc._proto_gen.*",
+    "lmcache.v1.memory_orchestrator._proto_gen.*",
 ]
 ignore_errors = true
 follow_imports = "skip"
 
 [tool.codespell]
-ignore-words-list = "afterall,allready,notin,te,cann"
+ignore-words-list = "afterall,allready,notin,te,cann,wqs"
 skip = "operator/config/crd/bases/*,lmcache/integration/vllm/lmcache_mp_connector_*.py"
 # Base64 image payloads in executed notebooks are random-looking and will
 # eventually contain something that looks like a typo.
@@ -257,7 +194,24 @@ build = "cp3*-manylinux_x86_64 cp3*-manylinux_aarch64"
 # Derive a constraint from the build pin above -- one source of truth -- so the
 # smoke test exercises the pairing the wheel was actually built for. torchvision
 # is what would otherwise drag torch forward during the wheel install.
-before-all = "grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 > /project/cibw-constraints.txt && cat /project/cibw-constraints.txt"
+before-all = """
+set -e
+grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 > /project/cibw-constraints.txt
+cat /project/cibw-constraints.txt
+if [ "${LMCACHE_BUILD_RUST_CORE:-0}" = 1 ]; then
+  if ! rustup_bin=$(command -v rustup); then
+    rustup_installer=$(mktemp)
+    trap 'rm -f "$rustup_installer"' EXIT
+    curl -fsSL https://sh.rustup.rs -o "$rustup_installer"
+    sh "$rustup_installer" -y --default-toolchain none --no-modify-path
+    rustup_bin="${CARGO_HOME:-$HOME/.cargo}/bin/rustup"
+  fi
+  "$rustup_bin" toolchain install 1.83.0 --profile minimal
+  rust_cargo=$("$rustup_bin" which --toolchain 1.83.0 cargo)
+  # Later cibuildwheel commands run in separate shells in this container.
+  ln -sfn "$(dirname "$rust_cargo")" /opt/lmcache-rust-bin
+fi
+"""
 
 # see https://developer.nvidia.com/cuda-gpus for compute capabilities
 # "CUDA-Enabled Datacenter Products"
@@ -270,7 +224,7 @@ before-all = "grep -oE 'torch==[0-9][0-9.]*' /project/pyproject.toml | head -1 >
 # 11.0: Thor (SM110)
 # 12.0: RTX 50-series, RTX Pro; DGX Spark / GB10 (sm_121) via the SM120 family
 # CUDA 13 dropped support for compute capability 7.0 (Volta).
-environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt"}
+environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt", LMCACHE_RUST_CORE_BIN = "/opt/lmcache-rust-bin"}
 
 # Use the PyTorch manylinux image version '2_28' that contains CUDA 13.0
 manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"
@@ -278,6 +232,7 @@ manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"
 manylinux-aarch64-image = "docker.io/pytorch/manylinuxaarch64-builder:cuda13.0"
 
 [tool.cibuildwheel.linux]
+environment-pass = ["LMCACHE_BUILD_RUST_CORE"]
 repair-wheel-command = """
 auditwheel repair \
   --plat manylinux_2_28_$(uname -m) \
