@@ -6,6 +6,7 @@ from __future__ import annotations
 # Standard
 from pathlib import Path
 import ctypes
+import errno
 import os
 import platform
 import subprocess
@@ -65,6 +66,35 @@ def test_raw_block_device_posix_roundtrip_on_tmp_file(tmp_path):
         assert out2 == payload2
     finally:
         dev.close()
+
+
+def test_raw_block_device_discard_zeroes_only_the_file_range(tmp_path: Path) -> None:
+    path = tmp_path / "raw_block_discard.bin"
+    path.write_bytes(b"\xab" * (1024 * 1024))
+    start = 64 * 1024
+    length = 256 * 1024
+    dev = RawBlockDevice(
+        str(path),
+        writable=True,
+        use_odirect=False,
+        alignment=RAW_BLOCK_CI_BLOCK_ALIGN,
+        io_engine="posix",
+        iouring_queue_depth=8,
+    )
+    try:
+        try:
+            dev.discard(start, length)
+        except OSError as exc:
+            if exc.errno == errno.EOPNOTSUPP:
+                pytest.skip("filesystem cannot punch holes")
+            raise
+    finally:
+        dev.close()
+
+    data = path.read_bytes()
+    assert data[start : start + length].count(0) == length
+    assert data[:start].count(0xAB) == start
+    assert data[start + length :].count(0xAB) == len(data) - start - length
 
 
 def test_raw_block_device_read_past_capacity_raises(tmp_path):

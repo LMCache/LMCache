@@ -45,6 +45,13 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
 - ``load_checkpoint_on_init``: Load an existing on-device metadata checkpoint
   during startup (default ``true``). Set to ``false`` to start with an empty
   in-memory index instead.
+- ``discard_unused_on_init``: Discard device space that holds no cache data
+  during startup (default ``false``), so the SSD stops preserving stale bytes
+  there during garbage collection. When no checkpoint is recovered, the whole
+  layout, metadata included, is discarded; after a checkpoint load only the
+  slots that were never allocated are, so recovered entries are kept. Block
+  devices get ``BLKDISCARD`` and regular files a punched hole. Startup waits
+  for the discard to finish. Not supported with ``use_uring_cmd=true``.
 - ``enable_zero_copy``: Try aligned direct-buffer I/O when possible. With
   ``io_engine="io_uring"``, also try to register eligible L1 memory as fixed
   buffers.

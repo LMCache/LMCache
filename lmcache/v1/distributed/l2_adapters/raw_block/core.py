@@ -116,6 +116,7 @@ class RawBlockCoreConfig:
     use_uring_cmd: bool = False
     meta_checkpoint_placement_id: PlacementId = None
     fdp_slot_affinity_enabled: bool = False
+    discard_unused_on_init: bool = False
 
 
 @dataclass
@@ -190,6 +191,7 @@ class RawBlockCore:
         self.meta_idle_quiet_ms = int(config.meta_idle_quiet_ms)
         self.meta_enable_periodic = bool(config.meta_enable_periodic)
         self.load_checkpoint_on_init = bool(config.load_checkpoint_on_init)
+        self.discard_unused_on_init = bool(config.discard_unused_on_init)
         self.meta_verify_on_load = bool(config.meta_verify_on_load)
         self.io_engine = normalize_raw_block_io_engine(config.io_engine)
         self.use_uring_cmd = bool(config.use_uring_cmd)
@@ -288,6 +290,8 @@ class RawBlockCore:
                 self._load_checkpoint_from_device()
             else:
                 logger.info("RawBlockCore: skipping on-device metadata checkpoint load")
+            if self.discard_unused_on_init:
+                self._discard_unused_space()
 
             if self.meta_enable_periodic:
                 self._meta_thread = threading.Thread(
@@ -1614,6 +1618,41 @@ class RawBlockCore:
                 with self._lock:
                     self._inflight_io_count -= 1
                     self._last_io_ts = time.monotonic()
+
+    def _discard_unused_space(self) -> None:
+        """Discard the range the allocator hands out as never-used slots.
+
+        When nothing was recovered (no load, or no usable checkpoint), the
+        whole layout is discarded, metadata included, so an old checkpoint
+        cannot outlive the slots it points to. After a load, recovered entries
+        and free slots all sit below ``next_slot``, so only the range from
+        ``next_slot`` on is discarded. A failed discard only logs a warning:
+        it is a hint to the device.
+        """
+        start = self._slot_to_offset(self._next_slot) if self._next_slot else 0
+        length = self._slot_to_offset(self._max_slots) - start
+        if length == 0:
+            return
+        assert self._io_engine is not None
+        started = time.monotonic()
+        try:
+            self._io_engine.discard(start, length)
+        except OSError as e:
+            logger.warning(
+                "RawBlockCore: discard of %d bytes at offset %d on %s failed: %s",
+                length,
+                start,
+                self.device_path,
+                e,
+            )
+            return
+        logger.info(
+            "RawBlockCore: discarded %d unused bytes at offset %d on %s in %.3f s",
+            length,
+            start,
+            self.device_path,
+            time.monotonic() - started,
+        )
 
     def _ensure_capacity_and_layout(self) -> None:
         """Compute metadata/data layout from the configured raw device."""

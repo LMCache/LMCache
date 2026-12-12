@@ -237,6 +237,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         meta_idle_quiet_ms: int = 100,
         meta_enable_periodic: bool = True,
         load_checkpoint_on_init: bool = True,
+        discard_unused_on_init: bool = False,
         meta_verify_on_load: bool = True,
         enable_zero_copy: bool = True,
         io_engine: str = "posix",
@@ -269,6 +270,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
                 checkpoint that has waited a full interval does not wait for it.
             meta_enable_periodic: Whether to run the checkpoint thread.
             load_checkpoint_on_init: Whether to load existing checkpoint metadata.
+            discard_unused_on_init: Whether startup discards never-allocated
+                slots, or the whole layout when nothing is recovered.
             meta_verify_on_load: Whether recovery verifies slot headers.
             enable_zero_copy: Whether to use aligned direct-buffer I/O.
             io_engine: Raw-block I/O engine: ``"posix"`` or ``"io_uring"``.
@@ -310,11 +313,17 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         self.meta_idle_quiet_ms = int(meta_idle_quiet_ms)
         self.meta_enable_periodic = bool(meta_enable_periodic)
         self.load_checkpoint_on_init = bool(load_checkpoint_on_init)
+        self.discard_unused_on_init = bool(discard_unused_on_init)
         self.meta_verify_on_load = bool(meta_verify_on_load)
         self.enable_zero_copy = bool(enable_zero_copy)
         self.io_engine = normalize_raw_block_io_engine(io_engine)
         self.iouring_queue_depth = int(iouring_queue_depth)
         self.use_uring_cmd = bool(use_uring_cmd)
+        if self.discard_unused_on_init and self.use_uring_cmd:
+            raise ValueError(
+                "discard_unused_on_init requires a block device or regular file, "
+                "not use_uring_cmd=true"
+            )
         self.max_data_transfer_size = int(max_data_transfer_size)
         self.fdp_enabled = bool(fdp_enabled)
         if self.fdp_enabled and (
@@ -452,6 +461,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             meta_idle_quiet_ms=int(d.get("meta_idle_quiet_ms", 100)),
             meta_enable_periodic=bool(d.get("meta_enable_periodic", True)),
             load_checkpoint_on_init=bool(d.get("load_checkpoint_on_init", True)),
+            discard_unused_on_init=bool(d.get("discard_unused_on_init", False)),
             meta_verify_on_load=bool(d.get("meta_verify_on_load", True)),
             enable_zero_copy=bool(d.get("enable_zero_copy", True)),
             io_engine=io_engine,
@@ -493,6 +503,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "(default true)\n"
             "- load_checkpoint_on_init (bool): load existing metadata checkpoint "
             "on startup (default true)\n"
+            "- discard_unused_on_init (bool): on startup, discard never-allocated "
+            "slots, or the whole layout when nothing is recovered (default false)\n"
             "- meta_verify_on_load (bool): validate slot headers on recovery "
             "(default true)\n"
             "- enable_zero_copy (bool): use aligned direct buffers when possible "
@@ -541,6 +553,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             meta_idle_quiet_ms=self.meta_idle_quiet_ms,
             meta_enable_periodic=self.meta_enable_periodic,
             load_checkpoint_on_init=self.load_checkpoint_on_init,
+            discard_unused_on_init=self.discard_unused_on_init,
             meta_verify_on_load=self.meta_verify_on_load,
             io_engine=self.io_engine,
             iouring_queue_depth=self.iouring_queue_depth,
