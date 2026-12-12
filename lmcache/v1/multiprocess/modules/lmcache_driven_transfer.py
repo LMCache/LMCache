@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -1027,7 +1028,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Notes:
             All-or-nothing. If ``gpu_block_ids`` do not fully cover every chunk
             ``key`` resolves to for every LMCache group (e.g. a caller/protocol
-            bug), a copy fails, or completion ownership is invalid, the whole
+            bug), L1 allocation fails, a copy fails, or completion ownership
+            is invalid, the whole
             store is skipped and nothing is committed; a subsequent retrieve misses
             and the engine recomputes. The boolean result reports whether the
             store completed without such a failure.
@@ -1206,11 +1208,29 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        keys_to_reserve, layout_desc
+                    reserve_result = (
+                        self._ctx.storage_manager.reserve_write_with_status(
+                            keys_to_reserve, layout_desc
+                        )
                     )
+                    reserved_dict = {
+                        obj_key: obj
+                        for obj_key, (_, obj) in reserve_result.items()
+                        if obj is not None
+                    }
                     all_dict.update(reserved_dict)
-                    l1_owners.update(l1_owners_of(reserved_dict))
+                    group_owners = l1_owners_of(reserved_dict)
+                    l1_owners.update(group_owners)
+                    if any(
+                        status == L1Error.OUT_OF_MEMORY
+                        for status, _ in reserve_result.values()
+                    ):
+                        logger.debug(
+                            "Skipping STORE request %s after L1 OOM in object group %d",
+                            key.request_id,
+                            obj_group_id,
+                        )
+                        break
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -1235,22 +1255,34 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         block_ids_host=gpu_block_ids,
                     )
 
-                if unfull_obj_keys:
-                    (
-                        unfull_reserved,
-                        unfull_copied_bytes,
-                    ) = self._store_unfull_chunk_objects(
-                        cache_context,
-                        key,
-                        unfull_obj_keys,
-                        unfull_block_ids,
-                        l1_owners,
-                        chunk_size,
-                    )
-                    all_dict.update(unfull_reserved)
-                    total_bytes += unfull_copied_bytes
-
-                store_succeeded = True
+                    if any(
+                        obj.get_l1_manager() != group_owners[obj_key]
+                        for obj_key, obj in reserved_dict.items()
+                    ):
+                        logger.error(
+                            "Skipping STORE request %s: L1 owner changed in group %d",
+                            key.request_id,
+                            obj_group_id,
+                        )
+                        break
+                else:
+                    if unfull_obj_keys:
+                        (
+                            unfull_reserved,
+                            unfull_copied_bytes,
+                            store_succeeded,
+                        ) = self._store_unfull_chunk_objects(
+                            cache_context,
+                            key,
+                            unfull_obj_keys,
+                            unfull_block_ids,
+                            l1_owners,
+                            chunk_size,
+                        )
+                        all_dict.update(unfull_reserved)
+                        total_bytes += unfull_copied_bytes
+                    else:
+                        store_succeeded = True
             except UnconfirmedDMAError:
                 # A write may still land in the reserved slab space: keep the
                 # reservations rather than abort them.
@@ -1762,7 +1794,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, int],
         chunk_size: int,
-    ) -> tuple[dict[ObjectKey, MemoryObj], int]:
+    ) -> tuple[dict[ObjectKey, MemoryObj], int, bool]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
         Runs inside a store transaction, on its stream, after the producer
@@ -1784,13 +1816,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         Returns:
             The reserved objects, keyed by object key, and the bytes copied
-            out of the GPU for them (see :func:`transfer_unfull_chunk`).
+            out of the GPU for them (see :func:`transfer_unfull_chunk`), and
+            whether the transfer can be committed.
 
         Raises:
             ValueError: If a kernel group has no block for the unfull chunk.
         """
         if not self._ctx.stores_unfull_chunks:
-            return {}, 0
+            return {}, 0, True
         manager = cache_context.kv_layer_groups_manager
         skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
             cache_context, block_ids, key.end % chunk_size
@@ -1805,7 +1838,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             self._ctx.null_block_id,
         )
         if any(null_mask[0] for null_mask in null_groups):
-            return {}, 0
+            return {}, 0, True
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in range(len(obj_keys)):
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
@@ -1816,7 +1849,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "buffer; not storing it",
                     key.request_id,
                 )
-                return {}, 0
+                return {}, 0, True
             object_buffers.append(object_buffer)
         is_temporary = bool(
             (key.request_configs or {}).get("lmcache.temporary_unfull_chunk", False)
@@ -1826,17 +1859,23 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
-            group_reserved = self._ctx.storage_manager.reserve_write(
+            result = self._ctx.storage_manager.reserve_write_with_status(
                 [obj_key],
                 get_unfull_chunk_layout_desc(cache_context, obj_group_id),
                 is_temporary=is_temporary,
             )
-            reserved.update(group_reserved)
-            l1_owners.update(l1_owners_of(group_reserved))
-            memory_obj = reserved.get(obj_key)
-            # Unreserved: already resident or out of memory.
+            status, memory_obj = result[obj_key]
+            if status == L1Error.OUT_OF_MEMORY:
+                logger.debug(
+                    "Skipping STORE request %s after L1 OOM in tail group %d",
+                    key.request_id,
+                    obj_group_id,
+                )
+                return reserved, copied_bytes, False
             if memory_obj is None:
                 continue
+            reserved[obj_key] = memory_obj
+            l1_owners.update(l1_owners_of({obj_key: memory_obj}))
             copied_bytes += transfer_unfull_chunk(
                 cache_context,
                 fitted_block_ids,
@@ -1847,7 +1886,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 object_buffer,
                 lmcache_native.TransferDirection.D2H,
             )
-        return reserved, copied_bytes
+            if memory_obj.get_l1_manager() != l1_owners[obj_key]:
+                logger.error(
+                    "Skipping STORE request %s: L1 owner changed in tail group %d",
+                    key.request_id,
+                    obj_group_id,
+                )
+                return reserved, copied_bytes, False
+        return reserved, copied_bytes, True
 
     def _retrieve_unfull_chunk_objects(
         self,

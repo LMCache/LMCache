@@ -307,6 +307,41 @@ class StorageManager:
             ValueError: The write policy selected an unregistered L1 manager
                 or did not place every key exactly once.
         """
+        result = self._reserve_write_with_status(keys, layout_desc, is_temporary)
+        return {key: obj for key, (_, obj) in result.items() if obj is not None}
+
+    @enable_tracing(
+        qualname="lmcache.v1.distributed.storage_manager.StorageManager.reserve_write"
+    )
+    def reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool = False,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Reserve staging objects and retain the outcome for every key.
+
+        Args:
+            keys: Object keys to reserve in request order.
+            layout_desc: Layout of each object.
+            is_temporary: Delete objects after their last read and skip L2 offload.
+
+        Returns:
+            Each key's L1 status and its staging object, if reserved.
+
+        Raises:
+            ValueError: The write policy did not assign every key exactly once
+                to a registered L1 manager.
+        """
+        return self._reserve_write_with_status(keys, layout_desc, is_temporary)
+
+    def _reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Apply write placement and publish outcomes in request order."""
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
@@ -321,8 +356,7 @@ class StorageManager:
             )
 
         # Report in request order, whatever grouping the policy chose.
-        result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
-        successful_keys = list(result.keys())
+        successful_keys = [k for k in keys if reserve_result[k][1] is not None]
         failed_keys = [k for k in keys if reserve_result[k][1] is None]
         self._event_bus.publish(
             Event(
@@ -343,7 +377,7 @@ class StorageManager:
                 )
             )
 
-        return result
+        return {key: reserve_result[key] for key in keys}
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
@@ -386,6 +420,7 @@ class StorageManager:
 
         # TODO: global key states update
 
+    @enable_tracing(redact=("l1_owners",))
     def abort_write(
         self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]
     ) -> None:

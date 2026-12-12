@@ -39,6 +39,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
@@ -150,6 +151,28 @@ def _record_sequence(
 
 
 class TestRecordReplayRoundtrip:
+    def test_reserve_abort_and_retry_replay(self, trace_path: str) -> None:
+        """An aborted key can be reserved and committed again on replay."""
+        config = _make_sm_config()
+        keys = [_make_key(0)]
+        layout = _make_layout()
+
+        def script(sm: StorageManager) -> None:
+            """Record the same abort entry point used by the STORE callback."""
+            status, obj = sm.reserve_write_with_status(keys, layout)[keys[0]]
+            assert status == L1Error.SUCCESS and obj is not None
+            sm.abort_write(keys, l1_owners_of({keys[0]: obj}))
+            retry = sm.reserve_write(keys, layout)
+            assert list(retry) == keys
+            sm.finish_write(keys, l1_owners_of(retry))
+
+        _record_sequence(trace_path, config, script)
+        with StorageReplayDriver(config, trace_path) as driver:
+            result = driver.run()
+            assert result.records_failed == result.records_skipped == 0
+            assert result.records_replayed == 4
+            assert driver.storage_manager.delete_l1_keys(keys) == (1, 0)
+
     @pytest.mark.parametrize("error_type", [None, KeyboardInterrupt, OSError])
     def test_unfinished_replay_releases_read_locks(
         self, trace_path: str, error_type: type[BaseException] | None

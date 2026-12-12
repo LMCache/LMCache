@@ -19,6 +19,7 @@ import pytest
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -232,14 +233,49 @@ def _make_checkpoint_module(
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
-    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
-        key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
-    }
+    module.context.storage_manager.reserve_write_with_status.side_effect = (
+        lambda keys, layout: {key: (L1Error.SUCCESS, _reserved_obj()) for key in keys}
+    )
     monkeypatch.setattr(
         mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
     )
     monkeypatch.setattr(mod, "get_layout_desc", lambda *a, **kw: object())
     return module, context, reads, transfers
+
+
+def _reserved_obj() -> MagicMock:
+    """Return a staged object owned by the test's L1 manager."""
+    return MagicMock(
+        get_size=MagicMock(return_value=10),
+        get_l1_manager=MagicMock(return_value=10),
+    )
+
+
+def test_store_discards_earlier_group_after_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rank cannot publish earlier groups after a later allocation fails."""
+    module, context, _, transfers = _make_checkpoint_module(monkeypatch)
+    module.context.storage_manager.reserve_write_with_status.side_effect = [
+        {key: (L1Error.SUCCESS, _reserved_obj()) for key in ("g0c0", "g0c1")},
+        {"g1c1": (L1Error.OUT_OF_MEMORY, None)},
+    ]
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+
+    _, ok = module.store(
+        SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+        1,
+        [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+        b"producer",
+    )
+
+    assert not ok
+    assert [group for group, _ in transfers] == [0]
+    assert callback.call_args_list[-1] == call(
+        context.cupy_stream, "abort_write", {"g0c0": 10, "g0c1": 10}
+    )
+    assert all(args.args[1] != "finish_write" for args in callback.call_args_list)
 
 
 def test_store_reserves_real_page_zero_and_only_present_state_objects(
@@ -256,7 +292,7 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
     assert [
         call.args[0]
         for call in cast(
-            MagicMock, module.context.storage_manager.reserve_write
+            MagicMock, module.context.storage_manager.reserve_write_with_status
         ).call_args_list
     ] == [["g0c0", "g0c1"], ["g1c1"]]
     assert [obj is None for obj in transfers[1][1]] == [True, False]
@@ -292,7 +328,7 @@ def test_store_skip_chunks_drops_caller_masked_chunks(
     reserved = [
         call.args[0]
         for call in cast(
-            MagicMock, module.context.storage_manager.reserve_write
+            MagicMock, module.context.storage_manager.reserve_write_with_status
         ).call_args_list
     ]
     assert all("g0c1" not in keys and "g1c1" not in keys for keys in reserved)
@@ -581,7 +617,7 @@ def _unfull_key(**kwargs):
     )
 
 
-def _make_unfull_store_module(monkeypatch, obj_keys):
+def _make_unfull_store_module(monkeypatch, obj_keys, oom_key=None):
     """``obj_keys`` lists each object group's keys, its unfull chunk's last."""
     module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
     module.context.resolve_obj_keys.return_value = [keys[:-1] for keys in obj_keys]
@@ -592,9 +628,14 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     def reserve_write(keys, layout, is_temporary=False):
         reserved.append((list(keys), is_temporary))
-        return {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        return {
+            key: (L1Error.OUT_OF_MEMORY, None)
+            if key == oom_key
+            else (L1Error.SUCCESS, _reserved_obj())
+            for key in keys
+        }
 
-    module.context.storage_manager.reserve_write.side_effect = reserve_write
+    module.context.storage_manager.reserve_write_with_status.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []
 
     def transfer_unfull_chunk(
@@ -693,6 +734,30 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     )
     assert _end_marker_bytes(EventType.MP_STORE_END) == (
         full_chunk_bytes + 2 * _UNFULL_COPIED_BYTES
+    )
+
+
+def test_store_discards_full_chunks_after_tail_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late tail allocation failure also rolls back the full chunks."""
+    module, _, unfull_transfers = _make_unfull_store_module(
+        monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]], oom_key="g1u"
+    )
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    _, ok, mask = module.store_with_chunk_mask(
+        _unfull_key(request_configs=None),
+        1,
+        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        b"producer",
+    )
+
+    assert not ok and mask == [False, False]
+    assert [group for group, _, _ in unfull_transfers] == [0]
+    assert callback.call_args.args[1:] == (
+        "abort_write",
+        {"g0c0": 10, "g1c0": 10, "g0u": 10},
     )
 
 

@@ -45,6 +45,9 @@ class _FakeSM:
     def finish_write(self, **kw: Any) -> None:
         self.calls.append(("finish_write", kw))
 
+    def abort_write(self, **kw: Any) -> None:
+        self.calls.append(("abort_write", kw))
+
     def submit_prefetch_task(self, **kw: Any) -> None:
         self.calls.append(("submit_prefetch_task", kw))
 
@@ -111,6 +114,7 @@ class TestDefaultDispatcher:
         expected = {
             f"{_SM_PREFIX}.reserve_write",
             f"{_SM_PREFIX}.finish_write",
+            f"{_SM_PREFIX}.abort_write",
             f"{_SM_PREFIX}.submit_prefetch_task",
             f"{_SM_PREFIX}.finish_read_prefetched",
             f"{_SM_PREFIX}.read_prefetched_results.__enter__",
@@ -134,7 +138,10 @@ class TestDefaultDispatcher:
             ),
         ]
 
-    def test_finish_write_carries_owners_from_the_replayed_reservation(self):
+    @pytest.mark.parametrize("operation", ["finish_write", "abort_write"])
+    def test_write_completion_carries_owners_from_replayed_reservation(
+        self, operation: str
+    ) -> None:
         sm = _FakeSM(owner=7)
         ctx = ReplayContext(sm=sm)
         d = build_default_dispatcher()
@@ -143,9 +150,9 @@ class TestDefaultDispatcher:
             ctx,
             {"keys": [_key(1), _key(2)], "layout_desc": "LAYOUT"},
         )
-        d.dispatch(f"{_SM_PREFIX}.finish_write", ctx, {"keys": [_key(1), _key(2)]})
+        d.dispatch(f"{_SM_PREFIX}.{operation}", ctx, {"keys": [_key(1), _key(2)]})
         assert sm.calls[-1] == (
-            "finish_write",
+            operation,
             {"keys": [_key(1), _key(2)], "l1_owners": {_key(1): 7, _key(2): 7}},
         )
         assert ctx.write_owners == {}

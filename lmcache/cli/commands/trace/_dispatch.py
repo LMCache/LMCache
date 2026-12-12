@@ -192,17 +192,30 @@ def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         ctx: Active replay context.
         args: Decoded record arguments.  Must contain ``"keys"``.
     """
-    keys = args["keys"]
+    _complete_write(ctx, args["keys"], "finish_write")
+
+
+def _abort_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Replay a staging discard using owners from the replay target."""
+    _complete_write(ctx, args["keys"], "abort_write")
+
+
+def _complete_write(ctx: ReplayContext, keys: list[ObjectKey], method: str) -> None:
+    """Consume the owners of the named completion's replayed reservations."""
     owners = {key: ctx.write_owners.pop(key) for key in keys if key in ctx.write_owners}
     if len(owners) != len(keys):
         logger.warning(
-            "trace replay: finish_write with no matching reserve_write for "
-            "%d of %d keys; finishing the rest",
+            "trace replay: %s with no matching reserve_write for "
+            "%d of %d keys; completing the rest",
+            method,
             len(keys) - len(owners),
             len(keys),
         )
     if owners:
-        ctx.sm.finish_write(keys=list(owners.keys()), l1_owners=owners)
+        if method == "abort_write":
+            ctx.sm.abort_write(keys=list(owners), l1_owners=owners)
+        else:
+            ctx.sm.finish_write(keys=list(owners), l1_owners=owners)
 
 
 def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
@@ -262,6 +275,7 @@ def build_default_dispatcher() -> CallDispatcher:
 
     * ``StorageManager.reserve_write``
     * ``StorageManager.finish_write``
+    * ``StorageManager.abort_write``
     * ``StorageManager.submit_prefetch_task``
     * ``StorageManager.finish_read_prefetched``
     * ``StorageManager.read_prefetched_results.__enter__``
@@ -279,6 +293,7 @@ def build_default_dispatcher() -> CallDispatcher:
         )
     dispatcher.register(f"{_SM_PREFIX}.reserve_write", _reserve_write)
     dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
+    dispatcher.register(f"{_SM_PREFIX}.abort_write", _abort_write)
     dispatcher.register(
         f"{_SM_PREFIX}.read_prefetched_results.__enter__",
         _enter_read_prefetched,
