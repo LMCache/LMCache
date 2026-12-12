@@ -11,6 +11,7 @@ empty plan, and the policy never mutates its inputs).
 """
 
 # Standard
+import random
 import uuid
 
 # Third Party
@@ -665,3 +666,197 @@ class TestRegistry:
 
         with pytest.raises(ValueError):
             register_prefetch_policy(name, BufferOnlyPrefetchPolicy)
+
+
+# =============================================================================
+# Default policy: interchangeable L2 adapters
+# =============================================================================
+
+
+class _PeerConfig(MockL2AdapterConfig):
+    """An interchangeable adapter config, like a discovered P2P peer."""
+
+    interchangeable = True
+
+
+def _request(num_keys: int, request_id: int) -> list[GroupedObjectKeys]:
+    """Build a one-row request: leading keys common to every request (a
+    shared prompt prefix), then a last key unique to ``request_id``."""
+    last = ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(10_000 + request_id),
+        model_name="m",
+        kv_rank=0,
+        object_group_id=0,
+    )
+    keys = _group(num_keys - 1).keys + [last]
+    return [GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=LAYOUT)]
+
+
+def _descs(
+    peers: tuple[int, ...], others: tuple[int, ...] = ()
+) -> dict[int, L2AdapterDescriptor]:
+    """Build descriptors: interchangeable ``peers`` and ordinary ``others``."""
+    config = _PeerConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+    descs = {i: L2AdapterDescriptor(index=i, config=config) for i in peers}
+    descs.update(_l2_descs(*others))
+    return descs
+
+
+def _plan_l2(
+    policy: PrefetchPolicy,
+    groups: list[GroupedObjectKeys],
+    l2: MapState,
+    descs: dict[int, L2AdapterDescriptor],
+) -> PrefetchPlan:
+    """Plan with an empty L1 and prefix fetching."""
+    return policy.plan_load(groups, MapState(), l2, _l1_descs(0), descs, "prefix")
+
+
+def _planned(plan: PrefetchPlan) -> list[int]:
+    """Return the L2 indices that appear in ``plan``."""
+    return sorted(index for index, _grid in plan.l2_planned_keys.items())
+
+
+def _full(holders: tuple[int, ...], width: int = 4) -> MapState:
+    """Every holder has a full copy of a ``width``-chunk request."""
+    return _state({i: [_row(width, *range(width))] for i in holders})
+
+
+class TestDefaultInterchangeable:
+    def test_requests_sharing_a_prefix_spread_one_holder_each(self) -> None:
+        """Each request reads its whole copy from one holder, the same one
+        when planned again; requests that share leading chunks still reach
+        every holder, and servers with different salts pick independently."""
+        descs = _descs(peers=(0, 1, 2))
+        picks = []
+        for salt in (b"a", b"b"):
+            policy = DefaultPrefetchPolicy(spread_salt=salt)
+            salt_picks = []
+            for r in range(30):
+                request = _request(4, r)
+                plan = _plan_l2(policy, request, _full((0, 1, 2)), descs)
+                (index,) = _planned(plan)
+                assert _rows(plan.l2_planned_keys, index) == [[0, 1, 2, 3]]
+                again = _plan_l2(policy, request, _full((0, 1, 2)), descs)
+                assert _planned(again) == [index]
+                salt_picks.append(index)
+            assert set(salt_picks) == {0, 1, 2}
+            picks.append(salt_picks)
+        assert picks[0] != picks[1]
+
+    @pytest.mark.parametrize(
+        "policy_cls", [DefaultPrefetchPolicy, BufferOnlyPrefetchPolicy]
+    )
+    def test_peers_next_to_ordinary_adapters_still_spread(
+        self, policy_cls: type[DefaultPrefetchPolicy]
+    ) -> None:
+        """Adjacent peers spread even when ordinary adapters sit around
+        them, and a later ordinary holder is not read; ``skip_l1`` plans
+        the same way."""
+        policy = policy_cls(spread_salt=b"s")
+        descs = _descs(peers=(1, 2), others=(0, 3))
+        picks = set()
+        for r in range(30):
+            plan = _plan_l2(policy, _request(4, r), _full((1, 2, 3)), descs)
+            (index,) = _planned(plan)
+            picks.add(index)
+        assert picks == {1, 2}
+
+    @pytest.mark.parametrize(
+        ("holders", "expected"),
+        [((0, 1, 3), [0]), ((1, 2, 3), [1]), ((2, 4), [2]), ((1, 3, 4), [1])],
+    )
+    def test_configured_priority_is_kept(
+        self, holders: tuple[int, ...], expected: list[int]
+    ) -> None:
+        """Ordinary adapters before, between and after the peers keep their
+        slots, and peers separated by an ordinary adapter never swap."""
+        policy = DefaultPrefetchPolicy(spread_salt=b"s")
+        descs = _descs(peers=(1, 3), others=(0, 2, 4))
+        for r in range(20):
+            plan = _plan_l2(policy, _request(4, r), _full(holders), descs)
+            assert _planned(plan) == expected
+
+    @pytest.mark.parametrize(
+        ("copies", "expected"),
+        [
+            # Peer 1 holds a full copy: it serves every chunk, even when a
+            # partial holder ranks higher by hash.
+            ({0: (0,), 1: (0, 1, 2, 3), 2: (0, 1)}, [1]),
+            # No full copy: index order, as before, so a read is not split
+            # over more peers.
+            ({0: (0, 1), 1: (2, 3), 2: (0,)}, [0, 1]),
+        ],
+    )
+    def test_full_copy_first_else_index_order(
+        self, copies: dict[int, tuple[int, ...]], expected: list[int]
+    ) -> None:
+        policy = DefaultPrefetchPolicy(spread_salt=b"s")
+        l2 = _state({i: [_row(4, *cols)] for i, cols in copies.items()})
+        for r in range(30):
+            plan = _plan_l2(policy, _request(4, r), l2, _descs(peers=(0, 1, 2)))
+            assert _planned(plan) == expected
+
+    def test_l1_hits_stay_in_l1_and_a_copy_of_the_rest_is_full(self) -> None:
+        """L1 serves what it holds; a peer holding only the chunks L1 misses
+        counts as a full copy and is ranked with the peers holding all."""
+        descs = _descs(peers=(0, 1, 2))
+        l1 = _state({0: [_row(4, 0, 1)]})
+        l2 = _state(
+            {0: [_row(4, 2, 3)], 1: [_row(4, 0, 1, 2, 3)], 2: [_row(4, 0, 1, 2, 3)]}
+        )
+        policy = DefaultPrefetchPolicy(spread_salt=b"s")
+        picks = set()
+        for r in range(60):
+            plan = policy.plan_load(
+                _request(4, r), l1, l2, _l1_descs(0), descs, "prefix"
+            )
+            assert _rows(plan.l1_planned_keys, 0) == [[0, 1]]
+            (index,) = _planned(plan)
+            assert _rows(plan.l2_planned_keys, index) == [[2, 3]]
+            picks.add(index)
+        assert picks == {0, 1, 2}
+
+    @pytest.mark.parametrize("fetching_policy", ["prefix", "full", "whole_chunk"])
+    def test_matches_index_order_unless_one_full_copy_is_picked(
+        self, fetching_policy: FetchingPolicy
+    ) -> None:
+        """On random lookups the plan keeps the contract and equals the
+        index-order plan, except that it may read the same cells from one
+        peer holding all of them."""
+        rng = random.Random(0)
+        width = 4
+
+        def cells(num_rows: int) -> list[Bitmap]:
+            return [
+                _row(width, *(c for c in range(width) if rng.random() < 0.6))
+                for _ in range(num_rows)
+            ]
+
+        moved = 0
+        for _ in range(100):
+            peers = tuple(range(rng.randint(2, 4)))
+            num_rows = rng.randint(1, 2)
+            groups = [_group(width, gid=g) for g in range(num_rows)]
+            l1 = _state({0: cells(num_rows)}) if rng.random() < 0.5 else MapState()
+            l2 = _state({p: cells(num_rows) for p in peers if rng.random() < 0.8})
+            policy = DefaultPrefetchPolicy(spread_salt=rng.randbytes(4))
+            spread = policy.plan_load(
+                groups, l1, l2, _l1_descs(0), _descs(peers), fetching_policy
+            )
+            ordered = policy.plan_load(
+                groups, l1, l2, _l1_descs(0), _l2_descs(*peers), fetching_policy
+            )
+            _assert_plan_contract(spread, l1, l2, (0,), peers)
+            if _planned(spread) == _planned(ordered):
+                assert _snapshot(spread.l2_planned_keys, list(peers)) == _snapshot(
+                    ordered.l2_planned_keys, list(peers)
+                )
+            else:
+                moved += 1
+                assert len(_planned(spread)) == 1
+                assert [_bits(r) for r in spread.l2_planned_keys.merge()] == [
+                    _bits(r) for r in ordered.l2_planned_keys.merge()
+                ]
+        # The draws reach the hashed pick, not only index order.
+        assert moved > 0

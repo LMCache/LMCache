@@ -109,7 +109,8 @@ Select policies via CLI:
        ``--eviction-policy noop`` to avoid useless LRU overhead.
    * - ``--l2-prefetch-policy``
      - ``default``
-     - For each key, pick the first (lowest-indexed) adapter that has it.
+     - For each key, pick the first (lowest-indexed) adapter that has it,
+       except for discovered P2P peers (see :doc:`/mp/p2p`).
        Prefetched keys are **retained** in L1, so later requests for the
        same prefix (e.g. a shared system prompt) hit L1.
    * - ``--l2-prefetch-policy``
