@@ -13,10 +13,9 @@ See ``docs/design/v1/mp_coordinator/ingest.md``.
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import cast
 import threading
 import time
 
@@ -140,6 +139,22 @@ class _StreamCursor:
     event_delivery_delay_seconds: float | None = None
 
 
+def _require_int(value: object, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{label} must be int, got {type(value).__name__}")
+    return value
+
+
+def _require_seq(
+    value: object, lengths: tuple[int, ...], label: str
+) -> Sequence[object]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"{label} must be a sequence")
+    if len(value) not in lengths:
+        raise ValueError(f"{label} has unexpected length {len(value)}")
+    return value
+
+
 class EventGate:
     """Ordering and fencing gate in front of the cache-event consumers.
 
@@ -159,7 +174,7 @@ class EventGate:
         self._lock = threading.Lock()
         self._broadcaster = broadcaster
         self._cursors: dict[str, _StreamCursor] = {}
-        self._departed: dict[str, int] = {}
+        self._departed: dict[str, tuple[int, int]] = {}
         # Acquired outside self._lock on every mutating path, so a capture
         # and an ingest take the two locks in the same order.
         self._quiesce = quiesce
@@ -233,15 +248,15 @@ class EventGate:
             self._broadcaster.fence_instance(instance_id)
             cursor = self._cursors.pop(instance_id, None)
             if cursor is not None:
-                self._departed[instance_id] = cursor.incarnation
+                self._departed[instance_id] = (cursor.incarnation, cursor.last_seq)
 
     def readmit_instance(self, instance_id: str) -> None:
-        """Take L1 batches from ``instance_id`` again after it re-registers.
+        """Clear the departed fence for ``instance_id`` after it re-registers.
 
         Args:
             instance_id: The instance that registered again.
         """
-        with self._lock:
+        with self._quiesce.applying(), self._lock:
             self._departed.pop(instance_id, None)
 
     @property
@@ -256,7 +271,7 @@ class EventGate:
         return PersistenceType.CHECKPOINT
 
     def capture(self) -> Mapping[str, object]:
-        """Return the per-emitter cursors.
+        """Return the per-emitter cursors and departed-instance fences.
 
         Placements restored without these are unfenceable: fencing
         compares against a prior incarnation, and a gate with no cursor
@@ -269,7 +284,8 @@ class EventGate:
 
         Returns:
             ``{"cursors": {instance_id: (incarnation, last_seq,
-            gap_detected, last_dropped_events)}}``; ``last_dropped_events`` is
+            gap_detected, last_dropped_events)}, "departed": {instance_id:
+            (incarnation, last_seq)}}``; ``last_dropped_events`` is
             ``None`` when not yet known.
         """
         with self._lock:
@@ -282,39 +298,80 @@ class EventGate:
                         cursor.last_dropped_events,
                     )
                     for instance_id, cursor in self._cursors.items()
-                }
+                },
+                "departed": dict(self._departed),
             }
 
     def restore(self, state: Mapping[str, object]) -> None:
-        """Load captured cursors into a gate that has admitted nothing.
+        """Load captured cursors and departed fences into an empty gate.
 
         Args:
-            state: A :meth:`capture` value. Cursors captured before the
+            state: A :meth:`capture` value. Cursors captured before
                 ``last_dropped_events`` existed hold three fields; they
-                restore with it unknown.
+                restore with it unknown. Checkpoints captured before
+                ``departed`` existed omit that key and restore with none.
 
         Raises:
-            ValueError: If the gate already holds cursors -- a batch was
-                admitted before the restore and would be overwritten.
+            TypeError: If ``cursors``, ``departed``, or their fields have
+                unexpected types.
+            ValueError: If an entry has the wrong shape, an instance appears
+                in both ``cursors`` and ``departed``, or the gate already
+                holds cursors or departed fences.
         """
-        cursors = cast(
-            "Mapping[str, tuple[int, int, bool] | tuple[int, int, bool, int | None]]",
-            state["cursors"],
-        )
+        raw_cursors = state["cursors"]
+        raw_departed = state.get("departed", {})
+        if not isinstance(raw_cursors, Mapping) or not isinstance(
+            raw_departed, Mapping
+        ):
+            raise TypeError("cursors and departed must be mappings")
+
+        restored_cursors: dict[str, _StreamCursor] = {}
+        for instance_id, raw_fields in raw_cursors.items():
+            if not isinstance(instance_id, str):
+                raise TypeError(f"cursor key must be str, got {instance_id!r}")
+            fields = _require_seq(raw_fields, (3, 4), f"cursor for {instance_id!r}")
+            incarnation, last_seq, gap_detected = fields[:3]
+            last_dropped = fields[3] if len(fields) == 4 else None
+            if not isinstance(gap_detected, bool):
+                raise TypeError(f"gap_detected for {instance_id!r} must be bool")
+            restored_cursors[instance_id] = _StreamCursor(
+                incarnation=_require_int(incarnation, "incarnation"),
+                last_seq=_require_int(last_seq, "last_seq"),
+                gap_detected=gap_detected,
+                last_dropped_events=(
+                    None
+                    if last_dropped is None
+                    else _require_int(last_dropped, "last_dropped_events")
+                ),
+            )
+
+        restored_departed: dict[str, tuple[int, int]] = {}
+        for instance_id, raw_fields in raw_departed.items():
+            if not isinstance(instance_id, str):
+                raise TypeError(f"departed key must be str, got {instance_id!r}")
+            fields = _require_seq(
+                raw_fields, (2,), f"departed entry for {instance_id!r}"
+            )
+            restored_departed[instance_id] = (
+                _require_int(fields[0], "departed incarnation"),
+                _require_int(fields[1], "departed last_seq"),
+            )
+
+        overlap = restored_cursors.keys() & restored_departed.keys()
+        if overlap:
+            raise ValueError(
+                f"instances cannot be both active and departed: {sorted(overlap)}"
+            )
+
         with self._lock:
-            if self._cursors:
+            if self._cursors or self._departed:
                 raise ValueError(
                     "restore() requires a gate that has admitted nothing "
-                    f"(holds {len(self._cursors)} cursors)"
+                    f"(holds {len(self._cursors)} cursors, "
+                    f"{len(self._departed)} departed)"
                 )
-            for instance_id, fields in cursors.items():
-                incarnation, last_seq, gap_detected = fields[:3]
-                self._cursors[instance_id] = _StreamCursor(
-                    incarnation=incarnation,
-                    last_seq=last_seq,
-                    gap_detected=gap_detected,
-                    last_dropped_events=fields[3] if len(fields) > 3 else None,
-                )
+            self._cursors.update(restored_cursors)
+            self._departed.update(restored_departed)
 
     def stats(self) -> EventGateStats:
         """Return a snapshot of the totals and every emitter's cursor."""
@@ -345,10 +402,21 @@ class EventGate:
         broadcast it. Call holding the quiesce and ``self._lock``."""
         departed = self._departed.get(batch.instance_id)
         if departed is not None:
-            if batch.incarnation > departed:
-                del self._departed[batch.instance_id]
-            elif batch.tier == Tier.L1:
+            departed_inc, departed_last_seq = departed
+            if batch.incarnation < departed_inc:
                 return IngestResult.STALE_INCARNATION
+            if batch.incarnation == departed_inc:
+                if batch.tier == Tier.L1:
+                    return IngestResult.STALE_INCARNATION
+                if batch.seq <= departed_last_seq:
+                    return IngestResult.DUPLICATE
+                # Keep draining late L2 without re-inserting into self._cursors,
+                # so departed instances do not pollute stats().streams or poison
+                # a subsequent reconnect.
+                self._departed[batch.instance_id] = (departed_inc, batch.seq)
+                self._broadcaster.broadcast(batch)
+                return IngestResult.ADMITTED
+            del self._departed[batch.instance_id]
         cursor = self._cursors.get(batch.instance_id)
         # Loss is measured only from a known starting point: a stream the
         # gate already tracks, including across a restart.
