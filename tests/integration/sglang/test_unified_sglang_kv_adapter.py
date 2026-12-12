@@ -451,6 +451,42 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
             )
         )
 
+    def test_qwen4_dtype_tag_uses_vllm_configuration_fields(self) -> None:
+        adapter = self._make_adapter(
+            kv_pool=SimpleNamespace(),
+            tree_components=(_ComponentType.FULL, _ComponentType.MAMBA),
+        )
+        config = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(mamba_ssm_dtype="float32"),
+        )
+        settings = SimpleNamespace(kv_cache_dtype="auto", qsa_indexer_dtype="fp8_e4m3")
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        vars(runtime_context)["get_model"] = lambda: settings
+        env_module = ModuleType("sglang.srt.environ")
+        conv = Mock()
+        conv.is_set.return_value = False
+        conv.get.return_value = "bfloat16"
+        ssm = Mock()
+        ssm.get.return_value = None
+        vars(env_module)["envs"] = SimpleNamespace(
+            SGLANG_MAMBA_CONV_DTYPE=conv, SGLANG_MAMBA_SSM_DTYPE=ssm
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                runtime_context.__name__: runtime_context,
+                env_module.__name__: env_module,
+            },
+        ):
+            self.assertEqual(adapter.kv_dtype_tag(config), "bf16|ssm:f32")
+            settings.kv_cache_dtype = "fp8_e4m3"
+            conv.is_set.return_value = True
+            ssm.get.return_value = "bfloat16"
+            self.assertEqual(
+                adapter.kv_dtype_tag(config), "fp8_e4m3|mamba:bf16|ssm:bf16"
+            )
+
     def test_resolve_registered_groups_keeps_qsa_indexer_in_full_group(self) -> None:
         """QSA compressed-K indexers stay in FULL with compressed row geometry."""
         for indexer_dtype in (torch.bfloat16, torch.float8_e4m3fn):

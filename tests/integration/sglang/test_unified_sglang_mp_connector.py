@@ -47,6 +47,7 @@ def _store_connector(
     client: Mock | None = None,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
+    dtype_tag: str = "f32",
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
@@ -56,6 +57,7 @@ def _store_connector(
         )
     ]
     adapter.is_mla_enabled.return_value = False
+    adapter.kv_dtype_tag.return_value = dtype_tag
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
     vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
@@ -370,6 +372,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             )
         ]
         adapter.is_mla_enabled.return_value = False
+        adapter.kv_dtype_tag.return_value = "f32"
         config = SimpleNamespace(mp_host="127.0.0.1", mp_port=5555)
         config.get_extra_config_value = lambda key, default: (
             10 if key == "lmcache.mp.chunk_size" else default
@@ -1656,61 +1659,27 @@ class TestSGLangRecovery:
         )
 
 
-def _group(*dtypes: torch.dtype) -> SimpleNamespace:
-    return SimpleNamespace(
-        kv_tensors=[SimpleNamespace(dtype=dtype) for dtype in dtypes]
-    )
+@pytest.mark.parametrize("dtype_tag", ["bf16", "bf16|ssm:f32"])
+def test_configured_dtype_tag_reaches_lookup_and_store_keys(dtype_tag: str) -> None:
+    """Cache object identities use the adapter's configuration-derived tag."""
+    client = Mock()
+    with _store_connector(client=client, dtype_tag=dtype_tag) as (
+        connector,
+        transfer,
+        _,
+    ):
+        connector.submit_lookup(
+            "lookup", list(range(8)), local_hit_tokens=0, cache_salt=""
+        )
+        _submit_store(connector, 8, request_id="store")
 
-
-def test_group_dtype_tag_lists_every_group() -> None:
-    """Two engines may agree on group 0 and differ later; keys must differ."""
-    # First Party
-    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
-        _groups_kv_dtype_tag,
-    )
-
-    engine_a = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.bfloat16)])
-    engine_b = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.float32)])
-
-    assert engine_a == "f16;bf16"
-    assert engine_b == "f16;f32"
-    assert engine_a != engine_b
-
-
-def test_group_dtype_tag_keeps_tensor_order() -> None:
-    """Two components at different positions do not hold the same bytes."""
-    # First Party
-    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
-        _groups_kv_dtype_tag,
-    )
-
-    forward = _groups_kv_dtype_tag([_group(torch.float16, torch.bfloat16)])
-    reverse = _groups_kv_dtype_tag([_group(torch.bfloat16, torch.float16)])
-
-    assert forward == "f16,bf16"
-    assert reverse == "bf16,f16"
-    assert forward != reverse
-
-
-def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> None:
-    """SGLang's 36-layer/72-tensor signature must fit the 256-char identity."""
-    # First Party
-    from lmcache.integration.sglang.unified_lmcache_mp_connector import (
-        _groups_kv_dtype_tag,
-    )
-
-    all_bf16 = [_group(*([torch.bfloat16] * 72))]
-    last_f16 = [_group(*([torch.bfloat16] * 71), torch.float16)]
-
-    signature = _groups_kv_dtype_tag(all_bf16)
-    changed = _groups_kv_dtype_tag(last_f16)
-
-    assert len(signature) <= 256
-    assert signature.startswith("sha256:")
-    assert len(changed) <= 256
-    assert changed.startswith("sha256:")
-    assert signature != changed
-    assert signature == _groups_kv_dtype_tag(all_bf16)
+    lookup_key = client.lookup.call_args.args[0]
+    store_key = transfer.submit_store.call_args.args[1]
+    for key in (lookup_key, store_key):
+        objects = ipc_key_to_object_keys(
+            key, [bytes(32)], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )
+        assert dict(objects[0][0].identity.tags) == {"kv_dtype": dtype_tag}
 
 
 class TestSGLangModelRevision(unittest.TestCase):
