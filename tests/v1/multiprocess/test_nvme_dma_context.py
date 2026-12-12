@@ -127,7 +127,7 @@ class Setup:
         context.allocate_dma_staging.side_effect = self.allocate
         manager = context.kv_layer_groups_manager
         manager.object_groups = [MagicMock(kernel_group_indices=[0])]
-        manager.get_subchunk_sw_size_tokens.return_value = CHUNK
+        manager.get_subchunk_sw_transfer_tokens.return_value = CHUNK
         context.calculate_num_blocks.side_effect = lambda tokens, group: (
             -(-tokens // CHUNK)
         )

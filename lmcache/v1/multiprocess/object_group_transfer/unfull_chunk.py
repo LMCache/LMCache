@@ -45,7 +45,7 @@ def has_unfull_chunk_lead_block(
         same ``cdiv(W, T) + 1`` blocks for P/D).
     """
     return (
-        cache_context.kv_layer_groups_manager.get_subchunk_sw_size_tokens(
+        cache_context.kv_layer_groups_manager.get_subchunk_sw_transfer_tokens(
             kernel_group_id
         )
         < cache_context.lmcache_tokens_per_chunk
@@ -186,7 +186,9 @@ def trim_unfull_chunk_block_ids(
     for kernel_group_id in range(kv_groups_manager.num_kernel_groups):
         if not block_ids[kernel_group_id]:
             raise ValueError(f"unfull chunk has no block for group {kernel_group_id}")
-        window_tokens = kv_groups_manager.get_subchunk_sw_size_tokens(kernel_group_id)
+        window_tokens = kv_groups_manager.get_subchunk_sw_transfer_tokens(
+            kernel_group_id
+        )
         keep = cache_context.calculate_num_blocks(
             min(cache_context.lmcache_tokens_per_chunk, window_tokens),
             kernel_group_id,

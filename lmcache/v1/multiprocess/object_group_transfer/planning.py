@@ -96,7 +96,7 @@ def downsample_and_stage_block_ids(
     num_kernel_groups = cache_context.kv_layer_groups_manager.num_kernel_groups
     for kernel_group_id in range(num_kernel_groups):
         subchunk_sw_size_tokens = (
-            cache_context.kv_layer_groups_manager.get_subchunk_sw_size_tokens(
+            cache_context.kv_layer_groups_manager.get_subchunk_sw_transfer_tokens(
                 kernel_group_id
             )
         )

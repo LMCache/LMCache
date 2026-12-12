@@ -392,7 +392,7 @@ def _destinations_are_distinct(
     chunk_size = cache_context.lmcache_tokens_per_chunk
     manager = cache_context.kv_layer_groups_manager
     for group in manager.object_groups[object_group_id].kernel_group_indices:
-        window = min(chunk_size, manager.get_subchunk_sw_size_tokens(group))
+        window = min(chunk_size, manager.get_subchunk_sw_transfer_tokens(group))
         blocks = cache_context.calculate_num_blocks(window, group)
         destinations = block_ids_host[group][first * blocks : end * blocks]
         if len(destinations) != len(set(destinations)):
