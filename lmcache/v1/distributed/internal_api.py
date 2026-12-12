@@ -349,6 +349,10 @@ class L1ManagerInterface(Protocol):
         """Whether eviction may delete the key now."""
         ...
 
+    def holds_key(self, key: ObjectKey) -> bool:
+        """Whether L1 keeps a committed, non-temporary object; takes no lock."""
+        ...
+
     def get_memory_usage(self) -> tuple[int, int]:
         """Return ``(used_bytes, total_bytes)``."""
         ...

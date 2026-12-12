@@ -121,7 +121,7 @@ class TransferStrategy(abc.ABC):
             group_keys: Group-major object keys for grouped-protocol workers,
                 including a single compressed group; ``None`` for legacy workers.
             skipped_chunks: Per group, chunk positions the worker will not
-                store (all-null engine blocks); empty means none.
+                store (no valid KV); empty means none.
 
         Returns:
             Transport-specific store preparation response.
@@ -381,8 +381,8 @@ class InlineTransferStrategy(TransferStrategy):
                             f"inline store page [{start}, {end}) carries group "
                             f"{gid} chunks {g_indices[0]}..{g_indices[-1]}"
                         )
-            # Each group carries only the chunks the worker stores; all-null
-            # chunks are absent and their keys are never reserved.
+            # Each group carries only the chunks the worker stores; chunks
+            # without valid KV are absent and their keys are never reserved.
             ok = True
             for g_keys, (g_indices, g_chunks), g_layout in zip(
                 group_keys, decoded, group_layouts, strict=True
@@ -567,8 +567,8 @@ class ShmTransferStrategy(TransferStrategy):
         for gid, (g_keys, g_layout) in enumerate(
             zip(group_keys, group_layouts, strict=True)
         ):
-            # Never reserve chunks the worker will not store (all-null engine
-            # blocks): an unwritten slot would be committed as garbage.
+            # Never reserve chunks the worker will not store (no valid
+            # KV): an unwritten slot would be committed as garbage.
             skip = set(skipped_chunks[gid]) if skipped_chunks else set()
             reserved = self._storage_manager.reserve_write(
                 [k for idx, k in enumerate(g_keys) if idx not in skip], g_layout

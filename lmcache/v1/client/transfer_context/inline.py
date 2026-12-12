@@ -97,8 +97,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
 
         Single-group callers pass a flat chunk list, sent as a tensor
         envelope. Multi-group callers pass, per group, ``(chunk_indices,
-        tensors)`` -- the chunks that group stores, which omit all-null
-        chunks -- sent as a grouped envelope that the server validates
+        tensors)`` -- the chunks that group stores, which omit chunks
+        without valid KV -- sent as a grouped envelope that the server validates
         against each group's registered layout. Pages are committed in order
         and the first failed page stops the store; earlier pages stay stored.
 

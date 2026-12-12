@@ -413,6 +413,22 @@ class L2AdapterInterface(ABC):
         """
         self._notify_keys_accessed(keys)
 
+    def held_keys(self, keys: list[ObjectKey]) -> list[bool] | None:
+        """Report, without I/O or read locks, which keys are stored or in flight.
+
+        A lookup asks this about the chunks that the engine's own cache
+        covers. It neither locks nor loads those chunks, so a lookup-and-lock
+        task does not fit.
+
+        Args:
+            keys: The object keys to check.
+
+        Returns:
+            One boolean per key, or None when the adapter cannot tell. The
+            default is None.
+        """
+        return None
+
     def _notify_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         """Update byte accounting and notify listeners that ``keys`` were
         stored. ``sizes[i]`` is the byte size of ``keys[i]``.

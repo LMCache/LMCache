@@ -13,7 +13,9 @@ message LookupRequest {
   int64 tp_size = 2;
 }
 
-message LookupResponse {}
+message LookupResponse {
+  optional int64 store_start = 1;
+}
 
 message QueryPrefetchStatusRequest {
   string request_id = 1;
