@@ -70,6 +70,11 @@ model name is suffixed `##query`):
 4. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
    handles (`RingMapping`).
 
+During `connect()`, the SDK reads the configured client key once and uses it for
+gRPC and both HTTP requests. The HTTP requests carry the key as a Bearer token.
+If fetching server metadata fails, the SDK closes the request client before
+propagating the error.
+
 ## Flows
 
 **retrieve**:
