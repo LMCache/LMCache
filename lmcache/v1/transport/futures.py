@@ -18,6 +18,33 @@ logger = init_logger(__name__)
 T = TypeVar("T")
 
 
+def clear_exception_traceback(exc: BaseException) -> None:
+    """Clear tracebacks on ``exc`` and any chained exceptions.
+
+    Breaking ``future -> exc -> __traceback__ -> frame -> future`` cycles
+    prevents failed requests from pinning worker stack frames and their local
+    variables until cyclic GC runs.
+    """
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        cur = pending.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        cur.__traceback__ = None
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
+        if cur.__context__ is not None:
+            pending.append(cur.__context__)
+        sub_exceptions = getattr(cur, "exceptions", None)
+        if isinstance(sub_exceptions, tuple):
+            for sub in sub_exceptions:
+                if isinstance(sub, BaseException):
+                    pending.append(sub)
+
+
 class MessagingStream(Iterator[T]):
     """A cancellable response iterator with transport-provided blocking reads.
 
@@ -177,6 +204,7 @@ class MessagingFuture(Generic[T]):
         Args:
             exception: Failure raised while processing the request.
         """
+        clear_exception_traceback(exception)
         with self._callback_lock:
             self.exception_ = exception
             self.is_done_.set()

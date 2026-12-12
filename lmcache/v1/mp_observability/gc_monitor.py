@@ -19,7 +19,9 @@ from __future__ import annotations
 # Standard
 from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 import gc
+import sys
 import time
 
 # First Party
@@ -184,3 +186,93 @@ def shutdown_gc_monitor() -> None:
     if _global_monitor is not None:
         _global_monitor.uninstall()
         _global_monitor = None
+
+
+# Tuned GC thresholds for long-running MP server processes holding large
+# L1 caches.  Raising gen-0 lets short-lived RPC containers die by
+# refcounting before triggering a sweep, while keeping older generations
+# enabled prevents multi-day reference-cycle buildup.
+DEFAULT_GC_THRESHOLDS_3GEN: tuple[int, int, int] = (50_000, 20, 50)
+DEFAULT_GC_THRESHOLDS_INCREMENTAL: tuple[int, int] = (50_000, 100)
+
+
+@dataclass(frozen=True, slots=True)
+class SavedGCState:
+    """Previous GC state captured by :func:`configure_server_gc`.
+
+    Pass back to :func:`restore_server_gc` on shutdown (or in tests) to
+    revert threshold adjustments and unfreeze startup objects.
+    """
+
+    thresholds: tuple[int, ...]
+    froze_objects: bool
+
+
+def configure_server_gc(
+    *,
+    freeze: bool = True,
+    thresholds_3gen: tuple[int, int, int] = DEFAULT_GC_THRESHOLDS_3GEN,
+    thresholds_incremental: tuple[int, int] = DEFAULT_GC_THRESHOLDS_INCREMENTAL,
+    version_info: tuple[int, ...] | None = None,
+    gc_module: Any = gc,
+) -> SavedGCState:
+    """Freeze startup objects and tune CPython GC thresholds for the MP server.
+
+    Runs a startup ``gc.collect()`` and (when ``freeze`` is true) moves
+    surviving long-lived startup objects into CPython's permanent generation
+    via ``gc.freeze()`` so subsequent collections do not traverse them.
+    Then applies version-appropriate thresholds:
+
+    - Python 3.14+ (2-generation incremental collector): 2-tuple
+      ``(threshold0, threshold1)``.
+    - Python <= 3.13 (3-generation collector): 3-tuple
+      ``(threshold0, threshold1, threshold2)``.
+
+    Args:
+        freeze: Whether to collect and call ``gc.freeze()`` on startup objects.
+        thresholds_3gen: Threshold 3-tuple for Python <= 3.13.
+        thresholds_incremental: Threshold 2-tuple for Python 3.14+.
+        version_info: Optional Python version tuple override (defaults to
+            ``sys.version_info``).
+        gc_module: Optional GC module override (defaults to stdlib ``gc``).
+
+    Returns:
+        A :class:`SavedGCState` snapshot for :func:`restore_server_gc`.
+    """
+    previous_thresholds = tuple(gc_module.get_threshold())
+    ver = sys.version_info if version_info is None else version_info
+
+    froze = False
+    if freeze:
+        gc_module.collect()
+        if hasattr(gc_module, "freeze"):
+            gc_module.freeze()
+            froze = True
+
+    if ver >= (3, 14):
+        gc_module.set_threshold(*thresholds_incremental)
+    else:
+        gc_module.set_threshold(*thresholds_3gen)
+
+    logger.info(
+        "Configured server GC (frozen=%s, previous_thresholds=%s, thresholds=%s)",
+        froze,
+        previous_thresholds,
+        gc_module.get_threshold(),
+    )
+    return SavedGCState(
+        thresholds=previous_thresholds,
+        froze_objects=froze,
+    )
+
+
+def restore_server_gc(
+    state: SavedGCState,
+    *,
+    gc_module: Any = gc,
+) -> None:
+    """Restore GC thresholds and unfreeze objects saved by
+    :func:`configure_server_gc`."""
+    if state.froze_objects and hasattr(gc_module, "unfreeze"):
+        gc_module.unfreeze()
+    gc_module.set_threshold(*state.thresholds)

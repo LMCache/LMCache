@@ -36,7 +36,10 @@ from lmcache.v1.mp_observability.config import (
 )
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.mp_observability.gc_monitor import (
+    SavedGCState,
+    configure_server_gc,
     init_gc_monitor,
+    restore_server_gc,
     shutdown_gc_monitor,
 )
 from lmcache.v1.mp_observability.otel_init import shutdown_grpc_otel_metrics
@@ -103,6 +106,7 @@ class MPCacheServer:
         self._context = context
         self._modules = modules
         self._p2p_server = p2p_server
+        self._gc_state: SavedGCState | None = None
 
     @property
     def context(self) -> MPCacheServerContext:
@@ -117,6 +121,10 @@ class MPCacheServer:
     def attach_p2p_server(self, p2p_server: GrpcMultiprocessServerBase) -> None:
         """Attach an already built peer listener; ``close`` then owns it."""
         self._p2p_server = p2p_server
+
+    def attach_gc_state(self, gc_state: SavedGCState) -> None:
+        """Attach the pre-boot GC state so ``close`` restores it cleanly."""
+        self._gc_state = gc_state
 
     def report_status(self) -> dict:
         """Return an aggregated status dict from all modules.
@@ -140,11 +148,16 @@ class MPCacheServer:
 
     def close(self) -> None:
         """Close modules in reverse build order, then release shared resources."""
-        if self._p2p_server is not None:
-            self._p2p_server.close(wait=True)
-        for module in reversed(self._modules):
-            module.close()
-        self._context.close()
+        try:
+            if self._p2p_server is not None:
+                self._p2p_server.close(wait=True)
+            for module in reversed(self._modules):
+                module.close()
+            self._context.close()
+        finally:
+            if self._gc_state is not None:
+                restore_server_gc(self._gc_state)
+                self._gc_state = None
         logger.info("MPCacheServer closed")
 
     # HTTP-layer passthroughs lost in the engine refactor.
@@ -498,6 +511,8 @@ def _start_cache_server(
         if p2p_server is not None:
             p2p_server.start()
         startup_resources.pop_all()
+
+    engine.attach_gc_state(configure_server_gc())
 
     logger.info("LMCache cache server is running...")
 
