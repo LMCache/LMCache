@@ -65,7 +65,7 @@ CLI, pass the flags below; when embedding programmatically, construct an
 | `--enable-tracing` | off | Register tracing subscribers (OTel spans). Disabled by default. **Requires `--otlp-endpoint`.** |
 | `--event-bus-queue-size N` | `10000` | Maximum number of events in the EventBus queue before tail-drop. |
 | `--otlp-endpoint URL` | *(none)* | OTLP gRPC endpoint (e.g. `http://localhost:4317`). When set, metrics and traces are pushed to an OTel collector. When unset, metrics fall back to Prometheus pull mode. |
-| `--prometheus-port PORT` | `9090` | Port for the Prometheus `/metrics` endpoint. Only used when `--otlp-endpoint` is not set. |
+| `--prometheus-port PORT` | `9090` | Port for the standalone Prometheus `/metrics` server. Only used when `--otlp-endpoint` is not set, and only by entrypoints without an HTTP frontend. Ignored by `lmcache server`, which serves `/metrics` on `--http-port`. |
 | `--enable-gc-monitor` | off | Time every CPython garbage collection and log the slow ones at INFO. Logs directly rather than publishing events, so it is independent of every other flag in this table. |
 | `--gc-monitor-min-pause-ms MS` | `1.0` | Only log collections that took at least this long. `0` logs every collection, including the very frequent sub-millisecond gen-0 sweeps. |
 | `--gc-monitor-top-objects N` | `0` | Append the N most common object types in the collected generation. Walks the whole generation on **every** collection (O(heap)) — debugging only. |
@@ -83,7 +83,7 @@ CLI, pass the flags below; when embedding programmatically, construct an
 | `logging_enabled` | `bool` | `True` | Register logging subscribers. |
 | `tracing_enabled` | `bool` | `False` | Register tracing subscribers (OTel spans). |
 | `otlp_endpoint` | `str \| None` | `None` | OTLP gRPC endpoint. When set, metrics and traces are pushed. When `None`, metrics use Prometheus pull fallback. |
-| `prometheus_port` | `int` | `9090` | Port for the Prometheus `/metrics` endpoint (pull fallback only). |
+| `prometheus_port` | `int` | `9090` | Port for the standalone Prometheus `/metrics` server (pull fallback only; not started by `lmcache server`). |
 | `gc_monitor` | `GCMonitorConfig` | disabled | CPython GC timing (`gc_monitor.py`). Not an EventBus subscriber: the hook runs inside the collector and logs directly, so GC timing is never coupled to the bus's queue depth or drain lag. |
 | `extra_logging_enabled` | `bool` | `False` | Register `ExtraStatsLoggingSubscriber` (periodic per-GPU L0<->L1 transfer stats at INFO). Independent of `logging_enabled`. |
 | `extra_logging_interval` | `float` | `10.0` | Seconds between extra-stats log flushes. |
