@@ -154,6 +154,31 @@ when starting each server. For example:
 Replace ``mlx5_0`` with the RDMA device available on the node. Both variables
 must be set for RDMA; when they are omitted, Mooncake Transfer Engine uses TCP.
 
+NIXL and UCX
+~~~~~~~~~~~~
+
+The ``nixl`` engine uses NIXL, and NIXL gives each transfer to UCX. UCX selects
+the transport: RDMA when it can use the RDMA cards, and TCP when it cannot. Set
+the UCX environment variables when you start each server. For example:
+
+.. code-block:: bash
+
+   UCX_TLS=rc,cuda_copy \
+       lmcache server \
+       <argument-list>
+
+* ``UCX_TLS`` is the list of transports that UCX can use. ``rc`` is RDMA. On a
+  machine with GPUs, NIXL also needs ``cuda_copy``. If ``UCX_TLS`` is not set,
+  UCX can also use TCP. Then, when one of the two servers cannot use RDMA, UCX
+  uses TCP without an error, and P2P transfers are several times slower. For
+  example, this occurs in a container that did not get the RDMA device files
+  (``/dev/infiniband``). If ``tcp`` is not in the list, you get an error
+  instead: the server stops at startup (``no usable transports/devices``), or
+  the connection to the peer fails (``Destination is unreachable``).
+* ``UCX_NET_DEVICES`` (optional) limits UCX to the devices in the list. Give RDMA
+  devices with their port, for example ``mlx5_0:1``. A network interface such as
+  ``eth0`` gives TCP only.
+
 Running a multi-node deployment
 -------------------------------
 
@@ -289,6 +314,20 @@ example). You can also list the fleet from the coordinator:
 With ``LMCACHE_LOG_LEVEL=DEBUG``, each server logs ``Added P2P adapter ... for
 peer <instance-id>`` when it connects to a peer, and ``Removed P2P adapter ...``
 when a peer leaves.
+
+To see which transport P2P uses, start the servers with ``UCX_PROTO_INFO=y``.
+At the first transfer with each peer, UCX prints a table in the server output.
+The last column shows the transport: ``rc_mlx5/...`` is RDMA, and ``tcp/...``
+is TCP.
+
+.. code-block:: text
+
+   |     0..2K | short       | rc_mlx5/mlx5_0:1/path0 |
+   |  1..65528 | zero-copy   | tcp/eth0               |
+
+You can also look at the byte counters during P2P transfers. RDMA traffic
+increases ``/sys/class/infiniband/<device>/ports/1/counters/port_rcv_data`` and
+``port_xmit_data``. TCP traffic shows only in ``/proc/net/dev``.
 
 Using the agent skills
 ----------------------
