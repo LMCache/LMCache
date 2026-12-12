@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import math
 import sys
@@ -58,6 +59,11 @@ import torch
 
 # First Party
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
+from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
+from lmcache.integration.vllm.experimental.prefix_policy import (
+    PrefixRoute,
+    prefix_route,
+)
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
     validate_kv_cache_groups,
@@ -649,6 +655,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.worker_set_id: optional worker set ID used for registration.
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
+    - lmcache.mp.pia_manifest: local PIA JSON file, disabled by default.
+    - lmcache.mp.pia_restore_sha256: optional pin permitting dense reads
+      for matched token selectors. Selected requests never store KV.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
       enters vLLM's waiting queue. Disabled by default.
     - lmcache.mp.request_snapshot: report observed active requests for
@@ -666,6 +675,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       (``CircularBufferSpec``). See
       ``docs/design/v1/multiprocess/unfull_chunk.md``.
     """
+
+    _pia_report: PIAReport | None = None
 
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
@@ -739,6 +750,27 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
+        if role == KVConnectorRole.SCHEDULER:
+            options = vllm_config.kv_transfer_config.kv_connector_extra_config
+            if (
+                "lmcache.mp.pia_manifest" in options
+                or "lmcache.mp.pia_restore_sha256" in options
+            ):
+                policy_path = options.get("lmcache.mp.pia_manifest")
+                if not isinstance(policy_path, str) or not policy_path:
+                    raise ValueError("Expected a local lmcache.mp.pia_manifest path")
+                if vllm_config.cache_config.enable_prefix_caching:
+                    raise ValueError("PIA requires disabling vLLM prefix caching")
+                self._pia_report = PIAReport.load(
+                    Path(policy_path),
+                    vllm_config.model_config.model,
+                    options.get("lmcache.mp.pia_restore_sha256"),
+                )
+                logger.info(
+                    "PIA policy %s admits %d read-only selectors",
+                    self._pia_report.digest,
+                    len(self._pia_report.candidates),
+                )
         self._save_decode_cache = vllm_config.kv_transfer_config.get_from_extra_config(
             "lmcache.mp.save_decode_cache", False
         )
@@ -1550,6 +1582,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         tracker = self._get_or_create_request_tracker(request)
 
+        if tracker.prefix_route is PrefixRoute.PRIVATE:
+            return 0, False
+
         # A failed asynchronous load is bypassed until vLLM admits the request
         # for local computation via update_state_after_alloc().  The scheduler
         # may poll this method repeatedly before that admission; do not submit
@@ -1739,6 +1774,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         tracker = self._get_or_create_request_tracker(request)
+        if tracker.prefix_route is PrefixRoute.PRIVATE:
+            return
         if tracker.lookup_started_at is None:
             tracker.lookup_started_at = time.monotonic()
         self.scheduler_adapter.maybe_submit_lookup_request(
@@ -1777,6 +1814,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # We must only append the NEW blocks beyond what's already tracked
         # to avoid duplication, which would corrupt the store path's block indexing.
         tracker = self._get_request_tracker(request.request_id)
+        if tracker.prefix_route is PrefixRoute.PRIVATE:
+            if num_external_tokens:
+                raise ValueError("Private PIA request cannot use external blocks")
+            tracker.state = LMCacheMPRequestState.READY
+            return
         block_ids = blocks.get_block_ids() or ()
 
         # Only append blocks beyond what's already tracked, per engine group.
@@ -2218,6 +2260,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 new_request.num_computed_tokens, num_new_tokens
             )
 
+            if request_tracker.prefix_route is not PrefixRoute.DENSE:
+                continue
+
             if self.transfer_intermediate_tensors:
                 q_window = LMCacheMPQRequestMetadata.BuildQCaptureWindow(
                     request_tracker,
@@ -2257,6 +2302,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             request_tracker.update_num_engine_computed_tokens(
                 cached_reqs.num_computed_tokens[idx], num_new_tokens
             )
+
+            if request_tracker.prefix_route is not PrefixRoute.DENSE:
+                continue
 
             if self.transfer_intermediate_tensors:
                 q_window = LMCacheMPQRequestMetadata.BuildQCaptureWindow(
@@ -2372,6 +2420,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
             self._apply_kv_dtype_tag(new_tracker)
+            if self._pia_report is not None:
+                configs = dict(new_tracker.request_configs or {})
+                new_tracker.prefix_route = prefix_route(self._pia_report, configs)
+                # A request may not select the dense namespace itself.
+                configs["lmcache.tag.pia_base"] = self._pia_report.digest
+                new_tracker.request_configs = configs
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 

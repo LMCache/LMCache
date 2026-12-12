@@ -17,3 +17,4 @@ commands, and HTTP endpoints.
    cli
    extending_http_api
    cache_identity
+   prefix_integrity
