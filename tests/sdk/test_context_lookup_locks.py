@@ -216,3 +216,62 @@ def test_release_lookup_locks_timeout_still_ends_session() -> None:
     assert hits == 256
     assert len(ctx.req_client.free_calls) == 1
     assert [e[0] for e in events] == ["free", "end"]
+
+
+def test_retrieve_with_duck_typed_stub_context_releases_locks() -> None:
+    events: list[tuple[Any, ...]] = []
+    req_client = _FakeReqClient(events)
+
+    class _DuckTypedStub:
+        chunk_size = 256
+        kind = SimpleNamespace(name="QUERY")
+        instance_id = 0
+        _world_size = 1
+        _mq_timeout = 1.0
+        _read_ttl = 300
+        _req_client = req_client
+        transfer_ctx = _FakeTransferCtx(events)
+        _seq = iter([256, 256])
+
+        def wait_for_lookup(
+            self,
+            request_id: str,
+            tokens: Sequence[int],
+            cache_salt: str = "",
+            request_configs: dict[str, object] | None = None,
+            total_tokens: int | None = None,
+        ) -> int:
+            return next(self._seq)
+
+        def windowed_range(self, num_tokens: int) -> tuple[int, int]:
+            return 0, num_tokens
+
+        def end_session(self, request_id: str) -> None:
+            events.append(("end", request_id))
+
+        def _create_key(
+            self,
+            token_ids: list[int],
+            start: int,
+            end: int,
+            request_id: str,
+            cache_salt: str = "",
+            request_configs: dict[str, object] | None = None,
+            worker_id: int | None = None,
+        ) -> Any:
+            return _FakeKey(
+                start=start,
+                end=end,
+                request_id=request_id,
+                worker_id=worker_id,
+            )
+
+    res = LMCacheSDKContext.retrieve(
+        cast(LMCacheSDKContext, _DuckTypedStub()),
+        list(range(512)),
+        start_token_id=256,
+    )
+
+    assert res is None
+    assert len(req_client.free_calls) == 2
+    assert [e[0] for e in events] == ["free", "end", "free", "end"]

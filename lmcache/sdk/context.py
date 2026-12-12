@@ -669,7 +669,8 @@ class LMCacheSDKContext:
         finally:
             try:
                 if hit_tokens > 0:
-                    self._release_lookup_locks(
+                    _release_lookup_locks(
+                        self,
                         request_id,
                         tokens,
                         hit_tokens,
@@ -777,7 +778,8 @@ class LMCacheSDKContext:
                     )
                     try:
                         if num_prefetched_tokens > 0:
-                            self._release_lookup_locks(
+                            _release_lookup_locks(
+                                self,
                                 request_id,
                                 tokens,
                                 num_prefetched_tokens,
@@ -802,7 +804,8 @@ class LMCacheSDKContext:
                         num_prefetched_tokens,
                     )
                     try:
-                        self._release_lookup_locks(
+                        _release_lookup_locks(
+                            self,
                             request_id,
                             tokens,
                             num_prefetched_tokens,
@@ -832,7 +835,8 @@ class LMCacheSDKContext:
                 try:
                     # Phase 2: Release the lock if not yet expired
                     if is_ttl_not_expired:
-                        self._release_lookup_locks(
+                        _release_lookup_locks(
+                            self,
                             warmup_id,
                             tokens,
                             warm,
@@ -901,35 +905,6 @@ class LMCacheSDKContext:
             self.end_session(request_id)
 
     # Helper functions
-    def _release_lookup_locks(
-        self,
-        request_id: str,
-        tokens: Sequence[int],
-        hit_tokens: int,
-        cache_salt: str = "",
-        request_configs: dict[str, object] | None = None,
-    ) -> None:
-        """Release read locks for ``hit_tokens`` held by ``request_id``."""
-        if hit_tokens <= 0:
-            return
-        lock_key = self._create_key(
-            token_ids=list(tokens[:hit_tokens]),
-            start=0,
-            end=hit_tokens,
-            request_id=request_id,
-            cache_salt=cache_salt,
-            request_configs=request_configs,
-        ).no_worker_id_version()
-        try:
-            self._req_client.free_lookup_locks(lock_key, self._world_size).result(
-                timeout=self._mq_timeout
-            )
-        except TimeoutError:
-            logger.warning(
-                "FREE_LOOKUP_LOCKS timed out for request_id=%s",
-                request_id,
-            )
-
     def _create_key(
         self,
         token_ids: list[int],
@@ -966,4 +941,34 @@ class LMCacheSDKContext:
             request_id=request_id,
             cache_salt=cache_salt,
             request_configs=request_configs,
+        )
+
+
+def _release_lookup_locks(
+    ctx: LMCacheSDKContext,
+    request_id: str,
+    tokens: Sequence[int],
+    hit_tokens: int,
+    cache_salt: str = "",
+    request_configs: dict[str, object] | None = None,
+) -> None:
+    """Release read locks for ``hit_tokens`` held by ``request_id``."""
+    if hit_tokens <= 0:
+        return
+    lock_key = ctx._create_key(
+        token_ids=list(tokens[:hit_tokens]),
+        start=0,
+        end=hit_tokens,
+        request_id=request_id,
+        cache_salt=cache_salt,
+        request_configs=request_configs,
+    ).no_worker_id_version()
+    try:
+        ctx._req_client.free_lookup_locks(lock_key, ctx._world_size).result(
+            timeout=ctx._mq_timeout
+        )
+    except TimeoutError:
+        logger.warning(
+            "FREE_LOOKUP_LOCKS timed out for request_id=%s",
+            request_id,
         )
