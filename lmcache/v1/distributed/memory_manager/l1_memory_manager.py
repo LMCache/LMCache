@@ -11,6 +11,7 @@ from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.memory_management import (
+    AddressManager,
     MemoryAllocatorInterface,
     MemoryObj,
 )
@@ -20,6 +21,9 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
 )
 from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
     MixedMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
+    PagedAddressManager,
 )
 
 logger = init_logger(__name__)
@@ -44,6 +48,19 @@ def _unlink_stale_shm(shm_name: str) -> None:
         logger.warning(
             "Failed to remove stale shm segment %s", normalized, exc_info=True
         )
+
+
+def _resolve_address_manager(
+    allocator: MemoryAllocatorInterface,
+) -> AddressManager | PagedAddressManager:
+    """Return the allocator's address manager for usage/fragmentation reads."""
+    if isinstance(allocator, MixedMemoryAllocator):
+        return allocator.pin_allocator.address_manager
+    if isinstance(allocator, LazyMemoryAllocator):
+        return allocator.get_address_manager()
+    raise NotImplementedError(
+        "no address manager is available for this allocator type."
+    )
 
 
 def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInterface:
@@ -174,22 +191,29 @@ class L1MemoryManager:
         if hasattr(self._allocator, "get_memory_usage"):
             return self._allocator.get_memory_usage()
 
-        def get_address_manager(allocator: MemoryAllocatorInterface):
-            if isinstance(allocator, MixedMemoryAllocator) and hasattr(
-                allocator.pin_allocator, "address_manager"
-            ):
-                return allocator.pin_allocator.address_manager
-            if isinstance(allocator, LazyMemoryAllocator):
-                return allocator.get_address_manager()
-            raise NotImplementedError(
-                "get_memory_usage is not implemented for this allocator type."
-            )
-
-        address_manager = get_address_manager(self._allocator)
+        address_manager = _resolve_address_manager(self._allocator)
         free_size = address_manager.get_free_size()
         total_size = address_manager.get_heap_size()
         used_size = total_size - free_size
         return used_size, total_size
+
+    def get_fragmentation_stats(self) -> tuple[int, int]:
+        """
+        Get the L1 external-fragmentation signal.
+
+        Returns:
+            tuple[int, int]: The largest free block in bytes and the
+            number of free blocks. Together with ``get_memory_usage``
+            this separates a byte deficit from a fragmented free list.
+
+        Raises:
+            NotImplementedError: If the allocator type does not support
+                this operation.
+        """
+        if hasattr(self._allocator, "get_fragmentation_stats"):
+            return self._allocator.get_fragmentation_stats()
+
+        return _resolve_address_manager(self._allocator).get_fragmentation_stats()
 
     def get_l1_memory_desc(self) -> L1MemoryDesc:
         """

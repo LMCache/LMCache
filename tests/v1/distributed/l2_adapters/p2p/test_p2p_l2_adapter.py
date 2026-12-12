@@ -1236,6 +1236,9 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
             total = self._alloc.address_manager.get_heap_size()
             return total - free, total
 
+        def get_fragmentation_stats(self) -> tuple[int, int]:
+            return self._alloc.get_fragmentation_stats()
+
         def get_l1_memory_desc(self) -> L1MemoryDesc:
             return self._desc
 
@@ -1561,8 +1564,11 @@ def test_quarantined_bytes_logging_status_and_gauge() -> None:
 
             l1_mgr.finish_write_and_delete(key_timeout, tag="prefetch-timeout")
             assert l1_mgr.get_quarantined_memory_usage() == 768
-            assert l1_mgr.report_status()["quarantined_object_count"] == 3
-            assert l1_mgr.report_status()["quarantined_bytes"] == 768
+            status = l1_mgr.report_status()
+            assert status["quarantined_object_count"] == 3
+            assert status["quarantined_bytes"] == 768
+            assert status["memory_largest_free_block_bytes"] == 256
+            assert status["memory_free_block_count"] == 1
             assert _quarantined_gauge_value() == 768
 
         p2p_error_msgs = [
