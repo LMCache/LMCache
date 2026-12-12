@@ -973,7 +973,11 @@ def _wire_capacity_publishing(sm: StorageManager) -> None:
         cast(
             L1ManagerInterface,
             SimpleNamespace(
-                get_capacity_bytes=lambda: 0, backend_type=L1BackendType.DRAM
+                get_capacity_bytes=lambda: 0,
+                backend_type=L1BackendType.DRAM,
+                config=L1ManagerConfig(
+                    L1MemoryManagerConfig(size_in_bytes=0, use_lazy=True)
+                ),
             ),
         )
     ]

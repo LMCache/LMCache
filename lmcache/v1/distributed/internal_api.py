@@ -285,9 +285,19 @@ class L1ManagerInterface(Protocol):
         ...
 
     def reserve_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Take ``read_locks`` read locks on each resident key."""
+        """Take ``read_locks`` read locks on each resident key.
+
+        Grouped prefetch supplies the reader's ``layout_desc``. A manager
+        importing peer views validates them against that layout before
+        making their bytes visible. On a layout mismatch, raise ValueError.
+        If the call raises, release its reservations and preserve earlier readers.
+        """
         ...
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:

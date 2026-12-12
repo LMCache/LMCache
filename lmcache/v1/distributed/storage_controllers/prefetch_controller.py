@@ -758,15 +758,21 @@ class PrefetchController(StorageControllerInterface):
         with self._submission_lock:
             request_id = self._next_request_id
             self._next_request_id += 1
+        inline = spec.allowed_l2_memory_tags == frozenset() or not self._l2_adapters
+        request = _build_request(request_id, spec) if inline else None
         with self._prefetch_results_lock:
             self._requests_awaiting_result.add(request_id)
 
-        allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
-        if allows_no_l2 or not self._l2_adapters:
-            request = _build_request(request_id, spec)
-            self._lock_l1_keys(request)
-            self._plan_load(request, {})
-            self._finish_request(request)
+        if request is not None:
+            try:
+                self._lock_l1_keys(request)
+                self._plan_load(request, {})
+                self._finish_request(request)
+            except BaseException:
+                # The caller never receives a handle to abandon this request.
+                self.abandon_prefetch_request(request_id)
+                self._release_all_locks(request)
+                raise
             return request_id
 
         with self._submission_lock:
@@ -1359,7 +1365,6 @@ class PrefetchController(StorageControllerInterface):
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
             they are released when the request finishes.
         """
-        flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
         completed = False
@@ -1369,34 +1374,42 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
-                result = {
-                    key: reserved
-                    for row in request.key_groups
-                    for key, reserved in l1_manager.reserve_read(
-                        row.keys, row.num_kv_readers
-                    ).items()
-                }
-                res_bitmap = Bitmap(len(flattened_keys))
+                # Rollback must see earlier rows if the next reservation raises.
+                locked = Bitmap2D.zeros(num_rows, num_cols)
+                request.key_states.l1_locked_keys[l1_idx] = locked
                 locked_keys: list[ObjectKey] = []
-                for i, key in enumerate(flattened_keys):
-                    error, _obj = result[key]
-                    if error != L1Error.SUCCESS:
-                        continue
-                    res_bitmap.set(i)
-                    locked_keys.append(key)
-                # Hits stay pinned for the request until it is consumed, like
-                # loads from L2, so they count against the watermark too.
+                for row, bitmap in zip(request.key_groups, locked, strict=True):
+                    result = l1_manager.reserve_read(
+                        row.keys, row.num_kv_readers, layout_desc=row.layout_desc
+                    )
+                    for col, key in enumerate(row.keys):
+                        if result[key][0] == L1Error.SUCCESS:
+                            bitmap.set(col)
+                            locked_keys.append(key)
                 if locked_keys:
                     l1_manager.track_prefetch_locked(locked_keys)
-                l1_found_bitmap = _scatter_bitmaps_full_global(
-                    res_bitmap, num_rows, num_cols
-                )
-                request.key_states.l1_locked_keys[l1_idx] = l1_found_bitmap
-                request.found_cells += l1_found_bitmap
+                request.found_cells += locked
             completed = True
         finally:
             if not completed:
                 self._release_all_locks(request)
+
+    def _release_l1_reads(
+        self, request: InFlightPrefetchRequest, reads: MapState
+    ) -> None:
+        """Finish every row even if a listener raises after releasing a read."""
+        failure: BaseException | None = None
+        for idx, cells in reads.items():
+            for row, keys in _gather_keys_by_row(request.key_groups, cells):
+                if not keys:
+                    continue
+                try:
+                    self._l1_managers[idx].finish_read(keys, row.num_kv_readers)
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+        if failure is not None:
+            raise failure
 
     def _plan_load(
         self,
@@ -1427,16 +1440,15 @@ class PrefetchController(StorageControllerInterface):
 
         l1_dropped = states.l1_locked_keys - load_plan.l1_planned_keys
         l2_dropped = states.l2_locked_keys - load_plan.l2_planned_keys
-        for l1_idx, cells in l1_dropped.items():
-            for row, keys in _gather_keys_by_row(request.key_groups, cells):
-                if keys:
-                    self._l1_managers[l1_idx].finish_read(keys, row.num_kv_readers)
+        # A release notification may fail after the lock has been returned.
+        # Rollback must see only the retained positions.
+        states.l1_locked_keys = load_plan.l1_planned_keys.copy()
+        self._release_l1_reads(request, l1_dropped)
         for l2_idx, cells in l2_dropped.items():
             keys = _gather_keys(request.key_groups, cells)
             if keys:
                 self._l2_adapters[l2_idx].submit_unlock(keys)
 
-        states.l1_locked_keys = load_plan.l1_planned_keys.copy()
         states.l2_locked_keys = load_plan.l2_planned_keys.copy()
         return l2_dropped
 
@@ -1825,17 +1837,16 @@ class PrefetchController(StorageControllerInterface):
         # A failed load can leave less in L1 than was planned; the policy
         # decides what the cells that did land still serve.
         self._plan_load(request, {})
-        hit_cells = _merged_or_zeros(states.l1_locked_keys, request.key_groups)
+        hits = states.l1_locked_keys
+        hit_cells = _merged_or_zeros(hits, request.key_groups)
 
-        for l1_idx, locked in states.l1_locked_keys.items():
-            if request.lock_mode == PrefetchLockMode.NO_LOCK:
-                for row, keys in _gather_keys_by_row(request.key_groups, locked):
-                    if keys:
-                        self._l1_managers[l1_idx].finish_read(
-                            keys, read_locks=row.num_kv_readers
-                        )
+        if request.lock_mode == PrefetchLockMode.NO_LOCK:
+            # Keep the hit positions for recency, but drop all holds before
+            # a failing touch can trigger rollback of this request.
+            states.l1_locked_keys = MapState()
+            self._release_l1_reads(request, hits)
 
-            # Notify the eviction module
+        for l1_idx, locked in hits.items():
             hit_keys = _gather_keys_by_chunk(request.key_groups, locked)
             if hit_keys:
                 self._l1_managers[l1_idx].touch_keys(hit_keys)
@@ -1855,7 +1866,7 @@ class PrefetchController(StorageControllerInterface):
                 found_cells=request.found_cells.to_list(),
                 l1_owners={
                     key: self._l1_managers[idx].l1_manager_id
-                    for idx, locked in states.l1_locked_keys.items()
+                    for idx, locked in hits.items()
                     for key in _gather_keys(request.key_groups, locked)
                 }
                 if request.lock_mode == PrefetchLockMode.LOCK
@@ -1890,8 +1901,7 @@ class PrefetchController(StorageControllerInterface):
                 self._completed_results[request.request_id] = result
                 # Wake any WAIT_PREFETCH_STATUS handler blocked on this result.
                 self._prefetch_results_cv.notify_all()
-        # Under NO_LOCK the hit keeps no lock, and its map still names the
-        # keys _finish_request already released.
+        # NO_LOCK reads were already released before notifying listeners.
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
             self._release_all_locks(request)
 
@@ -1922,6 +1932,7 @@ class PrefetchController(StorageControllerInterface):
         to complete on their own.
         """
         states = request.key_states
+        request.key_states = PrefetchKeyState()
         tag = _get_prefetch_write_tag(request.request_id)
         for l2_idx, cells in states.l2_locked_keys.items():
             keys = _gather_keys(request.key_groups, cells)
@@ -1931,14 +1942,7 @@ class PrefetchController(StorageControllerInterface):
             keys = _gather_keys(request.key_groups, cells)
             if keys:
                 self._l1_managers[l1_idx].finish_write_and_delete(keys, tag=tag)
-        for l1_idx, cells in states.l1_locked_keys.items():
-            for row, keys in _gather_keys_by_row(request.key_groups, cells):
-                if keys:
-                    self._l1_managers[l1_idx].finish_read(
-                        keys, read_locks=row.num_kv_readers
-                    )
-
-        request.key_states = PrefetchKeyState()
+        self._release_l1_reads(request, states.l1_locked_keys)
 
     def _cleanup_in_flight_requests(self) -> None:
         """Release resources for any in-flight requests during shutdown."""

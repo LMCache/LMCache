@@ -122,6 +122,7 @@ The memory tags of the object's L1 decide, not the object's class:
 ENGINE_BY_MEMORY_TAGS = {
     (DRAM, LOCAL):  GPU_DMA,
     (CXL,  LOCAL):  GPU_DMA,    # Device-DAX
+    (CXL,  REMOTE): GPU_DMA,    # an orchestrated extent in this host's Device-DAX mapping
     (GDS,  LOCAL):  NVME_DMA,
     (DRAM, SHADOW): NIC_DMA,    # a peer's DRAM
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer

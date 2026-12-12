@@ -104,7 +104,11 @@ class ShadowL1Manager(BaseL1Manager):
         evict, so the controllers of a shadow hear no key event."""
 
     def reserve_read(
-        self, keys: list[ObjectKey], read_locks: int = 1
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Miss every key: a shadow is never a lookup hit source. Its views
         belong to the requests that borrowed them; a new request borrows

@@ -215,10 +215,6 @@ class BaseL1Manager(L1ManagerInterface):
             memory_manager: Allocator facade for the medium; this manager owns
                 it from now on and closes it in :meth:`close`.
         """
-        self._config = config
-        self._l1_manager_id = next_l1_manager_id()
-        self._lock = threading.Lock()
-
         # Resident objects: readable, never write-locked.
         self._objects: dict[ObjectKey, L1ObjectState] = {}
         # Staging objects: key -> writer tag -> write-locked object that is
@@ -242,9 +238,18 @@ class BaseL1Manager(L1ManagerInterface):
         self._write_ttl_seconds = config.write_ttl_seconds
         self._read_ttl_seconds = config.read_ttl_seconds
 
+        self._init_reporting(config)
+
+    def _init_reporting(self, config: L1ManagerConfig, **event_fields: object) -> None:
+        """Register the manager and the fixed fields shared by its lifecycle events."""
+        self._config = config
+        self._l1_manager_id = next_l1_manager_id()
+        self._lock = threading.Lock()
+
         self._registered_listeners: list[L1ManagerListener] = []
 
         self._event_bus = get_event_bus()
+        self._key_event_fields = event_fields
 
         # Class-level state is addressed through BaseL1Manager on purpose: one
         # registration per process must observe every subclass instance.
@@ -326,6 +331,8 @@ class BaseL1Manager(L1ManagerInterface):
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve read access for the given keys.
 
@@ -336,6 +343,8 @@ class BaseL1Manager(L1ManagerInterface):
                 one per worker that consumes a read lock
                 for the same key (e.g. MLA models with
                 TP > 1).
+            layout_desc: Expected layout when importing a peer view. Local
+                objects retain their layout from write reservation.
 
         Returns:
             A dictionary mapping each object key to a tuple
@@ -365,7 +374,14 @@ class BaseL1Manager(L1ManagerInterface):
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
-        self._report_read_reserved(successful_keys)
+        try:
+            self._report_read_reserved(successful_keys)
+        except BaseException:
+            # The caller cannot release a row it never received.
+            for key in successful_keys:
+                for _ in range(total):
+                    self._objects[key].read_lock.unlock()
+            raise
         return ret
 
     @l1_mgr_synchronized
@@ -480,24 +496,9 @@ class BaseL1Manager(L1ManagerInterface):
         freed_meta = [self._object_meta(obj) for obj in need_to_free]
         self._memory_manager.free(need_to_free)
 
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_read_finished(successful_keys)
-            listener.on_l1_keys_deleted_by_manager(need_to_free_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_READ_FINISHED,
-                metadata={"l1_tag": self._config.tag, "keys": successful_keys},
-            )
-        )
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_KEYS_EVICTED,
-                metadata={
-                    "l1_tag": self._config.tag,
-                    "keys": need_to_free_keys,
-                    "meta": freed_meta,
-                },
-            )
+        self._report_read_finished(successful_keys, evicted=need_to_free_keys)
+        self._publish_key_event(
+            EventType.L1_KEYS_EVICTED, need_to_free_keys, meta=freed_meta
         )
 
         return ret
@@ -612,18 +613,7 @@ class BaseL1Manager(L1ManagerInterface):
                 ret[key] = (L1Error.SUCCESS, mem_obj)
                 successful_keys.append(key)
 
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_reserved_write(successful_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_WRITE_RESERVED,
-                metadata={
-                    "l1_tag": self._config.tag,
-                    "keys": successful_keys,
-                    "tag": tag,
-                },
-            )
-        )
+        self._report_write_reserved(successful_keys, tag)
         return ret
 
     @l1_mgr_synchronized
@@ -685,19 +675,7 @@ class BaseL1Manager(L1ManagerInterface):
 
         self._memory_manager.free(discarded)
 
-        if notification_keys:
-            for listener in self._registered_listeners:
-                listener.on_l1_keys_write_finished(notification_keys)
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_WRITE_FINISHED,
-                    metadata={
-                        "l1_tag": self._config.tag,
-                        "keys": notification_keys,
-                        "meta": notification_keys_meta,
-                    },
-                )
-            )
+        self._report_write_finished(notification_keys, meta=notification_keys_meta)
         return ret
 
     @l1_mgr_synchronized
@@ -772,18 +750,7 @@ class BaseL1Manager(L1ManagerInterface):
         if resident_keys:
             self._report_read_reserved(resident_keys)
 
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_finish_write_and_reserve_read(successful_keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
-                metadata={
-                    "l1_tag": self._config.tag,
-                    "keys": successful_keys,
-                    "meta": successful_keys_meta,
-                },
-            )
-        )
+        self._report_write_and_read_reserved(successful_keys, meta=successful_keys_meta)
         return ret
 
     @l1_mgr_synchronized
@@ -892,7 +859,8 @@ class BaseL1Manager(L1ManagerInterface):
         self._report_staging_gone(gone_keys)
         return ret
 
-    def touch_keys(self, keys: list[ObjectKey]):
+    @l1_mgr_synchronized
+    def touch_keys(self, keys: list[ObjectKey]) -> None:
         """Touch the given keys, marking the keys as accessed(retrieved or stored).
 
         Args:
@@ -901,12 +869,7 @@ class BaseL1Manager(L1ManagerInterface):
         for listener in self._registered_listeners:
             listener.on_l1_keys_accessed(keys)
         if self._event_bus.has_subscribers(EventType.L1_KEYS_ACCESSED):
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_KEYS_ACCESSED,
-                    metadata={"l1_tag": self._config.tag, "keys": keys},
-                )
-            )
+            self._publish_key_event(EventType.L1_KEYS_ACCESSED, keys)
 
     @l1_mgr_synchronized
     def clear(self, force: bool = False) -> None:
@@ -935,18 +898,7 @@ class BaseL1Manager(L1ManagerInterface):
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
             self._prefetch_locked.clear()
-            for listener in self._registered_listeners:
-                listener.on_l1_keys_deleted_by_manager(all_keys)
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_KEYS_EVICTED,
-                    metadata={
-                        "l1_tag": self._config.tag,
-                        "keys": all_keys,
-                        "meta": all_meta,
-                    },
-                )
-            )
+            self._report_evicted(all_keys, meta=all_meta)
             cleared = set(all_keys)
             staging_keys = [k for k in self._staging if k not in cleared]
             for key in list(self._staging.keys()):
@@ -1148,6 +1100,9 @@ class BaseL1Manager(L1ManagerInterface):
             self._quarantined_bytes = 0
 
         self._memory_manager.close()
+        self._unregister_gauges()
+
+    def _unregister_gauges(self) -> None:
         with BaseL1Manager._gauge_lock:
             BaseL1Manager._gauge_targets.pop(self._l1_manager_id, None)
 
@@ -1377,16 +1332,70 @@ class BaseL1Manager(L1ManagerInterface):
         self._memory_manager.free(freed)
         return reclaimed
 
+    def _publish_key_event(
+        self,
+        kind: EventType,
+        keys: list[ObjectKey],
+        *,
+        tag: str | None = None,
+        meta: list[L1ObjectMeta] | None = None,
+    ) -> None:
+        """Publish a lifecycle event with this manager's tag and operation metadata."""
+        fields = {**self._key_event_fields, "l1_tag": self._config.tag, "keys": keys}
+        if tag is not None:
+            fields["tag"] = tag
+        if meta is not None:
+            fields["meta"] = meta
+        self._event_bus.publish(Event(kind, metadata=fields))
+
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
-        """Notify listeners and the event bus that ``keys`` got read locks."""
+        """Report new read locks while holding the manager lock."""
         for listener in self._registered_listeners:
             listener.on_l1_keys_reserved_read(keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_READ_RESERVED,
-                metadata={"l1_tag": self._config.tag, "keys": keys},
-            )
+        self._publish_key_event(EventType.L1_READ_RESERVED, keys)
+
+    def _report_read_finished(
+        self, keys: list[ObjectKey], *, evicted: list[ObjectKey] | None = None
+    ) -> None:
+        """Notify each listener of the release and any resulting temporary deletions."""
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_read_finished(keys)
+            if evicted is not None:
+                listener.on_l1_keys_deleted_by_manager(evicted)
+        self._publish_key_event(EventType.L1_READ_FINISHED, keys)
+
+    def _report_write_reserved(self, keys: list[ObjectKey], tag: str) -> None:
+        """Report staging reservations under their writer tag."""
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_reserved_write(keys)
+        self._publish_key_event(EventType.L1_WRITE_RESERVED, keys, tag=tag)
+
+    def _report_write_finished(
+        self, keys: list[ObjectKey], *, meta: list[L1ObjectMeta] | None = None
+    ) -> None:
+        """Publish newly admitted keys after their bytes are readable."""
+        if keys:
+            for listener in self._registered_listeners:
+                listener.on_l1_keys_write_finished(keys)
+            self._publish_key_event(EventType.L1_WRITE_FINISHED, keys, meta=meta)
+
+    def _report_write_and_read_reserved(
+        self, keys: list[ObjectKey], *, meta: list[L1ObjectMeta] | None = None
+    ) -> None:
+        """Report keys for which both admission and read reservation succeeded."""
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_finish_write_and_reserve_read(keys)
+        self._publish_key_event(
+            EventType.L1_WRITE_FINISHED_AND_READ_RESERVED, keys, meta=meta
         )
+
+    def _report_evicted(
+        self, keys: list[ObjectKey], *, meta: list[L1ObjectMeta] | None = None
+    ) -> None:
+        """Report removal of previously readable keys."""
+        for listener in self._registered_listeners:
+            listener.on_l1_keys_deleted_by_manager(keys)
+        self._publish_key_event(EventType.L1_KEYS_EVICTED, keys, meta=meta)
 
     def _report_staging_gone(self, keys: list[ObjectKey]) -> None:
         """Tell listeners that ``keys`` left L1 without ever becoming resident.
@@ -1408,15 +1417,7 @@ class BaseL1Manager(L1ManagerInterface):
         the event bus."""
         freed_meta = [self._object_meta(obj) for obj in objs]
         self._memory_manager.free(objs)
-
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_deleted_by_manager(keys)
-        self._event_bus.publish(
-            Event(
-                event_type=EventType.L1_KEYS_EVICTED,
-                metadata={"l1_tag": self._config.tag, "keys": keys, "meta": freed_meta},
-            )
-        )
+        self._report_evicted(keys, meta=freed_meta)
 
     def _object_meta(self, memory_obj: MemoryObj) -> L1ObjectMeta:
         """Build the listener-facing metadata for one resident object."""

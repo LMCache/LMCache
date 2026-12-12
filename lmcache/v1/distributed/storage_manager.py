@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Iterator, Optional, cast
+import math
 import threading
 import time
 
@@ -32,6 +33,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
+    get_shared_devdax_config,
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
@@ -44,7 +46,10 @@ from lmcache.v1.distributed.internal_api import (
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
-from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
+from lmcache.v1.distributed.l2_adapters.config import (
+    L2AdapterConfigBase,
+    get_type_name_for_config,
+)
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2DeviceOwner,
     L2ReconfigurableAdapter,
@@ -148,6 +153,15 @@ class StorageManager:
                 cleanup.callback(manager.close)
 
             self._l1_managers_by_id = {m.l1_manager_id: m for m in self._l1_managers}
+            # The topology is fixed. Orchestrator leases have no local read deadline.
+            self._read_lock_ttls = {
+                owner: (
+                    manager.config.read_ttl_seconds
+                    if get_shared_devdax_config(manager.config) is None
+                    else math.inf
+                )
+                for owner, manager in self._l1_managers_by_id.items()
+            }
             self._l1_by_tag = {m.config.tag: m for m in self._l1_managers}
 
             self._write_policy = create_write_policy(config.write_policy)
@@ -653,6 +667,7 @@ class StorageManager:
             Keys of a task older than their L1 manager's read-lock TTL are
             left out: the lock has expired or been extended by other
             readers, and releasing it could take a later reader's lock.
+            Explicit leases stay releasable regardless of the task's age.
         """
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
@@ -661,7 +676,7 @@ class StorageManager:
         return {
             key: owner
             for key, owner in l1_owners.items()
-            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
+            if task_age < self._read_lock_ttls[owner]
         }
 
     def wait_prefetch_status(
@@ -864,19 +879,20 @@ class StorageManager:
         """Assemble one capacity entry per memory compartment.
 
         Returns:
-            L1 per backing medium, then one entry per L2 adapter.
+            L1 per backing medium and ownership scope, then one entry per L2 adapter.
         """
-        per_backend: dict[L1BackendType, int] = defaultdict(int)
+        l1_capacities: dict[tuple[L1BackendType, bool], int] = defaultdict(int)
         for manager in self._l1_managers:
-            per_backend[manager.backend_type] += manager.get_capacity_bytes()
+            shared = get_shared_devdax_config(manager.config) is not None
+            l1_capacities[manager.backend_type, shared] += manager.get_capacity_bytes()
         capacities = [
             ModuleMemoryCapacity(
                 tier=Tier.L1,
                 backend=backend.value,
                 capacity_bytes=configured,
-                shared=False,
+                shared=shared,
             )
-            for backend, configured in per_backend.items()
+            for (backend, shared), configured in l1_capacities.items()
         ]
         for _adapter_id, desc, adapter in self._snapshot_adapters():
             try:
@@ -1655,9 +1671,16 @@ class StorageManager:
             instance, and ``descriptor`` is its descriptor carrying that id.
 
         Raises:
-            ValueError: If no L1 has the memory tags the adapter wants.
+            ValueError: If no L1 has the memory tags the adapter wants, or the
+                adapter would bind to a shared Device-DAX L1.
         """
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
+        if get_shared_devdax_config(manager.config) is not None:
+            raise ValueError(
+                f"L2 adapter {get_type_name_for_config(config)!r} resolves to "
+                f"shared Device-DAX L1 {manager.config.tag!r}; L2 adapters can "
+                "bind only to private L1s"
+            )
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(

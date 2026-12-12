@@ -405,6 +405,9 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                     while len(self._kv_event_bindings) > _TOKEN_BINDING_CACHE_SIZE // 2:
                         self._kv_event_bindings.popitem(last=False)
                 return
+            # A peer can delete a region-owned object without a local eviction.
+            if event.metadata.get("shared", False):
+                return
             keys: list[ObjectKey] = event.metadata["keys"]
             l1_tag: str = event.metadata["l1_tag"]
             evicted = event.event_type == EventType.L1_KEYS_EVICTED

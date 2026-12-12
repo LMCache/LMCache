@@ -29,7 +29,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   these names are not part of the contract.
 - `get_capacity_bytes()` is one number per manager: the boot-configured size
   for DRAM and GDS, the live ACTIVE-arena sum for Device-DAX. `StorageManager`
-  sums it per `backend_type` for capacity reporting.
+  sums it per `backend_type` for local status. Fleet declarations also
+  distinguish private and shared capacity of the same medium.
 - `get_l1_memory_desc()` is typed `L1MemoryDesc | None`: `GdsL1Manager`
   returns `None` (slab offsets, no host buffer). A `DevDaxL1Manager` with
   arenas added at runtime returns the *primary* arena only and logs a
@@ -42,6 +43,9 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - Implementations are built by `create_l1_manager(config)` /
   `create_l1_managers(configs)` (`l1_manager/factory.py`), which pick the
   subclass from the config; callers never name a subclass.
+- Lifecycle callbacks finish before `unregister_listener` returns. A shared
+  Device-DAX manager takes the manager lock for notification after its
+  orchestrator RPC and visibility fence complete.
 
 ```text
 StorageManager, PrefetchController, StoreController,
@@ -53,6 +57,21 @@ L1EvictionController, SerdeL2AdapterWrapper
 DramL1Manager DevDaxL1Manager GdsL1Manager
                  + hot-plug, owns_range
 ```
+
+## Reserving rows
+
+Grouped prefetch calls `reserve_read(row.keys, row.num_kv_readers,
+layout_desc=row.layout_desc)` for every eligible manager. Existing callers
+may omit the keyword. A key identifies a prefix, but two peers can represent
+that prefix with different tensor shapes or dtypes. A manager importing a
+view checks the expected layout before acquiring visibility. Managers using
+their own resident objects already know the layout from the write.
+
+A reservation that raises, including during listener notification, releases
+only the locks it acquired. The controller records each completed row in its
+manager's bitmap immediately. If a later row fails, the controller releases
+those earlier hits with their original reader counts. A reservation held by
+another request survives both kinds of rollback.
 
 ## Addressing a particular L1
 

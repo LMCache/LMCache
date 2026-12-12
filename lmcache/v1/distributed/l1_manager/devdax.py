@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-DAX L1 manager with runtime arena hot-plug."""
+"""Device-DAX L1 manager: runtime arena hot-plug, or one shared region."""
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     L1BackendType,
+    MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
+    ObjectKey,
 )
-from lmcache.v1.distributed.config import DevDaxL1ManagerConfig, L1ManagerConfig
-from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    get_shared_devdax_config,
+    validate_shared_devdax_l1,
+)
+from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
+from lmcache.v1.distributed.internal_api import L1MemoryDesc, L1OperationResult
+from lmcache.v1.distributed.l1_manager.base import (
+    BaseL1Manager,
+    L1ObjectState,
+    validate_read_locks,
+)
 from lmcache.v1.distributed.memory_manager import DevDaxL1MemoryManager
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
@@ -29,23 +40,46 @@ class DevDaxL1Manager(BaseL1Manager):
     and drained at runtime, which is why this medium owns the hot-plug
     surface instead of the generic
     :class:`~lmcache.v1.distributed.internal_api.L1ManagerInterface`.
+
+    With a ``shared`` object in its config the range is one region that
+    several MP servers map: a memory orchestrator owns its allocation and
+    object state, :class:`OrchestratedObjectState` holds this server's write
+    grants and read leases, and the lifecycle methods below route to it
+    instead of the base state machine, outside ``_lock``, because they wait
+    on the orchestrator. Such a region has no arenas (hot-plug returns 409),
+    is never evicted, offers no memory descriptor to L2 adapters, and reports
+    ``(CXL, REMOTE)`` tags.
     """
 
     def __init__(self, config: L1ManagerConfig) -> None:
-        """Map the arena pool described by ``config.memory_config``.
+        """Open private arenas or join the shared region for this configuration.
 
         Args:
             config: L1 settings with ``memory_config.devdax_path`` set.
 
         Raises:
-            ValueError: If ``devdax_path`` is not configured, or ``shared`` is
-                set.
+            ValueError: If the device or shared region configuration is invalid.
         """
         memory_config = config.memory_config
-        if isinstance(config, DevDaxL1ManagerConfig) and config.shared is not None:
-            # A private allocator over orchestrator-owned bytes would corrupt
-            # them; the coordination change serves the region.
-            raise ValueError("A shared Device-DAX L1 is not served yet")
+        shared = get_shared_devdax_config(config)
+        if shared is not None:
+            # Private L1s do not require the gRPC client or generated bindings.
+            # First Party
+            from lmcache.v1.distributed.shared_l1.object_state import (
+                OrchestratedObjectState,
+            )
+
+            validate_shared_devdax_l1(config)
+            self._shared: OrchestratedObjectState | None = OrchestratedObjectState(
+                shared, memory_config
+            )
+            try:
+                self._init_reporting(config, shared=True)
+            except BaseException:
+                self._shared.close()
+                raise
+            return
+        self._shared = None
         memory_manager = DevDaxL1MemoryManager(memory_config)
         super().__init__(config, memory_manager)
         # Typed reference for the arena calls the base class does not know.
@@ -57,12 +91,20 @@ class DevDaxL1Manager(BaseL1Manager):
         logger.info("DevDaxL1Manager: Device-DAX L1 tier enabled; CPU-only L1 disabled")
 
     @property
+    def _arenas(self) -> DevDaxL1MemoryManager:
+        if self._shared is not None:
+            raise L1ReconfigureError(409, "A shared Device-DAX region has no arenas")
+        return self._devdax_memory_manager
+
+    @property
     def backend_type(self) -> L1BackendType:
         """Return ``L1BackendType.DEVDAX``."""
         return L1BackendType.DEVDAX
 
     def get_memory_tags(self) -> MemoryTags:
-        """Return ``(CXL, LOCAL)``."""
+        """A shared region has REMOTE residency."""
+        if self._shared is not None:
+            return MemoryTags(MemorySegment.CXL, MemoryResidency.REMOTE)
         return MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
     def get_capacity_bytes(self) -> int:
@@ -79,13 +121,15 @@ class DevDaxL1Manager(BaseL1Manager):
             separate usage query may observe an adjacent topology if
             reconfiguration is concurrent.
         """
+        if self._shared is not None:
+            return self._shared.capacity_bytes
         return sum(
             status.size_in_bytes
             for status in self._devdax_memory_manager.get_arena_statuses()
             if status.state is DevDaxArenaState.ACTIVE
         )
 
-    def get_l1_memory_desc(self) -> L1MemoryDesc:
+    def get_l1_memory_desc(self) -> L1MemoryDesc | None:
         """Return the descriptor of the primary arena only.
 
         When extra arenas were added at runtime they are not part of the
@@ -95,6 +139,8 @@ class DevDaxL1Manager(BaseL1Manager):
         Returns:
             The primary region's descriptor.
         """
+        if self._shared is not None:
+            return None
         region_count = self._devdax_memory_manager.memory_region_count()
         if region_count > 1:
             logger.warning(
@@ -111,7 +157,7 @@ class DevDaxL1Manager(BaseL1Manager):
         Returns:
             One status per mapped arena, in pool order.
         """
-        return self._devdax_memory_manager.get_arena_statuses()
+        return self._arenas.get_arena_statuses()
 
     def get_devdax_arena_status(
         self, device_path: str, offset_in_bytes: int = 0
@@ -128,9 +174,7 @@ class DevDaxL1Manager(BaseL1Manager):
         Raises:
             L1ReconfigureError: If no arena matches (404).
         """
-        return self._devdax_memory_manager.get_arena_status(
-            device_path, offset_in_bytes
-        )
+        return self._arenas.get_arena_status(device_path, offset_in_bytes)
 
     def memory_region_count(self) -> int:
         """Return the number of mapped arenas, active or draining.
@@ -141,6 +185,8 @@ class DevDaxL1Manager(BaseL1Manager):
         Returns:
             The arena count, including draining arenas.
         """
+        if self._shared is not None:
+            return 1
         return self._devdax_memory_manager.memory_region_count()
 
     def owns_range(
@@ -156,6 +202,10 @@ class DevDaxL1Manager(BaseL1Manager):
         Returns:
             ``True`` while an overlapping arena is mapped.
         """
+        if self._shared is not None:
+            return self._shared.region.owns_range(
+                device_path, offset_in_bytes, size_in_bytes
+            )
         return self._devdax_memory_manager.owns_range(
             device_path, offset_in_bytes, size_in_bytes
         )
@@ -179,9 +229,7 @@ class DevDaxL1Manager(BaseL1Manager):
         Raises:
             L1ReconfigureError: If the request cannot be applied (409).
         """
-        return self._devdax_memory_manager.add_device(
-            device_path, size_in_bytes, offset_in_bytes
-        )
+        return self._arenas.add_device(device_path, size_in_bytes, offset_in_bytes)
 
     def remove_devdax_device(
         self,
@@ -203,6 +251,234 @@ class DevDaxL1Manager(BaseL1Manager):
             L1ReconfigureError: If no arena matches (404) or the request
                 cannot be applied (409).
         """
-        return self._devdax_memory_manager.remove_device(
-            device_path, mode, offset_in_bytes
+        return self._arenas.remove_device(device_path, mode, offset_in_bytes)
+
+    def reserve_read(
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        *,
+        layout_desc: MemoryLayoutDesc | None = None,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Reserve reads, checking imported views against the caller's layout."""
+        if self._shared is None:
+            return super().reserve_read(keys, read_locks, layout_desc=layout_desc)
+        count = validate_read_locks(read_locks)
+        ret = self._shared.reserve_read(keys, count, layout_desc=layout_desc)
+        self._notify_shared_reads(ret, count)
+        return ret
+
+    def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
+        """Read without locking; a shared region returns only leased views."""
+        if self._shared is None:
+            return super().unsafe_read(keys)
+        # The retrieve path reads prefetched, so leased, keys this way.
+        return self._shared.unsafe_read(keys)
+
+    def finish_read(
+        self, keys: list[ObjectKey], read_locks: int = 1
+    ) -> dict[ObjectKey, L1Error]:
+        """Release reads; a shared region releases its leases."""
+        if self._shared is None:
+            return super().finish_read(keys, read_locks)
+        ret = self._shared.finish_read(keys, validate_read_locks(read_locks))
+        done = [key for key, err in ret.items() if err == L1Error.SUCCESS]
+        with self._lock:
+            self._report_read_finished(done)
+        return ret
+
+    def reserve_write(
+        self,
+        keys: list[ObjectKey],
+        is_temporary: list[bool],
+        layout_desc: MemoryLayoutDesc,
+        tag: str = "",
+        *,
+        allow_resident: bool = False,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Reserve writes; a shared region takes extents from the orchestrator."""
+        if self._shared is None:
+            return super().reserve_write(
+                keys, is_temporary, layout_desc, tag, allow_resident=allow_resident
+            )
+        ret = self._shared.reserve_write(keys, is_temporary, layout_desc, tag)
+        granted = self._own(ret)
+        with self._lock:
+            self._report_write_reserved(granted, tag)
+        return ret
+
+    def finish_write(
+        self, keys: list[ObjectKey], tag: str = ""
+    ) -> dict[ObjectKey, L1Error]:
+        """Admit writes; a shared region publishes and commits its extents."""
+        if self._shared is None:
+            return super().finish_write(keys, tag)
+        ret = self._shared.finish_writes(keys, tag, publish=True)
+        done = [key for key, err in ret.items() if err == L1Error.SUCCESS]
+        with self._lock:
+            self._report_write_finished(done)
+        return ret
+
+    def finish_write_and_reserve_read(
+        self, keys: list[ObjectKey], read_locks: int = 1, tag: str = ""
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Admit writes and reserve reads; a shared region commits, then leases."""
+        if self._shared is None:
+            return super().finish_write_and_reserve_read(keys, read_locks, tag)
+        count = validate_read_locks(read_locks)
+        errors = self._shared.finish_writes(keys, tag, publish=True)
+        done = [key for key, err in errors.items() if err == L1Error.SUCCESS]
+        ret: dict[ObjectKey, L1OperationResult] = {
+            key: (err, None) for key, err in errors.items() if err != L1Error.SUCCESS
+        }
+        ret.update(self._shared.reserve_read(done, count))
+        self._notify_shared_reads(ret, count, committed=done)
+        return ret
+
+    def _notify_shared_reads(
+        self,
+        result: dict[ObjectKey, L1OperationResult],
+        count: int,
+        *,
+        committed: list[ObjectKey] | None = None,
+    ) -> None:
+        """Release this call's leases if notification prevents their handoff."""
+        assert self._shared is not None
+        leased = self._own(result)
+        try:
+            with self._lock:
+                if committed is None:
+                    self._report_read_reserved(leased)
+                else:
+                    self._report_write_and_read_reserved(leased)
+                    self._report_write_finished(
+                        [k for k in committed if result[k][0] != L1Error.SUCCESS]
+                    )
+        except BaseException:
+            # Finish the lease RPC outside the notification lock. Committed
+            # objects stay published even if the combined notification fails.
+            result.clear()  # A retained traceback must not pin the mapped views.
+            self._shared.finish_read(leased, count)
+            raise
+
+    def delete(
+        self, keys: list[ObjectKey], force: bool = False
+    ) -> dict[ObjectKey, L1Error]:
+        """Delete objects; a shared region hides them from every server.
+
+        The bytes of a shared object stay consumed until a region reset, even
+        if ``force`` is set; ``KEY_IS_LOCKED`` means the object is still
+        being written or the orchestrator cannot be used.
+        """
+        if self._shared is None:
+            return super().delete(keys, force)
+        ret = self._shared.delete(keys)
+        deleted = [key for key, err in ret.items() if err == L1Error.SUCCESS]
+        if deleted:
+            with self._lock:
+                self._report_evicted(deleted)
+        return ret
+
+    def finish_write_and_delete(
+        self, keys: list[ObjectKey], tag: str = ""
+    ) -> dict[ObjectKey, L1Error]:
+        """Drop staged writes; a shared region aborts its grants."""
+        if self._shared is None:
+            return super().finish_write_and_delete(keys, tag)
+        ret = self._shared.finish_writes(keys, tag, publish=False)
+        with self._lock:
+            self._report_staging_gone(
+                [key for key, err in ret.items() if err != L1Error.KEY_NOT_EXIST]
+            )
+        return ret
+
+    def clear(self, force: bool = False) -> None:
+        """Clear objects; a shared region deletes only what this server wrote."""
+        if self._shared is None:
+            return super().clear(force)
+        deleted = self._shared.delete_published()
+        if deleted is None:
+            logger.warning(
+                "DevDaxL1Manager: clear() could not reach the memory orchestrator; "
+                "the objects of shared Device-DAX L1 %r stay readable",
+                self.config.tag,
+            )
+            return
+        logger.info(
+            "DevDaxL1Manager: cleared %d objects this server wrote to shared "
+            "Device-DAX L1 %r",
+            deleted,
+            self.config.tag,
         )
+
+    def get_memory_usage(self) -> tuple[int, int]:
+        """Return (used, total); a shared region reports (staging, capacity)."""
+        if self._shared is None:
+            return super().get_memory_usage()
+        return self._shared.get_staging_memory_usage(), self._shared.capacity_bytes
+
+    def get_staging_memory_usage(self) -> int:
+        """Return the bytes of uncommitted writes, local or granted."""
+        if self._shared is None:
+            return super().get_staging_memory_usage()
+        return self._shared.get_staging_memory_usage()
+
+    def get_quarantined_memory_usage(self) -> int:
+        """Shared extents retire at the orchestrator and hold no local quarantine."""
+        if self._shared is None:
+            return super().get_quarantined_memory_usage()
+        return 0
+
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        """Track prefetch hits in the local state that owns their read locks."""
+        if self._shared is None:
+            super().track_prefetch_locked(keys)
+        else:
+            self._shared.track_prefetch_locked(keys)
+
+    def get_prefetch_locked_bytes(self) -> int:
+        """Return the bytes of tracked private reads or local shared-region leases."""
+        if self._shared is None:
+            return super().get_prefetch_locked_bytes()
+        return self._shared.get_prefetch_locked_bytes()
+
+    def report_status(self) -> dict:
+        """Return the status fields; a shared region adds ``shared.state``."""
+        if self._shared is None:
+            return super().report_status()
+        return self._shared.report_status()
+
+    def is_key_evictable(self, key: ObjectKey) -> bool:
+        """Only a private arena can evict a local object."""
+        return self._shared is None and super().is_key_evictable(key)
+
+    def get_object_state(self, key: ObjectKey) -> L1ObjectState | None:
+        """Return the local object state; a shared region keeps none."""
+        if self._shared is None:
+            return super().get_object_state(key)
+        return None
+
+    def memcheck(self) -> bool:
+        """Check the memory manager; a shared region checks the orchestrator."""
+        if self._shared is None:
+            return super().memcheck()
+        return self._shared.is_healthy()
+
+    def close(self) -> None:
+        """Close the manager; retire a shared region's grants and leases first.
+
+        Close a shared region only after copies through it have drained.
+        """
+        if self._shared is None:
+            return super().close()
+        self._shared.close()
+        self._unregister_gauges()
+
+    def _own(self, ret: dict[ObjectKey, L1OperationResult]) -> list[ObjectKey]:
+        """Stamp this manager on the views in ``ret``; return their keys."""
+        keys: list[ObjectKey] = []
+        for key, (err, obj) in ret.items():
+            if err == L1Error.SUCCESS and obj is not None:
+                obj.set_l1_manager(self.l1_manager_id)
+                keys.append(key)
+        return keys
