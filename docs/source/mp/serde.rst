@@ -128,6 +128,16 @@ Supported presets:
      - 3-bit MSE key with norm correction
      - 3-bit value quantization
 
+.. note::
+
+   TurboQuant serde requires floating-point KV tensors (such as ``float16``,
+   ``bfloat16``, ``float32``, or typed ``float8_*`` tensors) and raises
+   ``ValueError`` for non-floating-point KV dtypes. Untyped ``uint8`` KV
+   caches (such as vLLM ``--kv-cache-dtype fp8``) are not supported because
+   TurboQuant must decode element values numerically and a ``uint8`` tensor
+   does not identify its FP8 format. Use the ``fp8`` serde (which stores
+   1-byte KV caches verbatim) or omit serde when serving an FP8 KV cache.
+
 
 Encryption serde
 ----------------
