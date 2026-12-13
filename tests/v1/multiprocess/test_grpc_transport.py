@@ -257,10 +257,11 @@ def grpc_client(
 
         @request_handler(HandlerType.BLOCKING)
         def cb_unified_lookup(
-            self, key: IPCCacheServerKey, tp_size: int
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
         ) -> CBUnifiedLookupResult | None:
             assert key.model_name == "model"
             assert tp_size == 2
+            assert engine_id == "engine-a"
             return CBUnifiedLookupResult(
                 prefix_coverage_tokens=16,
                 non_prefix_segments=[CBMatchResult(0, 2, 4, 6, b"hash")],
@@ -755,7 +756,7 @@ def test_generated_grpc_services_communicate_end_to_end(
     assert client.report_block_allocation(7, "model", records).result(5) is None
     assert calls.allocation == (7, "model", records)
 
-    blend_result = client.cb_unified_lookup(key, 2).result(5)
+    blend_result = client.cb_unified_lookup(key, 2, "engine-a").result(5)
     assert blend_result == CBUnifiedLookupResult(
         prefix_coverage_tokens=16,
         non_prefix_segments=[CBMatchResult(0, 2, 4, 6, b"hash")],

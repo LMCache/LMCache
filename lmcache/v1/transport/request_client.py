@@ -295,7 +295,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def cb_unified_lookup(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> MessagingFuture[CBUnifiedLookupResult | None]: ...
 
     @rpc_method

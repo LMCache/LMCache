@@ -187,11 +187,10 @@ class TestPrefixLegNoGpuContext:
 
     def test_missing_layout_reports_no_gpu_context(self):
         eng = _make_engine()
-        eng._resolve_cb_read_layouts = MagicMock(return_value=None)
 
         handle, gids, windows, n_chunks, no_gpu_context = _bind(
             eng, "_submit_prefix_leg"
-        )(self._key(), 2)
+        )(self._key(), None)
 
         assert handle is None
         assert (gids, windows, n_chunks) == ((), (), 0)
@@ -204,18 +203,16 @@ class TestPrefixLegNoGpuContext:
         misconfigured server, and must not trip the error counter."""
         eng = _make_engine()
         # Legacy fused layout: one object group, full attention.
-        eng._resolve_cb_read_layouts = MagicMock(
-            return_value=(
-                _classify_cb_read_groups(1, ()),
-                {0: MagicMock()},
-                AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2),
-            )
+        resolved = (
+            _classify_cb_read_groups(1, ()),
+            {0: MagicMock()},
+            MagicMock(attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)),
         )
         eng._ctx = MagicMock()
         eng._ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
 
         handle, _, _, _, no_gpu_context = _bind(eng, "_submit_prefix_leg")(
-            self._key(), 2
+            self._key(), resolved
         )
 
         assert handle is None
@@ -441,6 +438,7 @@ class TestLookupOnlyRequestEnds:
         later = match(3 * _CHUNK, b"later")
         job = _CBUnifiedJob(
             matches=[later, overlapping, covered, first],
+            resolved=MagicMock(),
             num_tokens=5 * _CHUNK,
             prefix_chunks=1,
             prefix_handle=MagicMock(),
@@ -448,7 +446,7 @@ class TestLookupOnlyRequestEnds:
         eng = self._engine_with_finished_job(rid, job)
         eng._non_overlapping_after_prefix = BlendModule._non_overlapping_after_prefix
         handle = MagicMock(total_requested_keys=0)
-        eng._sparse_prefetch_submit.return_value = (handle, {}, {})
+        eng._sparse_prefetch_submit.return_value = (handle, {}, {}, None)
         eng._ctx.storage_manager.query_prefetch_status.return_value = None
 
         assert _bind(eng, "cb_unified_lookup")(self._key(rid, 5), 2) is None
