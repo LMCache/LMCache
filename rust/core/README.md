@@ -1,8 +1,8 @@
 # LMCache Rust core
 
-The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity` and
-`ObjectKeyBatch`. The existing Python dataclass and server keep their current
-implementation.
+The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
+`ObjectKeyBatch` and the controller state classes below. The existing Python
+dataclass and server keep their current implementation.
 
 `ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
 cache_salt=None, tags=None)` holds the identities for one object group. It
@@ -12,6 +12,10 @@ fields. Indexing and iteration create identities on demand. Slices share the
 Rust storage and keep it alive independently of the original batch. Native
 consumers can borrow a key for the batch's lifetime without copying its hash
 or rank. Only consumers that retain a key need to convert it to an owned key.
+
+`StoreBudget` and `PrefetchQueue` hold the L2 store and prefetch controller
+state that `--storage-controllers rust-state` selects. Their contracts are in
+`docs/design/v1/distributed/storage_controllers/controller_state.md`.
 
 The Rust batch represents identity fields. Callers still own request metadata
 such as `ObjectKey.extra_attributes`. Equality and hashing apply within

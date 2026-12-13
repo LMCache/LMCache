@@ -65,7 +65,8 @@ leaves nothing behind.
 
 ```python
 PrefetchController(l1_managers, l1_manager_descriptors,
-                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5)
+                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5,
+                   implementation="python")
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
@@ -80,7 +81,8 @@ start() / stop()
 is served from L1 on the calling thread and
 its result is queryable when the call returns. Otherwise it is queued for the
 background loop and admitted in arrival order under the in-flight watermark
-(see [Admission](#admission)).
+(see [Admission](#admission)). `implementation` selects where the queue lives
+(see [Controller state](controller_state.md)).
 
 `PrefetchResult` carries `hit_cells` (one bitmap per key group, in
 `key_groups` order), split into the disjoint `l1_hit_cells` (L1 already held

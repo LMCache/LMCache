@@ -248,6 +248,7 @@ class StorageManager:
                     descriptors,
                     create_store_policy(config.store_policy, self._l1_managers),
                     eviction_config=manager.config.eviction or config.eviction_config,
+                    implementation=config.controller_implementation,
                 )
                 self._store_controllers[manager.l1_manager_id] = controller
                 controller.start()
@@ -263,6 +264,7 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                implementation=config.controller_implementation,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
