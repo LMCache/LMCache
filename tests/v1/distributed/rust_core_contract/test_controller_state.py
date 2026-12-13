@@ -5,6 +5,7 @@
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from typing import cast
+import os
 
 # Third Party
 import pytest
@@ -13,14 +14,22 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.storage_controllers.controller_state import (
+    PrefetchLoop,
     PrefetchQueue,
+    PrefetchStep,
+    PrefetchTransition,
     StoreBudget,
+    StoreLoop,
+    StoreStep,
+    create_prefetch_loop,
     create_prefetch_queue,
     create_store_budget,
+    create_store_loop,
 )
+from lmcache.v1.platform import create_event_notifier
 
 
-@pytest.fixture(params=["python", "rust-state"])
+@pytest.fixture(params=["python", "rust-state", "rust"])
 def implementation(request: pytest.FixtureRequest) -> ControllerImplementation:
     if request.param != "python":
         pytest.importorskip("lmcache.v1.distributed._rust_core")
@@ -35,6 +44,23 @@ def budget(implementation: ControllerImplementation) -> StoreBudget:
 @pytest.fixture
 def queue(implementation: ControllerImplementation) -> PrefetchQueue:
     return create_prefetch_queue(implementation)
+
+
+@pytest.fixture(params=["python", "rust"])
+def loop_implementation(request: pytest.FixtureRequest) -> ControllerImplementation:
+    if request.param == "rust":
+        pytest.importorskip("lmcache.v1.distributed._rust_core")
+    return request.param
+
+
+@pytest.fixture
+def store_loop(loop_implementation: ControllerImplementation) -> StoreLoop:
+    return create_store_loop(loop_implementation)
+
+
+@pytest.fixture
+def prefetch_loop(loop_implementation: ControllerImplementation) -> PrefetchLoop:
+    return create_prefetch_loop(loop_implementation)
 
 
 def _key(chunk: int, salt: str = "") -> ObjectKey:
@@ -160,3 +186,110 @@ def test_queue_new_high_request_overtakes_a_waiting_normal_one(
     queue.submit(1, _spec("high"), True)
     queue.drain_submissions()
     assert queue.peek() == (1, "high")
+
+
+def test_store_loop_runs_every_step_and_completes_only_when_signaled(
+    store_loop: StoreLoop,
+) -> None:
+    with (
+        create_event_notifier() as writes,
+        create_event_notifier() as control,
+        create_event_notifier() as done,
+    ):
+        store_loop.watch_writes(writes.fileno())
+        store_loop.watch_control(control.fileno())
+        store_loop.watch_completions(done.fileno(), 3)
+        every_round = [
+            StoreStep.CONTROL,
+            StoreStep.WRITES,
+            StoreStep.SUBMIT,
+            StoreStep.DETACH,
+            StoreStep.RETRY,
+        ]
+        assert store_loop.poll(0) == (every_round, set(), set())
+
+        writes.notify()
+        done.notify()
+        done.notify()
+        steps, completed, loaded = store_loop.poll(1000)
+        assert steps == every_round[:2] + [StoreStep.COMPLETE] + every_round[2:]
+        assert (completed, loaded) == ({3}, set())
+        assert store_loop.poll(0)[1] == set()
+
+
+def test_prefetch_loop_schedules_by_notifier(prefetch_loop: PrefetchLoop) -> None:
+    with (
+        create_event_notifier() as submissions,
+        create_event_notifier() as control,
+        create_event_notifier() as lookup,
+        create_event_notifier() as load,
+    ):
+        prefetch_loop.watch_submissions(submissions.fileno())
+        prefetch_loop.watch_control(control.fileno())
+        prefetch_loop.watch_lookups(lookup.fileno(), 1)
+        prefetch_loop.watch_loads(load.fileno(), 2)
+        idle = [PrefetchStep.CONTROL, PrefetchStep.ADMIT, PrefetchStep.DETACH]
+        assert prefetch_loop.poll(0) == (idle, set(), set())
+
+        submissions.notify()
+        assert prefetch_loop.poll(1000)[0] == [
+            PrefetchStep.CONTROL,
+            PrefetchStep.SUBMISSIONS,
+            PrefetchStep.ADMIT,
+            PrefetchStep.DETACH,
+        ]
+
+        lookup.notify()
+        load.notify()
+        steps, lookups, loads = prefetch_loop.poll(1000)
+        assert steps == [
+            PrefetchStep.CONTROL,
+            PrefetchStep.ADVANCE,
+            PrefetchStep.ADMIT,
+            PrefetchStep.DETACH,
+        ]
+        assert (lookups, loads) == ({1}, {2})
+
+        prefetch_loop.unwatch(load.fileno())
+        load.notify()
+        assert prefetch_loop.poll(0) == (idle, set(), set())
+        with pytest.raises(KeyError):
+            prefetch_loop.unwatch(load.fileno())
+
+
+@pytest.mark.parametrize(
+    ("in_lookup", "lookups_done", "loads_done", "expected"),
+    [
+        (True, False, False, None),
+        (True, True, False, PrefetchTransition.PLAN),
+        (True, True, True, PrefetchTransition.PLAN),
+        (False, True, False, None),
+        (False, True, True, PrefetchTransition.FINISH),
+    ],
+)
+def test_prefetch_transitions(
+    prefetch_loop: PrefetchLoop,
+    in_lookup: bool,
+    lookups_done: bool,
+    loads_done: bool,
+    expected: PrefetchTransition | None,
+) -> None:
+    assert (
+        prefetch_loop.next_transition(
+            in_lookup=in_lookup, lookups_done=lookups_done, loads_done=loads_done
+        )
+        == expected
+    )
+
+
+def test_loop_consumes_a_pipe_notifier(store_loop: StoreLoop) -> None:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    try:
+        store_loop.watch_completions(read_fd, 0)
+        os.write(write_fd, b"\x01" * 3)
+        assert store_loop.poll(1000)[1] == {0}
+        assert store_loop.poll(0)[1] == set()
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)

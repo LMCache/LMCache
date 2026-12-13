@@ -652,7 +652,7 @@ def test_rows_declare_their_own_reader_count(
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
 
-    @pytest.mark.parametrize("implementation", ["python", "rust-state"])
+    @pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
     def test_prefetch_from_l2(
         self, l2_storage_manager_config, basic_layout, implementation
     ):

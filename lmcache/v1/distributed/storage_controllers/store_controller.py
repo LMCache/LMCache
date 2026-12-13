@@ -12,8 +12,6 @@ The controller runs a background thread with an event-driven loop that:
 # Standard
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
-import enum
-import select
 import threading
 import time
 import weakref
@@ -31,7 +29,9 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.controller_state import (
+    StoreStep,
     create_store_budget,
+    create_store_loop,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
@@ -40,10 +40,7 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
-from lmcache.v1.platform import (
-    consume_fd,
-    create_event_notifier,
-)
+from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 
@@ -79,7 +76,7 @@ class StoreListener(L1ManagerListener):
 
     The callbacks are invoked inside L1Manager's lock, so they must be
     non-blocking. ``on_l1_keys_write_finished`` appends keys to an internal
-    list and signals an eventfd to wake up the controller's select.poll().
+    list and signals an eventfd to wake up the controller loop.
     """
 
     def __init__(self) -> None:
@@ -173,15 +170,6 @@ class StoreListener(L1ManagerListener):
         self._event_fd.close()
 
 
-class StorePhase(enum.Enum):
-    """Phases a store task may be in. Currently there is only an
-    L2_STORE phase; new phases (e.g. verify, ack) would be added here and
-    threaded through ``signaled_adapters`` without changing
-    ``_advance_request``'s signature."""
-
-    L2_STORE = enum.auto()
-
-
 @dataclass
 class InFlightStoreTask:
     """
@@ -217,8 +205,8 @@ class StoreController(StorageControllerInterface):
     1. Registers a StoreListener with L1Manager to receive
        on_keys_write_finished callbacks.
     2. Runs a background thread with an event-driven loop using
-       select.poll() on the listener eventfd and all L2 adapter
-       store eventfds.
+       the listener eventfd and all L2 adapter store eventfds, running the
+       work its store loop scheduler picks each round.
     3. On new keys: consults StorePolicy to decide targets,
        calls reserve_read to get MemoryObjs, and submits store
        tasks to L2 adapters. Keys past the budget wait unlocked.
@@ -299,7 +287,9 @@ class StoreController(StorageControllerInterface):
         self._queued_keys: set[ObjectKey] = set()
         # Bytes that in-flight stores hold read-locked, until each store
         # finishes or its read locks lapse.
+        self._implementation = implementation
         self._budget = create_store_budget(implementation)
+        self._loop = create_store_loop(implementation)
         self._read_ttl_ns = int(l1_manager.config.read_ttl_seconds * 1e9)
 
         StoreController._gauge_target = self
@@ -329,11 +319,6 @@ class StoreController(StorageControllerInterface):
                     for count, attrs in c.get_adapter_state_observations()
                 ],
             )
-
-        # Map store eventfd -> adapter id for quick lookup in poll results
-        self._efd_to_adapter_index: dict[int, int] = {}
-        for adapter_id, adapter in self._l2_adapters.items():
-            self._efd_to_adapter_index[adapter.get_store_event_fd()] = adapter_id
 
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
@@ -370,6 +355,7 @@ class StoreController(StorageControllerInterface):
         return {
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
+            "implementation": self._implementation,
             "pending_keys_count": self._listener.pending_count(),
             "in_flight_task_count": self._status_in_flight_count,
             "queued_keys_count": len(self._queued_keys),
@@ -475,92 +461,61 @@ class StoreController(StorageControllerInterface):
         """
         Main event-driven loop running in a background thread.
 
-        Uses select.poll() to wait on:
-        - The StoreListener's eventfd (new keys from L1 writes).
-        - Each L2 adapter's store eventfd (completed store tasks).
+        Waits on the StoreListener's eventfd (new keys from L1 writes), the
+        adapter control eventfd and each L2 adapter's store eventfd (completed
+        store tasks), then runs the steps the loop scheduler returns.
 
         Exits when the stop flag is set.
         """
-        poller = select.poll()
-
-        listener_efd = self._listener.get_event_fd()
-        poller.register(listener_efd, select.POLLIN)
-        poller.register(self._adapter_ctrl_efd.fileno(), select.POLLIN)
-
-        for efd in self._efd_to_adapter_index:
-            poller.register(efd, select.POLLIN)
+        self._loop.watch_writes(self._listener.get_event_fd())
+        self._loop.watch_control(self._adapter_ctrl_efd.fileno())
+        for adapter_id, adapter in self._l2_adapters.items():
+            self._loop.watch_completions(adapter.get_store_event_fd(), adapter_id)
 
         while not self._stop_flag.is_set():
-            # First, apply runtime add/remove of the L2 adapters.
-            self._apply_pending_adapter_ops(poller)
-
-            ready = poller.poll(STORE_LOOP_POLL_TIMEOUT_MS)
-
-            signaled_adapters: dict[StorePhase, set[int]] = {
-                phase: set() for phase in StorePhase
-            }
-            for fd, events in ready:
-                if not (events & select.POLLIN):
-                    continue
-
-                # Consume the notifier value
+            steps, completed, _ = self._loop.poll(STORE_LOOP_POLL_TIMEOUT_MS)
+            if self._stop_flag.is_set():
+                break
+            for step in steps:
                 try:
-                    consume_fd(fd)
-                except (OSError, BlockingIOError):
-                    pass
-
-                try:
-                    if fd != listener_efd:
-                        adapter_idx = self._efd_to_adapter_index.get(fd)
-                        if adapter_idx is not None:
-                            signaled_adapters[StorePhase.L2_STORE].add(adapter_idx)
+                    if step == StoreStep.CONTROL:
+                        self._apply_pending_adapter_ops()
+                    elif step == StoreStep.WRITES:
+                        # Every round, not only on the listener fd: deletions
+                        # don't signal it.
+                        self._process_l1_changes()
+                    elif step == StoreStep.COMPLETE:
+                        self._complete_stores(completed)
+                    elif step == StoreStep.SUBMIT:
+                        # Every round: lapsed read locks free budget without
+                        # a signal.
+                        self._submit_queued()
+                    elif step == StoreStep.DETACH:
+                        self._finalize_drained_adapters()
+                    elif step == StoreStep.RETRY:
+                        self._retry_deferred_l1_deletions()
                 except Exception:
-                    logger.exception(
-                        "Unexpected error in store loop while processing fd %d",
-                        fd,
-                    )
+                    logger.exception("Unexpected error in store loop step %d", step)
 
-            # Every round, not only on the listener fd: deletions don't
-            # signal it.
+    def _complete_stores(self, adapters: set[int]) -> None:
+        """Collect finished stores of ``adapters`` and advance every
+        in-flight task."""
+        try:
+            self._drain_l2_store_completions(adapters)
+        except Exception:
+            logger.exception("Unexpected error draining L2 store completions")
+        for task_key, task in list(self._in_flight_tasks.items()):
             try:
-                self._process_l1_changes()
+                self._advance_request(task_key, task)
             except Exception:
-                logger.exception("Unexpected error processing L1 key changes")
+                logger.exception(
+                    "Unexpected error advancing in-flight store task "
+                    "(adapter %d, task %d)",
+                    task_key[0],
+                    task_key[1],
+                )
 
-            if any(signaled_adapters.values()):
-                try:
-                    self._drain_l2_store_completions(
-                        signaled_adapters[StorePhase.L2_STORE]
-                    )
-                except Exception:
-                    logger.exception("Unexpected error draining L2 store completions")
-                for task_key, task in list(self._in_flight_tasks.items()):
-                    try:
-                        self._advance_request(task_key, task)
-                    except Exception:
-                        logger.exception(
-                            "Unexpected error advancing in-flight store task "
-                            "(adapter %d, task %d)",
-                            task_key[0],
-                            task_key[1],
-                        )
-
-            # Every round: lapsed read locks free budget without a signal.
-            try:
-                self._submit_queued()
-            except Exception:
-                logger.exception("Unexpected error submitting queued stores")
-
-            # Finalize any draining adapter no longer have any in-flight
-            # tasks.
-            self._finalize_drained_adapters(poller)
-
-            try:
-                self._retry_deferred_l1_deletions()
-            except Exception:
-                logger.exception("Unexpected error retrying deferred L1 deletions")
-
-    def _apply_pending_adapter_ops(self, poller: "select.poll") -> None:
+    def _apply_pending_adapter_ops(self) -> None:
         """Apply queued add/remove ops on the store loop thread."""
         with self._adapter_ops_lock:
             ops = self._pending_adapter_ops
@@ -570,8 +525,7 @@ class StoreController(StorageControllerInterface):
                 self._l2_adapters[op.adapter_id] = op.adapter
                 self._adapter_descriptors[op.adapter_id] = op.descriptor
                 efd = op.adapter.get_store_event_fd()
-                self._efd_to_adapter_index[efd] = op.adapter_id
-                poller.register(efd, select.POLLIN)
+                self._loop.watch_completions(efd, op.adapter_id)
                 logger.info("StoreController attached adapter %d", op.adapter_id)
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
@@ -595,7 +549,7 @@ class StoreController(StorageControllerInterface):
                 return True
         return False
 
-    def _finalize_drained_adapters(self, poller: "select.poll") -> None:
+    def _finalize_drained_adapters(self) -> None:
         """Detach draining adapters that no longer have in-flight tasks."""
         for adapter_id in list(self._draining):
             if self._adapter_in_use(adapter_id):
@@ -603,10 +557,9 @@ class StoreController(StorageControllerInterface):
             adapter = self._l2_adapters.pop(adapter_id)
             self._adapter_descriptors.pop(adapter_id, None)
             efd = adapter.get_store_event_fd()
-            self._efd_to_adapter_index.pop(efd, None)
             try:
-                poller.unregister(efd)
-            except (KeyError, OSError):
+                self._loop.unwatch(efd)
+            except KeyError:
                 pass
             done = self._draining.pop(adapter_id)
             logger.info("StoreController detached adapter %d", adapter_id)

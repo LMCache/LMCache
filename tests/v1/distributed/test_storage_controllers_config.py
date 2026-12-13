@@ -21,7 +21,7 @@ def test_python_is_the_default():
     assert parse_args(_BASE_ARGS).controller_implementation == "python"
 
 
-@pytest.mark.parametrize("value", ["python", "rust-state"])
+@pytest.mark.parametrize("value", ["python", "rust-state", "rust"])
 def test_flag_is_plumbed(value):
     config = parse_args(_BASE_ARGS + ["--storage-controllers", value])
     assert config.controller_implementation == value

@@ -14,7 +14,9 @@ consumers can borrow a key for the batch's lifetime without copying its hash
 or rank. Only consumers that retain a key need to convert it to an owned key.
 
 `StoreBudget` and `PrefetchQueue` hold the L2 store and prefetch controller
-state that `--storage-controllers rust-state` selects. Their contracts are in
+state that `--storage-controllers rust-state` selects. `StoreLoop` and
+`PrefetchLoop` schedule the controller loops under `--storage-controllers
+rust`. Their contracts are in
 `docs/design/v1/distributed/storage_controllers/controller_state.md`.
 
 The Rust batch represents identity fields. Callers still own request metadata
