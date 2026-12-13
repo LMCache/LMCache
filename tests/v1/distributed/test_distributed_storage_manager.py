@@ -652,9 +652,18 @@ def test_rows_declare_their_own_reader_count(
 class TestStorageManagerL2Prefetch:
     """Tests for prefetching from L2 through StorageManager."""
 
-    def test_prefetch_from_l2(self, l2_storage_manager_config, basic_layout):
+    @pytest.mark.parametrize("implementation", ["python", "rust-state"])
+    def test_prefetch_from_l2(
+        self, l2_storage_manager_config, basic_layout, implementation
+    ):
         """Write to L1 → store to L2 → clear L1 → prefetch from L2."""
-        sm = StorageManager(l2_storage_manager_config)
+        if implementation != "python":
+            pytest.importorskip("lmcache.v1.distributed._rust_core")
+        sm = StorageManager(
+            dataclasses.replace(
+                l2_storage_manager_config, controller_implementation=implementation
+            )
+        )
         keys = [make_object_key(i) for i in range(5)]
 
         write_keys_and_wait_for_l2(sm, keys, basic_layout)

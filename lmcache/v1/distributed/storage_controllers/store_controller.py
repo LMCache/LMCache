@@ -10,7 +10,7 @@ The controller runs a background thread with an event-driven loop that:
 """
 
 # Standard
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 import enum
 import select
@@ -21,7 +21,7 @@ import weakref
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_l1_only
-from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.config import ControllerImplementation, EvictionConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -29,6 +29,9 @@ from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.controller_state import (
+    create_store_budget,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
@@ -251,6 +254,7 @@ class StoreController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: StorePolicy,
         eviction_config: EvictionConfig | None = None,
+        implementation: ControllerImplementation = "python",
     ) -> None:
         self._l1_manager = l1_manager
         self._eviction_config = eviction_config
@@ -293,14 +297,10 @@ class StoreController(StorageControllerInterface):
         self._queued: deque[list[ObjectKey]] = deque()
         # The keys in ``_queued``, so deletions needn't scan the queue.
         self._queued_keys: set[ObjectKey] = set()
-        # Read-locked keys still counted against the budget -> (stores holding
-        # it, physical L1 size). A key stored to several adapters counts once.
-        self._locked_objects: dict[ObjectKey, tuple[int, int]] = {}
-        self._in_flight_bytes: int = 0
-        self._read_ttl_seconds = l1_manager.config.read_ttl_seconds
-        # In-flight tasks still counted against the budget -> when their read
-        # locks lapse. Deadlines ascend in insertion order.
-        self._budget_deadlines: OrderedDict[tuple[int, L2TaskId], float] = OrderedDict()
+        # Bytes that in-flight stores hold read-locked, until each store
+        # finishes or its read locks lapse.
+        self._budget = create_store_budget(implementation)
+        self._read_ttl_ns = int(l1_manager.config.read_ttl_seconds * 1e9)
 
         StoreController._gauge_target = self
         StoreController._gauge_targets[l1_manager.config.tag] = self
@@ -664,40 +664,22 @@ class StoreController(StorageControllerInterface):
     def _submit_queued(self) -> None:
         """Submit queued groups, oldest first, while under the budget. Keys
         deleted since the last round are skipped by ``reserve_read``."""
-        self._release_lapsed_budget()
+        self._budget.expire(time.monotonic_ns())
         while self._queued and not self._over_budget():
             group = self._queued.popleft()
             self._queued_keys.difference_update(group)
             self._submit_store_for_single_shape(group)
 
-    def _release_lapsed_budget(self) -> None:
-        """Stop counting stores whose read locks have lapsed."""
-        now = time.monotonic()
-        while self._budget_deadlines:
-            task_key, deadline = next(iter(self._budget_deadlines.items()))
-            if deadline > now:
-                break
-            del self._budget_deadlines[task_key]
-            self._release_budget(self._in_flight_tasks[task_key])
-
-    def _release_budget(self, task: InFlightStoreTask) -> None:
-        """Stop counting ``task``'s read-locked objects against the budget."""
-        for key in task.read_locked_keys:
-            holders, size = self._locked_objects.pop(key)
-            if holders > 1:
-                self._locked_objects[key] = (holders - 1, size)
-            else:
-                self._in_flight_bytes -= size
-
     def _over_budget(self) -> bool:
         """Whether in-flight stores already read-lock the whole budget."""
         cfg = self._eviction_config
-        if cfg is None or cfg.eviction_policy == "noop" or self._in_flight_bytes == 0:
+        in_flight_bytes = self._budget.bytes()
+        if cfg is None or cfg.eviction_policy == "noop" or in_flight_bytes == 0:
             # Nothing in flight: let one group go even if it alone is larger.
             return False
         _, total_bytes = self._l1_manager.get_memory_usage()
         budget = total_bytes * cfg.trigger_watermark * (1 - cfg.eviction_ratio)
-        return self._in_flight_bytes >= budget
+        return in_flight_bytes >= budget
 
     def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
         """Submit ``keys`` (all same shape) to their target adapters."""
@@ -798,16 +780,13 @@ class StoreController(StorageControllerInterface):
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
             )
-            self._budget_deadlines[(adapter_index, task_id)] = (
-                time.monotonic() + self._read_ttl_seconds
+            self._budget.record(
+                (adapter_index, task_id),
+                time.monotonic_ns() + self._read_ttl_ns,
+                successful_keys,
+                [obj.get_physical_size() for obj in successful_objs],
             )
             self._status_in_flight_count += 1
-            for key, obj in zip(successful_keys, successful_objs, strict=True):
-                holders, size = self._locked_objects.get(key, (0, 0))
-                if holders == 0:
-                    size = obj.get_physical_size()
-                    self._in_flight_bytes += size
-                self._locked_objects[key] = (holders + 1, size)
 
             # All objects for a single store task share one layout (L1
             # allocates uniform MemoryObjs per chunk), so total bytes is
@@ -878,8 +857,7 @@ class StoreController(StorageControllerInterface):
         success = task.l2_store_result
 
         l1_mgr.finish_read(task.read_locked_keys)
-        if self._budget_deadlines.pop(task_key, None) is not None:
-            self._release_budget(task)
+        self._budget.finish(task_key)
         del self._in_flight_tasks[task_key]
         self._status_in_flight_count -= 1
 
@@ -965,8 +943,6 @@ class StoreController(StorageControllerInterface):
             l1_mgr.finish_read(task.read_locked_keys)
         self._in_flight_tasks.clear()
         self._status_in_flight_count = 0
-        self._locked_objects.clear()
-        self._in_flight_bytes = 0
-        self._budget_deadlines.clear()
+        self._budget.clear()
         self._queued.clear()
         self._queued_keys.clear()

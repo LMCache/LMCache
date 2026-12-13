@@ -16,7 +16,7 @@ releasing a request at any point is a walk over its maps.
 """
 
 # Standard
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -42,6 +42,7 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -49,6 +50,9 @@ from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.controller_state import (
+    create_prefetch_queue,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     PrefetchPolicy,
@@ -621,6 +625,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        implementation: ControllerImplementation = "python",
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -656,16 +661,9 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
-        self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
-        # HIGH-priority requests: none of the NORMAL ones starts while one waits.
-        self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
-            deque()
-        )
-
-        # Thread-safe submission queue (external -> background)
-        self._submission_lock = threading.Lock()
-        self._submission_queue: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
-        self._next_request_id: PrefetchRequestId = 0
+        # Request ids, submissions, and the waiting requests: HIGH-priority
+        # ones first, and none of the NORMAL ones starts while one waits.
+        self._queue = create_prefetch_queue(implementation)
         self._submission_efd = create_event_notifier()
 
         # Thread-safe prefetch results (background -> external).  The condition
@@ -761,9 +759,7 @@ class PrefetchController(StorageControllerInterface):
             request is served from L1 on the calling thread and its result
             is queryable via query_prefetch_result once this returns.
         """
-        with self._submission_lock:
-            request_id = self._next_request_id
-            self._next_request_id += 1
+        request_id = self._queue.next_id()
         with self._prefetch_results_lock:
             self._requests_awaiting_result.add(request_id)
 
@@ -775,9 +771,8 @@ class PrefetchController(StorageControllerInterface):
             self._finish_request(request)
             return request_id
 
-        with self._submission_lock:
-            self._submission_queue.append((request_id, spec))
-            self._submission_efd.notify()
+        self._queue.submit(request_id, spec, spec.priority == PrefetchPriority.HIGH)
+        self._submission_efd.notify()
         return request_id
 
     def query_prefetch_result(
@@ -849,8 +844,9 @@ class PrefetchController(StorageControllerInterface):
     def report_status(self) -> dict:
         """Return a status dict for the prefetch controller."""
         is_healthy = self._thread.is_alive()
-        with self._submission_lock:
-            submission_queue_size = len(self._submission_queue)
+        submission_queue_size, pending_queue_size, high_priority_queue_size = (
+            self._queue.sizes()
+        )
         with self._prefetch_results_lock:
             completed_results_count = len(self._completed_results)
         # Snapshot the loop-owned table; reading a copy is safe from here.
@@ -863,8 +859,8 @@ class PrefetchController(StorageControllerInterface):
             "thread_alive": is_healthy,
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
-            "pending_queue_size": len(self._pending_queue),
-            "high_priority_queue_size": len(self._high_priority_queue),
+            "pending_queue_size": pending_queue_size,
+            "high_priority_queue_size": high_priority_queue_size,
             "in_flight_request_count": len(in_flight),
             "lookup_phase_count": lookup_phase_count,
             "load_phase_count": len(in_flight) - lookup_phase_count,
@@ -943,7 +939,8 @@ class PrefetchController(StorageControllerInterface):
     def _wake_pending_admission(self) -> None:
         # A blocked head stays in the queue until admitted. New requests wake
         # the loop themselves, so a release with empty queues needs no syscall.
-        if self._high_priority_queue or self._pending_queue:
+        _, pending, high_priority = self._queue.sizes()
+        if pending or high_priority:
             self._submission_efd.notify()
 
     def start(self) -> None:
@@ -1071,7 +1068,7 @@ class PrefetchController(StorageControllerInterface):
 
                 try:
                     if fd == submission_fd:
-                        self._drain_submission_queue()
+                        self._queue.drain_submissions()
                     elif fd in self._lookup_efd_to_adapter:
                         signaled_adapters[PrefetchPhase.LOOKUP].add(
                             self._lookup_efd_to_adapter[fd]
@@ -1211,26 +1208,13 @@ class PrefetchController(StorageControllerInterface):
     # Submission phase
     # =========================================================================
 
-    def _drain_submission_queue(self) -> None:
-        """Move items from the thread-safe submission queue to the pending
-        and high-priority queues."""
-        with self._submission_lock:
-            items = self._submission_queue
-            self._submission_queue = []
-        for item in items:
-            if item[1].priority == PrefetchPriority.HIGH:
-                self._high_priority_queue.append(item)
-            else:
-                self._pending_queue.append(item)
-
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
         waits. Account for outstanding lookups once per non-empty pass.
         """
-        queue = self._high_priority_queue or self._pending_queue
-        if not queue:
+        if self._queue.peek() is None:
             return
 
         # Only the loop thread advances existing requests, between passes.
@@ -1239,8 +1223,11 @@ class PrefetchController(StorageControllerInterface):
             for request in self._in_flight_requests.values()
             if request.phase == PrefetchPhase.LOOKUP
         )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
-            request_id, spec = queue.popleft()
+        while (head := self._queue.peek()) is not None:
+            request_id, spec = head
+            if not self._can_admit_new_prefetch(spec, lookup_bytes):
+                return
+            self._queue.pop()
             try:
                 self._start_lookup_phase(request_id, spec)
             except Exception:
@@ -1249,9 +1236,6 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-            queue = self._high_priority_queue or self._pending_queue
-            if not queue:
-                return
             request = self._in_flight_requests.get(request_id)
             if request is not None and request.phase == PrefetchPhase.LOOKUP:
                 lookup_bytes += request.get_max_load_bytes()
