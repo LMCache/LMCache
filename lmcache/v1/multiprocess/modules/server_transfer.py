@@ -17,6 +17,7 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
 )
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import (
     EngineDrivenContextMetadata,
     ShmSlotDescriptor,
@@ -103,7 +104,8 @@ class TransferStrategy(abc.ABC):
         key: IPCCacheServerKey,
         instance_id: int,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         skipped_chunks: "Sequence[Sequence[int]]" = (),
     ) -> PrepareStoreResponse:
@@ -113,7 +115,8 @@ class TransferStrategy(abc.ABC):
             key: Cache key identifying the requested token range.
             instance_id: Worker instance identifier.
             context: Non-GPU transfer metadata for the instance.
-            resolve_obj_keys: Callable that resolves object keys from ``key``.
+            resolve_obj_keys: Callable that resolves object keys using the hasher.
+            token_hasher: The hasher registered for the key's model and world size.
             group_keys: Group-major object keys for grouped-protocol workers,
                 including a single compressed group; ``None`` for legacy workers.
             skipped_chunks: Per group, chunk positions the worker will not
@@ -130,7 +133,8 @@ class TransferStrategy(abc.ABC):
         instance_id: int,
         cpu_data: bytes,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         chunk_range: "tuple[int, int] | None" = None,
     ) -> bool:
@@ -141,7 +145,8 @@ class TransferStrategy(abc.ABC):
             instance_id: Worker instance identifier.
             cpu_data: Serialized payload from the worker.
             context: Non-GPU transfer metadata for the instance.
-            resolve_obj_keys: Callable that resolves object keys from ``key``.
+            resolve_obj_keys: Callable that resolves object keys using the hasher.
+            token_hasher: The hasher registered for the key's model and world size.
             group_keys: Group-major object keys for grouped-protocol workers,
                 including a single compressed group; ``None`` for legacy workers.
             chunk_range: ``[start, end)`` chunk positions this inline page
@@ -156,7 +161,8 @@ class TransferStrategy(abc.ABC):
         self,
         key: IPCCacheServerKey,
         instance_id: int,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
     ) -> PrepareRetrieveResponse:
@@ -165,7 +171,8 @@ class TransferStrategy(abc.ABC):
         Args:
             key: Cache key identifying the requested token range.
             instance_id: Worker instance identifier.
-            resolve_obj_keys: Callable that resolves object keys from ``key``.
+            resolve_obj_keys: Callable that resolves object keys using the hasher.
+            token_hasher: The hasher registered for the key's model and world size.
             group_keys: Group-major object keys for grouped-protocol workers,
                 already narrowed to each group's in-window suffix; ``None``
                 for legacy workers.
@@ -223,7 +230,8 @@ class InlineTransferStrategy(TransferStrategy):
         key: IPCCacheServerKey,
         instance_id: int,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         skipped_chunks: "Sequence[Sequence[int]]" = (),
     ) -> PrepareStoreResponse:
@@ -326,7 +334,8 @@ class InlineTransferStrategy(TransferStrategy):
         instance_id: int,
         cpu_data: bytes,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         chunk_range: "tuple[int, int] | None" = None,
     ) -> bool:
@@ -385,7 +394,7 @@ class InlineTransferStrategy(TransferStrategy):
                 )
             return ok
 
-        obj_keys = resolve_obj_keys(key)
+        obj_keys = resolve_obj_keys(key, token_hasher)
         if chunk_range is not None:
             obj_keys = obj_keys[chunk_range[0] : chunk_range[1]]
         chunks = decode_tensors(
@@ -400,7 +409,8 @@ class InlineTransferStrategy(TransferStrategy):
         self,
         key: IPCCacheServerKey,
         instance_id: int,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
     ) -> PrepareRetrieveResponse:
@@ -413,7 +423,7 @@ class InlineTransferStrategy(TransferStrategy):
         """
         grouped = group_keys is not None
         if group_keys is None:
-            group_keys = [resolve_obj_keys(key)]
+            group_keys = [resolve_obj_keys(key, token_hasher)]
         owners = (
             self._read_owner_resolver(key.request_id)
             if self._read_owner_resolver is not None
@@ -529,7 +539,8 @@ class ShmTransferStrategy(TransferStrategy):
         key: IPCCacheServerKey,
         instance_id: int,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         skipped_chunks: "Sequence[Sequence[int]]" = (),
     ) -> PrepareStoreResponse:
@@ -549,7 +560,7 @@ class ShmTransferStrategy(TransferStrategy):
         grouped = group_keys is not None
         if group_keys is None:
             group_layouts = [context.layout_desc]
-            group_keys = [resolve_obj_keys(key)]
+            group_keys = [resolve_obj_keys(key, token_hasher)]
         else:
             assert context.group_layouts is not None
             group_layouts = context.group_layouts
@@ -619,7 +630,8 @@ class ShmTransferStrategy(TransferStrategy):
         instance_id: int,
         cpu_data: bytes,
         context: EngineDrivenContextMetadata,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         chunk_range: "tuple[int, int] | None" = None,
     ) -> bool:
@@ -635,6 +647,7 @@ class ShmTransferStrategy(TransferStrategy):
                 cpu_data=cpu_data,
                 context=context,
                 resolve_obj_keys=resolve_obj_keys,
+                token_hasher=token_hasher,
                 group_keys=group_keys,
                 chunk_range=chunk_range,
             )
@@ -651,7 +664,8 @@ class ShmTransferStrategy(TransferStrategy):
         self,
         key: IPCCacheServerKey,
         instance_id: int,
-        resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]],
+        token_hasher: TokenHasher,
         group_keys: "list[list[ObjectKey]] | None" = None,
         group_first_chunk: "Sequence[int]" = (),
     ) -> PrepareRetrieveResponse:
@@ -669,7 +683,7 @@ class ShmTransferStrategy(TransferStrategy):
         """
         grouped = group_keys is not None
         if group_keys is None:
-            group_keys = [resolve_obj_keys(key)]
+            group_keys = [resolve_obj_keys(key, token_hasher)]
 
         all_prefetched: list[ObjectKey] = []
         slots: list[dict[str, Any]] = []

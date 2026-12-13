@@ -18,9 +18,11 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+    ContextEntry,
     LMCacheDrivenTransferModule,
     all_null_chunk_masks,
 )
@@ -157,11 +159,12 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.max_batch_size = 8
 
     event_backend = MagicMock()
-    entry = SimpleNamespace(
+    entry = ContextEntry(
         cache_context=cache_context,
         model_name="m",
+        world_size=1,
         event_backend=event_backend,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
     )
     module.get_and_touch_context_entry = MagicMock(return_value=entry)
 
@@ -224,7 +227,7 @@ def _make_checkpoint_module(
     # Keep recording the copies made through the replacement context.
     context.transfer_object_group = entry.cache_context.transfer_object_group
     entry.cache_context = context
-    entry.chunk_size = 2
+    entry.token_hasher = TokenHasher(2)
     module.context.default_chunk_size = 1
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1

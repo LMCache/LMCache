@@ -115,7 +115,7 @@ Server:
 
 | Interface | Change |
 |---|---|
-| `MPCacheServerContext` | New `resolve_unfull_chunk_obj_keys(key, object_group_ids)`: the tail's object key per group, with `extra_attributes[L1_ONLY_ATTRIBUTE]` (`"_lmcache_internal.l1_only"`) set to `True`, so the store controller never sends it to L2. The mark is not part of the key's identity. `resolve_obj_keys` is unchanged (it floors `end`). |
+| `MPCacheServerContext` | `resolve_unfull_chunk_obj_keys(key, object_group_ids, token_hasher)` uses the registered hasher to resolve the tail's object key per group and tag it with the effective chunk size. The `L1_ONLY_ATTRIBUTE` (`"_lmcache_internal.l1_only"`) mark is transfer metadata that keeps the tail out of L2. `resolve_obj_keys` floors `end` to a full chunk boundary. |
 | `Session` | New `get_unfull_chunk_hash(boundary)`. No tail lookup state: the tail's L1 owners join the chunks' owners through the existing `record_prefetch_result`. |
 | `LookupModule.query_prefetch_status` / `wait_prefetch_status` / `free_lookup_locks` | Token reply and tail release as above. |
 | `LayoutDescRegistry.register` | New argument `group_unfull_chunk_layout_descs`. New `find_group_unfull_chunk_layout_descs()`, which falls back to the full-chunk layouts. |

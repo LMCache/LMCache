@@ -358,7 +358,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
@@ -394,7 +394,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)

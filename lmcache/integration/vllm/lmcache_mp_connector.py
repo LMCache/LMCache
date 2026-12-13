@@ -978,6 +978,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
+            # The ordering event recorded when the current step's metadata was
+            # bound, until the step's load takes it (bind_connector_metadata).
+            self._bound_load_event: Any = None
             if self.transfer_intermediate_tensors:
                 # First Party
                 from lmcache.integration.vllm.experimental import (
@@ -1108,6 +1111,39 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         assert self._connector_metadata is not None
         return self._connector_metadata
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        """Bind the step's metadata and record the step's load event.
+
+        Customize this function to record the event before LLM forward so
+        that the load can happen before that.
+
+        Args:
+            connector_metadata: The step's metadata from the scheduler.
+        """
+        super().bind_connector_metadata(connector_metadata)
+        self._bound_load_event = None
+        # Only a worker has an adapter; the scheduler side never loads.
+        worker_adapter = getattr(self, "worker_adapter", None)
+        if worker_adapter is None or not isinstance(
+            connector_metadata, LMCacheMPConnectorMetadata
+        ):
+            return
+        if not any(
+            meta.direction == "RETRIEVE" for meta in connector_metadata.requests
+        ):
+            return
+        try:
+            self._bound_load_event = worker_adapter.create_recorded_event()
+        except RuntimeError:
+            # Not registered: start_load_kv creates the event, and raises
+            # there as it did before this event existed.
+            self._bound_load_event = None
+
+    def clear_connector_metadata(self) -> None:
+        """Clear the step's metadata and drop a load event no load took."""
+        super().clear_connector_metadata()
+        self._bound_load_event = None
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Defer registration until readiness, or register immediately on old vLLM.
 
@@ -1171,8 +1207,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """
         Start loading the KV cache from the connector to vLLM's paged
-        KV buffer. This is called from the forward context before the
-        forward pass to enable async loading during model execution.
+        KV buffer. vLLM calls this right after it binds the step's metadata
+        (synchronous loads) or after it has launched the step's forward pass
+        (asynchronous loads).
 
         Args:
             forward_context (ForwardContext): the forward context.
@@ -1203,7 +1240,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if len(request_ids) == 0:
             return
 
-        event = self.worker_adapter.create_recorded_event()
+        event = getattr(self, "_bound_load_event", None)
+        self._bound_load_event = None
+        if event is None:
+            event = self.worker_adapter.create_recorded_event()
 
         self.worker_adapter.batched_submit_retrieve_requests(
             request_ids,

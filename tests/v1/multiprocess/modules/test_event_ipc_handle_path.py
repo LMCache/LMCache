@@ -14,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
 
@@ -265,7 +266,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             publish_on_stream=lambda stream, event: None,
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids: [[]],
+        resolve_obj_keys=lambda key, group_ids, token_hasher: [[]],
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
         cast(Any, server_context)
@@ -292,7 +293,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         cache_context=cast(Any, cache_context),
         model_name="model",
         world_size=1,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
         event_backend=cast(Any, backend),
     )
     monkeypatch.setattr(
