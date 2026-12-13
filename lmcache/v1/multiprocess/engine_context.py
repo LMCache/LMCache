@@ -626,16 +626,17 @@ class MPCacheServerContext:
             key.model_name, key.world_size
         )
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
-        session.update_from_key(key)
-        if session.lookup_ipc_key is None:
-            session.lookup_ipc_key = key.no_worker_id_version()
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
         full_chunk_end = key.end - key.end % chunk_size
+        # One lock hold: the hashes are of this key's tokens, even when another
+        # message of the request replaces the session's tokens meanwhile.
         chunk_hashes = [
             TokenHasher.hash_to_bytes(h)
-            for h in session.get_hashes(key.start, full_chunk_end)
+            for h in session.update_and_get_hashes(key, key.start, full_chunk_end)
         ]
+        if session.lookup_ipc_key is None:
+            session.lookup_ipc_key = key.no_worker_id_version()
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
         shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(

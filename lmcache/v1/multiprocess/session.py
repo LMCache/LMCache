@@ -60,20 +60,48 @@ class Session:
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
 
+        Cached chunk hashes are kept only for the leading full chunks the new
+        tokens share with the old ones (see :meth:`_replace_tokens`).
+
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
         """
         with self._lock:
-            self.tokens = packed_token_ids
+            self._replace_tokens(packed_token_ids)
+
+    def _replace_tokens(self, packed_token_ids: bytes) -> None:
+        """Replace the tokens; the caller holds ``_lock``.
+
+        A streaming session can truncate its sequence for a new turn and then
+        diverge, so a chunk hashed from the old tokens may now hold others.
+        Its hash and every later one are dropped and computed again from the
+        new tokens. Chunks named by client-computed hashes are kept: tokens do
+        not define them.
+        """
+        old, self.tokens = self.tokens, packed_token_ids
+        stride = self.hasher.chunk_size * TOKEN_STRIDE
+        num_hashed = self.num_chunks_processed
+        kept = min(self.client_hashed_tokens // self.hasher.chunk_size, num_hashed)
+        end = num_hashed * stride
+        if packed_token_ids[kept * stride : end] == old[kept * stride : end]:
+            return
+        while (
+            kept < num_hashed
+            and packed_token_ids[kept * stride : (kept + 1) * stride]
+            == old[kept * stride : (kept + 1) * stride]
+        ):
+            kept += 1
+        del self.chunk_hashes[kept:]
+        self.num_chunks_processed = kept
+        self.last_prefix_hash = self.chunk_hashes[-1] if kept else None
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:
         """Take the request's prompt from ``key``: its tokens or its hashes.
 
         For a key carrying client-computed chunk hashes of ``[0, key.end)``,
         the hashes of chunks not hashed yet are appended, as hashing the
-        tokens would have; chunks already hashed keep their hashes, matching
-        the token path, where :meth:`set_tokens` never rehashes them.
+        tokens would have; chunks already hashed keep their hashes.
 
         Args:
             key: Key carrying ``token_bytes`` or ``chunk_hashes``.
@@ -82,18 +110,44 @@ class Session:
             ValueError: If the key's hashes cannot be used (see
                 :meth:`TokenHasher.client_chunk_hashes`).
         """
-        if not key.chunk_hashes:
-            self.set_tokens(key.token_bytes)
-            return
-        hashes = self.hasher.client_chunk_hashes(key)
+        client_hashes = self._client_hashes(key)
         with self._lock:
-            if len(hashes) > self.num_chunks_processed:
-                self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
-                self.num_chunks_processed = len(hashes)
-                self.last_prefix_hash = hashes[-1]
-            self.client_hashed_tokens = max(
-                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
-            )
+            self._take_prompt(key, client_hashes)
+
+    def update_and_get_hashes(
+        self, key: IPCCacheServerKey, start: int, end: int
+    ) -> list:
+        """:meth:`update_from_key`, then :meth:`get_hashes` of ``[start, end)``,
+        under one lock hold.
+
+        A request's lookups, stores and retrieves reach the session from
+        several threads; a message handled between two holds would replace
+        the tokens the hashes are computed from.
+
+        Raises:
+            ValueError: As :meth:`update_from_key` and :meth:`get_hashes`.
+        """
+        client_hashes = self._client_hashes(key)
+        with self._lock:
+            self._take_prompt(key, client_hashes)
+            return self._get_hashes(start, end)
+
+    def _client_hashes(self, key: IPCCacheServerKey) -> list | None:
+        """Validated client-computed hashes of ``key``, or None for a token key."""
+        return self.hasher.client_chunk_hashes(key) if key.chunk_hashes else None
+
+    def _take_prompt(self, key: IPCCacheServerKey, client_hashes: list | None) -> None:
+        """Body of :meth:`update_from_key`; the caller holds ``_lock``."""
+        if client_hashes is None:
+            self._replace_tokens(key.token_bytes)
+            return
+        if len(client_hashes) > self.num_chunks_processed:
+            self.chunk_hashes.extend(client_hashes[self.num_chunks_processed :])
+            self.num_chunks_processed = len(client_hashes)
+            self.last_prefix_hash = client_hashes[-1]
+        self.client_hashed_tokens = max(
+            self.client_hashed_tokens, len(client_hashes) * self.hasher.chunk_size
+        )
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -125,31 +179,32 @@ class Session:
             ValueError: If an explicit ``end`` exceeds the current tokens
                 (hashing past them yields valid-looking garbage).
         """
+        with self._lock:
+            return self._get_hashes(start, end)
+
+    def _get_hashes(self, start: int, end: int | None) -> list:
+        """Body of :meth:`get_hashes`; the caller holds ``_lock``."""
         chunk_size = self.hasher.chunk_size
         assert start % chunk_size == 0, (
             f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
         )
         start_chunk = start // chunk_size
-
-        with self._lock:
-            held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
-            if end is not None and end > held:
-                raise ValueError(
-                    f"get_hashes end ({end}) exceeds the session's "
-                    f"{held} token(s); the session may have "
-                    "been recreated after request cleanup"
-                )
-            if end is None:
-                # No explicit end: use the last full-chunk boundary.
-                # Lock must be held here because `self.tokens` may be
-                # concurrently replaced by `set_tokens` from another thread.
-                end = held - (held % chunk_size)
-            assert end % chunk_size == 0, (
-                f"end ({end}) must be a multiple of chunk_size ({chunk_size})"
+        held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
+        if end is not None and end > held:
+            raise ValueError(
+                f"get_hashes end ({end}) exceeds the session's "
+                f"{held} token(s); the session may have "
+                "been recreated after request cleanup"
             )
-            end_chunk = end // chunk_size
-            self._compute_hash(end_chunk)
-            return self.chunk_hashes[start_chunk:end_chunk]
+        if end is None:
+            # No explicit end: use the last full-chunk boundary.
+            end = held - (held % chunk_size)
+        assert end % chunk_size == 0, (
+            f"end ({end}) must be a multiple of chunk_size ({chunk_size})"
+        )
+        end_chunk = end // chunk_size
+        self._compute_hash(end_chunk)
+        return self.chunk_hashes[start_chunk:end_chunk]
 
     def get_unfull_chunk_hash(self, boundary: int) -> Any:
         """Return the hash of the unfull chunk with boundary ``boundary``.

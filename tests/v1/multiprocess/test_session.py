@@ -2,6 +2,9 @@
 """Tests for Session and SessionManager."""
 
 # Standard
+from collections.abc import Callable
+from typing import cast
+from unittest.mock import MagicMock
 import threading
 import time
 
@@ -13,6 +16,8 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC
+from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.session import Session, SessionManager
 
 
@@ -99,6 +104,99 @@ class TestSession:
         store_hashes = session.get_hashes(4, 12)
         assert store_hashes == all_hashes[1:]
         assert session.num_chunks_processed == 3  # no extra computation
+
+    @pytest.mark.parametrize(
+        "turns",
+        [
+            pytest.param([range(12), [0, 1, 2, 3] + [9] * 6], id="diverged"),
+            pytest.param(
+                [range(12), range(6), [0, 1, 2, 3] + [9] * 10], id="truncated"
+            ),
+        ],
+    )
+    def test_replaced_tokens_drop_stale_hashes(
+        self, session: Session, hasher: TokenHasher, turns: list
+    ) -> None:
+        """A streaming session that truncates and diverges hashes its latest
+        tokens as a new session would; only the shared first chunk is kept."""
+        for tokens in turns:
+            session.set_tokens(pack_token_ids(tokens))
+            session.get_hashes(0)
+        fresh = Session(request_id="fresh", hasher=hasher)
+        fresh.set_tokens(pack_token_ids(turns[-1]))
+        end = len(turns[-1])
+
+        assert session.get_hashes(0) == fresh.get_hashes(0)
+        assert session.get_unfull_chunk_hash(end) == fresh.get_unfull_chunk_hash(end)
+
+    def test_extended_tokens_keep_hashed_chunks(self, session: Session) -> None:
+        session.set_tokens(pack_token_ids(range(8)))
+        hashes = session.get_hashes(0)
+        session.set_tokens(pack_token_ids(range(12)))
+
+        assert session.num_chunks_processed == 2
+        assert session.get_hashes(0, 8) == hashes
+
+    def test_replaced_tokens_keep_client_hashes(self, hasher: TokenHasher) -> None:
+        """Client-computed hashes name their chunks without tokens, so tokens
+        covering only part of them do not drop them."""
+        hashes = hasher.compute_chunk_hashes(list(range(8)))
+        session = Session(request_id="r", hasher=hasher)
+        session.update_from_key(
+            IPCCacheServerKey.from_chunk_hashes(
+                model_name="m",
+                world_size=1,
+                worker_id=0,
+                chunk_hashes=hashes,
+                start=0,
+                end=8,
+                request_id="r",
+            )
+        )
+        session.set_tokens(pack_token_ids(range(4)))
+
+        assert session.get_hashes(0, 8) == hashes
+
+
+class _HandOffLock:
+    """Session lock that runs ``between``, another message of the request,
+    right after its first release."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.between: Callable[[], None] | None = None
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._lock.release()
+        between, self.between = self.between, None
+        if between is not None:
+            between()
+
+
+def test_resolve_obj_keys_hashes_the_key_tokens_in_one_lock_hold(
+    hasher: TokenHasher,
+) -> None:
+    """A message of the same request may replace the session's tokens between
+    two lock holds; a store's or retrieve's keys stay those of its own key."""
+    ctx = MagicMock()
+    ctx.layout_desc_registry.get_chunk_size.return_value = hasher.chunk_size
+    ctx.layout_desc_registry.get_token_hasher.return_value = hasher
+    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
+        DEFAULT_SHARD_REPLICATION_DESC
+    )
+    key = IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(8)), 0, 8, "r")
+    ctx.session_manager.get_or_create.return_value = Session("r", hasher)
+    expected = MPCacheServerContext.resolve_obj_keys(ctx, key, [0])
+
+    lock = _HandOffLock()
+    session = Session("r", hasher, _lock=cast(threading.Lock, lock))
+    lock.between = lambda: session.set_tokens(pack_token_ids([9] * 8))
+    ctx.session_manager.get_or_create.return_value = session
+
+    assert MPCacheServerContext.resolve_obj_keys(ctx, key, [0]) == expected
 
 
 class TestSessionManager:
