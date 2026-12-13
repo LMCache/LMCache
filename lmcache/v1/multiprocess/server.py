@@ -20,6 +20,7 @@ from lmcache.usage_telemetry.l1_usage import InitializeL1Usage
 from lmcache.usage_telemetry.l2_usage import InitializeL2ConnectorUsage
 from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
+from lmcache.v1.common.custom_types import ENGINE_LAYOUT_ROUTING
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
@@ -258,6 +259,8 @@ def _build_server_components(
         coordinator_config,
         module_configs=module_configs,
     )
+    if mp_config.engine_type != "blend":
+        build_ctx.add_experimental(ENGINE_LAYOUT_ROUTING)
     known_modules = set(module_classes)
 
     for module_cls in order_modules(

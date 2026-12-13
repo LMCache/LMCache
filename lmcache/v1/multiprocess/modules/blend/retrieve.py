@@ -30,7 +30,6 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess import engine_context
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
@@ -776,23 +775,16 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
-        # Resolve the live layout before taking ownership of the reservation.
-        # On failure, session cleanup still owns the lookup's locks.
-        all_obj_keys = _cb_chunk_major_object_keys(
-            key,
-            [r.hash for r in cb_match_result],
-            read_groups.blend_gids,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                *engine_context.layout_registry_key(key)
-            ),
-        )
-
+        # L2 opt: take the lookup's obj_keys stash (once; later calls
+        # re-resolve). ``get``, not ``get_or_create``: a retrieve after
+        # session end must not recreate ownership state.
         session = self._ctx.session_manager.get(key.request_id)
         _stash = (
             session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
             if session is not None
             else None
         )
+        cached = _stash["per_hash"] if _stash else None
         l1_owners = (
             _stash.get("l1_owners")
             if _stash
@@ -800,11 +792,21 @@ class RetrieveMixin:
             if session
             else None
         )
+        # One key per (hash, read group), chunk-major; the stash holds every
+        # rank's keys only so the unretrieved ones can be released below.
+        all_obj_keys = _cb_chunk_major_object_keys(
+            key,
+            [r.hash for r in cb_match_result],
+            read_groups.blend_gids,
+            self._ctx.layout_desc_registry.find_shard_replication_desc(
+                key.model_name, key.world_size
+            ),
+        )
+
         # The connector may have dropped matches after the lookup read-locked
         # the full found set; release those orphan locks now (disjoint from
         # all_obj_keys, which retrieve still consumes).
-        if _stash is not None:
-            cached = _stash["per_hash"]
+        if cached is not None:
             retrieved_hashes = {r.hash for r in cb_match_result}
             orphan_keys = [
                 k for h, ks in cached.items() if h not in retrieved_hashes for k in ks
@@ -812,13 +814,7 @@ class RetrieveMixin:
             if orphan_keys:
                 # Nothing will read these keys: release every lock the lookup
                 # took.
-                finish_lookup_read(
-                    self._ctx,
-                    _stash["key"],
-                    orphan_keys,
-                    l1_owners,
-                    _stash.get("shards"),
-                )
+                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners)
                 logger.debug(
                     "CB released %d prefetched-but-unretrieved keys (req=%s)",
                     len(orphan_keys),

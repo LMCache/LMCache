@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -37,6 +37,7 @@ from lmcache.v1.client.worker_transfer import (
     create_transfer_context,
 )
 from lmcache.v1.common.custom_types import (
+    ENGINE_LAYOUT_ROUTING,
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
@@ -355,12 +356,8 @@ def get_experimental(
     future = req_client.get_experimental()
     try:
         return set(future.result(timeout=timeout))
-    except TimeoutError:
-        logger.warning(
-            "LMCache server did not answer GET_EXPERIMENTAL within %ss; "
-            "treating it as advertising no experimental capabilities.",
-            timeout,
-        )
+    except REQUEST_FAILURES as exc:
+        logger.warning("LMCache GET_EXPERIMENTAL failed: %s", exc)
         return set()
 
 
@@ -711,6 +708,12 @@ class LMCacheMPSchedulerAdapter:
                 f"All LMCache servers must share the same chunk_size, got {chunk_sizes}"
             )
         self.lmcache_tokens_per_chunk = unique_sizes.pop()
+        self._scoped_layout_servers = {
+            url
+            for url, client in self.req_clients.items()
+            if engine_id is not None
+            and ENGINE_LAYOUT_ROUTING in get_experimental(client, timeout=mq_timeout)
+        }
 
         if self.lmcache_tokens_per_chunk % vllm_block_size != 0:
             raise ValueError(
@@ -918,6 +921,9 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            server_keys={
+                url: self._key_for_server(key, url) for url in self.req_clients
+            },
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1097,7 +1103,7 @@ class LMCacheMPSchedulerAdapter:
         ).no_worker_id_version()
         for url in self._server_urls:
             self.req_clients[url].free_lookup_locks(
-                base_key, self.tp_size, extra_ranges
+                self._key_for_server(base_key, url), self.tp_size, extra_ranges
             )
 
     def end_session(self, request_id: str) -> None:
@@ -1274,6 +1280,11 @@ class LMCacheMPSchedulerAdapter:
                 ]
             )
             self._announced_kv_hashes[server_url].clear()
+
+    def _key_for_server(self, key: IPCCacheServerKey, url: str) -> IPCCacheServerKey:
+        if self.engine_id is None or url in self._scoped_layout_servers:
+            return key
+        return replace(key, request_configs=with_engine_id(key.request_configs, None))
 
     def _create_key(
         self,
@@ -1514,7 +1525,6 @@ class LMCacheMPWorkerAdapter:
         self._returned_finished: set[str] = set()
 
         self.model_name = model_name
-        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
 
         # Read chunk size from lmcache
@@ -1542,6 +1552,9 @@ class LMCacheMPWorkerAdapter:
         # Experimental intermediate tensor transfer
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
+        )
+        self.engine_id = (
+            engine_id if ENGINE_LAYOUT_ROUTING in self.experimental else None
         )
         self.dispatcher: "Dispatcher | None" = None
 

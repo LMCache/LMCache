@@ -27,14 +27,18 @@ Key Types:
 
 
 ENGINE_ID_CONFIG = "lmcache.routing.engine_id"
+ENGINE_LAYOUT_ROUTING = "engine_layout_routing"
 
 
 def with_engine_id(
     configs: dict[str, object] | None, engine_id: str | None
 ) -> dict[str, object] | None:
-    if engine_id is None:
-        return configs
-    return {**(configs or {}), ENGINE_ID_CONFIG: engine_id}
+    if engine_id is not None:
+        return {**(configs or {}), ENGINE_ID_CONFIG: engine_id}
+    if configs is not None and ENGINE_ID_CONFIG in configs:
+        configs = configs.copy()
+        del configs[ENGINE_ID_CONFIG]
+    return configs
 
 
 def get_engine_id(configs: Mapping[str, object] | None) -> str | None:

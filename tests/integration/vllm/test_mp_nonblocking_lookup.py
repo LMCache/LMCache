@@ -74,9 +74,11 @@ class Client:
         """Advertise the fixed chunk64 test geometry."""
         return ready(64)
 
+    experimental: tuple[str, ...] = ()
+
     def get_experimental(self) -> MessagingFuture[Any]:
-        """Advertise no optional server capabilities."""
-        return ready([])
+        """Advertise this endpoint's optional capabilities."""
+        return ready(self.experimental)
 
     def lookup(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
@@ -90,7 +92,9 @@ class Client:
         assert self.replies, "duplicate status RPC while previous one is pending"
         return self.replies.popleft()
 
-    def free_lookup_locks(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def free_lookup_locks(
+        self, key: Any, tp_size: int, extra_ranges: tuple = ()
+    ) -> MessagingFuture[Any]:
         """Record released ranges and expose their acknowledgement."""
         self.frees.append(key)
         return self.free_ack
@@ -123,9 +127,12 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         timeout: float = 5,
         nonblocking: bool | str | None = None,
         extra_config: dict[str, Any] | None = None,
+        engine_id: str | None = None,
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
         clients = [Client() for _ in range(count)]
+        if engine_id is not None:
+            clients[0].experimental = (adapter_module.ENGINE_LAYOUT_ROUTING,)
         urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
             adapter_module.RequestClientFactory,
@@ -139,6 +146,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
             16,
             ParallelStrategy(count, 0, count, 1, count),
             mq_timeout=timeout,
+            engine_id=engine_id,
             extra_config=extra_config
             if nonblocking is None
             else {
@@ -164,6 +172,19 @@ def submit(adapter: LMCacheMPSchedulerAdapter, clients: list[Client]) -> None:
     )
     for client in clients:
         client.ack.set_result(None)
+
+
+def test_replica_id_follows_each_servers_layout_capability(make_adapter):
+    adapter, clients = make_adapter(count=2, engine_id="replica")
+    submit(adapter, clients)
+
+    first, second = (client.lookups[0] for client in clients)
+    adapter.free_lookup_locks(first.token_bytes, 0, first.end, first.request_id)
+    route = "lmcache.routing.engine_id"
+    assert first.request_configs[route] == "replica"
+    assert route not in (second.request_configs or {})
+    assert clients[0].frees[0].request_configs[route] == "replica"
+    assert route not in (clients[1].frees[0].request_configs or {})
 
 
 def test_reserving_last_token_preserves_full_request_identity(
