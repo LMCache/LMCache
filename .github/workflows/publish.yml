@@ -59,6 +59,8 @@ jobs:
                         - 'pyproject_client.toml'
                         - 'requirements/**.txt'
                         - 'rust/raw_block/**'
+                        - 'rust/core/**'
+                        - 'MANIFEST.in'
                         - 'csrc/storage_backends/**'
                         - 'docker/**'
                         - '.github/workflows/test.yml'

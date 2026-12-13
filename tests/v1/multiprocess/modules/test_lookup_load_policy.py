@@ -64,7 +64,7 @@ def _ctx() -> MagicMock:
         DEFAULT_SHARD_REPLICATION_DESC
     )
     ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = CHUNK_HASHES
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
