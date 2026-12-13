@@ -135,18 +135,22 @@ def test_a_registered_group_without_a_layout_is_a_bad_request():
         _submit(service)
 
 
-def test_a_model_without_separate_groups_still_warms_its_one_group():
-    """The ordinary case is one group; it must come out exactly as before."""
-    windows = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
+def test_prefetch_prefers_legacy_or_uses_the_only_scoped_registration():
     registry = LayoutDescRegistry()
-    registry.register(
-        "m", 2, _layout(8), CHUNK_SIZE, "blake3", attn_desc=windows, engine_id="replica"
-    )
+    registry.register("m", 2, _layout(8), CHUNK_SIZE, "blake3", engine_id="replica")
     service, storage = _service(registry)
 
     _submit(service)
 
     assert [row.object_group_id for row in storage.rows] == [0, 0]
+
+    legacy = _layout(16)
+    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3", engine_id="other")
+    with pytest.raises(InvalidRequest, match="Multiple engine layouts"):
+        _submit(service)
+    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3")
+    _submit(service)
+    assert all(row.layout_desc == legacy for row in storage.rows)
 
 
 def test_a_model_not_registered_here_is_unavailable():

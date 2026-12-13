@@ -66,7 +66,6 @@ class PrefetchService:
         target_tier: Tier,
         *,
         tags: Mapping[str, str] | None = None,
-        engine_id: str | None = None,
     ) -> dict[str, object]:
         """Submit a warm prefetch of a token sequence's chunks from L2 into L1.
 
@@ -81,7 +80,7 @@ class PrefetchService:
         """
         _check_direction(source_tier, target_tier)
         engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
-            self._registered_descs(model_name, world_size, engine_id)
+            self._registered_descs(model_name, world_size)
         )
         registry = self._engine.context.layout_desc_registry
         try:
@@ -114,7 +113,6 @@ class PrefetchService:
         keys: list[ObjectKey],
         source_tier: Tier,
         target_tier: Tier,
-        engine_id: str | None = None,
     ) -> dict[str, object]:
         """Submit a warm prefetch of the chunks ``keys`` name, from L2 into L1.
 
@@ -145,9 +143,7 @@ class PrefetchService:
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         engine_id, group_layout_descs, attn_desc, shard_replication_desc = (
-            self._registered_descs(
-                chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
-            )
+            self._registered_descs(chunks_to_warm.model_name, chunks_to_warm.world_size)
         )
         try:
             key_groups = ipc_key_to_grouped_object_keys(
@@ -206,7 +202,7 @@ class PrefetchService:
         return {"request_id": request_id, "status": status.state}
 
     def _registered_descs(
-        self, model_name: str, world_size: int, engine_id: str | None
+        self, model_name: str, world_size: int
     ) -> tuple[
         str | None, dict[int, MemoryLayoutDesc], AttnWindowDesc, ShardReplicationDesc
     ]:
@@ -217,11 +213,12 @@ class PrefetchService:
             f"world_size={world_size}; the model has not allocated "
             f"KV cache on this node yet"
         )
-        layouts = registry.find_group_layout_descs(model_name, world_size, engine_id)
-        if layouts is None and engine_id is None:
+        engine_id: str | None = None
+        layouts = registry.find_group_layout_descs(model_name, world_size)
+        if layouts is None:
             candidates = registry.list_engine_ids(model_name, world_size)
             if len(candidates) > 1:
-                raise InvalidRequest("Multiple engine layouts match; specify engine_id")
+                raise InvalidRequest("Multiple engine layouts match for warm prefetch")
             if candidates:
                 engine_id = candidates[0]
                 layouts = registry.find_group_layout_descs(
