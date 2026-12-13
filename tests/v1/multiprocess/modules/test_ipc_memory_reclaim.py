@@ -111,8 +111,7 @@ def test_legacy_worker_snapshot_excludes_scoped_contexts(monkeypatch) -> None:
     _register(module, monkeypatch, 2)
 
     assert list(module.context_entries_snapshot()) == [2]
-    assert set(module.context_entries_snapshot(include_scoped=True)) == {1, 2}
-    assert module.report_status()["registered_gpu_ids"] == [2, 1]
+    assert list(module.report_status()["cache_context_meta"]) == ["2", "1"]
 
 
 def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:

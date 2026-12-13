@@ -975,8 +975,6 @@ logging, tracing).
      - ``10.0``
      - Seconds between extra-logging emissions.
 
-An optional ``engine_id`` scopes layout selection to one engine replica.
-
 vLLM Client Configuration
 --------------------------
 
