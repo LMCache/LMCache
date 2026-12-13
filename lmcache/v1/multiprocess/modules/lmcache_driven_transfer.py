@@ -403,6 +403,10 @@ class ContextEntry:
         self.cache_context.close()
 
     @property
+    def registration_key(self) -> tuple[str, int, str | None]:
+        return self.model_name, self.world_size, self.engine_id
+
+    @property
     def chunk_size(self) -> int:
         """Return the effective logical tokens per LMCache chunk."""
         return self.token_hasher.chunk_size
@@ -814,11 +818,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "worker_set_id cannot change for a registered instance"
                 )
             for registered_id, entry in self._cache_contexts.items():
-                same_context = (
-                    entry.model_name,
-                    entry.world_size,
-                    entry.engine_id,
-                ) == (model_name, world_size, engine_id)
+                same_context = entry.registration_key == (
+                    model_name,
+                    world_size,
+                    engine_id,
+                )
                 if same_context and entry.event_profile != event_profile:
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "

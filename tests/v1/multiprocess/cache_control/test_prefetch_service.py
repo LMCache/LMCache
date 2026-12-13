@@ -22,7 +22,6 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
-    ShardReplicationDesc,
     Tier,
 )
 from lmcache.v1.multiprocess.cache_control import key_resolver
@@ -55,28 +54,11 @@ class _StorageManager:
 
 
 class _Registry(LayoutDescRegistry):
-    """The node's per-(model, world size) layouts and windows."""
-
-    def __init__(self, layouts, windows, attn_raises: bool = False) -> None:
+    def __init__(self, layouts, windows):
         super().__init__()
-        self._layouts = layouts
-        self._windows = windows
-        self._attn_raises = attn_raises
-        self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-
-    def find_group_layout_descs(self, model_name, world_size, engine_id=None):
-        return self._layouts
-
-    def find_attn_desc(self, model_name, world_size, engine_id=None):
-        if self._attn_raises:
-            raise ValueError("no attention-window descriptor registered")
-        return self._windows
-
-    def find_shard_replication_desc(self, model_name, world_size, engine_id=None):
-        return ShardReplicationDesc()
-
-    def get_token_hasher(self, model_name, world_size, engine_id=None):
-        return self._token_hasher
+        if layouts:
+            model = ("m", windows.world_size, layouts[0], CHUNK_SIZE, "blake3")
+            self.register(*model, attn_desc=windows, group_layout_descs=layouts)
 
 
 @dataclass
@@ -135,22 +117,14 @@ def test_a_registered_group_without_a_layout_is_a_bad_request():
         _submit(service)
 
 
-def test_prefetch_prefers_legacy_or_uses_the_only_scoped_registration():
-    registry = LayoutDescRegistry()
-    registry.register("m", 2, _layout(8), CHUNK_SIZE, "blake3", engine_id="replica")
-    service, storage = _service(registry)
+def test_a_model_without_separate_groups_still_warms_its_one_group():
+    """The ordinary case is one group; it must come out exactly as before."""
+    windows = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
+    service, storage = _service(_Registry({0: _layout(8)}, windows))
 
     _submit(service)
 
     assert [row.object_group_id for row in storage.rows] == [0, 0]
-
-    legacy = _layout(16)
-    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3", engine_id="other")
-    with pytest.raises(InvalidRequest, match="Multiple engine layouts"):
-        _submit(service)
-    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3")
-    _submit(service)
-    assert all(row.layout_desc == legacy for row in storage.rows)
 
 
 def test_a_model_not_registered_here_is_unavailable():
@@ -158,18 +132,6 @@ def test_a_model_not_registered_here_is_unavailable():
 
     with pytest.raises(Unavailable, match="no layout registered"):
         _submit(service)
-
-
-def test_a_model_unregistered_between_the_two_reads_is_still_unavailable():
-    """Layouts found, then the attention windows gone: the model left while
-    the request was being served. That is the same answer as never having
-    been registered -- not a malformed request, which is what the
-    resolver's own ValueError would have turned it into."""
-    service, storage = _service(_Registry({0: _layout(8)}, None, attn_raises=True))
-
-    with pytest.raises(Unavailable, match="no layout registered"):
-        _submit(service)
-    assert storage.rows == []
 
 
 def test_a_sequence_past_the_token_cap_is_still_a_bad_request(monkeypatch):

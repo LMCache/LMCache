@@ -733,14 +733,13 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     world_size: int,
 ) -> None:
     """Redundant L1 copies cannot mask a missing shard or cause early removal."""
+    geometry = ShardReplicationDesc((world_size,))
     module, bus = _event_module(
-        size=16,
-        world_size=world_size,
-        shard_replication_desc=ShardReplicationDesc((world_size,)),
+        size=16, world_size=world_size, shard_replication_desc=geometry
     )
     registry = module.context.layout_desc_registry
-    layout = MemoryLayoutDesc([], [])
-    registry.register("model", world_size, layout, 256, "blake3", engine_id="retired")
+    registration = ("model", world_size, MemoryLayoutDesc([], []), 256, "blake3")
+    registry.register(*registration, engine_id="retired")
     keys = [
         _event_key(1, rank=rank, world_size=world_size) for rank in range(world_size)
     ]

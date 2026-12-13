@@ -4,7 +4,6 @@ result: its read locks are released when the session is destroyed."""
 
 # Standard
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from typing import Callable
 from unittest.mock import MagicMock
 
@@ -42,12 +41,15 @@ def _module_with_unconsumed_lookup(
     token_hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = MagicMock()
     registry = ctx.layout_desc_registry = LayoutDescRegistry()
-    layout = MemoryLayoutDesc([], [])
-    register = partial(registry.register, "m", 2, layout, hash_algorithm="blake3")
-    register(
-        CHUNK_SIZE, shard_replication_desc=ShardReplicationDesc((2,)), engine_id="a"
+    model = ("m", 2, MemoryLayoutDesc([], []))
+    registry.register(*model, 512, "blake3", engine_id="b")
+    registry.register(
+        *model,
+        CHUNK_SIZE,
+        "blake3",
+        engine_id="a",
+        shard_replication_desc=ShardReplicationDesc((2,)),
     )
-    register(512, engine_id="b")
     ctx.session_manager = SessionManager(
         token_hasher, ttl=session_ttl, cleanup_interval=None
     )
@@ -106,7 +108,7 @@ def test_ended_request_releases_the_locks_of_its_unconsumed_lookup(
     ctx.storage_manager.abandon_prefetch_task.return_value = owners
     active_before = module.report_status()["active_prefetch_jobs"]
 
-    assert ctx.layout_desc_registry.list_engine_ids("m", 2) == ("b",)
+    assert ctx.layout_desc_registry.get_chunk_size("m", 2, "b") == 512
     destroy_session(module, ctx)
 
     ctx.storage_manager.finish_read_prefetched.assert_called_once_with(

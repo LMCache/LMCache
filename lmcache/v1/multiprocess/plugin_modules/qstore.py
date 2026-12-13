@@ -908,9 +908,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             else ()
         )
         for entry in [*kv_entries, *self.context_entries_snapshot().values()]:
-            if entry.engine_id is not None:
-                continue
-            if entry.model_name == model_name and entry.world_size == world_size:
+            if entry.registration_key == (model_name, world_size, None):
                 return entry
         return None
 

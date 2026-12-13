@@ -181,10 +181,9 @@ def test_replica_id_follows_each_servers_layout_capability(make_adapter):
     first, second = (client.lookups[0] for client in clients)
     adapter.free_lookup_locks(first.token_bytes, 0, first.end, first.request_id)
     route = "lmcache.routing.engine_id"
-    assert first.request_configs[route] == "replica"
-    assert route not in (second.request_configs or {})
-    assert clients[0].frees[0].request_configs[route] == "replica"
-    assert route not in (clients[1].frees[0].request_configs or {})
+    for routed, legacy in ((first, second), (clients[0].frees[0], clients[1].frees[0])):
+        assert (routed.request_configs or {}).get(route) == "replica"
+        assert route not in (legacy.request_configs or {})
 
 
 def test_reserving_last_token_preserves_full_request_identity(
