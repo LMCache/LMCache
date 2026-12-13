@@ -26,7 +26,7 @@ so they behave the same whether or not vLLM is installed.
 # Standard
 from dataclasses import dataclass
 from enum import Enum
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TypeAlias
 from unittest.mock import patch
 import importlib
@@ -407,11 +407,7 @@ def test_subpaged_edit_rejects_permuted_split_registration(edits):
     """A permuted rank-5 tensor must fail loudly rather than be re-viewed.
 
     vLLM <= 0.25.x under HND registers rank 5 with stride order
-    ``(0, 1, 3, 2, 4)``. Re-viewing it in memory order would succeed and then
-    be misread downstream -- the edited view is NHD-shaped, so the HND
-    detector branch reads its block size from the synthetic ``num_heads`` axis
-    and resolves 1. This rule's whole purpose is to prevent a silently wrong
-    block size, so it must not introduce one.
+    ``(0, 1, 3, 2, 4)``. Rank 5 keeps a strict contiguity guard for it.
     """
     physical = torch.zeros(
         NUM_KERNEL_PAGES,
@@ -427,6 +423,52 @@ def test_subpaged_edit_rejects_permuted_split_registration(edits):
     assert registered.shape[2] == KERNEL_BLOCK_SIZE
     with pytest.raises(ValueError, match="must be contiguous"):
         _edit_attention(edits, registered)
+
+
+@pytest.mark.parametrize(
+    ("kv_layout", "fmt"),
+    [
+        ("NHD", "NL_X_NB_TWO_BS_NH_HS"),
+        ("BLNHC", "NL_X_NB_TWO_BS_NH_HS"),
+        ("HND", "NL_X_NB_TWO_NH_BS_HS"),
+        ("BLHNC", "NL_X_NB_TWO_NH_BS_HS"),
+    ],
+)
+@pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache, None])
+def test_edited_view_detects_under_layout_hint(edits, make_cache, kv_layout, fmt):
+    """Edited views must detect at the logical block size under every hint.
+
+    FlashInfer defaults to HND on Blackwell. An NHD-only view made the
+    detector read block_size (576 for Qwen3.5-0.8B) as the head count.
+    None runs the Mamba page view.
+    """
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.common.utils import (
+        get_block_size,
+        get_num_heads,
+        normalize_kv_and_discover_format,
+    )
+
+    hints = {"kv_layout": kv_layout}
+    if make_cache is None:
+        caches, page_bytes, physical = _mamba_kv_cache()
+        viewed = edits._MambaPageViewEdit().apply(
+            _mamba_spec(page_bytes), caches, hints
+        )
+    else:
+        physical = make_cache()
+        config, kv_caches = _hybrid_config(physical)
+        viewed = edits.apply_kv_cache_group_edits(config, kv_caches, hints)["attn.0"]
+
+    found, normalized = normalize_kv_and_discover_format(
+        [viewed], EngineType.VLLM, hints
+    )
+    assert found.name == fmt
+    assert get_block_size(normalized, found) == LOGICAL_BLOCK_SIZE
+    assert get_num_heads(normalized, found) == 1
+    assert normalized[0].data_ptr() == physical.data_ptr()
+    torch.testing.assert_close(normalized[0].reshape(-1), physical.reshape(-1))
 
 
 def test_subpaged_edit_rejects_untiled_page(edits):
@@ -936,3 +978,28 @@ def test_subpaged_plane_rules_are_ordered_and_exclusive(edits):
         ]
         expected = contiguous if contiguous_layout else interleaved
         assert matches == [expected]
+
+
+@pytest.mark.parametrize("prefix_caching", [True, False], ids=["on", "off"])
+def test_validate_accepts_mamba_group_by_prefix_caching(edits, prefix_caching):
+    """Without ``mamba_cache_mode`` (vllm-project/vllm#63830), a Mamba group
+    is served exactly when its manager has prefix caching on."""
+    group = SimpleNamespace(
+        kv_cache_spec=_Spec(
+            kind=_SpecKind.MAMBA,
+            block_size=LOGICAL_BLOCK_SIZE,
+            page_size_bytes=1024,
+            mamba_cache_mode="none",
+        ),
+        manager_config=SimpleNamespace(
+            manager_cls=object,
+            params=SimpleNamespace(enable_prefix_caching=prefix_caching),
+        ),
+    )
+    config = _Config(kv_cache_groups=[group])
+
+    if prefix_caching:
+        edits.validate_kv_cache_groups(config)
+    else:
+        with pytest.raises(ValueError, match="mamba_cache_mode='none'"):
+            edits.validate_kv_cache_groups(config)

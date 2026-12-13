@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the paged-Q ring buffer's block accounting and scatter.
-Covers QRingBuffer's allocator invariants, scatter semantics, and attention
-layer selection.
+Covers QRingBuffer's allocator invariants, scatter semantics, attention
+layer selection, and the ring-state reports SDK transfers rely on.
 """
 
 # Standard
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 # Third Party
 import pytest
 import torch
 
 # First Party
-from lmcache.sdk.qringbuffer import (
+from lmcache.integration.vllm.experimental.qringbuffer import (
     QRingBuffer,
+    QRingBufferAdapter,
     attention_layer_names_from_vllm,
     get_tensor,
 )
@@ -155,8 +157,7 @@ def test_get_tensor_prefers_the_first_matching_name() -> None:
 
 
 def _attention_spec() -> object:
-    """Registers a fake attention spec for testing
-    attention_layer_names_from_vllm()."""
+    """Build an attention spec for layer selection across vLLM versions."""
     kv_iface = pytest.importorskip("vllm.v1.kv_cache_interface")
     return kv_iface.FullAttentionSpec(
         block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16
@@ -171,24 +172,100 @@ def _caches(*names: str) -> dict[str, torch.Tensor]:
 
 @pytest.mark.parametrize("config", [None, SimpleNamespace(kv_cache_groups=[])])
 def test_layer_names_fall_back_to_kv_cache_order(config) -> None:
-    """Check that if the vLLM config has no attention spec, the layer names are
+    """Check that if the vLLM config has no groups, the layer names are
     taken from the kv_caches dict in order."""
     caches = _caches("layer.2", "layer.0", "layer.1")
 
     assert attention_layer_names_from_vllm(config, caches) == list(caches)
 
 
-def test_only_attention_layers_selected_in_kv_cache_order() -> None:
-    """Check that only layers with an attention spec are selected,
-    returned in the order they appear in the kv_caches dict."""
+def test_only_the_first_full_attention_group_is_selected() -> None:
+    """Check that a hybrid model's other groups (here an unknown spec) are
+    skipped, and only the first full-attention group's layers are returned,
+    in kv_caches order."""
     config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer.2"], kv_cache_spec=_attention_spec()),
-            SimpleNamespace(layer_names=["layer.1"], kv_cache_spec=object()),
-            SimpleNamespace(layer_names=["layer.0"], kv_cache_spec=_attention_spec()),
+            SimpleNamespace(layer_names=["layer.3"], kv_cache_spec=object()),
+            SimpleNamespace(
+                layer_names=["layer.2", "layer.0"], kv_cache_spec=_attention_spec()
+            ),
+            SimpleNamespace(layer_names=["layer.1"], kv_cache_spec=_attention_spec()),
         ]
     )
-    names = attention_layer_names_from_vllm(
-        config, _caches("layer.0", "layer.1", "layer.2")
-    )
-    assert names == ["layer.0", "layer.2"]
+    caches = _caches("layer.0", "layer.1", "layer.2", "layer.3")
+
+    # assert attention_layer_names_from_vllm(config, caches) == ["layer.0", "layer.2"]
+    # config.kv_cache_groups[1:] = []
+    # assert attention_layer_names_from_vllm(config, caches) == []
+    with pytest.raises(ValueError, match="found 2"):
+        attention_layer_names_from_vllm(config, caches)
+
+    config.kv_cache_groups.pop()
+    assert attention_layer_names_from_vllm(config, caches) == ["layer.0", "layer.2"]
+
+    config.kv_cache_groups.pop()
+    assert attention_layer_names_from_vllm(config, caches) == []
+
+
+# Ring-state reports
+
+
+def test_allocate_and_free_mark_the_ring_changed() -> None:
+    ring = _ring()
+    ring.dirty = False
+
+    ring.allocate(0)
+    assert not ring.dirty
+    blocks = ring.allocate(2)
+    assert ring.dirty and blocks is not None
+    assert ring.used_block_ids() == sorted(blocks)
+
+    ring.dirty = False
+    ring.free(blocks)
+    assert ring.dirty
+    assert ring.used_block_ids() == []
+
+
+def _reporting_adapter() -> tuple[QRingBufferAdapter, MagicMock]:
+    worker = SimpleNamespace(req_client=MagicMock(), instance_id=11, worker_id=1)
+    adapter = QRingBufferAdapter(worker, "m##query")  # type: ignore[arg-type]
+    adapter.q_ring = _ring()
+    return adapter, worker.req_client
+
+
+def test_publish_reports_only_steps_that_changed_the_ring() -> None:
+    adapter, client = _reporting_adapter()
+    assert adapter.q_ring is not None
+
+    adapter.publish_state()  # initial state
+    adapter.publish_state()  # nothing changed
+    taken = adapter.q_ring.allocate(1)
+    adapter.publish_state()
+
+    reports = [c.args for c in client.report_q_ring_state.call_args_list]
+    assert reports == [(11, 1, [], 0), (11, 1, taken, 1)]
+
+
+def test_only_allocations_count_toward_num_alloc() -> None:
+    """Frees only add to the blocks an SDK may use, so they leave the count;
+    an empty allocation takes nothing."""
+    adapter, client = _reporting_adapter()
+    ring = adapter.q_ring
+    assert ring is not None
+
+    blocks = ring.allocate(2)
+    ring.allocate(0)
+    assert blocks is not None and ring.num_alloc == 1
+    adapter.publish_state()
+    ring.free(blocks)
+    adapter.publish_state()
+
+    reports = [c.args for c in client.report_q_ring_state.call_args_list]
+    assert [(r[2], r[3]) for r in reports] == [(sorted(blocks), 1), ([], 1)]
+
+
+def test_publish_without_a_ring_is_a_no_op() -> None:
+    adapter, client = _reporting_adapter()
+    adapter.q_ring = None
+    adapter.publish_state()
+    client.report_q_ring_state.assert_not_called()

@@ -30,9 +30,10 @@ import threading
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -41,13 +42,6 @@ from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
-
-
-# Key separator — kept in sync with fs_l2_adapter.py and
-# csrc/storage_backends/fs/connector.cpp. Both ``@`` in ``model_name``
-# and ``@`` in ``cache_salt`` are rejected by ObjectKey.__post_init__
-# so splitting on ``@`` is unambiguous.
-_KEY_SEP = "@"
 
 
 @cache
@@ -72,23 +66,8 @@ def _cached_ubyte_array_type(num_bytes: int) -> "type[ctypes.Array[ctypes.c_ubyt
 
 
 def _object_key_to_string(key: ObjectKey) -> str:
-    """Serialize an ObjectKey to the native-connector wire format.
-
-    Unsalted::
-
-        <model_name>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>
-
-    Salted (trailing ``cache_salt``)::
-
-        <model_name>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>@<cache_salt>
-    """
-    base = (
-        f"{key.model_name}{_KEY_SEP}{key.kv_rank:08x}"
-        f"{_KEY_SEP}{key.object_group_id:x}{_KEY_SEP}{key.chunk_hash.hex()}"
-    )
-    if key.cache_salt:
-        return f"{base}{_KEY_SEP}{key.cache_salt}"
-    return base
+    """Return the shared L2 storage key."""
+    return encode_storage_key(key)
 
 
 def _obj_to_memoryview(
@@ -498,11 +477,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             # Collect listener notifications to fire after
-            # releasing the lock. Sizes are collected in parallel so
-            # ``_notify_keys_*`` can update the base class's byte
-            # accounting in one shot.
+            # releasing the lock. Collect sizes for batch byte accounting.
             keys_stored: list[ObjectKey] = []
             sizes_stored: list[int] = []
+            has_store_completion = False
             keys_accessed: list[ObjectKey] = []
             keys_deleted: list[ObjectKey] = []
             sizes_deleted: list[int] = []
@@ -557,7 +535,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                     keys_stored.append(key)
                                     sizes_stored.append(0)
                         self._completed_stores[task_id] = L2StoreResult(ok, task_bytes)
-                        self._store_efd.notify()
+                        has_store_completion = True
 
                     elif op_type == self._OP_LOOKUP:
                         bitmap = Bitmap(num_keys)
@@ -596,19 +574,26 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 if not deleted:
                                     continue
                                 key = lookup_keys[i]
-                                # Only notify (with size) for keys we've
-                                # actually accounted for via a prior store.
-                                if key in self._key_sizes:
-                                    sizes_deleted.append(self._key_sizes.pop(key))
-                                    keys_deleted.append(key)
+                                # A key stored before this process started
+                                # has no recorded size: report it with size
+                                # 0, since it was never added to the byte
+                                # accounting, so listeners still see it.
+                                sizes_deleted.append(self._key_sizes.pop(key, 0))
+                                keys_deleted.append(key)
                         evt = self._pending_delete_events.pop(task_id, None)
                         if evt is not None:
                             delete_done_events.append(evt)
 
+                if has_store_completion:
+                    # Publish usage before exposing completions to consumers.
+                    if keys_stored:
+                        self._record_stored_bytes(keys_stored, sizes_stored)
+                    self._store_efd.notify()
+
             # Fire listener notifications outside the lock so a slow
             # listener cannot stall further demux iterations.
             if keys_stored:
-                self._notify_keys_stored(keys_stored, sizes_stored)
+                self._publish_keys_stored(keys_stored, sizes_stored)
             if keys_accessed:
                 self._notify_keys_accessed(keys_accessed)
             if keys_deleted:

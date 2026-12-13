@@ -35,6 +35,12 @@ use io_uring::squeue::{Entry as SqueueEntry, Entry128};
 use io_uring::types::Fd;
 use io_uring::{opcode, IoUring};
 
+mod align;
+mod aligned_buf;
+
+use align::round_up;
+use aligned_buf::AlignedBuf;
+
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
 #[derive(Clone)]
@@ -251,8 +257,7 @@ fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<b
 
 ///Per batch tracking for in flight I/O operation
 type BatchTracking = (Arc<AtomicU64>, Arc<Condvar>);
-type IoUringCompletionErrors = Vec<(usize, String)>;
-type IoUringBatchResults = (Vec<bool>, IoUringCompletionErrors);
+type IoUringBatchResults<E> = (Vec<bool>, Vec<(usize, E)>);
 
 /// One kernel-registered fixed-buffer region.
 ///
@@ -350,11 +355,10 @@ fn build_fixed_buffer_regions(
     Ok(regions)
 }
 
-/// Round up to nearest multiple of alignment (required for O_DIRECT).
-#[allow(clippy::manual_div_ceil)]
-// Small helper used to align sizes for O_DIRECT I/O.
-fn round_up(x: usize, align: usize) -> usize {
-    (x + align - 1) / align * align
+fn submission_capacity(ring_size: usize, in_flight: usize, queued_sqes: usize) -> usize {
+    ring_size
+        .saturating_sub(in_flight)
+        .min(ring_size.saturating_sub(queued_sqes))
 }
 
 // Fetch errno for the last libc call on this thread.
@@ -776,63 +780,6 @@ struct NvmeCmdData {
     dspec: u16,     // Directive Specific
 }
 
-/// Aligned buffer for O_DIRECT I/O.
-/// Allocated with posix_memalign so the pointer satisfies alignment requirements.
-/// Automatically freed on drop.
-struct AlignedBuf {
-    ptr: *mut u8,
-    #[allow(dead_code)]
-    len: usize,
-    #[allow(dead_code)]
-    align: usize,
-}
-
-unsafe impl Send for AlignedBuf {}
-unsafe impl Sync for AlignedBuf {}
-
-impl AlignedBuf {
-    // Allocate an aligned buffer suitable for O_DIRECT.
-    fn new(len: usize, align: usize) -> Result<Self, PyErr> {
-        let mut p: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: posix_memalign writes to p.
-        let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
-        if rc != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "posix_memalign failed rc={rc}"
-            )));
-        }
-        if p.is_null() {
-            return Err(PyRuntimeError::new_err("posix_memalign returned null"));
-        }
-        Ok(Self {
-            ptr: p as *mut u8,
-            len,
-            align,
-        })
-    }
-
-    // Mutable pointer for read/write syscalls.
-    fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    // Const pointer for write syscalls.
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr as *const u8
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                libc::free(self.ptr as *mut libc::c_void);
-            }
-            self.ptr = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Source description for one prepared io_uring write.
 ///
 /// Fields:
@@ -1002,7 +949,7 @@ impl IoCompletion {
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
-) -> IoUringBatchResults {
+) -> IoUringBatchResults<PyErr> {
     let Some(completions) = completions else {
         return (Vec::new(), Vec::new());
     };
@@ -1014,7 +961,7 @@ fn collect_iouring_completion_results(
             Ok(()) => results.push(true),
             Err(error) => {
                 results.push(false);
-                errors.push((operation_index, error.to_string()));
+                errors.push((operation_index, error));
             }
         }
     }
@@ -1250,6 +1197,114 @@ fn fail_submissions(
     let _queue = queue.lock().unwrap();
     *worker_error.lock().unwrap() = Some(format!("io_uring worker submission failed: {error}"));
     shutdown.store(true, Ordering::Relaxed);
+}
+
+pyo3::create_exception!(
+    lmcache_rust_raw_block_io,
+    NvmeUnrecoveredReadError,
+    PyOSError
+);
+
+fn nvme_completion_error(sub: &IoSubmission, status: i32) -> PyErr {
+    if is_unrecovered_read_error(sub.nvme_cmd_data.is_some(), sub.is_write, status) {
+        NvmeUnrecoveredReadError::new_err((
+            status,
+            format!(
+                "offset={} len={} status=0x{status:04x}",
+                sub.offset, sub.len
+            ),
+        ))
+    } else {
+        PyOSError::new_err((status, "io_uring_cmd NVMe error"))
+    }
+}
+
+/// Return whether a completion result is an NVMe Unrecovered Read Error.
+///
+/// UECC is only observable on passthrough (`io_uring_cmd`) reads: plain
+/// io_uring and POSIX reads surface the kernel's `-ENODATA`/`-EIO` errno
+/// instead of the NVMe status word. `res` is the completion result, which
+/// for `io_uring_cmd` carries the NVMe status field (SCT in bits 10:8 via
+/// the masked compare, SC in bits 7:0). The `0x07ff` mask ignores the CRD,
+/// More and DNR bits, so every retry/durability variant of SCT 2 / SC 0x81
+/// counts. Every other result keeps its current handling.
+fn is_unrecovered_read_error(is_passthrough: bool, is_write: bool, res: i32) -> bool {
+    is_passthrough && !is_write && res > 0 && (res & 0x07ff) == 0x0281
+}
+
+#[cfg(test)]
+mod unrecovered_read_error_tests {
+    use super::*;
+
+    #[test]
+    fn matches_unrecovered_read_error_statuses() {
+        assert!(is_unrecovered_read_error(true, false, 0x0281));
+        // DNR set in bit 14 (0x4000) is ignored by the status mask.
+        assert!(is_unrecovered_read_error(true, false, 0x4281));
+    }
+
+    #[test]
+    fn batch_reports_uecc_on_only_the_failed_entry() {
+        pyo3::prepare_freethreaded_python();
+        let sub = IoSubmission {
+            offset: 8192,
+            len: 4096,
+            nvme_cmd_data: Some(NvmeCmdData {
+                nsid: 1,
+                lba_shift: 12,
+                dtype: 0,
+                dspec: 0,
+            }),
+            ..IoSubmission::default()
+        };
+        let sibling = Arc::new(IoCompletion::new());
+        sibling.set(Ok(()));
+        sub.completion.set(Err(nvme_completion_error(&sub, 0x4281)));
+        let (hits, errors) =
+            collect_iouring_completion_results(Some(vec![sibling, sub.completion]));
+        assert_eq!(hits, vec![true, false]);
+        assert_eq!(errors.len(), 1);
+        let (index, error) = &errors[0];
+        assert_eq!(*index, 1);
+        Python::with_gil(|py| {
+            assert!(error.is_instance_of::<NvmeUnrecoveredReadError>(py));
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                0x4281
+            );
+            assert_eq!(
+                value
+                    .getattr("strerror")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "offset=8192 len=4096 status=0x4281"
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_other_statuses_and_errnos() {
+        for res in [
+            -libc::EIO,
+            -libc::ENODATA,
+            -libc::EINTR,
+            0x0081,
+            0x0282,
+            0x0287,
+        ] {
+            assert!(!is_unrecovered_read_error(true, false, res), "res={res}");
+        }
+    }
+
+    #[test]
+    fn rejects_regular_reads_and_passthrough_writes() {
+        // A non-passthrough read completing with a byte count must keep its
+        // regular-I/O handling even when the value collides with the mask.
+        assert!(!is_unrecovered_read_error(false, false, 641));
+        assert!(!is_unrecovered_read_error(true, true, 0x0281));
+    }
 }
 
 const SUBMISSION_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(1);
@@ -1726,9 +1781,8 @@ impl RawBlockDevice {
                 } else if is_uring_cmd {
                     // Non-zero result indicates NVMe command error
                     if cqe_result != 0 {
-                        let code = cqe_result;
                         let _ = sub.bounce.take();
-                        Err(PyOSError::new_err((code, "io_uring_cmd NVMe error")))
+                        Err(nvme_completion_error(sub, cqe_result))
                     } else {
                         // io_uring_cmd successful completion (result == 0)
                         // For reads with bounce buffer, copy data back to original buffer
@@ -1843,9 +1897,9 @@ impl RawBlockDevice {
                         IoUringWrapper::Big(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission()
-                                    .push(&sqe128)
-                                    .expect("failed to push sqe128");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(_) => {
@@ -1887,13 +1941,17 @@ impl RawBlockDevice {
                             let mut ring = ring.lock().unwrap();
                             let sqe128: Entry128 = sqe.into();
                             unsafe {
-                                ring.submission().push(&sqe128).expect("failed to push sqe");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission().push(&sqe).expect("failed to push sqe");
+                                ring.submission().push(&sqe).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                     }
@@ -2165,7 +2223,14 @@ impl RawBlockDevice {
                             let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
                             let batch_len = batch.len();
 
-                            let available = ring_size - ring_clone.submission_len();
+                            // Submitted SQEs disappear from the SQ before completing.
+                            // Keep their CQ capacity reserved until they are reaped.
+                            ring_clone.submission_sync();
+                            let available = submission_capacity(
+                                ring_size,
+                                in_flight.len(),
+                                ring_clone.submission_len(),
+                            );
                             let to_submit_count = std::cmp::min(available, batch_len);
 
                             if to_submit_count < batch_len {
@@ -2886,7 +2951,25 @@ impl RawBlockDevice {
     /// batch ID is returned, I/O completion failures are reported in both
     /// returned collections.
     #[pyo3(signature = (batch_id))]
-    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults> {
+    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults<String>> {
+        let (results, errors) = self.wait_iouring_exceptions(py, batch_id)?;
+        Ok((
+            results,
+            errors
+                .into_iter()
+                .map(|(i, err)| (i, err.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// Consume a batch like wait_iouring, returning the original Python exception
+    /// objects in the sparse (operation_index, exception) list.
+    #[pyo3(signature = (batch_id))]
+    fn wait_iouring_exceptions(
+        &self,
+        py: Python<'_>,
+        batch_id: u64,
+    ) -> PyResult<IoUringBatchResults<PyErr>> {
         if !self.use_iouring {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -3868,7 +3951,11 @@ impl Drop for RawBlockDevice {
 }
 
 #[pymodule]
-fn lmcache_rust_raw_block_io(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "NvmeUnrecoveredReadError",
+        py.get_type::<NvmeUnrecoveredReadError>(),
+    )?;
     m.add_class::<RawBlockDevice>()?;
     Ok(())
 }

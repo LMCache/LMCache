@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-import threading
 import time
 
 # Third Party
@@ -8,12 +7,8 @@ import pytest
 import torch
 
 # First Party
-from lmcache import torch_dev, torch_device_type
-from lmcache.inprocess.v1.pin_monitor import PinMonitor
-from lmcache.observability import LMCStatsMonitor
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-from lmcache.v1.memory_allocators.host_memory_allocator import HostMemoryAllocator
 from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
@@ -220,7 +215,6 @@ def test_tensor_allocator_zero_size_shape() -> None:
 @pytest.mark.parametrize(
     "alloc_cls",
     [
-        HostMemoryAllocator,
         PinMemoryAllocator,
         GPUMemoryAllocator,
         MixedMemoryAllocator,
@@ -256,7 +250,6 @@ def test_device_allocators(alloc_cls, use_paging):
 @pytest.mark.parametrize(
     "alloc_cls",
     [
-        HostMemoryAllocator,
         PinMemoryAllocator,
         GPUMemoryAllocator,
         MixedMemoryAllocator,
@@ -284,7 +277,6 @@ def test_inplace_modification(alloc_cls):
 @pytest.mark.parametrize(
     "alloc_cls",
     [
-        HostMemoryAllocator,
         PinMemoryAllocator,
         GPUMemoryAllocator,
         MixedMemoryAllocator,
@@ -306,6 +298,57 @@ def test_boundary_alloc(alloc_cls):
     allocator.close()
 
 
+@pytest.mark.parametrize("alloc_cls", [MixedMemoryAllocator, PinMemoryAllocator])
+def test_pinned_pool_keeps_objects_inside_one_registered_range(
+    alloc_cls: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No object crosses a boundary between two host registrations.
+
+    Past the driver's single-registration limit a pinned pool is registered in
+    consecutive ranges, and a host<->device copy that spans two of them is
+    rejected by the runtime. The platform reports the range length; this pool
+    pretends it is eight pages so the rule shows at test size.
+    """
+    page = 4096
+    span = 8 * page
+    monkeypatch.setattr(device_ops, "pinned_registration_span", lambda size: span)
+    allocator = alloc_cls(4 * span)
+
+    objects = []
+    # Three-page objects: every third one would straddle a boundary.
+    while (obj := allocator.allocate(torch.Size([3 * page]), torch.uint8)) is not None:
+        objects.append(obj)
+
+    try:
+        assert len(objects) == 8
+        for obj in objects:
+            first, last = obj.meta.address, obj.meta.address + obj.meta.phy_size - 1
+            assert first // span == last // span
+    finally:
+        for obj in objects:
+            obj.ref_count_down()
+        assert allocator.memcheck()
+        allocator.close()
+
+
+@pytest.mark.parametrize("alloc_cls", [MixedMemoryAllocator, PinMemoryAllocator])
+def test_paged_pinned_pool_rejects_several_registered_ranges(
+    alloc_cls: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fixed back-to-back pages cannot avoid a registration boundary."""
+    page = 4096
+    monkeypatch.setattr(device_ops, "pinned_registration_span", lambda size: 8 * page)
+
+    with pytest.raises(ValueError, match="registered in more than one range"):
+        alloc_cls(
+            32 * page,
+            use_paging=True,
+            shapes=[torch.Size([3 * page])],
+            dtypes=[torch.uint8],
+            fmt=MemoryFormat.KV_2LTD,
+        )
+
+
 def test_mixed_allocator_owns_returned_tensor_object():
     allocator = MixedMemoryAllocator(1024 * 1024)
 
@@ -322,7 +365,6 @@ def test_mixed_allocator_owns_returned_tensor_object():
 @pytest.mark.parametrize(
     "alloc_cls",
     [
-        HostMemoryAllocator,
         PinMemoryAllocator,
         GPUMemoryAllocator,
         MixedMemoryAllocator,
@@ -464,211 +506,6 @@ def test_memory_obj_metadata_to_and_from_dict():
     assert metadata_from_dict_2.dtype == dtype1
     assert metadata_from_dict_2.shapes == shapes
     assert metadata_from_dict_2.dtypes == dtypes
-
-
-@pytest.mark.parametrize(
-    "alloc_cls,custom_timeout,elapsed_time",
-    [
-        (HostMemoryAllocator, None, 360),
-        (PinMemoryAllocator, None, 360),
-        (GPUMemoryAllocator, None, 360),
-        (MixedMemoryAllocator, None, 360),
-        (HostMemoryAllocator, 60, 90),
-    ],
-)
-def test_pin_timeout(alloc_cls, custom_timeout, elapsed_time):
-    # Reset the singleton to ensure clean state
-    LMCStatsMonitor.DestroyInstance()
-    # Also reset the class variable to use the new singleton
-    TensorMemoryObj.monitor = LMCStatsMonitor.GetOrCreate()
-
-    # Reset and initialize PinMonitor
-    PinMonitor._instance = None
-    config = LMCacheEngineConfig.from_defaults()
-    PinMonitor.GetOrCreate(config)
-
-    try:
-        total_size = 1024 * 1024
-        allocator = alloc_cls(total_size)
-
-        # Create a memory object
-        data = allocator.allocate(torch.Size([4096]), torch.float)
-        assert data is not None
-
-        # Pin the object
-        data.pin()
-        assert data.metadata.pin_count == 1
-
-        # Get initial forced unpin count
-        monitor = LMCStatsMonitor.GetOrCreate()
-        initial_forced_unpin_count = monitor.interval_forced_unpin_count
-
-        # Get the PinMonitor instance that was used by pin()
-        pin_monitor = PinMonitor.GetOrCreate()
-
-        # Override timeout if custom timeout is specified
-        if custom_timeout is not None:
-            pin_monitor._pin_timeout_sec = custom_timeout
-
-        # Simulate timeout by manually setting register time in PinMonitor
-        obj_id = id(data)
-        with pin_monitor._objects_lock:
-            if obj_id in pin_monitor._pinned_objects:
-                memory_obj, _ = pin_monitor._pinned_objects[obj_id]
-                pin_monitor._pinned_objects[obj_id] = (
-                    memory_obj,
-                    time.time() - elapsed_time,
-                )
-
-        # Force a timeout check
-        pin_monitor._check_timeouts()
-
-        # Verify that pin_count is now 0
-        assert data.metadata.pin_count == 0
-
-        # Verify that forced unpin count increased
-        assert monitor.interval_forced_unpin_count == initial_forced_unpin_count + 1
-
-        allocator.close()
-    finally:
-        pass
-
-
-def test_pin_monitor_timeout():
-    """Test that PinMonitor correctly detects and handles pin timeouts."""
-
-    # Create a mock memory object for testing
-    class MockMemoryObjMetadata:
-        def __init__(self):
-            self.address = 12345
-            self.pin_count = 0
-            self.ref_count = 1
-
-    class MockMemoryObj:
-        def __init__(self):
-            self.meta = MockMemoryObjMetadata()
-            self.lock = threading.Lock()
-            self.parent_allocator = None
-
-        def unpin(self):
-            self.meta.pin_count -= 1
-            if self.meta.pin_count == 0:
-                PinMonitor.GetOrCreate().on_unpin(self)
-            if self.meta.pin_count < 0:
-                self.meta.pin_count = 0
-
-    # Reset PinMonitor singleton for testing
-    PinMonitor._instance = None
-
-    # Create PinMonitor with short timeout for testing
-    config = LMCacheEngineConfig.from_defaults(
-        pin_timeout_sec=1, pin_check_interval_sec=1
-    )
-    pin_monitor = PinMonitor.GetOrCreate(config)
-
-    # Create a mock memory object
-    mock_obj = MockMemoryObj()
-
-    # Test registration
-    pin_monitor.on_pin(mock_obj)
-    assert pin_monitor.get_monitored_count() == 1
-
-    # Test unregistration
-    pin_monitor.on_unpin(mock_obj)
-    assert pin_monitor.get_monitored_count() == 0
-
-    # Test timeout detection
-    try:
-        # Register object first
-        mock_obj.meta.pin_count = 1
-        pin_monitor.on_pin(mock_obj)
-
-        # Manually set old register time to simulate timeout
-        # Set to 2 seconds ago to exceed the 1 second timeout
-        obj_id = id(mock_obj)
-        with pin_monitor._objects_lock:
-            if obj_id in pin_monitor._pinned_objects:
-                memory_obj, _ = pin_monitor._pinned_objects[obj_id]
-                pin_monitor._pinned_objects[obj_id] = (
-                    memory_obj,
-                    time.time() - 2.0,
-                )
-
-        # Force a timeout check
-        pin_monitor._check_timeouts()
-
-        # Verify object was unpinned
-        assert mock_obj.meta.pin_count == 0
-        assert pin_monitor.get_monitored_count() == 0
-
-    finally:
-        pass
-
-
-def test_pin_monitor_background_thread():
-    """Test that PinMonitor background thread starts correctly."""
-    # Reset singleton and create with config
-    PinMonitor._instance = None
-    config = LMCacheEngineConfig.from_defaults()
-    pin_monitor = PinMonitor.GetOrCreate(config)
-
-    # PinMonitor auto-starts in __init__, so it should already be running
-    # PinMonitor now inherits from PeriodicThread, use is_running property
-    assert pin_monitor.is_running
-    assert pin_monitor._thread is not None
-    assert pin_monitor._thread.is_alive()
-
-    # Give thread a moment to start
-    time.sleep(0.1)
-
-    # Test basic functionality without stopping the thread
-    # (thread stopping is handled by daemon thread behavior)
-
-
-def test_tensor_memory_obj_pin_monitor_integration():
-    """Test integration between TensorMemoryObj and PinMonitor."""
-
-    # Create a simple allocator for testing
-    class MockAllocator:
-        def free(self, obj):
-            pass
-
-    # Create a real TensorMemoryObj
-    raw_data = torch.empty(100, dtype=torch.float32)
-    metadata = MemoryObjMetadata(
-        shape=torch.Size([100]),
-        dtype=torch.float32,
-        address=12345,
-        phy_size=400,
-        fmt=MemoryFormat.KV_2LTD,
-        ref_count=1,
-    )
-
-    allocator = MockAllocator()
-    memory_obj = TensorMemoryObj(raw_data, metadata, allocator)
-
-    # Get PinMonitor instance
-    pin_monitor = PinMonitor.GetOrCreate()
-    initial_count = pin_monitor.get_monitored_count()
-
-    # Test pinning registers with PinMonitor
-    memory_obj.pin()
-    assert pin_monitor.get_monitored_count() == initial_count + 1
-
-    # Test unpinning unregisters from PinMonitor
-    memory_obj.unpin()
-    assert pin_monitor.get_monitored_count() == initial_count
-
-    # Test multiple pins/unpins
-    memory_obj.pin()
-    memory_obj.pin()  # Pin twice
-    assert pin_monitor.get_monitored_count() == initial_count + 1
-
-    memory_obj.unpin()
-    assert pin_monitor.get_monitored_count() == initial_count + 1  # Still monitored
-
-    memory_obj.unpin()
-    assert pin_monitor.get_monitored_count() == initial_count  # Fully unregistered
 
 
 # =============================================================================

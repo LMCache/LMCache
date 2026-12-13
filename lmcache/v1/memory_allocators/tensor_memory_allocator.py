@@ -7,8 +7,7 @@ from typing import List, Optional, Union
 import torch
 
 # First Party
-from lmcache.observability import LMCStatsMonitor
-from lmcache.utils import _lmcache_nvtx_annotate, get_size_bytes
+from lmcache.v1.common.utils import _lmcache_nvtx_annotate, get_size_bytes
 from lmcache.v1.memory_management import (
     AddressManager,
     MemoryAllocatorInterface,
@@ -31,6 +30,7 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         tensor: torch.Tensor,
         align_bytes: int = AddressManager.ALIGN_BYTES,
         init_address_space: int | None = None,
+        segment_bytes: int | None = None,
     ) -> None:
         """
         Args:
@@ -38,6 +38,9 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
             align_bytes: The alignment requirement for allocations.
             init_address_space: Initial size of the address space. If None,
                 use the size of the provided tensor.
+            segment_bytes: If set, no object crosses a multiple of this many
+                bytes from the start of the tensor. Use it when the tensor's
+                memory is registered with the device in ranges of that length.
 
         Note:
             The `init_address_space` is used for lazy memory allocation.
@@ -50,12 +53,11 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         self.address_manager = AddressManager(
             self.buffer.numel() if init_address_space is None else init_address_space,
             align_bytes,
+            segment_bytes,
         )
 
         # For debugging purposes
         self.num_active_allocations = 0
-
-        self.stats_monitor = LMCStatsMonitor.GetOrCreate()
 
     @property
     def total_allocated_size(self) -> int:
@@ -95,12 +97,6 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
 
         # For debug
         self.num_active_allocations += 1
-
-        # Update stats
-        self.stats_monitor.update_local_cache_usage(
-            self.address_manager.total_allocated_size
-        )
-        self.stats_monitor.update_active_memory_objs_count(self.num_active_allocations)
 
         # Allocate the block
         raw_data = self._get_buffer_slice(block_start, raw_size)
@@ -166,12 +162,6 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         # For debug
         self.num_active_allocations += batch_size
 
-        # Update stats
-        self.stats_monitor.update_local_cache_usage(
-            self.address_manager.total_allocated_size
-        )
-        self.stats_monitor.update_active_memory_objs_count(self.num_active_allocations)
-
         tensor_mem_objs = []
         for raw_data, address in zip(raw_datas, addresses, strict=True):
             tensor_mem_objs.append(
@@ -211,12 +201,6 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         # For debug
         self.num_active_allocations -= 1
 
-        # Update stats
-        self.stats_monitor.update_local_cache_usage(
-            self.address_manager.total_allocated_size
-        )
-        self.stats_monitor.update_active_memory_objs_count(self.num_active_allocations)
-
     @_lmcache_nvtx_annotate
     def batched_free(
         self,
@@ -232,7 +216,9 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         Args:
             memory_objs: Memory objects to release back to the allocator.
             allocator_type: Optional allocator type string.
-            update_stats: Whether to update allocator statistics.
+            update_stats: Deprecated no-op, kept for interface compatibility
+                with callers that still pass it; allocator statistics are no
+                longer published from this class.
         """
         if not memory_objs:
             return
@@ -277,14 +263,6 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
 
         # For debug
         self.num_active_allocations -= total_count
-
-        if update_stats:
-            self.stats_monitor.update_local_cache_usage(
-                self.address_manager.total_allocated_size
-            )
-            self.stats_monitor.update_active_memory_objs_count(
-                self.num_active_allocations
-            )
 
     def memcheck(self) -> bool:
         """Check allocator consistency for debugging.

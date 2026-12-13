@@ -4,7 +4,7 @@
 A blocked-scale page stores, per block, all tokens' values and then all
 tokens' 4-byte scales, while LMCache chunk rows are token-major
 ``[vals | scale]``. The torch fallback must repack between the two exactly as
-the CUDA kernels do (``tests/v1/multiprocess/test_blocked_scale_format.py``),
+the CUDA kernels do (``tests/v1/platform/devices/cuda/test_blocked_scale_format.py``),
 rather than copying the page bytes as if they were token-major.
 """
 
@@ -13,8 +13,8 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import EngineKVFormat, TransferDirection
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import torch_ops
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
 
 _FMT = EngineKVFormat.NL_X_NB_BSV_BSS
 _BS = 4  # tokens per block

@@ -5,7 +5,7 @@ export ENGINE_NAME="SGLang"
 export ENGINE_DEFAULT_MODEL="Qwen/Qwen3-14B"
 
 ENGINE_SUPPORTED_TRANSFER_MODES=(lmcache_driven engine_driven)
-ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(zmq grpc)
+ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(grpc)
 
 # TODO(chunxiaozheng): Enable engine-driven hybrid-model coverage after the
 # shared EngineDrivenTransferContext supports multiple transfer groups.
@@ -17,7 +17,6 @@ ENGINE_COMMON_WORKLOAD_BLACKLIST=(
     deadlock
     lm_eval_preemption
     long_doc_qa_l2
-    restart_recovery
 )
 
 engine_setup_environment() {
@@ -50,6 +49,14 @@ engine_configure_workload() {
     local test_name="$1"
 
     case "$test_name" in
+        hma_dsv4_correctness)
+            export ENGINE_LAUNCH_PROFILE=hma_dsv4_correctness
+            ;;
+        multi_chunk_size)
+            # Keep short startup requests below one page so the LMCache
+            # heartbeat starts after both SGLang instances have registered.
+            export SGLANG_PAGE_SIZE=16
+            ;;
         long_doc_qa)
             # vLLM's stricter defaults are calibrated against its own
             # baseline. Initially require SGLang to improve TTFT while keeping
@@ -132,6 +139,11 @@ engine_add_lmcache_server_environment() {
     : "$environment_name"
 }
 
+engine_prepare_additional_instance() {
+    local instance_name="$1"
+    export SGLANG_LMCACHE_CONFIG_FILE="/tmp/lmcache_sglang_${BUILD_ID:-local_$$}_${instance_name}.yaml"
+}
+
 engine_write_lmcache_config() {
     cat > "$SGLANG_LMCACHE_CONFIG_FILE" <<EOF
 mp_host: ${LMCACHE_REQUEST_SCHEME}://127.0.0.1
@@ -140,6 +152,10 @@ extra_config:
   lmcache.mp.mq_timeout: ${LMCACHE_MP_MQ_TIMEOUT:-60}
   lmcache.mp.mp_transfer_mode: ${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}
 EOF
+    if [[ -n "${CLIENT_CHUNK_SIZE:-}" ]]; then
+        printf '  lmcache.mp.chunk_size: %s\n' "$CLIENT_CHUNK_SIZE" \
+            >> "$SGLANG_LMCACHE_CONFIG_FILE"
+    fi
 }
 
 engine_launch() {
@@ -147,7 +163,12 @@ engine_launch() {
     local port="$2"
     local device_index="$3"
     local log_file="$4"
+    shift 4
     local -a mode_args=()
+
+    if [[ -n "${SGLANG_PAGE_SIZE:-}" ]]; then
+        set -- --page-size "$SGLANG_PAGE_SIZE" "$@"
+    fi
 
     if [[ "$mode" == "lmcache" ]]; then
         engine_write_lmcache_config
@@ -170,6 +191,7 @@ engine_launch() {
             "${SGLANG_MEMORY_ARGS[@]}" \
             "${SGLANG_CONTEXT_ARGS[@]}" \
             "${SGLANG_DETERMINISTIC_ARGS[@]}" \
+            "$@" \
             > "$log_file" 2>&1 &
     ENGINE_PID=$!
 }
@@ -182,6 +204,22 @@ engine_launch_profile() {
     local log_file="$5"
 
     case "$profile" in
+        hma_dsv4_correctness)
+            engine_prepare_launch "$device_index"
+            SGLANG_JIT_DEEPGEMM_PRECOMPILE=0 \
+                engine_launch "$mode" "$port" "$device_index" "$log_file" \
+                    --tp "${TENSOR_PARALLEL_SIZE:-1}" \
+                    --load-format dummy \
+                    --json-model-override-args "${SGLANG_JSON_MODEL_OVERRIDE_ARGS}" \
+                    --trust-remote-code \
+                    --kv-cache-dtype fp8_e4m3 \
+                    --page-size 256 \
+                    --chunked-prefill-size "${MAX_NUM_BATCHED_TOKENS:-8192}" \
+                    --max-running-requests 1 \
+                    --random-seed 0 \
+                    --disable-decode-cuda-graph \
+                    --disable-prefill-cuda-graph
+            ;;
         default)
             engine_prepare_launch "$device_index"
             engine_launch "$mode" "$port" "$device_index" "$log_file"

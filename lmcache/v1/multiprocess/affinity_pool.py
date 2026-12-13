@@ -16,7 +16,7 @@ import queue
 import threading
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
@@ -28,7 +28,7 @@ class AffinityThreadPool:
     """Thread pool that routes tasks to workers by affinity key.
 
     Not thread-safe: the request transport must serialize calls to ``submit()``.
-    ZMQ submits from its main loop, while gRPC protects submission with a lock.
+    The gRPC servers protect submission with a lock.
 
     Args:
         max_workers: Number of worker threads.

@@ -11,7 +11,7 @@ Create a draft GitHub pull request from the current branch to the upstream repos
 
 ## Arguments
 
-`$ARGUMENTS` may contain:
+The request may specify:
 - First positional arg: base branch to merge into (default: auto-detect from upstream's default branch)
 - `--title 'PR title'`: override the PR title (default: auto-generated from changes)
 
@@ -40,7 +40,7 @@ Determine:
 - **Upstream remote**: the remote pointing to the upstream repo (look for the canonical org/repo)
 - **Fork owner**: extracted from the fork remote URL (e.g., `alice` from `git@github.com:alice/LMCache.git`)
 - **Upstream owner/repo**: extracted from the upstream remote URL
-- **Base branch**: from `$ARGUMENTS` or the upstream repo's default branch
+- **Base branch**: from the user request or the upstream repo's default branch
 
 ### 2. Check the branch is pushed
 
@@ -71,14 +71,15 @@ If there are many commits, also read the full diff to understand the changes:
 git diff <upstream_remote>/<base_branch>..HEAD
 ```
 
-Run `/pre-pr-check --scope branch` and address or report its findings before
-continuing. A clean agent review does not replace the submitting human's own
-line-by-line review.
+Read and follow `../pre-pr-check/SKILL.md` with scope `branch`, and address
+or report its findings before continuing. A clean agent review does not replace the
+submitting human's own line-by-line review.
 
-### 5. Generate the reviewer explainer
+### 5. Decide whether the PR needs a reviewer explainer
 
-Run `/create-pr-explainer` and use its validated artifact and publication
-details. Do not duplicate or weaken that skill's requirements in this workflow.
+Read and follow `../create-pr-explainer/SKILL.md` to assess the full PR diff.
+Use the validated artifact and publication details when generating a guide.
+When skipping, record the current head SHA and the reason in the PR description.
 
 ### 6. Draft the PR
 
@@ -93,18 +94,19 @@ Show the drafted title and body to the user and ask for confirmation before crea
 
 ### 7. Create the PR
 
-Use the `mcp__github__create_pull_request` tool:
-- `owner`: upstream repo owner
-- `repo`: upstream repo name
-- `head`: `<fork_owner>:<branch_name>`
-- `base`: the base branch
-- `title`: the PR title
-- `body`: the PR body
-- `draft`: true
+Use an available GitHub integration, or `gh pr create` if no suitable integration
+is available. Map the following values to the selected tool's arguments:
+
+- Repository: upstream owner/repo
+- Head: `<fork_owner>:<branch_name>`
+- Base: the base branch
+- Title: the confirmed PR title
+- Body: the confirmed PR body
+- Draft: enabled (for `gh`, use `--draft`)
 
 ### 8. Report
 
-Print the PR URL and the HTML explainer location so the user can review both.
+Print the PR URL and the explainer link if generated, or the reason it was skipped.
 
 ## Important Notes
 
@@ -116,5 +118,7 @@ Print the PR URL and the HTML explainer location so the user can review both.
   submitting human may do that after completing the PR template's self-review
   checklist.
 - On every later AI-assisted code update, convert the PR back to draft first,
-  then refresh the title, description, and HTML explainer for the new head.
-  Never treat an earlier human review as covering later AI-generated changes.
+  then refresh the title, description, and validation evidence for the new head.
+  Follow `../create-pr-explainer/SKILL.md` to record whether to refresh, keep,
+  or skip the explainer. Never treat an earlier human review as covering later
+  AI-generated changes.
