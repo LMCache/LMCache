@@ -383,7 +383,9 @@ class LookupModule(DiscoverableModule):
             if layout_desc is not None:
                 token_hasher = registry.get_token_hasher(*layout_key)
                 attn_desc = registry.find_attn_desc(*layout_key)
-                shards = registry.find_shard_replication_desc(*layout_key)
+                shard_replication_desc = registry.find_shard_replication_desc(
+                    *layout_key
+                )
                 group_layout_descs = registry.find_group_layout_descs(*layout_key)
                 unfull = registry.find_group_unfull_chunk_layout_descs(*layout_key)
         self._ctx.event_bus.publish(
@@ -469,7 +471,7 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key, (attn_desc, shards))
+        session.begin_lookup(key, (attn_desc, shard_replication_desc))
 
         if not group_layout_descs:
             logger.error(
@@ -520,7 +522,7 @@ class LookupModule(DiscoverableModule):
                         key,
                         chunk_hashes[:start_chunk],
                         list(range(attn_desc.num_object_groups)),
-                        shards,
+                        shard_replication_desc,
                     ),
                     start_chunk,
                 )
@@ -528,6 +530,7 @@ class LookupModule(DiscoverableModule):
 
         # Prefetch only [start, end); status offsets hits back to absolute.
         suffix_hashes = chunk_hashes[start_chunk:]
+        lookup = (key, shard_replication_desc, unfull)
         if not suffix_hashes:
             # Every full chunk is engine-covered, or there is none: nothing to
             # lock or prefetch. The empty job still reports the covered prefix
@@ -540,7 +543,7 @@ class LookupModule(DiscoverableModule):
                 attn_desc=attn_desc,
                 start_chunk=start_chunk,
                 engine_covered_chunks=start_chunk,
-                lookup=(key, shards, unfull),
+                lookup=lookup,
             )
             return
 
@@ -583,7 +586,7 @@ class LookupModule(DiscoverableModule):
                 list(range(attn_desc.num_object_groups)),
                 group_layout_descs,
                 attn_desc,
-                shards,
+                shard_replication_desc,
             ),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
@@ -609,7 +612,7 @@ class LookupModule(DiscoverableModule):
                 ),
                 model_name=model_name,
                 cache_salt=key.cache_salt,
-                lookup=(key, shards, unfull),
+                lookup=lookup,
             )
         )
 
@@ -1008,7 +1011,7 @@ class LookupModule(DiscoverableModule):
             job.request_id, job.token_hasher
         )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
-            self._lock_unfull_chunk(job, found_count)
+            self._lock_unfull_chunk(job, found_count) if job.lookup else (0, 0, {})
         )
         session.record_prefetch_result(
             found_count,
@@ -1095,8 +1098,7 @@ class LookupModule(DiscoverableModule):
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
-        if job.lookup is None:
-            return 0, 0, {}
+        assert job.lookup is not None
         key, shard_replication_desc, group_layout_descs = job.lookup
         token_hasher, attn_desc = job.token_hasher, job.attn_desc
         chunk_size = job.chunk_size

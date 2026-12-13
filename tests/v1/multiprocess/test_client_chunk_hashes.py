@@ -261,7 +261,7 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK
     if not registered:
-        ctx.layout_desc_registry.find.return_value = None
+        ctx.layout_desc_registry.get_chunk_size.side_effect = ValueError
     tokens = _tokens(4 * CHUNK)
     # Hashed at twice the server's chunk size: half the hashes for [0, end).
     token_hasher = TokenHasher(CHUNK)
