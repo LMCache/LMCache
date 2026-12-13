@@ -36,6 +36,8 @@ class GrpcMultiprocessServerBase(RequestServer):
     ``max_cpu_workers``, and how the server is started and stopped.
     """
 
+    legacy_layout = False
+
     def __init__(
         self,
         bind_url: str,
@@ -88,7 +90,10 @@ class GrpcMultiprocessServerBase(RequestServer):
                 f"add_{binding.descriptor.name}Servicer_to_server",
             )
             service_handlers = build_service_handlers(
-                binding, handlers_by_operation, self._rpc_client
+                binding,
+                handlers_by_operation,
+                self._rpc_client,
+                legacy_layout=self.legacy_layout,
             )
             add_servicer(self._make_servicer(binding, service_handlers), server)
         register_grpc_services(modules, server)

@@ -39,6 +39,7 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    with_engine_id,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.p2p import P2PClient
@@ -143,13 +144,16 @@ class _Calls:
     lookup: tuple[IPCCacheServerKey, int] | None = None
     allocation: tuple[int, str, list[BlockAllocationRecord]] | None = None
     clear_force: bool | None = None
+    legacy_layout: bool = False
 
 
-@pytest.fixture(params=_GRPC_SERVER_MODES)
+@pytest.fixture(params=[*_GRPC_SERVER_MODES, "blend"])
 def grpc_client(
     request: pytest.FixtureRequest,
 ) -> Iterator[tuple[RequestClient, _Calls]]:
-    calls = _Calls()
+    calls = _Calls(legacy_layout=request.param == "blend")
+    expected_id = None if calls.legacy_layout else "replica"
+    expected_configs = with_engine_id({"blend": True}, expected_id)
 
     class FakeModules:
         @request_handler(HandlerType.BLOCKING)
@@ -182,7 +186,7 @@ def grpc_client(
             instance_id: int,
             skipped_chunks: tuple[tuple[int, ...], ...] = (),
         ) -> PrepareStoreResponse:
-            assert key.request_configs == {"blend": True}
+            assert key.request_configs == expected_configs
             assert instance_id == 7
             return PrepareStoreResponse(
                 context={
@@ -203,7 +207,7 @@ def grpc_client(
             chunk_start: int = 0,
             chunk_count: int = 0,
         ) -> PrepareRetrieveResponse:
-            assert key.request_configs == {"blend": True}
+            assert key.request_configs == expected_configs
             assert instance_id == 7
             assert (chunk_start, chunk_count) == (2, 3)
             return PrepareRetrieveResponse(
@@ -227,6 +231,7 @@ def grpc_client(
         ) -> RegisterEngineDrivenContextResponse:
             assert payload.num_physical_slots == 32
             assert payload.chunk_size == 32
+            assert payload.engine_id == expected_id
             return RegisterEngineDrivenContextResponse("shared-memory", 4096)
 
         @request_handler(HandlerType.BLOCKING)
@@ -258,6 +263,7 @@ def grpc_client(
             self, key: IPCCacheServerKey, tp_size: int
         ) -> CBUnifiedLookupResult | None:
             assert key.model_name == "model"
+            assert key.request_configs == expected_configs
             assert tp_size == 2
             return CBUnifiedLookupResult(
                 prefix_coverage_tokens=16,
@@ -282,7 +288,8 @@ def grpc_client(
         max_cpu_workers=2,
         max_gpu_workers=1,
         grpc_server_workers=4,
-        grpc_server_mode=request.param,
+        grpc_server_mode="aio" if calls.legacy_layout else request.param,
+        engine_type="blend" if calls.legacy_layout else "default",
     )
     server = build_grpc_request_server([modules], config)
     server.start()
@@ -696,11 +703,14 @@ def test_generated_grpc_services_communicate_end_to_end(
         end=3,
         request_id="request",
         cache_salt="tenant",
-        request_configs={"blend": True},
+        request_configs=with_engine_id({"blend": True}, "replica"),
     )
 
     assert client.lookup(key, 2).result(timeout=5) is None
     assert calls.lookup == (key, 2)
+    assert calls.lookup[0].request_configs == (
+        {"blend": True} if calls.legacy_layout else key.request_configs
+    )
     assert client.store(key, 7, [[1, 2], [3]], b"input-event").result(5) == (
         b"output-event",
         True,
@@ -737,6 +747,7 @@ def test_generated_grpc_services_communicate_end_to_end(
             use_mla=False,
             chunk_size=32,
             num_physical_slots=32,
+            engine_id="replica",
         )
     ).result(5)
     assert registration == RegisterEngineDrivenContextResponse("shared-memory", 4096)

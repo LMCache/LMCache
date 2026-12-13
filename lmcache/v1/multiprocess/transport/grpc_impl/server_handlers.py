@@ -3,14 +3,17 @@
 
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Callable
 import inspect
 
 # Third Party
+from google.protobuf.message import Message
 import grpc
 
 # First Party
+from lmcache.v1.common import custom_types
 from lmcache.v1.multiprocess.request_handler import (
     BoundRequestHandler,
     HandlerType,
@@ -116,10 +119,30 @@ def validate_method_handler(
         )
 
 
+def _decode_legacy_layout(codec: GrpcMethodCodec, request: Message) -> tuple[Any, ...]:
+    """Keep registration and cache keys in the legacy scope before dispatch."""
+    if (
+        codec.operation.startswith("register_")
+        and "engine_id" in request.DESCRIPTOR.fields_by_name
+    ):
+        request.ClearField("engine_id")
+    return tuple(
+        replace(
+            arg, request_configs=custom_types.with_engine_id(arg.request_configs, None)
+        )
+        if isinstance(arg, custom_types.IPCCacheServerKey)
+        and custom_types.ENGINE_ID_CONFIG in (arg.request_configs or {})
+        else arg
+        for arg in codec.request_decoder(request)
+    )
+
+
 def build_service_handlers(
     binding: ServiceBinding,
     handlers_by_operation: dict[str, BoundRequestHandler],
     rpc_client: type | None = None,
+    *,
+    legacy_layout: bool = False,
 ) -> dict[str, GrpcRequestHandler]:
     """Match every method of a generated service with its module handler.
 
@@ -157,7 +180,11 @@ def build_service_handlers(
                 if bound_handler is not None
                 else False
             ),
-            request_decoder=method_codec.request_decoder,
+            request_decoder=(
+                partial(_decode_legacy_layout, method_codec)
+                if legacy_layout
+                else method_codec.request_decoder
+            ),
             response_encoder=method_codec.response_encoder,
         )
     return service_handlers

@@ -5,9 +5,11 @@
 import importlib.util
 
 # First Party
+from lmcache.v1.common.custom_types import ENGINE_LAYOUT_ROUTING
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_module import EngineModule
+from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
     GrpcAioMultiprocessServer,
 )
@@ -77,6 +79,11 @@ def build_grpc_request_server(
         rpc_client=rpc_client,
     )
     try:
+        server.legacy_layout = mp_config.engine_type == "blend" and not any(
+            isinstance(module, ManagementModule)
+            and ENGINE_LAYOUT_ROUTING in module.get_experimental()
+            for module in modules
+        )
         server.add_modules(modules)
     except BaseException:
         server.close(wait=True)

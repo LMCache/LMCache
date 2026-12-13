@@ -37,7 +37,6 @@ from lmcache.v1.client.worker_transfer import (
     create_transfer_context,
 )
 from lmcache.v1.common.custom_types import (
-    ENGINE_LAYOUT_ROUTING,
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
@@ -684,6 +683,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -711,19 +711,6 @@ class LMCacheMPSchedulerAdapter:
                 f"All LMCache servers must share the same chunk_size, got {chunk_sizes}"
             )
         self.lmcache_tokens_per_chunk = unique_sizes.pop()
-        self.engine_id = None
-        if engine_id is not None:
-            routing_support = {
-                ENGINE_LAYOUT_ROUTING in get_experimental(client, timeout=mq_timeout)
-                for client in self.req_clients.values()
-            }
-            if len(routing_support) > 1:
-                for client in self.req_clients.values():
-                    client.close()
-                raise ValueError("LMCache servers must agree on engine layout routing")
-            if True in routing_support:
-                self.engine_id = engine_id
-
         if self.lmcache_tokens_per_chunk % vllm_block_size != 0:
             raise ValueError(
                 f"LMCache chunk size {self.lmcache_tokens_per_chunk} must be a "
@@ -1554,9 +1541,7 @@ class LMCacheMPWorkerAdapter:
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
         )
-        self.engine_id = (
-            engine_id if ENGINE_LAYOUT_ROUTING in self.experimental else None
-        )
+        self.engine_id = engine_id
         self.dispatcher: "Dispatcher | None" = None
 
         # Health state (shared with heartbeat thread)

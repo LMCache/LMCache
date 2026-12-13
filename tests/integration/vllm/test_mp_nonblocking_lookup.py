@@ -16,6 +16,7 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPSchedulerAdapter,
     ParallelStrategy,
 )
+from lmcache.v1.common.custom_types import get_engine_id
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.transport.futures import MessagingFuture
 
@@ -74,12 +75,6 @@ class Client:
         """Advertise the fixed chunk64 test geometry."""
         return ready(64)
 
-    experimental: tuple[str, ...] = ()
-
-    def get_experimental(self) -> MessagingFuture[Any]:
-        """Advertise this endpoint's optional capabilities."""
-        return ready(self.experimental)
-
     def lookup(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
         assert key.world_size == 1 and tp_size == 1
@@ -128,13 +123,9 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         nonblocking: bool | str | None = None,
         extra_config: dict[str, Any] | None = None,
         engine_id: str | None = None,
-        server_routing: tuple[bool, ...] = (),
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
         clients = [Client() for _ in range(count)]
-        for client, supports_routing in zip(clients, server_routing, strict=False):
-            if supports_routing:
-                client.experimental = (adapter_module.ENGINE_LAYOUT_ROUTING,)
         urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
             adapter_module.RequestClientFactory,
@@ -174,36 +165,6 @@ def submit(adapter: LMCacheMPSchedulerAdapter, clients: list[Client]) -> None:
     )
     for client in clients:
         client.ack.set_result(None)
-
-
-@pytest.mark.parametrize(
-    "engine_id, supports_routing", [("replica", True), ("replica", False), (None, True)]
-)
-def test_lookup_and_release_use_one_engine_route(
-    make_adapter: AdapterFactory,
-    engine_id: str | None,
-    supports_routing: bool,
-) -> None:
-    adapter, clients = make_adapter(
-        count=2, engine_id=engine_id, server_routing=(supports_routing,) * 2
-    )
-    submit(adapter, clients)
-
-    route = "lmcache.routing.engine_id"
-    expected = engine_id if supports_routing else None
-    key = clients[0].lookups[0]
-    adapter.free_lookup_locks(key.token_bytes, 0, key.end, key.request_id)
-    for client in clients:
-        assert client.lookups[0] == key
-        for sent_key in (client.lookups[0], client.frees[0]):
-            assert (sent_key.request_configs or {}).get(route) == expected
-
-
-def test_engine_route_requires_agreement_across_servers(
-    make_adapter: AdapterFactory,
-) -> None:
-    with pytest.raises(ValueError, match="agree on engine layout routing"):
-        make_adapter(count=2, engine_id="replica", server_routing=(True, False))
 
 
 def test_reserving_last_token_preserves_full_request_identity(
@@ -514,7 +475,7 @@ def test_status_exception_is_requeried_without_raising(
 def test_unequal_hits_release_only_excess_tail_once(
     make_adapter: AdapterFactory,
 ) -> None:
-    adapter, clients = make_adapter(2)
+    adapter, clients = make_adapter(2, engine_id="replica")
     submit(adapter, clients)
     for client, chunks in zip(clients, (4, 2), strict=True):
         client.status.set_result(chunks * 64)
@@ -523,6 +484,13 @@ def test_unequal_hits_release_only_excess_tail_once(
     assert [(key.start, key.end) for key in clients[0].frees] == [(128, 256)]
     assert not clients[1].frees
     assert all(client.queries == ["r"] for client in clients)
+    key = clients[0].lookups[0]
+    adapter.free_lookup_locks(key.token_bytes, 0, 128, key.request_id)
+    for client in clients:
+        assert client.lookups == [key]
+        assert get_engine_id(client.lookups[0].request_configs) == "replica"
+        assert (client.frees[-1].start, client.frees[-1].end) == (0, 128)
+        assert all(get_engine_id(k.request_configs) == "replica" for k in client.frees)
 
 
 def test_cleanup_discards_old_status_before_request_id_reuse(
