@@ -16,6 +16,7 @@ import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
+from lmcache.v1.common.engine_dtype import kv_dtype_tag_code
 
 
 class SGLangUnifiedKVAdapter:
@@ -52,6 +53,39 @@ class SGLangUnifiedKVAdapter:
             model_config.attention_arch == AttentionArch.MLA
             or is_deepseek_v4(model_config.hf_config)
         )
+
+    def kv_dtype_tag(self, model_config: Any) -> str:
+        """Build vLLM's configuration-style dtype tag for this SGLang cache.
+
+        Args:
+            model_config: Resolved SGLang model and checkpoint configuration.
+
+        Returns:
+            The attention dtype code and any configured convolution or SSM codes.
+        """
+        # Third Party
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_model
+
+        cache_dtype = get_model().kv_cache_dtype
+        parts = [
+            kv_dtype_tag_code(
+                model_config.dtype if cache_dtype == "auto" else cache_dtype
+            )
+        ]
+        if ComponentType.MAMBA in self.tree_components:
+            conv_dtype = envs.SGLANG_MAMBA_CONV_DTYPE
+            if conv_dtype.is_set():
+                parts.append(f"mamba:{kv_dtype_tag_code(conv_dtype.get())}")
+            ssm_dtype = envs.SGLANG_MAMBA_SSM_DTYPE.get() or getattr(
+                model_config.hf_text_config, "mamba_ssm_dtype", None
+            )
+            if ssm_dtype:
+                parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
+
+        # TODO(@chunxiaozheng): Extend dtype identity to cover indexer precision
+        # and PLE state once both engines describe those cache formats.
+        return "|".join(parts)
 
     def reset_mamba_checkpoint_metadata(self, indices: torch.Tensor) -> None:
         """Reset ReplaySSM cursors that are not persisted by LMCache."""
