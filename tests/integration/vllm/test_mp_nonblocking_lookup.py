@@ -128,11 +128,13 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         nonblocking: bool | str | None = None,
         extra_config: dict[str, Any] | None = None,
         engine_id: str | None = None,
+        server_routing: tuple[bool, ...] = (),
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
         clients = [Client() for _ in range(count)]
-        if engine_id is not None:
-            clients[0].experimental = (adapter_module.ENGINE_LAYOUT_ROUTING,)
+        for client, supports_routing in zip(clients, server_routing, strict=False):
+            if supports_routing:
+                client.experimental = (adapter_module.ENGINE_LAYOUT_ROUTING,)
         urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
             adapter_module.RequestClientFactory,
@@ -174,16 +176,34 @@ def submit(adapter: LMCacheMPSchedulerAdapter, clients: list[Client]) -> None:
         client.ack.set_result(None)
 
 
-def test_replica_id_follows_each_servers_layout_capability(make_adapter):
-    adapter, clients = make_adapter(count=2, engine_id="replica")
+@pytest.mark.parametrize(
+    "engine_id, supports_routing", [("replica", True), ("replica", False), (None, True)]
+)
+def test_lookup_and_release_use_one_engine_route(
+    make_adapter: AdapterFactory,
+    engine_id: str | None,
+    supports_routing: bool,
+) -> None:
+    adapter, clients = make_adapter(
+        count=2, engine_id=engine_id, server_routing=(supports_routing,) * 2
+    )
     submit(adapter, clients)
 
-    first, second = (client.lookups[0] for client in clients)
-    adapter.free_lookup_locks(first.token_bytes, 0, first.end, first.request_id)
     route = "lmcache.routing.engine_id"
-    for routed, legacy in ((first, second), (clients[0].frees[0], clients[1].frees[0])):
-        assert (routed.request_configs or {}).get(route) == "replica"
-        assert route not in (legacy.request_configs or {})
+    expected = engine_id if supports_routing else None
+    key = clients[0].lookups[0]
+    adapter.free_lookup_locks(key.token_bytes, 0, key.end, key.request_id)
+    for client in clients:
+        assert client.lookups[0] == key
+        for sent_key in (client.lookups[0], client.frees[0]):
+            assert (sent_key.request_configs or {}).get(route) == expected
+
+
+def test_engine_route_requires_agreement_across_servers(
+    make_adapter: AdapterFactory,
+) -> None:
+    with pytest.raises(ValueError, match="agree on engine layout routing"):
+        make_adapter(count=2, engine_id="replica", server_routing=(True, False))
 
 
 def test_reserving_last_token_preserves_full_request_identity(

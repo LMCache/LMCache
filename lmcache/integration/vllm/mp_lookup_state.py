@@ -47,7 +47,6 @@ class _Server:
     """One server's progress through a lookup."""
 
     client: RequestClient
-    key: IPCCacheServerKey
 
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
@@ -107,7 +106,6 @@ class LookupState:
         tokens_per_chunk: int,
         timeout: float,
         blocking_lookup: bool,
-        server_keys: Mapping[str, IPCCacheServerKey] | None = None,
     ) -> None:
         """
         Args:
@@ -119,7 +117,6 @@ class LookupState:
             blocking_lookup: Whether ``on_scheduler_check`` waits for the
                 QUERY_PREFETCH_STATUS replies in flight. LOOKUP replies are
                 never waited for.
-            server_keys: Optional routing key for each backing server.
         """
         self._key = key
         self._tp_size = tp_size
@@ -128,10 +125,7 @@ class LookupState:
         self._blocking_lookup = blocking_lookup
 
         # Progress of every server, keyed by URL.
-        self._servers = {
-            url: _Server(client, server_keys[url] if server_keys else key)
-            for url, client in clients.items()
-        }
+        self._servers = {url: _Server(client) for url, client in clients.items()}
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
@@ -145,7 +139,7 @@ class LookupState:
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(server.key, self._tp_size)
+                future = server.client.lookup(self._key, self._tp_size)
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -396,7 +390,7 @@ class LookupState:
                     continue
 
                 tail_key = replace(
-                    server.key,
+                    self._key,
                     start=common_tokens,
                     end=min(
                         server.hit_tokens, num_packed_tokens(self._key.token_bytes)

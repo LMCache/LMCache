@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -680,7 +680,6 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
-        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -708,12 +707,18 @@ class LMCacheMPSchedulerAdapter:
                 f"All LMCache servers must share the same chunk_size, got {chunk_sizes}"
             )
         self.lmcache_tokens_per_chunk = unique_sizes.pop()
-        self._scoped_layout_servers = {
-            url
-            for url, client in self.req_clients.items()
-            if engine_id is not None
-            and ENGINE_LAYOUT_ROUTING in get_experimental(client, timeout=mq_timeout)
-        }
+        self.engine_id = None
+        if engine_id is not None:
+            routing_support = {
+                ENGINE_LAYOUT_ROUTING in get_experimental(client, timeout=mq_timeout)
+                for client in self.req_clients.values()
+            }
+            if len(routing_support) > 1:
+                for client in self.req_clients.values():
+                    client.close()
+                raise ValueError("LMCache servers must agree on engine layout routing")
+            if True in routing_support:
+                self.engine_id = engine_id
 
         if self.lmcache_tokens_per_chunk % vllm_block_size != 0:
             raise ValueError(
@@ -921,9 +926,6 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
-            server_keys={
-                url: self._key_for_server(key, url) for url in self.req_clients
-            },
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1103,7 +1105,7 @@ class LMCacheMPSchedulerAdapter:
         ).no_worker_id_version()
         for url in self._server_urls:
             self.req_clients[url].free_lookup_locks(
-                self._key_for_server(base_key, url), self.tp_size, extra_ranges
+                base_key, self.tp_size, extra_ranges
             )
 
     def end_session(self, request_id: str) -> None:
@@ -1280,11 +1282,6 @@ class LMCacheMPSchedulerAdapter:
                 ]
             )
             self._announced_kv_hashes[server_url].clear()
-
-    def _key_for_server(self, key: IPCCacheServerKey, url: str) -> IPCCacheServerKey:
-        if self.engine_id is None or url in self._scoped_layout_servers:
-            return key
-        return replace(key, request_configs=with_engine_id(key.request_configs, None))
 
     def _create_key(
         self,
