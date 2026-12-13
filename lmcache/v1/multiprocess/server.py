@@ -162,7 +162,9 @@ class MPCacheServer:
             if isinstance(module, LMCacheDrivenTransferModule):
                 return {
                     i: e.cache_context
-                    for i, e in module.context_entries_snapshot().items()
+                    for i, e in module.context_entries_snapshot(
+                        include_scoped=True
+                    ).items()
                 }
         return None
 

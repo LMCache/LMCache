@@ -62,6 +62,7 @@ def _register(
     model: str = "m",
     age_s: float = 0.0,
     worker_set_id: str | None = None,
+    engine_id: str | None = None,
 ) -> MagicMock:
     """Register an instance via the public API; return its cache context.
 
@@ -96,11 +97,22 @@ def _register(
             engine_group_infos=[],
             event_profile=None,
             worker_set_id=worker_set_id,
+            engine_id=engine_id,
         )
     finally:
         if age_s:
             monkeypatch.setattr(gpu_mod.time, "monotonic", real_monotonic)
     return cache_context
+
+
+def test_legacy_worker_snapshot_excludes_scoped_contexts(monkeypatch) -> None:
+    module = _module(monkeypatch)
+    _register(module, monkeypatch, 1, engine_id="engine-a")
+    _register(module, monkeypatch, 2)
+
+    assert list(module.context_entries_snapshot()) == [2]
+    assert set(module.context_entries_snapshot(include_scoped=True)) == {1, 2}
+    assert module.report_status()["registered_gpu_ids"] == [2, 1]
 
 
 def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:

@@ -403,10 +403,6 @@ class ContextEntry:
         self.cache_context.close()
 
     @property
-    def registration_key(self) -> tuple[str, int, str | None]:
-        return self.model_name, self.world_size, self.engine_id
-
-    @property
     def chunk_size(self) -> int:
         """Return the effective logical tokens per LMCache chunk."""
         return self.token_hasher.chunk_size
@@ -571,15 +567,16 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 entry.last_seen = now
             return entry
 
-    def context_entries_snapshot(self) -> dict[int, ContextEntry]:
-        """Return a shallow copy of the registry for iteration or status.
-
-        Returns:
-            A new dict mapping instance ID to entry; does not refresh
-            last-seen times.
-        """
+    def context_entries_snapshot(
+        self, *, include_scoped: bool = False
+    ) -> dict[int, ContextEntry]:
+        """Return worker metadata. Legacy consumers see unscoped entries."""
         with self._lock:
-            return dict(self._cache_contexts)
+            return {
+                iid: entry
+                for iid, entry in self._cache_contexts.items()
+                if include_scoped or entry.engine_id is None
+            }
 
     def touch_instance(self, instance_id: int) -> bool:
         """Refresh the worker's last-seen time and mark it ping-proven.
@@ -697,7 +694,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
 
-        entries = self.context_entries_snapshot().items()
+        entries = self.context_entries_snapshot(include_scoped=True).items()
         for instance_id, entry in sorted(
             entries, key=lambda item: item[1].engine_id is not None
         ):
@@ -818,12 +815,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "worker_set_id cannot change for a registered instance"
                 )
             for registered_id, entry in self._cache_contexts.items():
-                same_context = entry.registration_key == (
+                same_context = (entry.model_name, entry.world_size) == (
                     model_name,
                     world_size,
-                    engine_id,
                 )
-                if same_context and entry.event_profile != event_profile:
+                if (
+                    same_context
+                    and entry.engine_id == engine_id
+                    and entry.event_profile != event_profile
+                ):
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "
                         f"for model {model_name!r}, world size {world_size}"

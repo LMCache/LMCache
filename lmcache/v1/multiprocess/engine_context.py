@@ -2,10 +2,8 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
-from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
-from functools import partial
+from dataclasses import dataclass, field, replace
 from typing import TypedDict
 import threading
 
@@ -14,18 +12,15 @@ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDe
 from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     get_engine_id,
-    with_engine_id,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     UNFULL_CHUNK_ATTRIBUTE,
-    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
-    ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
@@ -50,9 +45,9 @@ class _LayoutDescEntry:
     """Stored layout descriptor and its active registration count."""
 
     chunk_size: int
-    token_hasher: TokenHasher
+    token_hasher: TokenHasher = field(compare=False)
     layout_desc: MemoryLayoutDesc
-    ref_count: int
+    ref_count: int = field(compare=False)
     attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
     """Cross-chunk attention windows of all object groups, in object-group
     order. Defaults to a single full-attention group."""
@@ -65,8 +60,13 @@ class _LayoutDescEntry:
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
 
+    @property
+    def shard_geometry(self) -> "ShardGeometry | None":
+        if self.group_layout_descs:
+            return tuple(sorted(self.group_layout_descs)), self.shard_replication_desc
+        return None
 
-PrefetchLayout = tuple[TokenHasher, Callable[[list[bytes]], list[GroupedObjectKeys]]]
+
 ShardGeometry = tuple[tuple[int, ...], ShardReplicationDesc]
 
 
@@ -164,7 +164,7 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
 
 
 class LayoutDescRegistry:
-    """Layouts and hashing metadata keyed by model, world size and optional engine ID.
+    """Layouts and hashing metadata grouped by engine, with a legacy group.
 
     Modules write to this thread-safe registry when KV caches are registered.
     Consumers read the layout, chunk size, and token hasher from the same entry
@@ -174,7 +174,7 @@ class LayoutDescRegistry:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[tuple[str, int, str | None], _LayoutDescEntry] = {}
+        self._engines: dict[str | None, dict[tuple[str, int], _LayoutDescEntry]] = {}
         self._lock = threading.RLock()
 
     def register(
@@ -222,7 +222,7 @@ class LayoutDescRegistry:
         """
         if engine_id == "":
             raise InvalidRequestError("Engine ID must be non-empty when supplied")
-        key = (model_name, world_size, engine_id)
+        key = (model_name, world_size)
         attn_desc = replace(attn_desc, world_size=world_size)
         if (
             shard_replication_desc.num_object_groups
@@ -248,9 +248,10 @@ class LayoutDescRegistry:
                 gid: layout_desc for gid in range(attn_desc.num_object_groups)
             }
         with self._lock:
-            entry = self._registry.get(key)
+            layouts = self._engines.setdefault(engine_id, {})
+            entry = layouts.get(key)
             if entry is None:
-                self._registry[key] = _LayoutDescEntry(
+                layouts[key] = _LayoutDescEntry(
                     chunk_size=chunk_size,
                     token_hasher=TokenHasher(
                         chunk_size=chunk_size, hash_algorithm=hash_algorithm
@@ -300,17 +301,33 @@ class LayoutDescRegistry:
             model_name: The model name.
             world_size: The world size.
         """
-        key = (model_name, world_size, engine_id)
+        key = (model_name, world_size)
         with self._lock:
-            entry = self._registry.get(key)
-            if entry is None:
+            layouts = self._engines.get(engine_id)
+            if layouts is None or (entry := layouts.get(key)) is None:
                 return
+            if entry.ref_count == 1:
+                del layouts[key]
+                if not layouts:
+                    del self._engines[engine_id]
+            else:
+                entry.ref_count -= 1
 
-            if entry.ref_count <= 1:
-                self._registry.pop(key)
-                return
+    def _find_entry(
+        self, model_name: str, world_size: int, engine_id: str | None
+    ) -> _LayoutDescEntry | None:
+        layouts = self._engines.get(engine_id)
+        return layouts.get((model_name, world_size)) if layouts is not None else None
 
-            entry.ref_count -= 1
+    def find_engine_layouts(
+        self, engine_id: str
+    ) -> dict[tuple[str, int], MemoryLayoutDesc]:
+        """Read the registered layouts for one engine ID."""
+        with self._lock:
+            return {
+                key: entry.layout_desc
+                for key, entry in self._engines.get(engine_id, {}).items()
+            }
 
     def find(
         self, model_name: str, world_size: int, engine_id: str | None = None
@@ -325,7 +342,7 @@ class LayoutDescRegistry:
             The layout descriptor if found, otherwise None.
         """
         with self._lock:
-            entry = self._registry.get((model_name, world_size, engine_id))
+            _, entry = self._resolve_entry(model_name, world_size, engine_id)
             if entry is None:
                 return None
             return entry.layout_desc
@@ -334,36 +351,33 @@ class LayoutDescRegistry:
         """Allow related layout reads to observe one registration state."""
         return self._lock
 
-    def resolve_prefetch_layout(self, key: IPCCacheServerKey) -> PrefetchLayout | None:
-        """Bind a prefetch to one registration, preferring legacy for unscoped keys."""
-        model, size, engine_id = layout_registry_key(key)
-        with self._lock:
-            if engine_id is None and (model, size, None) not in self._registry:
-                candidates = self._matching_keys(model, size)
-                if len(candidates) > 1:
-                    raise InvalidRequestError("Multiple engine layouts match")
-                if candidates:
-                    _, _, engine_id = candidates[0]
-                    key = replace(
-                        key,
-                        request_configs=with_engine_id(key.request_configs, engine_id),
-                    )
-            entry = self._registry.get((model, size, engine_id))
-            if entry is None or not entry.group_layout_descs:
-                return None
-            return entry.token_hasher, partial(
-                ipc_key_to_grouped_object_keys,
-                key,
-                object_group_ids=list(range(entry.attn_desc.num_object_groups)),
-                group_layout_descs=entry.group_layout_descs,
-                attn_desc=entry.attn_desc,
-                shard_replication_desc=entry.shard_replication_desc,
-            )
+    def _matching_entries(
+        self, pair: tuple[str, int]
+    ) -> list[tuple[str | None, _LayoutDescEntry]]:
+        return [
+            (scope, layouts[pair])
+            for scope, layouts in self._engines.items()
+            if pair in layouts
+        ]
 
-    def _matching_keys(
-        self, model: str, size: int
-    ) -> list[tuple[str, int, str | None]]:
-        return [key for key in self._registry if key[:2] == (model, size)]
+    def _resolve_entry(
+        self, model: str, size: int, engine_id: str | None = None
+    ) -> tuple[str | None, _LayoutDescEntry | None]:
+        entry = self._find_entry(model, size, engine_id)
+        if engine_id is not None or entry is not None:
+            return engine_id, entry
+        matches = self._matching_entries((model, size))
+        if not matches:
+            return None, None
+        scope, entry = matches[0]
+        algorithm = entry.token_hasher.hash_algorithm_name
+        if any(
+            candidate != entry
+            or candidate.token_hasher.hash_algorithm_name != algorithm
+            for _, candidate in matches[1:]
+        ):
+            return None, None
+        return scope, entry
 
     def get_chunk_size(
         self, model_name: str, world_size: int, engine_id: str | None = None
@@ -399,16 +413,15 @@ class LayoutDescRegistry:
             ValueError: If the model and world size are not registered.
         """
         with self._lock:
-            return self._registered_entry(
-                model_name, world_size, engine_id
-            ).token_hasher
+            entry = self._registered_entry(model_name, world_size, engine_id)
+            return entry.token_hasher
 
     def find_group_layout_descs(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> dict[int, MemoryLayoutDesc] | None:
         """Look up per-object-group layout descriptors, or ``None``."""
         with self._lock:
-            entry = self._registry.get((model_name, world_size, engine_id))
+            _, entry = self._resolve_entry(model_name, world_size, engine_id)
             if entry is None:
                 return None
             return entry.group_layout_descs
@@ -427,25 +440,14 @@ class LayoutDescRegistry:
             registration is absent or has no groups.
         """
         with self._lock:
-            entry = self._registry.get((model_name, world_size, engine_id))
-            if entry is None or not entry.group_layout_descs:
-                return None
-            return tuple(entry.group_layout_descs), entry.shard_replication_desc
-
-    def event_shard_geometries(
-        self, key: ObjectKey, world_size: int, *, include_other_layouts: bool
-    ) -> list[ShardGeometry]:
-        """Snapshot the layouts that can contribute to chunk availability."""
-        pair = (key.model_name, world_size)
-        with self._lock:
-            keys = (
-                self._matching_keys(*pair)
-                if include_other_layouts
-                else [(*pair, get_engine_id(key.extra_attributes))]
-            )
-            return [
-                g for scope in keys if (g := self.find_group_shard_geometry(*scope))
-            ]
+            entry = self._find_entry(model_name, world_size, engine_id)
+            if engine_id is not None or entry is not None:
+                return entry.shard_geometry if entry is not None else None
+            geometries = {
+                candidate.shard_geometry
+                for _, candidate in self._matching_entries((model_name, world_size))
+            }
+            return next(iter(geometries)) if len(geometries) == 1 else None
 
     def find_group_unfull_chunk_layout_descs(
         self, model_name: str, world_size: int, engine_id: str | None = None
@@ -461,7 +463,7 @@ class LayoutDescRegistry:
             none were registered, or ``None`` if the pair is not registered.
         """
         with self._lock:
-            entry = self._registry.get((model_name, world_size, engine_id))
+            _, entry = self._resolve_entry(model_name, world_size, engine_id)
             if entry is None:
                 return None
             return entry.group_unfull_chunk_layout_descs or entry.group_layout_descs
@@ -509,7 +511,7 @@ class LayoutDescRegistry:
     def _registered_entry(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> _LayoutDescEntry:
-        entry = self._registry.get((model_name, world_size, engine_id))
+        _, entry = self._resolve_entry(model_name, world_size, engine_id)
         if entry is None:
             raise ValueError(
                 f"No KV cache registered for model {model_name!r} with world "

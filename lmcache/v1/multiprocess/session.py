@@ -230,7 +230,9 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey, layout: LookupLayout) -> None:
+    def begin_lookup(
+        self, key: IPCCacheServerKey, layout: LookupLayout | None = None
+    ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
             self.lookup_ipc_key = key

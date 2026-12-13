@@ -9,7 +9,7 @@ services resolved from the app context, so these inject a fake engine via
 """
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional, cast
 
 # Third Party
@@ -19,16 +19,16 @@ import pytest
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.distributed.api import (
     KeyEntry,
     KeyListPage,
-    MemoryLayoutDesc,
     ObjectKey,
     PrefetchResult,
+    ShardReplicationDesc,
 )
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
-from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.http_apis.cache_api import router as cache_router
 from lmcache.v1.multiprocess.http_apis.dependencies import build_context
 from lmcache.v1.multiprocess.http_apis.error_handlers import register_error_handlers
@@ -436,6 +436,36 @@ class TestListObjectsEndpoint:
 # =============================================================================
 
 
+@dataclass
+class _FakeLayoutRegistry:
+    """One full-attention object group per pair, as ``LayoutDescRegistry``
+    registers a model that does not separate its object groups."""
+
+    layout: Optional[object] = None
+    lookup_calls: list[tuple[str, int]] = field(default_factory=list)
+
+    def find_group_layout_descs(
+        self, model_name: str, world_size: int
+    ) -> Optional[dict[int, object]]:
+        self.lookup_calls.append((model_name, world_size))
+        return None if self.layout is None else {0: self.layout}
+
+    def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
+        if self.layout is None:
+            raise ValueError(f"no attention-window descriptor for {model_name!r}")
+        return replace(DEFAULT_ATTN_WINDOW_DESC, world_size=world_size)
+
+    def find_shard_replication_desc(
+        self, model_name: str, world_size: int
+    ) -> ShardReplicationDesc:
+        if self.layout is None:
+            raise ValueError(f"no shard replication descriptor for {model_name!r}")
+        return ShardReplicationDesc()
+
+    def get_token_hasher(self, model_name: str, world_size: int) -> "_FakeTokenHasher":
+        return _FakeTokenHasher()
+
+
 class _PrefetchHandle:
     def __init__(self, total: int) -> None:
         self.total_requested_keys = total
@@ -461,9 +491,19 @@ class _PrefetchStorageManager:
 
 
 @dataclass
+class _FakeTokenHasher:
+    chunk_size: int = 4
+
+    def compute_chunk_hashes(self, token_ids: list[int]) -> list[bytes]:
+        n = len(token_ids) // self.chunk_size
+        return [i.to_bytes(4, "big") for i in range(n)]
+
+
+@dataclass
 class _FakeContext:
-    layout_desc_registry: LayoutDescRegistry
+    layout_desc_registry: _FakeLayoutRegistry
     storage_manager: _PrefetchStorageManager
+    token_hasher: _FakeTokenHasher = field(default_factory=_FakeTokenHasher)
 
 
 class _PrefetchEngine:
@@ -482,10 +522,10 @@ def _make_prefetch_app(ctx: Optional[_FakeContext]) -> FastAPI:
 
 
 def _ctx(layout: Optional[object]) -> _FakeContext:
-    registry = LayoutDescRegistry()
-    if layout is not None:
-        registry.register("m", 2, MemoryLayoutDesc([], []), 4, "blake3")
-    return _FakeContext(registry, _PrefetchStorageManager())
+    return _FakeContext(
+        layout_desc_registry=_FakeLayoutRegistry(layout=layout),
+        storage_manager=_PrefetchStorageManager(),
+    )
 
 
 def encoded_key_json(key: ObjectKey) -> dict:
@@ -541,6 +581,7 @@ class TestPrefetchEndpoint:
         assert body["status"] == "submitted"
         assert body["chunks"] == 2
         assert body["request_id"]
+        assert ("m", 2) in ctx.layout_desc_registry.lookup_calls
         assert all(
             dict(key.identity.tags) == tags
             for key in ctx.storage_manager.submit_calls[0]["keys"]
@@ -585,6 +626,7 @@ class TestPrefetchEndpoint:
         )
         assert resp.status_code == 202, resp.text
         assert resp.json()["chunks"] == 1
+        assert ("m", 2) in ctx.layout_desc_registry.lookup_calls
         assert {
             key.chunk_hash for key in ctx.storage_manager.submit_calls[0]["keys"]
         } == {(1).to_bytes(4, "big")}

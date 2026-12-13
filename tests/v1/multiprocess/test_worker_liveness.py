@@ -733,34 +733,22 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     world_size: int,
 ) -> None:
     """Redundant L1 copies cannot mask a missing shard or cause early removal."""
-    geometry = ShardReplicationDesc((world_size,))
-    module, bus = _event_module(
-        size=16, world_size=world_size, shard_replication_desc=geometry
-    )
-    registry = module.context.layout_desc_registry
-    registration = ("model", world_size, MemoryLayoutDesc([], []), 256, "blake3")
-    registry.register(*registration, engine_id="retired")
+    module, bus = _event_module(size=16, world_size=world_size)
     keys = [
         _event_key(1, rank=rank, world_size=world_size) for rank in range(world_size)
     ]
-    keys[-1].extra_attributes["lmcache.routing.engine_id"] = "retired"
     _bind_kv(bus, keys[:1])
     for tag in ("_default", "second"):
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag=tag, keys=keys)
     first = module.read_kv_events("model", 0, 8)
     assert [record.kind for record in first.events] == ["stored"]
-    registry.unregister("model", world_size, "retired")
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag="second", keys=keys)
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
-    assert module.read_kv_events("model", first.next_cursor, 8).events == []
-    _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[1:])
     assert module.read_kv_events("model", first.next_cursor, 8).events == []
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
     removed = module.read_kv_events("model", first.next_cursor, 8)
     assert [record.kind for record in removed.events] == ["removed"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
     assert module.read_kv_events("model", removed.next_cursor, 8).events == []
-    keys[-1].extra_attributes.clear()
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
     assert [
         record.kind
@@ -994,9 +982,9 @@ def test_cpu_events_withdraw_all_chunks_during_registration_change(
     read_geometry = registry.find_group_shard_geometry
 
     def change_registration_after_read(
-        model_name: str, world_size: int, engine_id: str | None = None
+        model_name: str, world_size: int
     ) -> tuple[tuple[int, ...], ShardReplicationDesc] | None:
-        geometry = read_geometry(model_name, world_size, engine_id)
+        geometry = read_geometry(model_name, world_size)
         registry.unregister(model_name, world_size)
         if reregister:
             registry.register(

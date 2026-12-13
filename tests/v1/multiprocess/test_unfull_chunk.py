@@ -1048,6 +1048,21 @@ def test_registry_falls_back_to_full_layouts_for_unfull_chunks() -> None:
     assert registry.find_group_unfull_chunk_layout_descs("other", 1) is None
 
 
+def test_registry_keeps_kv_and_query_registrations_in_the_same_engine() -> None:
+    registry = LayoutDescRegistry()
+    registry.register("m", 1, LAYOUT, 256, "blake3", engine_id="a")
+    registry.register("m##query", 1, LAYOUT, 512, "blake3", engine_id="a")
+    registry.register("m", 1, LAYOUT, 1024, "blake3", engine_id="b")
+
+    assert set(registry.find_engine_layouts("a")) == {("m", 1), ("m##query", 1)}
+    assert registry.find("m", 1) is None
+    registry.unregister("m", 1, "a")
+    assert registry.find("m", 1, "a") is None
+    assert registry.get_chunk_size("m##query", 1, "a") == 512
+    assert registry.get_chunk_size("m", 1, "b") == 1024
+    assert registry.get_chunk_size("m", 1) == 1024
+
+
 def _l1_only_storage_config() -> StorageManagerConfig:
     return StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(

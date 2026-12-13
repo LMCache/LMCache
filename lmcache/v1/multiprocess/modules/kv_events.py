@@ -23,7 +23,6 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import (
     LayoutDescRegistry,
     MPCacheServerContext,
-    ShardGeometry,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -80,21 +79,24 @@ class CommittedKVResidency:
         """
         self._owners.setdefault(key, set()).add(l1_tag)
 
-    def evict(self, key: ObjectKey, l1_tag: str) -> bool:
-        """Remove an owner and report whether the object has no known copies."""
+    def evict(self, key: ObjectKey, l1_tag: str) -> None:
+        """Forget one L1 copy, removing owner state when its final copy is gone.
+
+        Args:
+            key: The object removed from L1.
+            l1_tag: The L1 manager that removed it. Unknown copies are ignored.
+        """
         owners = self._owners.get(key)
         if owners is not None:
             owners.discard(l1_tag)
             if not owners:
                 del self._owners[key]
-        return not owners
 
-    def is_committed(self, key: ObjectKey, *, evicted: bool = False) -> bool:
+    def is_committed(self, key: ObjectKey) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
 
         Args:
             key: Any object identifying the chunk's model, world, salt, tags and hash.
-            evicted: Consider all layouts before withdrawing an event.
 
         Returns:
             False for missing or empty registered geometry, or an
@@ -102,16 +104,9 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        if not world_size:
+        geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
+        if not world_size or geometry is None:
             return False
-        geometries = self._layouts.event_shard_geometries(
-            key, world_size, include_other_layouts=evicted
-        )
-        return any(self._has_required_shards(key, world_size, g) for g in geometries)
-
-    def _has_required_shards(
-        self, key: ObjectKey, world_size: int, geometry: ShardGeometry
-    ) -> bool:
         groups, replication = geometry
         return all(
             ObjectKey(
@@ -416,15 +411,14 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             chunks: dict[_ChunkKey, ObjectKey] = {}
             for key in keys:
                 if evicted:
-                    if not self._residency.evict(key, l1_tag):
-                        continue
+                    self._residency.evict(key, l1_tag)
                 else:
                     self._residency.commit(key, l1_tag)
                 chunks[_chunk_key(key)] = key
             for chunk, key in chunks.items():
                 announced = self._announced.get(chunk)
-                if not self._residency.is_committed(key, evicted=evicted):
-                    if evicted and announced is not None:
+                if not self._residency.is_committed(key):
+                    if announced is not None:
                         del self._announced[chunk]
                         self._append_kv_event(
                             KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]

@@ -724,7 +724,7 @@ class LookupModule(DiscoverableModule):
             return
 
         session = self._ctx.session_manager.get(key.request_id)
-        if session is None or session.lookup_layout is None:
+        if session is None:
             return
         lookup_layout = session.lookup_layout
         token_hasher = session.hasher
@@ -816,7 +816,7 @@ class LookupModule(DiscoverableModule):
             key,
             obj_keys,
             self._ctx.get_read_owners(key.request_id),
-            lookup_layout[1],
+            lookup_layout[1] if lookup_layout else None,
         )
 
     @request_handler(HandlerType.BLOCKING)
