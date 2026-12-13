@@ -29,6 +29,24 @@ EXIT_USAGE = 2
 EXIT_SCAN_ERROR = 3
 
 
+def _escape_surrogates(text: str) -> str:
+    """Render surrogate-escaped filename bytes as ``\\xff`` escapes.
+
+    ``os.listdir`` decodes a non-UTF-8 name with ``surrogateescape``, and those
+    code points cannot be encoded as UTF-8 by a strict writer or by captured
+    stdout. Rendering each escaped byte back as ``\\xNN`` keeps the report
+    writable and still shows the operator the raw bytes.
+    """
+    chars: list[str] = []
+    for char in text:
+        code = ord(char)
+        if 0xDC80 <= code <= 0xDCFF:
+            chars.append(f"\\x{code - 0xDC00:02x}")
+        else:
+            chars.append(char)
+    return "".join(chars)
+
+
 def render_report(report: FsckReport) -> str:
     """Render a human-readable report.
 
@@ -41,7 +59,7 @@ def render_report(report: FsckReport) -> str:
     lines = [f"Scanned {report.files_scanned} files under {report.root}"]
     if report.clean:
         lines.append("No problems found.")
-        return "\n".join(lines)
+        return _escape_surrogates("\n".join(lines))
     counts = ", ".join(
         f"{count} {kind}" for kind, count in sorted(report.counts().items())
     )
@@ -49,7 +67,7 @@ def render_report(report: FsckReport) -> str:
     lines.extend(
         f"  [{item.kind}] {item.path}: {item.detail}" for item in report.findings
     )
-    return "\n".join(lines)
+    return _escape_surrogates("\n".join(lines))
 
 
 def report_payload(report: FsckReport) -> dict[str, object]:
@@ -144,7 +162,13 @@ class FsckCommand(BaseCommand):
         )
         output = getattr(args, "output", None)
         if output:
-            Path(output).write_text(text + "\n")
+            # A non-UTF-8 filename arrives surrogate-escaped; strict UTF-8
+            # would raise and leave a truncated report. Render those bytes as
+            # \xff escapes instead, so the operator can still find the file.
+            # The JSON path is safe because json.dumps keeps ensure_ascii=True.
+            Path(output).write_text(
+                text + "\n", encoding="utf-8", errors="backslashreplace"
+            )
         if not getattr(args, "quiet", False):
             print(text)
         if not report.clean:

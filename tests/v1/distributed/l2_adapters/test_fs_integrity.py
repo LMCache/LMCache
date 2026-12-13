@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the read-only FS L2 integrity scan."""
 
+# Standard
+from pathlib import Path
+import subprocess
+import sys
+
 # Third Party
 import pytest
 
@@ -148,3 +153,89 @@ def test_invalid_tmp_dir_is_rejected(tmp_path, tmp_dir):
 
     with pytest.raises(ValueError):
         scan_fs_directory(tmp_path, tmp_dir=tmp_dir)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ObjectKey(
+            chunk_hash=b"\x02" * 32,
+            model_name="org/model",
+            kv_rank=2,
+            cache_salt="tenant",
+        ),
+        ObjectKey(
+            chunk_hash=b"\x03" * 32,
+            model_name="llama",
+            kv_rank=3,
+            tags={"kv_dtype": "f16"},
+        ),
+        ObjectKey(
+            chunk_hash=b"\x04" * 32,
+            model_name="model",
+            kv_rank=4,
+            object_group_id=7,
+        ),
+        ObjectKey(chunk_hash=b"\x05" * 32, model_name="m" * 240, kv_rank=5),
+    ],
+    ids=["salted", "tagged", "group", "digest"],
+)
+def test_objects_the_adapter_writes_scan_clean(tmp_path, key):
+    """A healthy directory must never produce a finding.
+
+    False positives are the dangerous failure: an operator could act on a
+    report that blames live data, so every name shape the adapter writes is
+    pinned to a clean scan.
+    """
+    _write(tmp_path, encode_fs_filename(key))
+
+    assert scan_fs_directory(tmp_path).clean
+
+
+# ------------------------------------------------------------------ P1-C
+_CHILD = Path(__file__).parent / "fs" / "fs_crash" / "child.py"
+
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="crash harness is POSIX-only"
+)
+
+
+def _run_crash(tmp_path: Path, mode: str, op: str, at: int) -> int:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_CHILD),
+            "--dir",
+            str(tmp_path),
+            "--mode",
+            mode,
+            "--crash-op",
+            op,
+            "--crash-at",
+            str(at),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return proc.returncode
+
+
+def test_a_crashed_store_scans_as_staging_only(tmp_path):
+    # replace@3 is the first data rename: exists and open consume calls 1 and 2.
+    rc = _run_crash(tmp_path, "store", "replace", 3)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+
+    report = scan_fs_directory(tmp_path)
+
+    # The checker must classify the real crash artifacts, and must not blame
+    # them as objects.
+    assert {item.kind for item in report.findings} == {STAGING_LEFTOVER}
+
+
+def test_a_crashed_delete_scans_clean(tmp_path):
+    rc = _run_crash(tmp_path, "delete", "stat", 1)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+
+    # A delete is either fully applied or not applied at all.
+    assert scan_fs_directory(tmp_path).clean

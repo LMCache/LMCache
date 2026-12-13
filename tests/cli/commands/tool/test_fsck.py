@@ -4,6 +4,7 @@
 # Standard
 import argparse
 import json
+import os
 import subprocess
 import sys
 
@@ -104,6 +105,33 @@ def test_invalid_tmp_dir_is_a_usage_error(tmp_path, capsys, tmp_dir):
 
     assert _run(_args(tmp_path, tmp_dir=tmp_dir)) == 2
     assert "tmp_dir" in capsys.readouterr().err
+
+
+def test_output_file_survives_a_non_utf8_name(tmp_path, capsys):
+    """A non-UTF-8 name must not truncate the report or raise.
+
+    The name arrives surrogate-escaped; writing it strictly would leave a
+    zero-byte file and a traceback, while exit 1 would look like "problems
+    found" with no report to read.
+    """
+    bad_name = os.fsdecode(b"\xff\xfe-badname.data")
+    (tmp_path / bad_name).write_bytes(b"payload")
+    report = tmp_path / "report.txt"
+
+    assert _run(_args(tmp_path, output=report)) == 1
+
+    text = report.read_text(encoding="utf-8")
+    assert "undecodable_name" in text
+    assert "\\xff" in text
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_non_utf8_name_does_not_break_stdout(tmp_path, capsys):
+    bad_name = os.fsdecode(b"\xff\xfe-badname.data")
+    (tmp_path / bad_name).write_bytes(b"payload")
+
+    assert _run(_args(tmp_path)) == 1
+    assert "undecodable_name" in capsys.readouterr().out
 
 
 def test_scan_error_exits_three(tmp_path, capsys, monkeypatch):
