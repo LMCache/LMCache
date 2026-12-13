@@ -356,8 +356,12 @@ def get_experimental(
     future = req_client.get_experimental()
     try:
         return set(future.result(timeout=timeout))
-    except REQUEST_FAILURES as exc:
-        logger.warning("LMCache GET_EXPERIMENTAL failed: %s", exc)
+    except TimeoutError:
+        logger.warning(
+            "LMCache server did not answer GET_EXPERIMENTAL within %ss; "
+            "treating it as advertising no experimental capabilities.",
+            timeout,
+        )
         return set()
 
 
