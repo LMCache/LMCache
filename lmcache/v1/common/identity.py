@@ -6,7 +6,7 @@ must not import the server-side ``distributed`` package.
 """
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 # First Party
@@ -68,37 +68,41 @@ class ObjectKeyIdentity:
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
 
-    def derive(
-        self,
-        chunk_hash: bytes | None = None,
-        kv_rank: int | None = None,
-    ) -> "ObjectKeyIdentity":
-        """Copy this identity, replacing the chunk hash and/or kv rank.
+    @classmethod
+    def for_chunks(
+        cls,
+        chunks: Iterable[tuple[bytes, int]],
+        model_name: str,
+        object_group_id: int = 0,
+        cache_salt: str = "",
+        tags: Mapping[str, str] | None = None,
+    ) -> list["ObjectKeyIdentity"]:
+        """Build one identity per ``(chunk_hash, kv_rank)`` in ``chunks``.
 
-        Skips ``__post_init__``: neither replaced field carries a
-        construction invariant, and every other field is taken, already
-        validated and frozen, from this instance. The copy shares this
-        identity's ``tags`` mapping, so bulk key expansion validates and
-        freezes the tags once per template instead of once per key.
-
-        Args:
-            chunk_hash: Replacement content hash; this identity's when None.
-            kv_rank: Replacement packed KV rank; this identity's when None.
-
-        Returns:
-            A new identity equal to one the constructor would build from
-            the same field values.
+        The identities share every other field, so those fields are checked
+        once, when the first identity is constructed.
         """
-        new = object.__new__(ObjectKeyIdentity)
-        set_attr = object.__setattr__
-        set_attr(
-            new,
-            "chunk_hash",
-            chunk_hash if chunk_hash is not None else self.chunk_hash,
-        )
-        set_attr(new, "kv_rank", kv_rank if kv_rank is not None else self.kv_rank)
-        set_attr(new, "model_name", self.model_name)
-        set_attr(new, "object_group_id", self.object_group_id)
-        set_attr(new, "cache_salt", self.cache_salt)
-        set_attr(new, "tags", self.tags)
-        return new
+        identities: list[ObjectKeyIdentity] = []
+        for chunk_hash, kv_rank in chunks:
+            if chunk_hash is None or kv_rank is None:
+                raise TypeError("chunk_hash and kv_rank are required")
+            if identities:
+                identities.append(identities[0]._with_chunk(chunk_hash, kv_rank))
+            else:
+                identities.append(
+                    cls(
+                        chunk_hash,
+                        kv_rank,
+                        model_name,
+                        object_group_id,
+                        cache_salt,
+                        {} if tags is None else tags,
+                    )
+                )
+        return identities
+
+    def _with_chunk(self, chunk_hash: bytes, kv_rank: int) -> "ObjectKeyIdentity":
+        """Copy this identity with another chunk hash and kv rank, unchecked."""
+        identity = object.__new__(type(self))
+        vars(identity).update(vars(self), chunk_hash=chunk_hash, kv_rank=kv_rank)
+        return identity

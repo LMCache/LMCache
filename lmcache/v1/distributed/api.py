@@ -895,30 +895,6 @@ def is_l1_only(key: "ObjectKey") -> bool:
     return is_unfull_chunk(key)
 
 
-def _identity_template(
-    ipc_key: "IPCCacheServerKey",
-    object_group_id: int,
-    tags: Mapping[str, str],
-) -> ObjectKeyIdentity:
-    """Build one validated identity for an object group's bulk expansion.
-
-    The template runs the constructor's validation once; the per-chunk,
-    per-rank identities are then produced with
-    :meth:`ObjectKeyIdentity.derive`, which replaces only the two fields
-    without construction invariants. The placeholder ``chunk_hash`` and
-    ``kv_rank`` never leave this module: every derived identity overwrites
-    both.
-    """
-    return ObjectKeyIdentity(
-        chunk_hash=b"",
-        kv_rank=0,
-        model_name=ipc_key.model_name,
-        object_group_id=object_group_id,
-        cache_salt=ipc_key.cache_salt,
-        tags=tags,
-    )
-
-
 def ipc_key_to_object_keys(
     ipc_key: "IPCCacheServerKey",
     chunk_hashes: list[bytes],
@@ -965,25 +941,34 @@ def ipc_key_to_object_keys(
     )
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
-    groups: list[list[ObjectKey]] = []
+    if not chunk_hashes:
+        return [[] for _ in object_group_ids]
+
+    keys: list[list[ObjectKey]] = []
     for object_group_id in object_group_ids:
-        template = _identity_template(ipc_key, object_group_id, tags)
         kv_ranks = _lookup_kv_ranks(
             ipc_key,
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
         )
-        groups.append(
-            [
-                ObjectKey(
-                    identity=template.derive(chunk_hash=chunk_hash, kv_rank=kv_rank),
-                    extra_attributes=extra_attributes,
-                )
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
                 for chunk_hash in chunk_hashes
                 for kv_rank in kv_ranks
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        keys.append(
+            [
+                ObjectKey(identity=i, extra_attributes=extra_attributes)
+                for i in identities
             ]
         )
-    return groups
+    return keys
 
 
 def ipc_key_to_grouped_object_keys(
@@ -1051,22 +1036,31 @@ def ipc_key_to_grouped_object_keys(
             )
         window = attn_desc.num_chunks_in_sw[object_group_id]
         num_kv_readers = shard_replication_desc.num_kv_readers(object_group_id)
-        template = _identity_template(ipc_key, object_group_id, tags)
-        for kv_rank in _lookup_kv_ranks(
+        kv_ranks = _lookup_kv_ranks(
             ipc_key,
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
-        ):
+        )
+        # One batch for the whole group, rank-major: row r is the r-th slice.
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
+                for kv_rank in kv_ranks
+                for chunk_hash in chunk_hashes
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        num_chunks = len(chunk_hashes)
+        for row in range(len(kv_ranks)):
+            row_identities = identities[row * num_chunks : (row + 1) * num_chunks]
             rows.append(
                 GroupedObjectKeys(
                     keys=[
-                        ObjectKey(
-                            identity=template.derive(
-                                chunk_hash=chunk_hash, kv_rank=kv_rank
-                            ),
-                            extra_attributes=extra_attributes,
-                        )
-                        for chunk_hash in chunk_hashes
+                        ObjectKey(identity=i, extra_attributes=extra_attributes)
+                        for i in row_identities
                     ],
                     object_group_id=object_group_id,
                     layout_desc=layout_desc,
