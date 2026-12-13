@@ -842,9 +842,10 @@ UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
 """Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
 
 
-ControllerImplementation = Literal["python", "rust-state"]
+ControllerImplementation = Literal["python", "rust-state", "rust"]
 """``rust-state`` keeps the store budget and the prefetch queue in the Rust
-core; the controller loops stay in Python."""
+core; ``rust`` also schedules the controller loops there. The loops run in
+Python in every mode."""
 
 
 @dataclass
@@ -1307,11 +1308,12 @@ def add_storage_manager_args(
     )
     policy_group.add_argument(
         "--storage-controllers",
-        choices=["python", "rust-state"],
+        choices=["python", "rust-state", "rust"],
         default="python",
         help="Implementation of the L2 store and prefetch controller state. "
         "'rust-state' keeps the store budget and the prefetch queue in the Rust "
-        "core extension. Default is 'python'.",
+        "core extension; 'rust' also schedules the controller loops there. "
+        "Default is 'python'.",
     )
 
     # Adapter config

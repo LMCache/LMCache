@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scheduling state of the store and prefetch controllers.
+"""Scheduling state and loop scheduling of the store and prefetch controllers.
 
-Each has a Python implementation and a Rust one with the same contract
+Each interface has a Python implementation and a Rust one with the same
+contract
 (see ``docs/design/v1/distributed/storage_controllers/controller_state.md``).
 The controllers use only these interfaces, so ``--storage-controllers``
 changes which implementation they get and nothing else.
@@ -12,15 +13,65 @@ from collections import OrderedDict, deque
 from collections.abc import Sequence
 from types import ModuleType
 from typing import Protocol
+import enum
 import importlib
+import select
 import threading
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, PrefetchTaskSpec
 from lmcache.v1.distributed.config import ControllerImplementation
+from lmcache.v1.platform.event_notifier import HAS_EVENTFD, consume_fd
 
 PrefetchItem = tuple[int, PrefetchTaskSpec]
 StoreTaskKey = tuple[int, int]
+
+
+class StoreStep(enum.IntEnum):
+    """Work of one store loop round, in the order it runs."""
+
+    CONTROL = 0
+    """Apply queued adapter adds and removes."""
+    WRITES = 1
+    """Queue keys newly written to L1 and drop deleted ones."""
+    COMPLETE = 2
+    """Collect finished stores of the signaled adapters."""
+    SUBMIT = 3
+    """Submit the queued stores the budget allows."""
+    DETACH = 4
+    """Detach drained adapters."""
+    RETRY = 5
+    """Retry L1 deletions a reader refused."""
+
+
+class PrefetchStep(enum.IntEnum):
+    """Work of one prefetch loop round, in the order it runs."""
+
+    CONTROL = 0
+    """Apply queued adapter adds and removes."""
+    SUBMISSIONS = 1
+    """Move submitted requests to the admission queues."""
+    ADVANCE = 2
+    """Collect lookup and load results of the signaled adapters."""
+    ADMIT = 3
+    """Start the queued requests L1 can admit."""
+    DETACH = 4
+    """Detach drained adapters."""
+
+
+class PrefetchTransition(enum.IntEnum):
+    """Phase change of a prefetch request after its results are collected."""
+
+    PLAN = 0
+    """Every lookup finished: plan and start the loads."""
+    FINISH = 1
+    """Every load finished: publish the result."""
+
+
+LoopTick = tuple[list[int], set[int], set[int]]
+"""``(steps, completed, loaded)`` of one loop round: the step values to run
+in order, the adapters whose store or lookup notifier fired, and the adapters
+whose load notifier fired."""
 
 
 class PrefetchQueue(Protocol):
@@ -199,12 +250,185 @@ class _PythonStoreBudget(StoreBudget):
         self._bytes = 0
 
 
-def _rust_core() -> ModuleType:
+class StoreLoop(Protocol):
+    """Waits for the store loop's notifiers and schedules its round."""
+
+    def watch_control(self, fd: int) -> None:
+        """Watch the adapter control notifier."""
+        ...
+
+    def watch_writes(self, fd: int) -> None:
+        """Watch the notifier of L1 write events."""
+        ...
+
+    def watch_completions(self, fd: int, adapter: int) -> None:
+        """Watch the store completion notifier of ``adapter``."""
+        ...
+
+    def unwatch(self, fd: int) -> None:
+        """Stop watching ``fd``.
+
+        Raises:
+            KeyError: If ``fd`` is not watched.
+        """
+        ...
+
+    def poll(self, timeout_ms: int) -> LoopTick:
+        """Wait up to ``timeout_ms`` for a notifier, consume the ready ones
+        and return the round. Every round runs ``CONTROL``, ``WRITES``,
+        ``SUBMIT``, ``DETACH`` and ``RETRY``; ``COMPLETE`` runs after
+        ``WRITES`` when a completion notifier fired. ``loaded`` is empty."""
+        ...
+
+
+class PrefetchLoop(Protocol):
+    """Waits for the prefetch loop's notifiers and schedules its round and
+    the phase transitions of its requests."""
+
+    def watch_control(self, fd: int) -> None:
+        """Watch the adapter control notifier."""
+        ...
+
+    def watch_submissions(self, fd: int) -> None:
+        """Watch the request submission notifier."""
+        ...
+
+    def watch_lookups(self, fd: int, adapter: int) -> None:
+        """Watch the lookup completion notifier of ``adapter``."""
+        ...
+
+    def watch_loads(self, fd: int, adapter: int) -> None:
+        """Watch the load completion notifier of ``adapter``."""
+        ...
+
+    def unwatch(self, fd: int) -> None:
+        """Stop watching ``fd``.
+
+        Raises:
+            KeyError: If ``fd`` is not watched.
+        """
+        ...
+
+    def poll(self, timeout_ms: int) -> LoopTick:
+        """Wait up to ``timeout_ms`` for a notifier, consume the ready ones
+        and return the round: ``CONTROL``, then ``SUBMISSIONS`` when the
+        submission notifier fired, ``ADVANCE`` when a lookup or load notifier
+        fired, then ``ADMIT`` and ``DETACH``. ``completed`` holds the adapters
+        with finished lookups."""
+        ...
+
+    def next_transition(
+        self, *, in_lookup: bool, lookups_done: bool, loads_done: bool
+    ) -> int | None:
+        """Return the ``PrefetchTransition`` of a request whose results were
+        just collected, or None while it waits.
+
+        Args:
+            in_lookup: Whether the request is in its lookup phase.
+            lookups_done: Whether all its lookups finished.
+            loads_done: Whether all its loads finished.
+        """
+        ...
+
+
+class _Route(enum.Enum):
+    CONTROL = enum.auto()
+    SUBMISSIONS = enum.auto()
+    COMPLETIONS = enum.auto()
+    LOADS = enum.auto()
+
+
+class _PythonLoop:
+    """select.poll over the watched notifiers, each with its route and
+    adapter."""
+
+    def __init__(self) -> None:
+        self._poller = select.poll()
+        self._routes: dict[int, tuple[_Route, int]] = {}
+
+    def _watch(self, fd: int, route: _Route, adapter: int = 0) -> None:
+        self._poller.register(fd, select.POLLIN)
+        self._routes[fd] = (route, adapter)
+
+    def watch_control(self, fd: int) -> None:
+        self._watch(fd, _Route.CONTROL)
+
+    def unwatch(self, fd: int) -> None:
+        del self._routes[fd]
+        self._poller.unregister(fd)
+
+    def _wait(self, timeout_ms: int) -> tuple[bool, set[int], set[int]]:
+        submitted = False
+        completed: set[int] = set()
+        loaded: set[int] = set()
+        for fd, events in self._poller.poll(timeout_ms):
+            if not events & select.POLLIN:
+                continue
+            try:
+                consume_fd(fd)
+            except OSError:
+                pass
+            route, adapter = self._routes[fd]
+            if route is _Route.SUBMISSIONS:
+                submitted = True
+            elif route is _Route.COMPLETIONS:
+                completed.add(adapter)
+            elif route is _Route.LOADS:
+                loaded.add(adapter)
+        return submitted, completed, loaded
+
+
+class _PythonStoreLoop(_PythonLoop, StoreLoop):
+    def watch_writes(self, fd: int) -> None:
+        self._watch(fd, _Route.SUBMISSIONS)
+
+    def watch_completions(self, fd: int, adapter: int) -> None:
+        self._watch(fd, _Route.COMPLETIONS, adapter)
+
+    def poll(self, timeout_ms: int) -> LoopTick:
+        _, completed, loaded = self._wait(timeout_ms)
+        steps = [StoreStep.CONTROL, StoreStep.WRITES]
+        if completed:
+            steps.append(StoreStep.COMPLETE)
+        steps += [StoreStep.SUBMIT, StoreStep.DETACH, StoreStep.RETRY]
+        return list(steps), completed, loaded
+
+
+class _PythonPrefetchLoop(_PythonLoop, PrefetchLoop):
+    def watch_submissions(self, fd: int) -> None:
+        self._watch(fd, _Route.SUBMISSIONS)
+
+    def watch_lookups(self, fd: int, adapter: int) -> None:
+        self._watch(fd, _Route.COMPLETIONS, adapter)
+
+    def watch_loads(self, fd: int, adapter: int) -> None:
+        self._watch(fd, _Route.LOADS, adapter)
+
+    def poll(self, timeout_ms: int) -> LoopTick:
+        submitted, completed, loaded = self._wait(timeout_ms)
+        steps = [PrefetchStep.CONTROL]
+        if submitted:
+            steps.append(PrefetchStep.SUBMISSIONS)
+        if completed or loaded:
+            steps.append(PrefetchStep.ADVANCE)
+        steps += [PrefetchStep.ADMIT, PrefetchStep.DETACH]
+        return list(steps), completed, loaded
+
+    def next_transition(
+        self, *, in_lookup: bool, lookups_done: bool, loads_done: bool
+    ) -> int | None:
+        if in_lookup:
+            return PrefetchTransition.PLAN if lookups_done else None
+        return PrefetchTransition.FINISH if loads_done else None
+
+
+def _rust_core(implementation: ControllerImplementation) -> ModuleType:
     try:
         return importlib.import_module("lmcache.v1.distributed._rust_core")
     except ImportError as exc:
         raise RuntimeError(
-            "--storage-controllers rust-state requires the LMCache Rust core extension"
+            f"--storage-controllers {implementation} requires the LMCache Rust core "
+            "extension"
         ) from exc
 
 
@@ -217,7 +441,7 @@ def create_prefetch_queue(implementation: ControllerImplementation) -> PrefetchQ
     """
     if implementation == "python":
         return _PythonPrefetchQueue()
-    return _rust_core().PrefetchQueue()
+    return _rust_core(implementation).PrefetchQueue()
 
 
 def create_store_budget(implementation: ControllerImplementation) -> StoreBudget:
@@ -229,4 +453,28 @@ def create_store_budget(implementation: ControllerImplementation) -> StoreBudget
     """
     if implementation == "python":
         return _PythonStoreBudget()
-    return _rust_core().StoreBudget()
+    return _rust_core(implementation).StoreBudget()
+
+
+def create_store_loop(implementation: ControllerImplementation) -> StoreLoop:
+    """Return the store loop scheduler: native only for ``"rust"``.
+
+    Raises:
+        RuntimeError: If ``"rust"`` is selected but the extension is not
+            installed.
+    """
+    if implementation != "rust":
+        return _PythonStoreLoop()
+    return _rust_core(implementation).StoreLoop(HAS_EVENTFD)
+
+
+def create_prefetch_loop(implementation: ControllerImplementation) -> PrefetchLoop:
+    """Return the prefetch loop scheduler: native only for ``"rust"``.
+
+    Raises:
+        RuntimeError: If ``"rust"`` is selected but the extension is not
+            installed.
+    """
+    if implementation != "rust":
+        return _PythonPrefetchLoop()
+    return _rust_core(implementation).PrefetchLoop(HAS_EVENTFD)

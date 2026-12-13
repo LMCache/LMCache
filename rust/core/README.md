@@ -5,7 +5,9 @@ extension for processing cache keys in batches and keeping cached data
 alive while readers use it. The server still uses the Python implementation.
 
 `StoreBudget` and `PrefetchQueue` hold the L2 store and prefetch controller
-state that `--storage-controllers rust-state` selects. Their contracts are in
+state that `--storage-controllers rust-state` selects. `StoreLoop` and
+`PrefetchLoop` schedule the controller loops under `--storage-controllers
+rust`. Their contracts are in
 `docs/design/v1/distributed/storage_controllers/controller_state.md`.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt

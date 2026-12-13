@@ -81,8 +81,8 @@ start() / stop()
 is served from L1 on the calling thread and
 its result is queryable when the call returns. Otherwise it is queued for the
 background loop and admitted in arrival order under the in-flight watermark
-(see [Admission](#admission)). `implementation` selects where the queue lives
-(see [Controller state](controller_state.md)).
+(see [Admission](#admission)). `implementation` selects where the queue and the
+loop scheduler live (see [Controller state](controller_state.md)).
 
 `PrefetchResult` carries `hit_cells` (one bitmap per key group, in
 `key_groups` order), split into the disjoint `l1_hit_cells` (L1 already held

@@ -12,6 +12,7 @@ name = "lmcache_rust_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+libc = "0.2"
 num-bigint = "0.4"
 smallvec = { version = "1.15", features = ["union"] }
 # CUDA release wheels include free-threaded CPython 3.14 (cp314t).

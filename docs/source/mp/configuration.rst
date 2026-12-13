@@ -936,7 +936,8 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``python``
      - Implementation of the L2 store and prefetch controller state.
        ``rust-state`` keeps the store budget and the prefetch queue in the
-       Rust core extension.  Choices: ``python``, ``rust-state``.
+       Rust core extension; ``rust`` also schedules the controller loops
+       there.  Choices: ``python``, ``rust-state``, ``rust``.
 
 L2 Adapters
 -----------
