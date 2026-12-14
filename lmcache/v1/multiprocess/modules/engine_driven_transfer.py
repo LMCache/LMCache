@@ -74,6 +74,9 @@ class EngineDrivenContextEntry:
         worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
+        generation: Monotonic registration generation assigned when this entry
+            is installed, used to fence delayed prepares and commits against
+            same-ID re-registration.
     """
 
     metadata: EngineDrivenContextMetadata
@@ -84,6 +87,7 @@ class EngineDrivenContextEntry:
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
     engine_id: str | None = None
+    generation: int = 0
 
     @property
     def chunk_size(self) -> int:
@@ -109,6 +113,7 @@ class EngineDrivenTransferModule(
 
     module_name = "engine_driven_transfer"
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
+    _next_generation: int = 0
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -127,6 +132,7 @@ class EngineDrivenTransferModule(
         self._ctx = ctx
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
+        self._next_generation: int = 0
         # Guards _engine_driven_contexts and _strategies together (the reaper
         # mutates them outside the request handlers). Leaf lock, never held
         # with _pending_shm_lock.
@@ -137,12 +143,13 @@ class EngineDrivenTransferModule(
         self._pending_shm_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
         # Values retain the START event and monotonic preparation time.
-        # Includes request_id because IPCCacheServerKey equality excludes it.
+        # Includes request_id because IPCCacheServerKey equality excludes it,
+        # and registration generation so same-ID replacements stay isolated.
         self._pending_transfers: dict[
-            tuple[EventType, int, str, IPCCacheServerKey], tuple[Event, float]
+            tuple[EventType, int, int, str, IPCCacheServerKey], tuple[Event, float]
         ] = {}
         self._unread_retrieve_pages: dict[
-            tuple[int, str, IPCCacheServerKey],
+            tuple[int, int, str, IPCCacheServerKey],
             tuple[int, "list[list[ObjectKey]] | None", list[int]],
         ] = {}
         self._observation_cleanup = create_periodic_thread(
@@ -303,6 +310,14 @@ class EngineDrivenTransferModule(
             entry.last_seen = now
             return entry, strategy
 
+    def _is_registration_active(
+        self, instance_id: int, entry: EngineDrivenContextEntry
+    ) -> bool:
+        """Return whether ``entry`` is still the live registration."""
+        with self._lock:
+            current = self._engine_driven_contexts.get(instance_id)
+            return current is entry and current.generation == entry.generation
+
     def _release_entry(self, instance_id: int, entry: EngineDrivenContextEntry) -> None:
         """Release resources for a popped entry (run outside the lock).
 
@@ -313,21 +328,34 @@ class EngineDrivenTransferModule(
             instance_id: The popped instance ID.
             entry: The popped entry.
         """
+        generation = entry.generation
         with self._lock:
-            stale = [k for k in self._pending_transfers if k[1] == instance_id]
+            stale = [
+                k
+                for k in self._pending_transfers
+                if k[1] == instance_id and k[2] == generation
+            ]
             pending = [self._pending_transfers.pop(k) for k in stale]
             unread = [
-                (k[2], self._unread_retrieve_pages.pop(k))
+                (k[3], self._unread_retrieve_pages.pop(k))
                 for k in list(self._unread_retrieve_pages)
-                if k[0] == instance_id
+                if k[0] == instance_id and k[1] == generation
             ]
         for event, _ in pending:
             self._publish_transfer_end(event, False)
         for key, pages in unread:
             self._release_pages_from(key, entry, *pages)
         with self._pending_shm_lock:
-            stale_writes = [k for k in self._pending_shm_writes if k[0] == instance_id]
-            stale_reads = [k for k in self._pending_shm_reads if k[0] == instance_id]
+            stale_writes = [
+                k
+                for k in self._pending_shm_writes
+                if k[0] == instance_id and k[1] == generation
+            ]
+            stale_reads = [
+                k
+                for k in self._pending_shm_reads
+                if k[0] == instance_id and k[1] == generation
+            ]
             write_owners = [self._pending_shm_writes.pop(k) for k in stale_writes]
             read_obj_keys = [self._pending_shm_reads.pop(k) for k in stale_reads]
 
@@ -345,8 +373,15 @@ class EngineDrivenTransferModule(
         )
 
     @staticmethod
-    def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
-        return (instance_id, key, tuple(get_request_tags(key.request_configs).items()))
+    def _make_transfer_key(
+        key: IPCCacheServerKey, instance_id: int, generation: int = 0
+    ) -> TransferKey:
+        return (
+            instance_id,
+            generation,
+            key,
+            tuple(get_request_tags(key.request_configs).items()),
+        )
 
     def _resolve_single_group_obj_keys(
         self,
@@ -546,6 +581,9 @@ class EngineDrivenTransferModule(
         # Build the entry and strategy outside the lock, then insert the pair
         # atomically so a concurrent reap can never strand one without the
         # other. REGISTER is SERIALIZED, so it is the sole inserter.
+        with self._lock:
+            self._next_generation += 1
+            generation = self._next_generation
         entry = EngineDrivenContextEntry(
             metadata=metadata,
             model_name=payload.model_name,
@@ -555,6 +593,7 @@ class EngineDrivenTransferModule(
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
             engine_id=payload.engine_id,
+            generation=generation,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -564,7 +603,12 @@ class EngineDrivenTransferModule(
             pending_writes=self._pending_shm_writes,
             pending_reads=self._pending_shm_reads,
             pending_lock=self._pending_shm_lock,
-            transfer_key_factory=self._make_transfer_key,
+            transfer_key_factory=partial(
+                self._make_transfer_key, generation=generation
+            ),
+            is_registration_active=partial(
+                self._is_registration_active, payload.instance_id, entry
+            ),
         )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry
@@ -773,7 +817,7 @@ class EngineDrivenTransferModule(
             if last_page or not result:
                 st = session.extras.pop("store_start_time", None)
                 self._finish_transfer(
-                    key, instance_id, EventType.MP_STORE_START, result
+                    key, instance_id, entry.generation, EventType.MP_STORE_START, result
                 )
         if last_page and st is not None and result:
             num_tokens = len(resolve_obj_keys(key, entry.token_hasher)) * chunk_size
@@ -900,6 +944,7 @@ class EngineDrivenTransferModule(
                     key,
                     entry,
                     instance_id,
+                    entry.generation,
                     chunk_start,
                     end,
                     window_keys,
@@ -927,22 +972,32 @@ class EngineDrivenTransferModule(
                 key,
                 entry,
                 instance_id,
+                entry.generation,
                 chunk_start,
                 end,
                 window_keys,
                 window_firsts,
             )
         else:
-            page_key = (instance_id, key.request_id, key)
+            page_key = (instance_id, entry.generation, key.request_id, key)
+            release_unread = False
             with self._lock:
                 if end < total:
-                    self._unread_retrieve_pages[page_key] = (
-                        end,
-                        window_keys,
-                        window_firsts,
-                    )
+                    current = self._engine_driven_contexts.get(instance_id)
+                    if current is entry and current.generation == entry.generation:
+                        self._unread_retrieve_pages[page_key] = (
+                            end,
+                            window_keys,
+                            window_firsts,
+                        )
+                    elif chunk_start == 0:
+                        # Later pages already recorded unread chunks on page 0,
+                        # which _release_entry popped and released on unregister.
+                        release_unread = True
                 else:
                     self._unread_retrieve_pages.pop(page_key, None)
+            if release_unread:
+                self._release_pages_from(key, entry, end, window_keys, window_firsts)
         return response
 
     def _abandon_retrieve(
@@ -950,6 +1005,7 @@ class EngineDrivenTransferModule(
         key: IPCCacheServerKey,
         entry: EngineDrivenContextEntry,
         instance_id: int,
+        generation: int,
         chunk_start: int,
         end: int,
         window_keys: "list[list[ObjectKey]] | None",
@@ -962,10 +1018,15 @@ class EngineDrivenTransferModule(
         prefetch read locks are released here.
         """
         with self._lock:
-            self._unread_retrieve_pages.pop((instance_id, key.request_id, key), None)
+            removed = self._unread_retrieve_pages.pop(
+                (instance_id, generation, key.request_id, key), None
+            )
         if chunk_start > 0:
-            self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, False)
-        self._release_pages_from(key, entry, end, window_keys, window_firsts)
+            self._finish_transfer(
+                key, instance_id, generation, EventType.MP_RETRIEVE_START, False
+            )
+        if chunk_start == 0 or removed is not None:
+            self._release_pages_from(key, entry, end, window_keys, window_firsts)
 
     def _release_pages_from(
         self,
@@ -1021,7 +1082,7 @@ class EngineDrivenTransferModule(
         st = session.extras.pop("retrieve_start_time", None)
         with self._lock:
             unread = self._unread_retrieve_pages.pop(
-                (instance_id, key.request_id, key), None
+                (instance_id, entry.generation, key.request_id, key), None
             )
         result = False
         try:
@@ -1030,7 +1091,9 @@ class EngineDrivenTransferModule(
             result = strategy.commit_retrieve(key=key, instance_id=instance_id)
             result = result and unread is None and not failed
         finally:
-            self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, result)
+            self._finish_transfer(
+                key, instance_id, entry.generation, EventType.MP_RETRIEVE_START, result
+            )
         if st is not None:
             keys = self._resolve_single_group_obj_keys(
                 key, entry.token_hasher, entry.engine_id
@@ -1126,7 +1189,16 @@ class EngineDrivenTransferModule(
             else EventType.MP_RETRIEVE_SUBMITTED
         )
         with self._lock:
-            pending_key = (event_type, instance_id, key.request_id, key)
+            current = self._engine_driven_contexts.get(instance_id)
+            if current is not entry or current.generation != entry.generation:
+                return
+            pending_key = (
+                event_type,
+                instance_id,
+                entry.generation,
+                key.request_id,
+                key,
+            )
             previous = self._pending_transfers.pop(pending_key, None)
             if previous is not None:
                 self._publish_transfer_end(previous[0], False)
@@ -1140,13 +1212,14 @@ class EngineDrivenTransferModule(
         self,
         key: IPCCacheServerKey,
         instance_id: int,
+        generation: int,
         start_type: EventType,
         success: bool,
     ) -> None:
         """Finish a prepared transfer, including failed commits."""
         with self._lock:
             pending = self._pending_transfers.pop(
-                (start_type, instance_id, key.request_id, key), None
+                (start_type, instance_id, generation, key.request_id, key), None
             )
         if pending is not None:
             self._publish_transfer_end(pending[0], success)

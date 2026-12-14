@@ -153,6 +153,7 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip(
             pending_lock=__import__("threading").Lock(),
             transfer_key_factory=lambda key, iid: (
                 iid,
+                0,
                 key,
                 tuple(get_request_tags(key.request_configs).items()),
             ),
@@ -1398,6 +1399,7 @@ def _shm_strategy(sm) -> ShmTransferStrategy:
         pending_lock=threading.Lock(),
         transfer_key_factory=lambda key, iid: (
             iid,
+            0,
             key,
             tuple(get_request_tags(key.request_configs).items()),
         ),

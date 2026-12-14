@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.storage_manager import StorageManager
 
-TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
+TransferKey = tuple[int, int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 
 logger = init_logger(__name__)
 
@@ -56,6 +56,7 @@ def create_transfer_strategy(
     pending_reads: dict[TransferKey, list[ObjectKey]],
     pending_lock: LockType,
     transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
+    is_registration_active: Callable[[], bool] | None = None,
 ) -> "TransferStrategy":
     """Create the non-GPU transfer strategy for a registered context.
 
@@ -67,8 +68,12 @@ def create_transfer_strategy(
             key; each value maps the reserved keys to their L1 owner.
         pending_reads: Map of pending SHM read reservations keyed by transfer key.
         pending_lock: Lock guarding shared pending SHM reservation state.
-        transfer_key_factory: Factory for `(instance_id, key, tags)` lookup keys
-            used in the pending SHM reservation maps.
+        transfer_key_factory: Factory for `(instance_id, generation, key, tags)`
+            lookup keys used in the pending SHM reservation maps.
+        is_registration_active: Optional predicate returning whether the
+            registration owning this strategy is still current. Checked after
+            publishing pending SHM reservations so late prepares crossing an
+            unregister are aborted cleanly without holding both locks.
 
     Returns:
         ``ShmTransferStrategy`` when SHM is configured with a non-empty pool name and
@@ -85,6 +90,7 @@ def create_transfer_strategy(
             fallback_strategy=InlineTransferStrategy(
                 storage_manager, read_owner_resolver
             ),
+            is_registration_active=is_registration_active,
         )
 
     logger.info("Using safe inline engine-driven transfer strategy")
@@ -509,6 +515,7 @@ class ShmTransferStrategy(TransferStrategy):
         pending_lock: LockType,
         transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
         fallback_strategy: InlineTransferStrategy,
+        is_registration_active: Callable[[], bool] | None = None,
     ) -> None:
         """Initialize SHM transfer strategy.
 
@@ -517,9 +524,12 @@ class ShmTransferStrategy(TransferStrategy):
             pending_writes: Shared pending SHM write reservations map.
             pending_reads: Shared pending SHM read reservations map.
             pending_lock: Lock guarding shared pending SHM maps.
-            transfer_key_factory: Factory for `(instance_id, key, tags)` transfers.
+            transfer_key_factory: Factory for `(instance_id, generation, key, tags)`
+                transfers.
             fallback_strategy: Safe inline fallback for non-empty ``cpu_data``
                 payloads.
+            is_registration_active: Optional predicate returning whether the
+                registration owning this strategy is still current.
         """
         self._storage_manager = storage_manager
         self._pending_writes = pending_writes
@@ -527,6 +537,7 @@ class ShmTransferStrategy(TransferStrategy):
         self._pending_lock = pending_lock
         self._transfer_key_factory = transfer_key_factory
         self._fallback_strategy = fallback_strategy
+        self._is_registration_active = is_registration_active
 
     def prepare_store(
         self,
@@ -612,6 +623,20 @@ class ShmTransferStrategy(TransferStrategy):
         transfer_key = self._transfer_key_factory(key, instance_id)
         with self._pending_lock:
             self._pending_writes[transfer_key] = owners
+        if (
+            self._is_registration_active is not None
+            and not self._is_registration_active()
+        ):
+            with self._pending_lock:
+                stale_owners = self._pending_writes.pop(transfer_key, None)
+            if stale_owners:
+                self._storage_manager.abort_write(
+                    list(stale_owners.keys()), stale_owners
+                )
+            raise ValueError(
+                "non-GPU context not registered (or reaped) for "
+                f"instance ID {instance_id}"
+            )
         ctx: dict[str, Any] = {"slots": slots, "chunk_indices": chunk_indices}
         if grouped:
             ctx["group_ids"] = group_ids
@@ -715,6 +740,18 @@ class ShmTransferStrategy(TransferStrategy):
         transfer_key = self._transfer_key_factory(key, instance_id)
         with self._pending_lock:
             self._pending_reads[transfer_key] = all_prefetched
+        if (
+            self._is_registration_active is not None
+            and not self._is_registration_active()
+        ):
+            with self._pending_lock:
+                stale_reads = self._pending_reads.pop(transfer_key, None)
+            if stale_reads:
+                self._storage_manager.finish_read_prefetched(stale_reads)
+            raise ValueError(
+                "non-GPU context not registered (or reaped) for "
+                f"instance ID {instance_id}"
+            )
         ctx: dict[str, Any] = {"slots": slots}
         if grouped:
             ctx["group_ids"] = group_ids
