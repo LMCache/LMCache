@@ -87,21 +87,18 @@ class Session:
             ValueError: If the key's hashes cannot be used (see
                 :meth:`TokenHasher.client_chunk_hashes`).
         """
-        with self._lock:
-            self._update_from_key(key)
-
-    def _update_from_key(self, key: IPCCacheServerKey) -> None:
         if not key.chunk_hashes:
-            self.tokens = key.token_bytes
+            self.set_tokens(key.token_bytes)
             return
         hashes = self.hasher.client_chunk_hashes(key)
-        if len(hashes) > self.num_chunks_processed:
-            self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
-            self.num_chunks_processed = len(hashes)
-            self.last_prefix_hash = hashes[-1]
-        self.client_hashed_tokens = max(
-            self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
-        )
+        with self._lock:
+            if len(hashes) > self.num_chunks_processed:
+                self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
+                self.num_chunks_processed = len(hashes)
+                self.last_prefix_hash = hashes[-1]
+            self.client_hashed_tokens = max(
+                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
+            )
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -133,13 +130,13 @@ class Session:
             ValueError: If an explicit ``end`` exceeds the current tokens
                 (hashing past them yields valid-looking garbage).
         """
-        with self._lock:
-            chunk_size = self.hasher.chunk_size
-            assert start % chunk_size == 0, (
-                f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
-            )
-            start_chunk = start // chunk_size
+        chunk_size = self.hasher.chunk_size
+        assert start % chunk_size == 0, (
+            f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
+        )
+        start_chunk = start // chunk_size
 
+        with self._lock:
             held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
             if end is not None and end > held:
                 raise ValueError(
@@ -180,13 +177,13 @@ class Session:
             ValueError: If ``boundary`` is chunk-aligned or exceeds the current
                 tokens.
         """
+        chunk_size = self.hasher.chunk_size
+        if boundary % chunk_size == 0:
+            raise ValueError(
+                f"unfull chunk boundary ({boundary}) must not be a multiple of "
+                f"chunk_size ({chunk_size})"
+            )
         with self._lock:
-            chunk_size = self.hasher.chunk_size
-            if boundary % chunk_size == 0:
-                raise ValueError(
-                    f"unfull chunk boundary ({boundary}) must not be a multiple of "
-                    f"chunk_size ({chunk_size})"
-                )
             num_tokens = num_packed_tokens(self.tokens)
             if boundary > num_tokens:
                 raise ValueError(
@@ -239,15 +236,6 @@ class Session:
     ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
-            if layout is not None:
-                if self.hasher is not layout.token_hasher:
-                    # A new registration may change both chunking and the hash chain.
-                    self.hasher = layout.token_hasher
-                    self.tokens = b""
-                    self.chunk_hashes.clear()
-                    self.last_prefix_hash = None
-                    self.num_chunks_processed = self.client_hashed_tokens = 0
-                self._update_from_key(key)
             self.lookup_ipc_key = key
             self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
