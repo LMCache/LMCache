@@ -19,12 +19,13 @@ from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.memory_manager.shared_devdax_region import (
     SharedDevDaxRegion,
 )
-from lmcache.v1.memory_allocators.devdax_memory_allocator import DevDaxMemoryAllocator
 from lmcache.v1.memory_orchestrator.api import RegionContract
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+    DevDaxMemoryAllocator,
+)
 from tests.v1.distributed.shared_l1.utils import CAPACITY, region_file
 
-pytestmark = pytest.mark.no_shared_allocator
 ALIGN = OFFSET = 4096
 LAYOUT = MemoryLayoutDesc([torch.Size([1024])], [torch.uint8])
 

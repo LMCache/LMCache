@@ -156,10 +156,6 @@ def test_transport_defaults_to_grpc():
     assert MPServerConfig().transport == "grpc"
 
 
-def test_transport_flag_still_selects_zmq():
-    assert _parse_mp(["--transport", "zmq"]).transport == "zmq"
-
-
 def test_null_block_id_defaults_to_zero():
     assert _parse_mp([]).null_block_id == 0
     assert MPServerConfig().null_block_id == 0

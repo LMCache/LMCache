@@ -15,7 +15,7 @@ plumbing or belong to commands that own the action.
 from __future__ import annotations
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -27,6 +27,7 @@ import urllib.request
 # First Party
 from lmcache.cli.commands.describe import fmt_bytes
 from lmcache.cli.commands.quota._helpers import escape_salt
+from lmcache.cli.http import UNAUTHORIZED_HINT
 from lmcache.cli.http import normalize_url as normalize_url
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.metrics import Metrics
@@ -36,11 +37,14 @@ logger = init_logger(__name__)
 _TIMEOUT = 10
 
 
-def _fetch(url: str, timeout: int = _TIMEOUT) -> str:
+def _fetch(
+    url: str, headers: Mapping[str, str] | None = None, timeout: int = _TIMEOUT
+) -> str:
     """GET *url* and return the body as text.
 
     Args:
         url: Full URL to request.
+        headers: Extra request headers, such as an API key.
         timeout: Seconds to wait.
 
     Returns:
@@ -51,9 +55,14 @@ def _fetch(url: str, timeout: int = _TIMEOUT) -> str:
             a CLI error rather than a traceback.
     """
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers=dict(headers or {})), timeout=timeout
+        ) as response:
             return response.read().decode()
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            logger.error("Coordinator returned 401: %s", UNAUTHORIZED_HINT)
+            sys.exit(1)
         detail = e.read().decode(errors="replace")
         try:
             detail = json.loads(detail).get("detail", detail)
@@ -71,25 +80,27 @@ def _fetch(url: str, timeout: int = _TIMEOUT) -> str:
         sys.exit(1)
 
 
-def get_text(url: str) -> str:
+def get_text(url: str, headers: Mapping[str, str] | None = None) -> str:
     """GET *url* and return the body unparsed.
 
     For endpoints that are not JSON -- ``/metrics`` is Prometheus text.
 
     Args:
         url: Full URL to request.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         The response body.
     """
-    return _fetch(url)
+    return _fetch(url, headers)
 
 
-def get_json(url: str) -> Any:
+def get_json(url: str, headers: Mapping[str, str] | None = None) -> Any:
     """GET *url* and parse the reply as JSON.
 
     Args:
         url: Full URL to request.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         The parsed body.
@@ -97,7 +108,7 @@ def get_json(url: str) -> Any:
     Raises:
         SystemExit: If the reply is not JSON.
     """
-    body = _fetch(url)
+    body = _fetch(url, headers)
     try:
         return json.loads(body)
     except json.JSONDecodeError:

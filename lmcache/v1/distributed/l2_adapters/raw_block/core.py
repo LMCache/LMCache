@@ -17,6 +17,7 @@ import time
 import zlib
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -28,6 +29,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     PosixBlockIOConfig,
     RawBlockIO,
     RawBlockIOConfig,
+    SpdkBlockIOConfig,
     make_raw_block_io,
     normalize_raw_block_io_engine,
     normalize_raw_block_placement_ids,
@@ -49,13 +51,16 @@ logger = init_logger(__name__)
 _DEFAULT_META_MAGIC = b"LMCIDX01"
 _DEFAULT_META_VERSION = 1
 _META_HEADER_STRUCT = struct.Struct("<8sIQQI")
-_MAX_PUT_MANY_IO_URING_BATCH_KEYS = 64
+_MAX_PUT_MANY_BATCH_KEYS = 64
 _MAX_FIXED_BUFFER_REGION_BYTES = 1 << 30
 
-# Slot-header validation issues many small pread calls during POSIX restart
-# recovery. Use a conservative reader count to expose device parallelism without
-# relying on high thread counts; io_uring recovery should use batched reads.
+# Slot-header validation issues many small synchronous read calls during
+# blocking-engine restart recovery (max_batch_size == 1). Use a conservative
+# reader count to expose device parallelism without relying on high thread
+# counts; batching engines use the batched read path instead.
 DEFAULT_RECOVERY_READ_THREADS = 8
+# Warn once when a checkpoint payload uses this share of one metadata copy.
+_META_USAGE_WARN_RATIO = 0.8
 
 
 def round_up(x: int, align: int) -> int:
@@ -113,12 +118,31 @@ class RawBlockCoreConfig:
     meta_checkpoint_placement_id: PlacementId = None
     fdp_slot_affinity_enabled: bool = False
 
+    # SPDK-specific configuration (consumed when io_engine="spdk")
+    spdk_transport_type: str = "tcp"  # "pcie" for local NVMe, "tcp" for NVMe-oF
+    spdk_target_ip: str = "127.0.0.1"  # For PCIe: device address (e.g., "0000:01:00.0")
+    spdk_target_port: str = "4420"
+    spdk_target_nqn: str = "nqn.2016-06.io.spdk:cnode1"
+    spdk_core_mask: str = ""  # Hex core mask for SPDK (e.g., "0x3f" for cores 0-5)
+    spdk_mem_size_mb: int = 4096  # MB for SPDK hugepage memory allocation
+
 
 @dataclass
 class _Entry:
     offset: int
     size: int
     meta: DiskCacheMetadata
+
+
+class _CheckpointEntry(msgspec.Struct, gc=False):
+    """A version-1 JSON record with only acyclic metadata fields."""
+
+    offset: int
+    size: int
+    shape: torch.Size | None
+    dtype: str | None
+    fmt: str | None
+    cached_positions: list[Any] | None
 
 
 @dataclass
@@ -179,6 +203,15 @@ class RawBlockCore:
         self.io_engine = normalize_raw_block_io_engine(config.io_engine)
         self.use_uring_cmd = bool(config.use_uring_cmd)
         self.fdp_slot_affinity_enabled = bool(config.fdp_slot_affinity_enabled)
+
+        # SPDK-specific configuration (consumed when io_engine="spdk")
+        self.spdk_transport_type = str(config.spdk_transport_type)
+        self.spdk_target_ip = str(config.spdk_target_ip)
+        self.spdk_target_port = str(config.spdk_target_port)
+        self.spdk_target_nqn = str(config.spdk_target_nqn)
+        self.spdk_core_mask = str(config.spdk_core_mask)
+        self.spdk_mem_size_mb = int(config.spdk_mem_size_mb)
+
         self.meta_checkpoint_placement_id = normalize_raw_block_placement_ids(
             [config.meta_checkpoint_placement_id],
             1,
@@ -192,8 +225,6 @@ class RawBlockCore:
                 "io_engine='io_uring' and use_uring_cmd=true"
             )
         self._recovery_read_threads = DEFAULT_RECOVERY_READ_THREADS
-        if not self.device_path:
-            raise ValueError("RawBlockCore requires a non-empty device_path")
         if self.block_align <= 0 or (self.block_align & (self.block_align - 1)) != 0:
             raise ValueError(
                 f"block_align must be a power of 2, got {self.block_align}"
@@ -251,6 +282,7 @@ class RawBlockCore:
         self._worker_error_logged: bool = False
 
         self._meta_seq: int = 0
+        self._meta_usage_warned = False
         self._meta_dirty_total: int = 0
         self._meta_persisted: int = 0
         self._inflight_io_count: int = 0
@@ -294,8 +326,9 @@ class RawBlockCore:
                 the target engine.
 
         Returns:
-            A ``PosixBlockIOConfig`` for ``io_engine='posix'`` or an
-            ``IoUringBlockIOConfig`` otherwise.
+            A ``PosixBlockIOConfig`` for ``io_engine='posix'``, an
+            ``IoUringBlockIOConfig`` for ``io_engine='io_uring'``, or an
+            ``SpdkBlockIOConfig`` for ``io_engine='spdk'``.
         """
         if self.io_engine == "posix":
             return PosixBlockIOConfig(
@@ -303,6 +336,21 @@ class RawBlockCore:
                 block_align=self.block_align,
                 io_engine=self.io_engine,
                 use_odirect=self.use_odirect,
+            )
+        if self.io_engine == "spdk":
+            # SPDK manages the NVMe connection directly, so no host device path
+            # is required; the transport/device fields live on the core config.
+            return SpdkBlockIOConfig(
+                device_path="",
+                block_align=self.block_align,
+                io_engine=self.io_engine,
+                transport_type=config.spdk_transport_type,
+                target_ip=config.spdk_target_ip,
+                target_port=config.spdk_target_port,
+                target_nqn=config.spdk_target_nqn,
+                core_mask=config.spdk_core_mask,
+                mem_size_mb=config.spdk_mem_size_mb,
+                header_bytes=self.header_bytes,
             )
         return IoUringBlockIOConfig(
             device_path=self.device_path,
@@ -563,10 +611,10 @@ class RawBlockCore:
     ) -> RawBlockPutManyResult:
         """Persist a batch of memory objects into raw-block slots.
 
-        With ``io_engine='io_uring'`` and more than one key, writes are
-        submitted in batches and failure is no longer independent per key: a
-        device write failure rolls back every key submitted in the same batch.
-        Batches are bounded, so a request larger than one batch can leave
+        With a batching engine (``max_batch_size > 1``) and more than one key,
+        writes are submitted in batches and failure is no longer independent per
+        key: a device write failure rolls back every key submitted in the same
+        batch. Batches are bounded, so a request larger than one batch can leave
         earlier batches committed while a later one rolls back.
 
         With ``io_engine='io_uring'`` and zero-copy enabled, a payload that is
@@ -603,7 +651,8 @@ class RawBlockCore:
         )
         self.raise_if_failed()
 
-        if self.io_engine == "io_uring" and len(keys) > 1:
+        assert self._io_engine is not None
+        if self._io_engine.max_batch_size > 1 and len(keys) > 1:
             return self._put_many_batch_io(keys, objs, per_key_placement_ids)
 
         results = [False] * len(keys)
@@ -718,8 +767,8 @@ class RawBlockCore:
         Args:
             encoded_keys: Ordered encoded raw-block keys to load.
             objs: Destination memory objects. Buffers must remain valid until
-                this method returns. A destination shorter than its stored
-                payload is reported as an unsuccessful load.
+                this method returns. A destination whose size differs from its
+                stored payload is reported as an unsuccessful load.
             on_quarantine: Called after retiring payload slots, with the encoded
                 keys removed from the index, outside the core lock.
 
@@ -773,9 +822,11 @@ class RawBlockCore:
                         buf = buf.cast("B")
                     except Exception:
                         pass
-                    if len(buf) < payload_len:
+                    # Exact match: upper-bound serde estimates are unsupported here.
+                    if len(buf) != payload_len:
                         raise ValueError(
-                            "destination buffer shorter than stored payload"
+                            f"destination buffer size {len(buf)} does not match "
+                            f"stored payload {payload_len}"
                         )
 
                     direct_view = self._build_direct_odirect_view(
@@ -1298,7 +1349,7 @@ class RawBlockCore:
         objs: Sequence[MemoryObj],
         placement_ids: Sequence[PlacementId],
     ) -> RawBlockPutManyResult:
-        """Persist objects using bounded io_uring batch submissions.
+        """Persist objects using bounded batch submissions.
 
         Large ``put_many`` calls are split into chunks so one caller cannot
         monopolize the RawBlockCore lock while planning slots, and so the
@@ -1324,7 +1375,7 @@ class RawBlockCore:
             ValueError: If ``keys``, ``objs``, and ``placement_ids`` do not all
                 have the same length.
         """
-        if len(keys) <= _MAX_PUT_MANY_IO_URING_BATCH_KEYS:
+        if len(keys) <= _MAX_PUT_MANY_BATCH_KEYS:
             return self._put_many_batch_io_chunk(keys, objs, placement_ids)
 
         results = [False] * len(keys)
@@ -1345,7 +1396,7 @@ class RawBlockCore:
             first_occurrences[key.encoded] = i
             unique_plan.append((i, key, obj, placement_id))
 
-        chunk_size = _MAX_PUT_MANY_IO_URING_BATCH_KEYS
+        chunk_size = _MAX_PUT_MANY_BATCH_KEYS
         for start in range(0, len(unique_plan), chunk_size):
             chunk = unique_plan[start : start + chunk_size]
             chunk_result = self._put_many_batch_io_chunk(
@@ -1838,14 +1889,12 @@ class RawBlockCore:
                 "data_base_offset": self._data_base_offset,
                 "next_slot": self._next_slot,
                 "entries": {
-                    encoded_key: {
-                        "offset": entry.offset,
-                        "size": entry.meta.size,
-                        "shape": list(entry.meta.shape)
-                        if entry.meta.shape is not None
-                        else None,
-                        "dtype": self._checkpoint_dtype_name(entry.meta.dtype),
-                        "fmt": (
+                    encoded_key: _CheckpointEntry(
+                        offset=entry.offset,
+                        size=entry.meta.size,
+                        shape=entry.meta.shape,
+                        dtype=self._checkpoint_dtype_name(entry.meta.dtype),
+                        fmt=(
                             entry.meta.fmt.name
                             if entry.meta.fmt is not None
                             and hasattr(entry.meta.fmt, "name")
@@ -1853,13 +1902,13 @@ class RawBlockCore:
                             if entry.meta.fmt is not None
                             else None
                         ),
-                        "cached_positions": (
+                        cached_positions=(
                             entry.meta.cached_positions.tolist()
                             if entry.meta.cached_positions is not None
                             and hasattr(entry.meta.cached_positions, "tolist")
                             else None
                         ),
-                    }
+                    )
                     for encoded_key, entry in self._index.items()
                 },
             }
@@ -1877,7 +1926,7 @@ class RawBlockCore:
         """
         if dtype is None:
             return None
-        return TORCH_DTYPE_TO_STR_DTYPE.get(dtype, str(dtype))
+        return TORCH_DTYPE_TO_STR_DTYPE.get(dtype) or str(dtype)
 
     def _write_checkpoint(self, payload: bytes, dirty_total_snapshot: int) -> bool:
         """Write one checkpoint copy and advance persisted metadata counters."""
@@ -1885,11 +1934,28 @@ class RawBlockCore:
         if len(payload) > payload_cap:
             logger.warning(
                 "RawBlockCore metadata payload too large (%d > %d), "
-                "skipping checkpoint",
+                "skipping checkpoint; newer entries are lost on restart. "
+                "Increase meta_total_bytes (this changes the device layout, "
+                "so the existing cache is not recovered).",
                 len(payload),
                 payload_cap,
             )
             return False
+        if (
+            not self._meta_usage_warned
+            and len(payload) >= _META_USAGE_WARN_RATIO * payload_cap
+        ):
+            self._meta_usage_warned = True
+            logger.warning(
+                "RawBlockCore metadata checkpoint uses %d of %d bytes (%.0f%%); "
+                "checkpoints are skipped once the index no longer fits. "
+                "Increase meta_total_bytes if the index keeps growing (this "
+                "changes the device layout, so the existing cache is not "
+                "recovered).",
+                len(payload),
+                payload_cap,
+                100.0 * len(payload) / payload_cap,
+            )
 
         next_seq = self._meta_seq + 1
         target_idx = int((next_seq - 1) % self._meta_copy_count)
@@ -1961,9 +2027,7 @@ class RawBlockCore:
 
         snapshot_ts = time.monotonic()
         snapshot, dirty_total_snapshot = self._snapshot_state()
-        payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True).encode(
-            "utf-8"
-        )
+        payload = msgspec.json.encode(snapshot)
         written = self._write_checkpoint(payload, dirty_total_snapshot)
         if written:
             with self._lock:
@@ -2173,19 +2237,30 @@ class RawBlockCore:
         self,
         offsets: list[int],
     ) -> list[Optional[tuple[int, int]]]:
-        """Dispatch slot-header reads to the appropriate engine path."""
-        n = len(offsets)
-        if self.io_engine == "posix" and self._recovery_read_threads > 1 and n > 1:
-            return self._read_slot_headers_posix_parallel(offsets)
-        if self.io_engine == "io_uring" and n > 1:
-            return self._read_slot_headers_batched(offsets)
-        return [self._read_slot_header(off) for off in offsets]
+        """Dispatch slot-header reads to the engine-appropriate recovery path.
 
-    def _read_slot_headers_posix_parallel(
+        Engines that batch (``max_batch_size > 1``) read many headers per
+        submission; blocking engines (``max_batch_size == 1``, such as posix)
+        parallelize single reads across a thread pool instead. Dispatch is driven
+        by the engine's batch size, not its name, so new engines need no branch.
+        """
+        assert self._io_engine is not None
+        n = len(offsets)
+        if n <= 1:
+            return [self._read_slot_header(off) for off in offsets]
+        if self._io_engine.max_batch_size == 1:
+            return self._read_slot_headers_parallel(offsets)
+        return self._read_slot_headers_batched(offsets)
+
+    def _read_slot_headers_parallel(
         self,
         offsets: list[int],
     ) -> list[Optional[tuple[int, int]]]:
-        """Return slot headers using a bounded POSIX reader thread pool."""
+        """Return slot headers using a bounded reader thread pool.
+
+        Used by blocking engines (``max_batch_size == 1``) that cannot submit a
+        batch, so parallelism comes from a thread pool of single reads instead.
+        """
         n = len(offsets)
         max_workers = min(self._recovery_read_threads, n)
         ranges = self._build_recovery_item_ranges(n, max_workers)
@@ -2213,7 +2288,7 @@ class RawBlockCore:
         self,
         offsets: list[int],
     ) -> list[Optional[tuple[int, int]]]:
-        """Return slot headers using the batched io_uring read path.
+        """Return slot headers using the shared batched read path.
 
         Splits the reads into ``max_batch_size``-sized batches so a large
         checkpoint does not allocate one buffer for every entry at once, then
@@ -2247,8 +2322,7 @@ class RawBlockCore:
         synchronous :meth:`read_buffers`, so every accepted read is complete
         before the leased buffers are returned to the pool. Headers are decoded
         while the leased buffers are still valid, then only failed slots are
-        reread individually. Used for both regular io_uring block I/O and NVMe
-        passthrough (``use_uring_cmd``).
+        reread individually.
 
         Args:
             offsets: Device byte offsets for this batch (non-empty).

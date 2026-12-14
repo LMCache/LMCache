@@ -45,7 +45,7 @@ class ObservabilityConfig:
     """Register gRPC Python runtime metrics with the OTel provider.
 
     ``None`` means the MP server resolves this from its request transport:
-    enabled for gRPC, disabled for ZMQ. Non-MP callers leave it disabled
+    enabled for gRPC. Non-MP callers leave it disabled
     unless they opt in explicitly.
     """
 

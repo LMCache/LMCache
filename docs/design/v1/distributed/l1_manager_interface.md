@@ -13,7 +13,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   for writes and reads, including the combined `finish_write_and_reserve_read`
   and `finish_write_and_delete`; `unsafe_read`, `delete`, `clear`,
   `touch_keys`, `is_key_evictable`, `register_listener`; `get_memory_usage`,
-  `get_staging_memory_usage`, `get_capacity_bytes`, `get_l1_memory_desc`,
+  `get_staging_memory_usage`, `track_prefetch_locked`,
+  `get_prefetch_locked_bytes`, `get_capacity_bytes`, `get_l1_memory_desc`,
   `get_memory_tags`, `report_status`, `memcheck`, `close`; and the
   `l1_manager_id`, `config` and `backend_type` (`L1BackendType`) properties.
   An implementation that cannot honour a call answers with the documented
@@ -65,7 +66,7 @@ Device-DAX reconfigure routes use it to find the `(CXL, LOCAL)` L1.
 
 ## Tests
 
-`tests/v1/distributed/test_l1_interface.py` runs the contract against
+`tests/v1/distributed/l1_manager/test_l1_interface.py` runs the contract against
 `DramL1Manager`: write, commit, read and release with listener notifications;
 an aborted write is never readable; `finish_write_and_reserve_read` hands back
 a locked object; tags are independent writers; the medium-specific names are

@@ -136,6 +136,13 @@ def _l1_staging_bytes_or_zero(target: "BaseL1Manager | None") -> int:
     return target.get_staging_memory_usage()
 
 
+def _l1_quarantined_bytes_or_zero(target: "BaseL1Manager | None") -> int:
+    """Return ``target.get_quarantined_memory_usage()``, or 0 without a target."""
+    if target is None:
+        return 0
+    return target.get_quarantined_memory_usage()
+
+
 # Main classes
 
 
@@ -219,6 +226,13 @@ class BaseL1Manager(L1ManagerInterface):
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
         # Bytes held by staging objects (kept in sync with ``_staging``).
         self._staging_bytes: int = 0
+        # Objects a prefetch read-locked for a request that has not consumed
+        # them yet.
+        self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
+        # Staging objects whose transfer left DMA potentially in flight (pinned);
+        # withheld from the allocator until manager teardown.
+        self._quarantined_objects: list[MemoryObj] = []
+        self._quarantined_bytes: int = 0
 
         self._memory_manager = memory_manager
 
@@ -258,6 +272,15 @@ class BaseL1Manager(L1ManagerInterface):
                     "Bytes held by L1 staging objects (write-reserved, not admitted)",
                     lambda: BaseL1Manager._observations(_l1_staging_bytes_or_zero),
                 )
+                register_gauge(
+                    "lmcache.l1_manager",
+                    "lmcache_mp.l1_quarantined_bytes",
+                    (
+                        "Bytes held by quarantined L1 staging objects withheld "
+                        "from the allocator until close"
+                    ),
+                    lambda: BaseL1Manager._observations(_l1_quarantined_bytes_or_zero),
+                )
 
     @property
     def l1_manager_id(self) -> int:
@@ -291,6 +314,12 @@ class BaseL1Manager(L1ManagerInterface):
         """
         with self._lock:
             self._registered_listeners.append(listener)
+
+    def unregister_listener(self, listener: L1ManagerListener) -> None:
+        """Wait for any active callback and remove the listener if registered."""
+        with self._lock:
+            if listener in self._registered_listeners:
+                self._registered_listeners.remove(listener)
 
     @l1_mgr_synchronized
     def reserve_read(
@@ -430,6 +459,7 @@ class BaseL1Manager(L1ManagerInterface):
                     key,
                 )
                 ret[key] = L1Error.KEY_IN_WRONG_STATE
+                self._prefetch_locked.pop(key, None)
                 continue
 
             # TODO(perf): support a count argument in
@@ -437,6 +467,8 @@ class BaseL1Manager(L1ManagerInterface):
             # overhead (TTLLock is C++ std::atomic).
             for _ in range(total):
                 entry.read_lock.unlock()
+            if not entry.read_lock.is_locked():
+                self._prefetch_locked.pop(key, None)
             if entry.is_temporary and not entry.read_lock.is_locked():
                 need_to_free.append(entry.memory_obj)
                 need_to_free_keys.append(key)
@@ -810,6 +842,7 @@ class BaseL1Manager(L1ManagerInterface):
 
             need_to_free.append(entry.memory_obj)
             del self._objects[key]
+            self._prefetch_locked.pop(key, None)
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
 
@@ -851,12 +884,7 @@ class BaseL1Manager(L1ManagerInterface):
             ret[key] = err
             if err != L1Error.SUCCESS or entry is None:
                 continue
-            logger.debug(
-                "L1Manager: discarding staging object for key %s (tag %r)",
-                key,
-                tag,
-            )
-            discarded.append(entry.memory_obj)
+            self._discard_or_quarantine_staging(key, tag, entry.memory_obj, discarded)
             if key not in self._objects and key not in self._staging:
                 gone_keys.append(key)
 
@@ -906,6 +934,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
+            self._prefetch_locked.clear()
             for listener in self._registered_listeners:
                 listener.on_l1_keys_deleted_by_manager(all_keys)
             self._event_bus.publish(
@@ -943,6 +972,7 @@ class BaseL1Manager(L1ManagerInterface):
 
         for key in keys_to_clear:
             del self._objects[key]
+            self._prefetch_locked.pop(key, None)
 
         if keys_to_clear:
             self._free_and_report_deleted(keys_to_clear, objs_to_free)
@@ -1017,6 +1047,60 @@ class BaseL1Manager(L1ManagerInterface):
         """
         return self._staging_bytes
 
+    @l1_mgr_synchronized
+    def get_quarantined_memory_usage(self) -> int:
+        """Get the bytes held by quarantined staging objects.
+
+        Returns:
+            The total size in bytes of pinned staging objects withheld from the
+            allocator until :meth:`close` because an underlying transfer may
+            still be writing into them.
+
+        Note:
+            The value is part of :meth:`get_memory_usage`'s used bytes, not
+            in addition to it.
+        """
+        return self._quarantined_bytes
+
+    @l1_mgr_synchronized
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        """Track resident, read-locked objects a prefetch holds for a request.
+
+        The prefetch controller tracks the L1 hits it locks and the objects
+        it loads from L2 for a request that has not consumed them yet.
+
+        An object stays tracked while it is resident and read-locked: until
+        the last reader finishes, the read TTL expires, or it leaves L1. Each
+        object is counted once, however many requests lock it.
+
+        Args:
+            keys: Keys of the locked objects. Keys that are not resident or
+                not read-locked are skipped.
+        """
+        for key in keys:
+            entry = self._objects.get(key, None)
+            if entry is not None and entry.read_lock.is_locked():
+                self._prefetch_locked[key] = entry
+
+    @l1_mgr_synchronized
+    def get_prefetch_locked_bytes(self) -> int:
+        """Get the bytes prefetch holds read-locked for unconsumed requests.
+
+        Returns:
+            The total size in bytes of the objects tracked by
+            :meth:`track_prefetch_locked` that are still resident and
+            read-locked. Part of :meth:`get_memory_usage`'s used bytes, and
+            disjoint from :meth:`get_staging_memory_usage`.
+        """
+        self._prefetch_locked = {
+            key: entry
+            for key, entry in self._prefetch_locked.items()
+            if self._objects.get(key, None) is entry and entry.read_lock.is_locked()
+        }
+        return sum(
+            entry.memory_obj.get_size() for entry in self._prefetch_locked.values()
+        )
+
     def get_capacity_bytes(self) -> int:
         """Return the current declared L1 capacity in bytes.
 
@@ -1048,10 +1132,20 @@ class BaseL1Manager(L1ManagerInterface):
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             for per_tag in self._staging.values():
                 all_memory_objs.extend(staged.memory_obj for staged in per_tag.values())
+            if self._quarantined_objects:
+                logger.info(
+                    "L1Manager: releasing %d quarantined object(s) (%d bytes) on close",
+                    len(self._quarantined_objects),
+                    self._quarantined_bytes,
+                )
+            all_memory_objs.extend(self._quarantined_objects)
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
+            self._prefetch_locked.clear()
+            self._quarantined_objects.clear()
+            self._quarantined_bytes = 0
 
         self._memory_manager.close()
         with BaseL1Manager._gauge_lock:
@@ -1094,6 +1188,8 @@ class BaseL1Manager(L1ManagerInterface):
             "temporary_count": temporary,
             "staging_object_count": staging,
             "staging_bytes": self._staging_bytes,
+            "quarantined_object_count": len(self._quarantined_objects),
+            "quarantined_bytes": self._quarantined_bytes,
             "memory_used_bytes": used,
             "memory_total_bytes": total,
             "memory_configured_bytes": self.get_capacity_bytes(),
@@ -1131,11 +1227,13 @@ class BaseL1Manager(L1ManagerInterface):
 
         logger.info(
             "L1Manager memcheck: total objects = %d, read-locked = %d, "
-            "staging = %d (%d bytes)",
+            "staging = %d (%d bytes), quarantined = %d (%d bytes)",
             len(self._objects),
             num_read_locked,
             num_staging,
             self._staging_bytes,
+            len(self._quarantined_objects),
+            self._quarantined_bytes,
         )
         return mem_check_result
 
@@ -1203,6 +1301,43 @@ class BaseL1Manager(L1ManagerInterface):
         staged.write_lock.unlock()
         return L1Error.SUCCESS, self._pop_staging(key, tag)
 
+    def _discard_or_quarantine_staging(
+        self,
+        key: ObjectKey,
+        tag: str,
+        memory_obj: MemoryObj,
+        discarded: list[MemoryObj],
+        *,
+        log_discard: bool = True,
+    ) -> None:
+        """Queue an unpinned staging object for free, or quarantine a pinned one."""
+        try:
+            is_pinned = memory_obj.is_pinned is True
+        except NotImplementedError:
+            is_pinned = False
+        if is_pinned:
+            obj_bytes = memory_obj.get_size()
+            self._quarantined_objects.append(memory_obj)
+            self._quarantined_bytes += obj_bytes
+            logger.error(
+                "L1Manager: keeping pinned staging object for key %s (tag %r, "
+                "%d bytes) out of allocator due to undrained transfer "
+                "(total quarantined: %d object(s), %d bytes)",
+                key,
+                tag,
+                obj_bytes,
+                len(self._quarantined_objects),
+                self._quarantined_bytes,
+            )
+            return
+        if log_discard:
+            logger.debug(
+                "L1Manager: discarding staging object for key %s (tag %r)",
+                key,
+                tag,
+            )
+        discarded.append(memory_obj)
+
     def _reclaim_staging(self, key: ObjectKey, force: bool) -> int:
         """Free ``key``'s staging objects whose write lock expired.
 
@@ -1212,12 +1347,13 @@ class BaseL1Manager(L1ManagerInterface):
                 too, with a warning.
 
         Returns:
-            The number of staging objects freed.
+            The number of staging objects reclaimed.
         """
         per_tag = self._staging.get(key, None)
         if per_tag is None:
             return 0
         freed: list[MemoryObj] = []
+        reclaimed = 0
         for tag, staged in list(per_tag.items()):
             if staged.write_lock.is_locked():
                 if not force:
@@ -1233,9 +1369,13 @@ class BaseL1Manager(L1ManagerInterface):
                     key,
                     tag,
                 )
-            freed.append(self._pop_staging(key, tag).memory_obj)
+            staged_obj = self._pop_staging(key, tag).memory_obj
+            self._discard_or_quarantine_staging(
+                key, tag, staged_obj, freed, log_discard=False
+            )
+            reclaimed += 1
         self._memory_manager.free(freed)
-        return len(freed)
+        return reclaimed
 
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
         """Notify listeners and the event bus that ``keys`` got read locks."""

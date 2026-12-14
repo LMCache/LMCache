@@ -15,7 +15,10 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Iterable
+from importlib import metadata
+from pathlib import Path
 from typing import TYPE_CHECKING
+import importlib.util
 import os
 import sys
 
@@ -291,7 +294,8 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
     The official ``grpcio-observability`` package exports gRPC Core metrics
     into OpenTelemetry. It is currently distributed for Linux, so LMCache
     treats it as an optional runtime integration and keeps metrics startup
-    working when the package is unavailable.
+    working when the package is unavailable or its version differs from
+    ``grpcio``.
 
     Sets ``GRPC_PYTHON_CENSUS_EXPORT_BATCH_INTERVAL_SECS`` to 0.05 unless it
     is already set, so the plugin flushes its stats in small batches.
@@ -311,6 +315,30 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
             "gRPC runtime metrics are not available on %s; "
             "grpcio-observability currently supports Linux.",
             sys.platform,
+        )
+        return
+
+    # Third Party
+    import grpc
+
+    observability_version = _grpc_observability_version()
+    if observability_version is None:
+        logger.warning(
+            "grpcio-observability is not installed or its version is unknown; "
+            "gRPC runtime metrics will not be exported. Install "
+            "grpcio-observability on Linux or pass --disable-grpc-metrics to "
+            "suppress this warning."
+        )
+        return
+    # A plugin built for another grpcio can crash the process on the first RPC.
+    if observability_version != grpc.__version__:
+        logger.warning(
+            "grpcio-observability %s does not match grpcio %s; gRPC runtime "
+            "metrics will not be exported. Install grpcio-observability==%s "
+            "or pass --disable-grpc-metrics to suppress this warning.",
+            observability_version,
+            grpc.__version__,
+            grpc.__version__,
         )
         return
 
@@ -339,6 +367,30 @@ def init_grpc_otel_metrics(meter_provider: "MeterProvider") -> None:
 
     _GRPC_OTEL_PLUGIN = plugin
     logger.info("gRPC OpenTelemetry runtime metrics are enabled")
+
+
+def _grpc_observability_version() -> str | None:
+    """Return the version of the grpc_observability that import would load.
+
+    Returns:
+        The grpcio-observability version, or None when it is not installed or
+        its metadata belongs to a different copy than the importable one.
+    """
+    try:
+        dist = metadata.distribution("grpcio-observability")
+        spec = importlib.util.find_spec("grpc_observability")
+    except (metadata.PackageNotFoundError, ValueError):
+        return None
+    if spec is None or spec.origin is None:
+        return None
+    installed = Path(str(dist.locate_file("grpc_observability/__init__.py")))
+    if Path(spec.origin).resolve() != installed.resolve():
+        return None
+    try:
+        return dist.version
+    # importlib_metadata raises TypeError when the METADATA file is missing.
+    except TypeError:
+        return None
 
 
 def shutdown_grpc_otel_metrics() -> None:

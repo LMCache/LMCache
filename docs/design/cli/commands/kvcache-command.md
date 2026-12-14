@@ -229,8 +229,8 @@ All CLI operations target the **MP HTTP server**
 | CLI sub-command | What exists today | New endpoint needed on MP HTTP server |
 |----------------|------------------|---------------------------------------|
 | `info` | No per-request HTTP endpoint | `GET /kvcache-info?request_id=...` returning chunk ranges, locations, pinned status |
-| `pin` | ZMQ only (no HTTP) | `POST /pin` accepting request-id, returning OK or REJECTED with reason |
-| `compress` | ZMQ only (no HTTP) | `POST /compress` accepting request-id + method |
+| `pin` | Not yet exposed over HTTP | `POST /pin` accepting request-id, returning OK or REJECTED with reason |
+| `compress` | Not yet exposed over HTTP | `POST /compress` accepting request-id + method |
 
 ---
 

@@ -221,7 +221,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 p2p_advertised_url=mp_config.p2p_config.advertise_url,
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
-                chunk_size_provider=lambda: engine.context.finalized_chunk_size,
+                chunk_size=engine.context.default_chunk_size,
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -350,8 +350,8 @@ def run_http_server(
         app=app,
         host=http_config.http_host,
         port=http_config.http_port,
-        log_level="info",
-        access_log=True,
+        log_level=http_config.http_log_level,
+        access_log=http_config.http_access_log,
     )
     server = uvicorn.Server(config)
 
