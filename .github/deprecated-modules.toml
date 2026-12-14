@@ -22,11 +22,3 @@ paths = [
   ".github/workflows/operator_release.yml",
 ]
 replacement = "Use the manual DaemonSet deployment described in docs/source/mp/deployment.rst."
-
-[[modules]]
-name = "ZMQ request transport"
-paths = [
-  "lmcache/v1/client/transport/zmq_impl/",
-  "lmcache/v1/multiprocess/transport/zmq_impl/",
-]
-replacement = "Use the gRPC request transport under lmcache/v1/transport/grpc/."

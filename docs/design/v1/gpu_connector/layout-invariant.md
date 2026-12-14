@@ -69,8 +69,8 @@ kv_format/
   connectors. Kernel-relevant facts are mirrored in `csrc/engine_kv_format.h`;
   facts read only by Python call sites (e.g. `is_single_kv`,
   `requires_blocked_scale_repacking`, `supports_dim0_padding`) are not.
-  `tests/v1/gpu_connector/test_kv_format_classification.py` pins the facts and
-  enforces the structural partition. `supports_dim0_padding` is an explicit
+  `tests/v1/common/kv_format/test_kv_format_classification.py` pins the facts
+  and enforces the structural partition. `supports_dim0_padding` is an explicit
   opt-in, not a shape derivation: dim-0 is the per-block axis and `stride(0)`
   stays addressable even when it exceeds the tight per-block payload.
   `NL_X_NB_TWO_BS_NH_HS` is intentionally absent until such a layout is
@@ -129,7 +129,7 @@ kv_format/
    required accessors explicit (a spec missing one raises `TypeError` on first
    `get_spec`, which the golden test triggers).
 4. Add a row to the golden tables in
-   `tests/v1/gpu_connector/test_kv_format_specs.py` and
+   `tests/v1/common/kv_format/test_kv_format_specs.py` and
    `test_kv_format_classification.py`, plus a detection case in
    `test_kv_format_detection.py`.
 

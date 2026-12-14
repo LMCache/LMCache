@@ -110,6 +110,7 @@ lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
 lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
 lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
 ```
@@ -134,6 +135,15 @@ it to `torch.cuda`. Other accelerators must explicitly register a compatible
 backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
+
+### ROCm backend
+
+ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
+waits for the event on the host instead of queueing a stream wait, and falls
+back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
+a kernel that holds a compute unit; from 7.14 on it is a command-processor
+barrier. See `../devices/rocm/host_event_wait.md`.
 
 ### MUSA backend
 

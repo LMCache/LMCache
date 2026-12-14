@@ -89,6 +89,7 @@ class FleetEvictionController(Controller):
         trigger_watermark: Eviction fires when usage reaches this
             fraction of the quota.
         check_interval: Seconds between sweeps. Zero runs no loop.
+        token_delete_optional_tags: Tags that token-addressed deletes can omit.
     """
 
     def __init__(
@@ -98,6 +99,8 @@ class FleetEvictionController(Controller):
         eviction_ratio: float = 0.5,
         trigger_watermark: float = 1.0,
         check_interval: float = 0.0,
+        *,
+        token_delete_optional_tags: frozenset[str] = frozenset(),
     ) -> None:
         self._quota_manager = QuotaManager()
         self._usage_manager = usage_manager
@@ -105,6 +108,7 @@ class FleetEvictionController(Controller):
         self._eviction_ratio = max(0.0, min(1.0, eviction_ratio))
         self._trigger_watermark = trigger_watermark
         self._check_interval = check_interval
+        self._token_delete_optional_tags = token_delete_optional_tags
         self._policy = IsolatedLRUEvictionPolicy()
         self._in_flight_dispatches: set[asyncio.Task] = set()
         self._pin_counts: dict[ObjectKey, int] = {}
@@ -207,13 +211,43 @@ class FleetEvictionController(Controller):
         Args:
             config: The coordinator configuration.
             views: The fleet's read models.
+
+        Returns:
+            The configured fleet eviction controller.
+
+        Raises:
+            ValueError: The configured optional tags are not a list of names.
         """
+        optional_tags = config.extra_config.get("token_delete_optional_tags", [])
+        if not isinstance(optional_tags, list) or any(
+            not isinstance(tag, str) or not tag for tag in optional_tags
+        ):
+            raise ValueError("token_delete_optional_tags must be a list of tag names")
         return cls(
             usage_manager=views.get(CacheUsageManager),
             registry=views.get(InstanceRegistry),
             eviction_ratio=config.eviction_ratio,
             trigger_watermark=config.trigger_watermark,
             check_interval=config.eviction_check_interval,
+            token_delete_optional_tags=frozenset(optional_tags),
+        )
+
+    def resolve_token_delete_optional_tags(
+        self, override: list[str] | None
+    ) -> frozenset[str]:
+        """Pick the optional tags for one token-addressed delete.
+
+        Args:
+            override: The request's list of names, or None to use the startup
+                default. An empty list requests exact matching.
+
+        Returns:
+            The names that can be omitted from the token query.
+        """
+        return (
+            self._token_delete_optional_tags
+            if override is None
+            else frozenset(override)
         )
 
     def get_routers(self) -> tuple[APIRouter, ...]:

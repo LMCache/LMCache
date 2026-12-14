@@ -34,7 +34,6 @@ _ServerModuleDecorated = TypeVar(
 )
 _SERVER_MODULE_HANDLER_ATTR = "__lmcache_server_module_handler__"
 _GRPC_SERVICE_REGISTRAR = "register_grpc_services"
-_ZMQ_SERVICE_REGISTRAR = "register_zmq_services"
 
 
 @dataclass(frozen=True)
@@ -372,35 +371,7 @@ def register_grpc_services(
     Raises:
         TypeError: If a module exposes a non-callable registrar attribute.
     """
-    for module in modules:
-        if not hasattr(module, _GRPC_SERVICE_REGISTRAR) and hasattr(
-            module, _ZMQ_SERVICE_REGISTRAR
-        ):
-            logger.warning(
-                "%s implements %s but not %s, so its services are not "
-                "available on this gRPC server.",
-                type(module).__name__,
-                _ZMQ_SERVICE_REGISTRAR,
-                _GRPC_SERVICE_REGISTRAR,
-            )
     _register_transport_services(modules, server, _GRPC_SERVICE_REGISTRAR)
-
-
-def register_zmq_services(
-    modules: Sequence[object],
-    server: Any,
-) -> None:
-    """Register out-of-tree ZMQ services exposed by server modules.
-
-    Args:
-        modules: Ordered server modules to inspect for a
-            ``register_zmq_services(server)`` method.
-        server: The concrete ``MessageQueueServer`` owned by the ZMQ transport.
-
-    Raises:
-        TypeError: If a module exposes a non-callable registrar attribute.
-    """
-    _register_transport_services(modules, server, _ZMQ_SERVICE_REGISTRAR)
 
 
 def iter_server_module_handlers(

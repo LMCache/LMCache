@@ -10,12 +10,13 @@ import importlib.util
 import pytest
 
 # First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
-RequestTransport = Literal["zmq", "grpc"]
-REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("zmq", "grpc")
+RequestTransport = Literal["grpc"]
+REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
 
 # The native gRPC server needs pygrpc-native, which is installed separately.
 requires_pygrpc_native = pytest.mark.skipif(
@@ -34,8 +35,7 @@ def request_server_url(transport: RequestTransport, port: int) -> str:
     Returns:
         A transport-specific request URL.
     """
-    scheme = "tcp" if transport == "zmq" else "grpc"
-    return f"{scheme}://127.0.0.1:{port}"
+    return f"{transport}://127.0.0.1:{port}"
 
 
 def request_server_config(
@@ -90,3 +90,18 @@ def start_lookup_request_server(
     server = create_request_server([lookup], mp_config)
     server.start()
     return server
+
+
+def create_cache_key(index: int, model: str = "testmodel") -> IPCCacheServerKey:
+    """Create a cache key for request-transport tests."""
+    chunk_size = 256
+    token_ids = [index] * chunk_size
+    return IPCCacheServerKey.from_token_ids(
+        model,
+        1,
+        0,
+        token_ids,
+        start=0,
+        end=chunk_size,
+        request_id=f"test_request_{index}",
+    )

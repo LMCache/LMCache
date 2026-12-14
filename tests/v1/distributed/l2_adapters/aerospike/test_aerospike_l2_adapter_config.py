@@ -96,6 +96,25 @@ class TestAerospikeL2AdapterConfig:
         )
         assert cfg.set_name == "myset"
 
+    def test_null_credentials_count_as_unset(self):
+        """A JSON ``null`` username or password is unset, not the text "None"."""
+        ensure_adapter_loaded("aerospike")
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.aerospike_l2_adapter import (
+            AerospikeL2AdapterConfig,
+        )
+
+        cfg = AerospikeL2AdapterConfig.from_dict(
+            {
+                "type": "aerospike",
+                "hosts": "127.0.0.1:3000",
+                "username": None,
+                "password": None,
+            }
+        )
+        assert cfg.username == ""
+        assert cfg.password == ""
+
     def test_missing_hosts_raises(self, monkeypatch):
         monkeypatch.delenv("LMCACHE_AEROSPIKE_HOSTS", raising=False)
         ensure_adapter_loaded("aerospike")

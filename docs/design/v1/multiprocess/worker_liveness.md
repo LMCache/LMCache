@@ -59,7 +59,7 @@ with KV events disabled. Event-enabled schedulers pass their UUID-derived
 subscription identity; the event module refreshes the subscription without
 creating a transfer registration. PING keeps its BLOCKING
 dispatch on the NORMAL thread pool. SERIALIZED dispatch was considered but rejected:
-SERIALIZED runs on the MQ main loop, where a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
+SERIALIZED handlers run one at a time, so a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
 block PING and make a live worker look dead. Sharing the NORMAL pool is in fact
 desirable — if the pool cannot answer PING within the heartbeat timeout, the
 worker *should* enter degraded mode (the same back-pressure signal). The payload
@@ -89,7 +89,7 @@ path, so a worker mid-transfer is never reaped; traffic never latches the flag.
 ### 5.2 Locking
 
 The reaper runs on its own thread, so the per-instance dicts are now mutated off
-the MQ handler threads. Each transfer module gains one `threading.Lock` so the
+the request handler threads. Each transfer module gains one `threading.Lock` so the
 reaper's scan-and-pop cannot race a concurrent register/unregister/transfer (which
 would otherwise corrupt the dict or hand out a half-removed entry). In
 `EngineDrivenTransferModule` the context and strategy dicts mutate as a pair under
@@ -118,10 +118,11 @@ is stopped and joined before any module clears state.
 ```python
 class InstanceLivenessTarget(Protocol):
     # All methods default to a no-op; an implementer overrides only its role.
-    def touch_instance(self, instance_id: int) -> None: ...
+    def touch_instance(self, instance_id: int) -> bool | None: ...
     def reap_stale_instances(
         self, reap_timeout_s: float, registration_grace_s: float
     ) -> list[int]: ...
+    def list_worker_sets(self) -> list[str]: ...
     def tracked_instance_count(self) -> int: ...
     def drop_instance_state(self, instance_id: int) -> None: ...
 ```
@@ -129,9 +130,9 @@ class InstanceLivenessTarget(Protocol):
 One protocol covers both reaper-driven roles. The transfer modules override the
 liveness methods (`touch`/`reap`/`count`); `BlendModule` overrides only
 `drop_instance_state` to drop its mirrored CB state. `ManagementModule` receives
-all targets in a single injected list. (Earlier a separate one-method
-`InstanceReapListener` held `drop_instance_state`; it was folded in since only
-`BlendModule` ever implemented it.)
+all targets in a single injected list. `ListWorkerSets` reads the current
+primary KV registries without refreshing liveness. Explicit set unregister
+uses the same `drop_instance_state` fan-out as the reaper.
 
 Config: `worker_reap_timeout_seconds` (default `120.0`; `0` disables, otherwise
 `>= 30.0`) and `worker_registration_grace_seconds` (default `3600.0`; `>=` the
@@ -217,6 +218,7 @@ stop is already requested — a straggling cycle cannot re-create a ghost contex
 | Scenario | Behavior |
 |---|---|
 | Worker crash (SIGKILL, no UNREGISTER) after serving | Pings stop; reaped within ~`timeout + timeout/4`. Context, IPC handles, layout-desc refcount, and non-GPU strategy released via the same cleanup as a clean unregister; blend rope state dropped via the reap listener. The bug being fixed. |
+| External caller confirms a whole worker set has exited | Set unregister releases matching primary KV registrations and mirrored state. QStore rings keep their own unregister and reap lifecycle. |
 | Worker crash during warmup (registered, never pinged) | Reaped on the registration grace. Bounded leak instead of a permanent one. |
 | Worker alive but never pinged, idle past the grace | Reaped while alive only if it never pinged (heartbeat never started). Once the heartbeat is running, pings refresh `last_seen` every interval, so a live worker is never reaped regardless of traffic. |
 | Heartbeat thread starved, worker transferring | Store/retrieve/prepare/commit refresh `last_seen`; never reaped. |
