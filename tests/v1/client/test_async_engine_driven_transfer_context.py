@@ -745,17 +745,21 @@ def test_flush_inflight_stores_waits_for_pending_multigroup_gather(
     ctx.close()
 
 
-def _create_context_on(monkeypatch: pytest.MonkeyPatch, device: str) -> MagicMock:
+def _create_context_on(
+    monkeypatch: pytest.MonkeyPatch, device: str, current_device: int = 0
+) -> MagicMock:
     """Create an engine-driven context for KV caches reported to be on ``device``.
 
     Args:
         monkeypatch: Pytest fixture for replacing the accelerator module.
         device: Device the KV caches are reported to be on.
+        current_device: Device the calling thread is reported to be on.
 
     Returns:
         The fake accelerator module that saw the calls.
     """
     fake_torch_dev = MagicMock()
+    fake_torch_dev.current_device.return_value = current_device
     monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
     monkeypatch.setattr(worker_transfer, "get_device", lambda _t: torch.device(device))
     monkeypatch.setattr(
@@ -779,6 +783,14 @@ def test_create_builds_context_on_kv_device(
     guard = fake_torch_dev.device.return_value
     guard.__enter__.assert_called_once()
     guard.__exit__.assert_called_once()
+
+
+def test_create_does_not_switch_when_already_on_kv_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine thread is already on the KV device, so nothing is switched."""
+    fake_torch_dev = _create_context_on(monkeypatch, "cuda:1", current_device=1)
+    fake_torch_dev.device.assert_not_called()
 
 
 def test_create_does_not_switch_device_for_cpu_kv(

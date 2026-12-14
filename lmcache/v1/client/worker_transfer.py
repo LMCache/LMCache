@@ -270,15 +270,21 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
 def _on_kv_device(kv_caches: dict[str, torch.Tensor]) -> Iterator[None]:
     """Run a block with the calling thread on the KV caches' device.
 
-    If the switch fails, the error is raised and the block does not run,
-    so no copy stream is created on another device.
+    The thread is switched only if it is on another device, such as the
+    heartbeat thread during recovery. If the switch fails, the error is
+    raised and the block does not run, so no copy stream is created on
+    another device.
 
     Args:
         kv_caches: Worker KV cache tensors keyed by layer name.
     """
     with ExitStack() as stack:
         device = _get_kv_device(kv_caches)
-        if device.type != "cpu" and device.index is not None:
+        if (
+            device.type != "cpu"
+            and device.index is not None
+            and device.index != torch_dev.current_device()
+        ):
             stack.enter_context(torch_dev.device(device.index))
         yield
 
