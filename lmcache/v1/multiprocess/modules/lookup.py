@@ -723,8 +723,13 @@ class LookupModule(DiscoverableModule):
         if session is None:
             check_chunk_hash_key(self._ctx, key)
             return
-        lookup_layout = session.lookup_layout
-        token_hasher = lookup_layout.token_hasher if lookup_layout else session.hasher
+        lookup_layout = (
+            session.lookup_layout
+            or self._ctx.layout_desc_registry.require_registration(
+                key.model_name, key.world_size
+            )
+        )
+        token_hasher = lookup_layout.token_hasher
         chunk_size = token_hasher.chunk_size
         check_chunk_hash_key(self._ctx, key, chunk_size=chunk_size)
         if session.prefetch_hit_chunks < 0:
@@ -813,7 +818,7 @@ class LookupModule(DiscoverableModule):
             key,
             obj_keys,
             self._ctx.get_read_owners(key.request_id),
-            lookup_layout.shard_replication_desc if lookup_layout else None,
+            lookup_layout.shard_replication_desc,
         )
 
     @request_handler(HandlerType.BLOCKING)
