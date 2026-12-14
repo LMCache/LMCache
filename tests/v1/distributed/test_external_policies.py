@@ -55,6 +55,7 @@ from lmcache.v1.mp_observability.trace import is_tracing_enabled
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform import current_device_spec, synchronize_device
+from tests.import_utils import lmcache_subprocess_env
 from tests.v1.distributed.storage_controllers.test_store_policy import make_descriptor
 from tests.v1.distributed.utils import single_row_spec
 import lmcache.v1.distributed.storage_controllers.prefetch_policy as prefetch_policy
@@ -264,7 +265,7 @@ def test_server_cli_exits_nonzero_on_invalid_policy(
     diagnostic: str,
 ) -> None:
     """The actual CLI reports application startup failures to its caller."""
-    env = os.environ.copy()
+    env = lmcache_subprocess_env()
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, (str(tmp_path), env.get("PYTHONPATH")))
     )
