@@ -107,8 +107,8 @@ def _handshake_backoff_s(failures: int) -> float:
     return min(_HANDSHAKE_BACKOFF_INITIAL_S * 2**exponent, _HANDSHAKE_BACKOFF_MAX_S)
 
 
-class HandshakeBackedOffError(RuntimeError):
-    """The next handshake attempt is still deferred after earlier failures."""
+class _PeerHandshakeError(RuntimeError):
+    """The peer handshake failed or is backed off after an earlier failure."""
 
 
 @dataclass
@@ -451,8 +451,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._stores_need_polling():
                 polled_events.append(self._store_efd)
             for event in polled_events:
-                notifier.register_fd(event.fileno())
-                resources.callback(_unregister_from_notifier, event.fileno())
+                # Only eventfd shares a descriptor for polling and signaling.
+                signal_fd = event.notify_fileno()
+                notifier.register_fd(signal_fd)
+                resources.callback(_unregister_from_notifier, signal_fd)
             self._register_peer_region()
             self._resources = resources.pop_all()
 
@@ -1271,16 +1273,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         try:
             context, client = self._ensure_transfer_channel()
-        except (HandshakeBackedOffError, TimeoutError, OSError):
+        except _PeerHandshakeError:
             # A miss for this peer alone: the prefetch loop treats a raised
             # error as a failure of the whole request and discards the hits
             # of every other peer.
-            logger.warning(
-                "P2P load task %d cannot reach the transfer channel of %s; "
-                "treating as a failure",
-                task_id,
-                self._config.peer_transfer_channel_server_url,
-            )
             self._load_tasks[task_id] = _LoadTask(
                 keys=keys, read_task_id=-1, deadline=0.0, failed=True
             )
@@ -1497,15 +1493,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         try:
             context, client = self._ensure_transfer_channel()
-        except (HandshakeBackedOffError, TimeoutError, OSError):
+        except _PeerHandshakeError:
             # The peer already reserved buffers for these keys, so hand them
             # back. Otherwise the store only fails at its deadline and the peer
             # holds the reservation until its TTL.
-            logger.warning(
-                "P2P store to %s failed: cannot reach the transfer channel; "
-                "releasing the reservation",
-                self._config.peer_mq_server_url,
-            )
             self._req_client.p2p_finish_write(
                 task.reserved_keys, [False] * len(task.reserved_keys)
             )
@@ -1618,9 +1609,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
         Raises:
             RuntimeError: If the adapter is already closed or the transfer
                 channel context has not been initialized yet.
-            HandshakeBackedOffError: If the handshake is backed off after a
-                failure.
-            TimeoutError, OSError: If the handshake fails.
+            _PeerHandshakeError: If the handshake fails or a previous
+                failure is still in backoff.
         """
         context = self._tc_context
         client = self._tc_client
@@ -1639,7 +1629,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 failures = self._tc_handshake_failures
                 retry_at = self._tc_retry_at
             if retry_at > time.monotonic():
-                raise HandshakeBackedOffError(
+                raise _PeerHandshakeError(
                     f"P2P transfer channel handshake to "
                     f"{self._config.peer_transfer_channel_server_url} failed "
                     f"{failures} time(s); retry is backed off"
@@ -1649,13 +1639,17 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 client = context.get_transfer_channel_client(
                     self._config.peer_transfer_channel_server_url
                 )
-            except (RuntimeError, TimeoutError, OSError):
+            except (RuntimeError, OSError) as exc:
                 with self._tc_state_lock:
                     self._tc_handshake_failures += 1
                     self._tc_retry_at = time.monotonic() + _handshake_backoff_s(
                         self._tc_handshake_failures
                     )
-                raise
+                logger.exception(
+                    "P2P transfer channel handshake to %s failed",
+                    self._config.peer_transfer_channel_server_url,
+                )
+                raise _PeerHandshakeError(str(exc)) from exc
             with self._tc_state_lock:
                 self._tc_handshake_failures = 0
                 self._tc_retry_at = 0.0
