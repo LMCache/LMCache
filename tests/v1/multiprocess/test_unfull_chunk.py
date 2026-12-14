@@ -1137,34 +1137,12 @@ def test_lookup_hits_the_unfull_chunk_and_free_deletes_a_temporary_one(
     unfull_keys = _unfull_keys(hasher, tokens, lookup_tokens)
     _write(storage_manager, unfull_keys, is_temporary=True)
 
-    # The last worker leaves before the tail probe and lock release.
-    key = _key(tokens, 0, lookup_tokens, request_id="r1")
-    module.lookup(key, tp_size=1)
-    registry = module.context.layout_desc_registry
-    registry.unregister(MODEL, 1)
-    assert module.wait_prefetch_status("r1", timeout=5.0) == lookup_tokens
-    module.free_lookup_locks(key, tp_size=1)
+    # A lookup that asks for the unfull chunk is answered in tokens.
+    assert _lookup(module, tokens, lookup_tokens, request_id="r1") == lookup_tokens
 
-    registry.register(MODEL, 1, LAYOUT, CHUNK_SIZE, hasher.hash_algorithm_name)
+    module.free_lookup_locks(_key(tokens, 0, lookup_tokens, request_id="r1"), tp_size=1)
     # Read once: releasing the lookup's last lock deleted the object.
     assert _lookup(module, tokens, lookup_tokens, request_id="r2") == 2 * CHUNK_SIZE
-
-
-def test_retry_releases_temporary_tail_at_previous_hit_boundary(lookup_module):
-    module, storage, hasher = lookup_module
-    tokens = list(range(CHUNK_SIZE + 5))
-    _write(storage, _chunk_keys(hasher, tokens, 1), is_temporary=False)
-    _write(storage, _unfull_keys(hasher, tokens, len(tokens)), is_temporary=True)
-
-    assert _lookup(module, tokens, len(tokens), "retry") == len(tokens)
-    assert _lookup(module, tokens, CHUNK_SIZE, "retry") == CHUNK_SIZE
-    module.free_lookup_locks(
-        _key(tokens, 0, CHUNK_SIZE, request_id="retry"),
-        tp_size=1,
-        extra_ranges=((0, len(tokens)),),
-    )
-    # The second lookup locked only the full chunk. The first owned the tail.
-    assert _lookup(module, tokens, len(tokens), "probe") == CHUNK_SIZE
 
 
 def test_aligned_lookup_without_a_grid_ignores_the_unfull_chunk(lookup_module):

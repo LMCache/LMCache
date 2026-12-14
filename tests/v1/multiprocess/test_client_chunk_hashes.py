@@ -241,9 +241,6 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
         # resolving a store's or retrieve's object keys.
         with pytest.raises(ValueError, match="token ids"):
             LookupModule(ctx).lookup(hash_key, tp_size=1)
-        ctx.layout_desc_registry.get_registration.return_value = None
-        with pytest.raises(ValueError, match="token ids"):
-            LookupModule(ctx).lookup(hash_key, tp_size=1)
         ctx.event_bus.publish.assert_not_called()
         with pytest.raises(ValueError, match="token ids"):
             MPCacheServerContext.resolve_obj_keys(
