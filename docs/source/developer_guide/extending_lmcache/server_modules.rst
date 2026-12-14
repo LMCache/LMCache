@@ -19,13 +19,13 @@ site-local observability/control modules that reuse LMCache's shared
 
 For new extension protocols, prefer a transport-specific service when the
 extension owns a real client protocol. A plugin can register its own generated
-gRPC service or its own ZMQ service during LMCache server startup, while the
-same module also provides status, cleanup, and shared
+gRPC service during LMCache server startup, while the same module also provides
+status, cleanup, and shared
 ``MPCacheServerContext`` access.
 
 For small control-plane calls that do not need a first-class service, plugins
 may use the stable ``SERVER_MODULE_CALL`` envelope. The core wire contract
-stays fixed across transports:
+stays fixed:
 
 - ``method`` is a namespaced string such as ``"my_package.echo"``.
 - ``payload`` is plugin-owned request bytes.
@@ -35,7 +35,7 @@ stays fixed across transports:
 This gives out-of-tree packages a lightweight fallback namespace without
 appending a new ``RequestType`` enum value or generated gRPC method for every
 plugin feature. If a feature needs a high-throughput or strongly typed API,
-register a package-owned gRPC/ZMQ service. If every LMCache client should know
+register a package-owned gRPC service. If every LMCache client should know
 about the API, add that request type, payload, response, and gRPC schema to
 LMCache core instead.
 
@@ -176,11 +176,9 @@ either kind, startup fails.
 Transport-specific services
 ---------------------------
 
-When an extension owns its protocol, expose the registrar matching the
-configured transport as a method on the module. LMCache calls it before the
-request server starts.
-
-For gRPC, register generated services against the concrete ``grpc.Server``:
+When an extension owns its protocol, expose ``register_grpc_services`` on the
+module and register generated services against the concrete ``grpc.Server``.
+LMCache calls it before the request server starts:
 
 .. code-block:: python
 
@@ -199,31 +197,6 @@ For gRPC, register generated services against the concrete ``grpc.Server``:
 With ``--grpc-server-mode native`` the server is still a ``grpc.Server``, but
 it sits behind the native front on a private Unix socket: ``context.peer()``
 in its handlers is that socket, not the client.
-
-For the deprecated ZMQ transport, register or start a package-owned ZMQ
-service against the concrete ``MessageQueueServer``:
-
-.. code-block:: python
-
-   class MyServerModule(DiscoverableModule):
-       # regular module contract omitted
-
-       def register_zmq_services(self, server) -> None:
-           self.echo_service = MyZmqEchoService(
-               context=server.ctx,
-               bind_url="tcp://127.0.0.1:6001",
-           )
-           self.echo_service.start()
-
-``register_zmq_services`` is deprecated together with ZMQ. A module that
-implements only ``register_zmq_services`` exposes no services on a gRPC server,
-which is the default; the server logs a warning at startup.
-
-If a ZMQ registrar starts a sidecar socket, the module's ``close()`` method
-must stop that sidecar. Do not use
-``register_zmq_services`` to add ``HandlerType.BLOCKING`` handlers to the core
-``MessageQueueServer`` unless the registrar also assigns an executor with
-``add_normal_thread_pool`` or ``add_affinity_thread_pool`` before startup.
 
 Envelope client calls
 ---------------------
@@ -281,7 +254,7 @@ while later layers are still being loaded. Once per engine instance, a unary
 call sets up a pool of device events. Each retrieve is then one affinity call,
 so it never runs at the same time as the client's other store and retrieve
 requests. Progress frames travel on a channel the plug-in owns, such as a
-ZMQ PUB socket it binds itself:
+socket it binds itself:
 
 .. code-block:: text
 

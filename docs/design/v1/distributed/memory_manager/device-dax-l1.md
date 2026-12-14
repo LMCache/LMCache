@@ -30,7 +30,7 @@ the memory manager, `BaseL1Manager`, `StorageManager`, and HTTP handlers. Manage
 raise it with a status code and message; HTTP handlers use its status code
 and `{"error": message}` payload to build the response.
 
-`lmcache/v1/memory_allocators/devdax_memory_allocator.py` defines
+`lmcache/v1/server_common/memory/allocators/devdax_memory_allocator.py` defines
 `DevDaxMemoryAllocator`, which owns the arena pool, the `host_mem_lock`, the
 per-arena `TensorMemoryAllocator` instances, the mmap lifecycle, and
 best-effort CUDA host-memory pinning. `_DevDaxArena` is the per-arena record.

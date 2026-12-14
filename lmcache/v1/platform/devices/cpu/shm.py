@@ -66,11 +66,10 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
     GPU-mode CUDA-IPC zero-copy semantics.
 
     Subclassing :class:`DeviceIPCWrapper` is load-bearing for the same
-    reason :class:`RawCudaIPCWrapper` does it: msgspec does not
-    support unions of custom ext-encoded types, so all wire-level
-    KV-cache wrappers must share the single ext code (1) registered
-    for ``DeviceIPCWrapper``. An explicit descriptor tag preserves the subclass identity
-    so ``to_tensor`` dispatches correctly on both sides.
+    reason :class:`RawCudaIPCWrapper` does it: all wire-level KV-cache
+    wrappers share the single message codec registered for
+    ``DeviceIPCWrapper``. An explicit descriptor tag preserves the subclass
+    identity so ``to_tensor`` dispatches correctly on both sides.
     """
 
     #: ``torch.device.type`` this wrapper handles. Kept as a class-level

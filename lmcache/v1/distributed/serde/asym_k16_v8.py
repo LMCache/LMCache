@@ -4,7 +4,7 @@ Asymmetric K16/V8 multi-output serde.
 
 Concrete :class:`MultiSerializer` / :class:`MultiDeserializer`
 pair that bridges :class:`AsymK16V8Codec` (in
-``lmcache/v1/kv_codec``) into the tuple-shaped serde contract
+``lmcache/v1/multiprocess/distributed/kv_codec``) into the tuple-shaped serde contract
 from ``multi.py``.
 
 **Storage-only-dequant mode.** Group of size 2 on both endpoints:
@@ -50,14 +50,18 @@ from lmcache.v1.distributed.serde.multi import (
     MultiSerializer,
     validate_group_size,
 )
-from lmcache.v1.kv_codec import AsymK16V8Codec, EncodedKV, ScaleScope
-from lmcache.v1.kv_codec.asym_k16_v8 import (
+from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.distributed.kv_codec import (
+    AsymK16V8Codec,
+    EncodedKV,
+    ScaleScope,
+)
+from lmcache.v1.multiprocess.distributed.kv_codec.asym_k16_v8 import (
     _tensor_to_bytes_fast,
     compute_v_scales,
     dequantize_v_fp8,
     quantize_v_fp8,
 )
-from lmcache.v1.memory_management import MemoryObj
 
 _GROUP_SIZE_STORAGE_ONLY = 2  # (K, V) on both sides for this mode.
 _GROUP_SIZE_V_ONLY = 2  # (None, V) on serialize ; (None|K_out, V_out) on deserialize.

@@ -3,6 +3,7 @@
 
 # Standard
 from dataclasses import replace
+from unittest.mock import MagicMock
 import threading
 import time
 
@@ -360,7 +361,7 @@ def test_worker_claims_and_free_partition_original_shares(
         request_id=session.request_id,
     )
     obj = ObjectKey(b"chunk", "model", 0)
-    session.begin_lookup(key, (-1,))
+    session.begin_lookup(key)
     session.record_prefetch_result(
         1, (0,), {obj: 3}, read_generations={obj: 9}, read_counts={obj: readers}
     )
@@ -386,7 +387,7 @@ def test_worker_disjoint_ranges_and_free_preserve_per_key_counts(
         request_id=session.request_id,
     )
     keys = [ObjectKey(b"head", "model", 0), ObjectKey(b"tail", "model", 0)]
-    session.begin_lookup(key, (-1,))
+    session.begin_lookup(key)
     session.record_prefetch_result(
         2,
         (0,),
@@ -414,7 +415,7 @@ def test_free_claim_excludes_late_workers(session: Session) -> None:
         request_id=session.request_id,
     )
     obj = ObjectKey(b"chunk", "model", 0)
-    session.begin_lookup(key, (-1,))
+    session.begin_lookup(key)
     session.record_prefetch_result(
         1, (0,), read_generations={obj: 9}, read_counts={obj: 2}
     )
@@ -439,12 +440,12 @@ def test_abandoned_claim_matches_packed_identity_once(
         request_id=session.request_id,
     )
     obj = ObjectKey(b"tail", "model", 0)
-    assert session.begin_lookup(old, (-1,))
+    assert session.begin_lookup(old, MagicMock(token_hasher=session.hasher))
     session.record_prefetch_result(
         2, (0,), {obj: 3}, read_generations={obj: 7}, read_counts={obj: 1}
     )
     retry = replace(old, start=0)
-    assert session.begin_lookup(retry, (-1,))
+    assert session.begin_lookup(retry)
     if mismatched_tokens:
         other = replace(retry, token_bytes=pack_token_ids(list(range(1, 9))))
         assert session.get_abandoned_prefetch(other, 4, 8) is None
@@ -470,19 +471,19 @@ def test_declined_retry_preserves_an_unclaimed_reservation(session: Session) -> 
         request_id=session.request_id,
     )
     obj = ObjectKey(b"tail", "model", 0)
-    assert session.begin_lookup(old, (-1,))
+    assert session.begin_lookup(old, MagicMock(token_hasher=session.hasher))
     session.record_prefetch_result(
         2, (0,), read_generations={obj: 7}, read_counts={obj: 1}
     )
     retry = replace(old, start=0)
-    assert session.begin_lookup(retry, (-1,))
-    assert not session.begin_lookup(retry, (-1,))
+    assert session.begin_lookup(retry)
+    assert not session.begin_lookup(retry)
     reservation = session.get_abandoned_prefetch(retry, 4, 8)
     assert reservation is not None
     assert session.get_abandoned_prefetch(retry, 4, 8) is reservation
     assert reservation.read_generations == {obj: 7}
     assert session.claim_abandoned_prefetch(reservation)
-    assert session.begin_lookup(retry, (-1,))
+    assert session.begin_lookup(retry)
 
 
 def test_apc_snapshot_retains_only_unclaimed_original_shares(session: Session) -> None:
@@ -497,7 +498,7 @@ def test_apc_snapshot_retains_only_unclaimed_original_shares(session: Session) -
         request_id=session.request_id,
     )
     keys = [ObjectKey(b"head", "model", 0), ObjectKey(b"tail", "model", 0)]
-    assert session.begin_lookup(old, (-1,))
+    assert session.begin_lookup(old, MagicMock(token_hasher=session.hasher))
     session.record_prefetch_result(
         3,
         (0,),
@@ -511,7 +512,7 @@ def test_apc_snapshot_retains_only_unclaimed_original_shares(session: Session) -
     assert len(free_claim) == 1 and free_claim[0].count == 2
 
     retry = replace(old, start=0)
-    assert session.begin_lookup(retry, (-1,))
+    assert session.begin_lookup(retry)
     session.record_prefetch_result(
         3,
         (0,),

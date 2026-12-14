@@ -457,7 +457,10 @@ class LookupMixin:
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
         session.update_from_key(key)
-        if not session.begin_lookup(key, tuple(attn_desc.num_chunks_in_sw)):
+        registration = self._ctx.layout_desc_registry.get_registration(
+            model_name, world_size
+        )
+        if not session.begin_lookup(key, registration):
             return None, (), (), 0, False, False
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,

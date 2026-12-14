@@ -255,7 +255,7 @@ def attention_layer_names_from_vllm(
     kv_cache_config: Any,
     kv_caches: Mapping[str, Any],
 ) -> list[str]:
-    """Return the attention layers' names.
+    """Return the first full attention group's layer names.
 
     Args:
         kv_cache_config: vLLM ``KVCacheConfig``, or ``None``.
@@ -272,19 +272,50 @@ def attention_layer_names_from_vllm(
     if not vllm_groups:
         return list(kv_caches.keys())
 
-    # Third party
-    # Third Party
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
-    attention_names: set[str] = set()
+    attention_spec_cls: type[Any] | None = None
+    full_attention_groups = []
     for group in vllm_groups:
+        if not getattr(group, "layer_names", None):
+            continue
+        manager_config = getattr(group, "manager_config", None)
+        if manager_config is not None:
+            if (
+                getattr(manager_config.manager_cls, "__name__", None)
+                == "FullAttentionManager"
+            ):
+                full_attention_groups.append(group)
+            continue
+        if attention_spec_cls is None:
+            # Third Party
+            from vllm.v1 import kv_cache_interface
+
+            attention_spec_cls = getattr(
+                kv_cache_interface,
+                "FullAttentionSpec",
+                kv_cache_interface.AttentionSpec,
+            )
         # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
         specs = getattr(group, "kv_cache_specs", None)
         group_specs = (
             specs.values() if isinstance(specs, dict) else [group.kv_cache_spec]
         )
-        if any(isinstance(spec, AttentionSpec) for spec in group_specs):
-            attention_names.update(group.layer_names)
+        if any(
+            isinstance(spec, attention_spec_cls)
+            and type(spec).__name__ != "HiddenStateCacheSpec"
+            and getattr(spec, "sliding_window", None) is None
+            and getattr(spec, "attention_chunk_size", None) is None
+            for spec in group_specs
+        ):
+            full_attention_groups.append(group)
+
+    if len(full_attention_groups) > 1:
+        raise ValueError(
+            "LMCache SDK query capture supports only one full-attention vLLM "
+            f"KV cache group, but found {len(full_attention_groups)}."
+        )
+    if not full_attention_groups:
+        return []
+    attention_names = set(full_attention_groups[0].layer_names)
     return [name for name in kv_caches.keys() if name in attention_names]
 
 
@@ -297,6 +328,8 @@ class QRingBufferCapture:
         self.worker_adapter = worker_adapter
         self.q_ring_adapter = q_ring_adapter
         self.q_layer_index: dict[str, int] = {}
+        # vLLM KV cache group the captured layers belong to.
+        self.q_engine_group_idx: int = 0
         self.q_step_state: _QStepState | None = None
         self.q_step_disabled: bool = False
         # Per-request ring block tables, kept across forward steps.
@@ -308,8 +341,9 @@ class QRingBufferCapture:
         kv_cache_config: "KVCacheConfig | None",
         vllm_config: "VllmConfig",
     ) -> None:
-        """Allocate and register the paged-Q ring for the attention layers.
-        Builds the mapping between layer names and ring indices (for attention layers).
+        """Allocate and register the paged-Q ring for the full-attention layers.
+        Builds the mapping between layer names and ring indices (for full attn
+        layers).
         Calls the register_q_ring method of the worker adapter to allocate the ring.
 
         Args:
@@ -329,6 +363,20 @@ class QRingBufferCapture:
             logger.warning("No attention layers registered. Skipping Q ring setup.")
             return
         num_layers = len(attn_layer_names)
+        # The captured group's index (to pick its block IDs) and block size.
+        self.q_engine_group_idx = 0
+        block_size = vllm_config.cache_config.block_size
+        groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+        for idx, group in enumerate(groups):
+            if attn_layer_names[0] in group.layer_names:
+                self.q_engine_group_idx = idx
+                group_block_size = getattr(group, "block_size", None)
+                block_size = (
+                    group_block_size
+                    if group_block_size is not None
+                    else group.kv_cache_spec.block_size
+                )
+                break
 
         self.q_layer_index = {}
         for i, name in enumerate(attn_layer_names):
@@ -346,7 +394,6 @@ class QRingBufferCapture:
             else getattr(torch, str(raw_dtype))
         )
         device = get_device(next(iter(kv_caches.values())))
-        block_size = vllm_config.cache_config.block_size
 
         cfg = vllm_config.kv_transfer_config
         if cfg is None:
@@ -363,6 +410,12 @@ class QRingBufferCapture:
             )
             num_ring_blocks = max(1, math.ceil(max_batched / block_size) * depth)
 
+        # Query tensors' sliding window in tokens (-1: no window). The SDK
+        # reads only the last ceil(sw_size_tokens / chunk_size) chunks.
+        sw_size_tokens = int(
+            cfg.get_from_extra_config("lmcache.mp.q.sw_size_tokens", -1)
+        )
+
         self.q_ring_adapter.register_q_ring(
             num_layers=num_layers,
             num_q_heads=num_q_heads,
@@ -370,6 +423,8 @@ class QRingBufferCapture:
             dtype=dtype,
             num_ring_blocks=num_ring_blocks,
             device=device,
+            block_size=block_size,
+            sw_size_tokens=sw_size_tokens,
         )
 
     def save_q_layer(
@@ -500,9 +555,10 @@ class QRingBufferCapture:
         gpu_blocks = self._op_gpu_blocks(meta)
         if gpu_blocks is None:
             logger.warning(
-                "Skip query for request %s: query capture needs exactly one "
-                "KV cache group",
+                "Skip query for request %s: no block IDs for the captured KV "
+                "cache group %d",
                 meta.request_id,
+                self.q_engine_group_idx,
             )
             self._drop_request_blocks(meta.request_id)
             return False
@@ -699,7 +755,7 @@ class QRingBufferCapture:
 
     def _op_gpu_blocks(self, op: "LMCacheMPQRequestMetadata") -> list[int] | None:
         """The window's GPU block IDs as a flat list, or None when the layout
-        is not the single-group one query capture supports.
+        has no list for the captured full-attention group.
 
         Handles both the normal ``list[list[int]]`` format and the
         IPC-flattened ``list[int]`` format (see ``LoadStoreOp.flat_block_ids``).
@@ -709,9 +765,9 @@ class QRingBufferCapture:
             return None
         if isinstance(block_ids[0], int):
             return list(block_ids)  # type: ignore[arg-type]
-        if len(block_ids) != 1:
+        if self.q_engine_group_idx >= len(block_ids):
             return None
-        return list(block_ids[0])
+        return list(block_ids[self.q_engine_group_idx])
 
     def batched_submit_qstore_requests(self, event: IPCEvent | None) -> None:
         """
@@ -769,6 +825,8 @@ class QRingBufferAdapter:
         dtype: torch.dtype,
         num_ring_blocks: int,
         device: torch.device,
+        block_size: int | None = None,
+        sw_size_tokens: int = -1,
     ) -> None:
         """Register the paged Q ring with LMCache server.
 
@@ -779,18 +837,39 @@ class QRingBufferAdapter:
             dtype: The data type of the query tensor.
             num_ring_blocks: The number of ring blocks to allocate.
             device: The device to allocate the query tensor on.
+            block_size: Tokens per ring block (the captured group's block size).
+            sw_size_tokens: The number of sliding window tokens to store query.
 
         Raises:
             RuntimeError: if the transfer context is not established.
+            ValueError: if ``block_size`` does not divide the chunk size, or
+                ``sw_size_tokens`` is not a valid window.
         """
-        logger.info("Registering paged-Q ring")
         if not self._adapter.transfer_ctx:
             raise RuntimeError(
                 "register_q_ring() requires an established transfer context; "
                 "call register_kv_caches() first."
             )
-        block_size = (
-            self._adapter.lmcache_tokens_per_chunk // self._adapter.blocks_in_chunk
+        chunk_size = self._adapter.lmcache_tokens_per_chunk
+        # block_size is the captured full attention group's block size.
+        # Must divide the LMCache chunk size.
+        if block_size is None:
+            block_size = chunk_size // self._adapter.blocks_in_chunk
+        if block_size < 1 or chunk_size % block_size:
+            raise ValueError(
+                f"Q ring block size {block_size} must divide the LMCache chunk "
+                f"size {chunk_size}"
+            )
+        if sw_size_tokens != -1 and (sw_size_tokens < 1 or sw_size_tokens % block_size):
+            raise ValueError(
+                f"lmcache.mp.q.sw_size_tokens={sw_size_tokens} must be -1 or a "
+                f"positive multiple of the block size {block_size}"
+            )
+        logger.info(
+            "Registering paged-Q ring: %d blocks x %d tokens, sw_size_tokens=%d",
+            num_ring_blocks,
+            block_size,
+            sw_size_tokens,
         )
         self.q_ring = QRingBuffer(
             num_layers=num_layers,
@@ -805,7 +884,7 @@ class QRingBufferAdapter:
                 engine_group_id=0,
                 layer_indices=tuple(range(num_layers)),
                 tokens_per_block=block_size,
-                sw_size_tokens=-1,
+                sw_size_tokens=sw_size_tokens,
             )
         ]
 
@@ -848,7 +927,7 @@ class QRingBufferAdapter:
                 self.q_ring.tensors,
                 self.q_model_name,
                 self._adapter.world_size,
-                self._adapter.blocks_in_chunk,
+                self._ring_blocks_in_chunk(),
                 self._adapter._mq_timeout,
                 layout_hints=vllm_layout_hints(),
                 engine_group_infos=self.q_engine_group_infos,
@@ -858,6 +937,12 @@ class QRingBufferAdapter:
                 "LMCache server did not respond to Q ring registration within "
                 f"{self._adapter._mq_timeout}s."
             ) from None
+
+    def _ring_blocks_in_chunk(self) -> int:
+        """Ring blocks per LMCache chunk (the ring pages in its own unit)."""
+        if self.q_ring is None:
+            raise RuntimeError("Q ring is not initialized yet.")
+        return self._adapter.lmcache_tokens_per_chunk // self.q_ring.block_size
 
     def reregister_q_ring(self) -> None:
         """Re-register an already-built Q ring after a server recovery.
@@ -951,7 +1036,7 @@ class QRingBufferAdapter:
             self.q_ring.tensors,
             [ring_block_ids],
             event,
-            self._adapter.blocks_in_chunk,
+            self._ring_blocks_in_chunk(),
         )
         seq = self._q_store_seq
         self._q_store_seq += 1

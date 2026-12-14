@@ -7,7 +7,7 @@ in the multiprocess cache server.
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import TYPE_CHECKING, Any, Optional, overload
 import threading
 import time
 
@@ -27,6 +27,10 @@ from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ReadReservation
 from lmcache.v1.distributed.l1_manager import validate_read_locks
 
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
+
 logger = init_logger(__name__)
 
 
@@ -42,7 +46,7 @@ class AbandonedPrefetch:
     key: IPCCacheServerKey
     hit_chunks: int
     locked_gids: tuple[int, ...]
-    group_windows: tuple[int, ...]
+    layout: "LayoutDescEntry"
     l1_owners: dict[ObjectKey, int]
     read_generations: dict[ObjectKey, int]
     unclaimed_reads: tuple[L1ReadReservation, ...]
@@ -76,7 +80,6 @@ class Session:
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     prefetch_read_generations: dict[ObjectKey, int] = field(default_factory=dict)
-    prefetch_group_windows: tuple[int, ...] = ()
     prefetch_unfull_chunk_end: int = 0
     """Token boundary of the reserved tail, or zero when no tail was hit."""
     prefetch_unfull_chunk_keys: tuple[ObjectKey, ...] = ()
@@ -90,6 +93,7 @@ class Session:
         default_factory=set, repr=False
     )
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
@@ -144,7 +148,7 @@ class Session:
         Two calling conventions are supported (declared via ``@overload``)::
 
             get_hashes(start, end)  # explicit end
-            get_hashes(start)       # end = last full-chunk boundary
+            get_hashes(start)  # end = last full-chunk boundary
 
         Args:
             start: Start token index (must be aligned to chunk_size).
@@ -263,7 +267,7 @@ class Session:
     def begin_lookup(
         self,
         key: IPCCacheServerKey,
-        group_windows: tuple[int, ...],
+        layout: "LayoutDescEntry | None" = None,
     ) -> bool:
         """Start a lookup while preserving a completed APC-shrink reservation.
 
@@ -272,7 +276,7 @@ class Session:
 
         Args:
             key: Lookup key. A full-prefix retry replaces a nonzero APC start.
-            group_windows: Attention windows of the admitted lookup.
+            layout: Registration captured when the lookup started.
 
         Returns:
             Whether the lookup was admitted. While an abandoned reservation
@@ -289,11 +293,13 @@ class Session:
                 and key.start == 0
                 and self.prefetch_read_generations
             ):
+                if self.lookup_layout is None:
+                    return False
                 self._abandoned_prefetch = AbandonedPrefetch(
                     old_key,
                     self.prefetch_hit_chunks,
                     self.prefetch_locked_gids,
-                    self.prefetch_group_windows,
+                    self.lookup_layout,
                     self._prefetch_owners.copy(),
                     self.prefetch_read_generations.copy(),
                     tuple(
@@ -310,10 +316,10 @@ class Session:
                     self.prefetch_unfull_chunk_keys,
                 )
             self.lookup_ipc_key = key
+            self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self.prefetch_read_generations = {}
-            self.prefetch_group_windows = group_windows
             self.prefetch_unfull_chunk_end = 0
             self.prefetch_unfull_chunk_keys = ()
             self._unclaimed_reads.clear()
@@ -398,11 +404,12 @@ class Session:
                     or not start
                     < end
                     <= max(
-                        pending.hit_chunks * self.hasher.chunk_size,
+                        pending.hit_chunks * pending.layout.token_hasher.chunk_size,
                         pending.unfull_chunk_end,
                     )
                     or (
-                        end % self.hasher.chunk_size and end != pending.unfull_chunk_end
+                        end % pending.layout.token_hasher.chunk_size
+                        and end != pending.unfull_chunk_end
                     )
                 ):
                     pending = None

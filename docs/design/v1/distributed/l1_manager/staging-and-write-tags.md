@@ -103,8 +103,8 @@ engine stores rely on.
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_l1_manager.py` (`TestStaging*` classes) and
-`tests/v1/distributed/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.
+`tests/v1/distributed/l1_manager/test_l1_manager.py` (`TestStaging*` classes)
+and `tests/v1/distributed/storage_controllers/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.
 
 ## Asynchronous resident reads
 
@@ -113,7 +113,7 @@ neither its TTL nor its shared reader count proves that a device copy has
 finished. `pin_read_buffers` validates the lookup's original generation and
 retains each source buffer under a unique transfer tag. `finish_read_transfer`
 removes that pin after the stream finishes. If the original generation has
-expired, it does not decrement a later reader's count. Duplicate tag completion
+expired, it does not decrement a later reader's count. The last reader drops its prefetch charge. A read after expiry starts a new generation without that charge. Duplicate tag completion
 is harmless. Normal deletion and temporary-object cleanup respect these pins;
 `force=True` retains its explicit unsafe semantics and requires quiescent I/O.
 

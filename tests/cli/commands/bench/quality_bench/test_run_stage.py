@@ -22,6 +22,7 @@ from lmcache.cli.commands.bench.quality_bench.core.run_files import (
     PLAN_FILE,
     SUMMARY_FILE,
 )
+from tests.cli.lmcache_auth import API_KEY, BEARER, write_key_file
 
 # Local
 from .fakes import FakeSender, SteppingCounters, answering
@@ -259,7 +260,9 @@ class TestRunFiles:
 
         step = BlendCounters(requested_tokens=1.0)
         monkeypatch.setattr(
-            run_stage, "PrometheusBlendCounters", lambda url: FailAfterPreflight(step)
+            run_stage,
+            "PrometheusBlendCounters",
+            lambda url, headers: FailAfterPreflight(step),
         )
         out = str(tmp_path / "out")
 
@@ -316,7 +319,7 @@ class TestRunOutcome:
         monkeypatch.setattr(
             run_stage,
             "PrometheusBlendCounters",
-            lambda url: DownCounters(BlendCounters()),
+            lambda url, headers: DownCounters(BlendCounters()),
         )
 
         with pytest.raises(RuntimeError, match="blend-server metrics"):
@@ -476,7 +479,9 @@ class TestConcatenatedRun:
     ) -> None:
         blending = BlendCounters(requested_tokens=100.0, non_prefix_hit_tokens=60.0)
         monkeypatch.setattr(
-            run_stage, "PrometheusBlendCounters", lambda url: SteppingCounters(blending)
+            run_stage,
+            "PrometheusBlendCounters",
+            lambda url, headers: SteppingCounters(blending),
         )
         engines[CANDIDATE_URL] = FakeSender(answering(RIGHT))
         out = str(tmp_path / "out")
@@ -506,7 +511,9 @@ class TestConcatenatedRun:
         """All-blended counters pass the blend share but reuse 1 token a read."""
         trickle = BlendCounters(requested_tokens=1.0, non_prefix_hit_tokens=1.0)
         monkeypatch.setattr(
-            run_stage, "PrometheusBlendCounters", lambda url: SteppingCounters(trickle)
+            run_stage,
+            "PrometheusBlendCounters",
+            lambda url, headers: SteppingCounters(trickle),
         )
         engines[CANDIDATE_URL] = FakeSender(answering(RIGHT))
         out = str(tmp_path / "out")
@@ -541,3 +548,28 @@ class TestConcatenatedRun:
             row = json.loads(f.readline())
         assert row["reuse"]["expected_tokens"] > 0
         assert row["reuse"]["kind"] is None
+
+
+class TestBlendMetricsAuthentication:
+    def test_blend_metrics_are_read_with_the_key(
+        self, dataset, engines, tmp_path, auth_server
+    ) -> None:
+        """An auth-enabled blend server's counters are read with the key.
+
+        The key goes to the metrics URL only (the engines are fakes that
+        never see headers) and is not written to the results directory.
+        """
+        engines[CANDIDATE_URL] = FakeSender(answering(RIGHT))
+        out = str(tmp_path / "out")
+
+        run_both(
+            dataset, out,
+            "--capture-blend-metrics", f"{auth_server.url}/metrics",
+            "--api-key-file", str(write_key_file(tmp_path)),
+        )  # fmt: skip
+
+        assert auth_server.paths == {"/metrics"}
+        assert set(auth_server.authorizations) == {BEARER}
+        for name in os.listdir(out):
+            with open(os.path.join(out, name), encoding="utf-8") as f:
+                assert API_KEY not in f.read(), name

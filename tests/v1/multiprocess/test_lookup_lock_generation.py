@@ -35,6 +35,7 @@ from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.event import Event as CacheEvent
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
@@ -99,14 +100,18 @@ def lookup(
         ctx.session_manager = SessionManager(ctx.token_hasher, cleanup_interval=None)
         ctx.event_bus.has_subscribers.return_value = False
         layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
-        ctx.layout_desc_registry.find.return_value = layout
-        ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-            [-1], world_size=readers
+        registration = LayoutDescEntry(
+            chunk_size=4,
+            token_hasher=ctx.token_hasher,
+            layout_desc=layout,
+            ref_count=1,
+            attn_desc=AttnWindowDesc([-1], world_size=readers),
+            shard_replication_desc=ShardReplicationDesc((readers,), (1,)),
+            group_layout_descs={0: layout},
         )
-        ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-            ShardReplicationDesc((readers,), (1,))
-        )
-        ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: layout}
+        ctx.layout_desc_registry.get_registration.return_value = registration
+        ctx.layout_desc_registry.require_registration.return_value = registration
+        ctx.stores_unfull_chunks = False
         ctx.storage_manager = sm
         ctx.get_read_owners.return_value = None
         key = IPCCacheServerKey.from_token_ids(
@@ -257,11 +262,12 @@ def retriever(lookup, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(transfer.DeviceHostFuncDispatcher, "start", lambda self: None)
     monkeypatch.setattr(device_ops, "drain_recorded_completions", lambda: [])
     module = LMCacheDrivenTransferModule(ctx)
-    entry = SimpleNamespace(
+    entry = transfer.ContextEntry(
+        world_size=1,
         cache_context=cache,
         model_name="model",
         event_backend=backend,
-        chunk_size=ctx.chunk_size,
+        token_hasher=ctx.token_hasher,
     )
     monkeypatch.setattr(
         module, "get_and_touch_context_entry", MagicMock(return_value=entry)
@@ -294,7 +300,9 @@ def test_free_and_transfer_complete_only_their_own_same_generation_reads(
     peer = replace(key, request_id="B")
     start_lookup(lookup_module, key)
     start_lookup(lookup_module, peer)
-    assert module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")[1]
+    assert module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+        timeout=3
+    )[1]
     lookup_module.free_lookup_locks(key if free_copy else peer, 1)
     lookup_module.free_lookup_locks(key if free_copy else peer, 1)
     assert sm.delete_l1_keys([obj_key]) == (0, 1)
@@ -316,7 +324,9 @@ def test_free_wins_before_retrieve_without_reading_peer(lookup, retriever) -> No
     start_lookup(lookup_module, key)
     start_lookup(lookup_module, peer)
     lookup_module.free_lookup_locks(key, 1)
-    assert not module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")[1]
+    assert not module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+        timeout=3
+    )[1]
     cache.transfer_object_group.assert_not_called()
     assert sm.delete_l1_keys([obj_key]) == (0, 1)
     lookup_module.free_lookup_locks(peer, 1)
@@ -337,12 +347,18 @@ def test_mla_workers_failure_and_free_share_one_ownership_ledger(
     start_lookup(lookup_module, key)
     start_lookup(lookup_module, peer)
     worker = replace(key, worker_id=0)
-    assert module.retrieve(worker, 11, [[0]], b"event")[1]
-    assert not module.retrieve(worker, 11, [[0]], b"event")[1]
+    assert module.retrieve(worker, 11, [[0]], b"event").result(timeout=3)[1]
+    assert not module.retrieve(worker, 11, [[0]], b"event").result(timeout=3)[1]
     entry = module.get_and_touch_context_entry.return_value
     module.get_and_touch_context_entry.return_value = None
-    assert module.retrieve(worker, 12, [[0]], b"event") == (b"", False)
-    assert module.retrieve(worker, 12, [[0]], b"event") == (b"", False)
+    assert module.retrieve(worker, 12, [[0]], b"event").result(timeout=3) == (
+        b"",
+        False,
+    )
+    assert module.retrieve(worker, 12, [[0]], b"event").result(timeout=3) == (
+        b"",
+        False,
+    )
     module.get_and_touch_context_entry.return_value = entry
     lookup_module.free_lookup_locks(key, 3)
     sm.finish_read_transfer(pending.pop())
@@ -380,7 +396,9 @@ def test_failed_completion_publication_drains_before_unpin(
 
         monkeypatch.setattr(transfer, "submit_callback_to_stream", submit)
     with pytest.raises(RuntimeError, match="publication failed"):
-        module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")
+        module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+            timeout=3
+        )
     cache.stream.synchronize.assert_called_once()
     assert sm.unsafe_read([obj_key]) == ([], [])
     sm.clear()
@@ -403,7 +421,9 @@ def test_failed_sync_preserves_source_until_copy_is_known_complete(
     monkeypatch.setattr(transfer, "submit_callback_to_stream", submit)
     cache.stream.synchronize.side_effect = RuntimeError("sync failed")
     with pytest.raises(RuntimeError, match="sync failed"):
-        module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")
+        module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+            timeout=3
+        )
     monkeypatch.setattr(l1_manager_module, "monotonic", lambda: 1000.0)
     lookup_module.free_lookup_locks(key, 1)
     assert sm.delete_l1_keys([obj_key]) == (0, 1)
@@ -423,7 +443,9 @@ def test_failed_original_pin_retires_claim_without_releasing_new_reader(
     monkeypatch.setattr(l1_manager_module, "monotonic", lambda: 1000.0)
     peer = replace(key, request_id="B")
     start_lookup(lookup_module, peer)
-    assert not module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")[1]
+    assert not module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+        timeout=3
+    )[1]
     cache.transfer_object_group.assert_not_called()
     lookup_module.free_lookup_locks(key, 1)
     sm.finish_read_transfer(pending.pop())
@@ -438,7 +460,9 @@ def test_transfer_receipt_survives_session_removal(lookup, retriever) -> None:
     lookup_module, sm, key, obj_key = lookup
     module, _cache, _backend, pending = retriever
     start_lookup(lookup_module, key)
-    assert module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event")[1]
+    assert module.retrieve(replace(key, worker_id=0), 11, [[0]], b"event").result(
+        timeout=3
+    )[1]
     lookup_module.end_session(key.request_id)
     assert sm.delete_l1_keys([obj_key]) == (0, 1)
     sm.finish_read_transfer(pending.pop())
@@ -499,7 +523,9 @@ def test_apc_snapshot_excludes_claimed_worker_reads(
     assert module.wait_prefetch_status(old.request_id, timeout=5) == 12
     worker = replace(old, worker_id=0, end=8)
     with patch.object(module.context, "resolve_obj_keys", return_value=[[keys[1]]]):
-        assert transfer_module.retrieve(worker, 11, [[0]], b"event")[1]
+        assert transfer_module.retrieve(worker, 11, [[0]], b"event").result(timeout=3)[
+            1
+        ]
     receipt = pending.pop()
     if complete_before_retry:
         sm.finish_read_transfer(receipt)
