@@ -55,6 +55,9 @@ message RetrieveRequest {
   repeated BlockIdGroup gpu_block_ids = 3;
   bytes event_ipc_handle = 4;
   int64 skip_first_n_tokens = 5;
+  // Value of the client's RetrieveMode enum ("copy" or "lock_only"). Absent
+  // (or empty) means a normal retrieve that copies the KV to the GPU blocks.
+  optional string mode = 6;
 }
 
 message RetrieveResponse {

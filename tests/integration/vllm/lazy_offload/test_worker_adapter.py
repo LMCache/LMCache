@@ -58,6 +58,7 @@ def _make_worker_adapter(
     adapter.store_events = {}
     adapter.retrieve_events = {}
     adapter._dropped_retrieves = set()
+    adapter._tp_broadcast = None
     adapter.error_block_ids = set()
     adapter._completed_store_requests = {}
     adapter._failed_store_requests = set()

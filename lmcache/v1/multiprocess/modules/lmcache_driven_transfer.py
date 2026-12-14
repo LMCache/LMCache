@@ -14,7 +14,12 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
+from lmcache.v1.common.custom_types import (
+    EngineType,
+    IPCCacheServerKey,
+    KVEventProfile,
+    RetrieveMode,
+)
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
@@ -1406,6 +1411,7 @@ class LMCacheDrivenTransferModule(
         gpu_block_ids: list[list[int]],
         event_ipc_handle: bytes,
         skip_first_n_tokens: int = 0,
+        mode: RetrieveMode | None = None,
     ) -> Deferred[tuple[bytes, bool]]:
         """Retrieve the CPU KV cache and put into GPU blocks.
 
@@ -1414,12 +1420,18 @@ class LMCacheDrivenTransferModule(
                 Must have worker_id != None (worker retrieve operation).
             instance_id: The GPU instance ID (such as PID).
             gpu_block_ids: GPU block IDs to retrieve into, indexed by LMCache
-                KV group index.
+                KV group index. Unused when ``mode`` is
+                ``RetrieveMode.LOCK_ONLY``.
             event_ipc_handle: The IPC handle of the event to wait on.
             skip_first_n_tokens: Number of tokens to skip writing at
                 the start of the retrieve range. This avoids overwriting
                 APC-shared GPU blocks that may be read concurrently by other
                 requests.
+            mode: ``RetrieveMode.LOCK_ONLY`` skips the host read and the H2D
+                copy and only returns the read locks that the lookup reserved
+                for this reader, which takes its KV from another TP rank's
+                retrieve of the same replicated objects. ``None`` and
+                ``RetrieveMode.COPY`` copy the KV into ``gpu_block_ids``.
 
         Returns:
             A Deferred of a tuple where the first element is the IPC handle
@@ -1479,10 +1491,6 @@ class LMCacheDrivenTransferModule(
                 cache_context.kv_layer_groups_manager.num_kernel_groups
             )
         ]
-        gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
-            gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
-        )
-
         with ExitStack() as scope:
             if not scope.enter_context(entry.running_retrieve()):
                 # Closed meanwhile: answer as for an unregistered instance,
@@ -1492,6 +1500,52 @@ class LMCacheDrivenTransferModule(
                     instance_id,
                 )
                 return Deferred.completed((b"", False))
+
+            # Per object group, the prefetch only locked the in-window suffix
+            # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
+            # attention, where the value is < 0). Only those keys are
+            # retained; a copying retrieve reads and transfers only those.
+            # Aux (connector-private) groups are never served by the
+            # std retrieve: the lookup does not lock their keys and their
+            # block-id entry is a placeholder -- reading them would be an
+            # unlocked read of a plane nobody consumes here.
+            attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
+            skipped_groups = {
+                g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
+            }
+            group_skips = [
+                0 if window < 0 else max(0, num_chunks - window)
+                for window in attn_desc.num_chunks_in_sw
+            ]
+            unfull_retained_keys = [
+                obj_key
+                for group, obj_key in enumerate(unfull_obj_keys)
+                if group not in skipped_groups
+            ]
+            expected_retained = len(unfull_retained_keys) + sum(
+                num_chunks - skip
+                for g, skip in enumerate(group_skips)
+                if g not in skipped_groups
+            )
+            read_owners = self._ctx.get_read_owners(key.request_id)
+            retained_keys = [
+                obj_key
+                for group, keys in enumerate(obj_keys_per_obj_group)
+                if group not in skipped_groups
+                for obj_key in keys[group_skips[group] :]
+            ] + unfull_retained_keys
+
+            if mode is RetrieveMode.LOCK_ONLY:
+                # Another reader's lock keeps each object pinned until its own
+                # copy completes, so returning this reader's lock is safe.
+                self._ctx.storage_manager.finish_read_prefetched(
+                    retained_keys, read_locks=1, l1_owners=read_owners
+                )
+                return Deferred.completed((b"", True))
+
+            gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
+                gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
+            )
             # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
             # Must be published via publish() (not publish_on_stream) so the
             # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
@@ -1561,40 +1615,7 @@ class LMCacheDrivenTransferModule(
                 (instance_id, import_token),
             )
 
-            # Per object group, the prefetch only locked the in-window suffix
-            # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
-            # attention, where the value is < 0). Read and transfer only those.
-            # Aux (connector-private) groups are never served by the
-            # std retrieve: the lookup does not lock their keys and their
-            # block-id entry is a placeholder -- reading them would be an
-            # unlocked read of a plane nobody consumes here.
-            attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
-            skipped_groups = {
-                g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
-            }
-            group_skips = [
-                0 if window < 0 else max(0, num_chunks - window)
-                for window in attn_desc.num_chunks_in_sw
-            ]
-            unfull_retained_keys = [
-                obj_key
-                for group, obj_key in enumerate(unfull_obj_keys)
-                if group not in skipped_groups
-            ]
-            expected_retained = len(unfull_retained_keys) + sum(
-                num_chunks - skip
-                for g, skip in enumerate(group_skips)
-                if g not in skipped_groups
-            )
-
             prefetched_keys: list[ObjectKey] = []
-            read_owners = self._ctx.get_read_owners(key.request_id)
-            retained_keys = [
-                obj_key
-                for group, keys in enumerate(obj_keys_per_obj_group)
-                if group not in skipped_groups
-                for obj_key in keys[group_skips[group] :]
-            ] + unfull_retained_keys
             # Capture every retained lock before enqueuing GPU work, including
             # groups that a later transfer failure may leave unvisited.
             read_completion = self._ctx.storage_manager.prepare_read_completion(

@@ -607,6 +607,7 @@ def build_parallel_strategy_from_vllm_config(
         pp_size=pc.pipeline_parallel_size,
         n_servers=n_servers,
         dcp_size=getattr(pc, "decode_context_parallel_size", 1),
+        enable_dp_attention=bool(getattr(pc, "enable_dp_attention", False)),
     )
 
 
@@ -1400,8 +1401,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_transfer_polling(self) -> bool:
-        """Let vLLM poll for finished loads and stores between steps."""
-        return True
+        """Whether vLLM may poll this worker for finished transfers between steps.
+
+        vLLM reads this property once, right after ``register_kv_caches``. A
+        worker that may broadcast retrieves over the TP group opts out: the
+        broadcast's collectives are issued when vLLM asks for finished
+        transfers, which must happen once per engine step on every TP rank,
+        not at the rank-local times at which vLLM polls.
+        """
+        worker_adapter = getattr(self, "worker_adapter", None)
+        return worker_adapter is None or not worker_adapter.broadcasts_retrieves
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
