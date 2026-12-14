@@ -8,8 +8,10 @@ are fakes, and a step's kernels copy between a KV tensor and its slot."""
 # Standard
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
+import ctypes
 
 # Third Party
 import pytest
@@ -20,7 +22,11 @@ from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTag
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector.gds_context import GdsIOError
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObjMetadata
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObjMetadata,
+)
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
     nvme_dma,
@@ -102,7 +108,7 @@ class Setup:
         self.ordered: list[tuple[int, int]] = []
         self.stagings: list[SlotStaging] = []
 
-    def allocate(self, slots: int, alignment: int) -> SlotStaging:
+    def allocate(self, slots: int, alignment: int, device: Any = None) -> SlotStaging:
         staging = SlotStaging(
             [(torch.Size([CHUNK_BYTES]), torch.uint8)],
             [[0]],
@@ -433,3 +439,38 @@ def test_close_releases_the_slot_streams_then_the_slots(setup):
     assert released[:4] == [("deregister_stream", h) for h in range(101, 105)]
     assert [c[1] for c in released if c[0] == "deregister_buffer"] == staging_ptrs
     assert released[4:].count(("deregister_stream", MAIN)) == 1
+
+
+def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch):
+    """Without a slab, each borrowed step is read by its borrower into the
+    context's host slots, then its kernels copy them into the KV."""
+    setup.streams.current = setup.main
+    done = SimpleNamespace(is_complete=lambda: True)
+    monkeypatch.setattr(
+        nvme_dma.platform_stream, "record_completion_event", lambda *a: done
+    )
+    reads: list[int] = []
+
+    def read_many(region_id, targets):
+        reads.append(len(targets))
+        for obj, offset in targets:
+            address = nvme_dma.host_staging_address(region_id) + offset
+            ctypes.memset(address, obj.meta.address, obj.get_size())
+        return SimpleNamespace(is_finished=lambda: True, succeeded=lambda: True)
+
+    dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
+    for index in range(2):
+        meta = MemoryObjMetadata(
+            torch.Size([CHUNK_BYTES]), torch.uint8, 0, CHUNK_BYTES, 0
+        )
+        obj = BorrowedMemoryObj(meta)
+        obj.bind(
+            (lambda: True, lambda: None),
+            read_many=read_many,
+            address=7 + index,
+            source="file://x",
+        )
+        dma.run_step(_step(setup, index, obj, torch.arange(1), H2D))
+    dma.close()
+    assert reads == [1, 1]
+    assert torch.all(setup.kv[0] == 7) and torch.all(setup.kv[1] == 8)

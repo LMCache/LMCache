@@ -25,6 +25,7 @@ class SlotStaging:
         device: torch.device,
         slots: int,
         alignment: int = 1,
+        pin_memory: bool = False,
     ) -> None:
         """
         Args:
@@ -34,6 +35,7 @@ class SlotStaging:
             slots: Number of slots.
             alignment: Byte boundary each object group starts on, e.g. 4096
                 for page-aligned I/O. 1 packs them with no padding.
+            pin_memory: Pin host slots, so kernels can read them.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -60,7 +62,12 @@ class SlotStaging:
                 )
         size = -(-offset // alignment) * alignment
         # Over-allocated, so an aligned view of size bytes fits.
-        storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
+        storage = torch.empty(
+            size + alignment - 1,
+            dtype=torch.uint8,
+            device=device,
+            pin_memory=pin_memory,
+        )
         first = -storage.data_ptr() % alignment
         self._buffer = storage[first : first + size]
 

@@ -82,6 +82,7 @@ class DMAContext:                    # the on-stream default
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
 | GPU DMA, NVMe DMA (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
+| NVMe DMA, borrowed files (blocking) | The borrower reads files into pinned host slots (O_DIRECT, no GDS); `run_step` waits for the reads, then queues the kernels, which read the host slots. | `NvmeDmaContext`: two sets of `max_batch_size` host slots, allocated on first use and alternated; a set is reused once its kernels' completion event fires. Read-only. |
 | NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;

@@ -62,6 +62,8 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
+    # A borrowed file is read into host staging, for hosts without GDS.
+    MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.NVME_DMA,
 }
 
 

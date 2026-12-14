@@ -33,11 +33,12 @@ from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 
 # The L1 medium a borrowed segment is reported as; other segments cannot be
-# borrowed.
+# borrowed. File views are read into host staging, so they report as DRAM.
 _BACKEND_BY_SEGMENT: dict[MemorySegment, L1BackendType] = {
     MemorySegment.DRAM: L1BackendType.DRAM,
     MemorySegment.CXL: L1BackendType.DEVDAX,
     MemorySegment.GDS: L1BackendType.GDS,
+    MemorySegment.STORAGE: L1BackendType.DRAM,
 }
 
 

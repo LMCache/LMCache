@@ -4,12 +4,17 @@
 With the slab's io_concurrency set, the context overlaps the chunks of a
 run, each on its own slot stream in whole aligned pages. The overlap design
 is Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
+
+Borrowed files (a STORAGE shadow L1, for hosts without GDS) are read by
+their borrower into pinned host slots, then copied by the step's kernels.
 """
 
 # Standard
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from typing import Any, cast
+import itertools
+import time
 
 # Third Party
 import torch
@@ -25,7 +30,11 @@ from lmcache.v1.gpu_connector.gds_context import (
     live_gds_contexts,
     register_gds_gpu_buffer,
 )
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObj,
+)
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
@@ -50,6 +59,31 @@ STAGING_ALIGNMENT = 64 * 1024
 
 # Slots a DMA may still use: kept, never freed.
 _abandoned_slots: list[SlotStaging] = []
+
+# A step's borrowed reads must finish within this.
+READ_TIMEOUT_S = 60.0
+
+# Host buffers borrowed reads land in: read_many region id -> address.
+_host_regions: dict[int, int] = {}
+_host_region_ids = itertools.count(1)
+
+
+def register_host_staging(buffer: torch.Tensor) -> int:
+    """Register a host buffer borrowed reads may land in; return its
+    read_many region id. The caller keeps it alive until unregistered."""
+    region_id = next(_host_region_ids)
+    _host_regions[region_id] = buffer.data_ptr()
+    return region_id
+
+
+def unregister_host_staging(region_id: int) -> None:
+    """Forget a region; no read into it may be in flight."""
+    del _host_regions[region_id]
+
+
+def host_staging_address(region_id: int) -> int:
+    """Return a region's host address; KeyError if not registered."""
+    return _host_regions[region_id]
 
 
 class NvmeDmaEngine(DMAEngine):
@@ -121,6 +155,10 @@ class NvmeDmaContext(DMAContext):
             cache_context: The cache context the steps fill or read.
         """
         super().__init__(engine, cache_context)
+        # Two sets of host slots, alternated so a borrowed step's reads
+        # overlap the last step's kernels: (slots, region id, kernels done).
+        self._host_halves: list[list[Any]] = []
+        self._next_half = 0
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
@@ -180,8 +218,14 @@ class NvmeDmaContext(DMAContext):
         """Run one step in order, in the context's slots.
 
         Raises:
-            RuntimeError: If a DMA may still use the slots.
+            RuntimeError: If a DMA may still use the slots, or a borrowed
+                read failed or timed out.
+            NotImplementedError: If a borrowed step stores or mixes in slab
+                objects.
         """
+        if isinstance(step.memory_objs[0], BorrowedMemoryObj):
+            self._run_borrowed_step(step)
+            return
         if self._abandoned:
             raise RuntimeError("The NVMe staging slots may still be in use")
         super().run_step(step)
@@ -189,6 +233,11 @@ class NvmeDmaContext(DMAContext):
     def close(self) -> None:
         """Release the slot streams, then the slots, unless a DMA may still
         use them."""
+        for _, region_id, done in self._host_halves:
+            while done is not None and not done.is_complete():
+                time.sleep(50e-6)
+            unregister_host_staging(region_id)
+        self._host_halves = []
         slots, self._slots = self._slots, None
         if slots is None:
             return
@@ -208,6 +257,50 @@ class NvmeDmaContext(DMAContext):
         else:
             _abandoned_slots.append(slots)
             logger.error("NVMe staging slots kept: a DMA may still use them")
+
+    def _run_borrowed_step(self, step: StepTransfer) -> None:
+        """Read borrowed files into the next host slots, one read per source,
+        once the kernels that last read those slots are done; then queue the
+        step's kernels."""
+        objs = step.memory_objs
+        if step.direction != lmcache_native.TransferDirection.H2D or not all(
+            isinstance(obj, BorrowedMemoryObj) for obj in objs
+        ):
+            raise NotImplementedError("Borrowed NVMe steps only read borrowed files")
+        context = self._cache_context
+        if not self._host_halves:
+            for _ in range(2):
+                slots = context.allocate_dma_staging(
+                    context.max_batch_size, STAGING_ALIGNMENT, torch.device("cpu")
+                )
+                self._host_halves.append(
+                    [slots, register_host_staging(slots.buffer), None]
+                )
+        half = self._host_halves[self._next_half]
+        self._next_half ^= 1
+        slots, region_id, done = half
+        while done is not None and not done.is_complete():
+            time.sleep(50e-6)
+        base = slots.buffer.data_ptr()
+        by_source: dict[str, list[tuple[BorrowedMemoryObj, int]]] = defaultdict(list)
+        for obj, region in zip(objs, step.staging_regions(slots), strict=True):
+            borrowed = cast(BorrowedMemoryObj, obj)
+            by_source[borrowed.source].append((borrowed, region.data_ptr() - base))
+        reads = [t[0][0].read_many(region_id, t) for t in by_source.values()]
+        deadline = time.monotonic() + READ_TIMEOUT_S
+        pause = 20e-6
+        while not all(read.is_finished() for read in reads):
+            if time.monotonic() > deadline:
+                raise RuntimeError("Borrowed NVMe reads did not finish in time")
+            time.sleep(pause)
+            pause = min(2 * pause, 500e-6)
+        if not all(read.succeeded() for read in reads):
+            raise RuntimeError("A borrowed NVMe read failed")
+        step.launch_kernels(slots, step.block_ids)
+        device = context.device
+        half[2] = platform_stream.record_completion_event(
+            device, platform_stream.current_stream(device)
+        )
 
     def _register_slots(self, slots: SlotStaging, count: int) -> None:
         """Register each slot as its own buffer, so no registered region

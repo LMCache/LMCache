@@ -96,6 +96,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
     - num_workers: C++ worker threads for I/O (default 4).
     - relative_tmp_dir: relative sub-dir for temp files.
     - use_odirect: bypass page cache via O_DIRECT.
+    - load_mode: "copy" (default) loads into an owned L1; "borrow" binds a
+      STORAGE shadow L1 and reads into the server's staging at retrieve.
     - num_read_workers: threads that run lookups and reads, and so the
       maximum reads in flight (default 256).  0 keeps the legacy path,
       where both run on the worker threads and the read depth against the
@@ -124,6 +126,7 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb: float = 0,
         num_read_workers: int = DEFAULT_NUM_READ_WORKERS,
         read_max_bytes_in_flight: int = 0,
+        load_mode: str = "copy",
     ):
         """Build the config; see the class docstring for each field.
 
@@ -137,6 +140,7 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         self.use_odirect = use_odirect
         self.read_ahead_size = read_ahead_size
         self.max_capacity_gb = max_capacity_gb
+        self.load_mode = load_mode
         self.num_read_workers = _validate_non_negative_int(
             "num_read_workers", num_read_workers
         )
@@ -187,6 +191,9 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
                 base_path,
             )
 
+        load_mode = d.get("load_mode", "copy")
+        if load_mode not in ("copy", "borrow"):
+            raise ValueError("load_mode must be 'copy' or 'borrow'")
         return cls(
             base_path=base_path,
             num_workers=num_workers,
@@ -196,7 +203,14 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             max_capacity_gb=float(max_capacity_gb),
             num_read_workers=d.get("num_read_workers", DEFAULT_NUM_READ_WORKERS),
             read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
+            load_mode=load_mode,
         )
+
+    def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the STORAGE shadow in borrow mode, else the default."""
+        if self.load_mode == "borrow":
+            return (MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW),)
+        return super().get_wanted_l1_memory_tags()
 
     @classmethod
     def help(cls) -> str:
@@ -210,6 +224,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             "sub-dir for temp files (default empty)\n"
             "- use_odirect (bool): bypass page cache "
             "via O_DIRECT (default false)\n"
+            "- load_mode (str): 'copy' (default) or 'borrow' "
+            "(read into server staging via a STORAGE shadow L1)\n"
             "- num_read_workers (int): threads dedicated to "
             "reads, decoupling device queue depth from "
             "num_workers (default 256, 0 = legacy path)\n"
@@ -277,6 +293,9 @@ def _create_fs_native_l2_adapter(
     )
     residency = MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL
     memory_tags = MemoryTags(MemorySegment.STORAGE, residency)
+    borrow = config.load_mode == "borrow"
+    if borrow and config.serde_config is not None:
+        raise ValueError("fs_native borrow mode reads raw bytes: no serde")
     return NativeConnectorL2Adapter(
         native_client,
         memory_tags,
@@ -292,6 +311,10 @@ def _create_fs_native_l2_adapter(
             "read_max_bytes_in_flight": effective_read_budget,
             "pad_buffers_to_alignment": config.use_odirect,
         },
+        borrow_source=f"file://{config.base_path}" if borrow else "",
+        read_align_bytes=(
+            native_client.disk_block_size() if borrow and config.use_odirect else 1
+        ),
     )
 
 
