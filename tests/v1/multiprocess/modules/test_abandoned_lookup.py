@@ -3,6 +3,7 @@
 result: its read locks are released when the session is destroyed."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 from unittest.mock import MagicMock
 
@@ -14,11 +15,14 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
-    DEFAULT_SHARD_REPLICATION_DESC,
+    MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
     PrefetchResult,
+    ShardReplicationDesc,
 )
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
 
@@ -37,19 +41,15 @@ def _module_with_unconsumed_lookup(
     """Send one LOOKUP through a lookup module and leave its result unqueried.
 
     Returns:
-        The module and its context: a mock, except for a real session manager.
+        The module and its context: a mock with a real registry and session manager.
     """
     token_hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = MagicMock()
     ctx.event_bus.has_subscribers.return_value = False
-    registry = ctx.layout_desc_registry
-    registry.get_chunk_size.return_value = CHUNK_SIZE
-    registry.get_token_hasher.return_value = token_hasher
-    registry.find_attn_desc.return_value = MagicMock(
-        num_chunks_in_sw=[-1], num_object_groups=1
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    ctx.layout_desc_registry.register(
+        "m", 1, MemoryLayoutDesc([], []), CHUNK_SIZE, "blake3"
     )
-    registry.find_shard_replication_desc.return_value = DEFAULT_SHARD_REPLICATION_DESC
-    registry.find_group_layout_descs.return_value = {0: MagicMock()}
     ctx.session_manager = SessionManager(
         token_hasher, ttl=session_ttl, cleanup_interval=None
     )
@@ -136,3 +136,40 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
     ctx.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_unregister_during_lookup_keeps_original_readers() -> None:
+    """A pending lookup retains its original layout and reader count."""
+    ctx = MagicMock()
+    registry = ctx.layout_desc_registry = LayoutDescRegistry()
+    model = ("m", 2, MemoryLayoutDesc([], []))
+    registry.register(
+        *model,
+        CHUNK_SIZE,
+        "blake3",
+        shard_replication_desc=ShardReplicationDesc((2,)),
+    )
+    ctx.session_manager = SessionManager(TokenHasher(CHUNK_SIZE), cleanup_interval=None)
+    module = LookupModule(ctx)
+    key = IPCCacheServerKey.from_token_ids(
+        "m", 2, None, tuple(range(CHUNK_SIZE)), 0, CHUNK_SIZE, REQUEST_ID
+    )
+
+    def reregister(event: EventType) -> bool:
+        if event is EventType.MP_LOOKUP:
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(registry.unregister, "m", 2).result(timeout=5)
+            registry.register(*model, 512, "blake3")
+        return False
+
+    ctx.event_bus.has_subscribers.side_effect = reregister
+    module.lookup(key, 2)
+    rows = ctx.storage_manager.submit_prefetch_task.call_args.args[0].key_groups
+    assert len(rows) == 1
+    owners = dict.fromkeys(rows[0].keys, 11)
+    ctx.storage_manager.abandon_prefetch_task.return_value = owners
+    module.end_session(REQUEST_ID)
+    assert registry.get_chunk_size("m", 2) == 512
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        list(owners), read_locks=2, l1_owners=owners
+    )

@@ -205,12 +205,9 @@ def test_lock_release_resolves_hash_keys_like_token_keys(hit_chunks: int) -> Non
     """free_lookup_locks resolves the same object keys from either key form."""
     ctx = MagicMock()
     token_hasher = TokenHasher(chunk_size=CHUNK, hash_algorithm="blake3")
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1, 2], world_size=1
-    )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
+    layout = ctx.layout_desc_registry.require_registration.return_value
+    layout.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1, 2], world_size=1)
+    layout.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
     tokens = _tokens(6 * CHUNK)
     token_key = IPCCacheServerKey.from_token_ids(
         "m", 1, None, tokens, CHUNK, 6 * CHUNK, "req"
@@ -232,7 +229,7 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
     ctx.event_bus.has_subscribers.side_effect = lambda event_type: (
         bindings_needed and event_type == EventType.MP_TOKENS
     )
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK
+    ctx.layout_desc_registry.get_registration.return_value.chunk_size = CHUNK
     token_key = IPCCacheServerKey.from_token_ids("m", 1, 0, _tokens(CHUNK), 0, CHUNK)
     hash_key = _hash_key(_tokens(CHUNK), 0, CHUNK)
 
@@ -242,6 +239,9 @@ def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) ->
             check_chunk_hash_key(ctx, hash_key)
         # A lookup fails before it publishes or hashes anything, and so does
         # resolving a store's or retrieve's object keys.
+        with pytest.raises(ValueError, match="token ids"):
+            LookupModule(ctx).lookup(hash_key, tp_size=1)
+        ctx.layout_desc_registry.get_registration.return_value = None
         with pytest.raises(ValueError, match="token ids"):
             LookupModule(ctx).lookup(hash_key, tp_size=1)
         ctx.event_bus.publish.assert_not_called()
@@ -259,9 +259,10 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
     """A key must carry one hash per complete chunk of [0, end)."""
     ctx = MagicMock()
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK
-    if not registered:
-        ctx.layout_desc_registry.find.return_value = None
+    ctx.session_manager.get.return_value.hasher.chunk_size = CHUNK
+    ctx.layout_desc_registry.get_registration.return_value = (
+        MagicMock(chunk_size=CHUNK) if registered else None
+    )
     tokens = _tokens(4 * CHUNK)
     # Hashed at twice the server's chunk size: half the hashes for [0, end).
     token_hasher = TokenHasher(CHUNK)

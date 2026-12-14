@@ -19,7 +19,6 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -1079,19 +1078,10 @@ def lookup_module(storage_manager):
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
     ctx.get_read_owners.return_value = None
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = LAYOUT
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1]
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    ctx.layout_desc_registry.register(
+        MODEL, 1, LAYOUT, CHUNK_SIZE, hasher.hash_algorithm_name
     )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: LAYOUT}
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs.return_value = {
-        0: LAYOUT
-    }
     return LookupModule(ctx), storage_manager, hasher
 
 
@@ -1147,10 +1137,15 @@ def test_lookup_hits_the_unfull_chunk_and_free_deletes_a_temporary_one(
     unfull_keys = _unfull_keys(hasher, tokens, lookup_tokens)
     _write(storage_manager, unfull_keys, is_temporary=True)
 
-    # A lookup that asks for the unfull chunk is answered in tokens.
-    assert _lookup(module, tokens, lookup_tokens, request_id="r1") == lookup_tokens
+    # The last worker leaves before the tail probe and lock release.
+    key = _key(tokens, 0, lookup_tokens, request_id="r1")
+    module.lookup(key, tp_size=1)
+    registry = module.context.layout_desc_registry
+    registry.unregister(MODEL, 1)
+    assert module.wait_prefetch_status("r1", timeout=5.0) == lookup_tokens
+    module.free_lookup_locks(key, tp_size=1)
 
-    module.free_lookup_locks(_key(tokens, 0, lookup_tokens, request_id="r1"), tp_size=1)
+    registry.register(MODEL, 1, LAYOUT, CHUNK_SIZE, hasher.hash_algorithm_name)
     # Read once: releasing the lookup's last lock deleted the object.
     assert _lookup(module, tokens, lookup_tokens, request_id="r2") == 2 * CHUNK_SIZE
 
