@@ -10,7 +10,7 @@ import threading
 import time
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
@@ -18,7 +18,7 @@ from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
-_QueryPrefetchStatusFuture = MessagingFuture[int | None]
+_QueryPrefetchStatusFuture = MessagingFuture[PrefetchStatus]
 _RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
 
 
@@ -32,8 +32,8 @@ class _Phase(enum.Enum):
     """QUERY_PREFETCH_STATUS sent; its reply has not been handled."""
 
     NEEDS_REQUERY = enum.auto()
-    """The last QUERY_PREFETCH_STATUS reply was None or failed; the next
-    scheduler check re-sends it."""
+    """The last QUERY_PREFETCH_STATUS was pending or failed; the next scheduler
+    check re-sends it."""
 
     RESOLVED = enum.auto()
     """The server reported its final hit."""
@@ -71,8 +71,8 @@ class LookupState:
     matched token count.
 
     Each server runs its own chain: LOOKUP, then QUERY_PREFETCH_STATUS as soon
-    as that server acknowledges the LOOKUP, re-queried while the server answers
-    None. Once every server reports a hit (in tokens; it may end with an
+    as that server acknowledges the LOOKUP, re-queried while prefetch is
+    pending. Once every server reports a hit (in tokens; it may end with an
     unfull chunk), the result is the minimum across servers; servers that
     reported more get their excess tail locks released.
 
@@ -84,7 +84,7 @@ class LookupState:
     Note:
         - A QUERY_PREFETCH_STATUS is sent to a server **only after** that
           server's LOOKUP completed, and at most one is in flight per server.
-        - After a None or failed reply, the query is re-sent from the reply
+        - After a pending or failed reply, the query is re-sent from the reply
           callback only if a scheduler check ran since it was sent; otherwise
           the next check re-sends it. So each server gets **at most one** new
           QUERY_PREFETCH_STATUS per scheduler check.
@@ -206,9 +206,9 @@ class LookupState:
     ) -> None:
         """Handle a completed QUERY_PREFETCH_STATUS.
 
-        An int reply resolves the server, and the last one resolves the
-        lookup. A None or failed reply is re-queried. Stale futures and calls
-        after the result is final are ignored.
+        A restorable token count resolves the server, and the last one
+        resolves the lookup. A pending or failed reply is re-queried. Stale
+        futures and calls after the result is final are ignored.
 
         Args:
             url: The server the query went to.
@@ -340,10 +340,10 @@ class LookupState:
             )
         else:
             reply = future.result(timeout=0)
-            if reply is not None:
+            if reply is not None and reply.restorable_hit_tokens is not None:
                 server.phase = _Phase.RESOLVED
                 server.future = None
-                server.hit_tokens = int(reply)
+                server.hit_tokens = reply.restorable_hit_tokens
                 self._maybe_resolve_lookup_result()
                 return []
 

@@ -113,7 +113,7 @@ def test_lookup_early_exit_preserves_registered_token_hasher(
                 "model-a", 1, None, list(range(100)), start=0, end=0, request_id="req-1"
             )
             module.lookup(short_key, tp_size=1)
-            assert module.query_prefetch_status("req-1") == 0
+            assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
             store_key = IPCCacheServerKey.from_token_ids(
                 "model-a", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-1"
             )

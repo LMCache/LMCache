@@ -9,7 +9,7 @@ import time
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -610,25 +610,17 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
 
     @request_handler(HandlerType.BLOCKING)
-    def query_prefetch_status(
-        self,
-        request_id: str,
-    ) -> int | None:
-        """Poll the status of a prefetch job by request_id.
-
-        Returns the hit token count when the prefetch is complete, or None
-        if it is still in progress.  The job entry is automatically
-        removed once a non-None result is returned (exactly-once
-        semantics).
+    def query_prefetch_status(self, request_id: str) -> PrefetchStatus:
+        """Poll restorable tokens and advisory FULL coverage for a prefetch job.
 
         Args:
             request_id: The external request ID passed in the lookup key.
 
         Returns:
-            Hit tokens (int) when done, None if still in progress, 0 if the
-            request_id is unknown (already completed and consumed, or
-            invalid). The hit is a multiple of the chunk size unless it ends
-            with an unfull chunk.
+            Status with the restorable token count when complete, None in
+            that field while pending, or zero for a miss or unknown request.
+            FULL coverage is advisory and available for recurrent groups.
+            Polling a completed job consumes it.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.get(request_id)
@@ -637,9 +629,10 @@ class LookupModule(DiscoverableModule, EngineModule):
                 "Prefetch job for request %s not found (already completed or invalid)",
                 request_id,
             )
-            return 0
+            return PrefetchStatus(restorable_hit_tokens=0)
 
-        return self._consume_prefetch_result(job)
+        result = self._consume_prefetch_result(job)
+        return result if result is not None else PrefetchStatus()
 
     @request_handler(HandlerType.BLOCKING)
     def wait_prefetch_status(
@@ -649,10 +642,8 @@ class LookupModule(DiscoverableModule, EngineModule):
     ) -> int | None:
         """Block until a prefetch job completes, then return its hit tokens.
 
-        Like query_prefetch_status, but waits for the daemon to publish the
-        result instead of returning None while the prefetch is still in
-        progress, so the caller does not have to busy-poll. The job entry is
-        removed once a non-None result is returned (exactly-once semantics).
+        Waits for the daemon to publish the result without busy-polling.
+        A completed result is consumed before the hit tokens are returned.
 
         Args:
             request_id: The external request ID passed in the lookup key.
@@ -673,7 +664,7 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
             return None
-        return self.query_prefetch_status(request_id)
+        return self.query_prefetch_status(request_id).restorable_hit_tokens
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
@@ -963,7 +954,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
         )
 
-    def _consume_prefetch_result(self, job: _PrefetchJob) -> int | None:
+    def _consume_prefetch_result(self, job: _PrefetchJob) -> PrefetchStatus | None:
         """Hand a finished prefetch result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
@@ -974,8 +965,9 @@ class LookupModule(DiscoverableModule, EngineModule):
         about what a lookup locked.
 
         Returns:
-            The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens.
+            The restorable hit and advisory FULL coverage for recurrent groups.
+            The restorable hit includes any read-locked partial chunk.
+            FULL coverage uses the common contiguous prefix across FULL rows.
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
@@ -1070,7 +1062,25 @@ class LookupModule(DiscoverableModule, EngineModule):
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(job.request_id, None)
 
-        return unfull_chunk_boundary or found_count * chunk_size
+        hit_tokens = unfull_chunk_boundary or found_count * chunk_size
+        full_hit_tokens = None
+        if "recurrent" in job.attn_desc.group_kinds and result.found_cells:
+            # Presence before the joint lookup trims unlocked objects. This
+            # boundary is advisory and never extends the retrieve or lock range.
+            full_rows = [
+                row
+                for row, window in zip(result.found_cells, job.row_windows, strict=True)
+                if window < 0
+            ]
+            if full_rows:
+                full_chunks = min(row.count_leading_ones() for row in full_rows)
+                full_hit_tokens = max(
+                    hit_tokens, (job.start_chunk + full_chunks) * chunk_size
+                )
+        return PrefetchStatus(
+            restorable_hit_tokens=hit_tokens,
+            full_hit_tokens=full_hit_tokens,
+        )
 
     def _lock_unfull_chunk(
         self,
