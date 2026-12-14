@@ -40,6 +40,7 @@ class ShmPoolInfo(TypedDict):
 class LayoutDescEntry:
     """Re-registration replaces the entry. Only the registry updates ref_count."""
 
+    model_key: tuple[str, int]
     chunk_size: int
     token_hasher: TokenHasher = field(compare=False)
     layout_desc: MemoryLayoutDesc
@@ -148,7 +149,7 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
 
 
 class LayoutDescRegistry:
-    """Layouts keyed by model, world size and optional engine ID.
+    """Layouts keyed by engine ID or a legacy (model, world size) pair.
 
     Reads without an ID prefer the legacy registration, then equivalent
     engine registrations. Writes and explicit IDs always address one entry.
@@ -161,7 +162,7 @@ class LayoutDescRegistry:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[tuple[str, int, str | None], LayoutDescEntry] = {}
+        self._registry: dict[str | tuple[str, int], LayoutDescEntry] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -177,10 +178,10 @@ class LayoutDescRegistry:
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
         engine_id: str | None = None,
     ) -> None:
-        """Register a layout descriptor for a (model_name, world_size) pair.
+        """Register a layout for an engine or a legacy model and world size.
 
-        Re-registering the same pair increments the active registration
-        count if the shard geometry matches the active registration.
+        Workers sharing an engine ID must agree on model and world size.
+        Each worker adds one reference to its registration.
 
         Args:
             model_name: The model name.
@@ -207,7 +208,8 @@ class LayoutDescRegistry:
                 conflicts with an active registration, or the shard geometry
                 is invalid for the world size and object groups.
         """
-        key = (model_name, world_size, engine_id)
+        model_key = (model_name, world_size)
+        key = engine_id if engine_id is not None else model_key
         attn_desc = replace(attn_desc, world_size=world_size)
         if (
             shard_replication_desc.num_object_groups
@@ -239,6 +241,7 @@ class LayoutDescRegistry:
             entry = self._registry.get(key)
             if entry is None:
                 self._registry[key] = LayoutDescEntry(
+                    model_key=model_key,
                     chunk_size=chunk_size,
                     token_hasher=TokenHasher(
                         chunk_size=chunk_size, hash_algorithm=hash_algorithm
@@ -252,6 +255,10 @@ class LayoutDescRegistry:
                 )
                 return
 
+            if entry.model_key != model_key:
+                raise InvalidRequestError(
+                    f"Engine {engine_id!r} already registered for {entry.model_key!r}"
+                )
             if entry.chunk_size != chunk_size:
                 raise ValueError(
                     f"KV cache registration {key!r} already uses chunk size "
@@ -282,19 +289,18 @@ class LayoutDescRegistry:
     def unregister(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> None:
-        """Unregister one layout descriptor registration for a pair.
-
-        The descriptor is removed only when the last active registration for
-        the pair is unregistered.
+        """Release one worker reference and remove the layout after the last one.
 
         Args:
             model_name: The model name.
             world_size: The world size.
+            engine_id: The ID used at registration, if supplied.
         """
-        key = (model_name, world_size, engine_id)
+        model_key = (model_name, world_size)
+        key = engine_id if engine_id is not None else model_key
         with self._lock:
             entry = self._registry.get(key)
-            if entry is None:
+            if entry is None or entry.model_key != model_key:
                 return
 
             if entry.ref_count <= 1:
@@ -302,6 +308,11 @@ class LayoutDescRegistry:
                 return
 
             entry.ref_count -= 1
+
+    def get_by_engine_id(self, engine_id: str) -> LayoutDescEntry | None:
+        """Return only the active registration for this engine."""
+        with self._lock:
+            return self._registry.get(engine_id)
 
     def get_registration(
         self, model_name: str, world_size: int, engine_id: str | None = None
@@ -455,20 +466,25 @@ class LayoutDescRegistry:
         return entry
 
     def _matches(self, model: str, size: int) -> list[LayoutDescEntry]:
-        entry = self._registry.get((model, size, None))
+        entry = self._registry.get((model, size))
         if entry is not None:
             return [entry]
         return [
             entry
-            for (name, world, _), entry in self._registry.items()
-            if (name, world) == (model, size)
+            for entry in self._registry.values()
+            if entry.model_key == (model, size)
         ]
 
     def _find_entry(
         self, model: str, size: int, engine_id: str | None
     ) -> LayoutDescEntry | None:
         if engine_id is not None:
-            return self._registry.get((model, size, engine_id))
+            entry = self._registry.get(engine_id)
+            return (
+                entry
+                if entry is not None and entry.model_key == (model, size)
+                else None
+            )
         matches = self._matches(model, size)
         if not matches:
             return None
