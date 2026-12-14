@@ -777,17 +777,6 @@ class LookupModule(DiscoverableModule):
         for range_start, range_end in extra_ranges:
             if range_start >= range_end:
                 continue
-            pending = session.take_pending_read(range_start, range_end)
-            if pending is not None:
-                # The old window, readers and L1 placement can all differ.
-                finish_lookup_read(
-                    self._ctx,
-                    key,
-                    list(pending.owners),
-                    pending.owners,
-                    pending.replication,
-                )
-                continue
             # An abandoned lookup's range ends at its hit boundary, so the
             # range is its own lock model: resolve with that hit, not the
             # current lookup's.
@@ -1026,7 +1015,6 @@ class LookupModule(DiscoverableModule):
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},
-            tail_boundary=unfull_chunk_boundary,
         )
 
         chunk_size = job.chunk_size

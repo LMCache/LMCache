@@ -23,23 +23,13 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey, ShardReplicationDesc
+from lmcache.v1.distributed.api import ObjectKey
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 logger = init_logger(__name__)
-
-
-@dataclass
-class PendingRead:
-    """Exact locks retained by a superseded lookup until FREE arrives."""
-
-    start: int
-    end: int
-    owners: dict[ObjectKey, int]
-    replication: ShardReplicationDesc
 
 
 @dataclass
@@ -71,9 +61,6 @@ class Session:
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     lookup_layout: "LayoutDescEntry | None" = None
-
-    _pending_reads: list[PendingRead] = field(default_factory=list, repr=False)
-    _tail_boundary: int = 0
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
@@ -252,20 +239,6 @@ class Session:
     ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
-            if (
-                self.lookup_layout is not None
-                and self.lookup_ipc_key is not None
-                and self._prefetch_owners
-            ):
-                self._pending_reads.append(
-                    PendingRead(
-                        self.lookup_ipc_key.start,
-                        self._tail_boundary
-                        or self.prefetch_hit_chunks * self.lookup_layout.chunk_size,
-                        self._prefetch_owners,
-                        self.lookup_layout.shard_replication_desc,
-                    )
-                )
             if layout is not None:
                 if self.hasher is not layout.token_hasher:
                     # A new registration may change both chunking and the hash chain.
@@ -279,27 +252,16 @@ class Session:
             self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
-            self._prefetch_owners = {}
-            self._tail_boundary = 0
-
-    def take_pending_read(self, start: int, end: int) -> PendingRead | None:
-        """Claim one earlier lookup by its submitted start and returned hit."""
-        with self._lock:
-            for i, read in enumerate(self._pending_reads):
-                if (read.start, read.end) == (start, end):
-                    return self._pending_reads.pop(i)
-            return None
+            self._prefetch_owners.clear()
 
     def record_prefetch_result(
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
-        tail_boundary: int = 0,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
-            self._tail_boundary = tail_boundary
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
