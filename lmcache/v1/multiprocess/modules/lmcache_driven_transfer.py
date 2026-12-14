@@ -75,6 +75,11 @@ from lmcache.v1.platform.fd_channel import (
     is_fd_channel_supported,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.rpc_context import (
+    RpcContext,
+    get_rpc_context,
+    is_same_clock_domain,
+)
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -333,14 +338,90 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
-    _running_retrieves: int = field(default=0, init=False, repr=False)
+    registration_epoch: int = 0
+    _active_transfers: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
     )
     _closed: bool = field(default=False, init=False, repr=False)
-    _retrieves_changed: threading.Condition = field(
+    drain_cv: threading.Condition = field(
         default_factory=threading.Condition, init=False, repr=False
     )
+
+    @property
+    def is_closed(self) -> bool:
+        """Return whether this entry has been closed."""
+        with self.drain_cv:
+            return self._closed
+
+    def _check_fence_locked(self, rpc_ctx: RpcContext | None) -> str | None:
+        if self._closed:
+            return "closed registration"
+        if rpc_ctx is None:
+            return None
+        if (
+            rpc_ctx.reg_epoch > 0
+            and self.registration_epoch > 0
+            and rpc_ctx.reg_epoch != self.registration_epoch
+        ):
+            return (
+                f"stale registration epoch "
+                f"(req_epoch={rpc_ctx.reg_epoch} != "
+                f"reg_epoch={self.registration_epoch})"
+            )
+        if (
+            rpc_ctx.lease_until_ns > 0
+            and is_same_clock_domain(rpc_ctx.clock_boot_id)
+            and time.monotonic_ns() >= rpc_ctx.lease_until_ns
+        ):
+            return "expired monotonic lease"
+        return None
+
+    def check_rpc_fence(self, rpc_ctx: RpcContext | None) -> str | None:
+        """Return a rejection reason if closed or ``rpc_ctx`` fails fencing."""
+        with self.drain_cv:
+            return self._check_fence_locked(rpc_ctx)
+
+    def accepts_probe(self, rpc_ctx: RpcContext | None) -> bool:
+        """Return whether this registration is open and matches ``rpc_ctx``'s epoch."""
+        with self.drain_cv:
+            if self._closed:
+                return False
+            if (
+                rpc_ctx is not None
+                and rpc_ctx.reg_epoch > 0
+                and self.registration_epoch > 0
+                and rpc_ctx.reg_epoch != self.registration_epoch
+            ):
+                return False
+            return True
+
+    @contextmanager
+    def running_transfer(
+        self, rpc_ctx: RpcContext | None = None
+    ) -> Iterator[str | None]:
+        """Admit a store or retrieve inside the drain fence; ``close()`` waits.
+
+        Checks closure, registration epoch, and same-host monotonic lease
+        under ``drain_cv`` before incrementing ``_active_transfers``.
+
+        Yields:
+            ``None`` if admitted, or a rejection reason string if refused.
+        """
+        with self.drain_cv:
+            rejection = self._check_fence_locked(rpc_ctx)
+            if rejection is None:
+                self._active_transfers += 1
+        if rejection is not None:
+            yield rejection
+            return
+        try:
+            yield None
+        finally:
+            with self.drain_cv:
+                self._active_transfers -= 1
+                if self._active_transfers <= 0:
+                    self.drain_cv.notify_all()
 
     @contextmanager
     def running_retrieve(self) -> Iterator[bool]:
@@ -350,28 +431,17 @@ class ContextEntry:
             False if the entry is closed: the handler must then not use the
             cache context.
         """
-        with self._retrieves_changed:
-            admitted = not self._closed
-            if admitted:
-                self._running_retrieves += 1
-        if not admitted:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            with self._retrieves_changed:
-                self._running_retrieves -= 1
-                self._retrieves_changed.notify_all()
+        with self.running_transfer(None) as rejection:
+            yield rejection is None
 
     def add_pending_retrieve(self, completion: _RetrieveCompletion) -> None:
         """Have close fail a retrieve that is still pending then. Call inside
-        running_retrieve.
+        running_transfer / running_retrieve.
 
         Args:
             completion: The retrieve's completion.
         """
-        with self._retrieves_changed:
+        with self.drain_cv:
             self._pending_retrieves = [
                 pending
                 for pending in self._pending_retrieves
@@ -380,20 +450,20 @@ class ContextEntry:
             self._pending_retrieves.append(completion)
 
     def close(self) -> None:
-        """Wait for running retrieve handlers, fail the retrieves still
-        pending, then close the cache context.
+        """Wait for running transfers, fail retrieves still pending, then
+        close the cache context.
 
         Their replies are (event handle, False) and their read locks are
         released before the context goes away.
         """
-        with self._retrieves_changed:
+        with self.drain_cv:
             self._closed = True
-            while not self._retrieves_changed.wait_for(
-                lambda: self._running_retrieves == 0, timeout=_CLOSE_WAIT_LOG_S
+            while not self.drain_cv.wait_for(
+                lambda: self._active_transfers == 0, timeout=_CLOSE_WAIT_LOG_S
             ):
                 logger.warning(
-                    "Closing a cache context waits for %d retrieve handler(s)",
-                    self._running_retrieves,
+                    "Closing a cache context waits for %d active transfer(s)",
+                    self._active_transfers,
                 )
             pending, self._pending_retrieves = self._pending_retrieves, []
         for completion in pending:
@@ -572,21 +642,26 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
     def touch_instance(self, instance_id: int) -> bool:
         """Refresh the worker's last-seen time and mark it ping-proven.
 
-        A no-op if the instance is not tracked.
+        A no-op if the instance is not tracked. When RPC metadata carries a
+        registration epoch, returns False if it does not match the active
+        entry's epoch.
 
         Args:
             instance_id: The worker instance ID.
 
         Returns:
-            True if the registration exists, otherwise False.
+            True if the registration exists and matches any supplied epoch,
+            otherwise False.
         """
         now = time.monotonic()
+        rpc_ctx = get_rpc_context()
         with self._lock:
             entry = self._cache_contexts.get(instance_id)
-            if entry is not None:
-                entry.last_seen = now
-                entry.has_liveness_signal = True
-            return entry is not None
+            if entry is None:
+                return False
+            entry.last_seen = now
+            entry.has_liveness_signal = True
+        return entry.accepts_probe(rpc_ctx)
 
     def list_worker_sets(self) -> list[str]:
         """Return the worker-set IDs of current registrations."""
@@ -791,12 +866,25 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if all(group == (1, 1) for group in shard_geometry):
             shard_geometry = ()
         now = time.monotonic()
-        # NOOP-register: an already-registered instance (e.g. a recovering
-        # worker re-registering on its first ping) refreshes its last-seen
-        # time so a stale entry is not reaped right after recovery. REGISTER
-        # is a SERIALIZED handler, so it is the sole inserter.
+        rpc_ctx = get_rpc_context()
+        req_epoch = rpc_ctx.reg_epoch if rpc_ctx is not None else 0
+        replaced_entry: ContextEntry | None = None
+        # REGISTER is a SERIALIZED handler, so it is the sole inserter.
+        # Unversioned or same-epoch re-registrations refresh liveness in place;
+        # a newer registration epoch drains active transfers on the old entry
+        # and replaces the registered context cleanly.
         with self._lock:
             existing = self._cache_contexts.get(instance_id)
+            if (
+                existing is not None
+                and req_epoch > 0
+                and existing.registration_epoch > 0
+                and req_epoch < existing.registration_epoch
+            ):
+                raise InvalidRequestError(
+                    f"Stale registration epoch {req_epoch} < "
+                    f"{existing.registration_epoch} for instance {instance_id}"
+                )
             if existing is not None and existing.worker_set_id != worker_set_id:
                 raise InvalidRequestError(
                     "worker_set_id cannot change for a registered instance"
@@ -838,12 +926,27 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         f"Instance {instance_id} is already registered with "
                         "different shard geometry"
                     )
-                existing.last_seen = now
-                logger.info(
-                    "Instance %d already registered; refreshing liveness",
-                    instance_id,
-                )
-                return existing.event_profile
+                if req_epoch > existing.registration_epoch:
+                    replaced_entry = self._cache_contexts.pop(instance_id)
+                else:
+                    existing.last_seen = now
+                    logger.info(
+                        "Instance %d already registered; refreshing liveness",
+                        instance_id,
+                    )
+                    return existing.event_profile
+
+        if replaced_entry is not None:
+            logger.info(
+                "Instance %d re-registering with newer epoch %d (previous=%d); "
+                "draining active transfers and replacing context",
+                instance_id,
+                req_epoch,
+                replaced_entry.registration_epoch,
+            )
+            popped = [replaced_entry]
+            del replaced_entry
+            self._release_entries(popped)
 
         # Build the context and layout descriptor outside the lock.
         cache_context = self._create_cache_context(
@@ -909,6 +1012,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
+                registration_epoch=req_epoch,
             )
 
         logger.info(
@@ -1053,6 +1157,36 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return b"", False, []
+        with entry.running_transfer(get_rpc_context()) as rejection:
+            if rejection is not None:
+                logger.warning(
+                    "Rejecting STORE for GPU instance ID %d: %s",
+                    instance_id,
+                    rejection,
+                )
+                return b"", False, []
+            return self._execute_store_with_chunk_mask(
+                entry,
+                key,
+                instance_id,
+                gpu_block_ids,
+                event_ipc_handle,
+                skip_chunks,
+                mask_object_groups,
+                st,
+            )
+
+    def _execute_store_with_chunk_mask(
+        self,
+        entry: ContextEntry,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        gpu_block_ids: list[list[int]],
+        event_ipc_handle: bytes,
+        skip_chunks: list[bool] | None,
+        mask_object_groups: Sequence[int] | None,
+        st: float,
+    ) -> tuple[bytes, bool, list[bool]]:
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1442,6 +1576,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return Deferred.completed((b"", False))
+        rpc_ctx = get_rpc_context()
+        early_rejection = entry.check_rpc_fence(rpc_ctx)
+        if early_rejection is not None:
+            logger.warning(
+                "Rejecting RETRIEVE for GPU instance ID %d: %s",
+                instance_id,
+                early_rejection,
+            )
+            if not entry.is_closed:
+                self._release_rejected_retrieve_read_locks(entry, key)
+            return Deferred.completed((b"", False))
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1473,13 +1618,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
 
         with ExitStack() as scope:
-            if not scope.enter_context(entry.running_retrieve()):
-                # Closed meanwhile: answer as for an unregistered instance,
-                # without touching the cache context.
+            rejection = scope.enter_context(entry.running_transfer(rpc_ctx))
+            if rejection is not None:
+                # Closed or fenced meanwhile: answer without touching the cache
+                # context or launching any device work.
                 logger.warning(
-                    "Rejecting RETRIEVE for unregistered GPU instance ID %d",
+                    "Rejecting RETRIEVE for GPU instance ID %d: %s",
                     instance_id,
+                    rejection,
                 )
+                if not entry.is_closed:
+                    self._release_rejected_retrieve_read_locks(entry, key)
                 return Deferred.completed((b"", False))
             # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
             # Must be published via publish() (not publish_on_stream) so the
@@ -1684,6 +1833,59 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     logger.exception("Cannot flush the retrieve's DMA contexts")
                     completion.finish(False)
         return completion.response
+
+    def _release_rejected_retrieve_read_locks(
+        self,
+        entry: ContextEntry,
+        key: IPCCacheServerKey,
+    ) -> None:
+        """Best-effort CPU-only release of lookup read locks on a rejected retrieve."""
+        try:
+            cache_context = entry.cache_context
+            chunk_size = entry.chunk_size
+            num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
+            obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups)), entry.token_hasher
+            )
+            unfull_obj_keys = (
+                self._ctx.resolve_unfull_chunk_obj_keys(
+                    key, list(range(num_object_groups)), entry.token_hasher
+                )
+                if key.has_unfull_chunk(chunk_size)
+                else []
+            )
+            num_chunks = len(obj_keys_per_obj_group[0])
+            attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
+            skipped_groups = {
+                g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
+            }
+            group_skips = [
+                0 if window < 0 else max(0, num_chunks - window)
+                for window in attn_desc.num_chunks_in_sw
+            ]
+            unfull_retained_keys = [
+                obj_key
+                for group, obj_key in enumerate(unfull_obj_keys)
+                if group not in skipped_groups
+            ]
+            retained_keys = [
+                obj_key
+                for group, keys in enumerate(obj_keys_per_obj_group)
+                if group not in skipped_groups
+                for obj_key in keys[group_skips[group] :]
+            ] + unfull_retained_keys
+            if retained_keys:
+                read_owners = self._ctx.get_read_owners(key.request_id)
+                read_completion = self._ctx.storage_manager.prepare_read_completion(
+                    retained_keys, read_owners
+                )
+                self._ctx.storage_manager.finish_read_by_owner(read_completion)
+        except Exception:
+            logger.debug(
+                "Best-effort read-lock release failed for rejected RETRIEVE %s",
+                key.request_id,
+                exc_info=True,
+            )
 
     def _publish_token_bindings(
         self,

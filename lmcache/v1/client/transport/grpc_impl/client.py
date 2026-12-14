@@ -6,7 +6,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, cast
 import threading
 import uuid
 
@@ -14,6 +14,8 @@ import uuid
 import grpc
 
 # First Party
+from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.transport.errors import MPRequestError, MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
@@ -32,12 +34,80 @@ from lmcache.v1.transport.grpc.method_registry import (
 )
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.rpc_context import (
+    RpcContext,
+    build_rpc_metadata,
+    get_rpc_context,
+)
+
+_DATA_PLANE_TIMEOUT_S = 15.0
+_DEFAULT_RPC_TIMEOUT_S = 30.0
+_WAIT_FOR_READY_TIMEOUT_S = 120.0
+
+# Startup/bootstrap RPCs may wait for the server to become ready within a
+# finite timeout unless overridden via rpc_context (for example, heartbeat
+# probes explicitly set wait_for_ready=False). Data-plane and operational RPCs
+# fail fast so they never queue indefinitely across a server stall or restart.
+_WAIT_FOR_READY_RPCS = frozenset(
+    {
+        "ping",
+        "get_chunk_size",
+        "register_kv_cache",
+        "register_kv_cache_engine_driven_context",
+    }
+)
+_DATA_PLANE_RPCS = frozenset(
+    {
+        "store",
+        "retrieve",
+        "store_q",
+        "sdk_store",
+        "sdk_retrieve",
+        "prepare_store",
+        "commit_store",
+        "prepare_retrieve",
+        "commit_retrieve",
+        "cb_retrieve_pre_computed",
+    }
+)
+
+
+def _resolve_call_options(
+    rpc_name: str, rpc_ctx: RpcContext | None
+) -> tuple[bool, float]:
+    """Resolve ``(wait_for_ready, timeout_s)`` for one unary gRPC call."""
+    if rpc_ctx is not None and rpc_ctx.wait_for_ready is not None:
+        wait_for_ready = rpc_ctx.wait_for_ready
+    else:
+        wait_for_ready = rpc_name in _WAIT_FOR_READY_RPCS
+
+    if rpc_ctx is not None and rpc_ctx.timeout_s is not None:
+        timeout = rpc_ctx.timeout_s
+    elif rpc_name in _DATA_PLANE_RPCS:
+        timeout = _DATA_PLANE_TIMEOUT_S
+    elif rpc_name in _WAIT_FOR_READY_RPCS:
+        timeout = _WAIT_FOR_READY_TIMEOUT_S
+    else:
+        timeout = _DEFAULT_RPC_TIMEOUT_S
+    return wait_for_ready, timeout
+
+
+def _client_request_error(
+    rpc_name: str, exc: grpc.RpcError
+) -> LMCacheTimeoutError | MPServerUnavailableError | MPRequestError:
+    """Convert a gRPC client failure into the LMCache request error contract."""
+    call = cast(grpc.Call, exc)
+    if call.code() is grpc.StatusCode.DEADLINE_EXCEEDED:
+        details = call.details() or "Deadline Exceeded"
+        return LMCacheTimeoutError(f"LMCache gRPC {rpc_name} timed out: {details}")
+    return request_error(exc)
 
 
 @dataclass(frozen=True)
 class _ClientRpc:
     stub_method: Any
     codec: GrpcMethodCodec
+    name: str = ""
 
 
 ClientRpcCallable = Callable[..., MessagingFuture[Any] | MessagingStream[Any]]
@@ -72,6 +142,7 @@ class GrpcMultiprocessClient(RequestClient):
             self._rpc_methods[name] = _ClientRpc(
                 stub_method=getattr(stub, method.name),
                 codec=codec_registry.by_full_name[method.full_name],
+                name=name,
             )
         self._metadata = ((CLIENT_ID_METADATA_KEY, uuid.uuid4().bytes),)
 
@@ -119,10 +190,13 @@ class GrpcMultiprocessClient(RequestClient):
         kwargs: dict[str, Any],
     ) -> MessagingFuture[Any] | MessagingStream[Any]:
         request = rpc.codec.request_encoder(args, kwargs)
+        rpc_ctx = get_rpc_context()
+        extra_metadata = build_rpc_metadata(rpc_ctx)
+        call_metadata = (
+            self._metadata + extra_metadata if extra_metadata else self._metadata
+        )
         if isinstance(rpc.stub_method, grpc.UnaryStreamMultiCallable):
-            call = rpc.stub_method(
-                request, metadata=self._metadata, wait_for_ready=True
-            )
+            call = rpc.stub_method(request, metadata=call_metadata, wait_for_ready=True)
 
             def read(closed: threading.Event) -> Any:
                 try:
@@ -132,17 +206,35 @@ class GrpcMultiprocessClient(RequestClient):
 
             return MessagingStream(read, call.cancel)
         future: MessagingFuture[Any] = MessagingFuture()
+        wait_for_ready, timeout = _resolve_call_options(rpc.name, rpc_ctx)
         call = rpc.stub_method.future(
             request,
-            metadata=self._metadata,
-            wait_for_ready=True,
+            metadata=call_metadata,
+            wait_for_ready=wait_for_ready,
+            timeout=timeout,
         )
+        future.set_cancel_callback(call.cancel)
 
         def on_done(grpc_future: grpc.Future[Any]) -> None:
+            if grpc_future.cancelled():
+                future.set_exception(
+                    MPServerUnavailableError("CANCELLED", "gRPC request cancelled")
+                )
+                return
             try:
                 result = rpc.codec.response_decoder(grpc_future.result())
+            except grpc.FutureCancelledError as exc:
+                cancel_err = MPServerUnavailableError(
+                    "CANCELLED", "gRPC request cancelled"
+                )
+                cancel_err.__cause__ = exc
+                future.set_exception(cancel_err)
+            except grpc.FutureTimeoutError as exc:
+                timeout_err = LMCacheTimeoutError(f"LMCache gRPC {rpc.name} timed out")
+                timeout_err.__cause__ = exc
+                future.set_exception(timeout_err)
             except grpc.RpcError as exc:
-                error = request_error(exc)
+                error = _client_request_error(rpc.name, exc)
                 error.__cause__ = exc
                 future.set_exception(error)
             except BaseException as exc:

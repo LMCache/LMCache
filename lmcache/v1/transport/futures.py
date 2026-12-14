@@ -66,6 +66,42 @@ class MessagingFuture(Generic[T]):
         self._retained_references: list[object] = []
         self._callback_lock = threading.Lock()
         self._callbacks: list[Callable[["MessagingFuture[T]"], None]] = []
+        self._cancel_fn: Callable[[], Any] | None = None
+        self._cancelled = False
+
+    def set_cancel_callback(self, cancel_fn: Callable[[], Any]) -> None:
+        """Bind a best-effort cancellation hook for the underlying transport call."""
+        with self._callback_lock:
+            self._cancel_fn = cancel_fn
+
+    def cancel(self) -> bool:
+        """Request best-effort cancellation of the underlying transport call.
+
+        Returns:
+            ``True`` if cancellation was accepted by the underlying transport,
+            ``False`` if the future is already done, has no cancel hook, or
+            cancellation was not accepted.
+        """
+        with self._callback_lock:
+            if self.is_done_.is_set():
+                return False
+            cancel_fn = self._cancel_fn
+        if cancel_fn is None:
+            return False
+        try:
+            cancelled = bool(cancel_fn())
+        except Exception:
+            logger.debug("MessagingFuture cancel callback failed", exc_info=True)
+            return False
+        if cancelled:
+            with self._callback_lock:
+                self._cancelled = True
+        return cancelled
+
+    def cancelled(self) -> bool:
+        """Return whether :meth:`cancel` cancelled this future."""
+        with self._callback_lock:
+            return self._cancelled
 
     def add_done_callback(self, fn: Callable[["MessagingFuture[T]"], None]) -> None:
         """Run ``fn(self)`` once the future completes.
@@ -429,6 +465,14 @@ class DeviceMessagingFuture(MessagingFuture[T]):
             return self._event_backend.query_event(self.event_)
 
         return False
+
+    def cancel(self) -> bool:
+        """Cancel the underlying raw transport future."""
+        return self.raw_future_.cancel()
+
+    def cancelled(self) -> bool:
+        """Return whether the underlying raw transport future was cancelled."""
+        return self.raw_future_.cancelled()
 
     def set_result(self, result: T) -> None:
         raise NotImplementedError(

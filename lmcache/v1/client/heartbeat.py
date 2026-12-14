@@ -13,6 +13,7 @@ from lmcache.v1.common.periodic_thread import (
     ThreadRunSummary,
 )
 from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.rpc_context import rpc_context
 
 logger = init_logger(__name__)
 
@@ -34,7 +35,8 @@ def send_ping(
         ``True`` when the server responds healthy, otherwise ``False``.
     """
     try:
-        return req_client.ping(instance_id).result(timeout=timeout)
+        with rpc_context(timeout_s=timeout, wait_for_ready=False):
+            return req_client.ping(instance_id).result(timeout=timeout)
     except TimeoutError:
         return False
     except Exception:
