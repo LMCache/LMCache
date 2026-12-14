@@ -43,11 +43,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import (
-    L1ManagerInterface,
-    L1ManagerListener,
-    L1PrefetchProbe,
-)
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -1372,19 +1368,6 @@ class PrefetchController(StorageControllerInterface):
                 if not _tags_allowed(
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
-                    continue
-                if isinstance(l1_manager, L1PrefetchProbe):
-                    found = Bitmap2D.zeros(num_rows, num_cols)
-                    request.key_states.l1_locked_keys[l1_idx] = found
-                    for row, bitmap in zip(request.key_groups, found, strict=True):
-                        hits = l1_manager.reserve_prefetch_hits(
-                            row.keys, row.num_kv_readers
-                        )
-                        if len(hits) == num_cols:
-                            bitmap.set_range(0, num_cols)
-                        else:
-                            bitmap.batched_set(hits)
-                    request.found_cells += found
                     continue
                 result = {
                     key: reserved
