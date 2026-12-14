@@ -2808,9 +2808,9 @@ def _p2p_peers(
 
 class TestP2PPeerFailures:
     def test_first_handshake_failure_releases_peer_locks_and_staging_memory(
-        self, l1_manager
+        self, l1_manager: DramL1Manager
     ) -> None:
-        """A first-use handshake aborts the request without retrying the load."""
+        """A failed handshake misses every key on this peer without a retry."""
         keys = [make_object_key(i) for i in range(4)]
         context = MagicMock()
         context.get_transfer_channel_client.side_effect = TimeoutError("no handshake")
