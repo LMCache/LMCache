@@ -10,6 +10,7 @@ are stubbed.
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
 import gc
@@ -547,6 +548,62 @@ def test_management_report_status_summarizes_liveness() -> None:
         mgmt.close()
 
     assert "worker_liveness" not in ManagementModule(MagicMock()).report_status()
+
+
+def test_management_reports_registered_device_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = MagicMock(spec=LMCacheDrivenTransferModule)
+    owner.context_entries_snapshot.return_value = {
+        worker: MagicMock(cache_context=MagicMock(device=torch.device("cuda", index)))
+        for worker, index in enumerate((2, 2, 0))
+    }
+    management = ManagementModule(
+        MagicMock(), registration_targets={"register_kv_cache": owner}
+    )
+
+    def probe(device: torch.device) -> bool:
+        if device.index == 0:
+            raise RuntimeError("device unavailable")
+        return True
+
+    spec = MagicMock()
+    spec.shares_host_dram.side_effect = probe
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.modules.management.get_device_spec", lambda _: spec
+    )
+    assert management.report_status()["device_shares_host_dram"] == {
+        "cuda:2": True,
+        "cuda:0": None,
+    }
+    assert spec.shares_host_dram.call_count == 2
+    owner.context_entries_snapshot.return_value = {}
+    assert management.report_status()["device_shares_host_dram"] == {}
+    assert (
+        "device_shares_host_dram" not in ManagementModule(MagicMock()).report_status()
+    )
+
+
+def test_management_samples_node_memory_on_each_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.modules.management.open",
+        lambda *args, **kwargs: meminfo.open(),
+        raising=False,
+    )
+    management = ManagementModule(MagicMock())
+    assert "daemon_mem_available" not in management.report_status()
+    for kib in (3, 0):
+        meminfo.write_text(f"MemAvailable: {kib} kB\n")
+        assert management.report_status()["daemon_mem_available"] == {
+            "bytes": kib * 1024,
+            "source": "/proc/meminfo MemAvailable",
+        }
+    for text in ("Cached: 10 kB", "MemAvailable: oops kB"):
+        meminfo.write_text(text)
+        assert "daemon_mem_available" not in management.report_status()
 
 
 def test_blend_drop_instance_state_drops_rope_state() -> None:

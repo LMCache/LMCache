@@ -106,6 +106,16 @@ programmatic access:
 }
 ```
 
+The optional `shared_dram_budget` section requires all active registrations to
+confirm a shared host DRAM pool on the same indexed CUDA device and at least
+one local DRAM L1. When all L1s are local DRAM, reuse the daemon's configured
+DRAM size and the overview's capacity and usage. Otherwise read the local
+manager's counters directly, summing only if several managers contribute.
+The daemon supplies the node memory estimate and its source. Terminal and JSON
+report sizes in GB (bytes / 1024³), rounded to two decimal places. Local
+allocator capacity and usage appear in this section only when other tiers are
+present. The daemon's `/status` endpoint provides the original byte counts.
+
 Per-model sections are generated for each unique `(model_name, world_size)` pair
 registered with the engine. The model section carries the context-wide fields —
 `num_layers`, `num_blocks`, and `cache_size_per_token` — and is followed by one
