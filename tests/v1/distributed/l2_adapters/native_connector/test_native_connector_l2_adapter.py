@@ -15,6 +15,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 # Third Party
 import pytest
@@ -1606,6 +1607,52 @@ class TestUsageTracking:
 
         assert adp.get_usage().usage_fraction == pytest.approx(0.0)
         assert adp.get_usage().total_bytes_used == 0
+
+    def test_delete_that_outlives_the_wait_is_still_accounted(self):
+        """A delete still running when ``delete()`` stops waiting releases its
+        keys' usage when the backend completes it."""
+
+        class SlowDeleteConnector(MockNativeConnector):
+            """Holds delete completions back, like a backend still unlinking."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.held: list[tuple[int, bool, str, list[bool] | None]] = []
+
+            def submit_batch_delete(self, keys: list[str]) -> int:
+                with self._lock:
+                    fid = self._next_id
+                    self._next_id += 1
+                results = [self._store.pop(key, None) is not None for key in keys]
+                self.held.append((fid, True, "", results))
+                return fid
+
+            def finish_deletes(self) -> None:
+                for completion in self.held:
+                    self._push_completion(*completion)
+                self.held.clear()
+
+        client = SlowDeleteConnector()
+        adp = NativeConnectorL2Adapter(
+            client, _MEMORY_TAGS, max_capacity_gb=2000 / (1024**3)
+        )
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            key = create_object_key(1)
+            adp.submit_store_task([key], [create_memory_obj(size=100)])
+            assert wait_for_event_fd(adp.get_store_event_fd())
+            assert adp.get_usage().total_bytes_used == 400
+
+            adp.delete([key])  # stops waiting; the backend is still deleting
+            assert adp.get_usage().total_bytes_used == 400
+
+            client.finish_deletes()
+            deadline = time.monotonic() + 5.0
+            while adp.get_usage().total_bytes_used and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert adp.get_usage().total_bytes_used == 0
+        finally:
+            adp.close()
 
     def test_get_usage_store_delete_cycle(self, adapter_with_capacity):
         adp = adapter_with_capacity
