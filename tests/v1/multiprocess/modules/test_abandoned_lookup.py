@@ -42,14 +42,11 @@ def _module_with_unconsumed_lookup(
     token_hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = MagicMock()
     ctx.event_bus.has_subscribers.return_value = False
-    registry = ctx.layout_desc_registry
-    registry.get_chunk_size.return_value = CHUNK_SIZE
-    registry.get_token_hasher.return_value = token_hasher
-    registry.find_attn_desc.return_value = MagicMock(
-        num_chunks_in_sw=[-1], num_object_groups=1
-    )
-    registry.find_shard_replication_desc.return_value = DEFAULT_SHARD_REPLICATION_DESC
-    registry.find_group_layout_descs.return_value = {0: MagicMock()}
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.token_hasher = token_hasher
+    registration.attn_desc = MagicMock(num_chunks_in_sw=[-1], num_object_groups=1)
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {0: MagicMock()}
     ctx.session_manager = SessionManager(
         token_hasher, ttl=session_ttl, cleanup_interval=None
     )

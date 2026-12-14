@@ -44,6 +44,8 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
+    L2DeviceOwner,
+    L2ReconfigurableAdapter,
     L2ReconfigureError,
     L2ReconfigureStatus,
 )
@@ -338,7 +340,7 @@ class DaxL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-class DaxL2Adapter(L2AdapterInterface):
+class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
     """MP L2 adapter that stores fixed-size objects in DAX mmap arenas."""
 
     def __init__(self, config: DaxL2AdapterConfig) -> None:
