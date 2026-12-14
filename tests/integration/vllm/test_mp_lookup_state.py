@@ -280,25 +280,26 @@ def test_failed_lookup_still_queries_status() -> None:
     assert state.get_result() == 0
 
 
-def test_failed_status_is_requeried_with_its_own_deadline(clock: list[float]) -> None:
+def test_failed_status_retries_once_then_fails_fast(clock: list[float]) -> None:
     state, (client,) = make_state(timeout=5)
     state.submit()
     client.lookups[0].set_result(None)
-    for _ in range(3):
-        clock[0] += 4
-        assert state.on_scheduler_check() == []
-        client.queries[-1].set_exception(RuntimeError("status failed"))
-    assert len(client.queries) == 4
+
+    # First transient non-fatal error within the overall deadline re-queries.
+    clock[0] += 2
+    assert state.on_scheduler_check() == []
+    client.queries[-1].set_exception(RuntimeError("status failed"))
+    assert len(client.queries) == 2
     assert state.get_result() is None
 
-    clock[0] += 4.9
-    assert state.on_scheduler_check() == []
-    clock[0] += 0.2
-    assert state.on_scheduler_check() == ["s0"]
+    # Second consecutive RPC error fails fast without waiting for timeout.
+    client.queries[-1].set_exception(RuntimeError("status failed again"))
     assert state.get_result() == 0
+    assert state.on_scheduler_check() == ["s0"]
+    assert state.on_scheduler_check() == []
 
 
-def test_waiting_for_a_check_does_not_count_against_the_deadline(
+def test_overall_deadline_bounds_deferred_requery(
     clock: list[float],
 ) -> None:
     state, (client,) = make_state(timeout=5)
@@ -306,15 +307,17 @@ def test_waiting_for_a_check_does_not_count_against_the_deadline(
     client.lookups[0].set_result(None)
     client.queries[0].set_result(None)
 
-    clock[0] += 60
+    # Waiting within the overall deadline re-queries cleanly.
+    clock[0] += 3
     assert state.on_scheduler_check() == []
     assert len(client.queries) == 2
     assert state.get_result() is None
 
-    clock[0] += 4.9
-    assert state.on_scheduler_check() == []
-    clock[0] += 0.2
+    # Passing the original overall deadline expires the lookup without reset.
+    clock[0] += 2.1
     assert state.on_scheduler_check() == ["s0"]
+    assert state.get_result() == 0
+    assert state.on_scheduler_check() == []
 
 
 @pytest.mark.parametrize("acked", [False, True])

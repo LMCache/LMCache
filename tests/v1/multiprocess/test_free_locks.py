@@ -148,7 +148,7 @@ def _make_free_locks_ctx(
     ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
         shard_replication_desc
     )
-    session = ctx.session_manager.get_or_create.return_value
+    session = ctx.session_manager.get.return_value
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
@@ -334,7 +334,7 @@ def test_server_free_lookup_locks_without_result_releases_nothing():
 def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
-    session = ctx.session_manager.get_or_create.return_value
+    session = ctx.session_manager.get.return_value
     session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
         setattr(session, "prefetch_hit_chunks", hit),
         setattr(session, "prefetch_locked_gids", gids),
@@ -401,9 +401,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
 
     ctx.storage_manager.finish_read_prefetched.assert_not_called()
     assert "req-sw" in module._prefetch_jobs
-    (
-        ctx.session_manager.get_or_create.return_value.record_prefetch_result
-    ).assert_not_called()
+    (ctx.session_manager.get.return_value.record_prefetch_result).assert_not_called()
 
 
 def test_server_free_lookup_locks_no_matching_chunks():

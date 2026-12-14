@@ -120,9 +120,32 @@ def test_ended_request_releases_nothing_the_storage_manager_keeps() -> None:
     assert module.report_status()["active_prefetch_jobs"] == 0
 
 
-def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
-    """Once the engine has the result, the retrieve or FREE_LOOKUP_LOCKS owns
-    the release; releasing again would strip another reader's lock."""
+def test_ended_request_with_a_claimed_consumed_lookup_releases_nothing() -> None:
+    """Once RETRIEVE has claimed the consumed lookup locks, end_session must
+    not release them again (which would strip another reader's lock)."""
+    module, ctx = _module_with_unconsumed_lookup()
+    ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
+        hit_cells=[Bitmap(NUM_CHUNKS, 2)],
+        l1_hit_cells=[Bitmap(NUM_CHUNKS, 2)],
+        l2_hit_cells=[Bitmap(NUM_CHUNKS)],
+        l1_owners=OWNERS,
+    )
+    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    session = ctx.session_manager.get(REQUEST_ID)
+    assert session is not None
+    assert session.claim_retrieve_locks(0)
+
+    module.end_session(REQUEST_ID)
+
+    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
+    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+
+
+def test_ended_request_with_unclaimed_consumed_lookup_releases_locks() -> None:
+    """When query_prefetch_status already consumed the prefetch job but neither
+    RETRIEVE nor FREE_LOOKUP_LOCKS claimed/freed its locks (e.g. abort after
+    async status poll or EndSession overtaking FreeLookupLocks), end_session
+    releases the remaining locks once."""
     module, ctx = _module_with_unconsumed_lookup()
     ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
         hit_cells=[Bitmap(NUM_CHUNKS, 2)],
@@ -135,4 +158,6 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
     module.end_session(REQUEST_ID)
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        list(OWNERS), read_locks=1, l1_owners=OWNERS
+    )

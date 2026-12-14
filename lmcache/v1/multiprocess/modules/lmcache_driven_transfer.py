@@ -26,7 +26,11 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.distributed.storage_manager import (
+    L1WriteCompletion,
+    StorageManager,
+    l1_owners_of,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -223,6 +227,7 @@ class _RetrieveCompletion:
     end_event: Event
     tokens_if_succeeded: int
     started_at: float
+    storage_manager: StorageManager | None = None
     response: Deferred[tuple[bytes, bool]] = field(default_factory=Deferred, init=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
@@ -267,11 +272,29 @@ class _RetrieveCompletion:
                         logger.exception("Cannot record the completion event")
                         failure = error
                     if self.read_completion is not None:
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream,
-                            "finish_read_by_owner",
-                            self.read_completion,
-                        )
+                        try:
+                            submit_callback_to_stream(
+                                cache_context.cupy_stream,
+                                "finish_read_by_owner",
+                                self.read_completion,
+                            )
+                        except Exception as error:
+                            logger.exception(
+                                "Stream callback submission failed for RETRIEVE; "
+                                "falling back to CPU read-lock release"
+                            )
+                            if failure is None:
+                                failure = error
+                            if self.storage_manager is not None:
+                                try:
+                                    self.storage_manager.finish_read_by_owner(
+                                        self.read_completion
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        "CPU read-lock fallback release failed "
+                                        "in _RetrieveCompletion"
+                                    )
                     if succeeded and failure is None:
                         num_tokens = self.tokens_if_succeeded
                     self.end_event.metadata["num_tokens"] = num_tokens
@@ -1142,11 +1165,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             event_backend.wait_event(producer_event, cache_context.stream)
             import_token = cache_context.hold_imported_event(producer_event)
-            submit_callback_to_stream(
-                cache_context.cupy_stream,
-                "release_imported_event",
-                (instance_id, import_token),
-            )
+            try:
+                submit_callback_to_stream(
+                    cache_context.cupy_stream,
+                    "release_imported_event",
+                    (instance_id, import_token),
+                )
+            except BaseException:
+                cache_context.release_imported_event(import_token)
+                raise
 
             # CPU-synchronous sentinel: a GPU store is about to be enqueued.
             # Must be published via publish() (not publish_on_stream) so the
@@ -1383,6 +1410,67 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             object_group_transfer=transfer_kv_per_object_group,
         )
 
+    def _release_unregistered_retrieve_locks(self, key: IPCCacheServerKey) -> None:
+        """Best-effort one-shot release of lookup read locks on rejected RETRIEVE.
+
+        Uses ``session_manager.get()`` (never ``get_or_create()``) so a stale
+        RETRIEVE arriving after ``END_SESSION`` cannot recreate a zombie session,
+        and scopes the release to this worker's KV rank(s) via
+        ``claim_retrieve_locks(worker_id)``.
+        """
+        try:
+            session = self._ctx.session_manager.get(key.request_id)
+            if session is None:
+                return
+            hit_chunks = session.prefetch_hit_chunks
+            if not isinstance(hit_chunks, int) or hit_chunks < 0:
+                return
+            created_at = session.created_at
+            if created_at > 0.0 and (time.time() - created_at) >= 290.0:
+                return
+            worker_id = getattr(key, "worker_id", None)
+            if not session.claim_retrieve_locks(worker_id or 0):
+                return
+            owners = session.get_prefetch_owners()
+            if not owners:
+                return
+            world_size = getattr(key, "world_size", 1)
+            if worker_id is not None and world_size > 1:
+                shard_desc = self._ctx.layout_desc_registry.find_shard_replication_desc(
+                    key.model_name, world_size
+                )
+                target_ranks: dict[int, int] = {}
+                filtered_owners: dict[ObjectKey, int] = {}
+                for obj_key, owner in owners.items():
+                    gid = obj_key.object_group_id
+                    target_rank = target_ranks.get(gid)
+                    if target_rank is None:
+                        tp_replicas = shard_desc.tp_replicas(gid)
+                        dcp_shards = shard_desc.dcp_shards(gid)
+                        target_worker = (
+                            worker_id - worker_id % tp_replicas + worker_id % dcp_shards
+                        )
+                        target_rank = ObjectKey.ComputeKVRank(
+                            world_size=world_size,
+                            global_rank=target_worker,
+                            local_world_size=world_size,
+                            local_rank=target_worker,
+                        )
+                        target_ranks[gid] = target_rank
+                    if obj_key.kv_rank == target_rank:
+                        filtered_owners[obj_key] = owner
+                owners = filtered_owners
+            if owners:
+                self._ctx.storage_manager.finish_read_prefetched(
+                    list(owners), l1_owners=owners
+                )
+        except Exception:
+            logger.debug(
+                "Best-effort read-lock release failed for rejected RETRIEVE %s",
+                key.request_id,
+                exc_info=True,
+            )
+
     @request_handler(
         HandlerType.BLOCKING,
         requires_client_affinity=True,
@@ -1435,12 +1523,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         entry = self.get_and_touch_context_entry(instance_id)
         if entry is None:
             # See store(): there is no completion event because no device work
-            # was submitted. The False result lets the caller recover or
-            # recompute without importing its own producer event.
+            # was submitted. Release any still-valid session lookup read locks
+            # (one-shot) so unregistered/reaped workers do not leak locks for
+            # read_ttl_seconds.
             logger.warning(
                 "Rejecting RETRIEVE for unregistered GPU instance ID %d",
                 instance_id,
             )
+            self._release_unregistered_retrieve_locks(key)
             return Deferred.completed((b"", False))
         cache_context = entry.cache_context
         model_name = entry.model_name
@@ -1448,29 +1538,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_backend = entry.event_backend
         if event_backend is None:
             raise RuntimeError("Registered cache context has no event backend")
-
-        num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
-        obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
-        )
-        unfull_obj_keys = (
-            self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
-            )
-            if key.has_unfull_chunk(chunk_size)
-            else []
-        )
-        num_chunks = len(obj_keys_per_obj_group[0])
-
-        blocks_per_chunk = [
-            cache_context.calculate_num_blocks(chunk_size, group_idx)
-            for group_idx in range(
-                cache_context.kv_layer_groups_manager.num_kernel_groups
-            )
-        ]
-        gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
-            gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
-        )
 
         with ExitStack() as scope:
             if not scope.enter_context(entry.running_retrieve()):
@@ -1480,75 +1547,31 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "Rejecting RETRIEVE for unregistered GPU instance ID %d",
                     instance_id,
                 )
+                self._release_unregistered_retrieve_locks(key)
                 return Deferred.completed((b"", False))
-            # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
-            # Must be published via publish() (not publish_on_stream) so the
-            # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
-            self._ctx.event_bus.publish(
-                Event(
-                    event_type=EventType.MP_RETRIEVE_SUBMITTED,
-                    session_id=key.request_id,
-                    metadata={"device": str(cache_context.device)},
-                )
-            )
 
-            transfer_key = next_transfer_key(key.request_id)
-            self._ctx.event_bus.publish_on_stream(
-                cache_context.cupy_stream,
-                Event(
-                    event_type=EventType.MP_RETRIEVE_START,
-                    session_id=key.request_id,
-                    metadata={
-                        "device": str(cache_context.device),
-                        "engine_id": instance_id,
-                        "model_name": model_name,
-                        "transfer_key": transfer_key,
-                    },
-                ),
+            num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
+            obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
+                key, list(range(num_object_groups)), entry.token_hasher
             )
-            scope.enter_context(torch_dev.device(cache_context.device))
-            scope.enter_context(torch_dev.stream(cache_context.stream))
-            dma_contexts = scope.enter_context(retrieve_dma_contexts())
-            event = event_backend.create_event(cache_context.device)
+            unfull_obj_keys = (
+                self._ctx.resolve_unfull_chunk_obj_keys(
+                    key, list(range(num_object_groups)), entry.token_hasher
+                )
+                if key.has_unfull_chunk(chunk_size)
+                else []
+            )
+            num_chunks = len(obj_keys_per_obj_group[0])
 
-            # Fail closed: a short block-id list would drive the transfer
-            # kernel to write out-of-bounds GPU memory. Checked on the raw
-            # block ids, before cutting drops the per-chunk blocks that
-            # sliding-window groups do not need.
-            if any(
-                len(group_block_ids) < num_chunks * bpc
-                for group_block_ids, bpc in zip(
-                    gpu_block_ids, blocks_per_chunk, strict=True
-                )
-            ):
-                logger.error(
-                    "RETRIEVE block ID underflow for request_id=%s: each group "
-                    "needs num_chunks * blocks_per_chunk block IDs for %d "
-                    "chunks (per-group blocks_per_chunk=%s); skipping the "
-                    "retrieve.",
-                    key.request_id,
-                    num_chunks,
-                    blocks_per_chunk,
-                )
-                event_backend.record_event(event, cache_context.stream)
-                return Deferred.completed(
-                    (event_backend.export_event(event, cache_context.device), False)
-                )
-
-            # Cut and stage all block_ids to GPU once before the transfer
-            block_ids_per_group_gpu = downsample_and_stage_block_ids(
-                cache_context, gpu_block_ids
-            )
-            producer_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
-            )
-            event_backend.wait_event(producer_event, cache_context.stream)
-            import_token = cache_context.hold_imported_event(producer_event)
-            submit_callback_to_stream(
-                cache_context.cupy_stream,
-                "release_imported_event",
-                (instance_id, import_token),
-            )
+            # Claim lookup read-lock ownership and capture read_completion
+            # BEFORE any fallible step (block-ID validation, staging,
+            # import_event, callback submission) so early errors always release
+            # read locks instead of leaking them for read_ttl_seconds.
+            session = self._ctx.session_manager.get(key.request_id)
+            if session is not None:
+                claim = getattr(session, "claim_retrieve_locks", None)
+                if callable(claim):
+                    claim(getattr(key, "worker_id", None) or 0)
 
             # Per object group, the prefetch only locked the in-window suffix
             # (the last ``num_chunks_in_sw`` chunks; the whole prefix for full
@@ -1575,8 +1598,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 for g, skip in enumerate(group_skips)
                 if g not in skipped_groups
             )
-
-            prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
             retained_keys = [
                 obj_key
@@ -1586,104 +1607,241 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ] + unfull_retained_keys
             # Capture every retained lock before enqueuing GPU work, including
             # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
+            read_completion = (
+                self._ctx.storage_manager.prepare_read_completion(
+                    retained_keys, read_owners
+                )
+                if retained_keys
+                else None
             )
-            total_bytes = 0
-            retrieve_succeeded = True
-            try:
-                for obj_group_id in range(num_object_groups):
-                    if obj_group_id in skipped_groups:
-                        continue
-                    skip = group_skips[obj_group_id]
-                    in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    # Only an unfull chunk: no full chunk to read.
-                    if unfull_obj_keys and (not in_window_keys):
-                        continue
-                    found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
-                    )
-                    if not window_objs or found_keys != in_window_keys:
-                        logger.error("Some keys not found during retrieve!")
-                        retrieve_succeeded = False
-                        break
+            read_completion_handed_off = False
+            retrieve_submitted_published = False
+            retrieve_end_published = False
+            transfer_key = next_transfer_key(key.request_id)
 
-                    total_bytes += sum(mo.get_size() for mo in window_objs)
-                    # None-pad the skipped prefix so block-id slicing is unchanged.
-                    memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
-                    cache_context.transfer_object_group(
-                        block_ids_per_group_gpu,
-                        memory_objs,
-                        object_group_id=obj_group_id,
-                        batch_size=cache_context.max_batch_size,
-                        skip_first_n_tokens=skip_first_n_tokens,
-                        direction=lmcache_native.TransferDirection.H2D,
-                        transfer_key=transfer_key,
-                        block_ids_host=gpu_block_ids,
+            try:
+                blocks_per_chunk = [
+                    cache_context.calculate_num_blocks(chunk_size, group_idx)
+                    for group_idx in range(
+                        cache_context.kv_layer_groups_manager.num_kernel_groups
                     )
-                    prefetched_keys.extend(in_window_keys)
-                if retrieve_succeeded and unfull_retained_keys:
-                    total_bytes += self._retrieve_unfull_chunk_objects(
-                        cache_context,
-                        key,
-                        unfull_retained_keys,
-                        [
-                            group
-                            for group in range(num_object_groups)
-                            if group not in skipped_groups
-                        ],
-                        unfull_block_ids,
-                        max(0, skip_first_n_tokens - num_chunks * chunk_size),
-                        chunk_size,
+                ]
+                gpu_block_ids, unfull_block_ids = split_unfull_chunk_block_ids(
+                    gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
+                )
+
+                # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
+                # Must be published via publish() (not publish_on_stream) so the
+                # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
+                self._ctx.event_bus.publish(
+                    Event(
+                        event_type=EventType.MP_RETRIEVE_SUBMITTED,
+                        session_id=key.request_id,
+                        metadata={"device": str(cache_context.device)},
                     )
-                    prefetched_keys.extend(unfull_retained_keys)
-            except UnconfirmedDMAError:
-                # The copy may still run: keep the read locks, and raise so
-                # the engine gets an error, not the completion event.
-                retained_keys = []
-                retrieve_succeeded = False
-                raise
-            except Exception:
-                logger.exception("Cannot retrieve keys due to exception")
-                retrieve_succeeded = False
-            finally:
-                completion = _RetrieveCompletion(
-                    cache_context=cache_context,
-                    event_backend=event_backend,
-                    event=event,
-                    read_completion=read_completion if retained_keys else None,
-                    event_bus=self._ctx.event_bus,
-                    end_event=Event(
-                        event_type=EventType.MP_RETRIEVE_END,
+                )
+                retrieve_submitted_published = True
+
+                self._ctx.event_bus.publish_on_stream(
+                    cache_context.cupy_stream,
+                    Event(
+                        event_type=EventType.MP_RETRIEVE_START,
                         session_id=key.request_id,
                         metadata={
-                            "retrieved_count": len(prefetched_keys),
                             "device": str(cache_context.device),
                             "engine_id": instance_id,
                             "model_name": model_name,
-                            "cache_salt": key.cache_salt,
-                            "total_bytes": total_bytes,
                             "transfer_key": transfer_key,
                         },
                     ),
-                    tokens_if_succeeded=(
-                        num_chunks * chunk_size
-                        + (key.end % chunk_size if unfull_obj_keys else 0)
-                        if len(prefetched_keys) == expected_retained
-                        else 0
-                    ),
-                    started_at=st,
                 )
-                entry.add_pending_retrieve(completion)
-                # finish runs once, when the last context reports: now, or
-                # after this handler returned.
+                scope.enter_context(torch_dev.device(cache_context.device))
+                scope.enter_context(torch_dev.stream(cache_context.stream))
+                dma_contexts = scope.enter_context(retrieve_dma_contexts())
+                event = event_backend.create_event(cache_context.device)
+
+                # Fail closed: a short block-id list would drive the transfer
+                # kernel to write out-of-bounds GPU memory. Checked on the raw
+                # block ids, before cutting drops the per-chunk blocks that
+                # sliding-window groups do not need.
+                if any(
+                    len(group_block_ids) < num_chunks * bpc
+                    for group_block_ids, bpc in zip(
+                        gpu_block_ids, blocks_per_chunk, strict=True
+                    )
+                ):
+                    logger.error(
+                        "RETRIEVE block ID underflow for request_id=%s: each group "
+                        "needs num_chunks * blocks_per_chunk block IDs for %d "
+                        "chunks (per-group blocks_per_chunk=%s); skipping the "
+                        "retrieve.",
+                        key.request_id,
+                        num_chunks,
+                        blocks_per_chunk,
+                    )
+                    event_backend.record_event(event, cache_context.stream)
+                    return Deferred.completed(
+                        (event_backend.export_event(event, cache_context.device), False)
+                    )
+
+                # Cut and stage all block_ids to GPU once before the transfer
+                block_ids_per_group_gpu = downsample_and_stage_block_ids(
+                    cache_context, gpu_block_ids
+                )
+                producer_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(producer_event, cache_context.stream)
+                import_token = cache_context.hold_imported_event(producer_event)
                 try:
-                    dma_contexts.flush(retrieve_succeeded, completion.finish)
+                    submit_callback_to_stream(
+                        cache_context.cupy_stream,
+                        "release_imported_event",
+                        (instance_id, import_token),
+                    )
+                except BaseException:
+                    cache_context.release_imported_event(import_token)
+                    raise
+
+                prefetched_keys: list[ObjectKey] = []
+                total_bytes = 0
+                retrieve_succeeded = True
+                try:
+                    for obj_group_id in range(num_object_groups):
+                        if obj_group_id in skipped_groups:
+                            continue
+                        skip = group_skips[obj_group_id]
+                        in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
+                        # Only an unfull chunk: no full chunk to read.
+                        if unfull_obj_keys and (not in_window_keys):
+                            continue
+                        found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
+                            in_window_keys, l1_owners=read_owners
+                        )
+                        if not window_objs or found_keys != in_window_keys:
+                            logger.error("Some keys not found during retrieve!")
+                            retrieve_succeeded = False
+                            break
+
+                        total_bytes += sum(mo.get_size() for mo in window_objs)
+                        # None-pad the skipped prefix so block-id slicing is unchanged.
+                        memory_objs: list[MemoryObj | None] = [
+                            None
+                        ] * skip + window_objs
+                        cache_context.transfer_object_group(
+                            block_ids_per_group_gpu,
+                            memory_objs,
+                            object_group_id=obj_group_id,
+                            batch_size=cache_context.max_batch_size,
+                            skip_first_n_tokens=skip_first_n_tokens,
+                            direction=lmcache_native.TransferDirection.H2D,
+                            transfer_key=transfer_key,
+                            block_ids_host=gpu_block_ids,
+                        )
+                        prefetched_keys.extend(in_window_keys)
+                    if retrieve_succeeded and unfull_retained_keys:
+                        total_bytes += self._retrieve_unfull_chunk_objects(
+                            cache_context,
+                            key,
+                            unfull_retained_keys,
+                            [
+                                group
+                                for group in range(num_object_groups)
+                                if group not in skipped_groups
+                            ],
+                            unfull_block_ids,
+                            max(0, skip_first_n_tokens - num_chunks * chunk_size),
+                            chunk_size,
+                        )
+                        prefetched_keys.extend(unfull_retained_keys)
+                except UnconfirmedDMAError:
+                    # The copy may still run: keep the read locks, and raise so
+                    # the engine gets an error, not the completion event.
+                    retained_keys = []
+                    read_completion = None
+                    retrieve_succeeded = False
+                    raise
                 except Exception:
-                    # A context that raised will not report.
-                    logger.exception("Cannot flush the retrieve's DMA contexts")
-                    completion.finish(False)
-        return completion.response
+                    logger.exception("Cannot retrieve keys due to exception")
+                    retrieve_succeeded = False
+                finally:
+                    completion = _RetrieveCompletion(
+                        cache_context=cache_context,
+                        event_backend=event_backend,
+                        event=event,
+                        read_completion=read_completion if retained_keys else None,
+                        event_bus=self._ctx.event_bus,
+                        end_event=Event(
+                            event_type=EventType.MP_RETRIEVE_END,
+                            session_id=key.request_id,
+                            metadata={
+                                "retrieved_count": len(prefetched_keys),
+                                "device": str(cache_context.device),
+                                "engine_id": instance_id,
+                                "model_name": model_name,
+                                "cache_salt": key.cache_salt,
+                                "total_bytes": total_bytes,
+                                "transfer_key": transfer_key,
+                            },
+                        ),
+                        tokens_if_succeeded=(
+                            num_chunks * chunk_size
+                            + (key.end % chunk_size if unfull_obj_keys else 0)
+                            if len(prefetched_keys) == expected_retained
+                            else 0
+                        ),
+                        started_at=st,
+                        storage_manager=self._ctx.storage_manager,
+                    )
+                    read_completion_handed_off = True
+                    retrieve_end_published = True
+                    entry.add_pending_retrieve(completion)
+                    # finish runs once, when the last context reports: now, or
+                    # after this handler returned.
+                    try:
+                        dma_contexts.flush(retrieve_succeeded, completion.finish)
+                    except Exception:
+                        # A context that raised will not report.
+                        logger.exception("Cannot flush the retrieve's DMA contexts")
+                        completion.finish(False)
+                return completion.response
+            finally:
+                if (
+                    retained_keys
+                    and read_completion is not None
+                    and not read_completion_handed_off
+                ):
+                    try:
+                        self._ctx.storage_manager.finish_read_by_owner(read_completion)
+                    except Exception:
+                        logger.exception(
+                            "CPU read-lock fallback release failed for RETRIEVE %s",
+                            key.request_id,
+                        )
+                if retrieve_submitted_published and not retrieve_end_published:
+                    try:
+                        self._ctx.event_bus.publish(
+                            Event(
+                                event_type=EventType.MP_RETRIEVE_END,
+                                session_id=key.request_id,
+                                metadata={
+                                    "retrieved_count": 0,
+                                    "device": str(cache_context.device),
+                                    "engine_id": instance_id,
+                                    "model_name": model_name,
+                                    "cache_salt": getattr(key, "cache_salt", ""),
+                                    "total_bytes": 0,
+                                    "num_tokens": 0,
+                                    "transfer_key": transfer_key,
+                                },
+                            )
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Failed publishing fallback MP_RETRIEVE_END for %s",
+                            key.request_id,
+                            exc_info=True,
+                        )
 
     def _publish_token_bindings(
         self,

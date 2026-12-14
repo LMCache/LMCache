@@ -1995,18 +1995,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Clean up request tracker to prevent memory leak
         self._cleanup_request_tracker(request.request_id)
 
-        # Drop lookup state for a request aborted before its lookup was
-        # consumed (update_state_after_alloc never ran for it). Both the eager
-        # and the lazy path need this, so it runs before they diverge.
-        self.scheduler_adapter.cleanup_lookup_result(request.request_id)
-
         if self.lazy_offload:
             # Blocks return to the free queue (False) and remain observable;
             # the manager ends the LMCache session after all deferred stores
-            # have either completed or been dropped.
+            # have either completed or been dropped. Call end_session() BEFORE
+            # cleanup_lookup_result() so lookup.drain() runs for immediate ends.
             actions = self._lazy_offload_manager.on_request_finished(request.request_id)
             for request_id in actions.sessions_to_end:
                 self.scheduler_adapter.end_session(request_id)
+            self.scheduler_adapter.cleanup_lookup_result(request.request_id)
             return False, (return_params or None)
 
         # A request preempted after a boundary-state store may store nothing
@@ -2015,8 +2012,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # finished_sending, so it still delays.
         delay_free = delay_free or self._store_pins.has_pins(request.request_id)
 
-        # Notify LMCache to end the session for this request
+        # Notify LMCache to end the session BEFORE cleanup_lookup_result() so
+        # lookup.drain() actually waits for in-flight lookup/status RPCs before
+        # END_SESSION goes out.
         self.scheduler_adapter.end_session(request.request_id)
+        self.scheduler_adapter.cleanup_lookup_result(request.request_id)
         if delay_free:
             self._delay_free_req_ids.add(request.request_id)
         return delay_free, (return_params or None)
@@ -2345,19 +2345,40 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request"
     ) -> LMCacheMPRequestTracker:
         request_id = request.request_id
-        # Remove the old trackers that is created before the preemption
+        # Remove the old tracker created before a genuine preemption, while
+        # preserving BYPASS_LMCACHE and failed-retrieve READY trackers (where
+        # vLLM demotes WAITING_FOR_REMOTE_KVS -> PREEMPTED without incrementing
+        # num_preemptions).
         if (
             request.status == RequestStatus.PREEMPTED
             and request_id in self.request_trackers
         ):
             tracker = self.request_trackers[request_id]
+            has_preemption_counter = hasattr(request, "num_preemptions")
+            req_preemptions = int(getattr(request, "num_preemptions", 0) or 0)
+            last_preemptions = int(getattr(tracker, "last_preemption_count", 0) or 0)
+            is_failed_retrieve_demotion = (
+                tracker.state == LMCacheMPRequestState.BYPASS_LMCACHE
+                or (
+                    has_preemption_counter
+                    and tracker.state == LMCacheMPRequestState.READY
+                    and getattr(request, "num_computed_tokens", 0) == 0
+                    and getattr(tracker, "num_lmcache_hit_tokens", 0) > 0
+                    and req_preemptions <= last_preemptions
+                )
+            )
 
             # NOTE: since this function may be called multiple times
             # for a single request (because get_num_new_matched_tokens
             # may be called multiple times) for the same request, we
             # will only do the remove if the tracker is not in the "fresh"
-            # state, i.e., PREFETCHING
-            if tracker.state != LMCacheMPRequestState.PREFETCHING:
+            # state (PREFETCHING) and not a failed-retrieve demotion /
+            # BYPASS_LMCACHE state.
+            if (
+                not is_failed_retrieve_demotion
+                and tracker.state != LMCacheMPRequestState.PREFETCHING
+                and (not has_preemption_counter or req_preemptions > last_preemptions)
+            ):
                 self.request_trackers.pop(request_id)
                 if self.lazy_offload:
                     # The recreated tracker restarts at token zero, so its

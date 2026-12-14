@@ -961,6 +961,13 @@ class LMCacheMPSchedulerAdapter:
         """
         return self.blocks_in_chunk
 
+    def get_resolved_lookup_result(self, request_id: str) -> int | None:
+        """Return the resolved hit token count without sending RPCs."""
+        lookup = self._lookups.get(request_id)
+        if lookup is None:
+            return None
+        return lookup.get_result()
+
     def cleanup_lookup_result(self, request_id: str) -> None:
         """
         Clean up lookup state for a finished request to prevent memory leak.
@@ -1107,10 +1114,12 @@ class LMCacheMPSchedulerAdapter:
         Args:
             request_id: The ID of the finished request.
         """
+        lookup = self._lookups.pop(request_id, None)
         if not self.is_healthy:
+            if lookup is not None:
+                lookup.close()
             return
 
-        lookup = self._lookups.get(request_id)
         if lookup is not None:
             url = lookup.drain()
             if url is not None:
