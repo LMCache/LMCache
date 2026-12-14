@@ -56,11 +56,7 @@ class LayoutDescEntry:
     every group per rank."""
 
 
-def check_chunk_hash_key(
-    ctx: "MPCacheServerContext",
-    key: IPCCacheServerKey,
-    chunk_size: int | None = None,
-) -> None:
+def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
     """Reject a chunk-hash key the server cannot use.
 
     KV-event and coordinator reporting bind every stored chunk to its token
@@ -74,7 +70,6 @@ def check_chunk_hash_key(
     Args:
         ctx: The server context.
         key: Key of an incoming lookup, lock release or transfer.
-        chunk_size: Chunk size captured by the caller, when available.
 
     Raises:
         ValueError: If ``key`` carries ``chunk_hashes`` while token bindings
@@ -90,14 +85,11 @@ def check_chunk_hash_key(
             "without --coordinator-event-reporting or --trace-level events, "
             "or turn off client chunk hashes"
         )
-    if chunk_size is None:
-        registration = ctx.layout_desc_registry.get_registration(
-            key.model_name, key.world_size
+    registry = ctx.layout_desc_registry
+    if registry.find(key.model_name, key.world_size) is not None:
+        key.check_chunk_hash_count(
+            registry.get_chunk_size(key.model_name, key.world_size)
         )
-        if registration is None:
-            return
-        chunk_size = registration.chunk_size
-    key.check_chunk_hash_count(chunk_size)
 
 
 def finish_lookup_read(
@@ -688,7 +680,7 @@ class MPCacheServerContext:
                 ids or not one per complete chunk of ``[0, end)`` (see
                 :func:`check_chunk_hash_key`).
         """
-        check_chunk_hash_key(self, key, chunk_size=token_hasher.chunk_size)
+        check_chunk_hash_key(self, key)
         registration = self.layout_desc_registry.require_registration(
             key.model_name, key.world_size, engine_id
         )
