@@ -256,7 +256,7 @@ def test_hash_keys_with_wrong_hash_count_fail(registered: bool) -> None:
     """A key must carry one hash per complete chunk of [0, end)."""
     ctx = MagicMock()
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.session_manager.get.return_value.hasher.chunk_size = CHUNK
+    ctx.session_manager.get.return_value.lookup_layout.token_hasher.chunk_size = CHUNK
     ctx.layout_desc_registry.get_registration.return_value = (
         MagicMock(chunk_size=CHUNK) if registered else None
     )
