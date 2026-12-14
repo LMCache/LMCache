@@ -7,13 +7,14 @@ using a scripted engine and an in-memory KV context instead of a server.
 # Standard
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, cast
+from unittest.mock import patch
 
 # Third Party
 import pytest
 import torch
 
 # First Party
-from lmcache.sdk.context import LMCacheSDKContext
+from lmcache.sdk.context import LMCacheSDKContext, LMCacheSDKError
 from lmcache.sdk.request import (
     LMCacheRequestStream,
     LMCacheRequestStreamError,
@@ -195,3 +196,23 @@ def test_mutating_suffix_tokens_does_not_change_next_prompt() -> None:
 
     assert suffix == [108, 109, 500]
     assert engine.prompts[1] == [104, 105, 106, 107, 108, 109, 500]
+
+
+def test_generate_retries_lookup_without_consuming_suffix_tokens() -> None:
+    """Retry the same prompt after lookup fails before the engine starts."""
+    engine = _ScriptedEngine([[500], [600]])
+    stream = _make_stream(engine)
+    stream.generate({"max_tokens": 1})
+    stream.modify_kv(_drop_first_chunk)
+    prompt = stream.tokens.copy()
+    tail = stream.suffix_tokens
+
+    with patch.object(_FakeKVContext, "lookup", side_effect=LMCacheSDKError("timeout")):
+        with pytest.raises(LMCacheSDKError):
+            stream.generate({"max_tokens": 1}, suffix_tokens=[777])
+
+    assert stream.tokens == prompt
+    assert stream.suffix_tokens == tail
+    assert len(engine.prompts) == 1
+    stream.generate({"max_tokens": 1}, suffix_tokens=[777])
+    assert engine.prompts[1] == prompt + tail + [777]

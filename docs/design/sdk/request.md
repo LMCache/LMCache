@@ -58,8 +58,10 @@ stored KV. The stream carries it across the edit:
 
 - **`modify_kv`** records the uncached tail `tokens[cached_len:]` after KV
   modification (e.g. compaction).
-- **`generate`** prepends `_suffix_tokens` (plus any caller `suffix_tokens`)
-  to `tokens` for request submission, then clears it.
+- **`generate`** looks up the prompt with the stored tail and caller-supplied
+  suffix appended, in that order. If lookup times out before inference starts,
+  the stream keeps its original tokens and stored tail. Retrying with the same
+  suffix sends each token once.
 
 ## Public API
 

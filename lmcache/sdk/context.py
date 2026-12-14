@@ -27,6 +27,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -588,8 +589,11 @@ class LMCacheSDKContext:
             The prefetched prefix length in tokens. The caller owns the session.
 
         Raises:
-            LMCacheSDKError: If the lookup times out. The SDK ends the session.
+            LMCacheSDKError: If the lookup times out. Cleanup failures are
+                logged so the original timeout remains available.
+            MPRequestError: If the server rejects the lookup.
         """
+        hit_tokens = None
         try:
             self.maybe_submit_lookup_request(
                 request_id,
@@ -597,10 +601,15 @@ class LMCacheSDKContext:
                 cache_salt=cache_salt,
                 request_configs=request_configs,
             )
-            return self._await_lookup_result(request_id)
-        except LMCacheSDKError:
-            self.end_session(request_id)
-            raise
+            hit_tokens = self._await_lookup_result(request_id)
+            return hit_tokens
+        finally:
+            # Only a completed lookup hands the session to its caller, even on a miss.
+            if hit_tokens is None:
+                try:
+                    self.end_session(request_id)
+                except MPRequestError:
+                    logger.exception("Failed to end unsuccessful lookup %s", request_id)
 
     def end_session(self, request_id: str, block_ids: list[int] | None = None) -> None:
         """End a session and clean up associated resources on the server.
@@ -658,18 +667,18 @@ class LMCacheSDKContext:
         Raises:
             LMCacheSDKError: If submitting the lookup or waiting for its result
                 times out. RPC wait timeouts are preserved as the cause.
+            MPRequestError: If the server rejects a request, including cleanup
+                after an otherwise successful lookup.
         """
         total_tokens = (len(tokens) // self.chunk_size) * self.chunk_size
         if total_tokens == 0:
             return 0
         request_id = f"lookup-{uuid.uuid4().hex}"
-        try:
-            self.maybe_submit_lookup_request(
-                request_id, list(tokens[:total_tokens]), cache_salt
-            )
-            return self._await_lookup_result(request_id)
-        finally:
-            self.end_session(request_id)
+        hit_tokens = self.wait_for_lookup(
+            request_id, tokens, cache_salt, total_tokens=total_tokens
+        )
+        self.end_session(request_id)
+        return hit_tokens
 
     def retrieve(
         self,
@@ -754,11 +763,12 @@ class LMCacheSDKContext:
         request_id = f"retrieve-{uuid.uuid4().hex}"
         with self.transfer_ctx.transfer_slot:
             is_ttl_not_expired = time.monotonic() - warm_at < self._read_ttl - 30
+            lookup_complete = False
             try:
-                # Lookup again
                 num_prefetched_tokens = self.wait_for_lookup(
                     request_id, tokens, cache_salt, request_configs, total_tokens
                 )
+                lookup_complete = True
                 if num_prefetched_tokens <= start_token_id:
                     logger.info(
                         "Cached kind %s for request_id=%s covers %d tokens, which does "
@@ -823,8 +833,19 @@ class LMCacheSDKContext:
                                 "FREE_LOOKUP_LOCKS timed out for warm-up request_id=%s",
                                 warmup_id,
                             )
+                        except MPRequestError:
+                            if lookup_complete:
+                                raise
+                            logger.exception(
+                                "Failed to release warm-up locks for %s", warmup_id
+                            )
                 finally:
-                    self.end_session(warmup_id)
+                    try:
+                        self.end_session(warmup_id)
+                    except MPRequestError:
+                        if lookup_complete:
+                            raise
+                        logger.exception("Failed to end warm-up session %s", warmup_id)
 
     def store(
         self,
