@@ -13,7 +13,6 @@ Drives :class:`L2EvictionController` end-to-end against a real
 """
 
 # Standard
-import os
 import select
 
 # Third Party
@@ -41,6 +40,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import consume_fd
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -73,15 +73,24 @@ def _memory_obj(n_floats: int = 128) -> TensorMemoryObj:
 
 
 def _wait_fd(fd: int, timeout: float = 5.0) -> bool:
+    """Wait for and consume a store notification from an eventfd or pipe.
+
+    Args:
+        fd: Store completion descriptor from the adapter.
+        timeout: Maximum wait in seconds.
+
+    Returns:
+        True on notification, False on timeout.
+
+    Raises:
+        OSError: Polling or draining the descriptor fails.
+    """
     poll = select.poll()
     poll.register(fd, select.POLLIN)
     events = poll.poll(timeout * 1000)
     if not events:
         return False
-    try:
-        os.eventfd_read(fd)
-    except BlockingIOError:
-        pass
+    consume_fd(fd)
     return True
 
 
