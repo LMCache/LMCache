@@ -32,7 +32,11 @@ from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext, ShmPoolInfo
+from lmcache.v1.multiprocess.engine_context import (
+    MPCacheServerContext,
+    ShmPoolInfo,
+    validate_worker_key,
+)
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
@@ -267,7 +271,7 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         return [iid for iid, _ in reaped]
 
     def _resolve_for_transfer(
-        self, instance_id: int, key: IPCCacheServerKey | None = None
+        self, instance_id: int
     ) -> tuple[EngineDrivenContextEntry, TransferStrategy]:
         """Return (entry, strategy) for a transfer, refreshing last_seen.
 
@@ -292,15 +296,6 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 raise ValueError(
                     "non-GPU context not registered (or reaped) for "
                     f"instance ID {instance_id}"
-                )
-            if (
-                entry.engine_id is not None
-                and key is not None
-                and (key.model_name, key.world_size)
-                != (entry.model_name, entry.world_size)
-            ):
-                raise InvalidRequestError(
-                    "Cache key does not match the worker registration"
                 )
             entry.last_seen = now
             return entry, strategy
@@ -669,7 +664,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ValueError: If ``skipped_chunks`` does not have one entry per
                 registered group or names a chunk outside the key's range.
         """
-        entry, strategy = self._resolve_for_transfer(instance_id, key)
+        entry, strategy = self._resolve_for_transfer(instance_id)
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
             if group_keys is None or len(skipped_chunks) != len(group_keys):
@@ -744,7 +740,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ValueError: If no non-GPU context is registered for the given
                 instance ID, or the page is outside the key's chunks.
         """
-        entry, strategy = self._resolve_for_transfer(instance_id, key)
+        entry, strategy = self._resolve_for_transfer(instance_id)
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         chunk_size = entry.chunk_size
         last_page = chunk_count == 0
         session = self._ctx.session_manager.get_or_create(
@@ -840,7 +837,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             ValueError: If no non-GPU context is registered for the given
                 instance ID, or the page is outside the key's chunks.
         """
-        entry, strategy = self._resolve_for_transfer(instance_id, key)
+        entry, strategy = self._resolve_for_transfer(instance_id)
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
         total = (key.end - key.start) // chunk_size
@@ -1008,7 +1006,8 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Returns:
             Whether the transfer is recorded as successful.
         """
-        entry, strategy = self._resolve_for_transfer(instance_id, key)
+        entry, strategy = self._resolve_for_transfer(instance_id)
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         session = self._ctx.session_manager.get_or_create(
             key.request_id, entry.token_hasher
         )

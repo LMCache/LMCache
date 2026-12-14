@@ -5,6 +5,7 @@ Tests for engine-driven multi-group (uniform coverage) transfers.
 
 # Standard
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -54,6 +55,7 @@ from lmcache.v1.multiprocess.modules.server_transfer import (
     ShmTransferStrategy,
 )
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     encode_grouped_tensors,
@@ -778,6 +780,11 @@ def test_single_compressed_group_worker_server_roundtrip(
             lmcache_chunk_tokens=chunk_tokens,
             engine_id="replica",
         )
+        mismatched = replace(key, world_size=2)
+        for transfer in (module.prepare_store, module.prepare_retrieve):
+            with pytest.raises(InvalidRequestError, match="does not match the worker"):
+                transfer(mismatched, 1)
+
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2

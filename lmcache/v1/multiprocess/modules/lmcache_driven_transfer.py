@@ -34,6 +34,7 @@ from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     validate_shard_geometry,
+    validate_worker_key,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -540,9 +541,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """Return the shared engine context. Exposed for testing only."""
         return self._ctx
 
-    def get_and_touch_context_entry(
-        self, instance_id: int, key: IPCCacheServerKey | None = None
-    ) -> ContextEntry | None:
+    def get_and_touch_context_entry(self, instance_id: int) -> ContextEntry | None:
         """Return the entry for ``instance_id``, refreshing its last-seen time.
 
         The refresh keeps an actively transferring worker from being reaped
@@ -559,15 +558,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             entry = self._cache_contexts.get(instance_id)
             if entry is not None:
-                if (
-                    entry.engine_id is not None
-                    and key is not None
-                    and (key.model_name, key.world_size)
-                    != (entry.model_name, entry.world_size)
-                ):
-                    raise InvalidRequestError(
-                        "Cache key does not match the worker registration"
-                    )
                 entry.last_seen = now
             return entry
 
@@ -1064,7 +1054,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id, key)
+        entry = self.get_and_touch_context_entry(instance_id)
         if entry is None:
             # The worker can reconnect to a replacement server before its next
             # registration probe. No device work was submitted in that window,
@@ -1077,6 +1067,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return b"", False, []
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1456,7 +1447,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         """
         st = time.perf_counter()
 
-        entry = self.get_and_touch_context_entry(instance_id, key)
+        entry = self.get_and_touch_context_entry(instance_id)
         if entry is None:
             # See store(): there is no completion event because no device work
             # was submitted. The False result lets the caller recover or
@@ -1466,6 +1457,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return Deferred.completed((b"", False))
+        validate_worker_key(key, entry.model_name, entry.world_size, entry.engine_id)
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size

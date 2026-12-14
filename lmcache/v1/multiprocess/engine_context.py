@@ -134,6 +134,17 @@ def finish_lookup_read(
         )
 
 
+def validate_worker_key(
+    key: IPCCacheServerKey, model_name: str, world_size: int, engine_id: str | None
+) -> None:
+    """Check a transfer key against its scoped worker registration."""
+    if engine_id is not None and (key.model_name, key.world_size) != (
+        model_name,
+        world_size,
+    ):
+        raise InvalidRequestError("Cache key does not match the worker registration")
+
+
 def validate_shard_geometry(world_size: int, tp_replicas: int, dcp_shards: int) -> None:
     """Validate the rank grouping and the number of token shards per group."""
     if (

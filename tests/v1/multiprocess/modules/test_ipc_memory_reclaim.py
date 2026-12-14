@@ -25,6 +25,7 @@ import weakref
 import pytest
 
 # First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -112,6 +113,15 @@ def test_legacy_worker_snapshot_excludes_scoped_contexts(monkeypatch) -> None:
 
     assert list(module.context_entries_snapshot()) == [2]
     assert list(module.report_status()["cache_context_meta"]) == ["2", "1"]
+
+
+def test_scoped_worker_rejects_transfer_for_another_model(monkeypatch) -> None:
+    module = _module(monkeypatch)
+    _register(module, monkeypatch, 1, engine_id="engine-a")
+    key = IPCCacheServerKey.from_token_ids("other", 1, 0, [1])
+    for transfer in (module.store, module.retrieve):
+        with pytest.raises(InvalidRequestError, match="does not match the worker"):
+            transfer(key, 1, [[1]], b"")
 
 
 def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
