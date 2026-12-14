@@ -615,6 +615,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        engine_id: str | None = None,
     ):
         """
         Args:
@@ -679,6 +680,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -913,6 +915,7 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            engine_id=self.engine_id,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1350,6 +1353,7 @@ class LMCacheMPWorkerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
+        engine_id: str | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
 
@@ -1534,6 +1538,7 @@ class LMCacheMPWorkerAdapter:
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
         )
+        self.engine_id = engine_id
         self.dispatcher: "Dispatcher | None" = None
 
         # Health state (shared with heartbeat thread)
@@ -1779,6 +1784,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                engine_id=self.engine_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the

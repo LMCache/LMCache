@@ -350,6 +350,7 @@ class LookupModule(DiscoverableModule):
         self,
         key: IPCCacheServerKey,
         tp_size: int,
+        engine_id: str | None = None,
     ) -> None:
         """Submit a prefix lookup.
 
@@ -364,14 +365,19 @@ class LookupModule(DiscoverableModule):
         Args:
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
+            engine_id: Optional ID shared with the registering workers.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
                 need token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
         """
-        check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
+        registration = self._ctx.layout_desc_registry.get_registration(
+            model_name, world_size, engine_id
+        )
+        if registration is not None:
+            check_chunk_hash_key(self._ctx, key, registration.chunk_size)
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_REQUEST_START,
@@ -385,9 +391,6 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-        registration = self._ctx.layout_desc_registry.get_registration(
-            model_name, world_size
-        )
         if registration is None:
             logger.error(
                 "No GPU context found for model %s with world size %d during lookup!",
@@ -718,9 +721,9 @@ class LookupModule(DiscoverableModule):
         if key.start >= key.end and not extra_ranges:
             return
 
-        check_chunk_hash_key(self._ctx, key)
         session = self._ctx.session_manager.get(key.request_id)
         if session is None:
+            check_chunk_hash_key(self._ctx, key)
             return
         lookup_layout = (
             session.lookup_layout
@@ -730,6 +733,7 @@ class LookupModule(DiscoverableModule):
         )
         token_hasher = lookup_layout.token_hasher
         chunk_size = token_hasher.chunk_size
+        check_chunk_hash_key(self._ctx, key, chunk_size)
         if session.prefetch_hit_chunks < 0:
             # The lookup result has not reached the session yet (no
             # QUERY/WAIT_PREFETCH_STATUS consumed it). Hand it over now so

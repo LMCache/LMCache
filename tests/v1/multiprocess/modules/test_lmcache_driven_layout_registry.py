@@ -311,6 +311,7 @@ def test_registry_windows_updated_on_reregister() -> None:
         hash_algorithm="blake3",
         attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1]),
     )
+    snapshot = registry.require_registration("m", 1)
     registry.register(
         "m",
         1,
@@ -321,6 +322,7 @@ def test_registry_windows_updated_on_reregister() -> None:
     )
 
     assert registry.find_attn_desc("m", 1).num_chunks_in_sw == [-1, 4]
+    assert snapshot.attn_desc.num_chunks_in_sw == [-1]
 
 
 def test_registry_keeps_hashing_metadata_until_last_unregister() -> None:
