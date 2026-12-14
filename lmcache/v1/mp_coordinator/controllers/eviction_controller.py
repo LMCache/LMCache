@@ -531,8 +531,14 @@ def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
     """Split a store batch's keys into the requests it holds.
 
     A request's chunks come in chunk order, so their token offsets rise; a
-    new list starts where a reported offset does not. Entries without an
-    offset stay in the current list.
+    new list starts where a reported offset does not. The batch carries no
+    request boundary of its own: the store loop batches keys written by any
+    request. An entry without an offset sits between two reported ones;
+    when the next reported offset starts a new request, the entry goes
+    with that request, unless that offset is 0, which nothing in its
+    request precedes. A tail filed with the next request is only evicted
+    late; a head filed with the earlier request would be evicted before
+    the rest of its own request and strand it.
 
     Args:
         entries: The batch's entries, in emission order.
@@ -542,15 +548,29 @@ def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
         rising.
     """
     requests: list[list[ObjectKey]] = []
+    unplaced: list[ObjectKey] = []
     last_offset = UNKNOWN_TOKEN_OFFSET
     for entry in entries:
+        key = entry.key.to_object_key()
         offset = entry.token_offset
-        known = offset != UNKNOWN_TOKEN_OFFSET
-        if not requests or (known and offset <= last_offset):
+        if offset == UNKNOWN_TOKEN_OFFSET:
+            unplaced.append(key)
+            continue
+        if requests and offset > last_offset:
+            requests[-1].extend(unplaced)
+        elif requests and offset == 0:
+            requests[-1].extend(unplaced)
             requests.append([])
-        if known:
-            last_offset = offset
-        requests[-1].append(entry.key.to_object_key())
+        else:
+            requests.append(unplaced)
+        unplaced = []
+        requests[-1].append(key)
+        last_offset = offset
+    if unplaced:
+        if requests:
+            requests[-1].extend(unplaced)
+        else:
+            requests.append(unplaced)
     return requests
 
 

@@ -726,6 +726,41 @@ def test_consume_evicts_the_earlier_of_two_prompts_stored_in_one_batch():
     assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
 
 
+def test_consume_files_an_unreported_head_with_its_prompt():
+    """A chunk stored without an offset, followed by an offset that starts
+    a new prompt, opens that prompt: filed with the earlier prompt, it
+    would be evicted before its own prompt's last chunk."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        first + second,
+        100,
+        offsets=[0, 256, UNKNOWN_TOKEN_OFFSET, 256],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
+
+
+def test_consume_files_an_unreported_tail_with_its_prompt():
+    """Nothing precedes offset 0 in its prompt, so a chunk stored without
+    an offset just before it is the earlier prompt's last chunk."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        first + second,
+        100,
+        offsets=[0, UNKNOWN_TOKEN_OFFSET, 0, 256],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
+
+
 def test_consume_keeps_key_in_lru_while_another_placement_remains():
     """Deleting one of a key's L2 placements must not drop it from the
     LRU: the remaining copy's bytes still count against quota, so the
