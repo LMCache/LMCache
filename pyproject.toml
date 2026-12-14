@@ -13,8 +13,8 @@ requires = [
     "setuptools>=77.0.3,<81.0.0",
     "setuptools_scm>=8",
     "setuptools-rust>=1.11,<2",
-    "grpcio==1.78.0",
-    "grpcio-tools==1.78.0",
+    "grpcio==1.86.0",
+    "grpcio-tools==1.86.0",
     "torch==2.14.0",
     "wheel",
 ]
