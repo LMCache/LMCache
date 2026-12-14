@@ -321,6 +321,9 @@ class ContextEntry:
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
         shard_geometry: Non-default shard geometry in kernel group order.
+        generation: Monotonic registration generation assigned when this entry
+            is installed, used to fence delayed callbacks against same-ID
+            re-registration.
     """
 
     cache_context: BaseCacheContext
@@ -334,6 +337,7 @@ class ContextEntry:
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     engine_id: str | None = None
+    generation: int = 0
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
@@ -426,6 +430,7 @@ class LMCacheDrivenTransferModule(
 
     module_name = "lmcache_driven_transfer"
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
+    _next_generation: int = 0
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -444,6 +449,7 @@ class LMCacheDrivenTransferModule(
     def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
         self._ctx = ctx
         self._cache_contexts: dict[int, ContextEntry] = {}
+        self._next_generation: int = 0
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # outside the request handlers, so register/unregister/store/retrieve and
         # report_status all serialize through this lock. Held only for dict
@@ -477,7 +483,7 @@ class LMCacheDrivenTransferModule(
         self._device_host_func_dispatcher.register(
             "release_imported_event",
             self._release_imported_event,
-            payload_type=tuple[int, int],
+            payload_type=tuple[int, int, int],
         )
         self._device_host_func_dispatcher.start()
 
@@ -502,16 +508,22 @@ class LMCacheDrivenTransferModule(
                 else:
                     set_fd_resolver(self._fd_channel.take)
 
-    def _release_imported_event(self, payload: tuple[int, int]) -> None:
+    def _release_imported_event(self, payload: tuple[int, int, int]) -> None:
         """Drop an imported worker event; the stream wait queued on it has run.
 
         Args:
-            payload: ``(instance_id, import_token)`` of the imported event.
+            payload: ``(instance_id, generation, import_token)`` of the
+                imported event. Callbacks whose generation no longer matches
+                the current registration are ignored.
         """
-        instance_id, import_token = payload
-        entry = self.get_and_touch_context_entry(instance_id)
-        if entry is not None:
-            entry.cache_context.release_imported_event(import_token)
+        instance_id, generation, import_token = payload
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache_contexts.get(instance_id)
+            if entry is None or entry.generation != generation:
+                return
+            entry.last_seen = now
+        entry.cache_context.release_imported_event(import_token)
 
     def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
         """Admit a store's reserved objects once their device copies landed.
@@ -908,6 +920,8 @@ class LMCacheDrivenTransferModule(
             model_name, world_size, engine_id
         )
         with self._lock:
+            self._next_generation += 1
+            generation = self._next_generation
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
                 model_name=model_name,
@@ -920,6 +934,7 @@ class LMCacheDrivenTransferModule(
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
                 engine_id=engine_id,
+                generation=generation,
             )
 
         logger.info(
@@ -1156,7 +1171,7 @@ class LMCacheDrivenTransferModule(
             submit_callback_to_stream(
                 cache_context.cupy_stream,
                 "release_imported_event",
-                (instance_id, import_token),
+                (instance_id, entry.generation, import_token),
             )
 
             # CPU-synchronous sentinel: a GPU store is about to be enqueued.
@@ -1558,7 +1573,7 @@ class LMCacheDrivenTransferModule(
             submit_callback_to_stream(
                 cache_context.cupy_stream,
                 "release_imported_event",
-                (instance_id, import_token),
+                (instance_id, entry.generation, import_token),
             )
 
             # Per object group, the prefetch only locked the in-window suffix
