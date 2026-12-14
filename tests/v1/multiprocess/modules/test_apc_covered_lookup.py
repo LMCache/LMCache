@@ -250,6 +250,11 @@ def test_shrink_goes_sticky_and_remembers_the_stale_locked_range():
     # the poll, once after the shrink was detected.
     assert adapter.maybe_submit_lookup_request.call_count == 2
     assert "start" not in adapter.maybe_submit_lookup_request.call_args.kwargs
+    # Only the re-lookup tells the server it holds the stale range's locks.
+    first, relookup = adapter.maybe_submit_lookup_request.call_args_list
+    hint = "lmcache.hint.holds_previous_lookup"
+    assert hint not in first.kwargs["request_configs"]
+    assert relookup.kwargs["request_configs"][hint] is True
     # Sticky, so a second shrink cannot recur for this request.
     assert tracker.need_full_lookup is True
     # Per-lookup state reset so the re-lookup starts clean.
