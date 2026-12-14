@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Minimal external selectors for the multiprocess server.
 
-Select these classes explicitly with ``examples.external_policies.policies:...``
-when the checkout is importable, or copy them into an installed Python package.
+Add the examples directory to PYTHONPATH and select a class with
+``external_policies.policies:Class``, or install your own package.
 They demonstrate loading and existing contracts, not a cost-aware algorithm.
 """
 

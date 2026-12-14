@@ -3,7 +3,7 @@
 
 # Standard
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import argparse
 import importlib
 import json
@@ -27,7 +27,7 @@ from tests.v1.distributed.test_external_policies import (
 )
 from tests.v1.distributed.utils import single_row_spec
 
-pytestmark = [pytest.mark.cuda, pytest.mark.no_shared_allocator]
+pytestmark = pytest.mark.cuda
 
 
 @patch.object(
@@ -38,7 +38,7 @@ pytestmark = [pytest.mark.cuda, pytest.mark.no_shared_allocator]
 )
 @pytest.mark.parametrize("store_class", ["ExternalStore", "ExternalStoreAll"])
 def test_external_selector_cuda_fs_round_trip(
-    submit_store_task,
+    submit_store_task: Mock,
     external_package: str,  # noqa: F811 - shared pytest fixture imported above
     tmp_path: Path,
     store_class: str,

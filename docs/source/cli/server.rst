@@ -47,15 +47,16 @@ LMCache constructs an external class with no arguments. Registered names still
 work and take precedence. An invalid selection stops server startup and the
 error appears in the startup log.
 
-From the root of an LMCache checkout, run the bundled example.
+With LMCache installed, run the bundled example from the checkout root.
+Add only the examples directory to the import path.
 
 .. code-block:: bash
 
-   PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" lmcache server \
+   PYTHONPATH="$PWD/examples${PYTHONPATH:+:$PYTHONPATH}" lmcache server \
        --l1-size-gb 1 \
        --eviction-policy LRU \
-       --l2-store-policy examples.external_policies.policies:KeepL1Only \
-       --l2-prefetch-policy examples.external_policies.policies:RetainLoaded
+       --l2-store-policy external_policies.policies:KeepL1Only \
+       --l2-prefetch-policy external_policies.policies:RetainLoaded
 
 ``KeepL1Only`` leaves newly stored keys in L1 and submits no copies to L2.
 ``RetainLoaded`` retains prefetched keys in L1 when an L2 source is configured

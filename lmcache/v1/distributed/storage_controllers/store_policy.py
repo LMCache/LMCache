@@ -133,7 +133,12 @@ def create_store_policy(
                 StorePolicy,  # type: ignore[type-abstract]
             )
             # An external subclass supplies its own no-argument constructor.
-            return policy_cls()  # type: ignore[call-arg]
+            policy = policy_cls()  # type: ignore[call-arg]
+            if not callable(policy.select_store_targets):
+                raise ValueError(f"Policy {name!r} must implement select_store_targets")
+            if not callable(policy.select_l1_deletions):
+                raise ValueError(f"Policy {name!r} must implement select_l1_deletions")
+            return policy
         known = ", ".join(sorted(_STORE_POLICY_REGISTRY)) or "(none)"
         raise ValueError(
             f"Unknown store policy {name!r}. Known: {known}, or 'package.module:Class'"

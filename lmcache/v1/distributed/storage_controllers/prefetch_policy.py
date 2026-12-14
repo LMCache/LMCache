@@ -399,10 +399,15 @@ def create_prefetch_policy(name: str) -> PrefetchPolicy:
                 name,
                 PrefetchPolicy,  # type: ignore[type-abstract]
             )
-            retention = policy_cls.plan_l1_retention
-            if retention is PrefetchPolicy.plan_l1_retention or not callable(retention):
+            policy = policy_cls()
+            if not callable(policy.plan_load):
+                raise ValueError(f"Policy {name!r} must implement plan_load")
+            if (
+                policy_cls.plan_l1_retention is PrefetchPolicy.plan_l1_retention
+                or not callable(policy.plan_l1_retention)
+            ):
                 raise ValueError(f"Policy {name!r} must implement plan_l1_retention")
-            return policy_cls()
+            return policy
         known = ", ".join(sorted(_PREFETCH_POLICY_REGISTRY)) or "(none)"
         raise ValueError(
             f"Unknown prefetch policy {name!r}. Known: {known}, "

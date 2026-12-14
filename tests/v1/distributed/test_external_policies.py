@@ -55,7 +55,7 @@ from lmcache.v1.mp_observability.trace import is_tracing_enabled
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform import current_device_spec, synchronize_device
-from tests.import_utils import lmcache_subprocess_env
+from tests.import_utils import lmcache_subprocess_env, repo_path
 from tests.v1.distributed.storage_controllers.test_store_policy import make_descriptor
 from tests.v1.distributed.utils import single_row_spec
 import lmcache.v1.distributed.storage_controllers.prefetch_policy as prefetch_policy
@@ -237,6 +237,28 @@ def test_abstract_and_other_policy_types_rejected(
         factory(f"{external_package}:{invalid_class}")
 
 
+@pytest.mark.parametrize(
+    "factory, class_name, method",
+    [
+        (store_factory, "ExternalStore", "select_store_targets"),
+        (store_factory, "ExternalStore", "select_l1_deletions"),
+        (create_prefetch_policy, "ExternalPrefetch", "plan_load"),
+        (create_prefetch_policy, "ExternalPrefetch", "plan_l1_retention"),
+    ],
+)
+def test_external_policy_rejects_noncallable_callback(
+    external_package: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory: PolicyFactory,
+    class_name: str,
+    method: str,
+) -> None:
+    policy_cls = getattr(importlib.import_module(external_package), class_name)
+    monkeypatch.setattr(policy_cls, method, None)
+    with pytest.raises(ValueError, match=method):
+        factory(f"{external_package}:{class_name}")
+
+
 def test_external_prefetch_requires_retention_without_changing_registry(
     external_package: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -287,6 +309,7 @@ def test_server_cli_exits_nonzero_on_invalid_policy(
             flag,
             selection.format(package=external_package),
         ],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
@@ -296,8 +319,11 @@ def test_server_cli_exits_nonzero_on_invalid_policy(
     assert result.returncode > 0, result.stderr
 
 
-def test_documented_server_command_loads_example_policies() -> None:
+def test_documented_server_command_loads_example_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The complete documented server arguments produce usable selectors."""
+    monkeypatch.syspath_prepend(str(repo_path("examples")))
     parser = argparse.ArgumentParser()
     ServerCommand().add_arguments(parser)
     config = parse_args_to_config(
@@ -308,9 +334,9 @@ def test_documented_server_command_loads_example_policies() -> None:
                 "--eviction-policy",
                 "LRU",
                 "--l2-store-policy",
-                "examples.external_policies.policies:KeepL1Only",
+                "external_policies.policies:KeepL1Only",
                 "--l2-prefetch-policy",
-                "examples.external_policies.policies:RetainLoaded",
+                "external_policies.policies:RetainLoaded",
             ]
         )
     )
@@ -322,7 +348,6 @@ def test_documented_server_command_loads_example_policies() -> None:
     )
 
 
-@pytest.mark.no_shared_allocator
 def test_storage_manager_executes_external_selectors(
     external_package: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -389,7 +414,6 @@ def test_storage_manager_executes_external_selectors(
         manager.close()
 
 
-@pytest.mark.no_shared_allocator
 @pytest.mark.parametrize(
     "slot, class_name",
     [
@@ -479,7 +503,6 @@ def test_manager_startup_rejects_policy_errors_and_releases_resources(
     assert process.num_fds() == before_fds
 
 
-@pytest.mark.no_shared_allocator
 @pytest.mark.parametrize(
     "slot, class_name", [("store", "BrokenStore"), ("prefetch", "BrokenPrefetch")]
 )

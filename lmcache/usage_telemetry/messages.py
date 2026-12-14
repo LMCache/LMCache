@@ -142,7 +142,8 @@ class MPServerMessage(UsageMessage):
             comma-joined list of adapter type names (empty when no L2 is
             configured); ``l2_serde_types`` is comma-joined and aligned
             with ``l2_adapter_types``, with an empty entry for adapters
-            that have no serde configured.
+            that have no serde configured. External L2 policy paths are
+            reported as ``external`` to keep package names private.
         """
         # Import here to avoid pulling the distributed config stack into
         # every usage_telemetry import (single-process deployments never
