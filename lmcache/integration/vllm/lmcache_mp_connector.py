@@ -1392,6 +1392,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # logger.error("Finished req ids: %s, %s", val[0], val[1])
         return val
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        """Let vLLM poll for finished loads and stores between steps."""
+        return True
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> "KVConnectorTransferResults":

@@ -1820,6 +1820,23 @@ def test_dropped_retrieve_reported_once_via_healthy_get_finished(
     assert finished_retrieves == set()
 
 
+def test_polls_with_no_finished_requests_report_each_transfer_once(
+    fake_adapter,
+) -> None:
+    """vLLM polls ``get_finished(set())`` between steps. A finished retrieve
+    is reported on the first poll, and a finished store only once vLLM has
+    reported its request finished."""
+    adapter, _send_mock, _ = fake_adapter
+    adapter.transfer_ctx = MagicMock()
+    adapter.submit_retrieve_request("load", _op([[1]]), MagicMock())
+    adapter.submit_store_request("store", _op([[2]]), MagicMock())
+
+    assert adapter.get_finished(set()) == (set(), {"load"})
+    assert adapter.get_finished(set()) == (set(), set())
+    assert adapter.get_finished({"store"}) == ({"store"}, set())
+    assert adapter.get_finished(set()) == (set(), set())
+
+
 def test_shutdown_stops_heartbeat_before_unregister(fake_adapter) -> None:
     """shutdown() stops the heartbeat before sending UNREGISTER, so no
     stray heartbeat ping can race the closing req_client."""
