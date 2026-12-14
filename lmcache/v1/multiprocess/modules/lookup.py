@@ -456,7 +456,6 @@ class LookupModule(DiscoverableModule):
         attn_desc = registration.attn_desc
         shard_replication_desc = registration.shard_replication_desc
         session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        session.update_from_key(key)
         start_chunk = min(max(0, key.start // chunk_size), len(chunk_hashes))
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.
@@ -725,7 +724,7 @@ class LookupModule(DiscoverableModule):
             check_chunk_hash_key(self._ctx, key)
             return
         lookup_layout = session.lookup_layout
-        token_hasher = session.hasher
+        token_hasher = lookup_layout.token_hasher if lookup_layout else session.hasher
         chunk_size = token_hasher.chunk_size
         check_chunk_hash_key(self._ctx, key, chunk_size=chunk_size)
         if session.prefetch_hit_chunks < 0:
@@ -777,6 +776,17 @@ class LookupModule(DiscoverableModule):
             )
         for range_start, range_end in extra_ranges:
             if range_start >= range_end:
+                continue
+            pending = session.take_pending_read(range_start, range_end)
+            if pending is not None:
+                # The old window, readers and L1 placement can all differ.
+                finish_lookup_read(
+                    self._ctx,
+                    key,
+                    list(pending.owners),
+                    pending.owners,
+                    pending.replication,
+                )
                 continue
             # An abandoned lookup's range ends at its hit boundary, so the
             # range is its own lock model: resolve with that hit, not the
@@ -1016,6 +1026,7 @@ class LookupModule(DiscoverableModule):
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},
+            tail_boundary=unfull_chunk_boundary,
         )
 
         chunk_size = job.chunk_size

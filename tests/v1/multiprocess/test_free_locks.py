@@ -145,6 +145,8 @@ def _make_free_locks_ctx(
     session = ctx.session_manager.get.return_value
     ctx.session_manager.get_or_create.return_value = session
     session.hasher = token_hasher
+    session.lookup_layout.token_hasher = token_hasher
+    session.take_pending_read.return_value = None
     session.lookup_layout.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
@@ -335,7 +337,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
     session = ctx.session_manager.get.return_value
-    session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
+    session.record_prefetch_result.side_effect = lambda hit, gids, owners=None, **kw: (
         setattr(session, "prefetch_hit_chunks", hit),
         setattr(session, "prefetch_locked_gids", gids),
     )
@@ -363,7 +365,9 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
+    session.record_prefetch_result.assert_called_once_with(
+        2, (0,), owners, tail_boundary=0
+    )
     assert "req-sw" not in module._prefetch_jobs
     ctx.event_bus.publish.assert_called_once()
     assert (

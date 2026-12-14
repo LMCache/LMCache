@@ -23,13 +23,23 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, ShardReplicationDesc
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class PendingRead:
+    """Exact locks retained by a superseded lookup until FREE arrives."""
+
+    start: int
+    end: int
+    owners: dict[ObjectKey, int]
+    replication: ShardReplicationDesc
 
 
 @dataclass
@@ -62,6 +72,9 @@ class Session:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     lookup_layout: "LayoutDescEntry | None" = None
 
+    _pending_reads: list[PendingRead] = field(default_factory=list, repr=False)
+    _tail_boundary: int = 0
+
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
 
@@ -87,18 +100,21 @@ class Session:
             ValueError: If the key's hashes cannot be used (see
                 :meth:`TokenHasher.client_chunk_hashes`).
         """
+        with self._lock:
+            self._update_from_key(key)
+
+    def _update_from_key(self, key: IPCCacheServerKey) -> None:
         if not key.chunk_hashes:
-            self.set_tokens(key.token_bytes)
+            self.tokens = key.token_bytes
             return
         hashes = self.hasher.client_chunk_hashes(key)
-        with self._lock:
-            if len(hashes) > self.num_chunks_processed:
-                self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
-                self.num_chunks_processed = len(hashes)
-                self.last_prefix_hash = hashes[-1]
-            self.client_hashed_tokens = max(
-                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
-            )
+        if len(hashes) > self.num_chunks_processed:
+            self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
+            self.num_chunks_processed = len(hashes)
+            self.last_prefix_hash = hashes[-1]
+        self.client_hashed_tokens = max(
+            self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
+        )
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -130,13 +146,13 @@ class Session:
             ValueError: If an explicit ``end`` exceeds the current tokens
                 (hashing past them yields valid-looking garbage).
         """
-        chunk_size = self.hasher.chunk_size
-        assert start % chunk_size == 0, (
-            f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
-        )
-        start_chunk = start // chunk_size
-
         with self._lock:
+            chunk_size = self.hasher.chunk_size
+            assert start % chunk_size == 0, (
+                f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
+            )
+            start_chunk = start // chunk_size
+
             held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
             if end is not None and end > held:
                 raise ValueError(
@@ -177,13 +193,13 @@ class Session:
             ValueError: If ``boundary`` is chunk-aligned or exceeds the current
                 tokens.
         """
-        chunk_size = self.hasher.chunk_size
-        if boundary % chunk_size == 0:
-            raise ValueError(
-                f"unfull chunk boundary ({boundary}) must not be a multiple of "
-                f"chunk_size ({chunk_size})"
-            )
         with self._lock:
+            chunk_size = self.hasher.chunk_size
+            if boundary % chunk_size == 0:
+                raise ValueError(
+                    f"unfull chunk boundary ({boundary}) must not be a multiple of "
+                    f"chunk_size ({chunk_size})"
+                )
             num_tokens = num_packed_tokens(self.tokens)
             if boundary > num_tokens:
                 raise ValueError(
@@ -236,20 +252,54 @@ class Session:
     ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
+            if (
+                self.lookup_layout is not None
+                and self.lookup_ipc_key is not None
+                and self._prefetch_owners
+            ):
+                self._pending_reads.append(
+                    PendingRead(
+                        self.lookup_ipc_key.start,
+                        self._tail_boundary
+                        or self.prefetch_hit_chunks * self.lookup_layout.chunk_size,
+                        self._prefetch_owners,
+                        self.lookup_layout.shard_replication_desc,
+                    )
+                )
+            if layout is not None:
+                if self.hasher is not layout.token_hasher:
+                    # A new registration may change both chunking and the hash chain.
+                    self.hasher = layout.token_hasher
+                    self.tokens = b""
+                    self.chunk_hashes.clear()
+                    self.last_prefix_hash = None
+                    self.num_chunks_processed = self.client_hashed_tokens = 0
+                self._update_from_key(key)
             self.lookup_ipc_key = key
             self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
-            self._prefetch_owners.clear()
+            self._prefetch_owners = {}
+            self._tail_boundary = 0
+
+    def take_pending_read(self, start: int, end: int) -> PendingRead | None:
+        """Claim one earlier lookup by its submitted start and returned hit."""
+        with self._lock:
+            for i, read in enumerate(self._pending_reads):
+                if (read.start, read.end) == (start, end):
+                    return self._pending_reads.pop(i)
+            return None
 
     def record_prefetch_result(
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
+        tail_boundary: int = 0,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
+            self._tail_boundary = tail_boundary
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}

@@ -1150,6 +1150,23 @@ def test_lookup_hits_the_unfull_chunk_and_free_deletes_a_temporary_one(
     assert _lookup(module, tokens, lookup_tokens, request_id="r2") == 2 * CHUNK_SIZE
 
 
+def test_retry_releases_temporary_tail_at_previous_hit_boundary(lookup_module):
+    module, storage, hasher = lookup_module
+    tokens = list(range(CHUNK_SIZE + 5))
+    _write(storage, _chunk_keys(hasher, tokens, 1), is_temporary=False)
+    _write(storage, _unfull_keys(hasher, tokens, len(tokens)), is_temporary=True)
+
+    assert _lookup(module, tokens, len(tokens), "retry") == len(tokens)
+    assert _lookup(module, tokens, CHUNK_SIZE, "retry") == CHUNK_SIZE
+    module.free_lookup_locks(
+        _key(tokens, 0, CHUNK_SIZE, request_id="retry"),
+        tp_size=1,
+        extra_ranges=((0, len(tokens)),),
+    )
+    # The second lookup locked only the full chunk. The first owned the tail.
+    assert _lookup(module, tokens, len(tokens), "probe") == CHUNK_SIZE
+
+
 def test_aligned_lookup_without_a_grid_ignores_the_unfull_chunk(lookup_module):
     """A connector that does not load unfull chunks sends an aligned end and
     no grid hint, so it is never handed one."""

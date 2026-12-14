@@ -15,6 +15,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    AttnWindowDesc,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
@@ -172,4 +173,66 @@ def test_unregister_during_lookup_keeps_original_readers() -> None:
     assert registry.get_chunk_size("m", 2) == 512
     ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
         list(owners), read_locks=2, l1_owners=owners
+    )
+
+
+def _consume_hits(
+    module: LookupModule, ctx: MagicMock, hits: int, owner: int
+) -> list[ObjectKey]:
+    storage = ctx.storage_manager
+    keys = storage.submit_prefetch_task.call_args.args[0].key_groups[0].keys
+    owners = dict.fromkeys(keys[:hits], owner)
+    storage.query_prefetch_status.return_value = PrefetchResult(
+        hit_cells=[Bitmap(len(keys), hits)],
+        l1_hit_cells=[Bitmap(len(keys), hits)],
+        l2_hit_cells=[Bitmap(len(keys))],
+        l1_owners=owners,
+    )
+    ctx.get_read_owners.return_value = owners
+    assert module.query_prefetch_status(REQUEST_ID) is not None
+    return keys[:hits]
+
+
+def test_retry_uses_new_hasher_for_release_and_session_hashes() -> None:
+    module, ctx = _module_with_unconsumed_lookup()
+    _consume_hits(module, ctx, 0, 11)
+    session = ctx.session_manager.get(REQUEST_ID)
+    assert len(session.get_hashes(0)) == NUM_CHUNKS
+    registry = ctx.layout_desc_registry
+    registry.unregister("m", 1)
+    registry.register("m", 1, MemoryLayoutDesc([], []), 512, "blake3")
+    key = IPCCacheServerKey.from_token_ids(
+        "m", 1, None, tuple(range(1024)), 0, 1024, REQUEST_ID
+    )
+    module.lookup(key, 1)
+    keys = _consume_hits(module, ctx, 2, 22)
+    module.free_lookup_locks(key, 1)
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        keys, read_locks=1, l1_owners=dict.fromkeys(keys, 22)
+    )
+    assert [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)] == [
+        k.chunk_hash for k in keys
+    ]
+
+
+def test_retry_releases_previous_window_on_original_l1() -> None:
+    module, ctx = _module_with_unconsumed_lookup()
+    keys = _consume_hits(module, ctx, NUM_CHUNKS, 11)
+    ctx.layout_desc_registry.register(
+        "m",
+        1,
+        MemoryLayoutDesc([], []),
+        CHUNK_SIZE,
+        "blake3",
+        attn_desc=AttnWindowDesc(num_chunks_in_sw=[1], world_size=1),
+    )
+    end = NUM_CHUNKS * CHUNK_SIZE
+    key = IPCCacheServerKey.from_token_ids(
+        "m", 1, None, tuple(range(end)), 0, end, REQUEST_ID
+    )
+    module.lookup(key, 1)
+    _consume_hits(module, ctx, 0, 22)
+    module.free_lookup_locks(key, 1, extra_ranges=((0, end),))
+    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+        keys, read_locks=1, l1_owners=dict.fromkeys(keys, 11)
     )
