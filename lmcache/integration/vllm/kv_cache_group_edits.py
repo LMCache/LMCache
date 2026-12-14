@@ -61,6 +61,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_layer_specs,
     group_mamba_cache_mode,
     group_specs,
+    model_kv_cache_groups,
 )
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
@@ -175,7 +176,7 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
     if kv_cache_config is None:
         return
     unsupported: list[str] = []
-    for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
+    for group_idx, group in enumerate(model_kv_cache_groups(kv_cache_config)):
         for spec in group_specs(group):
             kind = _layer_kind(group, spec)
             mamba_cache_mode = group_mamba_cache_mode(group, spec)
