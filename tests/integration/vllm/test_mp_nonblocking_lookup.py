@@ -16,7 +16,6 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPSchedulerAdapter,
     ParallelStrategy,
 )
-from lmcache.v1.common.custom_types import get_engine_id
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.transport.futures import MessagingFuture
 
@@ -65,6 +64,7 @@ class Client:
         self.status = CheckedFuture()
         self.replies: deque[MessagingFuture[Any]] = deque([self.status])
         self.lookups: list[Any] = []
+        self.lookup_engine_id: str | None = None
         self.queries: list[str] = []
         self.frees: list[Any] = []
         self.ends: list[str] = []
@@ -75,10 +75,13 @@ class Client:
         """Advertise the fixed chunk64 test geometry."""
         return ready(64)
 
-    def lookup(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def lookup(
+        self, key: Any, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
         assert key.world_size == 1 and tp_size == 1
         self.lookups.append(key)
+        self.lookup_engine_id = engine_id
         return self.ack
 
     def query_prefetch_status(self, request_id: str) -> MessagingFuture[Any]:
@@ -488,9 +491,9 @@ def test_unequal_hits_release_only_excess_tail_once(
     adapter.free_lookup_locks(key.token_bytes, 0, 128, key.request_id)
     for client in clients:
         assert client.lookups == [key]
-        assert get_engine_id(client.lookups[0].request_configs) == "replica"
+        assert client.lookup_engine_id == "replica"
+        assert key.request_configs == {"tag": "value"}
         assert (client.frees[-1].start, client.frees[-1].end) == (0, 128)
-        assert all(get_engine_id(k.request_configs) == "replica" for k in client.frees)
 
 
 def test_cleanup_discards_old_status_before_request_id_reuse(

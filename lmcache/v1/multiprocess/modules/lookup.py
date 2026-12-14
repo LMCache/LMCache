@@ -29,7 +29,6 @@ from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
     check_chunk_hash_key,
     finish_lookup_read,
-    layout_registry_key,
 )
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -208,8 +207,8 @@ def resolve_prefetched_obj_keys(
     start_chunk = key.start // chunk_size
     end_chunk = start_chunk + len(chunk_hashes)
     attn_desc, shard_replication_desc = lookup_layout or (
-        registry.find_attn_desc(*layout_registry_key(key)),
-        registry.find_shard_replication_desc(*layout_registry_key(key)),
+        registry.find_attn_desc(key.model_name, key.world_size),
+        registry.find_shard_replication_desc(key.model_name, key.world_size),
     )
 
     obj_keys: list[ObjectKey] = []
@@ -354,6 +353,7 @@ class LookupModule(DiscoverableModule):
         self,
         key: IPCCacheServerKey,
         tp_size: int,
+        engine_id: str | None = None,
     ) -> None:
         """Submit a prefix lookup.
 
@@ -375,10 +375,12 @@ class LookupModule(DiscoverableModule):
                 ``[0, end)`` (see ``check_chunk_hash_key``).
         """
         model_name, world_size = key.model_name, key.world_size
-        layout_key = layout_registry_key(key)
+        if engine_id == "":
+            raise ValueError("Engine ID must be non-empty when supplied")
+        layout_key = (model_name, world_size, engine_id)
         registry = self._ctx.layout_desc_registry
         with registry.read_registration():
-            check_chunk_hash_key(self._ctx, key)
+            check_chunk_hash_key(self._ctx, key, engine_id)
             layout_desc = registry.find(*layout_key)
             if layout_desc is not None:
                 token_hasher = registry.get_token_hasher(*layout_key)
@@ -887,7 +889,7 @@ class LookupModule(DiscoverableModule):
         """
         if lookup_layout is None:
             geometry = self._ctx.layout_desc_registry.find_group_shard_geometry(
-                *layout_registry_key(key)
+                key.model_name, key.world_size
             )
             if geometry is None:
                 return []

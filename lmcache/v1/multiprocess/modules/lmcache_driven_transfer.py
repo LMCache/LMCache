@@ -14,7 +14,6 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.v1.common import custom_types
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -560,10 +559,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         with self._lock:
             entry = self._cache_contexts.get(instance_id)
             if entry is not None:
-                if key is not None and entry.engine_id != custom_types.get_engine_id(
-                    key.request_configs
+                if (
+                    entry.engine_id is not None
+                    and key is not None
+                    and (key.model_name, key.world_size)
+                    != (entry.model_name, entry.world_size)
                 ):
-                    raise InvalidRequestError("Worker engine ID mismatch")
+                    raise InvalidRequestError(
+                        "Cache key does not match the worker registration"
+                    )
                 entry.last_seen = now
             return entry
 
@@ -1082,11 +1086,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1471,11 +1475,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []

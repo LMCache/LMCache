@@ -39,7 +39,6 @@ from lmcache.v1.common.custom_types import (
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
-    with_engine_id,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.p2p import P2PClient
@@ -141,7 +140,7 @@ _GRPC_SERVER_MODES = ["sync", "aio", _NATIVE_MODE]
 
 @dataclass
 class _Calls:
-    lookup: tuple[IPCCacheServerKey, int] | None = None
+    lookup: tuple[IPCCacheServerKey, int, str | None] | None = None
     allocation: tuple[int, str, list[BlockAllocationRecord]] | None = None
     clear_force: bool | None = None
     legacy_layout: bool = False
@@ -153,12 +152,14 @@ def grpc_client(
 ) -> Iterator[tuple[RequestClient, _Calls]]:
     calls = _Calls(legacy_layout=request.param == "blend")
     expected_id = None if calls.legacy_layout else "replica"
-    expected_configs = with_engine_id({"blend": True}, expected_id)
+    expected_configs = {"blend": True}
 
     class FakeModules:
         @request_handler(HandlerType.BLOCKING)
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
-            calls.lookup = (key, tp_size)
+        def lookup(
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+        ) -> None:
+            calls.lookup = (key, tp_size, engine_id)
 
         @request_handler(
             HandlerType.BLOCKING,
@@ -314,7 +315,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
 
     lookup_codec = registry.by_full_name["lmcache.mp.LookupService.Lookup"]
     assert lookup_codec.operation == "lookup"
-    assert lookup_codec.payload_types == (IPCCacheServerKey, int)
+    assert lookup_codec.payload_types == (IPCCacheServerKey, int, str | None)
     assert lookup_codec.response_type is type(None)
 
     store_codec = registry.by_full_name["lmcache.mp.LMCacheDrivenService.Store"]
@@ -703,14 +704,13 @@ def test_generated_grpc_services_communicate_end_to_end(
         end=3,
         request_id="request",
         cache_salt="tenant",
-        request_configs=with_engine_id({"blend": True}, "replica"),
+        request_configs={"blend": True},
     )
 
     assert client.lookup(key, 2).result(timeout=5) is None
-    assert calls.lookup == (key, 2)
-    assert calls.lookup[0].request_configs == (
-        {"blend": True} if calls.legacy_layout else key.request_configs
-    )
+    assert calls.lookup == (key, 2, None)
+    assert client.lookup(key, 2, "replica").result(timeout=5) is None
+    assert calls.lookup == (key, 2, None if calls.legacy_layout else "replica")
     assert client.store(key, 7, [[1, 2], [3]], b"input-event").result(5) == (
         b"output-event",
         True,

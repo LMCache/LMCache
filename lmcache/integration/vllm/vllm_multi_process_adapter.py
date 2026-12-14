@@ -46,7 +46,6 @@ from lmcache.v1.common.custom_types import (
     KVEventRecord,
     RequestSnapshot,
     RequestSnapshotEntry,
-    with_engine_id,
 )
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
@@ -917,6 +916,7 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            engine_id=self.engine_id,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1299,7 +1299,6 @@ class LMCacheMPSchedulerAdapter:
         """
         # NOTE: for the scheduler adapter, we don't have a worker id,
         # so we set it to None in the key.
-        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,
@@ -2731,7 +2730,6 @@ class LMCacheMPWorkerAdapter:
         Returns:
             IPCCacheServerKey: The constructed key.
         """
-        request_configs = with_engine_id(request_configs, self.engine_id)
         return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.world_size,

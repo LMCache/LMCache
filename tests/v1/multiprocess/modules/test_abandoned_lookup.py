@@ -12,7 +12,7 @@ import pytest
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.v1.common.custom_types import IPCCacheServerKey, with_engine_id
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -69,7 +69,6 @@ def _module_with_unconsumed_lookup(
         start=0,
         end=num_tokens,
         request_id=REQUEST_ID,
-        request_configs=with_engine_id(None, "a"),
     )
 
     def retire_a(event: EventType) -> bool:
@@ -79,7 +78,7 @@ def _module_with_unconsumed_lookup(
         return False
 
     ctx.event_bus.has_subscribers.side_effect = retire_a
-    module.lookup(key, 2)
+    module.lookup(key, 2, engine_id="a")
     (row,) = ctx.storage_manager.submit_prefetch_task.call_args.args[0].key_groups
     ctx.get_read_owners.return_value = dict.fromkeys(row.keys[:2], 11)
     return module, ctx

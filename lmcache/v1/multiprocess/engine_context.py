@@ -9,10 +9,7 @@ import threading
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import (
-    IPCCacheServerKey,
-    get_engine_id,
-)
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
@@ -67,11 +64,9 @@ class _LayoutDescEntry:
         return None
 
 
-def layout_registry_key(key: IPCCacheServerKey) -> tuple[str, int, str | None]:
-    return key.model_name, key.world_size, get_engine_id(key.request_configs)
-
-
-def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
+def check_chunk_hash_key(
+    ctx: "MPCacheServerContext", key: IPCCacheServerKey, engine_id: str | None = None
+) -> None:
     """Reject a chunk-hash key the server cannot use.
 
     KV-event and coordinator reporting bind every stored chunk to its token
@@ -100,9 +95,10 @@ def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) ->
             "without --coordinator-event-reporting or --trace-level events, "
             "or turn off client chunk hashes"
         )
-    layout_key = layout_registry_key(key)
     try:
-        chunk_size = ctx.layout_desc_registry.get_chunk_size(*layout_key)
+        chunk_size = ctx.layout_desc_registry.get_chunk_size(
+            key.model_name, key.world_size, engine_id
+        )
     except ValueError:
         return
     key.check_chunk_hash_count(chunk_size)
@@ -125,7 +121,7 @@ def finish_lookup_read(
         l1_owners: The L1 manager that holds each key, when known.
     """
     desc = desc or ctx.layout_desc_registry.find_shard_replication_desc(
-        *layout_registry_key(key)
+        key.model_name, key.world_size
     )
     by_read_locks: dict[int, list[ObjectKey]] = {}
     for obj_key in obj_keys:
@@ -679,6 +675,7 @@ class MPCacheServerContext:
         key: IPCCacheServerKey,
         object_group_ids: list[int],
         token_hasher: TokenHasher,
+        engine_id: str | None = None,
     ) -> list[list[ObjectKey]]:
         """Resolve per-object-group object keys from an IPC cache key.
 
@@ -704,15 +701,22 @@ class MPCacheServerContext:
                 ids or not one per complete chunk of ``[0, end)`` (see
                 :func:`check_chunk_hash_key`).
         """
-        check_chunk_hash_key(self, key)
+        check_chunk_hash_key(self, key, engine_id)
         shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
-            *layout_registry_key(key)
+            key.model_name, key.world_size, engine_id
         )
         chunk_size = token_hasher.chunk_size
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
         if session.lookup_ipc_key is None:
             session.lookup_ipc_key = key.no_worker_id_version()
+            if engine_id is not None:
+                session.lookup_layout = (
+                    self.layout_desc_registry.find_attn_desc(
+                        key.model_name, key.world_size, engine_id
+                    ),
+                    shard_replication_desc,
+                )
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
         full_chunk_end = key.end - key.end % chunk_size
@@ -731,6 +735,7 @@ class MPCacheServerContext:
         key: IPCCacheServerKey,
         object_group_ids: list[int],
         token_hasher: TokenHasher,
+        engine_id: str | None = None,
     ) -> list[ObjectKey]:
         """Resolve the object key of the unfull chunk that ends ``key``'s range.
 
@@ -762,7 +767,7 @@ class MPCacheServerContext:
                 [unfull_hash],
                 object_group_ids,
                 self.layout_desc_registry.find_shard_replication_desc(
-                    *layout_registry_key(key)
+                    key.model_name, key.world_size, engine_id
                 ),
                 token_hasher.chunk_size,
             )

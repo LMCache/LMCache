@@ -137,8 +137,8 @@ def test_store_owner_callback_round_trip(
         stores_unfull_chunks=True,
         storage_manager=storage,
         event_bus=MagicMock(),
-        resolve_obj_keys=lambda key, gids, token_hasher: full_chunk_keys,
-        resolve_unfull_chunk_obj_keys=lambda key, gids, token_hasher: keys,
+        resolve_obj_keys=lambda *_args: full_chunk_keys,
+        resolve_unfull_chunk_obj_keys=lambda *_args: keys,
     )
     module = transfer.LMCacheDrivenTransferModule(cast(Any, ctx))
     backend = MagicMock()

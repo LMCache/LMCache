@@ -79,7 +79,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         ended.append(event.metadata)
 
     def resolve_obj_keys(
-        key: Any, group_ids: Any, token_hasher: Any
+        key: Any, group_ids: Any, token_hasher: Any, engine_id: str | None = None
     ) -> list[list[str]]:
         if state.resolving is not None:
             state.resolving()
