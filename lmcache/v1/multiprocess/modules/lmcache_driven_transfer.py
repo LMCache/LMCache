@@ -406,7 +406,9 @@ class ContextEntry:
         return self.token_hasher.chunk_size
 
 
-class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
+class LMCacheDrivenTransferModule(
+    DiscoverableModule, InstanceLivenessTarget, EngineModule
+):
     """Handles LMCache-driven KV cache transfer operations.
 
     Owns GPU context registrations and provides handlers for
