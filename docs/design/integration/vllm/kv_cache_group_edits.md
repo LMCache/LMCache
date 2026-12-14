@@ -4,7 +4,7 @@
 
 `lmcache/integration/vllm/kv_cache_group_edits.py` is the single place where
 vLLM KV cache groups are re-presented ("edited") before LMCache registration.
-The connector calls `apply_kv_cache_group_edits(kv_cache_config, kv_caches)`
+The connector calls `apply_kv_cache_group_edits(kv_cache_config, kv_caches, layout_hints)`
 once in `register_kv_caches`, and the edited dict feeds both engine-group-info
 creation (`kv_cache_groups.py`) and transfer registration.
 
@@ -33,8 +33,9 @@ the config + tensors already resolve.
 
 ## Edits
 
-Both rules apply only to Mamba-hybrid models (the registry is only consulted
-when `kv_cache_config.has_mamba_layers`).
+The Mamba, fused and MLA rules run for Mamba hybrids. Split attention planes
+can also be sub-paged on dense models when the scheduler block exceeds the
+backend kernel block size.
 
 ### 1. Mamba state pages
 
@@ -122,21 +123,26 @@ the stricter logical-order contiguity guard**, so a permuted rank-5 tensor
 (vLLM <= 0.25.x under HND) fails loudly at startup.
 
 vLLM-Ascend registers the same scheduler-versus-kernel mismatch as a `(K, V)`
-pair of rank-4 planes at the kernel block size. Both releases use the same
-registered shape; they differ in how K and V bytes are laid out in memory:
+pair of rank-4 planes at the kernel block size. The layout hint selects the
+token axis independently of how the two planes share storage.
 
-| vLLM-Ascend | shape (each of `K`, `V`) | layout |
+| Hint | Physical shape per plane | Kernel block axis |
 |---|---|---|
-| `<= v0.29` | `(num_kernel_pages, kernel_block_size, num_kv_heads, head_size)` | rank 4; dense K kernel pages, then dense V (one pool or two allocations) |
-| `v0.30` | `(num_kernel_pages, kernel_block_size, num_kv_heads, head_size)` | rank 4; `[K0][V0][K1][V1]…` in one pool (`stride(0)` spans one K row plus the following V row) |
+| NHD, BLNHC or absent | `[pages, kernel, heads, width]` | 1 |
+| HND or BLHNC | `[pages, heads, kernel, width]` | 2 |
 
-On v0.30 the input planes may carry one or more TP-local KV heads on axis 2;
-all of those heads are folded into each kernel row (`row_elems =
-kernel_block_size * num_kv_heads * head_size`). The interleaved matcher
-requires a dense trailing NHD slice on axes 1..3, K/V in the same underlying
-storage with V one row after K, and dim-0 stride `2 * row_bytes`. Whole-tensor
-`is_contiguous()` is intentionally not required because dim 0 skips the
-interleaved partner row.
+For example, with `[15, 2, 128, 256]` under HND and a scheduler block of
+640, three logical blocks each cover five kernel pages. Reading the head
+count as the kernel size would give a ratio of 320 and miss the edit.
+For a dense HND row, a metadata-only view can put the block dimension
+first for both plane rules. This preserves physical byte order, including
+the stride between kernel pages. It is valid for whole-block transfer only.
+
+The interleaved matcher requires a dense trailing slice on axes 1..3,
+K/V in the same storage with V one row after K, and dim-0 stride
+`2 * row_bytes`. Each row contains `kernel * heads * width` elements.
+Whole-tensor contiguity would exclude this layout because dim 0 skips
+the partner row.
 
 Through v0.29, `_SubpagedAttentionContiguousPlaneViewEdit` re-views each plane
 to `(num_logical_blocks, scheduler_block_size, num_kv_heads, head_size)`
@@ -146,14 +152,17 @@ padding absent from the K/V views. v0.30's
 `_SubpagedAttentionInterleavedPlaneViewEdit` re-views the contiguous K+V span
 from K, in the original dtype, as
 `(num_logical_blocks, 2, scheduler_block_size, 1, head_size)`
-(format 2, `NL_X_NB_TWO_BS_NH_HS`). That is the same opaque rank-5 page as
+under NHD, or `(num_logical_blocks, 2, 1, scheduler_block_size, head_size)`
+under HND. That is the same opaque rank-5 page as
 `_SubpagedAttentionViewEdit`. Axis 1 is the first and second half of each
 logical page, not semantic K and V; physical heads are folded into
 `head_size`. The fused rank-4/5 rule is registered before the plane rules; among
-those, the interleaved rule is registered first. A pair that matches neither
-layout is left unchanged. Matching uses strides and contiguity, not the
-vLLM-Ascend version string — the table rows are the layouts those releases
-emit today.
+those, the interleaved rule is registered first. Matching uses physical
+strides and contiguity across vLLM-Ascend releases.
+
+An uncompressed HND attention pair with a smaller kernel block must match
+a verified layout or registration fails. Passing it through would let
+format 16 read the head count as a slot count.
 
 ### 3. Sub-paged MLA
 
@@ -219,12 +228,11 @@ logical-block view can have a pure-K plane). The synthetic head shape
 
 vLLM-Ascend adds two sub-paged attention edits on top of that contract. A
 v0.30 interleaved `(K, V)` pair is re-paged as the same original-dtype rank-5
-opaque page as the fused edit (format 2, `NL_X_NB_TWO_BS_NH_HS`). Its axis 1
+opaque page as the fused edit (format 2 for NHD, 7 for HND). Its axis 1
 mixes true K and V at kernel-page granularity: each synthetic plane is one
 half of the logical page, not a pure K or V plane. The v0.29 contiguous
-reshape keeps K, V, dtype, and heads, and only changes the block axis
-(format 16). The synthetic output follows the `kv_layout` hint, like
-`_SubpagedAttentionViewEdit`.
+reshape keeps K and V separate (format 16). For HND the heads and slots
+within a plane are opaque, with the same total byte count per block.
 
 Byte transport round-trips correctly because store and retrieve share the same
 bijective block-id → bytes mapping. Consequences:
@@ -248,8 +256,8 @@ bijective block-id → bytes mapping. Consequences:
   or the two contiguous halves added together equaling `real_page_size_bytes`
   (falling back to `page_size_bytes` when the spec has no unpadded size). A
   matched layout whose bytes do not tile raises `ValueError` rather than
-  transferring a compressed layout. A pair that is not one of the recognized
-  layouts is left unchanged.
+  transferring a compressed layout. An unmatched HND sub-paged pair fails
+  registration.
 - After edits, every registered tensor's block dim equals its group's
   `kv_cache_spec.block_size`, so the server derives `compress_ratio == 1` for
   these groups.

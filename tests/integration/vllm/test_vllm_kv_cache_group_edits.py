@@ -36,9 +36,21 @@ import sys
 import pytest
 import torch
 
+# First Party
+from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.kv_format.types import KVLayoutName, LayoutHints
+from lmcache.v1.common.utils import (
+    get_block_size,
+    get_num_blocks,
+    get_num_heads,
+    normalize_kv_and_discover_format,
+)
+
 # One registered cache value, mirroring the module's own ``RegisteredKVCache``:
-# a paged KV tensor, or ``[conv_state, ssm_state]`` for Mamba layers.
-_RegisteredKVCache: TypeAlias = torch.Tensor | list[torch.Tensor]
+# a paged KV tensor, split K/V planes, or a Mamba state list.
+_RegisteredKVCache: TypeAlias = (
+    torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...]
+)
 
 # A reported geometry: a Mamba/GDN hybrid whose attention
 # block size vLLM inflated to 1600 to align with the Mamba page, served by a
@@ -236,7 +248,7 @@ def _slice_strided_mamba_kv_cache() -> tuple[list[torch.Tensor], int]:
 
 
 def _hybrid_config(
-    attention_cache: torch.Tensor, attention_spec: _Spec | None = None
+    attention_cache: _RegisteredKVCache, attention_spec: _Spec | None = None
 ) -> tuple[_Config, dict[str, _RegisteredKVCache]]:
     """Build the hybrid group layout: 4 Mamba groups + 1 attention group.
 
@@ -442,14 +454,6 @@ def test_edited_view_detects_under_layout_hint(edits, make_cache, kv_layout, fmt
     detector read block_size (576 for Qwen3.5-0.8B) as the head count.
     None runs the Mamba page view.
     """
-    # First Party
-    from lmcache.v1.common.custom_types import EngineType
-    from lmcache.v1.common.utils import (
-        get_block_size,
-        get_num_heads,
-        normalize_kv_and_discover_format,
-    )
-
     hints = {"kv_layout": kv_layout}
     if make_cache is None:
         caches, page_bytes, physical = _mamba_kv_cache()
@@ -725,6 +729,69 @@ def _subpaged_kv_planes(
         page_size_bytes=page_elems * storage.element_size(),
     )
     return k_plane, v_plane, spec, storage
+
+
+@pytest.mark.parametrize(
+    ("layout", "heads", "contiguous", "hybrid"),
+    [
+        ("HND", 2, False, True),
+        ("BLHNC", 1, False, False),
+        ("HND", 4, True, True),
+    ],
+)
+def test_hnd_plane_registration(
+    edits: ModuleType, layout: KVLayoutName, heads: int, contiguous: bool, hybrid: bool
+) -> None:
+    """Discovery and transfer must see the full byte range of each scheduler ID."""
+    prefix = 17
+    k, v, spec, pool = _subpaged_kv_planes(
+        num_kv_heads=heads,
+        num_logical_blocks=3,
+        prefix_elems=prefix,
+        contiguous=contiguous,
+    )
+    pages, kernel, _, width = k.shape
+    shape = (pages, heads, kernel, width)
+    pair = (k.view(shape), v.view(shape))
+    if contiguous:
+        pair = (pair[0], pair[1].clone())
+        spec.real_page_size_bytes = spec.page_size_bytes
+        spec.page_size_bytes += 256
+    if hybrid:
+        config, caches = _hybrid_config(pair, spec)
+    else:
+        config = _Config([_Group(["attn.0"], spec)], has_mamba_layers=False)
+        caches = {"attn.0": pair}
+
+    hints: LayoutHints = {"kv_layout": layout}
+    edited = edits.apply_kv_cache_group_edits(config, caches, hints)
+    fmt, normalized = normalize_kv_and_discover_format(
+        [edited["attn.0"]], EngineType.VLLM, hints
+    )
+    assert get_block_size(normalized, fmt) == spec.block_size
+    assert get_num_blocks(normalized, fmt) == 3
+    sources: tuple[torch.Tensor, ...]
+    if contiguous:
+        assert fmt.name == "NL_X_TWO_X_NB_BS_NH_HS"
+        sources = pair
+        planes = normalized[0]
+    else:
+        assert fmt.name == "NL_X_NB_TWO_NH_BS_HS"
+        sources = (pool[prefix:],)
+        planes = [normalized[0]]
+    for plane, source in zip(planes, sources, strict=True):
+        assert plane.data_ptr() == source.data_ptr()
+        assert torch.equal(plane.view(3, -1), source.view(3, -1))
+
+
+def test_hnd_subpages_must_tile(edits: ModuleType) -> None:
+    """A raw HND pair cannot safely fall back to the NHD two-plane format."""
+    k, v, spec, _ = _subpaged_kv_planes(num_kv_heads=2)
+    shape = (k.shape[0], 2, 8, 4)
+    spec.page_size_bytes += 256
+    config, caches = _hybrid_config((k.view(shape), v.view(shape)), spec)
+    with pytest.raises(ValueError, match="attn.0.*HND"):
+        edits.apply_kv_cache_group_edits(config, caches, {"kv_layout": "HND"})
 
 
 @pytest.mark.parametrize("num_kv_heads", [1, 4])

@@ -88,7 +88,7 @@ int64_t query_ub_budget_bytes() {
 struct PreparedGroup {
   kvcache_ops::BlockTransferLayout layout{};
   bool separate_plane = false;  // format 16: (layer, plane, block) work items
-  bool one_pointer_per_layer = false;  // format 2: ptrs[layer] + plane offset
+  bool one_pointer_per_layer = false;  // formats 2/7: ptrs[layer] + offset
   int32_t nl = 0;
   int32_t nb = 0;
   int32_t bs = 0;
@@ -100,18 +100,22 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
                             EngineKVFormat engine_kv_format,
                             int64_t slots_per_object, int64_t ub_bytes) {
   PageBufferShapeDesc sd = shape_desc;
-  // Format 2 is one [NB, 2, BS, NH, HS] tensor per layer. The pointer table
-  // stays one base pointer per layer; plane addresses are base + offset.
-  // Axis 1 is two equal slabs (semantic K/V, or opaque page halves).
-  // Its LMC geometry matches format 16.
-  const bool fmt2 = engine_kv_format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
+  // The two axis-1 slabs share a base pointer. A single head makes
+  // [1, BS, HS] byte-identical to [BS, 1, HS], including opaque pages
+  // produced by the Mamba and interleaved attention edits.
+  const bool fmt7 = engine_kv_format == EngineKVFormat::NL_X_NB_TWO_NH_BS_HS;
+  TORCH_CHECK(!fmt7 || sd.nh == 1,
+              "format 7 requires one head, got nh=", sd.nh);
+  const bool stacked =
+      engine_kv_format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS || fmt7;
   const bool fmt13 = engine_kv_format == EngineKVFormat::NL_X_NB_BS_NH_CS;
   const bool separate =
-      engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS || fmt2;
+      engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS || stacked;
   const bool fmt17 = engine_kv_format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
   TORCH_CHECK(fmt13 || separate || fmt17,
               "The Ascend block-level MP transfer currently supports "
-              "NL_X_NB_TWO_BS_NH_HS (2), NL_X_NB_BS_NH_CS (13), "
+              "NL_X_NB_TWO_BS_NH_HS (2), NL_X_NB_TWO_NH_BS_HS (7, nh=1), "
+              "NL_X_NB_BS_NH_CS (13), "
               "NL_X_TWO_X_NB_BS_NH_HS (16), and "
               "NL_X_NP_X_NB_BS_ONE_HS (17), "
               "got ",
@@ -142,30 +146,20 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
             : checked_mul(sd.bs, scalar_row, "format 13 block stride bytes");
   }
 
-  // Bytes from each layer's base data_ptr() to plane p. Only format 2 has a
+  // Bytes from each layer's base data_ptr() to plane p. Only stacked KV has a
   // non-zero offset; every other format's pointer table already has one
   // entry per plane. Derived here because the descriptor carries no offsets.
   int64_t plane_base_offsets[kvcache_ops::kMaxPlanes] = {0, 0, 0, 0};
 
-  // Format 2 is one [NB, 2, BS, NH, HS] tensor. The scalar descriptor
-  // fixes both plane addresses, so fill them here.
-  if (fmt2) {
-    const int64_t row =
-        checked_mul(checked_mul(static_cast<int64_t>(sd.nh), sd.hs, "nh * hs"),
-                    sd.element_size, "format 2 row bytes");
-    const int64_t half = checked_mul(sd.bs, row, "format 2 half page");
-    const int64_t tight_elems = checked_mul(
-        int64_t{2},
-        checked_mul(sd.bs,
-                    checked_mul(static_cast<int64_t>(sd.nh), sd.hs, "nh * hs"),
-                    "bs * nh * hs"),
-        "format 2 tight block elems");
-    const int64_t block_elems =
-        sd.block_stride_elems > 0 ? sd.block_stride_elems : tight_elems;
-    const int64_t block_bytes = checked_mul(block_elems, sd.element_size,
-                                            "format 2 block stride bytes");
+  if (stacked) {
+    const int64_t half = checked_mul(sd.bs, scalar_row, "stacked KV half page");
+    const int64_t block_bytes =
+        sd.block_stride_elems > 0
+            ? checked_mul(sd.block_stride_elems, sd.element_size,
+                          "stacked KV block stride bytes")
+            : checked_mul(int64_t{2}, half, "stacked KV block bytes");
     sd.num_planes = 2;
-    sd.plane_slot_bytes[0] = sd.plane_slot_bytes[1] = row;
+    sd.plane_slot_bytes[0] = sd.plane_slot_bytes[1] = scalar_row;
     sd.plane_block_stride_bytes[0] = sd.plane_block_stride_bytes[1] =
         block_bytes;
     plane_base_offsets[1] = half;
@@ -233,13 +227,13 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
                 "plane ", p, " LMC row gap (", scalar_row - payload,
                 ") exceeds the DataCopyPad GM gap range");
     const int64_t base_offset = plane_base_offsets[p];
-    if (fmt2) {
+    if (stacked) {
       const int64_t reach =
-          checked_add(base_offset, span, "format 2 plane reach");
-      TORCH_CHECK(reach <= block_stride, "format 2 plane ", p,
+          checked_add(base_offset, span, "stacked KV plane reach");
+      TORCH_CHECK(reach <= block_stride, "stacked KV plane ", p,
                   " offset + block span (", reach,
                   ") exceeds the block stride (", block_stride, ")");
-      // The probe above starts at offset 0. Format 2 also reaches base_offset.
+      // Stacked KV must also account for the plane offset.
       checked_add(checked_mul(sd.nb - 1, block_stride, "plane address range"),
                   reach, "plane address range");
     }
@@ -272,7 +266,7 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
       kGmAlignBytes, "; otherwise adjacent LMC pages share a 32B line");
 
   group.separate_plane = separate;
-  group.one_pointer_per_layer = fmt2;
+  group.one_pointer_per_layer = stacked;
   group.nl = sd.nl;
   group.nb = sd.nb;
   group.bs = sd.bs;
