@@ -1,11 +1,11 @@
 lmcache server
 ==============
 
-The ``lmcache server`` command launches the standalone LMCache
-Multi-Process (MP) server, which exposes a configurable ZMQ or gRPC request
-endpoint and an HTTP frontend (status, healthcheck, cache-clear, checksum
-APIs). It is the server that ``lmcache describe``, ``lmcache ping kvcache``,
-``lmcache kvcache``, and ``lmcache bench server`` talk to.
+The ``lmcache server`` command launches the standalone LMCache Multi-Process
+(MP) server, which exposes a gRPC request endpoint and an HTTP frontend (status,
+healthcheck, cache-clear, checksum APIs). It is the server that
+``lmcache describe``, ``lmcache ping kvcache``, ``lmcache kvcache``, and
+``lmcache bench server`` talk to.
 
 .. note::
 
@@ -78,7 +78,7 @@ Commonly used flags include:
        ``pygrpc-native`` package is installed and ``aio`` otherwise.
    * - ``--api-key-file PATH``
      - Read a key accepted by the HTTP API and the request transport. Repeat
-       during key rotation. Both ZMQ and gRPC enforce it; see
+       during key rotation. The gRPC server enforces it; see
        :doc:`/mp/request_transport`.
    * - ``--coordinator-url URL``
      - Register with an MP coordinator at this base URL (e.g.

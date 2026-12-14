@@ -7,7 +7,7 @@ in the multiprocess cache server.
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import TYPE_CHECKING, Any, Optional, overload
 import threading
 import time
 
@@ -26,6 +26,10 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ReadReservation
 from lmcache.v1.distributed.l1_manager import validate_read_locks
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 logger = init_logger(__name__)
 
@@ -63,6 +67,7 @@ class Session:
         default_factory=set, repr=False
     )
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
@@ -117,7 +122,7 @@ class Session:
         Two calling conventions are supported (declared via ``@overload``)::
 
             get_hashes(start, end)  # explicit end
-            get_hashes(start)       # end = last full-chunk boundary
+            get_hashes(start)  # end = last full-chunk boundary
 
         Args:
             start: Start token index (must be aligned to chunk_size).
@@ -233,10 +238,13 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey) -> None:
+    def begin_lookup(
+        self, key: IPCCacheServerKey, layout: "LayoutDescEntry | None" = None
+    ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
             self.lookup_ipc_key = key
+            self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self.prefetch_read_generations = {}

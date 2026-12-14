@@ -8,13 +8,6 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
-from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
-from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
@@ -23,6 +16,21 @@ from lmcache.v1.memory_management import (
     _allocate_cpu_memory,
     _free_cpu_memory,
     _read_hugepage_info,
+)
+from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+    GPUMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
+    PagedTensorMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
+    PinMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
 )
 
 HUGEPAGE_SIZE = 2 * 1024 * 1024  # MAP_HUGE_2MB
@@ -542,7 +550,7 @@ class TestLazyMemoryAllocator:
         on CPU-only builds.
         """
         # First Party
-        from lmcache.v1.memory_allocators.lazy_memory_allocator import (
+        from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
             LazyMemoryAllocator,
         )
 
