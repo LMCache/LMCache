@@ -404,6 +404,28 @@ class _QStoreHarness:
     HINTS = {"kv_layout": "HND"}
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        @contextmanager
+        def _null_ctx(*_args: Any, **_kwargs: Any) -> Iterator[None]:
+            yield
+
+        class _CompletedEvent:
+            def record(self) -> None:
+                pass
+
+            def query(self) -> bool:
+                return True
+
+        monkeypatch.setattr(
+            qstore_mod,
+            "torch_dev",
+            SimpleNamespace(
+                device=_null_ctx,
+                stream=_null_ctx,
+                Event=_CompletedEvent,
+                empty_cache=lambda: None,
+                ipc_collect=lambda: None,
+            ),
+        )
         monkeypatch.setattr(qstore_mod, "build_dma_contexts", lambda *_a, **_k: None)
         monkeypatch.setattr(
             qstore_mod, "submit_callback_to_stream", lambda *_a, **_k: None
