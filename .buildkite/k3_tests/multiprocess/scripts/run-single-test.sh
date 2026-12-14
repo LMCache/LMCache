@@ -57,11 +57,10 @@ export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}"
 engine_configure_defaults
 
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-    zmq) export LMCACHE_REQUEST_SCHEME="tcp" ;;
     grpc) export LMCACHE_REQUEST_SCHEME="grpc" ;;
     *)
         echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'"
-        echo "Valid values: zmq, grpc"
+        echo "Valid values: grpc"
         exit 1
         ;;
 esac

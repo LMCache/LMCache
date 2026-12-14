@@ -32,7 +32,18 @@ from lmcache.v1.transport.server_module import (
 
 
 class RequestClient(Protocol):
-    """Typed, transport-neutral contract for multiprocess RPC clients."""
+    """Typed, transport-neutral contract for multiprocess RPC clients.
+
+    For ``store``, ``retrieve``, and the engine-driven prepare and commit
+    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
+    match the KV cache registration selected by ``instance_id``. The server
+    relies on this match to reuse the registered token hasher for transfer.
+
+    For ``store_q``, the same fields must match the Q ring registration.
+    For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target
+    cache registration and ``instance_id`` identifies the Q ring used for
+    the transfer.
+    """
 
     @rpc_method
     def register_kv_cache(
@@ -55,10 +66,9 @@ class RequestClient(Protocol):
         server default.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
-        A rejection raises MPRequestError with the server's reason and code
-        INVALID_ARGUMENT on gRPC or invalid_argument on ZMQ, where the details
-        include the operation name. A gRPC outage raises MPServerUnavailableError;
-        a ZMQ wait can expire with LMCacheTimeoutError, as before.
+        A rejection raises MPRequestError with code INVALID_ARGUMENT and the
+        server's reason. A transport disconnect raises MPServerUnavailableError,
+        and a caller wait timeout raises LMCacheTimeoutError.
         Profiles do not activate native event output; bindings come separately.
         """
         ...

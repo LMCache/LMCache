@@ -16,6 +16,8 @@ import enum
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
+from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
 
 if TYPE_CHECKING:
@@ -52,24 +54,10 @@ group: serving a prefix needs every chunk of it present."""
 
 _VALID_FETCHING_POLICIES = frozenset(get_args(FetchingPolicy))
 
-
-def get_kv_worker_ids(world_size: int, tp_replicas: int, dcp_shards: int) -> list[int]:
-    """Return the worker IDs that key a group's distinct KV shards.
-
-    Args:
-        world_size: Number of workers in the KV world.
-        tp_replicas: Consecutive workers sharing the group; must be positive.
-        dcp_shards: Distinct token shards within each replicated group.
-
-    Returns:
-        The first worker holding each shard, in rank order. With no replication
-        (``tp_replicas == dcp_shards == 1``), every worker keys its own object.
-    """
-    return [
-        first + shard
-        for first in range(0, world_size, tp_replicas)
-        for shard in range(dcp_shards)
-    ]
+UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
+"""``extra_attributes`` flag on the key of an unfull chunk (the trailing
+partial chunk of a prompt); see :func:`is_unfull_chunk` and
+:func:`is_l1_only`."""
 
 
 def _lookup_kv_ranks(
@@ -103,6 +91,17 @@ def _lookup_kv_ranks(
         )
         for worker_id in worker_ids
     ]
+
+
+def _get_object_identity_tags(
+    request_configs: Mapping[str, object] | None,
+    chunk_size: int | None,
+) -> Mapping[str, str]:
+    """Return request tags plus the internal unfull-chunk namespace."""
+    tags = get_request_tags(request_configs)
+    if chunk_size is None:
+        return tags
+    return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
 
 
 class Tier(str, enum.Enum):
@@ -192,95 +191,142 @@ class MemoryTags:
     """Where the bytes reside relative to this host."""
 
 
-def validate_identity_tags(tags: Mapping[str, str]) -> None:
-    """Validate identity tag names and values."""
-    for name, value in tags.items():
-        if not isinstance(name, str) or not name or not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
+@dataclass(frozen=True)
+class ShardReplicationDesc:
+    """Per object group, how one chunk's KV is spread over the kv ranks.
 
+    ``group_tp_replicas[g]`` consecutive kv ranks (one tensor-parallel group)
+    hold identical copies of object group ``g``, so they store it once; ``1``
+    stores the group per rank. Under decode context parallelism those ranks
+    hold ``group_dcp_shards[g]`` token shards instead of full copies, rank
+    ``w`` holding shard ``w % group_dcp_shards[g]``. Both tuples are indexed
+    by object group and are empty when no group is replicated, the default.
 
-def get_request_tags(
-    request_configs: Mapping[str, object] | None,
-) -> Mapping[str, str]:
-    """Extract and canonicalize matching tags from request configuration.
+    Examples, for one chunk of object group ``0`` with 8 kv ranks:
 
-    Args:
-        request_configs: Request metadata whose ``lmcache.tag.*`` entries
-            define matching dimensions.
-
-    Returns:
-        An immutable mapping with the prefix removed and names sorted.
-
-    Raises:
-        ValueError: A matching tag name is empty, reserved for internal use,
-            or its value is not a string.
+    - ``ShardReplicationDesc()``: every rank holds its own shard. 8 objects, keyed
+      by ranks 0..7, each read by 1 worker.
+    - ``ShardReplicationDesc((8,), (1,))``: a model whose group is replicated on
+      every rank (multi-head latent attention). 1 object, keyed by rank 0,
+      read by 8 workers.
+    - ``ShardReplicationDesc((8,), (2,))``: the same model under DCP=2. 2 objects,
+      keyed by ranks 0 and 1, each read by 4 workers.
+    - ``ShardReplicationDesc((8,), (8,))``: DCP=8. 8 objects, keyed by ranks 0..7,
+      each read by 1 worker.
+    - ``ShardReplicationDesc((8, 1), (2, 1))``: a hybrid model whose object group
+      ``1`` is head-sharded: group ``0`` as in the DCP=2 row, group ``1`` as
+      in the first row.
     """
-    tags: dict[str, str] = {}
-    for name, value in (request_configs or {}).items():
-        if not name.startswith("lmcache.tag."):
-            continue
-        if not isinstance(value, str):
-            raise ValueError("tags require non-empty string names and string values")
-        tag_name = name.removeprefix("lmcache.tag.")
-        if tag_name == CHUNK_SIZE_TAG:
+
+    group_tp_replicas: tuple[int, ...] = ()
+    group_dcp_shards: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.group_dcp_shards and len(self.group_dcp_shards) != len(
+            self.group_tp_replicas
+        ):
             raise ValueError(
-                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
+                f"ShardReplicationDesc: group_dcp_shards has "
+                f"{len(self.group_dcp_shards)} entries but group_tp_replicas "
+                f"has {len(self.group_tp_replicas)}"
             )
-        tags[tag_name] = value
-    validate_identity_tags(tags)
-    return freeze_dict(tags, sort_keys=True)
+
+    @property
+    def num_object_groups(self) -> int:
+        """Object groups described; ``0`` for the no-replication default."""
+        return len(self.group_tp_replicas)
+
+    def tp_replicas(self, object_group_idx: int) -> int:
+        """Consecutive kv ranks holding identical copies of the group; 1 when
+        the group is stored per rank."""
+        if not self.group_tp_replicas:
+            return 1
+        return self.group_tp_replicas[object_group_idx]
+
+    def dcp_shards(self, object_group_idx: int) -> int:
+        """Token shards the group's ``tp_replicas`` consecutive ranks are
+        split into; 1 without DCP."""
+        if not self.group_dcp_shards:
+            return 1
+        return self.group_dcp_shards[object_group_idx]
+
+    def num_kv_readers(self, object_group_idx: int) -> int:
+        """Workers that retrieve one object of the group: the ranks sharing
+        one token shard, ``tp_replicas // dcp_shards`` (8 for TP=8 DCP=1, 4
+        for TP=8 DCP=2); 1 for a group stored per rank."""
+        return max(
+            1, self.tp_replicas(object_group_idx) // self.dcp_shards(object_group_idx)
+        )
 
 
-def _get_object_identity_tags(
-    request_configs: Mapping[str, object] | None,
-    chunk_size: int | None,
-) -> Mapping[str, str]:
-    """Return request tags plus the internal unfull-chunk namespace."""
-    tags = get_request_tags(request_configs)
-    if chunk_size is None:
-        return tags
-    return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
+DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
+"""Every object group stored per rank; the default when a registration
+replicates nothing."""
+
+
+class PrefetchLockMode(enum.Enum):
+    """Whether a prefetch read-locks the objects it makes resident.
+
+    ``LOCK`` -- the prefetched objects are read-locked until the caller
+    releases them.
+
+    ``NO_LOCK`` -- the prefetched objects are left resident and unlocked
+    (immediately evictable).
+    """
+
+    LOCK = enum.auto()
+    NO_LOCK = enum.auto()
+
+
+class PrefetchPriority(enum.Enum):
+    """The order in which waiting prefetch requests are admitted.
+
+    ``NORMAL`` -- waits in arrival order under the in-flight watermark.
+
+    ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
+    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
+    new lookups cannot take the budget an admitted lookup needs to finish.
+    """
+
+    NORMAL = enum.auto()
+    HIGH = enum.auto()
 
 
 @dataclass(frozen=True)
-class ObjectKeyIdentity:
-    """Matching fields shared by local objects and internal wire messages."""
+class ModuleMemoryCapacity:
+    """One compartment's declared capacity: an L1 medium or an L2 adapter.
 
-    chunk_hash: bytes
-    kv_rank: int
-    model_name: str
-    object_group_id: int = 0
-    cache_salt: str = ""
-    tags: Mapping[str, str] = field(default_factory=dict)
+    Keyed on the same ``(tier, backend)`` axis cache events use.
 
-    def __post_init__(self) -> None:
-        if "@" in self.model_name:
-            raise ValueError("model_name must not contain '@'")
-        if self.object_group_id < 0:
-            raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
-            raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
-        if len(self.cache_salt) > 128:
-            raise ValueError("cache_salt exceeds max length 128")
-        validate_identity_tags(self.tags)
-        object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
-
-
-L1_ONLY_ATTRIBUTE = "_lmcache_internal.l1_only"
-"""``extra_attributes`` flag on a key whose object is read from L1 only, so
-the store controller never sends it to an L2 adapter."""
-
-
-def is_l1_only(key: "ObjectKey") -> bool:
-    """Return whether ``key``'s object must never be stored to L2.
-
-    Args:
-        key: The object key to check.
-
-    Returns:
-        True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
+    Attributes:
+        tier: ``Tier.L1`` or ``Tier.L2``.
+        backend: Medium within the tier (``"dram"``, ``"devdax"``,
+            ``"gds"``, or an L2 adapter type such as ``"s3"``).
+        capacity_bytes: Declared usable capacity. ``0`` means undeclared --
+            reported as unknown, not as full.
+        shared: Set when instances mount this pool, so its capacity must
+            not be summed across them.
     """
-    return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
+
+    tier: "Tier"
+    backend: str
+    capacity_bytes: int
+    shared: bool = False
+
+
+@dataclass(frozen=True)
+class CapacitySnapshot:
+    """This server's memory capacities at one point in time.
+
+    Carries no revision: the cache-event subscriber numbers declarations as
+    it emits them, on the single event-bus drain thread, so the number and
+    the topology it labels cannot come apart.
+
+    Attributes:
+        modules: One entry per memory compartment.
+    """
+
+    modules: tuple["ModuleMemoryCapacity", ...]
 
 
 @dataclass(frozen=True, init=False)
@@ -565,43 +611,6 @@ class EncodedObjectKey:
 
 
 @dataclass(frozen=True)
-class ModuleMemoryCapacity:
-    """One compartment's declared capacity: an L1 medium or an L2 adapter.
-
-    Keyed on the same ``(tier, backend)`` axis cache events use.
-
-    Attributes:
-        tier: ``Tier.L1`` or ``Tier.L2``.
-        backend: Medium within the tier (``"dram"``, ``"devdax"``,
-            ``"gds"``, or an L2 adapter type such as ``"s3"``).
-        capacity_bytes: Declared usable capacity. ``0`` means undeclared --
-            reported as unknown, not as full.
-        shared: Set when instances mount this pool, so its capacity must
-            not be summed across them.
-    """
-
-    tier: "Tier"
-    backend: str
-    capacity_bytes: int
-    shared: bool = False
-
-
-@dataclass(frozen=True)
-class CapacitySnapshot:
-    """This server's memory capacities at one point in time.
-
-    Carries no revision: the cache-event subscriber numbers declarations as
-    it emits them, on the single event-bus drain thread, so the number and
-    the topology it labels cannot come apart.
-
-    Attributes:
-        modules: One entry per memory compartment.
-    """
-
-    modules: tuple["ModuleMemoryCapacity", ...]
-
-
-@dataclass(frozen=True)
 class KeyEntry:
     """One entry in a :class:`KeyListPage` including the encoded object
     key and its object size."""
@@ -620,107 +629,6 @@ class KeyListPage:
     next_page_token: str | None
     """``None`` means this is the last page. Otherwise pass the token
     verbatim to the next call to fetch the next page."""
-
-
-@dataclass(frozen=True)
-class ShardReplicationDesc:
-    """Per object group, how one chunk's KV is spread over the kv ranks.
-
-    ``group_tp_replicas[g]`` consecutive kv ranks (one tensor-parallel group)
-    hold identical copies of object group ``g``, so they store it once; ``1``
-    stores the group per rank. Under decode context parallelism those ranks
-    hold ``group_dcp_shards[g]`` token shards instead of full copies, rank
-    ``w`` holding shard ``w % group_dcp_shards[g]``. Both tuples are indexed
-    by object group and are empty when no group is replicated, the default.
-
-    Examples, for one chunk of object group ``0`` with 8 kv ranks:
-
-    - ``ShardReplicationDesc()``: every rank holds its own shard. 8 objects, keyed
-      by ranks 0..7, each read by 1 worker.
-    - ``ShardReplicationDesc((8,), (1,))``: a model whose group is replicated on
-      every rank (multi-head latent attention). 1 object, keyed by rank 0,
-      read by 8 workers.
-    - ``ShardReplicationDesc((8,), (2,))``: the same model under DCP=2. 2 objects,
-      keyed by ranks 0 and 1, each read by 4 workers.
-    - ``ShardReplicationDesc((8,), (8,))``: DCP=8. 8 objects, keyed by ranks 0..7,
-      each read by 1 worker.
-    - ``ShardReplicationDesc((8, 1), (2, 1))``: a hybrid model whose object group
-      ``1`` is head-sharded: group ``0`` as in the DCP=2 row, group ``1`` as
-      in the first row.
-    """
-
-    group_tp_replicas: tuple[int, ...] = ()
-    group_dcp_shards: tuple[int, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.group_dcp_shards and len(self.group_dcp_shards) != len(
-            self.group_tp_replicas
-        ):
-            raise ValueError(
-                f"ShardReplicationDesc: group_dcp_shards has "
-                f"{len(self.group_dcp_shards)} entries but group_tp_replicas "
-                f"has {len(self.group_tp_replicas)}"
-            )
-
-    @property
-    def num_object_groups(self) -> int:
-        """Object groups described; ``0`` for the no-replication default."""
-        return len(self.group_tp_replicas)
-
-    def tp_replicas(self, object_group_idx: int) -> int:
-        """Consecutive kv ranks holding identical copies of the group; 1 when
-        the group is stored per rank."""
-        if not self.group_tp_replicas:
-            return 1
-        return self.group_tp_replicas[object_group_idx]
-
-    def dcp_shards(self, object_group_idx: int) -> int:
-        """Token shards the group's ``tp_replicas`` consecutive ranks are
-        split into; 1 without DCP."""
-        if not self.group_dcp_shards:
-            return 1
-        return self.group_dcp_shards[object_group_idx]
-
-    def num_kv_readers(self, object_group_idx: int) -> int:
-        """Workers that retrieve one object of the group: the ranks sharing
-        one token shard, ``tp_replicas // dcp_shards`` (8 for TP=8 DCP=1, 4
-        for TP=8 DCP=2); 1 for a group stored per rank."""
-        return max(
-            1, self.tp_replicas(object_group_idx) // self.dcp_shards(object_group_idx)
-        )
-
-
-DEFAULT_SHARD_REPLICATION_DESC = ShardReplicationDesc()
-"""Every object group stored per rank; the default when a registration
-replicates nothing."""
-
-
-class PrefetchLockMode(enum.Enum):
-    """Whether a prefetch read-locks the objects it makes resident.
-
-    ``LOCK`` -- the prefetched objects are read-locked until the caller
-    releases them.
-
-    ``NO_LOCK`` -- the prefetched objects are left resident and unlocked
-    (immediately evictable).
-    """
-
-    LOCK = enum.auto()
-    NO_LOCK = enum.auto()
-
-
-class PrefetchPriority(enum.Enum):
-    """The order in which waiting prefetch requests are admitted.
-
-    ``NORMAL`` -- waits in arrival order under the in-flight watermark.
-
-    ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
-    sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
-    new lookups cannot take the budget an admitted lookup needs to finish.
-    """
-
-    NORMAL = enum.auto()
-    HIGH = enum.auto()
 
 
 @dataclass(frozen=True)
@@ -907,6 +815,86 @@ class PrefetchResult:
         return self._l2_hit_count
 
 
+def get_kv_worker_ids(world_size: int, tp_replicas: int, dcp_shards: int) -> list[int]:
+    """Return the worker IDs that key a group's distinct KV shards.
+
+    Args:
+        world_size: Number of workers in the KV world.
+        tp_replicas: Consecutive workers sharing the group; must be positive.
+        dcp_shards: Distinct token shards within each replicated group.
+
+    Returns:
+        The first worker holding each shard, in rank order. With no replication
+        (``tp_replicas == dcp_shards == 1``), every worker keys its own object.
+    """
+    return [
+        first + shard
+        for first in range(0, world_size, tp_replicas)
+        for shard in range(dcp_shards)
+    ]
+
+
+def get_request_tags(
+    request_configs: Mapping[str, object] | None,
+) -> Mapping[str, str]:
+    """Extract and canonicalize matching tags from request configuration.
+
+    Args:
+        request_configs: Request metadata whose ``lmcache.tag.*`` entries
+            define matching dimensions.
+
+    Returns:
+        An immutable mapping with the prefix removed and names sorted.
+
+    Raises:
+        ValueError: A matching tag name is empty, reserved for internal use,
+            or its value is not a string.
+    """
+    tags: dict[str, str] = {}
+    for name, value in (request_configs or {}).items():
+        if not name.startswith("lmcache.tag."):
+            continue
+        if not isinstance(value, str):
+            raise ValueError("tags require non-empty string names and string values")
+        tag_name = name.removeprefix("lmcache.tag.")
+        if tag_name == CHUNK_SIZE_TAG:
+            raise ValueError(
+                f"lmcache.tag.{CHUNK_SIZE_TAG} is reserved for internal use"
+            )
+        tags[tag_name] = value
+    validate_identity_tags(tags)
+    return freeze_dict(tags, sort_keys=True)
+
+
+def is_unfull_chunk(key: "ObjectKey") -> bool:
+    """Return whether ``key`` is the key of an unfull chunk.
+
+    The default write policy places such keys in the unfull-chunk L1 (see
+    ``StorageManagerConfig.unfull_chunk_l1_size_in_bytes``).
+
+    Args:
+        key: The object key to check.
+
+    Returns:
+        True when ``key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE]`` is true.
+    """
+    return bool(key.extra_attributes.get(UNFULL_CHUNK_ATTRIBUTE, False))
+
+
+def is_l1_only(key: "ObjectKey") -> bool:
+    """Return whether ``key``'s object must never be stored to L2.
+
+    Args:
+        key: The object key to check.
+
+    Returns:
+        True for the key of an unfull chunk (:func:`is_unfull_chunk`):
+        lookups read unfull chunks from L1 only, so an L2 copy would never be
+        read.
+    """
+    return is_unfull_chunk(key)
+
+
 def ipc_key_to_object_keys(
     ipc_key: "IPCCacheServerKey",
     chunk_hashes: list[bytes],
@@ -948,32 +936,39 @@ def ipc_key_to_object_keys(
         list[list[ObjectKey]]: The i-th element is the list of ObjectKeys
         for ``object_group_ids[i]``.
     """
-    cache_salt = ipc_key.cache_salt
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
-    return [
-        [
-            ObjectKey(
-                chunk_hash=chunk_hash,
-                model_name=ipc_key.model_name,
-                kv_rank=kv_rank,
-                object_group_id=object_group_id,
-                cache_salt=cache_salt,
-                extra_attributes=extra_attributes,
-                tags=tags,
-            )
-            for chunk_hash in chunk_hashes
-            for kv_rank in _lookup_kv_ranks(
-                ipc_key,
-                shard_replication_desc.tp_replicas(object_group_id),
-                shard_replication_desc.dcp_shards(object_group_id),
-            )
-        ]
-        for object_group_id in object_group_ids
-    ]
+    if not chunk_hashes:
+        return [[] for _ in object_group_ids]
+
+    keys: list[list[ObjectKey]] = []
+    for object_group_id in object_group_ids:
+        kv_ranks = _lookup_kv_ranks(
+            ipc_key,
+            shard_replication_desc.tp_replicas(object_group_id),
+            shard_replication_desc.dcp_shards(object_group_id),
+        )
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
+                for chunk_hash in chunk_hashes
+                for kv_rank in kv_ranks
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        keys.append(
+            [
+                ObjectKey(identity=i, extra_attributes=extra_attributes)
+                for i in identities
+            ]
+        )
+    return keys
 
 
 def ipc_key_to_grouped_object_keys(
@@ -1041,24 +1036,31 @@ def ipc_key_to_grouped_object_keys(
             )
         window = attn_desc.num_chunks_in_sw[object_group_id]
         num_kv_readers = shard_replication_desc.num_kv_readers(object_group_id)
-        for kv_rank in _lookup_kv_ranks(
+        kv_ranks = _lookup_kv_ranks(
             ipc_key,
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
-        ):
+        )
+        # One batch for the whole group, rank-major: row r is the r-th slice.
+        identities = ObjectKeyIdentity.for_chunks(
+            (
+                (chunk_hash, kv_rank)
+                for kv_rank in kv_ranks
+                for chunk_hash in chunk_hashes
+            ),
+            ipc_key.model_name,
+            object_group_id,
+            ipc_key.cache_salt,
+            tags,
+        )
+        num_chunks = len(chunk_hashes)
+        for row in range(len(kv_ranks)):
+            row_identities = identities[row * num_chunks : (row + 1) * num_chunks]
             rows.append(
                 GroupedObjectKeys(
                     keys=[
-                        ObjectKey(
-                            chunk_hash=chunk_hash,
-                            model_name=ipc_key.model_name,
-                            kv_rank=kv_rank,
-                            object_group_id=object_group_id,
-                            cache_salt=ipc_key.cache_salt,
-                            extra_attributes=extra_attributes,
-                            tags=tags,
-                        )
-                        for chunk_hash in chunk_hashes
+                        ObjectKey(identity=i, extra_attributes=extra_attributes)
+                        for i in row_identities
                     ],
                     object_group_id=object_group_id,
                     layout_desc=layout_desc,

@@ -21,7 +21,7 @@ $ lmcache describe kvcache --url http://localhost:8000
 
 ============ LMCache KV Cache Service ============
 Health:                                  OK
-ZMQ endpoint:                            tcp://localhost:5555
+gRPC endpoint:                           grpc://localhost:5555
 HTTP endpoint:                           http://localhost:8000
 Engine type:                             blend
 Chunk size:                              256
@@ -265,11 +265,11 @@ matching the `describe {kvcache,engine}` pattern in
 
 ### 2. `--url` points to the HTTP endpoint
 
-The original design doc example shows `--url localhost:5555` (ZMQ port), but also
+The original design doc example shows `--url localhost:5555` (gRPC port), but also
 states that `describe kvcache` "gathers data from ... `/status` (HTTP)". The
 HTTP `/status` endpoint already exposes **all** data needed (engine type, chunk
 size, L1 memory, eviction policy, cached objects, health, sessions, etc.). Using
-HTTP as the sole data source keeps the CLI simple — no ZMQ client needed.
+HTTP as the sole data source keeps the CLI simple — no request client needed.
 
 `--url` accepts the HTTP base URL (e.g., `http://localhost:8000`). The command
 normalizes it (adds `http://` if missing) and appends `/status`.
@@ -279,7 +279,7 @@ normalizes it (adds `http://` if missing) and appends `/status`.
 | Display label | Machine key | Source in `/status` response |
 |---|---|---|
 | Health | `health` | `is_healthy` → `"OK"` / `"UNHEALTHY"` |
-| ZMQ endpoint | `zmq_endpoint` | `zmq_endpoint` **(new — see Server-Side Changes)** |
+| gRPC endpoint | `grpc_endpoint` | `grpc_endpoint` **(new — see Server-Side Changes)** |
 | HTTP endpoint | `http_endpoint` | `http_endpoint` **(new — see Server-Side Changes)** |
 | Engine type | `engine_type` | `engine_type` |
 | Chunk size | `chunk_size` | `chunk_size` |
@@ -375,11 +375,11 @@ The CLI formats this as a human-readable string (e.g., `2h 14m 32s`).
 
 **File:** `lmcache/v1/multiprocess/server.py`
 
-Currently `MPCacheServer` does not know the ZMQ or HTTP addresses — those live in
+Currently `MPCacheServer` does not know the gRPC or HTTP addresses — those live in
 `MPServerConfig` and `HTTPFrontendConfig`, which are only available in
 `run_cache_server()` / `run_http_server()`.
 
-**Option A — engine constructor params:** Add optional `zmq_endpoint: str | None`
+**Option A — engine constructor params:** Add optional `grpc_endpoint: str | None`
 and `http_endpoint: str | None` kwargs to `MPCacheServer.__init__()`. Callers
 (`run_cache_server` at line 787, and the blend variant) pass these when available.
 `report_status()` includes them.
@@ -396,7 +396,7 @@ engine = MPCacheServer(
     storage_manager_config=storage_manager_config,
     chunk_size=mp_config.chunk_size,
     hash_algorithm=mp_config.hash_algorithm,
-    zmq_endpoint=f"tcp://{mp_config.host}:{mp_config.port}",
+    grpc_endpoint=f"grpc://{mp_config.host}:{mp_config.port}",
 )
 
 # In run_http_server() lifespan (line 77):
@@ -404,18 +404,18 @@ engine = MPCacheServer(
 engine.http_endpoint = f"http://{http_config.http_host}:{http_config.http_port}"
 ```
 
-Note: The ZMQ endpoint is known at `run_cache_server()` time, but the HTTP
+Note: The gRPC endpoint is known at `run_cache_server()` time, but the HTTP
 endpoint is only known in `run_http_server()`. Since `run_http_server()` calls
 `run_cache_server(return_engine=True)` and gets back the engine, it can set
 `http_endpoint` after construction. So a hybrid approach works:
-- `zmq_endpoint` passed via constructor (always available)
+- `grpc_endpoint` passed via constructor (always available)
 - `http_endpoint` set as an attribute after construction (only when HTTP frontend
   is enabled)
 
 `report_status()` returns both:
 
 ```python
-"zmq_endpoint": self.zmq_endpoint,
+"grpc_endpoint": self.grpc_endpoint,
 "http_endpoint": getattr(self, "http_endpoint", None),
 ```
 
@@ -423,7 +423,7 @@ endpoint is only known in `run_http_server()`. Since `run_http_server()` calls
 
 The blend server is not a separate server: `--engine-type blend` composes
 `BlendModule` (`lmcache/v1/multiprocess/modules/blend.py`) into the same
-`MPCacheServer`, so the `start_time`, `zmq_endpoint`, and `http_endpoint`
+`MPCacheServer`, so the `start_time`, `grpc_endpoint`, and `http_endpoint`
 additions above cover it. `BlendModule.report_status()` only contributes the
 module's own fields.
 
@@ -432,7 +432,7 @@ module's own fields.
 | Field | Where | Change |
 |---|---|---|
 | `uptime_seconds` | `MPCacheServer.__init__` + `report_status()` | Record `time.monotonic()` at init, compute delta in status |
-| `zmq_endpoint` | `MPCacheServer.__init__` + `run_cache_server()` | New constructor kwarg, passed from `MPServerConfig` |
+| `grpc_endpoint` | `MPCacheServer.__init__` + `run_cache_server()` | New constructor kwarg, passed from `MPServerConfig` |
 | `http_endpoint` | `run_http_server()` lifespan + `report_status()` | Set on engine after construction when HTTP is enabled |
 
 ### 4. Expose engine KV format, shape, and attention backend in `kv_cache_layout`

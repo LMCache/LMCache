@@ -40,8 +40,8 @@ class _DeprecatedStoreTrue(argparse.Action):
 class MPServerConfig:
     """Configuration for the multiprocess cache server."""
 
-    transport: Literal["zmq", "grpc"] = "grpc"
-    """Request transport exposed by the cache server. ZMQ is deprecated."""
+    transport: Literal["grpc"] = "grpc"
+    """Request transport exposed by the cache server."""
 
     host: str = "localhost"
     """Request server host."""
@@ -437,10 +437,9 @@ def add_mp_server_args(
     )
     mp_group.add_argument(
         "--transport",
-        choices=("zmq", "grpc"),
+        choices=("grpc",),
         default="grpc",
-        help="Request transport exposed by the cache server. Default is grpc. "
-        "zmq is deprecated and will be removed in a future release.",
+        help="Request transport exposed by the cache server. Only grpc is supported.",
     )
     mp_group.add_argument(
         "--host",

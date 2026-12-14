@@ -35,16 +35,15 @@ Pure agent submissions without this human review are not allowed.
 
 Every time AI-assisted code is added to an existing pull request, move the PR
 back to draft before requesting review. Refresh the title and description for
-the new head, regenerate the reviewer HTML explainer described below, and rerun
+the new head, record the reviewer explainer decision described below, and rerun
 the relevant validation. The submitting human must then review the new diff and
 explicitly mark the PR ready again. An earlier human review does not cover later
 AI-generated changes.
 
-AI-assisted PRs must include a self-contained reviewer HTML that stays
-synchronized with the current head. Before creating or updating that artifact,
-read and follow `.claude/skills/create-pr-explainer/SKILL.md`; it is the
-authoritative workflow for content depth, bilingual presentation, diagrams,
-optional motion, validation, and publication in the PR description.
+For AI-assisted PRs, follow `.claude/skills/create-pr-explainer/SKILL.md` before
+opening the PR or updating it for a new head. The skill defines when to generate
+a bilingual reviewer guide, retain an accurate guide, or skip the HTML, and how
+to record the decision for the current head in the PR description.
 
 ## Python Environment
 
@@ -132,7 +131,7 @@ bindings. Before running multiprocess tests in a fresh checkout, install
 `python lmcache/v1/transport/grpc/_proto_gen/_generate.py` from the repo root;
 this generates both transport and memory-orchestrator bindings in dependency
 order. For focused CPU layout and shared API checks, run
-`python -m pytest -q tests/v1/gpu_connector/ tests/v1/inprocess_contract/`
+`python -m pytest -q tests/v1/gpu_connector/ tests/v1/common/ tests/v1/inprocess_contract/`
 in the CPU-only environment. Accelerator CI also runs the hardware-gated cases.
 
 ### Test-First Workflow

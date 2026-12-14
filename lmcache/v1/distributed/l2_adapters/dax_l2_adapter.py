@@ -32,6 +32,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
+    L2DeviceRange,
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.dax.core import (
@@ -43,6 +44,8 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
+    L2DeviceOwner,
+    L2ReconfigurableAdapter,
     L2ReconfigureError,
     L2ReconfigureStatus,
 )
@@ -213,6 +216,15 @@ class DaxL2AdapterConfig(L2AdapterConfigBase):
         self.num_lookup_workers = num_lookup_workers
         self.num_load_workers = num_load_workers
 
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the configured DAX mappings in bytes."""
+        return tuple(
+            L2DeviceRange(
+                device.device_path, device.offset_bytes, device.max_dax_size_bytes
+            )
+            for device in self.devices
+        )
+
     @classmethod
     def from_dict(cls, d: dict) -> "DaxL2AdapterConfig":
         """Build a DAX L2 adapter config from CLI JSON.
@@ -328,7 +340,7 @@ class DaxL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-class DaxL2Adapter(L2AdapterInterface):
+class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
     """MP L2 adapter that stores fixed-size objects in DAX mmap arenas."""
 
     def __init__(self, config: DaxL2AdapterConfig) -> None:

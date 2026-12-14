@@ -79,7 +79,6 @@ $ lmcache describe kvcache --url localhost:5555
 
 ============ LMCache KV Cache Service ============
 Health:                                  OK
-ZMQ endpoint:                            tcp://localhost:5555
 HTTP endpoint:                           http://localhost:8000
 Engine type:                             blend
 Chunk size:                              256
@@ -100,9 +99,8 @@ Running requests:                        3
 ==================================================
 ```
 
-`describe kvcache` gathers data from multiple ZMQ request types (`NOOP` for debug
-info, `GET_CHUNK_SIZE` for chunk size) and `/status` (HTTP) to build a
-consolidated view.
+`describe kvcache` gathers data from `/status` (HTTP) to build a consolidated
+view.
 
 ### `lmcache ping`
 
@@ -323,12 +321,9 @@ in `lmcache/cli/corpora/`.
   - *Second-level:* Create a new `.py` file (or sub-package with `__init__.py`)
     under the parent command's package with a concrete `BaseCommand` subclass.
     Done. No edits to the parent's `__init__.py` required.
-- **`send_request()` helper:** Creates a temporary `MessageQueueClient`, submits
-  a ZMQ request, waits with timeout (default 5s), tears down. All ZMQ commands
-  use this. Extended to handle HTTP targets alongside ZMQ.
 - **Framework:** `argparse` with subparsers (no new deps). Reuses existing
   `add_*_args()` helpers.
-- **`--url` flag:** Configured per-subcommand (ZMQ vs HTTP semantics vary).
+- **`--url` flag:** Configured per-subcommand.
 
 ### File layout
 
@@ -389,8 +384,8 @@ lmcache/cli/
   enabling nested command groups (e.g. `tool cache-simulator simulate`).
 - **`bench engine`:** Wraps `vllm.benchmarks`, then queries `/status` for
   cache metrics.
-- **`query kvcache`:** Tokenizes `--prompt` using the model's tokenizer, then
-  performs a lookup over ZMQ to check which chunks are cached.
+- **`query kvcache`:** Planned to tokenize the prompt and look up which chunks
+  are cached (see [query-command.md](commands/query-command.md)).
 
 ## Phasing
 

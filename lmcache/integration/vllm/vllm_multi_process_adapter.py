@@ -14,7 +14,6 @@ import uuid
 # Third Party
 from prometheus_client import Counter, Gauge
 import torch
-import zmq
 
 # First Party
 from lmcache import torch_dev
@@ -124,7 +123,7 @@ class ExtraConfigDefault(enum.Enum):
         obj.default = default
         return obj
 
-    # Timeout (seconds) for blocking MQ requests: initial
+    # Timeout (seconds) for blocking server requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
     mq_timeout = 300.0
@@ -153,6 +152,7 @@ class ExtraConfigDefault(enum.Enum):
     # VMM IPC instead of legacy CUDA IPC handles; see
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
+    rebuild_sliding_window = False
 
 
 # Backward-compatible aliases for callers that still pass these as
@@ -471,7 +471,7 @@ def _normalize_adapter_init_args(
             legacy KV worker id from older vLLM MP connectors.
         legacy_block_size: The legacy vLLM block size passed positionally by
             older vLLM MP connectors.
-        mq_timeout: Timeout in seconds for synchronous message queue requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
 
     Returns:
         A tuple of normalized ``(vllm_block_size, parallel_strategy,
@@ -523,6 +523,11 @@ class LoadStoreOp:
     skip_first_n_tokens: int = 0
     """Number of tokens to skip writing at the beginning of the retrieve
     range. Used to avoid overwriting APC-shared GPU blocks during retrieve."""
+
+    pin_id: int | None = None
+    """For a store: an id the scheduler gave the blocks it holds for this
+    store, reported back by :meth:`LMCacheMPWorkerAdapter.pop_ended_pins`
+    once the store ended. None when the scheduler holds nothing for it."""
 
     @property
     def flat_block_ids(self) -> list[int]:
@@ -599,7 +604,7 @@ class LMCacheMPSchedulerAdapter:
     def __init__(
         self,
         server_urls: list[str],
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -614,7 +619,7 @@ class LMCacheMPSchedulerAdapter:
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: The ZMQ context
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -623,7 +628,7 @@ class LMCacheMPSchedulerAdapter:
                 connectors pass the KV worker id here.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -649,9 +654,7 @@ class LMCacheMPSchedulerAdapter:
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, RequestClient] = {
-            url: RequestClientFactory.create(
-                url, context=context, api_key=request_api_key
-            )
+            url: RequestClientFactory.create(url, api_key=request_api_key)
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
@@ -928,7 +931,7 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        A LOOKUP or status RPC that is not answered within the MQ timeout
+        A LOOKUP or status RPC that is not answered within ``mq_timeout``
         marks that server unhealthy and makes this return 0 from then on,
         matching the behaviour of a timed-out synchronous submit.
 
@@ -1337,7 +1340,7 @@ class LMCacheMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         vllm_block_size: int,
         parallel_strategy: ParallelStrategy | int,
@@ -1352,7 +1355,7 @@ class LMCacheMPWorkerAdapter:
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: The ZMQ context.
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1360,7 +1363,7 @@ class LMCacheMPWorkerAdapter:
                 legacy KV worker id from older vLLM connectors.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -1401,14 +1404,12 @@ class LMCacheMPWorkerAdapter:
                 self._mp_server_launcher = maybe_start_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             elif supports_autostart:
                 wait_for_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             cfg = _resolve_extra_config(extra_config)
@@ -1434,7 +1435,6 @@ class LMCacheMPWorkerAdapter:
             self._mp_transfer_mode = None
         self.req_client = RequestClientFactory.create(
             server_url,
-            context=context,
             api_key=_connector_request_api_key(extra_config),
         )
         self._mq_timeout = mq_timeout
@@ -1473,6 +1473,10 @@ class LMCacheMPWorkerAdapter:
 
         # Request futures
         self.store_futures: dict[str, MessagingFuture[StoreResult]] = {}
+        # Stores that read blocks the scheduler pinned, by ``op.pin_id``,
+        # until they end; then the pin ids until pop_ended_pins reports them.
+        self._pinned_store_futures: dict[int, MessagingFuture[StoreResult]] = {}
+        self._ended_pins: list[int] = []
         # request_id -> (future, block_ids)
         self.retrieve_futures: dict[
             str, tuple[MessagingFuture[RetrieveResult], list[int]]
@@ -1522,6 +1526,7 @@ class LMCacheMPWorkerAdapter:
                 f"decode_context_parallel_size). Set --chunk-size to a multiple "
                 f"of {vllm_block_size}."
             )
+        self.vllm_block_size = vllm_block_size
         self.blocks_in_chunk = lmcache_tokens_per_chunk // vllm_block_size
         self.lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
 
@@ -1717,6 +1722,12 @@ class LMCacheMPWorkerAdapter:
 
     def _block_ids_per_group(self, op: LoadStoreOp) -> list[list[int]]:
         return expand_engine_block_ids(self.engine_group_infos, op.block_ids)
+
+    def _load_error_block_ids(self, op: LoadStoreOp) -> list[int]:
+        block_ids = op.flat_block_ids
+        if len(op.block_ids) > 1 and not isinstance(op.block_ids[0], int):
+            return block_ids
+        return block_ids[op.skip_first_n_tokens // self.vllm_block_size :]
 
     def _create_transfer_context(self, kv_caches: dict) -> TransferContext:
         """Build the worker-side transfer context; subclasses swap transports."""
@@ -1988,7 +1999,8 @@ class LMCacheMPWorkerAdapter:
         receipt from this rank: a call that creates no store future (a
         non-writer rank, or a drop while the server is unhealthy) reports
         completion immediately, because the scheduler unpins the request's
-        blocks only after collecting one receipt per worker rank.
+        blocks only after collecting one receipt per worker rank. Likewise, a
+        store with ``op.pin_id`` ends exactly once in :meth:`pop_ended_pins`.
 
         Args:
             request_id: The ID of the request
@@ -2010,9 +2022,13 @@ class LMCacheMPWorkerAdapter:
             # server's TP ranks; the server would reserve nothing for this STORE.
             if self.lazy_offload:
                 self._completed_store_requests[request_id] = 1
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             return
 
         if not self.is_healthy:
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             if self.lazy_offload:
                 logger.warning(
                     "Dropping store for request %s while the server is "
@@ -2044,6 +2060,31 @@ class LMCacheMPWorkerAdapter:
         self.store_futures[request_id] = future
         if event is not None:
             self.store_events[request_id] = event
+        if op.pin_id is not None:
+            self._pinned_store_futures[op.pin_id] = future
+
+    def pop_ended_pins(self) -> list[int]:
+        """Return the pins whose store ended on this rank since the last call.
+
+        A store ends as in :meth:`get_finished`: when its future is done,
+        successful or failed, or at once when this rank sends nothing (it
+        writes no group, or the server is unhealthy). Once the server is
+        unhealthy every running store ends. Each pin is returned once.
+
+        Returns:
+            The ``op.pin_id`` of each ended store submitted with one.
+        """
+        drain = not self.is_healthy
+        for pin_id, future in list(self._pinned_store_futures.items()):
+            try:
+                ended = drain or future.query()
+            except REQUEST_FAILURES:
+                ended = True
+            if ended:
+                del self._pinned_store_futures[pin_id]
+                self._ended_pins.append(pin_id)
+        ended_pins, self._ended_pins = self._ended_pins, []
+        return ended_pins
 
     @_lmcache_nvtx_annotate
     def submit_retrieve_request(
@@ -2077,7 +2118,7 @@ class LMCacheMPWorkerAdapter:
         self._ensure_heartbeat_started()
 
         if not self.is_healthy:
-            self.error_block_ids.update(op.flat_block_ids)
+            self.error_block_ids.update(self._load_error_block_ids(op))
             self._failed_request_ids.add(request_id)
             self._dropped_retrieves.add(request_id)
             return
@@ -2100,7 +2141,7 @@ class LMCacheMPWorkerAdapter:
             self.blocks_in_chunk,
             skip_first_n_tokens=op.skip_first_n_tokens,
         )
-        self.retrieve_futures[request_id] = (future, op.flat_block_ids)
+        self.retrieve_futures[request_id] = (future, self._load_error_block_ids(op))
         if event is not None:
             self.retrieve_events[request_id] = event
 

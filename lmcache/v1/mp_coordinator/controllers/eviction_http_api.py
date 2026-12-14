@@ -468,8 +468,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
+        optional_tags = (
+            controller.resolve_token_delete_optional_tags(body.optional_tags_override)
+            if body.token_ids
+            else frozenset()
+        )
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
+            resolved, optional_tags=optional_tags
+        )
 
         if not chunks:
             return DeleteResponse(
