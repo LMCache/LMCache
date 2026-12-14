@@ -53,6 +53,9 @@ class _FakeDeviceHostFuncDispatcher:
     def start(self) -> None:
         """Start no background thread."""
 
+    def drain(self) -> None:
+        """No native completions to flush."""
+
     def stop(self) -> None:
         """Stop no background thread."""
 

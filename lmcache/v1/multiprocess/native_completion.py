@@ -73,6 +73,7 @@ class DeviceHostFuncDispatcher(PeriodicThread):
         )
         self._registry: dict[str, _Registration] = {}
         self._registry_lock = threading.Lock()
+        self._drain_lock = threading.Lock()
         self._dispatched_count = 0
         self._exception_counts: dict[str, int] = {}
         PeriodicThreadRegistry.get_instance().register(self)
@@ -94,7 +95,7 @@ class DeviceHostFuncDispatcher(PeriodicThread):
     def stop(self, timeout: float = 5.0) -> None:
         super().stop(timeout=timeout)
         PeriodicThreadRegistry.get_instance().unregister(self.name)
-        self._drain_once()
+        self.drain()
 
     def dispatched_count(self) -> int:
         return self._dispatched_count  # single-writer; read is GIL-atomic
@@ -105,11 +106,20 @@ class DeviceHostFuncDispatcher(PeriodicThread):
 
     def _execute(self) -> ThreadRunSummary:
         before = self._dispatched_count
-        self._drain_once()
+        self.drain()
         return ThreadRunSummary(
             success=True,
             message="dispatched=%d" % (self._dispatched_count - before),
         )
+
+    def drain(self) -> None:
+        """Wait for a concurrent handler and deliver queued completions.
+
+        The drain thread can already have popped a batch when a stream
+        finishes. Keep dispatch under the same lock as the native dequeue.
+        """
+        with self._drain_lock:
+            self._drain_once()
 
     def _drain_once(self) -> None:
         # Broad except keeps the drain thread alive across native/handler errors.

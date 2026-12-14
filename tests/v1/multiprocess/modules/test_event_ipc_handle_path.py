@@ -292,7 +292,7 @@ def test_close_delivers_pending_stream_callbacks(
         return result
 
     monkeypatch.setattr(device_ops, "drain_recorded_completions", drain)
-    # Hold the background consumer so close must perform the final real drain.
+    # Hold the background consumer so close must deliver both batches.
     monkeypatch.setattr(
         native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
     )
@@ -309,7 +309,11 @@ def test_close_delivers_pending_stream_callbacks(
         context.device = torch.device("cpu")
         context.kv_layer_groups_manager.num_object_groups = 1
         context.stream.synchronize.side_effect = complete
-        context.close.side_effect = complete
+
+        def close(instance_id: int = instance_id) -> None:
+            ready.append(("teardown", msgspec.msgpack.encode(instance_id)))
+
+        context.close.side_effect = close
         contexts.append(context)
 
     monkeypatch.setattr(
@@ -328,8 +332,11 @@ def test_close_delivers_pending_stream_callbacks(
             instance_id, [], "close-test", 1, EngineType.VLLM, {}, [], None
         )
 
+    released: list[int] = []
+    module.register_host_func("teardown", released.append, int)
     module.close()
 
+    assert sorted(released) == list(range(num_contexts))
     assert module.tracked_instance_count() == 0
     assert ready == []
     for context in contexts:

@@ -713,11 +713,14 @@ class LMCacheDrivenTransferModule(
             entry.finish_retrieves()
             entry.cache_context.stream.synchronize()
             del entry
-        # Imported events are resolved by instance ID during the final drain.
-        self._device_host_func_dispatcher.stop()
+        # Imported events still need their instance IDs during this drain.
+        if entries:
+            self._device_host_func_dispatcher.drain()
         with self._lock:
             self._cache_contexts.clear()
         self._release_entries(entries)
+        # Keep the final drain after close for any release queued by teardown.
+        self._device_host_func_dispatcher.stop()
         if self._fd_channel is not None:
             set_fd_resolver(None)
             self._fd_channel.close()
