@@ -87,7 +87,7 @@ KVLayerGroupInfo list   --STORE/RETRIEVE block_ids per info-->  transfer kernels
    (the 5-D key+value vs the 3-D key-only cache from step 1), and
    `block_stride_elems` separates physically different block layouts.
 4. Emit one `EngineGroupInfo` per identity; send the list in the
-   `REGISTER_KV_CACHE` payload (the message queue encodes it).
+   `REGISTER_KV_CACHE` payload (the request transport encodes it).
 
 ## Store and retrieve
 
@@ -151,6 +151,13 @@ the compression group that is still open:
 
 - Qwen3.8-Flash-Next's QSA compressor ring (`CircularBufferSpec`).
 - GLM-5.3-Flash's kpool tail (`KpoolTailSpec`, `block_size = index_kpool`).
+
+On ROCm, DeepSeek-V4 can also rebuild its SWA and compressor state after a
+prefix hit. `lmcache.mp.rebuild_sliding_window` defaults to false. When enabled,
+`requests_sliding_window_replay()` asks vLLM to use its bounded replay path.
+vLLM checks its own replay settings and marks the rebuilt groups as
+non-prefix-cacheable. LMCache uses the same group filter for these groups, and
+vLLM rebuilds the window after loading the remaining KV.
 
 LMCache treats a scratch group as covering no tokens. `is_scratch_spec`
 (`kv_cache_groups.py`) reads `prefix_cacheable`, falling back to
@@ -234,9 +241,10 @@ is enabled by default, and chunk size equal to the Mamba block size.
 ## Tensor-parallel replicated groups
 
 vLLM marks a layer whose KV cache is identical on every TP rank with
-`max_tp_shards == 1`; an `MLAAttentionSpec` that leaves the field unset is
-treated the same, since the latent cache is one head held in full on every
-rank. The connector tags each replicated group with the number of kv ranks
+`max_tp_shards == 1`. When the field is unset, `MLAAttentionSpec` and legacy
+`SlidingWindowMLASpec` use the same replication rule: each rank holds the
+full latent head. The sliding-window size still controls token retention.
+The connector tags each replicated group with the number of kv ranks
 that share its object, whether the model is pure MLA or, like Kimi K3, mixes
 MLA with sharded KDA state:
 

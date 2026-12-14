@@ -129,7 +129,7 @@ def _lazy_memory_obj(obj_bytes: int, address: int):
     import torch
 
     # First Party
-    from lmcache.v1.memory_allocators.lazy_memory_allocator import (
+    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
         LazyMemoryAllocator,
     )
 

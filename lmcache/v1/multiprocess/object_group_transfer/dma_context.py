@@ -13,22 +13,28 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Callable
+import functools
+import threading
 
 # First Party
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
     StepTransfer,
+    UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.multiprocess.object_group_transfer.engines import (
-        DMAEngine,
-        TransferEngine,
-    )
+    from lmcache.v1.multiprocess.object_group_transfer.engines import TransferEngine
+
+
+class UnconfirmedDMAError(RuntimeError):
+    """A DMA may still be running. The caller must not report the transfer
+    finished, and must keep the locks and blocks the DMA uses."""
 
 
 class DMAContext(ABC):
@@ -38,14 +44,15 @@ class DMAContext(ABC):
     It stages in the cache context's slots. An engine that needs streams or
     slots of its own creates them in __init__ and releases them in close.
 
-    Every engine says how it moves a bulky transfer and what it releases.
-    run_step and flush default to on-stream: a step's kernels are queued
-    when run_step returns. An off-stream engine overrides both.
+    Every engine says how it moves a bulky transfer and what it releases;
+    it may also move an unfull-chunk object by a path of its own. run_step
+    and flush default to on-stream: a step's kernels are queued when
+    run_step returns. An off-stream engine overrides both.
     """
 
     def __init__(
         self,
-        engine: "DMAEngine",
+        engine: DMAEngine,
         cache_context: BaseCacheContext,
     ) -> None:
         """
@@ -68,6 +75,20 @@ class DMAContext(ABC):
             False if nothing was done: the run is then staged per batch.
         """
 
+    def maybe_execute_unfull_chunk_transfer(
+        self, transfer: UnfullChunkBulkyTransfer
+    ) -> int | None:
+        """Move an unfull-chunk object by a path of this engine's own.
+
+        Args:
+            transfer: The object and where its blocks sit in it.
+
+        Returns:
+            The bytes that crossed, or None if nothing was done: the object
+            is then staged as one step. The default does nothing.
+        """
+        return None
+
     def run_step(self, step: StepTransfer) -> None:
         """Run one step: stage then kernels on retrieve, the reverse on store.
 
@@ -88,8 +109,8 @@ class DMAContext(ABC):
         """Report when every step's kernels are queued; once per retrieve.
 
         Args:
-            on_done: Called once, on the thread that called flush, possibly
-                after it returns: True if all were queued.
+            on_done: Called once, possibly after flush returns and from
+                another thread: True if all were queued.
         """
         on_done(True)
 
@@ -133,22 +154,30 @@ class RetrieveDMAContexts:
         Args:
             transfers_ran: Whether every transfer ran; if not, nothing is
                 flushed.
-            on_done: Called once, on the calling thread: True if every step
-                was queued.
+            on_done: Called once, on the thread of the last report: True if
+                every step was queued.
         """
         contexts = list(self._contexts.values())
         if not transfers_ran or not contexts:
             on_done(transfers_ran)
             return
+        unreported = set(range(len(contexts)))
         results: list[bool] = []
+        lock = threading.Lock()
 
-        def context_done(result: bool) -> None:
-            results.append(result)
-            if len(results) == len(contexts):
+        def context_done(index: int, result: bool) -> None:
+            # A context that reports twice must not stand in for another.
+            with lock:
+                if index not in unreported:
+                    return
+                unreported.discard(index)
+                results.append(result)
+                last = not unreported
+            if last:
                 on_done(all(results))
 
-        for context in contexts:
-            context.flush(context_done)
+        for index, context in enumerate(contexts):
+            context.flush(functools.partial(context_done, index))
 
 
 _current_dma_contexts: ContextVar[RetrieveDMAContexts | None] = ContextVar(

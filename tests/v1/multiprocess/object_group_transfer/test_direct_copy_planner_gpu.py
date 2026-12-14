@@ -28,9 +28,6 @@ pytest.importorskip("lmcache.cuda_ops", reason="Requires lmcache.cuda_ops")
 
 # First Party
 from lmcache.v1.common.kv_format.types import LayoutHints  # noqa: E402
-from lmcache.v1.memory_allocators.lazy_memory_allocator import (  # noqa: E402
-    LazyMemoryAllocator,
-)
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402
 from lmcache.v1.multiprocess.object_group_transfer import (  # noqa: E402
     build_dma_contexts,
@@ -47,6 +44,9 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (  # noqa: E4
 )
 from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
     GPUCacheContext,
+)
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
+    LazyMemoryAllocator,
 )
 from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
 import lmcache.cuda_ops as cuda_ops  # noqa: E402

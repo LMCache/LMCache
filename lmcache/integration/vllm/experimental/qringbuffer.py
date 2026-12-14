@@ -272,18 +272,35 @@ def attention_layer_names_from_vllm(
     if not vllm_groups:
         return list(kv_caches.keys())
 
-    # Third Party
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-
+    attention_spec_cls: type[Any] | None = None
     full_attention_groups = []
     for group in vllm_groups:
+        if not getattr(group, "layer_names", None):
+            continue
+        manager_config = getattr(group, "manager_config", None)
+        if manager_config is not None:
+            if (
+                getattr(manager_config.manager_cls, "__name__", None)
+                == "FullAttentionManager"
+            ):
+                full_attention_groups.append(group)
+            continue
+        if attention_spec_cls is None:
+            # Third Party
+            from vllm.v1 import kv_cache_interface
+
+            attention_spec_cls = getattr(
+                kv_cache_interface,
+                "FullAttentionSpec",
+                kv_cache_interface.AttentionSpec,
+            )
         # vLLM with vllm-project/vllm#61452 keeps per-layer specs on the group.
         specs = getattr(group, "kv_cache_specs", None)
         group_specs = (
             specs.values() if isinstance(specs, dict) else [group.kv_cache_spec]
         )
         if any(
-            isinstance(spec, FullAttentionSpec)
+            isinstance(spec, attention_spec_cls)
             and type(spec).__name__ != "HiddenStateCacheSpec"
             and getattr(spec, "sliding_window", None) is None
             and getattr(spec, "attention_chunk_size", None) is None
@@ -353,7 +370,12 @@ class QRingBufferCapture:
         for idx, group in enumerate(groups):
             if attn_layer_names[0] in group.layer_names:
                 self.q_engine_group_idx = idx
-                block_size = group.kv_cache_spec.block_size
+                group_block_size = getattr(group, "block_size", None)
+                block_size = (
+                    group_block_size
+                    if group_block_size is not None
+                    else group.kv_cache_spec.block_size
+                )
                 break
 
         self.q_layer_index = {}
