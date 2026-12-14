@@ -130,6 +130,11 @@ class DMAContext(ABC):
         """
         on_done(DMAFlushResult.OK)
 
+    def settle(self) -> None:
+        """Return once nothing of the transfers so far is in flight. The
+        default has only on-stream work, which is queued already."""
+        return None
+
     def requests_may_overlap(self) -> bool:
         """Whether the client's next request may start before this
         context's flush reported; True only if the engine keeps the
@@ -201,6 +206,11 @@ class RetrieveDMAContexts:
 
         for index, context in enumerate(contexts):
             context.flush(functools.partial(context_done, index))
+
+    def settle(self) -> None:
+        """Settle every context used so far; see DMAContext.settle."""
+        for context in self._contexts.values():
+            context.settle()
 
     def requests_may_overlap(self) -> bool:
         """Whether every context used lets the client's next request start

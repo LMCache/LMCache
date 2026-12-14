@@ -121,8 +121,9 @@ class _Job:
     """Steps for the pipeline: the chunks of one run, or one ordered step.
 
     Attributes:
-        steps: One chunk per step for a run; else the one ordered step.
-        slab: The run's slab; None for an ordered step.
+        steps: One chunk per step for a run; else the one ordered step, or
+            none to only settle.
+        slab: The run's slab; None otherwise.
         ready: Recorded on the cache context's stream when the job was
             queued: its block ids and the engine's blocks are ready then.
         flushed: Whether a flush ends the job's request; else the job is a
@@ -211,10 +212,11 @@ class _SlotPipeline:
         self._scatters: deque[tuple[Any, StepTransfer]] = deque()
         # Requests that wait by event for a slot stream that did not drain.
         self._fenced: set[int] = set()
+        # Started with the first item: an unused context holds no thread.
         self._thread = threading.Thread(
             target=self._run, name="nvme-dma-pipeline", daemon=True
         )
-        self._thread.start()
+        self._started = False
 
     def submit(self, job: _Job) -> None:
         """Queue a job behind the earlier ones; any thread.
@@ -240,15 +242,21 @@ class _SlotPipeline:
     def stop(self) -> None:
         """Finish what is queued, then end the thread; waits for it."""
         with self._stop_lock:
-            self._stopped = True
-            self._queue.put(_STOP)
-        self._thread.join()
+            if not self._stopped:
+                self._stopped = True
+                self._queue.put(_STOP)
+            started = self._started
+        if started:
+            self._thread.join()
 
     def _put(self, item: object) -> None:
         with self._stop_lock:
             if self._stopped:
                 raise RuntimeError("The NVMe DMA context is closed")
             self._queue.put(item)
+            if not self._started:
+                self._started = True
+                self._thread.start()
 
     def _run(self) -> None:
         with torch_dev.device(self._cache_context.device):
@@ -289,7 +297,9 @@ class _SlotPipeline:
             # The request already failed: its later jobs are dropped.
             self._report(job, RuntimeError("An earlier NVMe transfer failed"))
             return
-        if job.slab is None:
+        if not job.steps:
+            error = self._attempt(self._settle_for_request)
+        elif job.slab is None:
             error = self._attempt(lambda: self._run_ordered(job.steps[0]))
         else:
             slab = job.slab
@@ -339,7 +349,11 @@ class _SlotPipeline:
                     self._cache_context.stream.wait_event(event)
             except Exception:
                 logger.exception("Cannot wait for an NVMe slot stream")
-                outcome = DMAFlushResult.UNCONFIRMED
+                outcome = (
+                    DMAFlushResult.FAILED
+                    if self._device_is_idle()
+                    else DMAFlushResult.UNCONFIRMED
+                )
             else:
                 if outcome is DMAFlushResult.UNCONFIRMED and fenced:
                     # Its completion comes after the DMA that may still run.
@@ -353,8 +367,9 @@ class _SlotPipeline:
         """Run action; on an error drain the window and fail every request
         with a chunk in it: their reads are lost with the drain.
 
-        If a slot stream does not drain, those requests wait for it by
-        event; one that cannot is UNCONFIRMED.
+        If a slot stream does not drain, the slots are not used again.
+        Unless the whole device then synchronizes, those requests wait for
+        the stream by event; one that cannot is UNCONFIRMED.
 
         Returns:
             The error, or None.
@@ -368,16 +383,32 @@ class _SlotPipeline:
             if not self._drain():
                 self._abandoned.set()
                 logger.error("An NVMe slot stream could not be drained")
-                lost = DMAFlushResult.UNCONFIRMED
                 _abandoned_steps.extend(chunk.step for chunk in self._pending)
                 _abandoned_steps.extend(step for _, step in self._scatters)
-                if self._wait_for_pending_by_event():
-                    self._fenced |= requests
+                if not self._device_is_idle():
+                    lost = DMAFlushResult.UNCONFIRMED
+                    if self._wait_for_pending_by_event():
+                        self._fenced |= requests
             for request in requests:
                 self._fail(request, lost)
             self._pending.clear()
             return error
         return None
+
+    def _device_is_idle(self) -> bool:
+        """Wait for everything queued on the device, after a stream call
+        failed.
+
+        Returns:
+            False if the device cannot be synchronized either: a DMA may
+            still run.
+        """
+        try:
+            platform_stream.synchronize_device(self._cache_context.device)
+        except Exception:
+            logger.exception("The device could not be synchronized")
+            return False
+        return True
 
     def _wait_for_pending_by_event(self) -> bool:
         """Make each request with a chunk in the slots wait for that
@@ -404,7 +435,7 @@ class _SlotPipeline:
         waited: set[int] = set()
         for step in job.steps:
             if len(self._pending) == len(self._streams):
-                self._retire_oldest()
+                self._for_request(self._retire_oldest)
                 self._answer_flushed()
             slot = self._next_slot
             self._next_slot = (slot + 1) % len(self._streams)
@@ -447,6 +478,24 @@ class _SlotPipeline:
             self._scatters.append((scattered, chunk.step))
         self._pending.popleft()
 
+    def _for_request(self, action: Callable[[], None]) -> None:
+        """Run action on the slots for the arriving request.
+
+        Another request's chunk may fail in it. That drains the slots,
+        which is all this request needs unless it had a chunk in them.
+
+        Raises:
+            BaseException: The error, if this request lost work to it.
+        """
+        error = self._attempt(action)
+        if error is not None and (
+            self._request in self._not_ok or self._abandoned.is_set()
+        ):
+            raise error
+
+    def _settle_for_request(self) -> None:
+        self._for_request(self._settle)
+
     def _settle(self) -> None:
         """Retire every chunk and wait for the scatters: nothing is in
         flight on return."""
@@ -464,7 +513,7 @@ class _SlotPipeline:
     def _run_ordered(self, step: StepTransfer) -> None:
         """Run a step in order on the cache context's stream, with the
         slots idle."""
-        self._settle()
+        self._settle_for_request()
         with torch_dev.stream(self._cache_context.stream):
             self._run_in_order(step)
 
@@ -600,7 +649,8 @@ class NvmeDmaContext(DMAContext):
         queued before it, and the call waits for it.
 
         Raises:
-            RuntimeError: If a DMA may still use the slots.
+            RuntimeError: If a DMA may still use the slots, or the context
+                is closed.
         """
         if self._abandoned.is_set():
             raise RuntimeError("The NVMe staging slots may still be in use")
@@ -609,6 +659,19 @@ class NvmeDmaContext(DMAContext):
             super().run_step(step)
         else:
             self._submit(pipeline, [step], None, wait=True)
+
+    def settle(self) -> None:
+        """Wait until the runs queued so far left the slots and their
+        scatters ran.
+
+        Raises:
+            GdsIOError: If a read or write of the request fell short.
+            UnconfirmedDMAError: If a slot stream could not be drained.
+            RuntimeError: If the context is closed.
+        """
+        pipeline = self._pipeline
+        if pipeline is not None:
+            self._submit(pipeline, [], None, wait=True)
 
     def requests_may_overlap(self) -> bool:
         """True with slot streams: the pipeline keeps the requests' chunks
@@ -632,9 +695,10 @@ class NvmeDmaContext(DMAContext):
     def close(self) -> None:
         """Finish what is queued, release the slot streams, then the slots,
         unless a DMA may still use them."""
-        pipeline, self._pipeline = self._pipeline, None
-        if pipeline is not None:
-            pipeline.stop()
+        # The pipeline stays: a transfer during or after close is refused
+        # by it, not staged in the slots beside it.
+        if self._pipeline is not None:
+            self._pipeline.stop()
         slots, self._slots = self._slots, None
         if slots is None:
             return

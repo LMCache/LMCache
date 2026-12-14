@@ -1635,6 +1635,15 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     )
                     prefetched_keys.extend(in_window_keys)
                 if handler_outcome is DMAFlushResult.OK and unfull_retained_keys:
+                    # A full chunk's later scatter would overwrite a block
+                    # the unfull chunk shares with it.
+                    if any(
+                        not set(full).isdisjoint(unfull)
+                        for full, unfull in zip(
+                            gpu_block_ids, unfull_block_ids, strict=True
+                        )
+                    ):
+                        dma_contexts.settle()
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,

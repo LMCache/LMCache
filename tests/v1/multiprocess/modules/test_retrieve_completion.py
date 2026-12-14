@@ -168,6 +168,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         def flush(self, on_done: Callable[[DMAFlushResult], None]) -> None:
             state.flush(on_done)
 
+        def settle(self) -> None:
+            order.append("settle")
+
         def requests_may_overlap(self) -> bool:
             return state.may_overlap
 
@@ -199,6 +202,8 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         handed_off=handed_off,
         state=state,
         entry=entry,
+        key=key,
+        ctx=ctx,
         cache_context=cache_context,
         module=module,
         backend=backend,
@@ -453,3 +458,25 @@ def test_a_context_that_reports_as_it_closes_completes_the_retrieve(harness) -> 
     harness.cache_context.close_dma_contexts = lambda: late[0](DMAFlushResult.OK)
     harness.entry.close()
     assert response.result() == (b"completion-handle", True)
+
+
+@pytest.mark.parametrize("block_ids, settles", [([0, 1, 1], True), ([0, 1, 2], False)])
+def test_an_unfull_chunk_that_shares_a_block_waits_for_the_full_chunks(
+    harness, monkeypatch, block_ids, settles
+) -> None:
+    """A context may still be scattering the full chunks when the handler
+    queues the unfull chunk: on a shared block the late scatter would win."""
+    harness.state.flush = lambda on_done: on_done(DMAFlushResult.OK)
+    harness.handed_off.append(_step())
+    harness.key.has_unfull_chunk = lambda size: True
+    harness.ctx.resolve_unfull_chunk_obj_keys = lambda *args: ["tail"]
+
+    def unfull(*args: Any) -> int:
+        harness.order.append("unfull")
+        return 0
+
+    monkeypatch.setattr(harness.module, "_retrieve_unfull_chunk_objects", unfull)
+    response = harness.module.retrieve(harness.key, 1, [block_ids], b"producer")
+    assert response.result() == (b"completion-handle", True)
+    queued = [call for call in harness.order if call in ("settle", "unfull")]
+    assert queued == (["settle", "unfull"] if settles else ["unfull"])

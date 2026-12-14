@@ -220,9 +220,13 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   960 to 972 ms with the reply awaited.
 - **Failure.** A short transfer drains every slot stream and reports
   `FAILED` for every request with a chunk in the slots (the drain loses
-  their reads too): read locks are released and the reply is False. If a
-  slot stream cannot be drained, its DMA may still run: the slots are never
-  used or freed again, and each of those requests makes the cache context's
+  their reads too): read locks are released and the reply is False. A
+  request that only found the failed chunk in the slot it needed lost
+  nothing and runs. If a
+  slot stream cannot be drained, the slots are never used or freed again,
+  and the pipeline synchronizes the whole device. If that returns, nothing
+  is in flight and those requests report `FAILED`. If it fails, the DMA
+  may still run: each of those requests makes the cache context's
   stream wait for an event recorded on that slot stream. It reports
   `FAILED`, so the completion event and the read-lock release come after
   the DMA. If the DMA never ends, neither does the event: the engine keeps
@@ -232,7 +236,8 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   Outside `retrieve_dma_contexts` (a store) the two cases raise
   `GdsIOError` and `UnconfirmedDMAError`, as before.
 - **Close.** The pipeline finishes what is queued, then the slot streams
-  and slots are released. A transfer that arrives later raises.
+  and slots are released. A transfer that arrives during or after it
+  raises.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.
