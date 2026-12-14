@@ -260,9 +260,8 @@ class BaseL1Manager(L1ManagerInterface):
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
         # Bytes held by staging objects (kept in sync with ``_staging``).
         self._staging_bytes: int = 0
-        # Objects a prefetch read-locked for a request that has not consumed
-        # them yet.
-        self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
+        # A new read on the same resident after expiry has a new generation.
+        self._prefetch_locked: dict[ObjectKey, int] = {}
         # Staging objects whose transfer left DMA potentially in flight (pinned);
         # withheld from the allocator until manager teardown.
         self._quarantined_objects: list[MemoryObj] = []
@@ -486,6 +485,9 @@ class BaseL1Manager(L1ManagerInterface):
     ) -> dict[ObjectKey, L1Error]:
         """Release a transfer's pin and its original reservation at most once.
 
+        Drop the prefetch charge when the final reader leaves. A late
+        completion must preserve an active successor's charge.
+
         Args:
             keys: Objects the completed transfer attempted to pin.
             tag: The identity passed to pin_read_buffers.
@@ -512,11 +514,10 @@ class BaseL1Manager(L1ManagerInterface):
             )
             if released:
                 entry.read_lock.unlock()
-            if (
-                entry.is_temporary
-                and not entry.read_lock.is_locked()
-                and not entry.read_buffer_pins
-            ):
+            unlocked = not entry.read_lock.is_locked()
+            if unlocked:
+                self._prefetch_locked.pop(key, None)
+            if entry.is_temporary and unlocked and not entry.read_buffer_pins:
                 freed.append(entry.memory_obj)
                 deleted.append(key)
                 del self._objects[key]
@@ -1213,7 +1214,8 @@ class BaseL1Manager(L1ManagerInterface):
 
         An object stays tracked while it is resident and read-locked: until
         the last reader finishes, the read TTL expires, or it leaves L1. Each
-        object is counted once, however many requests lock it.
+        object is counted once, however many requests lock it. Reacquiring
+        the same resident after expiry does not renew the prefetch charge.
 
         Args:
             keys: Keys of the locked objects. Keys that are not resident or
@@ -1222,11 +1224,11 @@ class BaseL1Manager(L1ManagerInterface):
         for key in keys:
             entry = self._objects.get(key, None)
             if entry is not None and entry.read_lock.is_locked():
-                self._prefetch_locked[key] = entry
+                self._prefetch_locked[key] = entry.read_lock.generation
 
     @l1_mgr_synchronized
     def get_prefetch_locked_bytes(self) -> int:
-        """Get the bytes prefetch holds read-locked for unconsumed requests.
+        """Count only live read generations tracked for prefetch.
 
         Returns:
             The total size in bytes of the objects tracked by
@@ -1234,14 +1236,19 @@ class BaseL1Manager(L1ManagerInterface):
             read-locked. Part of :meth:`get_memory_usage`'s used bytes, and
             disjoint from :meth:`get_staging_memory_usage`.
         """
-        self._prefetch_locked = {
-            key: entry
-            for key, entry in self._prefetch_locked.items()
-            if self._objects.get(key, None) is entry and entry.read_lock.is_locked()
-        }
-        return sum(
-            entry.memory_obj.get_size() for entry in self._prefetch_locked.values()
-        )
+        active: dict[ObjectKey, int] = {}
+        total = 0
+        for key, generation in self._prefetch_locked.items():
+            entry = self._objects.get(key)
+            if (
+                entry is not None
+                and entry.read_lock.generation == generation
+                and entry.read_lock.is_locked()
+            ):
+                active[key] = generation
+                total += entry.memory_obj.get_size()
+        self._prefetch_locked = active
+        return total
 
     def get_capacity_bytes(self) -> int:
         """Return the current declared L1 capacity in bytes.

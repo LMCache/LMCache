@@ -16,7 +16,6 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
@@ -144,14 +143,14 @@ def _make_free_locks_ctx(
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
     ctx.layout_desc_registry.get_chunk_size.return_value = 256
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+    session = ctx.session_manager.get.return_value
+    ctx.session_manager.get_or_create.return_value = session
+    session.hasher = token_hasher
+    session.lookup_layout.token_hasher = token_hasher
+    session.lookup_layout.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        shard_replication_desc
-    )
-    session = ctx.session_manager.get_or_create.return_value
-    ctx.session_manager.get.return_value = session
+    session.lookup_layout.shard_replication_desc = shard_replication_desc
     session.get_read_generations.return_value = {}
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
@@ -365,7 +364,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
@@ -406,7 +405,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
@@ -586,21 +585,14 @@ def _record_group_read_receipt(ctx: MagicMock, key: IPCCacheServerKey) -> None:
     # First Party
     from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
 
-    objects = resolve_prefetched_obj_keys(ctx, key, 1, ())
-    replication = ctx.layout_desc_registry.find_shard_replication_desc.return_value
-    session = Session(
-        key.request_id, TokenHasher(chunk_size=256, hash_algorithm="blake3")
-    )
-    session.begin_lookup(key)
+    layout = ctx.session_manager.get.return_value.lookup_layout
+    objects = resolve_prefetched_obj_keys(ctx, key, 1, (), layout.token_hasher, layout)
+    replication = layout.shard_replication_desc
+    session = Session(key.request_id, layout.token_hasher)
+    session.begin_lookup(key, layout)
     session.record_prefetch_result(
         1,
-        tuple(
-            range(
-                len(
-                    ctx.layout_desc_registry.find_attn_desc.return_value.num_chunks_in_sw
-                )
-            )
-        ),
+        tuple(range(len(layout.attn_desc.num_chunks_in_sw))),
         read_generations=dict.fromkeys(objects, 9),
         read_counts={
             obj: replication.num_kv_readers(obj.object_group_id) for obj in objects

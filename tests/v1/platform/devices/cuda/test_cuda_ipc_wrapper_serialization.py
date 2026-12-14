@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from multiprocessing import Queue
-from typing import Any
+from types import SimpleNamespace
+from unittest.mock import Mock
 import multiprocessing as mp
 
 # Third Party
@@ -10,10 +11,25 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.transport.zmq.codec import (
-    get_customized_decoder,
-    get_customized_encoder,
-)
+from lmcache.v1 import platform
+from lmcache.v1.platform.base.device_ops import DeviceOps
+from lmcache.v1.platform.base.ipc_wire import TensorMetadata
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.platform.devices.cuda.ipc_wire import CudaIPCData
+from lmcache.v1.transport.grpc._proto_gen import common_pb2
+from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
+
+
+def _encode(wrapper: DeviceIPCWrapper) -> bytes:
+    message = common_pb2.DeviceIpcWrapper()
+    get_message_codecs()[0].writer(message, wrapper)
+    return message.SerializeToString()
+
+
+def _decode(payload: bytes) -> DeviceIPCWrapper:
+    return get_message_codecs()[0].reader(
+        common_pb2.DeviceIpcWrapper.FromString(payload)
+    )
 
 
 def _get_cuda_ipc_wrapper():
@@ -23,26 +39,73 @@ def _get_cuda_ipc_wrapper():
     return CudaIPCWrapper
 
 
+@pytest.mark.parametrize(
+    ("has_preopen", "rebuild_fails"),
+    [(True, False), (True, True), (False, False)],
+)
+def test_cudaipc_mapping_stays_alive_during_storage_rebuild(
+    monkeypatch: pytest.MonkeyPatch, has_preopen: bool, rebuild_fails: bool
+) -> None:
+    """Keep the native mapping through the Torch call and release it on error."""
+    wrapper_cls = _get_cuda_ipc_wrapper()
+    handle = (1, b"mapping", 32, 0, b"counter", 0, b"event", True)
+    wrapper = wrapper_cls.from_wire(
+        CudaIPCData(
+            version=1,
+            metadata=TensorMetadata("float32", (2,), (2,), 3, "device-uuid"),
+            handle=handle,
+        )
+    )
+    monkeypatch.setattr(
+        wrapper_cls, "_get_device_index_from_uuid", Mock(return_value=0)
+    )
+    mapping = Mock()
+    preopen = Mock(return_value=mapping)
+    ops = DeviceOps()
+    if has_preopen:
+        ops.bind_native(SimpleNamespace(preopen_ipc_mapping=preopen))
+    monkeypatch.setattr(platform, "resolve_device_ops", {"cuda": ops}.__getitem__)
+    backing = torch.arange(8, dtype=torch.float32)
+    empty_on_device = torch.empty((), dtype=backing.dtype)
+    monkeypatch.setattr(torch, "empty", Mock(return_value=empty_on_device))
+
+    def rebuild_storage(device_index: int, *args: object) -> torch.UntypedStorage:
+        assert device_index == 0
+        assert args == handle[1:]
+        if has_preopen:
+            preopen.assert_called_once_with(0, handle[1])
+        mapping.close.assert_not_called()
+        if rebuild_fails:
+            raise RuntimeError("Torch storage rebuild failed")
+        return backing.untyped_storage()
+
+    monkeypatch.setattr(torch.UntypedStorage, "_new_shared_cuda", rebuild_storage)
+    if rebuild_fails:
+        with pytest.raises(RuntimeError, match="Torch storage rebuild failed"):
+            wrapper.to_tensor()
+    else:
+        torch.testing.assert_close(wrapper.to_tensor(), backing[3:7:2])
+    assert mapping.close.call_count == int(has_preopen)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(
     not (torch_dev.is_available() and torch_device_type == "cuda"),
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_serialization():
-    """Test custom encoder/decoder for single CudaIPCWrapper object."""
+    """A single CudaIPCWrapper survives the gRPC wire codec."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
-    encoder = get_customized_encoder(type=CudaIPCWrapper)
-    decoder = get_customized_decoder(type=CudaIPCWrapper)
 
     # Create a sample tensor
     original_tensor = torch.randn(3, 4, device=torch_device_type)
     wrapper = CudaIPCWrapper(original_tensor)
 
     # Encode the wrapper
-    encoded = encoder.encode(wrapper)
+    encoded = _encode(wrapper)
 
     # Decode the wrapper
-    decoded_wrapper = decoder.decode(encoded)
+    decoded_wrapper = _decode(encoded)
     assert isinstance(decoded_wrapper, CudaIPCWrapper), (
         "Decoded object is not of type CudaIPCWrapper"
     )
@@ -57,7 +120,7 @@ def test_cudaipc_wrapper_serialization():
     reason="requires available CUDA runtime",
 )
 def test_cudaipc_wrapper_list_serialization():
-    """Test custom encoder/decoder for list of CudaIPCWrapper objects."""
+    """A list of CudaIPCWrapper objects survives the gRPC wire codec."""
     CudaIPCWrapper = _get_cuda_ipc_wrapper()
     wrappers = []
     for _ in range(5):
@@ -65,14 +128,11 @@ def test_cudaipc_wrapper_list_serialization():
         wrapper = CudaIPCWrapper(tensor)
         wrappers.append(wrapper)
 
-    encoder = get_customized_encoder(type=list[CudaIPCWrapper])
-    decoder = get_customized_decoder(type=list[CudaIPCWrapper])
-
     # Encode the list of wrappers
-    encoded = encoder.encode(wrappers)
+    encoded = [_encode(wrapper) for wrapper in wrappers]
 
     # Decode the list of wrappers
-    decoded_wrappers = decoder.decode(encoded)
+    decoded_wrappers = [_decode(payload) for payload in encoded]
 
     assert len(decoded_wrappers) == len(wrappers), (
         "Decoded list length does not match original"
@@ -83,7 +143,7 @@ def test_cudaipc_wrapper_list_serialization():
 
 
 def _worker_process_deserialize_and_reconstruct(
-    encoded_data: bytes, result_queue: Queue
+    encoded_data: list[bytes], result_queue: Queue
 ):
     """
     Worker function that runs in a separate process.
@@ -92,8 +152,7 @@ def _worker_process_deserialize_and_reconstruct(
     try:
         # Decode the list of wrappers
         torch_dev.init()
-        decoder = get_customized_decoder(type=list[Any])
-        decoded_wrappers = decoder.decode(encoded_data)
+        decoded_wrappers = [_decode(payload) for payload in encoded_data]
 
         # Convert each wrapper back to tensor and compute checksum
         checksums = []
@@ -151,8 +210,7 @@ def test_cudaipc_wrapper_multiprocess_serialization():
         test_data.append((expected_checksum, expected_shape))
 
     # Serialize the wrappers
-    encoder = get_customized_encoder(type=list[CudaIPCWrapper])
-    encoded_data = encoder.encode(wrappers)
+    encoded_data = [_encode(wrapper) for wrapper in wrappers]
 
     # Create a queue for results
     result_queue = ctx.Queue()
@@ -217,10 +275,8 @@ def _worker_reconstruct_offset_tensor(encoded_data: bytes, result_queue: Queue):
     """Worker: decode a single CudaIPCWrapper and reconstruct its tensor,
     reporting the layout metadata and a checksum back to the parent."""
     try:
-        CudaIPCWrapper = _get_cuda_ipc_wrapper()
         torch_dev.init()
-        decoder = get_customized_decoder(type=CudaIPCWrapper)
-        wrapper = decoder.decode(encoded_data)
+        wrapper = _decode(encoded_data)
         tensor = wrapper.to_tensor()
         result_queue.put(
             (
@@ -270,8 +326,7 @@ def test_cudaipc_wrapper_nonzero_storage_offset():
     assert wrapper.shape == tuple(view.shape)
     assert wrapper.stride == tuple(view.stride())
 
-    encoder = get_customized_encoder(type=CudaIPCWrapper)
-    encoded = encoder.encode(wrapper)
+    encoded = _encode(wrapper)
 
     result_queue = ctx.Queue()
     process = ctx.Process(

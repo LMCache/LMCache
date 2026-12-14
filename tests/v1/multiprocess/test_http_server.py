@@ -42,7 +42,7 @@ import lmcache.lmcache_native as lmcache_native
 def test_lifespan_owns_transport_neutral_request_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The HTTP lifecycle closes RequestServer without exposing ZMQ state."""
+    """The HTTP lifecycle exposes and closes the transport-neutral RequestServer."""
     request_server = MagicMock()
     engine = MagicMock()
     event_bus = MagicMock()
@@ -73,7 +73,6 @@ def test_lifespan_owns_transport_neutral_request_server(
     async def exercise_lifespan() -> None:
         test_app = FastAPI()
         async with http_server_module.lifespan(test_app):
-            assert not hasattr(test_app.state, "zmq_server")
             assert test_app.state.request_server is request_server
             assert test_app.state.engine is engine
 

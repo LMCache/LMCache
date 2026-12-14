@@ -1203,10 +1203,10 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     from lmcache.v1.distributed.error import L1Error
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
-    from lmcache.v1.memory_allocators.tensor_memory_allocator import (
+    from lmcache.v1.memory_management import MemoryFormat
+    from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
         TensorMemoryAllocator,
     )
-    from lmcache.v1.memory_management import MemoryFormat
 
     class _CpuPoolMemoryManager:
         def __init__(self) -> None:
