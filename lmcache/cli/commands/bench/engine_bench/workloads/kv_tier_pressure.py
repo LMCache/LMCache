@@ -92,6 +92,7 @@ stored exactly once before measurement starts.
 """
 
 # Standard
+from collections.abc import Mapping
 from dataclasses import dataclass
 import asyncio
 import math
@@ -112,6 +113,7 @@ from lmcache.cli.commands.bench.engine_bench.workloads.base import (
     BaseWorkload,
     MetricSection,
 )
+from lmcache.cli.http import UNAUTHORIZED_HINT
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -445,12 +447,15 @@ _COUNTER_FAMILIES = (
 )
 
 
-def scrape_lookup_tokens(metrics_url: str) -> dict[str, float | str]:
+def scrape_lookup_tokens(
+    metrics_url: str, headers: Mapping[str, str] | None = None
+) -> dict[str, float | str]:
     """Read the lookup hit/requested token counters from an LMCache server.
 
     Args:
         metrics_url: Base URL of the LMCache HTTP server, or its ``/metrics``
             endpoint directly.
+        headers: Request headers, such as the API key's ``Authorization``.
 
     Returns:
         Mapping with ``hit`` and ``requested`` totals, plus ``family`` naming
@@ -460,7 +465,8 @@ def scrape_lookup_tokens(metrics_url: str) -> dict[str, float | str]:
         runs blend *and* vLLM drives it through ``CBKVConnector``.  Totals are
         0.0 when the server is unreachable or exposes no counters, so a
         missing metrics endpoint degrades the report rather than failing the
-        run.
+        run.  A 401 is logged as a warning, since it means the key is missing
+        rather than that the server has no counters.
     """
     url = metrics_url.rstrip("/")
     if not url.startswith(("http://", "https://")):
@@ -468,9 +474,16 @@ def scrape_lookup_tokens(metrics_url: str) -> dict[str, float | str]:
     if not url.endswith("/metrics"):
         url = f"{url}/metrics"
     totals: dict[str, float | str] = {"hit": 0.0, "requested": 0.0, "family": ""}
+    request = urllib.request.Request(url, headers=dict(headers or {}))
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
+        with urllib.request.urlopen(request, timeout=10) as resp:
             body = resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            logger.warning("Could not scrape %s: %s", url, UNAUTHORIZED_HINT)
+        else:
+            logger.debug("Could not scrape %s: %s", url, exc)
+        return totals
     except (urllib.error.URLError, OSError, ValueError) as exc:
         logger.debug("Could not scrape %s: %s", url, exc)
         return totals
@@ -529,6 +542,7 @@ class KVTierPressureWorkload(BaseWorkload):
         seed: int = 42,
         model_name: str | None = None,
         lmcache_url: str = "",
+        lmcache_headers: Mapping[str, str] | None = None,
     ) -> None:
         """Build the document pool, the warm-up sweep and the request stream.
 
@@ -542,6 +556,8 @@ class KVTierPressureWorkload(BaseWorkload):
                 means auto-detected from the engine.
             lmcache_url: LMCache HTTP server, used to read cache-hit counters
                 across the measured phase.  Empty disables that reporting.
+            lmcache_headers: Headers sent to ``lmcache_url``, such as the API
+                key's ``Authorization``.
 
         Raises:
             ValueError: If no tokenizer can be loaded for ``model_name``.
@@ -594,6 +610,7 @@ class KVTierPressureWorkload(BaseWorkload):
         self._pending_tasks: set[asyncio.Task] = set()
         self._request_index = 0
         self._lmcache_url = lmcache_url
+        self._lmcache_headers = dict(lmcache_headers or {})
         self._lookup_at_boundary: dict[str, float | str] = {
             "hit": 0.0,
             "requested": 0.0,
@@ -748,7 +765,7 @@ class KVTierPressureWorkload(BaseWorkload):
                 "read share alone cannot tell you whether this run worked."
             )
             return []
-        after = scrape_lookup_tokens(self._lmcache_url)
+        after = scrape_lookup_tokens(self._lmcache_url, self._lmcache_headers)
         hit = float(after["hit"]) - float(self._lookup_at_boundary["hit"])
         requested = float(after["requested"]) - float(
             self._lookup_at_boundary["requested"]
@@ -834,7 +851,9 @@ class KVTierPressureWorkload(BaseWorkload):
         # Snapshot here, not at construction: everything the sweep stored is
         # warm-up, and counting it would inflate the measured hit rate.
         if self._lmcache_url:
-            self._lookup_at_boundary = scrape_lookup_tokens(self._lmcache_url)
+            self._lookup_at_boundary = scrape_lookup_tokens(
+                self._lmcache_url, self._lmcache_headers
+            )
             self._verify_blend_path()
 
     # ------------------------------------------------------------------

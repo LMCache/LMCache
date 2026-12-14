@@ -205,6 +205,7 @@ to correlate START/END pairs.
 | `MP_LOOKUP` | `request_id`, `chunk_hashes`, `model_name`, `chunk_size`, `seq_len`, `dtypes`, `shapes`, `token_ids` | `str`, `list[str]`, `str`, `int`, `int`, `list[str]`, `list[list[int]]`, `tuple[int, ...]` (the IPC key's prompt token ids, shared by reference) |
 | `MP_VLLM_BLOCK_ALLOCATION` | `instance_id`, `model_name`, `records` | `int`, `str`, `list[BlockAllocationRecord]` (each has `req_id: str`, `new_block_ids: list[int]`, `new_token_ids: list[int]`) |
 | `MP_VLLM_END_SESSION` | `request_id` | `str` |
+| `MP_REQUEST_SNAPSHOT` | `snapshot` | [`RequestSnapshot`](../../integration/vllm/request_snapshot.md) |
 
 ### `MP_TRANSFER_PHASE_SAMPLES`
 
@@ -317,8 +318,7 @@ denormalized token-level counts so subscribers need not know `chunk_size`:
   rule if storage cost matters.
 
 Together they drive the `lmcache_mp.lookup_*_tokens` counters used to
-compute the L1+L2 token-level hit rate.  See
-[L1_L2_HIT_RATE_PLAN.md](L1_L2_HIT_RATE_PLAN.md) for the design.
+compute the L1+L2 token-level hit rate.
 
 ---
 

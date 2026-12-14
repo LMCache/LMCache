@@ -106,6 +106,7 @@ def _supports_async_primitives() -> bool:
 def _build_engine_driven_context(
     instance_id: int,
     req_client: RequestClient,
+    worker_set_id: str | None = None,
 ) -> "TransferContext":
     """Build the engine-driven context, async when device-capable else sync.
 
@@ -125,10 +126,14 @@ def _build_engine_driven_context(
         )
 
         logger.info("Using AsyncEngineDrivenTransferContext for store path")
-        return AsyncEngineDrivenTransferContext(instance_id, req_client)
+        return AsyncEngineDrivenTransferContext(
+            instance_id, req_client, worker_set_id=worker_set_id
+        )
 
     logger.info("Using EngineDrivenTransferContext (sync) for store path")
-    return EngineDrivenTransferContext(instance_id, req_client)
+    return EngineDrivenTransferContext(
+        instance_id, req_client, worker_set_id=worker_set_id
+    )
 
 
 def _resolve_mode(mode: "str | MPTransferMode | None") -> MPTransferMode:
@@ -154,6 +159,7 @@ def _build_lmcache_driven_context(
     instance_id: int,
     req_client: RequestClient,
     fd_channel_path: str,
+    worker_set_id: str | None,
 ) -> "TransferContext":
     """Build a :class:`LMCacheDrivenTransferContext` after capability check."""
     try:
@@ -171,7 +177,9 @@ def _build_lmcache_driven_context(
             "%r: required platform capability checks failed. "
             "Use mode 'engine_driven' instead." % device_type
         )
-    return LMCacheDrivenTransferContext(instance_id, req_client, fd_channel_path)
+    return LMCacheDrivenTransferContext(
+        instance_id, req_client, fd_channel_path, worker_set_id=worker_set_id
+    )
 
 
 class IPCEvent(Protocol):
@@ -262,12 +270,20 @@ class TransferContext(ABC):
 
     Concrete implementations encapsulate how worker-side store/retrieve
     operations are transmitted to the multiprocess server. Device-handle paths
-    return event-aware futures backed by MQ requests, while CPU paths may perform
+    return event-aware futures backed by server requests, while CPU paths may perform
     gather/scatter synchronously and return already-resolved futures.
     """
 
-    def __init__(self, instance_id: int, req_client: RequestClient) -> None:
+    def __init__(
+        self,
+        instance_id: int,
+        req_client: RequestClient,
+        *,
+        worker_set_id: str | None = None,
+    ) -> None:
         """Bind this context to a single worker and request client.
+
+        Uses LMCACHE_WORKER_SET_ID when no explicit worker set ID is supplied.
 
         Args:
             instance_id: Worker process instance identifier used by all
@@ -276,6 +292,9 @@ class TransferContext(ABC):
                 adapter retains ownership and closes it after the context.
         """
         self._instance_id = instance_id
+        if worker_set_id is None:
+            worker_set_id = os.environ.get("LMCACHE_WORKER_SET_ID")
+        self._worker_set_id = worker_set_id or None
         self._req_client = req_client
         self._registration_request_sent = False
         self._closed = False
@@ -524,7 +543,7 @@ class TransferContext(ABC):
 
 
 class LMCacheDrivenTransferContext(TransferContext):
-    """LMCache-driven IPC + MQ future transport context.
+    """LMCache-driven IPC + request future transport context.
 
     In this mode the serving engine provides device handles (accelerator IPC,
     or SHM wrappers for CPU with IPC-like semantics) and the LMCache server
@@ -532,7 +551,12 @@ class LMCacheDrivenTransferContext(TransferContext):
     """
 
     def __init__(
-        self, instance_id: int, req_client: RequestClient, fd_channel_path: str = ""
+        self,
+        instance_id: int,
+        req_client: RequestClient,
+        fd_channel_path: str = "",
+        *,
+        worker_set_id: str | None = None,
     ) -> None:
         """Initialize a handle-path context bound to one worker.
 
@@ -544,7 +568,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                 over which registration delivers the POSIX fds of IPC
                 handles; ``""`` when the server has none for this worker.
         """
-        super().__init__(instance_id, req_client)
+        super().__init__(instance_id, req_client, worker_set_id=worker_set_id)
         self._fd_channel_path = fd_channel_path
         self._device: torch.device | None = None
         self._event_backend: EventIPCBackend | None = None
@@ -626,6 +650,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     list(engine_group_infos),
                     None,
                     lmcache_chunk_tokens,
+                    self._worker_set_id,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -808,7 +833,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         )
 
     def close(self) -> None:
-        """Release the message queue and cached event-backend state."""
+        """Mark the context closed and drop cached device and event-backend state."""
         self._mark_closed()
         self._device = None
         self._event_backend = None
@@ -849,14 +874,20 @@ class EngineDrivenTransferContext(TransferContext):
     message-queue, and the server side persists/rehydrates from storage.
     """
 
-    def __init__(self, instance_id: int, req_client: RequestClient) -> None:
+    def __init__(
+        self,
+        instance_id: int,
+        req_client: RequestClient,
+        *,
+        worker_set_id: str | None = None,
+    ) -> None:
         """Initialize an engine-driven context bound to one worker.
 
         Args:
             instance_id: Worker process instance identifier.
             req_client: Transport client for this worker.
         """
-        super().__init__(instance_id, req_client)
+        super().__init__(instance_id, req_client, worker_set_id=worker_set_id)
         self._engine_driven_context: EngineDrivenContext | None = None
         self._layout_hints: LayoutHints | None = None
         self._engine_kv_format: Any = None
@@ -1097,6 +1128,7 @@ class EngineDrivenTransferContext(TransferContext):
                     chunk_size=chunk_tokens,
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
+                    worker_set_id=self._worker_set_id,
                 )
             )
         )
@@ -1693,6 +1725,7 @@ def create_transfer_context(
     req_client: RequestClient,
     mode: "str | MPTransferMode | None" = None,
     fd_channel_path: str = "",
+    worker_set_id: str | None = None,
     **_kwargs: Any,
 ) -> TransferContext:
     """Create a transfer context from KV cache device type.
@@ -1747,6 +1780,6 @@ def create_transfer_context(
     )
     if resolved_mode is MPTransferMode.LMCACHE_DRIVEN:
         return _build_lmcache_driven_context(
-            device_type, instance_id, req_client, fd_channel_path
+            device_type, instance_id, req_client, fd_channel_path, worker_set_id
         )
-    return _build_engine_driven_context(instance_id, req_client)
+    return _build_engine_driven_context(instance_id, req_client, worker_set_id)

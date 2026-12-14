@@ -7,14 +7,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache import torch_dev, torch_device_type
-from lmcache.v1.memory_allocators.gpu_memory_allocator import GPUMemoryAllocator
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
-from lmcache.v1.memory_allocators.paged_tensor_memory_allocator import (
-    PagedTensorMemoryAllocator,
-)
-from lmcache.v1.memory_allocators.pin_memory_allocator import PinMemoryAllocator
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
+from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
@@ -23,6 +16,21 @@ from lmcache.v1.memory_management import (
     _allocate_cpu_memory,
     _free_cpu_memory,
     _read_hugepage_info,
+)
+from lmcache.v1.server_common.memory.allocators.gpu_memory_allocator import (
+    GPUMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
+    MixedMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
+    PagedTensorMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.pin_memory_allocator import (
+    PinMemoryAllocator,
+)
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
 )
 
 HUGEPAGE_SIZE = 2 * 1024 * 1024  # MAP_HUGE_2MB
@@ -298,6 +306,57 @@ def test_boundary_alloc(alloc_cls):
     allocator.close()
 
 
+@pytest.mark.parametrize("alloc_cls", [MixedMemoryAllocator, PinMemoryAllocator])
+def test_pinned_pool_keeps_objects_inside_one_registered_range(
+    alloc_cls: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No object crosses a boundary between two host registrations.
+
+    Past the driver's single-registration limit a pinned pool is registered in
+    consecutive ranges, and a host<->device copy that spans two of them is
+    rejected by the runtime. The platform reports the range length; this pool
+    pretends it is eight pages so the rule shows at test size.
+    """
+    page = 4096
+    span = 8 * page
+    monkeypatch.setattr(device_ops, "pinned_registration_span", lambda size: span)
+    allocator = alloc_cls(4 * span)
+
+    objects = []
+    # Three-page objects: every third one would straddle a boundary.
+    while (obj := allocator.allocate(torch.Size([3 * page]), torch.uint8)) is not None:
+        objects.append(obj)
+
+    try:
+        assert len(objects) == 8
+        for obj in objects:
+            first, last = obj.meta.address, obj.meta.address + obj.meta.phy_size - 1
+            assert first // span == last // span
+    finally:
+        for obj in objects:
+            obj.ref_count_down()
+        assert allocator.memcheck()
+        allocator.close()
+
+
+@pytest.mark.parametrize("alloc_cls", [MixedMemoryAllocator, PinMemoryAllocator])
+def test_paged_pinned_pool_rejects_several_registered_ranges(
+    alloc_cls: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fixed back-to-back pages cannot avoid a registration boundary."""
+    page = 4096
+    monkeypatch.setattr(device_ops, "pinned_registration_span", lambda size: 8 * page)
+
+    with pytest.raises(ValueError, match="registered in more than one range"):
+        alloc_cls(
+            32 * page,
+            use_paging=True,
+            shapes=[torch.Size([3 * page])],
+            dtypes=[torch.uint8],
+            fmt=MemoryFormat.KV_2LTD,
+        )
+
+
 def test_mixed_allocator_owns_returned_tensor_object():
     allocator = MixedMemoryAllocator(1024 * 1024)
 
@@ -491,7 +550,7 @@ class TestLazyMemoryAllocator:
         on CPU-only builds.
         """
         # First Party
-        from lmcache.v1.memory_allocators.lazy_memory_allocator import (
+        from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
             LazyMemoryAllocator,
         )
 

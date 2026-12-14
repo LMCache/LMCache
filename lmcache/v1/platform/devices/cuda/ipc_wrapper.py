@@ -33,18 +33,18 @@ import threading
 import uuid
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
 from lmcache import torch_device_type
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.platform.base.ipc_wire import (
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, resolve_fd
+from lmcache.v1.platform.devices.cuda.ipc_wire import (
     CudaIPCData,
     RawCudaIPCData,
     VmmCudaIPCData,
-    WireIPCData,
 )
-from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, resolve_fd
 from lmcache.v1.platform.devices.cuda.utils import (
     _bind_primary_context,
     _cuda,
@@ -52,6 +52,7 @@ from lmcache.v1.platform.devices.cuda.utils import (
     cuda_ipc_handle_to_bytes,
 )
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc
+from lmcache.v1.platform.torch_ops.ipc import preopen_ipc_mapping
 
 logger = init_logger(__name__)
 
@@ -128,6 +129,7 @@ class CudaIPCWrapper(DeviceIPCWrapper):
     #: ``torch.device.type`` this wrapper handles. Kept as a class-level
     #: constant so external tooling / tests can introspect the binding.
     device_type: ClassVar[str] = "cuda"
+    wire_type: ClassVar[type[msgspec.Struct]] = CudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "CudaIPCWrapper":
@@ -171,7 +173,7 @@ class CudaIPCWrapper(DeviceIPCWrapper):
         return CudaIPCData(version=1, metadata=self.wire_metadata(), handle=self.handle)
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "CudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "CudaIPCWrapper":
         """Restore a validated shared-storage descriptor without opening it."""
         if not isinstance(data, CudaIPCData):
             raise ValueError("Expected CUDA IPC descriptor")
@@ -181,17 +183,33 @@ class CudaIPCWrapper(DeviceIPCWrapper):
         return obj
 
     def to_tensor(self) -> torch.Tensor:
-        """
+        """Rebuild the shared tensor, preopening the native IPC mapping if available.
+
+        Returns:
+            A CUDA tensor with the exported dtype, storage offset, and strides.
+
+        Raises:
+            RuntimeError: If device resolution or CUDA IPC import fails.
+
         Note:
-            This function may break if the accelerator is not initialized.
-            We should call ``torch_dev.init()`` before using this function
-            (guarded by hasattr since not all backends expose init()).
+            The accelerator should already be initialized. PyTorch still
+            owns storage construction, readiness events, and IPC refcounts.
         """
         device_index = self._get_device_index_from_uuid(self.device_uuid)
 
-        storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
-            device_index, *self.handle[1:]
+        memory_handle = self.handle[1]
+        mapping = (
+            preopen_ipc_mapping(self.device_type, device_index, memory_handle)
+            if memory_handle
+            else None
         )
+        try:
+            storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
+                device_index, *self.handle[1:]
+            )
+        finally:
+            if mapping is not None:
+                mapping.close()
 
         t = torch.empty(
             (), device=f"{torch_device_type}:{device_index}", dtype=self.dtype
@@ -229,18 +247,18 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
     the consumer reads at that offset from the opened base.
 
     Sharing the ``DeviceIPCWrapper`` base (rather than introducing a
-    parallel class with its own msgspec ext code) is load-bearing —
-    msgspec does not support unions of custom ext-encoded types. With a
-    common base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the
-    single ext code 1 round-trips every wrapper, and a data-only tag preserves
-    the concrete subclass identity through the wire so ``to_tensor``
-    dispatches correctly.
+    parallel class with its own wire type) is load-bearing. With a common
+    base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the single
+    ``DeviceIPCWrapper`` message codec round-trips every wrapper, and a
+    data-only tag preserves the concrete subclass identity through the wire
+    so ``to_tensor`` dispatches correctly.
     """
 
     #: Same ``torch.device.type`` as ``CudaIPCWrapper``; exposed on
     #: :attr:`~lmcache.v1.platform.devices.cuda.CudaDeviceSpec.ipc_wrapper_cls`
     #: under isolated IPC, instantiated directly by the TRT-LLM adapter.
     device_type: ClassVar[str] = "cuda"
+    wire_type: ClassVar[type[msgspec.Struct]] = RawCudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "RawCudaIPCWrapper":
@@ -328,7 +346,7 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "RawCudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "RawCudaIPCWrapper":
         """Restore a driver descriptor with no imported mappings."""
         if not isinstance(data, RawCudaIPCData):
             raise ValueError("Expected raw CUDA IPC descriptor")
@@ -454,7 +472,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
     #: when the ``use_vmm_api`` switch is on.
     device_type: ClassVar[str] = "cuda"
     #: Wire descriptor type; a subclass for another runtime brings its own tag.
-    _wire_cls: ClassVar[type[VmmCudaIPCData]] = VmmCudaIPCData
+    wire_type: ClassVar[type[VmmCudaIPCData]] = VmmCudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "VmmCudaIPCWrapper":
@@ -590,7 +608,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
 
     def to_wire(self) -> VmmCudaIPCData:
         """Return the VMM descriptor, excluding local fds and mapping counts."""
-        return self._wire_cls(
+        return self.wire_type(
             version=1,
             metadata=self.wire_metadata(),
             export_id=self._export_id,
@@ -602,9 +620,9 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "VmmCudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "VmmCudaIPCWrapper":
         """Restore a VMM descriptor with no local fd or imported mappings."""
-        if not isinstance(data, cls._wire_cls):
+        if not isinstance(data, cls.wire_type):
             raise ValueError("Expected VMM CUDA IPC descriptor")
         obj = object.__new__(cls)
         obj.restore_metadata(data.metadata)

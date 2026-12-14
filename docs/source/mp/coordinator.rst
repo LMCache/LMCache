@@ -75,9 +75,9 @@ keeps the default below.
        (0.0 exclusive to 1.0).
    * - ``--chunk-size``
      - ``256``
-     - Tokens per KV chunk: the CacheBlend match unit and the unit used to
-       resolve pin ``token_ids`` to keys. Must equal the MP servers'
-       ``--chunk-size``.
+     - Fleet-wide size in tokens for KV chunks, CacheBlend matching, and
+       resolving pin ``token_ids`` to keys. Set the same ``--chunk-size`` on
+       every MP server. See :ref:`mp-global-chunk-size`.
    * - ``--hash-algorithm``
      - ``blake3``
      - Token hash algorithm for pin key resolution. Must equal the MP servers'
@@ -132,6 +132,16 @@ keeps the default below.
        (default ``5``), otherwise heartbeat requests may hit a closing
        connection and fail with ``Server disconnected without sending a
        response``.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log:
+       ``critical``, ``error``, ``warning``, ``info``, ``debug`` or
+       ``trace``. ``LMCACHE_LOG_LEVEL`` does not affect these loggers.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request. Heartbeats, ``/metrics`` scrapes and
+       ``/directory/keys`` paging each produce a line; turning this off
+       also drops the lines for failed requests.
    * - ``--disable-metrics``
      - off
      - Skip OpenTelemetry metrics initialization. Metrics are on by default;
@@ -384,6 +394,11 @@ detected gap is a follow-up.
 The server registers under its stable identity (``--instance-id`` / OTel
 ``service.instance.id``); if the flag is not passed, the server mints a
 random UUID v4 at startup and registers under that.
+
+Coordinator requires a single chunk size across the fleet. It rejects a
+server registration with HTTP 409 if the server's configured ``--chunk-size``
+differs from its own. Each connected MP server also requires every model's
+effective size to equal its configured value. See :ref:`mp-global-chunk-size`.
 
 Registration is best-effort: if the coordinator is unreachable, the MP server
 logs a warning, keeps retrying, and continues serving. A malformed
@@ -1594,6 +1609,17 @@ for ``POST /cache/pins`` (``keys``, or ``model_name``, ``world_size``,
 (bool, default ``false``). When ``force`` is ``true``, locked keys are deleted
 anyway (L1 read/write locks on the node and the coordinator's L2 pin set).
 
+Tags match exactly unless the coordinator sets a token-delete default.
+
+.. code-block:: bash
+
+    lmcache coordinator --extra-config '{"token_delete_optional_tags":["variant"]}'
+
+A listed tag matches any stored value when omitted from the query's ``tags``.
+Token requests can replace the default with ``optional_tags``. Send ``[]`` for
+exact matching. Use tag names without ``lmcache.tag.``. The ``keys`` form rejects
+``optional_tags``.
+
 **Response** (``200 OK``):
 
 .. code-block:: json
@@ -1604,16 +1630,17 @@ anyway (L1 read/write locks on the node and the coordinator's L2 pin set).
 chunks the keys name). A key names its chunk: it is expanded to every copy the
 coordinator's directory holds of that chunk in the key's parallel setup -- every
 object group and every kv rank of the same world size -- so any one of the
-chunk's keys removes the whole chunk, not one rank's share. If any copy is
-pinned, a non-force delete holds back every copy. The expanded keys are sent to
+chunk's keys removes the whole chunk, not one rank's share. When a non-force
+delete touches L2, a pin protects all ranks and groups with the same full set
+of tags. Other tag variants can still be deleted. The expanded keys are sent to
 the server in batches of at most 10,000, the most it accepts per request.
 ``affected`` and
 ``skipped`` are **totals across the tiers acted on**: ``affected`` counts L1 keys
 removed by the node plus L2 keys removed by the coordinator, and ``skipped``
 counts L1 keys the node refused plus L2 keys held back for an L2 pin (non-force
 only). A chunk resident in both tiers (``tier=all``) contributes to both counts,
-so ``affected`` may be up to ``2 x requested x world_size``. A sub-chunk
-sequence returns ``status`` ``"noop"``.
+so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
+``status`` ``"noop"``.
 
 **HTTP status codes:**
 
@@ -1621,7 +1648,8 @@ sequence returns ``status`` ``"noop"``.
 - ``404``: no server is registered under ``instance_id``.
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
-  tokens form, or carries more than 10,000 keys.
+  tokens form, carries more than 10,000 keys, or supplies ``optional_tags``
+  with ``keys`` or with an invalid tag name.
 - ``502``: the target server was unreachable or rejected a batch. Earlier
   batches stay deleted, and ``detail`` says how many keys were removed.
 - ``503``: a forced delete removed the keys, but dropping their pins could not

@@ -16,7 +16,10 @@ import time
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 
 logger = init_logger(__name__)
 
@@ -69,7 +72,7 @@ class ConsumerStats:
     fence_failures: int = 0
 
 
-class CacheEventBroadcaster:
+class CacheEventBroadcaster(MetricSource):
     """Fans one gate-admitted cache-event batch out to every consumer.
 
     A consumer that raises is logged and counted, and the rest still run,

@@ -20,7 +20,7 @@ import weakref
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ObjectKey, is_l1_only
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
@@ -643,7 +643,9 @@ class StoreController(StorageControllerInterface):
     def _process_new_keys(self, keys: list[ObjectKey]) -> None:
         """
         Queue a batch of newly written keys, one group per shape, then
-        submit what the budget allows (see ``_submit_queued``).
+        submit what the budget allows (see ``_submit_queued``). Keys marked
+        L1-only (see :func:`is_l1_only`) are never queued, so no policy
+        stores them to L2.
 
         Args:
             keys (list[ObjectKey]): Keys that finished writing to L1.
@@ -651,6 +653,9 @@ class StoreController(StorageControllerInterface):
 
         # A rewritten key is deleted again once its own store finishes.
         self._deferred_l1_deletions.difference_update(keys)
+        # Lookups read unfull-chunk tails from L1 only, so an L2 copy would
+        # never be read (#6747).
+        keys = [key for key in keys if not is_l1_only(key)]
         for group in _group_keys_by_shape(keys).values():
             self._queued.append(group)
             self._queued_keys.update(group)

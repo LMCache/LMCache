@@ -54,7 +54,10 @@ from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
 
 if TYPE_CHECKING:
@@ -465,8 +468,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
+        optional_tags = (
+            controller.resolve_token_delete_optional_tags(body.optional_tags_override)
+            if body.token_ids
+            else frozenset()
+        )
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
+            resolved, optional_tags=optional_tags
+        )
 
         if not chunks:
             return DeleteResponse(
@@ -566,11 +576,10 @@ def _resolve_request_keys(
         keys = [encoded.to_object_key() for encoded in body.keys]
         return keys, len({key.chunk_hash for key in keys})
     try:
-        return resolve_object_keys(
-            token_hasher,
+        return resolve_chunk_object_keys(
+            hash_token_ids(token_hasher, body.token_ids),
             body.model_name,
             body.world_size,
-            body.token_ids,
             body.cache_salt,
             tags=body.tags,
         )

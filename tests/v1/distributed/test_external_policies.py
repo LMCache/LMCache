@@ -55,7 +55,7 @@ from lmcache.v1.mp_observability.trace import is_tracing_enabled
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform import current_device_spec, synchronize_device
-from tests.v1.distributed.test_store_policy import make_descriptor
+from tests.v1.distributed.storage_controllers.test_store_policy import make_descriptor
 from tests.v1.distributed.utils import single_row_spec
 import lmcache.v1.distributed.storage_controllers.prefetch_policy as prefetch_policy
 import lmcache.v1.memory_management as memory_management
