@@ -96,11 +96,14 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   carries `dropped_events`: the cumulative number of entries this
   incarnation's sink failed to deliver (a refused or undelivered Kafka
   record, a failed HTTP post), read from `CacheEventSink.dropped_events`
-  when the batch is built. A loss is therefore reported by the next batch
-  that gets through. An HTTP request that timed out after the coordinator
-  applied it is counted too, so the number is an upper bound. The field is
-  optional on the wire (default `0`), so older emitters and trace files
-  still parse.
+  when the batch is built, plus the number of events the bus discarded
+  on overflow (see Event flow). A loss is therefore reported by the next
+  batch that gets through. An HTTP request that timed out after the
+  coordinator applied it is counted too. The bus part counts discarded
+  events of every type rather than cache entries, so it signals that a
+  loss happened rather than measuring it exactly. The field is optional
+  on the wire (default `0`), so older emitters and trace files still
+  parse.
 - **`incarnation` = server start time** (`int(time.time())` at
   lifespan startup). A restarted server's first batch fences out the
   **L1** placements its previous incarnation reported, matching the
@@ -181,12 +184,16 @@ listener plumbing or a dedicated flush task:
   synchronously with a short timeout (a slow coordinator briefly
   stalls the drain, bounded by the timeout). Overflow beyond the bus's
   bounded queue happens before the subscriber assigns `seq`, so it is
-  logged by the bus but is not detectable as a gate sequence gap.
+  not a gate sequence gap. The subscriber instead listens for the bus's
+  drop notices (`EventBus.subscribe_drops`) and adds the bus's
+  cumulative discard count to `dropped_events`, so the gate still flags
+  the instance.
 - **Coupling.** The stream requires the bus: enabling
   `--coordinator-event-reporting` together with
   `--disable-observability` is rejected at startup. Bus-level drops under
-  overload remain possible; the directory is eventually consistent soft
-  state, but the loss is not currently self-healing.
+  overload remain possible and are reported through `dropped_events`;
+  the directory is eventually consistent soft state, but the loss is
+  not currently self-healing.
 
 ## L1 media
 
@@ -227,10 +234,12 @@ so HTTP-only deployments never load it.
 
 ## Known limitations (follow-ups)
 
-- **Bus overflow drops events before sequencing** (bounded queue,
-  rate-limited warning), so the gate cannot detect the loss. A durable
-  transport also cannot replay an event that never reached its producer;
-  a local spool is separate future work.
+- **Bus overflow loss is detected but not recovered** (bounded queue,
+  rate-limited warning). The gate learns of it through `dropped_events`
+  only when a later batch is flushed, and the count covers every event
+  type, so overflow of unrelated events also flags the instance. A
+  durable transport cannot replay an event that never reached its
+  producer; a local spool is separate future work.
 - **A Kafka declaration dropped after it was queued is not re-sent.** The
   subscriber restores a capacity declaration only when `publish` raises.
   When the producer drops it later, the coordinator lacks that
