@@ -313,7 +313,9 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
         ]
         assert all(key.cache_salt == "tenant" for key in keys)
         assert all(
-            key.request_configs["lmcache.tag.revision"] == "revision" for key in keys
+            key.request_configs is not None
+            and key.request_configs["lmcache.tag.revision"] == "revision"
+            for key in keys
         )
 
 
