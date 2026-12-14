@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the eviction loop's opt-in L1 memory usage logging."""
+"""L1 eviction scheduling and opt-in memory usage logging."""
 
 # Standard
 import argparse
@@ -9,9 +9,11 @@ import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache import torch_dev
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -20,6 +22,8 @@ from lmcache.v1.distributed.config import (
     parse_args,
     parse_args_to_config,
 )
+from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import EvictionAction, EvictionDestination
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L1EvictionController,
@@ -125,3 +129,33 @@ class TestEvictionLoopMemoryLogging:
             l1_manager, EvictionConfig(eviction_policy="noop")
         )
         assert not any("L1 memory usage" in m for m in messages)
+
+
+def test_bulk_eviction_rechecks_readers_between_batches(l1_manager, monkeypatch):
+    """A foreground read can start before the next batch and protect its key."""
+    controller = L1EvictionController(
+        l1_manager, EvictionConfig(eviction_policy="noop")
+    )
+    keys = [ObjectKey(i.to_bytes(8, "big"), "test", 0) for i in range(513)]
+    last = keys[-1]
+    layout = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
+    l1_manager.reserve_write([last], [False], layout, tag="write")
+    l1_manager.finish_write([last], tag="write")
+    delete = l1_manager.delete
+    seen = []
+
+    def discard(batch):
+        result = delete(batch)
+        if not seen:
+            assert l1_manager.reserve_read([last])[last][0] == L1Error.SUCCESS
+        seen.extend(batch)
+        return result
+
+    monkeypatch.setattr(l1_manager, "delete", discard)
+    controller.execute_eviction_action(
+        EvictionAction(destination=EvictionDestination.DISCARD, keys=keys)
+    )
+    assert seen == keys
+    assert delete([last])[last] == L1Error.KEY_IS_LOCKED
+    l1_manager.finish_read([last])
+    assert delete([last])[last] == L1Error.SUCCESS
