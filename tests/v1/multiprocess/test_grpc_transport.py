@@ -112,7 +112,7 @@ _GRPC_MODULE_TYPES = (
     ExtServerModuleRouter,
 )
 
-_GRPC_SERVICE_NAME_OVERRIDES = {
+_GRPC_SERVICE_NAME_OVERRIDES: dict[type[object], str] = {
     EngineDrivenTransferModule: "EngineDrivenService",
     LMCacheDrivenTransferModule: "LMCacheDrivenService",
     ExtServerModuleRouter: "ExtensionService",

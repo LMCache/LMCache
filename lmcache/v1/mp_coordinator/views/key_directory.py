@@ -35,8 +35,13 @@ from lmcache.v1.mp_coordinator.api import (
     CacheEventType,
 )
 from lmcache.v1.mp_coordinator.blend_index import BlendIndex, BlendIndexStats
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventConsumer
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    Durability,
     DurableComponent,
     PersistenceType,
 )
@@ -183,7 +188,9 @@ class _TokenBinding:
         )
 
 
-class KeyDirectory(View):
+class KeyDirectory(
+    View, CacheEventConsumer, Durability, DurableComponent, MetricSource
+):
     """Thread-safe in-memory key directory built from cache events.
 
     Mutations arrive through the ingest layer's two consumer hooks,
