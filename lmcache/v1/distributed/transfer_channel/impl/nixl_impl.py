@@ -630,6 +630,11 @@ class NixlTransferChannelContext(TransferChannelContext):
     # Cleanup
     ############################################################
     def close(self) -> None:
+        """Stop the server and close all peers before freeing local memory.
+
+        Re-raise the first peer error after trying every peer. Failed peers
+        and local registrations remain available for retry while DMA may run.
+        """
         with self._lock:
             server = self._server
 
@@ -637,8 +642,15 @@ class NixlTransferChannelContext(TransferChannelContext):
             server.close()
         with self._lock:
             peers = list(self._clients)
+        first_error: Exception | None = None
         for peer in peers:
-            self.remove_transfer_channel_client(peer)
+            try:
+                self.remove_transfer_channel_client(peer)
+            except Exception as exc:  # noqa: BLE001 - defer until all peers are tried
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
         for region in list(self.local_handles):
             try:
