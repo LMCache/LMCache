@@ -703,6 +703,28 @@ class StorageManager:
         for _adapter_id, _desc, adapter in self._snapshot_adapters():
             adapter.submit_touch(keys)
 
+    def held_keys(self, keys: list[ObjectKey]) -> list[bool]:
+        """Report which keys a tier holds, without I/O or read locks.
+
+        A key is held when an L1 manager keeps a committed object for it, or
+        an L2 adapter has it stored or is writing it. An adapter that cannot
+        tell adds nothing, so a key that only such an adapter holds reads as
+        not held.
+
+        Args:
+            keys (list[ObjectKey]): List of object keys to check.
+
+        Returns:
+            list[bool]: One answer per key, in the order of ``keys``.
+        """
+        l1_managers = list(self._l1_managers_by_id.values())
+        held = [any(manager.holds_key(key) for manager in l1_managers) for key in keys]
+        for _adapter_id, _desc, adapter in self._snapshot_adapters():
+            answers = adapter.held_keys(keys)
+            if answers is not None:
+                held = [a or b for a, b in zip(held, answers, strict=True)]
+        return held
+
     def delete_l1_keys(
         self, keys: list[ObjectKey], force: bool = False
     ) -> tuple[int, int]:

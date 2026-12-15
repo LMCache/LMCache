@@ -213,6 +213,19 @@ def test_resident_key_needs_allow_resident_to_stage(l1: L1ManagerInterface) -> N
     assert l1.is_key_evictable(key(5)) is True
 
 
+def test_holds_key_counts_only_an_object_l1_keeps(l1: L1ManagerInterface) -> None:
+    assert l1.holds_key(key(6)) is False
+    l1.reserve_write([key(6)], [False], LAYOUT)
+    assert l1.holds_key(key(6)) is False
+    l1.finish_write([key(6)])
+    assert l1.holds_key(key(6)) is True
+
+    # A temporary object goes away with its read and is never offered to L2.
+    l1.reserve_write([key(7)], [True], LAYOUT)
+    l1.finish_write([key(7)])
+    assert l1.holds_key(key(7)) is False
+
+
 def test_prefetch_locked_bytes_follow_the_read_lock(l1: L1ManagerInterface) -> None:
     keys = [key(1), key(2), key(3)]
     staged = l1.reserve_write(keys, [False] * 3, LAYOUT, tag="pf")

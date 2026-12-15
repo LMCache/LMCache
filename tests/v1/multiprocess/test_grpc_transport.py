@@ -4,7 +4,7 @@
 # Standard
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 import importlib
@@ -155,8 +155,9 @@ def grpc_client(
         @request_handler(HandlerType.BLOCKING)
         def lookup(
             self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
-        ) -> None:
+        ) -> int | None:
             calls.lookup = (key, tp_size, engine_id)
+            return tp_size if key.start else None
 
         @request_handler(
             HandlerType.BLOCKING,
@@ -310,7 +311,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
     lookup_codec = registry.by_full_name["lmcache.mp.LookupService.Lookup"]
     assert lookup_codec.operation == "lookup"
     assert lookup_codec.payload_types == (IPCCacheServerKey, int, str | None)
-    assert lookup_codec.response_type is type(None)
+    assert lookup_codec.response_type == int | None
 
     store_codec = registry.by_full_name["lmcache.mp.LMCacheDrivenService.Store"]
     assert store_codec.payload_types == (
@@ -705,6 +706,8 @@ def test_generated_grpc_services_communicate_end_to_end(
     assert calls.lookup == (key, 2, None)
     assert client.lookup(key, 2, "replica").result(timeout=5) is None
     assert calls.lookup == (key, 2, "replica")
+    covered_key = replace(key, start=2)
+    assert client.lookup(covered_key, 16).result(timeout=5) == 16
     assert client.store(key, 7, [[1, 2], [3]], b"input-event").result(5) == (
         b"output-event",
         True,

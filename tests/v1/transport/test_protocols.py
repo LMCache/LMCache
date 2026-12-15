@@ -26,7 +26,7 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
     assert lookup.payload_types == (IPCCacheServerKey, int, str | None)
     key = IPCCacheServerKey.from_token_ids("m", 1, None, ())
     assert lookup.bind_payloads((key, 1), {}) == (key, 1, None)
-    assert lookup.response_type is type(None)
+    assert lookup.response_type == int | None
 
     query = get_rpc_spec("query_prefetch_status")
     assert query.payload_types == (str,)

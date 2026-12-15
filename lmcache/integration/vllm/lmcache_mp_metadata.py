@@ -411,9 +411,11 @@ class LMCacheMPRequestMetadata:
         # available (either from vLLM APC or from LMCache), so they must NOT
         # be summed (that would double-count the overlapping prefix).
         #
-        # * num_lmcache_hit_tokens: LMCache-hit tokens are already counted in
-        #   num_stored_tokens (set during lookup), so they must be included
-        #   here to keep the upper bound consistent.  They are NOT re-stored.
+        # * num_lmcache_hit_tokens: the lookup sets num_stored_tokens to the
+        #   LMCache hit, so the hit must be included here to keep the upper
+        #   bound consistent.  Hit tokens are NOT re-stored, except from the
+        #   first chunk that LMCache lacks below a prefix vLLM's cache covers:
+        #   the lookup sets num_stored_tokens to that chunk's start instead.
         # * num_vllm_hit_tokens: LMCache stores in units of chunks, so
         #   num_lmcache_hit_tokens is rounded DOWN to the nearest chunk
         #   boundary.  When vLLM APC hits more tokens than that rounded value
