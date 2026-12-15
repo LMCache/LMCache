@@ -8,7 +8,6 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
 from typing import Any
 import time
 import uuid
@@ -150,7 +149,7 @@ class LMCacheSDKContext:
         timeout: float = 60.0,
     ) -> None:
         """
-        Initialize the SDK context and fetch the server configuration and status.
+        Fetch the server configuration and status before opening the gRPC client.
 
         The gRPC client and HTTP requests share the client key loaded from
         ``LMCACHE_API_KEY`` or ``LMCACHE_API_KEY_FILE``.
@@ -182,54 +181,52 @@ class LMCacheSDKContext:
         auth_headers = (
             request_client_auth_headers(api_key=api_key) if api_key is not None else {}
         )
-        with ExitStack() as rollback:
-            self._req_client: RequestClient = RequestClientFactory.create(
-                url, api_key=api_key
+        try:
+            response = requests.get(
+                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
             )
-            rollback.callback(self._req_client.close)
-            try:
-                response = requests.get(
-                    f"{self._http_url}/config", timeout=timeout, headers=auth_headers
-                )
-                response.raise_for_status()
-                mp_conf = response.json()["mp"]
-            except (requests.RequestException, KeyError, ValueError) as err:
-                raise LMCacheSDKError(
-                    f"failed to fetch server config from {self._http_url}/config"
-                ) from err
-            self._chunk_size: int = int(mp_conf["chunk_size"])
-            self._mp_conf = mp_conf
-            # sw_size_tokens in chunks, or -1 for all chunks
-            self._window_chunks = -1
+            response.raise_for_status()
+            mp_conf = response.json()["mp"]
+        except (requests.RequestException, KeyError, ValueError) as err:
+            raise LMCacheSDKError(
+                f"failed to fetch server config from {self._http_url}/config"
+            ) from err
+        self._chunk_size: int = int(mp_conf["chunk_size"])
+        self._mp_conf = mp_conf
+        # sw_size_tokens in chunks, or -1 for all chunks
+        self._window_chunks = -1
 
-            # Engine registrations of this kind's layout, keyed by instance ID, and
-            # the L1 object layouts the server stores them with.
-            self._engine_meta_conf: dict[str, Any] = {}
-            self._object_layouts: list[dict[str, Any]] = []
-            # L1 read-lock TTL in seconds, from /status or the server default.
-            self._read_ttl = 300
-            try:
-                response = requests.get(
-                    f"{self._http_url}/status", timeout=timeout, headers=auth_headers
-                )
-                response.raise_for_status()
-                status = response.json()
-                self._engine_meta_conf = status.get(kind.status_meta_field(), {})
-                self._object_layouts = status.get("object_layouts", [])
-                l1s = status.get("storage_manager", {}).get("l1_managers", {})
-                self._read_ttl = min(
-                    (
-                        int(l1["read_ttl_seconds"])
-                        for l1 in l1s.values()
-                        if "read_ttl_seconds" in l1
-                    ),
-                    default=300,
-                )
-            except (requests.RequestException, KeyError, ValueError) as err:
-                raise LMCacheSDKError(
-                    f"failed to fetch server config from {self._http_url}/status"
-                ) from err
-            rollback.pop_all()
+        # Engine registrations of this kind's layout, keyed by instance ID, and
+        # the L1 object layouts the server stores them with.
+        self._engine_meta_conf: dict[str, Any] = {}
+        self._object_layouts: list[dict[str, Any]] = []
+        # L1 read-lock TTL in seconds, from /status or the server default.
+        self._read_ttl = 300
+        try:
+            response = requests.get(
+                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
+            )
+            response.raise_for_status()
+            status = response.json()
+            self._engine_meta_conf = status.get(kind.status_meta_field(), {})
+            self._object_layouts = status.get("object_layouts", [])
+            l1s = status.get("storage_manager", {}).get("l1_managers", {})
+            self._read_ttl = min(
+                (
+                    int(l1["read_ttl_seconds"])
+                    for l1 in l1s.values()
+                    if "read_ttl_seconds" in l1
+                ),
+                default=300,
+            )
+        except (requests.RequestException, KeyError, ValueError) as err:
+            raise LMCacheSDKError(
+                f"failed to fetch server config from {self._http_url}/status"
+            ) from err
+
+        self._req_client: RequestClient = RequestClientFactory.create(
+            url, api_key=api_key
+        )
 
         self._pending_lookups: set[str] = set()
         self._finished_lookups: dict[str, int] = {}

@@ -65,15 +65,16 @@ model name is suffixed `##query`):
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.
-3. Check the layout is dense: one kernel group, one full-attention object group without a
+3. Create the gRPC request client after both HTTP responses have been parsed.
+4. Check the layout is dense: one kernel group, one full-attention object group without a
    window, uncompressed and chunk-aligned; `world_size == 1` (TP 1).
-4. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
+5. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
    handles (`RingMapping`).
 
 During `connect()`, the SDK reads the configured client key once and uses it for
 gRPC and both HTTP requests. The HTTP requests carry the key as a Bearer token.
-If fetching server metadata fails, the SDK closes the request client before
-propagating the error.
+If either metadata request fails, the SDK propagates the error without opening
+a gRPC channel. Request URL validation therefore follows the HTTP requests.
 
 ## Flows
 
@@ -106,8 +107,8 @@ in L1, copies the pieces in, and commits). Query tensors are read-only.
 `LMCacheSDKContext`, on which retrieve / store / close are **methods**. `LMCacheSDKContext` /
 `LMCacheSDKCacheKind` / `LMCacheSDKError` are exported from `lmcache.sdk`.
 
-- **`connect(url, http_url, model_name, timeout=60.0)`** — open the request client, fetch config,
-  run the handshake; returns an `LMCacheSDKContext`.
+- **`connect(url, http_url, model_name, timeout=60.0)`** — fetch the HTTP metadata,
+  open the request client, and register the caches. Returns an `LMCacheSDKContext`.
 - **`ctx.retrieve(tokens, cache_salt="")`** → contiguous CPU `[2, num_layers, hit_tokens,
   hidden_dim]` for the cached prefix, or `None` (empty/sub-chunk input, or nothing cached).
 - **`ctx.store(kv, tokens, cache_salt="")`** → `bool`. `kv` is `[2, L, T, D]`; `len(tokens)`
