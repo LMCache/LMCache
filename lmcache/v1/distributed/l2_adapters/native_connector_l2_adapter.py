@@ -146,6 +146,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     _OP_LOAD = "load"
     _OP_DELETE = "delete"
 
+    # How long ``delete()`` waits for its batch. A delete that outlives the
+    # wait keeps running and is accounted when the backend completes it.
+    _DELETE_WAIT_S = 30.0
+
     def __init__(
         self,
         native_client: Any,
@@ -382,7 +386,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         Submits a batch delete to the native connector and blocks
         until the demux thread signals completion (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
-        tracking stays in sync.
+        tracking stays in sync, also for a delete that completes after
+        the wait timed out.
 
         No-op if the connector does not expose ``submit_batch_delete``,
         if the key list is empty, or if every key is currently locked.
@@ -408,18 +413,17 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             self._pending_delete_events[task_id] = done_event
 
         # Block until demux thread signals completion
-        if not done_event.wait(timeout=30.0):
+        if not done_event.wait(timeout=self._DELETE_WAIT_S):
             with self._lock:
                 self._pending_delete_events.pop(task_id, None)
-                # Note: _pending_ops entry may already be consumed
-                # by the demux thread; pop is safe either way.
-                for fid, entry in list(self._pending_ops.items()):
-                    if entry[1] == task_id:
-                        self._pending_ops.pop(fid, None)
-                        break
+            # Keep the pending op: the backend is still deleting, and the
+            # demux thread notifies the deleted keys when it completes.
+            # Dropping it would leave their bytes in the usage forever.
             logger.warning(
-                "delete() timed out after 30s for %d keys",
+                "delete() of %d keys still running after %.0fs; their usage "
+                "is released when it completes",
                 len(deletable),
+                self._DELETE_WAIT_S,
             )
             return
 
