@@ -342,6 +342,7 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    engine_id: str | None = None
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
@@ -418,7 +419,9 @@ class ContextEntry:
         return self.token_hasher.chunk_size
 
 
-class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
+class LMCacheDrivenTransferModule(
+    DiscoverableModule, InstanceLivenessTarget, EngineModule
+):
     """Handles LMCache-driven KV cache transfer operations.
 
     Owns GPU context registrations and provides handlers for
@@ -675,7 +678,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -738,6 +741,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -818,7 +822,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     model_name,
                     world_size,
                 )
-                if same_context and entry.event_profile != event_profile:
+                if (
+                    same_context
+                    and entry.engine_id == engine_id
+                    and entry.event_profile != event_profile
+                ):
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "
                         f"for model {model_name!r}, world size {world_size}"
@@ -838,6 +846,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {instance_id} is already registered with "
@@ -901,13 +910,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                engine_id=engine_id,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
@@ -921,6 +931,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
+                engine_id=engine_id,
             )
 
         logger.info(
@@ -1074,11 +1085,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1463,11 +1474,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []
