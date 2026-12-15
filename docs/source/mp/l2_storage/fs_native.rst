@@ -21,15 +21,11 @@ I/O queue depth on a single Python thread.
 - ``use_odirect`` (bool, default ``false``): Bypass the page cache via
   ``O_DIRECT``.  Required to measure real disk bandwidth.  See alignment
   caveat below.
-- ``load_mode`` (str, default ``"copy"``): ``"copy"`` reads a hit into an
-  owned L1 buffer at prefetch.  ``"borrow"`` binds a ``STORAGE`` shadow L1
-  (``--l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}'``)
-  instead and reads the file into the server's pinned host staging at
-  retrieve, so no owned L1 holds the loaded bytes.  A borrow adapter only
-  loads; pair it with a copy adapter on the same ``base_path`` (listed
-  after it) to store.  ``"borrow"`` needs a GPU with unified memory (e.g.
-  DGX Spark); on a discrete GPU, registering the engine fails and
-  ``"copy"`` is the mode to use.
+- ``load_mode`` (str, default ``"copy"``): ``"borrow"`` reads a hit at
+  retrieve into small server staging, so no L1 buffer holds it.  It needs a
+  GPU with unified memory (e.g. DGX Spark), a shadow L1
+  (``--l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}'``),
+  and a copy adapter on the same ``base_path``, listed after it, to store.
 - ``read_ahead_size`` (int, optional): Trigger filesystem readahead by
   issuing a warm-up read of this many bytes at open time.  This is skipped
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.

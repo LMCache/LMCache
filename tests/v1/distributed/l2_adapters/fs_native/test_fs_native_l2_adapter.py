@@ -13,17 +13,22 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener
 from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
+from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
+)
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
+    register_host_staging,
+    unregister_host_staging,
 )
 
 try:
@@ -454,3 +459,43 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
     finally:
         peer.close()
         adapter.close()
+
+
+def test_borrowed_view_reads_its_file_until_released(tmp_path: Path) -> None:
+    """A borrow-mode load binds the view; read_many reads the file while the
+    view is held, and fails once it is released."""
+
+    def wait(query):
+        deadline = time.monotonic() + 5.0
+        while not (result := query()):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        return result
+
+    key, source = _make_key(1), _make_memory_obj(1024)
+    source.tensor.fill_(7)
+    copy = create_l2_adapter(FSNativeL2AdapterConfig(str(tmp_path)))
+    copy.submit_store_task([key], [source])
+    wait(copy.pop_completed_store_tasks)
+    copy.close()
+
+    borrow = create_l2_adapter(
+        FSNativeL2AdapterConfig(str(tmp_path), load_mode="borrow")
+    )
+    layout = MemoryLayoutDesc([torch.Size([1024])], [torch.float32])
+    lookup = borrow.submit_lookup_and_lock_task([key], {0: layout})
+    wait(lambda: borrow.query_lookup_and_lock_result(lookup))
+    _, (view,) = ShadowL1MemoryManager().allocate(layout, 1)
+    load = borrow.submit_load_task([key], [view])
+    wait(lambda: borrow.query_load_result(load))
+    borrow.submit_unlock([key])  # the prefetch's unlock; the view keeps its own
+
+    staging = torch.zeros(1024)
+    region = register_host_staging(staging)
+    read = view.read_many(region, [(view, 0)])
+    wait(read.is_finished)
+    assert read.succeeded() and torch.all(staging == 7)
+    view.release()
+    assert not view.read_many(region, [(view, 0)]).succeeded()
+    unregister_host_staging(region)
+    borrow.close()

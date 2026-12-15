@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Iterable, Sequence, cast
+from typing import Callable, Hashable, Sequence, cast
 import enum
 
 # Third Party
@@ -147,7 +147,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     get_l1_memory_tags: Callable[[int], MemoryTags],
-    l1_memory_tags: Iterable[MemoryTags] = (),
+    l1_memory_tags: Sequence[MemoryTags] = (),
 ) -> None:
     """Build and attach one context per engine.
 
@@ -162,8 +162,7 @@ def build_dma_contexts(
 
     Raises:
         ValueError: If an L1 borrows files and the device has no unified
-            memory. Borrowed files only have a host staging route so far; a
-            GDS route into GPU staging would lift this.
+            memory: they have no GPU staging route (GDS or a copy) yet.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """

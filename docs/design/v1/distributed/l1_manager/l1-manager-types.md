@@ -143,9 +143,7 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
   [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)),
-  and `fs_native` with `"load_mode": "borrow"` on a `"segment": "storage"`
-  shadow: the lease is the adapter's L2 lock on the file, and the NVMe DMA
-  engine reads the file into pinned host staging at retrieve
+  and `fs_native` in borrow mode on a `"segment": "storage"` shadow
   ([../l2_adapters/fs_native_borrow.md](../l2_adapters/fs_native_borrow.md)).
 
 ## Addressing one L1

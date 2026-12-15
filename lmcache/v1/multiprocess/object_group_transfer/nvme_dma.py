@@ -10,7 +10,7 @@ their borrower into pinned host slots, then copied by the step's kernels.
 """
 
 # Standard
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Sequence
 from typing import Any, cast
 import itertools
@@ -155,10 +155,9 @@ class NvmeDmaContext(DMAContext):
             cache_context: The cache context the steps fill or read.
         """
         super().__init__(engine, cache_context)
-        # Two sets of host slots, alternated so a borrowed step's reads
-        # overlap the last step's kernels: (slots, region id, kernels done).
+        # Two sets of host slots, used in turn so a borrowed step's reads
+        # overlap the last step's kernels: [slots, region id, kernels done].
         self._host_halves: list[list[Any]] = []
-        self._next_half = 0
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
@@ -220,8 +219,6 @@ class NvmeDmaContext(DMAContext):
         Raises:
             RuntimeError: If a DMA may still use the slots, or a borrowed
                 read failed or timed out.
-            NotImplementedError: If a borrowed step stores or mixes in slab
-                objects.
         """
         if isinstance(step.memory_objs[0], BorrowedMemoryObj):
             self._run_borrowed_step(step)
@@ -259,34 +256,25 @@ class NvmeDmaContext(DMAContext):
             logger.error("NVMe staging slots kept: a DMA may still use them")
 
     def _run_borrowed_step(self, step: StepTransfer) -> None:
-        """Read borrowed files into the next host slots, one read per source,
-        once the kernels that last read those slots are done; then queue the
-        step's kernels."""
-        objs = step.memory_objs
-        if step.direction != lmcache_native.TransferDirection.H2D or not all(
-            isinstance(obj, BorrowedMemoryObj) for obj in objs
-        ):
-            raise NotImplementedError("Borrowed NVMe steps only read borrowed files")
+        """Read borrowed files into host slots the kernels are done with, then
+        queue the step's kernels."""
         context = self._cache_context
-        if not self._host_halves:
-            for _ in range(2):
-                slots = context.allocate_dma_staging(
-                    context.max_batch_size, STAGING_ALIGNMENT, torch.device("cpu")
-                )
-                self._host_halves.append(
-                    [slots, register_host_staging(slots.buffer), None]
-                )
-        half = self._host_halves[self._next_half]
-        self._next_half ^= 1
-        slots, region_id, done = half
+        while len(self._host_halves) < 2:
+            slots = context.allocate_dma_staging(
+                context.max_batch_size, STAGING_ALIGNMENT, torch.device("cpu")
+            )
+            region_id = register_host_staging(slots.buffer)
+            self._host_halves.append([slots, region_id, None])
+        self._host_halves.reverse()
+        slots, region_id, done = self._host_halves[0]
         while done is not None and not done.is_complete():
             time.sleep(50e-6)
         base = slots.buffer.data_ptr()
-        by_source: dict[str, list[tuple[BorrowedMemoryObj, int]]] = defaultdict(list)
-        for obj, region in zip(objs, step.staging_regions(slots), strict=True):
-            borrowed = cast(BorrowedMemoryObj, obj)
-            by_source[borrowed.source].append((borrowed, region.data_ptr() - base))
-        reads = [t[0][0].read_many(region_id, t) for t in by_source.values()]
+        views = cast(Sequence[BorrowedMemoryObj], step.memory_objs)
+        reads = [
+            view.read_many(region_id, [(view, region.data_ptr() - base)])
+            for view, region in zip(views, step.staging_regions(slots), strict=True)
+        ]
         deadline = time.monotonic() + READ_TIMEOUT_S
         pause = 20e-6
         while not all(read.is_finished() for read in reads):
@@ -297,9 +285,8 @@ class NvmeDmaContext(DMAContext):
         if not all(read.succeeded() for read in reads):
             raise RuntimeError("A borrowed NVMe read failed")
         step.launch_kernels(slots, step.block_ids)
-        device = context.device
-        half[2] = platform_stream.record_completion_event(
-            device, platform_stream.current_stream(device)
+        self._host_halves[0][2] = platform_stream.record_completion_event(
+            context.device, platform_stream.current_stream(context.device)
         )
 
     def _register_slots(self, slots: SlotStaging, count: int) -> None:

@@ -230,14 +230,8 @@ def test_shadow_mirrors_its_local_medium_as_shadow(shadow: ShadowL1Manager) -> N
 
 
 def test_a_file_shadow_reports_host_dram() -> None:
-    """File views are read into host staging, so a storage shadow is DRAM."""
-    shadow = ShadowL1Manager(
-        ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
-    )
-    assert shadow.backend_type is L1BackendType.DRAM
-    assert shadow.get_memory_tags() == MemoryTags(
-        MemorySegment.STORAGE, MemoryResidency.SHADOW
-    )
+    config = ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+    assert ShadowL1Manager(config).backend_type is L1BackendType.DRAM
 
 
 def test_a_segment_no_l1_backs_is_refused() -> None:

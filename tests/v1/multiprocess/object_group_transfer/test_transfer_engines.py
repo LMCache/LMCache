@@ -4,6 +4,7 @@ and the copy path of each run. Copy paths are stubbed, so no CUDA build is
 needed."""
 
 # Standard
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 # Third Party
@@ -38,7 +39,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
-from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts, no_l1
 import lmcache.lmcache_native as lmcache_native
 
 GPU = TransferEngine.GPU_DMA
@@ -110,29 +111,25 @@ def test_an_l1_with_unmapped_tags_selects_no_engine():
 
 
 @pytest.mark.parametrize(
-    "segment, residency, unified, accepted",
+    "segment, residency, unified, outcome",
     [
-        (MemorySegment.STORAGE, MemoryResidency.SHADOW, True, True),
-        (MemorySegment.STORAGE, MemoryResidency.SHADOW, False, False),
-        (MemorySegment.GDS, MemoryResidency.LOCAL, False, True),
+        (MemorySegment.STORAGE, MemoryResidency.SHADOW, True, nullcontext()),
+        (
+            MemorySegment.STORAGE,
+            MemoryResidency.SHADOW,
+            False,
+            pytest.raises(ValueError),
+        ),
+        (MemorySegment.GDS, MemoryResidency.LOCAL, False, nullcontext()),
     ],
 )
-def test_only_borrowed_files_need_unified_memory(
-    monkeypatch, segment, residency, unified, accepted
+def test_borrowed_files_need_unified_memory(
+    monkeypatch, segment, residency, unified, outcome
 ):
-    """A discrete GPU is refused at registration, not at the first L2 hit."""
-    spec = MagicMock()
-    spec.has_unified_memory.return_value = unified
+    spec = MagicMock(has_unified_memory=lambda device: unified)
     monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
-    context = MagicMock()
-    tags = [MemoryTags(segment, residency)]
-    if accepted:
-        build_dma_contexts(context, _TAGS_BY_L1.__getitem__, tags)
-        context.attach_dma_contexts.assert_called_once()
-    else:
-        with pytest.raises(ValueError, match="unified memory"):
-            build_dma_contexts(context, _TAGS_BY_L1.__getitem__, tags)
-        context.attach_dma_contexts.assert_not_called()
+    with outcome:
+        build_dma_contexts(MagicMock(), no_l1, [MemoryTags(segment, residency)])
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):

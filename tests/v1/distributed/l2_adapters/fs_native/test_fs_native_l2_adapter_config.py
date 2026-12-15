@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 # First Party
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters import fs_native_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
@@ -99,3 +100,11 @@ class TestFSNativeReadPoolValidation:
     def test_constructor_rejects(self, field):
         with pytest.raises(ValueError, match=field):
             FSNativeL2AdapterConfig(base_path="/data", **{field: -1})
+
+
+def test_load_mode_borrow_loads_into_the_storage_shadow():
+    shadow = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
+    assert _from_dict(load_mode="borrow")[0].get_wanted_l1_memory_tags() == (shadow,)
+    assert shadow not in _from_dict()[0].get_wanted_l1_memory_tags()
+    with pytest.raises(ValueError, match="load_mode"):
+        _from_dict(load_mode="x")

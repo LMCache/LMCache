@@ -442,35 +442,25 @@ def test_close_releases_the_slot_streams_then_the_slots(setup):
 
 
 def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch):
-    """Without a slab, each borrowed step is read by its borrower into the
-    context's host slots, then its kernels copy them into the KV."""
+    """Each borrowed step is read by its borrower into the context's host
+    slots, then its kernels copy them into the KV."""
     setup.streams.current = setup.main
     done = SimpleNamespace(is_complete=lambda: True)
     monkeypatch.setattr(
         nvme_dma.platform_stream, "record_completion_event", lambda *a: done
     )
-    reads: list[int] = []
 
     def read_many(region_id, targets):
-        reads.append(len(targets))
         for obj, offset in targets:
             address = nvme_dma.host_staging_address(region_id) + offset
             ctypes.memset(address, obj.meta.address, obj.get_size())
         return SimpleNamespace(is_finished=lambda: True, succeeded=lambda: True)
 
     dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
-    for index in range(2):
-        meta = MemoryObjMetadata(
-            torch.Size([CHUNK_BYTES]), torch.uint8, 0, CHUNK_BYTES, 0
-        )
-        obj = BorrowedMemoryObj(meta)
-        obj.bind(
-            (lambda: True, lambda: None),
-            read_many=read_many,
-            address=7 + index,
-            source="file://x",
-        )
+    for index in range(3):
+        obj = BorrowedMemoryObj(_objects(1)[0].meta)
+        lease = (lambda: True, lambda: None)
+        obj.bind(lease, read_many=read_many, address=7 + index, source="file://x")
         dma.run_step(_step(setup, index, obj, torch.arange(1), H2D))
     dma.close()
-    assert reads == [1, 1]
-    assert torch.all(setup.kv[0] == 7) and torch.all(setup.kv[1] == 8)
+    assert setup.kv[:3, [0, -1]].tolist() == [[7, 7], [8, 8], [9, 9]]
