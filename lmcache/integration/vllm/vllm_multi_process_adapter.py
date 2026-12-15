@@ -683,6 +683,13 @@ class LMCacheMPSchedulerAdapter:
         # server has handed the hit count over (exactly once).
         self._lookups: dict[str, LookupState] = {}
 
+        # Finished requests whose END_SESSION waits for their lookup RPCs in
+        # flight, so a late LOOKUP cannot recreate the session.
+        self._pending_end_sessions: dict[
+            str, list[tuple[str, MessagingFuture[Any], float]]
+        ] = {}
+        self._pending_end_sessions_lock = threading.Lock()
+
         self.model_name = model_name
         self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
@@ -885,6 +892,7 @@ class LMCacheMPSchedulerAdapter:
             status of the look up request can be checked by `check_lookup_result`.
         """
         self._ensure_heartbeat_started()
+        self._expire_pending_end_sessions()
 
         if not self.is_healthy:
             return False
@@ -892,6 +900,10 @@ class LMCacheMPSchedulerAdapter:
         if request_id in self._lookups:
             # Skip if there is already a lookup request
             return False
+
+        # A reused request ID now owns the session; its own end ends it.
+        with self._pending_end_sessions_lock:
+            self._pending_end_sessions.pop(request_id, None)
 
         lookup_tokens = max(
             0, num_packed_tokens(packed_token_ids) - int(reserve_last_token)
@@ -1106,26 +1118,68 @@ class LMCacheMPSchedulerAdapter:
         """
         Notify LMCache server to remove the session for a finished request.
 
-        If the request's lookup is still tracked, it stops sending RPCs, and
-        this function blocks until its LOOKUP and status RPCs already in
-        flight complete, so their handlers cannot recreate the session after
-        END_SESSION.
+        If the request's lookup still has LOOKUP or status RPCs in flight, it
+        stops sending RPCs and END_SESSION is sent once they complete, so
+        their handlers cannot recreate the session. This call never waits for
+        them. If one misses its deadline, the server is marked unhealthy and
+        END_SESSION is not sent.
 
         Args:
             request_id: The ID of the finished request.
         """
+        self._expire_pending_end_sessions()
         if not self.is_healthy:
             return
 
         lookup = self._lookups.get(request_id)
-        if lookup is not None:
-            url = lookup.drain()
-            if url is not None:
-                self._mark_lookup_timed_out(url)
-                return
+        in_flight = lookup.close_and_get_in_flight() if lookup is not None else []
+        if not in_flight:
+            self._send_end_session(request_id)
+            return
 
+        with self._pending_end_sessions_lock:
+            self._pending_end_sessions[request_id] = in_flight
+        for _, future, _ in in_flight:
+            future.add_done_callback(
+                partial(self._on_lookup_rpc_done, request_id, in_flight)
+            )
+
+    def _send_end_session(self, request_id: str) -> None:
         for url in self._server_urls:
             self.req_clients[url].end_session(request_id)
+
+    def _on_lookup_rpc_done(
+        self,
+        request_id: str,
+        in_flight: list[tuple[str, MessagingFuture[Any], float]],
+        _future: MessagingFuture[Any],
+    ) -> None:
+        with self._pending_end_sessions_lock:
+            if self._pending_end_sessions.get(request_id) is not in_flight:
+                return
+            if not all(future.query() for _, future, _ in in_flight):
+                return
+            del self._pending_end_sessions[request_id]
+        if self.is_healthy:
+            self._send_end_session(request_id)
+
+    def _expire_pending_end_sessions(self) -> None:
+        """Drop pending END_SESSIONs whose lookup RPC missed its deadline and
+        mark that server unhealthy."""
+        now = time.monotonic()
+        timed_out_urls: list[str] = []
+        with self._pending_end_sessions_lock:
+            for request_id, in_flight in list(self._pending_end_sessions.items()):
+                late = [
+                    url
+                    for url, future, deadline in in_flight
+                    if not future.query() and now >= deadline
+                ]
+                if late:
+                    del self._pending_end_sessions[request_id]
+                    timed_out_urls.append(late[0])
+        for url in timed_out_urls:
+            self._mark_lookup_timed_out(url)
 
     def report_block_allocations(
         self,

@@ -155,28 +155,20 @@ class LookupState:
             if self._result is None:
                 self._result = 0
 
-    def drain(self) -> str | None:
-        """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
-        still in flight.
-
-        Each RPC is waited on until its own deadline.
+    def close_and_get_in_flight(self) -> list[tuple[str, _RpcFuture, float]]:
+        """Close, then return the LOOKUP and QUERY_PREFETCH_STATUS RPCs still
+        in flight.
 
         Returns:
-            The URL of the first server whose RPC missed its deadline, or None
-            if every RPC completed.
+            ``(url, future, deadline)`` of every RPC sent and not yet handled.
         """
         self.close()
         with self._lock:
-            in_flight = [
+            return [
                 (url, server.future, server.deadline)
                 for url, server in self._servers.items()
                 if server.future is not None
             ]
-
-        for url, future, deadline in in_flight:
-            if not future.wait(timeout=max(0.0, deadline - time.monotonic())):
-                return url
-        return None
 
     def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
         """Handle a completed LOOKUP by querying that server's prefetch status.
