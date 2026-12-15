@@ -32,6 +32,8 @@ prefill, modify, and store the cache back before decoding continues.
 Since many token dropping algorithms rely on the intermediate tensors, we also
 provided a flag to transfer the intermediate tensors from vLLM to LMCache.
 Currently, the SDK only supports transferring query intermediate tensors.
+For hybrid models, the query tensor transferred by the SDK are only those that
+belongs to full attention layers.
 
 
 How it works
@@ -47,6 +49,8 @@ A request flows through three phases on the batched-stream API:
 
 The SDK runs on **CPU** and hands you KV tensors in ``HND`` order with shape
 ``[2, L, T, D]`` (K/V, layers, chunk-aligned tokens, ``num_kv_heads * head_dim``).
+After decoding some amount of tokens, user can run modify again to drop tokens
+from the newly decoded KV cache.
 
 
 Configuration
@@ -71,8 +75,7 @@ needs:
   workflow pauses every stream during ``modify``); a transfer that happens
   during vLLM prefill/decode will fail.
 
-The SDK request client supports either ZMQ or gRPC. Its ``url`` scheme and the
-vLLM connector endpoint must match the server's ``--transport`` setting.
+The SDK and the vLLM connector both use the gRPC listener.
 
 .. code-block:: bash
 
@@ -88,11 +91,20 @@ vLLM connector endpoint must match the server's ``--transport`` setting.
 Then start vLLM with the LMCache MP connector and
 ``"lmcache.mp.transfer_intermediate_tensors": true`` in
 ``kv_connector_extra_config``.
+
 By default, the QRingBuffer has the capacity to hold the query tensors of 2
 forward passes (``"lmcache.q.ring_depth":2``), or an explicit number of blocks
 with ``"lmcache.q.ring_blocks"``. The SDK transfers through the ring's free
 blocks, so it needs at least one chunk's worth of them; a larger ring moves a
 transfer in fewer batches.
+
+Query tensors are treated as sliding window type, controlled via 
+``"lmcache.mp.q.sw_size_tokens"``. To keep only the most recent query tensors, set
+``"lmcache.mp.q.sw_size_tokens"`` to a sliding-window size in tokens. It must be
+a positive multiple of the Q ring block size, and at least one LMCache chunk for
+the SDK, which reads only the last ``ceil(sw_size_tokens / chunk_size)`` chunks.
+The default, ``-1``, keeps and transfers all query tensors.
+
 Example:
 
 .. code-block:: bash
@@ -107,7 +119,8 @@ Example:
             "kv_connector_extra_config":{
                 "lmcache.mp.transfer_intermediate_tensors": true,
                 "lmcache.mp.port":6555,
-                "lmcache.q.ring_depth":2
+                "lmcache.mp.q.ring_depth":2,
+                "lmcache.mp.q.sw_size_tokens":544
             }
         }' \
         --trust-remote-code \
@@ -127,13 +140,13 @@ Each type of tensor (KV, query intermediate) has its own context.
     import lmcache.sdk as lmc_sdk
 
     kv_ctx = lmc_sdk.kvcache.connect(
-        url="tcp://localhost:6555",         # tcp:// for ZMQ; grpc:// for gRPC
+        url="grpc://localhost:6555",
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
     )
     q_ctx = lmc_sdk.qcache.connect(
-        url="tcp://localhost:6555",         # tcp:// for ZMQ; grpc:// for gRPC
+        url="grpc://localhost:6555",
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
@@ -146,10 +159,19 @@ Each type of tensor (KV, query intermediate) has its own context.
 Writing a custom edit function
 ------------------------------
 
-An edit function takes the Mapping[kind, retrieved tensor] and its token ids and returns the
-edited ``(kv, tokens)``. ``batch.modify(fn)`` applies it for every requests. The
-function should be implemented as if it's only for single request, and the SDK
-will call it in parallel for every requests in the batch.
+An edit function takes a ``TensorDict`` (a dict of the retrieved tensor per
+cache kind) and its token ids and returns the edited ``(kv, tokens)``.
+``batch.modify(fn)`` applies it for every requests. The function should be
+implemented as if it's only for single request, and the SDK will call it in
+parallel for every requests in the batch.
+
+The KV covers every cached token ``[0, T)``. Query tensors exist only for the
+tokens the latest ``prefill`` or ``decode`` computed: tokens loaded from the
+cache (for example the prefix kept by an earlier ``modify``) have no query
+rows. So the query tensor covers ``[segment_start_token_id, T)``, where
+``tensors.segment_start_token_id`` is the chunk-aligned first token that pass
+computed. Query rows are captured across forward steps, so they include
+chunked-prefill and decoded tokens.
 
 ``modify`` operates only on the **chunk-aligned** prefix. A trailing partial
 chunk is tracked by the SDK and re-sent on the next ``decode``, so
@@ -221,8 +243,12 @@ Classes
      - Protocol you implement: a callable that submits a request to your engine.
    * - ``context.ModifyFnType``
      - Type alias for the edit function you pass to ``modify`` / ``modify_kv``:
-       ``Callable[[Mapping[LMCacheSDKCacheKind, torch.Tensor], Sequence[int]],
+       ``Callable[[TensorDict, Sequence[int]],
        tuple[torch.Tensor, Sequence[int]]]``.
+   * - ``context.TensorDict``
+     - ``dict[LMCacheSDKCacheKind, torch.Tensor]`` handed to the edit
+       function, plus ``segment_start_token_id``: the first token the latest
+       generate pass computed, where the query tensor begins.
    * - ``lmcache.v1.common.metrics.Metrics``
      - Aggregated report returned by ``batch.prefill`` / ``modify`` / ``decode``
        (not an ``lmcache.sdk`` type). Emit it or convert it to a dict.

@@ -12,13 +12,11 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import EngineKVFormat, TransferDirection
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import get_device_spec, resolve_device_ops
 from lmcache.v1.platform.devices.mlu import MluDeviceSpec
 from lmcache.v1.platform.devices.mlu.device_ops import MluDeviceOps
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.transfer_mode import MPTransferMode
-
-pytestmark = pytest.mark.no_shared_allocator
 
 
 def test_discovery_and_capabilities() -> None:
@@ -167,7 +165,6 @@ def test_block_transfer_rejects_addresses(raw_paged: bool) -> None:
     "fmt",
     [
         EngineKVFormat.NL_X_NB_BSV_BSS,
-        EngineKVFormat.NL_X_NBBS_ONE_HS,
         EngineKVFormat.NL_X_NP_X_NB_BS_ONE_HS,
         EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS,
         EngineKVFormat.NL_X_NB_NH_BS_CS,
@@ -179,8 +176,6 @@ def test_block_transfer_rejects_addresses(raw_paged: bool) -> None:
         EngineKVFormat.NL_X_NB_TWO_NH_ONE_BS_HS,
         EngineKVFormat.NB_NL_TWO_BS_NH_HS,
         EngineKVFormat.NB_NL_TWO_NH_BS_HS,
-        EngineKVFormat.TWO_X_NL_X_NB_BS_NH_HS,
-        EngineKVFormat.TWO_X_NL_X_NBBS_NH_HS,
         EngineKVFormat.NL_X_NB_BS_NH_HS,
     ],
     ids=lambda fmt: fmt.name,

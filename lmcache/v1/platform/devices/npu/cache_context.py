@@ -14,25 +14,31 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.lmcache_native import EngineKVFormat
-from lmcache.logging import init_logger
-from lmcache.utils import EngineType
+from lmcache.v1.common.buffer_registration import BufferRegistration
+from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import engine_group_layer_indices
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
     LayoutHints,
     get_device,
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.cache_context import DeviceStagingCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 logger = init_logger(__name__)
+
+# CANN hal_kernel_p2p_get_pages rejects a VA that does not start on a 2 MiB
+# boundary. GDS slices this buffer at 16 MiB, so each slice stays aligned.
+_NPU_P2P_ALIGN = 2 * 1024 * 1024
 
 
 class _NpuHostCallbackStream:
@@ -91,11 +97,14 @@ class _TempNpuBuffer:
         self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._max_batch_size = max_batch_size
 
-        self._temp_buffer = torch.empty(
-            self._get_size_for_single_batch() * max_batch_size,
+        total_bytes = self._get_size_for_single_batch() * max_batch_size
+        raw = torch.empty(
+            total_bytes + _NPU_P2P_ALIGN,
             dtype=torch.uint8,
             device=device,
         )
+        pad = (-raw.data_ptr()) % _NPU_P2P_ALIGN
+        self._temp_buffer = raw[pad : pad + total_bytes]
         self._offset_map_kernel_group_only: dict[tuple[int, int], tuple[int, int]] = {}
         self._offset_map_object_group_only: dict[tuple[int, int], tuple[int, int]] = {}
 
@@ -233,7 +242,7 @@ class _TempNpuBuffer:
         )
 
 
-class NpuCacheContext(BaseCacheContext):
+class NpuCacheContext(DeviceStagingCacheContext):
     """Cache context for NPU-backed KV tensors in MP handle mode."""
 
     device_type = "npu"
@@ -247,6 +256,8 @@ class NpuCacheContext(BaseCacheContext):
         engine_type: EngineType = EngineType.VLLM,
         separate_object_groups: bool = True,
         full_sw_kv: bool = False,
+        *,
+        object_group_transfer: ObjectGroupTransfer | None = None,
     ) -> None:
         """Build an NPU cache context from IPC-wrapped KV tensors.
 
@@ -258,11 +269,14 @@ class NpuCacheContext(BaseCacheContext):
             engine_type: Serving engine that produced the KV cache.
             separate_object_groups: Whether to split object groups by window.
             full_sw_kv: Whether sliding-window groups transfer their full KV.
+            object_group_transfer: Optional callback for the base full-chunk
+                transfer method; device overrides remain active.
 
         Raises:
             ValueError: If reconstructed tensors are not NPU tensors.
         """
         self._ipc_wrappers: tuple[Any, ...] = tuple(kv_caches)
+        self._buffer_registration: BufferRegistration | None = None
         try:
             self._initialize(
                 kv_caches,
@@ -272,6 +286,7 @@ class NpuCacheContext(BaseCacheContext):
                 engine_type,
                 separate_object_groups,
                 full_sw_kv,
+                object_group_transfer,
             )
         except BaseException:
             self.close()
@@ -286,6 +301,7 @@ class NpuCacheContext(BaseCacheContext):
         engine_type: EngineType,
         separate_object_groups: bool,
         full_sw_kv: bool,
+        object_group_transfer: ObjectGroupTransfer | None,
     ) -> None:
         """Initialize reconstructed tensors and NPU transfer resources."""
         unwrapped = cast(
@@ -329,6 +345,7 @@ class NpuCacheContext(BaseCacheContext):
             kv_layer_groups_manager=kv_layer_groups_manager,
             block_ids_buffer=block_ids_buffer,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
+            object_group_transfer=object_group_transfer,
         )
 
         # CUDA-shaped device int64 pointer table per kernel group. The native
@@ -361,27 +378,6 @@ class NpuCacheContext(BaseCacheContext):
             self.num_blocks,
             self.kv_layer_groups_manager_.kernel_groups[0].dtype,
         )
-
-    def close(self) -> None:
-        """Synchronize transfers and release receiver-side IPC owners."""
-        wrappers = self._ipc_wrappers
-        if not wrappers:
-            return
-
-        stream = getattr(self, "stream_", None)
-        synchronize = getattr(stream, "synchronize", None)
-        if callable(synchronize):
-            synchronize()
-
-        kv_tensors = getattr(self, "kv_caches_", None)
-        if isinstance(kv_tensors, list):
-            kv_tensors.clear()
-
-        for wrapper in wrappers:
-            close = getattr(wrapper, "close", None)
-            if callable(close):
-                close()
-        self._ipc_wrappers = ()
 
     @property
     def stream(self) -> Any:
@@ -488,3 +484,7 @@ class NpuCacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)

@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Literal, TypeVar, cast
 import argparse
 import json
 import math
@@ -14,7 +14,7 @@ import mmap
 import os
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -72,6 +72,23 @@ def _l1_offset_bytes(values: dict[str, object]) -> int:
     ):
         raise ValueError("offset_gb must be a finite non-negative number")
     return int(value * (1 << 30))
+
+
+def _parse_shared_devdax(raw: object) -> "SharedDevDaxConfig":
+    """Read the JSON ``shared`` object; ``SharedDevDaxConfig`` checks the values."""
+    if not isinstance(raw, dict):
+        raise ValueError("shared must be a JSON object")
+    fields = {"orchestrator", "region_id", "client_id", "rpc_timeout_seconds"}
+    if unknown := set(raw) - fields:
+        raise ValueError(f"Unknown shared fields: {sorted(unknown)}")
+    names = ("orchestrator", "region_id", "client_id")
+    for name in names:
+        if not isinstance(raw.get(name), str):
+            raise ValueError(f"shared.{name} must be a string")
+    return SharedDevDaxConfig(
+        **{name: raw[name] for name in names},
+        rpc_timeout_seconds=_l1_number(raw, "rpc_timeout_seconds", 5.0),
+    )
 
 
 def _parse_l1_common(
@@ -149,20 +166,72 @@ def _parse_l1_common(
     )
 
 
+def _unfull_chunk_l1_size_in_bytes(args: argparse.Namespace) -> int:
+    """Return ``--unfull-chunk-l1-size-gb`` in bytes (0 when absent).
+
+    Raises:
+        ValueError: If the size is negative or not finite.
+    """
+    size_gb = getattr(args, "unfull_chunk_l1_size_gb", 0.0) or 0.0
+    if not math.isfinite(size_gb) or size_gb < 0:
+        raise ValueError(f"--unfull-chunk-l1-size-gb must be >= 0, got {size_gb}")
+    return int(size_gb * (1 << 30))
+
+
+def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig":
+    """Build the configuration of the unfull-chunk L1.
+
+    A DRAM pool of its own with the first L1's lock TTLs and allocation
+    settings (lazy allocation, initial size, alignment), no shared memory, no
+    hugepages and no Device-DAX. Its eviction
+    is fixed: FIFO (a read does not refresh a tail; the request reading one
+    replaces it with a newer tail soon after) with a high watermark and a
+    small ratio, since a tail store that finds no room only skips that tail.
+
+    Args:
+        config: The storage manager configuration, with
+            ``unfull_chunk_l1_size_in_bytes`` above 0.
+
+    Returns:
+        The unfull-chunk L1's configuration.
+    """
+    first = config.l1_manager_config
+    memory = first.memory_config
+    defaults = config.eviction_config
+    return L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
+            use_lazy=memory.use_lazy,
+            init_size_in_bytes=memory.init_size_in_bytes,
+            align_bytes=memory.align_bytes,
+            shm_name="",
+        ),
+        write_ttl_seconds=first.write_ttl_seconds,
+        read_ttl_seconds=first.read_ttl_seconds,
+        tag=UNFULL_CHUNK_L1_TAG,
+        eviction=EvictionConfig(
+            eviction_policy="FIFO",
+            trigger_watermark=UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
+            eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
+            extra_logging_enabled=defaults.extra_logging_enabled,
+            extra_logging_interval=defaults.extra_logging_interval,
+        ),
+    )
+
+
 # 2 MiB hugepage size (MAP_HUGE_2MB). MP-mode L1 memory is shared across
 # processes, so when hugepages are requested the bytes must come from the
 # pre-allocated 2 MiB pool rather than regular 4 KiB pinned memory.
 HUGEPAGE_SIZE_BYTES = 2 * 1024 * 1024
+_SPDK_DEFAULT_MEM_SIZE_MB = 4096
 
 # mlock keeps pages off the evictable LRU; compaction migrates them anyway
 # unless this sysctl is 0.
 _COMPACT_UNEVICTABLE_ALLOWED = "/proc/sys/vm/compact_unevictable_allowed"
 
-
-_SINGLE_REGION_L2_ADAPTERS = {
-    "nixl_store",
-    "nixl_store_dynamic",
-}
+# Backends whose host registration keeps pages movable (KFD / xe userptr), so a
+# migrated L1 page stalls the GPU (ROCm) or makes it drop the mapping (XPU).
+_MLOCK_BACKENDS = ("rocm", "xpu")
 
 
 def unwrap_l2_adapter_config(
@@ -190,14 +259,34 @@ def requires_single_l1_memory_region(
     """Return the adapter type requiring a single L1 memory region, if any."""
     adapter_config = unwrap_l2_adapter_config(adapter_config)
     type_name = get_type_name_for_config(adapter_config)
-    if type_name in _SINGLE_REGION_L2_ADAPTERS:
-        return type_name
-    if (
-        type_name == "mooncake_store"
-        and getattr(adapter_config, "setup_config", {}).get("protocol") == "rdma"
-    ):
-        return type_name
-    return None
+    return type_name if adapter_config.requires_single_l1_memory_region() else None
+
+
+def _spdk_requires_hugepages(l2_adapter_config: "L2AdaptersConfig") -> int:
+    """Return the SPDK memory (MiB) that must be reserved from the hugepage pool.
+
+    When at least one L2 adapter uses the SPDK I/O engine we force hugepage
+    allocation for the L1 memory allocator so the buffer can be registered for
+    zero-copy PCIe DMA. SPDK also reserves a fixed block of 2 MiB hugepages from
+    the same OS pool that backs the L1 buffer (via ``spdk_env_init``).
+
+    Args:
+        l2_adapter_config: The parsed L2 adapter configuration.
+
+    Returns:
+        Total SPDK memory reservation in MiB (``0`` when no adapter uses
+        ``io_engine == "spdk"``). A truthy value also signals that hugepage
+        allocation is required.
+    """
+    total_mb = 0
+    for adapter in l2_adapter_config.adapters:
+        if getattr(adapter, "io_engine", None) == "spdk":
+            logger.info(
+                "SPDK I/O engine detected in L2 adapter; "
+                "auto-enabling hugepage allocation for L1 memory"
+            )
+            total_mb += _SPDK_DEFAULT_MEM_SIZE_MB
+    return total_mb
 
 
 def _check_hugepage_availability(size_in_bytes: int) -> None:
@@ -270,7 +359,7 @@ class L1MemoryManagerConfig:
     starts. Lets several servers share one device with disjoint ranges. """
 
     mlock: bool = False
-    """ mlock the L1 buffer so compaction cannot migrate it (ROCm only). """
+    """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -309,8 +398,11 @@ class L1MemoryManagerConfig:
                 "--no-l1-use-lazy when enabling hugepages."
             )
         if self.mlock:
-            if current_device_spec.backend_name != "rocm":
-                raise ValueError("l1-mlock is only supported on ROCm.")
+            if current_device_spec.backend_name not in _MLOCK_BACKENDS:
+                supported = ", ".join(_MLOCK_BACKENDS)
+                raise ValueError(
+                    f"l1-mlock is only supported on these backends: {supported}."
+                )
             if self.devdax_path:
                 raise ValueError("l1-mlock cannot be used with l1-devdax-path.")
             with open(_COMPACT_UNEVICTABLE_ALLOWED) as f:
@@ -336,15 +428,17 @@ class GdsL1Config:
 
     When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
     slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile and
-    hipFile use a filesystem slab; uGDS uses a raw device. Phoenix uses a
-    filesystem slab on any VFS-mounted storage: local NVMe for the DMA fast
-    path, NFS / NVMe-oF mounts with degraded (non-DMA) performance. Carries
-    the slab location, capacity, backend, and DMA mode.
+    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile,
+    hipFile, phx, and NDS use a filesystem slab; uGDS uses a raw device.
+    Phoenix uses a filesystem slab on any VFS-mounted storage: local NVMe
+    for the DMA fast path, NFS / NVMe-oF mounts with degraded (non-DMA)
+    performance. NDS requires the slab directory on a local block device.
+    OpenDS uses a filesystem slab on local NVMe. Carries the slab location,
+    capacity, backend, and DMA mode.
     """
 
     file_location: str
-    """Directory for a cuFile/hipFile/phx slab, or an ``ugds_drv``
+    """Directory for a cuFile/hipFile/phx/nds/opends slab, or an ``ugds_drv``
     character-device path for uGDS."""
 
     size_in_bytes: int
@@ -353,17 +447,59 @@ class GdsL1Config:
     must not exceed its reported namespace capacity."""
 
     use_direct_io: bool = True
-    """Use ``O_DIRECT`` for cuFile/hipFile. Ignored by uGDS."""
+    """Use ``O_DIRECT`` for cuFile/hipFile/phx/nds. Ignored by uGDS; required
+    by OpenDS."""
 
     backend: str = "auto"
-    """GPU storage backend. ``auto`` selects cuFile on CUDA and hipFile on
-    ROCm; ``ugds`` can be used on either platform with a matching
+    """GPU storage backend. ``auto`` selects cuFile on CUDA, hipFile on
+    ROCm, muFile on MUSA, and NDS on Ascend when no earlier backend is the
+    default. ``ugds`` can be used on CUDA or ROCm with a matching
     ``libugds.so`` and treats ``file_location`` as a character-device path;
     ``phx`` uses the Phoenix phxfs DMA path with a filesystem slab and a
-    matching ``libphoenix.so``."""
+    matching ``libphoenix.so``; ``nds`` uses openEuler ``libnds.so``;
+    ``opends`` uses OpenDS (``libopends_aisio.so``) with a filesystem slab."""
 
     align_bytes: int = 4096
     """Allocation alignment; cuFile/hipFile and O_DIRECT require 4 KiB."""
+
+    io_concurrency: int = 0
+    """Aligned transfers a cache context overlaps, 0 to 4; 0 keeps them in
+    order. Needs cuFile and use_direct_io."""
+
+    def __post_init__(self) -> None:
+        """Raise ValueError unless io_concurrency is an integer from 0 to 4."""
+        if type(self.io_concurrency) is not int or not 0 <= self.io_concurrency <= 4:
+            raise ValueError("GDS io_concurrency must be an integer from 0 to 4")
+
+
+@dataclass(frozen=True)
+class SharedDevDaxConfig:
+    """The ``shared`` object of a Device-DAX L1.
+
+    A memory orchestrator owns the region's allocation and object readiness;
+    each MP server maps the region through its L1's own ``path`` and ``offset_gb``.
+    """
+
+    orchestrator: str
+    """ ``host:port`` of the region's memory orchestrator. """
+
+    region_id: str
+    """ Must equal the orchestrator's region ID. """
+
+    client_id: str
+    """ Stable identity of this MP server, unique among the region's servers. """
+
+    rpc_timeout_seconds: float = 5.0
+    """ Deadline of each orchestrator RPC attempt. """
+
+    def __post_init__(self) -> None:
+        for name in ("orchestrator", "region_id", "client_id"):
+            if not getattr(self, name).strip():
+                raise ValueError(f"shared.{name} must be a non-empty string")
+        if not (
+            math.isfinite(self.rpc_timeout_seconds) and self.rpc_timeout_seconds > 0
+        ):
+            raise ValueError("shared.rpc_timeout_seconds must be finite and positive")
 
 
 @dataclass
@@ -438,7 +574,7 @@ class EvictionConfig:
     The configuration for eviction policies (L1 and optionally L2).
     """
 
-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop"]
+    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
     """ The eviction policy to use. """
 
     trigger_watermark: float = field(default=0.8)
@@ -514,6 +650,9 @@ class DRAML1ManagerConfig(L1ManagerConfig):
 class DevDaxL1ManagerConfig(L1ManagerConfig):
     """A Device-DAX L1 whose whole pool lives on the device."""
 
+    shared: SharedDevDaxConfig | None = None
+    """ Memory orchestrator binding; None keeps the private Device-DAX L1. """
+
     @classmethod
     def from_dict(
         cls,
@@ -526,6 +665,8 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
 
         Args:
             values: JSON fields for this backend, including tag and size_gb.
+                An optional ``shared`` object binds the range to a memory
+                orchestrator; its eviction policy then defaults to ``noop``.
             defaults: Global eviction settings, or None to require a local policy.
             read_ttl: Default read-lock lifetime in seconds.
             write_ttl: Default write-lock lifetime in seconds.
@@ -536,15 +677,34 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         Raises:
             ValueError: A field is unknown, malformed, or incompatible.
         """
+        if "shared" in values and "eviction" not in values:
+            values = {**values, "eviction": {"eviction_policy": "noop"}}
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "offset_gb"}
+            cls, values, defaults, read_ttl, write_ttl, {"path", "offset_gb", "shared"}
         )
         config.memory_config = replace(
             config.memory_config,
             devdax_path=_l1_path(values),
             devdax_offset_in_bytes=_l1_offset_bytes(values),
         )
+        if "shared" in values:
+            config.shared = _parse_shared_devdax(values["shared"])
         return config
+
+
+def validate_shared_devdax_l1(config: DevDaxL1ManagerConfig) -> None:
+    """Reject a shared Device-DAX L1 this revision cannot serve, before mapping.
+
+    Args:
+        config: A Device-DAX L1 configuration with ``shared`` set.
+
+    Raises:
+        ValueError: The path is missing or the eviction policy is not ``noop``.
+    """
+    if not config.memory_config.devdax_path:
+        raise ValueError("A shared Device-DAX L1 requires a path")
+    if config.eviction is not None and config.eviction.eviction_policy != "noop":
+        raise ValueError("A shared Device-DAX L1 requires eviction_policy noop")
 
 
 @dataclass
@@ -574,7 +734,12 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             ValueError: A field is unknown, malformed, or incompatible.
         """
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "backend", "direct_io"}
+            cls,
+            values,
+            defaults,
+            read_ttl,
+            write_ttl,
+            {"path", "backend", "direct_io", "io_concurrency"},
         )
         if config.memory_config.align_bytes < 4096:
             raise ValueError("GDS align_bytes must be at least 4096")
@@ -587,6 +752,7 @@ class GDSL1ManagerConfig(L1ManagerConfig):
             _l1_bool(values, "direct_io", True),
             backend,
             config.memory_config.align_bytes,
+            cast(int, values.get("io_concurrency", 0)),
         )
         return config
 
@@ -666,6 +832,16 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
         )
 
 
+UNFULL_CHUNK_L1_TAG = "_unfull_chunks"
+"""Tag of the unfull-chunk L1; reserved, no configured L1 may use it."""
+
+UNFULL_CHUNK_L1_TRIGGER_WATERMARK = 0.95
+"""Usage of the unfull-chunk L1 at which its eviction runs."""
+
+UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
+"""Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
+
+
 @dataclass
 class StorageManagerConfig:
     """
@@ -693,8 +869,9 @@ class StorageManagerConfig:
     """ The L1 write-placement policy name. """
 
     prefetch_inflight_watermark: float = 0.5
-    """ Fraction of each L1's capacity that in-flight L2 prefetches may stage
-    before new prefetch requests wait, in (0, 1]. """
+    """ Fraction of each L1's capacity, in (0, 1], that L2 prefetches may hold
+    (in flight, or loaded but not yet consumed) before new prefetch requests
+    wait. """
 
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
@@ -702,11 +879,38 @@ class StorageManagerConfig:
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
 
+    unfull_chunk_l1_size_in_bytes: int = 0
+    """Size of the unfull-chunk L1, a DRAM pool of its own for the objects of
+    unfull chunks (keys for which ``is_unfull_chunk`` is true). Above 0,
+    initialization appends its configuration, tagged ``UNFULL_CHUNK_L1_TAG``,
+    to ``l1_manager_configs``; the default write policy places the marked
+    keys there. 0 creates none, and the server then stores no unfull
+    chunks."""
+
     def __post_init__(self) -> None:
+        if self.unfull_chunk_l1_size_in_bytes < 0:
+            raise ValueError(
+                "unfull_chunk_l1_size_in_bytes must be >= 0, got "
+                f"{self.unfull_chunk_l1_size_in_bytes}"
+            )
         if not self.l1_manager_configs:
             self.l1_manager_configs = [self.l1_manager_config]
         else:
             self.l1_manager_config = self.l1_manager_configs[0]
+        has_unfull_chunk_l1 = any(
+            c.tag == UNFULL_CHUNK_L1_TAG for c in self.l1_manager_configs
+        )
+        if self.unfull_chunk_l1_size_in_bytes == 0 and has_unfull_chunk_l1:
+            raise ValueError(
+                f"L1 tag {UNFULL_CHUNK_L1_TAG!r} is reserved for the "
+                "unfull-chunk L1; set unfull_chunk_l1_size_in_bytes instead"
+            )
+        # Already present when the config is initialized again (replace()).
+        if self.unfull_chunk_l1_size_in_bytes > 0 and not has_unfull_chunk_l1:
+            self.l1_manager_configs = [
+                *self.l1_manager_configs,
+                _unfull_chunk_l1_config(self),
+            ]
         tags = [c.tag for c in self.l1_manager_configs]
         if any(not isinstance(tag, str) or not tag.strip() for tag in tags):
             raise ValueError("L1 tags must be non-empty strings")
@@ -760,10 +964,21 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
 
     Raises:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
-            managers share a shared-memory name, or a ``dax`` L2 adapter
-            maps the device range of a Device-DAX L1.
+            managers share a shared-memory name, a ``dax`` L2 adapter maps
+            the device range of a Device-DAX L1, or more than one shared
+            Device-DAX L1 or an unsupported one is configured, or an L2
+            adapter's L1 hugepage requirement cannot be met.
     """
     by_tag = {c.tag: c for c in config.l1_manager_configs}
+    shared = [
+        c
+        for c in by_tag.values()
+        if isinstance(c, DevDaxL1ManagerConfig) and c.shared is not None
+    ]
+    if len(shared) > 1:
+        raise ValueError("Only one shared Device-DAX L1 is supported per MP server")
+    for c in shared:
+        validate_shared_devdax_l1(c)
     shm_names = [
         c.memory_config.shm_name
         for c in by_tag.values()
@@ -776,24 +991,25 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     for l1 in by_tag.values():
         if l1.gds_l1_config is not None and l1.memory_config.devdax_path:
             raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
-    # A device range belongs to exactly one owner, an L1 or a dax L2 adapter;
+    # A device range belongs to exactly one owner, an L1 or an L2 adapter;
     # reject the overlap here, before the mapping fails deep inside startup.
     l1_devices = {
         (c.memory_config.devdax_path, c.memory_config.devdax_offset_in_bytes)
         for c in by_tag.values()
         if c.memory_config.devdax_path
     }
+    has_hugepage_l1 = any(c.memory_config.use_hugepages for c in by_tag.values())
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
-        if get_type_name_for_config(device_config) != "dax":
-            continue
-        for device in cast(Any, device_config).devices:
-            if (device.device_path, device.offset_bytes) in l1_devices:
+        device_config.validate_l1_hugepages(has_hugepage_l1)
+        for device_range in device_config.get_device_ranges():
+            if (device_range.device_path, device_range.offset_bytes) in l1_devices:
+                adapter_type = get_type_name_for_config(device_config)
                 raise ValueError(
-                    f"Device-DAX range {device.device_path}@{device.offset_bytes} "
-                    "is both an L1 and a dax L2 adapter device. Hybrid DRAM + "
-                    "Device-DAX overflow is gone: give the DAX L1 its own "
-                    "--l1-manager entry and keep the adapter on another range."
+                    f"Device range {device_range.device_path}"
+                    f"@{device_range.offset_bytes} is both an L1 and a "
+                    f"{adapter_type} L2 adapter device. Configure the adapter "
+                    "to use a different device range."
                 )
 
 
@@ -851,8 +1067,9 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS), tag, size_gb "
-            "and backend fields. Repeat for multiple L1s."
+            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
+            "fields. Owned L1s require size_gb; SHADOW requires segment and "
+            "must follow an owned L1. Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
@@ -864,6 +1081,15 @@ def add_storage_manager_args(
         type=float,
         default=None,
         help="The size of L1 memory in GB.",
+    )
+    memory_group.add_argument(
+        "--unfull-chunk-l1-size-gb",
+        type=float,
+        default=0.0,
+        help="Size in GB of a separate host DRAM pool that stores unfull "
+        "chunks (the partial last chunk of a prompt, stored when the "
+        "connector sets lmcache.mp.save_unfull_chunk), in addition to "
+        "--l1-size-gb. 0 (default) stores no unfull chunks.",
     )
     memory_group.add_argument(
         "--l1-use-lazy",
@@ -922,8 +1148,8 @@ def add_storage_manager_args(
         "--l1-mlock",
         action="store_true",
         help=(
-            "ROCm only: mlock the L1 buffer so memory compaction cannot migrate "
-            "it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
+            "ROCm and XPU only: mlock the L1 buffer so memory compaction cannot "
+            "migrate it. Requires sysctl vm.compact_unevictable_allowed=0 and an "
             "unlimited memlock ulimit (or CAP_IPC_LOCK)."
         ),
     )
@@ -933,29 +1159,37 @@ def add_storage_manager_args(
         "GDS L1 tier",
         "Configuration for the GDS L1 tier. Setting --gds-l1-path makes the "
         "L1 medium an NVMe slab accessed via GPUDirect Storage DMA instead of "
-        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, and "
-        "phx use a slab file, while uGDS uses a dedicated raw device. "
+        "pinned DRAM; --l1-size-gb then sizes the slab. cuFile, hipFile, phx, "
+        "NDS, and OpenDS use a slab file, while uGDS uses a dedicated raw device. "
         "Disable byte-array L2 adapters when this is on.",
     )
     gds_group.add_argument(
         "--gds-l1-path",
         type=str,
         default=None,
-        help="NVMe directory for cuFile/hipFile/phx, or /dev/ugds_drvX for "
-        "uGDS. Setting this enables GDS L1.",
+        help="NVMe directory for cuFile/hipFile/phx/nds/opends, or "
+        "/dev/ugds_drvX for uGDS. Setting this enables GDS L1.",
     )
     gds_group.add_argument(
         "--gds-l1-use-direct-io",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Open the slab file with O_DIRECT (required for the GDS DMA fast "
-        "path on ext4). Default True.",
+        "path on ext4, and by opends). Default True.",
     )
     gds_group.add_argument(
         "--gds-l1-backend",
         default="auto",
         choices=("auto", *available_backends()),
         help="GDS backend. auto selects the default for this environment.",
+    )
+    gds_group.add_argument(
+        "--gds-l1-io-concurrency",
+        type=int,
+        default=0,
+        choices=range(5),
+        help="Aligned GDS transfers a GPU cache context overlaps, each on its "
+        "own stream (cuFile with direct IO). 0 keeps them in order. Default 0.",
     )
     # L1 Manager Config (TTL settings)
     ttl_group = parser.add_argument_group(
@@ -1044,8 +1278,9 @@ def add_storage_manager_args(
         "--l2-prefetch-inflight-watermark",
         type=float,
         default=0.5,
-        help="Fraction of L1 capacity, in (0, 1], that in-flight L2 prefetch "
-        "requests may stage before new prefetch requests wait. Default is 0.5.",
+        help="Fraction of L1 capacity, in (0, 1], that L2 prefetches may hold "
+        "(in flight, or loaded but not yet consumed) before new prefetch "
+        "requests wait. Default is 0.5.",
     )
     # Deprecated: released deployers (operator) still render this flag into
     # server args, and rejecting it crashes the pod on startup.
@@ -1157,22 +1392,59 @@ def parse_args_to_config(
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")
+
+        l2_adapter_config = parse_args_to_l2_adapters_config(args)
+
+        # SPDK zero-copy DMA requires pre-allocated hugepage memory, so force
+        # hugepage allocation
+        spdk_hugepage_mb = _spdk_requires_hugepages(l2_adapter_config)
+        if spdk_hugepage_mb:
+            dram_l1_bytes = 0
+            for cfg in l1_configs:
+                if not isinstance(cfg, DRAML1ManagerConfig):
+                    continue
+                if cfg.memory_config.use_lazy:
+                    logger.info(
+                        "Disabling lazy allocation for L1 %r because SPDK "
+                        "hugepage allocation requires pre-allocated memory",
+                        cfg.tag,
+                    )
+                cfg.memory_config = replace(
+                    cfg.memory_config,
+                    use_hugepages=True,
+                    use_lazy=False,
+                )
+                dram_l1_bytes += cfg.memory_config.size_in_bytes
+            if dram_l1_bytes:
+                _check_hugepage_availability(
+                    dram_l1_bytes + spdk_hugepage_mb * 1024 * 1024
+                )
+
         return StorageManagerConfig(
             l1_manager_config=l1_configs[0],
             eviction_config=eviction,
             l1_manager_configs=l1_configs,
-            l2_adapter_config=parse_args_to_l2_adapters_config(args),
+            l2_adapter_config=l2_adapter_config,
             store_policy=args.l2_store_policy,
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+            unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
         )
     if args.l1_size_gb is None or defaults is None:
         raise ValueError(
             "Legacy L1 configuration requires --l1-size-gb and --eviction-policy"
         )
     shm_name = getattr(args, "shm_name", None)
+    l2_adapter_config = parse_args_to_l2_adapters_config(args)
     use_hugepages = getattr(args, "l1_use_hugepages", False)
+
+    # SPDK zero-copy DMA requires pre-allocated hugepage memory, so force
+    # hugepage allocation when an SPDK L2 adapter is configured even if the
+    # caller did not pass --l1-use-hugepages.
+    spdk_hugepage_mb = _spdk_requires_hugepages(l2_adapter_config)
+    if spdk_hugepage_mb:
+        use_hugepages = True
 
     use_lazy = args.l1_use_lazy and not use_hugepages
     if use_hugepages and args.l1_use_lazy:
@@ -1183,8 +1455,9 @@ def parse_args_to_config(
 
     if use_hugepages:
         l1_size_bytes = int(args.l1_size_gb * (1 << 30))
+        total_hugepage_bytes = l1_size_bytes + spdk_hugepage_mb * 1024 * 1024
         try:
-            _check_hugepage_availability(l1_size_bytes)
+            _check_hugepage_availability(total_hugepage_bytes)
         except RuntimeError as e:
             logger.error("Hugepage availability check failed: %s", e)
             raise
@@ -1222,6 +1495,7 @@ def parse_args_to_config(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_direct_io=args.gds_l1_use_direct_io,
             backend=args.gds_l1_backend,
+            io_concurrency=args.gds_l1_io_concurrency,
         )
 
     l1_manager_config = L1ManagerConfig(
@@ -1239,8 +1513,6 @@ def parse_args_to_config(
         extra_logging_interval=getattr(args, "extra_logging_interval", 10.0),
     )
 
-    l2_adapter_config = parse_args_to_l2_adapters_config(args)
-
     config = StorageManagerConfig(
         l1_manager_config=l1_manager_config,
         eviction_config=eviction_config,
@@ -1249,6 +1521,7 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
     )
     return config
 

@@ -23,12 +23,13 @@ import threading
 import weakref
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.platform.base.ipc_wire import CpuShmIPCData, WireIPCData
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.platform.devices.cpu.ipc_wire import CpuShmIPCData
 from lmcache.v1.platform.posix_shm import (
     shm_create_readwrite,
     shm_map_readwrite,
@@ -65,17 +66,17 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
     GPU-mode CUDA-IPC zero-copy semantics.
 
     Subclassing :class:`DeviceIPCWrapper` is load-bearing for the same
-    reason :class:`RawCudaIPCWrapper` does it: msgspec does not
-    support unions of custom ext-encoded types, so all wire-level
-    KV-cache wrappers must share the single ext code (1) registered
-    for ``DeviceIPCWrapper``. An explicit descriptor tag preserves the subclass identity
-    so ``to_tensor`` dispatches correctly on both sides.
+    reason :class:`RawCudaIPCWrapper` does it: all wire-level KV-cache
+    wrappers share the single message codec registered for
+    ``DeviceIPCWrapper``. An explicit descriptor tag preserves the subclass
+    identity so ``to_tensor`` dispatches correctly on both sides.
     """
 
     #: ``torch.device.type`` this wrapper handles. Kept as a class-level
     #: constant so external tooling / tests can introspect the binding
     #: without instantiating the wrapper.
     device_type: ClassVar[str] = "cpu"
+    wire_type: ClassVar[type[msgspec.Struct]] = CpuShmIPCData
 
     # POSIX shared-memory name (``/lmcache_...``) -- leading ``/`` is
     # required by ``shm_open(3)`` on both Linux and macOS.
@@ -162,7 +163,7 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "CpuShmTensorWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "CpuShmTensorWrapper":
         """Restore a shared-memory descriptor without mapping the segment."""
         if not isinstance(data, CpuShmIPCData):
             raise ValueError("Expected CPU SHM IPC descriptor")

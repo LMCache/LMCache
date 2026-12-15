@@ -11,8 +11,8 @@ import os
 import threading
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.utils import round_down, round_up
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import round_down, round_up
 from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 
 logger = init_logger(__name__)
@@ -48,7 +48,7 @@ class _AclRuntime(Protocol):
         ...
 
 
-class _LibascendclRuntime:
+class _LibascendclRuntime(_AclRuntime):
     """Adapter giving a ctypes-loaded ``libascendcl`` the ``acl.rt`` shape."""
 
     def __init__(self, lib: ctypes.CDLL) -> None:

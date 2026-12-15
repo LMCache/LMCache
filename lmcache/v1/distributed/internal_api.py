@@ -38,12 +38,14 @@ class L1MemoryDesc:
             allocator, this is a snapshot of the currently pinned prefix and
             does not change as the allocator grows. ``None`` means that no
             stable size is exposed.
+        use_hugepages: Whether the L1 allocator was configured to use hugepages.
     """
 
     ptr: int
     size: int
     align_bytes: int
     stable_registration_size: int | None = None
+    use_hugepages: bool = False
 
 
 @dataclass(frozen=True)
@@ -280,6 +282,10 @@ class L1ManagerInterface(Protocol):
         """Register a listener for this L1's lifecycle notifications."""
         ...
 
+    def unregister_listener(self, listener: L1ManagerListener) -> None:
+        """Remove a listener before its resources are closed."""
+        ...
+
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
@@ -351,6 +357,14 @@ class L1ManagerInterface(Protocol):
 
     def get_staging_memory_usage(self) -> int:
         """Return bytes held by uncommitted write reservations."""
+        ...
+
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        """Track resident, read-locked objects a prefetch holds for a request."""
+        ...
+
+    def get_prefetch_locked_bytes(self) -> int:
+        """Return bytes of tracked objects that are still read-locked."""
         ...
 
     def get_capacity_bytes(self) -> int:

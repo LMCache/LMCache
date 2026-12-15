@@ -61,7 +61,7 @@ d = json.load(open(sys.argv[1]))
 print("\t".join([
     d["os"],
     d.get("model", "-"),
-    d.get("request_transport", "zmq"),
+    d.get("request_transport", "grpc"),
     d["status"],
     d.get("vllm_version") or "unknown",
     d.get("source_sha") or "-",

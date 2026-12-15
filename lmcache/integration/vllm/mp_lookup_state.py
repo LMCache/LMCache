@@ -10,8 +10,8 @@ import threading
 import time
 
 # First Party
-from lmcache.utils import init_logger
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
@@ -106,6 +106,7 @@ class LookupState:
         tokens_per_chunk: int,
         timeout: float,
         blocking_lookup: bool,
+        engine_id: str | None = None,
     ) -> None:
         """
         Args:
@@ -119,6 +120,7 @@ class LookupState:
                 never waited for.
         """
         self._key = key
+        self._engine_id = engine_id
         self._tp_size = tp_size
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
@@ -139,7 +141,7 @@ class LookupState:
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size)
+                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))

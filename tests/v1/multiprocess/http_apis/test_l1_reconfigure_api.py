@@ -10,12 +10,12 @@ from fastapi.testclient import TestClient
 
 # First Party
 from lmcache.v1.distributed.error import L1ReconfigureError
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxArenaStatus,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
 
 _PRIMARY = "/dev/dax0.0"
 _EXTRA = "/dev/dax0.1"
@@ -153,7 +153,8 @@ def test_l1_dax_add_and_remove_forward_offset() -> None:
         ("remove", (_PRIMARY, DevDaxRemoveMode.DRAIN, 512 << 30)),
     ]
 
-    for bad in (-1, "zero", True):
+    # A superscript digit used to reach ``Decimal`` and raise a 500.
+    for bad in (-1, "zero", True, "\u00b2GiB"):
         response = client.post(
             "/reconfigure/dax/l1/add",
             json={"device_path": _PRIMARY, "size": "4KiB", "offset": bad},

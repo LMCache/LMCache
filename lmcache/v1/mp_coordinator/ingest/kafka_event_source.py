@@ -35,7 +35,7 @@ import threading
 from pydantic import ValidationError
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_coordinator.config import KafkaCacheEventSourceConfig
 from lmcache.v1.mp_coordinator.ingest.event_gate import EventGate
 from lmcache.v1.mp_coordinator.ingest.event_source import (
@@ -44,7 +44,10 @@ from lmcache.v1.mp_coordinator.ingest.event_source import (
     EventReplayCapability,
 )
 from lmcache.v1.mp_coordinator.ingest.stream_position import StreamPosition
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
 
 if TYPE_CHECKING:
@@ -96,7 +99,7 @@ class KafkaSourceStatus(CacheEventSourceStatus):
     reads: KafkaSourceStats
 
 
-class KafkaCacheEventSource(CacheEventSource):
+class KafkaCacheEventSource(CacheEventSource, MetricSource):
     """Durable pull source that consumes cache events from a Kafka topic.
 
     One thread polls the consumer and offers each record's batches to the

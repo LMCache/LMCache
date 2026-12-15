@@ -76,7 +76,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-14B --port 8001 \
     --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.port":6556}}'
 ```
 
-The two LMCache servers must differ in **every** port: ZMQ (`--port`), HTTP
+The two LMCache servers must differ in **every** port: gRPC (`--port`), HTTP
 (`--http-port`), and the P2P transfer endpoint (`--p2p-advertise-url`). Give
 each a distinct `--instance-id`.
 

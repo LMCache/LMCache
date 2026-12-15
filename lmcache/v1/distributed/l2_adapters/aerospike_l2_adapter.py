@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -131,8 +131,10 @@ class AerospikeL2AdapterConfig(L2AdapterConfigBase):
         if not isinstance(max_record_bytes, int) or max_record_bytes < 0:
             raise ValueError("max_record_bytes must be a non-negative integer")
 
-        username = d.get("username", "")
-        password = d.get("password", "")
+        # A JSON null means the field is unset. str(None) would send the text
+        # "None" as the credential and hide the LMCACHE_AEROSPIKE_* fallback.
+        username = d.get("username")
+        password = d.get("password")
 
         max_capacity_gb = d.get("max_capacity_gb", 0)
         if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
@@ -148,8 +150,8 @@ class AerospikeL2AdapterConfig(L2AdapterConfigBase):
             default_ttl_seconds=default_ttl_seconds,
             target_segment_bytes=target_segment_bytes,
             max_record_bytes=max_record_bytes,
-            username=str(username),
-            password=str(password),
+            username="" if username is None else str(username),
+            password="" if password is None else str(password),
             max_capacity_gb=float(max_capacity_gb),
         )
 
