@@ -920,6 +920,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "(enable_prefix_caching=True)"
             )
 
+        engine_id = None
+        if not self.transfer_intermediate_tensors:
+            engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
+
         if self.role == KVConnectorRole.SCHEDULER:
             # Banner from the scheduler role only, so tensor-parallel
             # deployments print it once rather than once per worker.
@@ -933,6 +937,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
+                engine_id=engine_id,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             # Scheduler-thread-only references, removed on finish or shutdown.
@@ -970,6 +975,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
+                engine_id=engine_id,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
@@ -1379,6 +1385,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             val = (finished_sending, finished_receiving)
         # logger.error("Finished req ids: %s, %s", val[0], val[1])
         return val
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        """Let vLLM poll for finished loads and stores between steps."""
+        return True
 
     def get_transfer_results(
         self, finished_req_ids: set[str]

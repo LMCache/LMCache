@@ -65,7 +65,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 }
 
 
-class _L1TagLookup:
+class _L1TagLookup(AttachedDMA):
     """The storage manager's L1 tag lookup, held with the DMA contexts."""
 
     def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
