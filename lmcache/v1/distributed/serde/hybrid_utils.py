@@ -160,11 +160,16 @@ def serialize_recurrent_state(src: MemoryObj, dst: MemoryObj) -> int:
 def deserialize_recurrent_state(src: MemoryObj, dst: MemoryObj) -> None:
     """Restore ``dst``'s raw logical bytes from a framed ``src`` payload.
 
+    Only ``src``'s logical bytes (``src.get_size()``) are read: its
+    allocation may extend past them with stale bytes, which must never pad
+    out a truncated payload.
+
     Raises:
         ValueError: ``src`` is not a current-version frame (legacy entry) or
-            uses an unknown encoding, or is too small. ``dst`` is untouched.
+            uses an unknown encoding, or its logical bytes are too few for
+            ``dst``. ``dst`` is untouched.
     """
-    src_bytes = _raw_uint8_view(src, logical_only=False)
+    src_bytes = _raw_uint8_view(src, logical_only=True)
     dst_bytes = _raw_uint8_view(dst, logical_only=True)
     encoding = _read_frame_encoding(src_bytes)
     if encoding != RECURRENT_STATE_ENCODING_RAW:

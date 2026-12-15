@@ -29,6 +29,11 @@ from lmcache.v1.distributed.serde.hybrid_utils import (
     RECURRENT_STATE_FRAME_MAGIC,
     RECURRENT_STATE_FRAME_VERSION,
 )
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
 
@@ -448,6 +453,48 @@ def test_fp8_recurrent_frame_of_other_version_is_rejected() -> None:
     dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), [shape], [torch.float32])
     with pytest.raises(ValueError):
         deserializer.deserialize(temp, dst, key)  # type: ignore[arg-type]
+
+
+def test_fp8_truncated_recurrent_frame_in_padded_buffer_is_rejected() -> None:
+    """A load temp whose logical size ends mid-payload is rejected (a load
+    miss) even though its allocation continues with stale bytes that would
+    fill the frame: only the logical bytes are read, and the destination is
+    left untouched."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    key = _key(_RECURRENT_GROUP)
+    serializer, deserializer = _codec_pair()
+    frame_nbytes = serializer.estimate_serialized_size_for_key(layout, key)
+    raw = torch.randn(shape, dtype=torch.float32).view(torch.uint8).flatten()
+    allocation = torch.zeros(frame_nbytes, dtype=torch.uint8)
+    serializer.serialize(
+        _MultiTensorRecurrentObj(raw.clone(), [shape], [torch.float32]),  # type: ignore[arg-type]
+        _FakeMemoryObj(tensor=allocation),  # type: ignore[arg-type]
+        key,
+    )
+    # The entry ends halfway through the payload; the rest of the allocation
+    # holds stale, non-zero bytes from an earlier use.
+    logical_nbytes = RECURRENT_STATE_FRAME_HEADER_NBYTES + raw.numel() // 2
+    allocation[logical_nbytes:] = 0xCD
+    src = TensorMemoryObj(
+        allocation,
+        MemoryObjMetadata(
+            shape=torch.Size([logical_nbytes]),
+            dtype=torch.uint8,
+            address=0,
+            phy_size=frame_nbytes,
+            ref_count=1,
+            fmt=MemoryFormat.BINARY_BUFFER,
+        ),
+        parent_allocator=None,
+    )
+    assert src.get_size() == logical_nbytes
+    sentinel = torch.full((raw.numel(),), 0xAB, dtype=torch.uint8)
+    dst = _MultiTensorRecurrentObj(sentinel.clone(), [shape], [torch.float32])
+
+    with pytest.raises(ValueError, match="too small"):
+        deserializer.deserialize(src, dst, key)  # type: ignore[arg-type]
+    assert torch.equal(dst.raw_data, sentinel)
 
 
 def test_fp8_recurrent_frame_is_rejected_when_group_kind_is_lost() -> None:
