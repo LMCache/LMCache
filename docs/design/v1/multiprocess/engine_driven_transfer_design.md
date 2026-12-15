@@ -387,7 +387,10 @@ latest = a stage with more groups  -> other ranks are asked for a group
 
 The worker therefore sends its `worker_id` in
 `RegisterEngineDrivenContextPayload`, and the registry keeps every active
-registration. The registration with the most object groups describes them,
+registration under its key: the `engine_id` when the worker sends one, else
+the `(model_name, world_size)`. All stages of one engine share its
+`engine_id`, so only the `worker_id` tells them apart. The registration with
+the most object groups describes them,
 and a group that not every registering worker stores gets
 `ShardReplicationDesc.group_storing_workers`. Example, PP4 x TP2 with an
 EAGLE3 drafter (workers 6 and 7 form the last stage):
