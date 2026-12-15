@@ -1574,3 +1574,37 @@ def test_partial_overlap_preserves_committed_and_repaired_keys(adapter):
     found = adpt.query_lookup_and_lock_result(lookup)
     assert found is not None and all(found.test(i) for i in range(3))
     adpt.submit_unlock([failed, kept, extra])
+
+
+def test_overlap_stores_other_keys_without_waiting(adapter):
+    """Keys no other task is storing are stored before the owner finishes."""
+    adpt, buf, _ = adapter
+    shared, other = create_object_key(85), create_object_key(86)
+    started = threading.Event()
+    other_stored = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+
+    async def hold_shared(mem_indices, key):
+        if key == shared and not started.is_set():
+            started.set()
+            await release.wait()
+        await real_store(mem_indices, key)
+        if key == other:
+            other_stored.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_shared):
+        first = adpt.submit_store_task([shared], [create_memory_obj(buf, 0)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [shared, other], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        other_stored_early = other_stored.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert other_stored_early, "A non-overlapping key must not wait for the owner"
+    assert complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
