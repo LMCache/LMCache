@@ -431,9 +431,11 @@ def test_end_session_goes_out_before_a_lookup_that_reuses_the_id(
         args=("r", pack_token_ids(range(256))),
     )
 
-    def record_lookup(key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def record_lookup(
+        key: Any, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[Any]:
         sent.append("LOOKUP")
-        return lookup(key, tp_size)
+        return lookup(key, tp_size, engine_id)
 
     def record_end_session(request_id: str) -> MessagingFuture[Any]:
         # The scheduler reuses the ID while the old END_SESSION is being sent.
