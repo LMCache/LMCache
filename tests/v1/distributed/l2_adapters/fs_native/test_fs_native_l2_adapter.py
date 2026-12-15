@@ -22,6 +22,7 @@ from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
@@ -473,7 +474,7 @@ def test_borrowed_view_reads_its_file_until_released(tmp_path: Path) -> None:
         return result
 
     key, source = _make_key(1), _make_memory_obj(1024)
-    source.tensor.fill_(7)
+    source.raw_data.fill_(7)
     copy = create_l2_adapter(FSNativeL2AdapterConfig(str(tmp_path)))
     copy.submit_store_task([key], [source])
     wait(copy.pop_completed_store_tasks)
@@ -486,6 +487,7 @@ def test_borrowed_view_reads_its_file_until_released(tmp_path: Path) -> None:
     lookup = borrow.submit_lookup_and_lock_task([key], {0: layout})
     wait(lambda: borrow.query_lookup_and_lock_result(lookup))
     _, (view,) = ShadowL1MemoryManager().allocate(layout, 1)
+    assert isinstance(view, BorrowedMemoryObj)
     load = borrow.submit_load_task([key], [view])
     wait(lambda: borrow.query_load_result(load))
     borrow.submit_unlock([key])  # the prefetch's unlock; the view keeps its own
