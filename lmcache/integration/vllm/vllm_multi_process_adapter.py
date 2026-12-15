@@ -1549,11 +1549,15 @@ class LMCacheMPWorkerAdapter:
         self._health_event = threading.Event()
         self._health_event.set()
 
-        # The connector starts heartbeat after startup-ready registration.
-        # Old vLLM and direct adapter users retain lazy start on first transfer.
+        # The connector starts heartbeat after registering the KV caches.
+        # Direct adapter users retain lazy start on first transfer.
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
+        # Set while the engine may still be warming up: the heartbeat pings,
+        # but leaves re-registration to the first transfer.
+        self._engine_warming_up = False
+        self._last_probe: bool | None = None
         if 3 * heartbeat_interval > _SERVER_REAP_TIMEOUT_FLOOR_SECONDS:
             logger.warning(
                 "lmcache.mp.heartbeat_interval is %.1fs, so 3 x "
@@ -1661,9 +1665,25 @@ class LMCacheMPWorkerAdapter:
         )
         self._send_register_kv_caches_request(kv_caches)
 
-    def start_heartbeat(self) -> None:
-        """Start heartbeat once after ready registration, without waiting for I/O."""
-        self._ensure_heartbeat_started()
+    def start_heartbeat(self, *, warming_up: bool = False) -> None:
+        """Start heartbeat once after registration, without waiting for I/O.
+
+        Args:
+            warming_up: The engine registered before its warmup and does not
+                report when that ends. Pings then prove the worker alive, so
+                the server reaps it on the short timeout if it dies, but the
+                heartbeat does not re-register KV caches until the first
+                transfer: warmup can delay pings past their timeout, and
+                exporting KV memory from this thread could overlap CUDA graph
+                capture. No effect once the heartbeat runs.
+        """
+        if not warming_up:
+            self._ensure_heartbeat_started()
+            return
+        with self._heartbeat_lock:
+            if self._heartbeat is None:
+                self._engine_warming_up = True
+                self._start_heartbeat_locked()
 
     def unregister_kv_caches(self) -> None:
         """Drop the server's registration of the KV caches so the engine can
@@ -1840,24 +1860,38 @@ class LMCacheMPWorkerAdapter:
         """Start once, after readiness or on direct adapter users' first I/O.
 
         Registration-aware probes recover lost KV state before restoring health.
+        The first call also ends the warmup phase of :meth:`start_heartbeat`.
         """
-        if self._heartbeat is not None:
+        if self._heartbeat is not None and not self._engine_warming_up:
             return
         with self._heartbeat_lock:
-            if self._heartbeat is not None:
-                return
-            heartbeat = HeartbeatThread(
-                req_client=self.req_client,
-                health_event=self._health_event,
-                interval=self._heartbeat_interval,
-                instance_id=self.instance_id,
-            )
-            heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
-            heartbeat.register_probe_callback(self._probe_registration)
-            heartbeat.start()
-            self._heartbeat = heartbeat
+            if self._heartbeat is None:
+                self._start_heartbeat_locked()
+            elif self._engine_warming_up:
+                self._engine_warming_up = False
+                if not self.is_healthy:
+                    # Run the recovery warmup held back now, not next interval.
+                    self._heartbeat.wake()
+
+    def _start_heartbeat_locked(self) -> None:
+        """Create and start the heartbeat; the caller holds ``_heartbeat_lock``."""
+        heartbeat = HeartbeatThread(
+            req_client=self.req_client,
+            health_event=self._health_event,
+            interval=self._heartbeat_interval,
+            instance_id=self.instance_id,
+        )
+        heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+        heartbeat.register_probe_callback(self._probe_registration)
+        heartbeat.start()
+        self._heartbeat = heartbeat
 
     def _probe_registration(self) -> bool | None:
+        """Probe primary KV state and keep the result for recovery."""
+        self._last_probe = self._send_registration_probe()
+        return self._last_probe
+
+    def _send_registration_probe(self) -> bool | None:
         """Probe primary KV state, except while the engine has released it."""
         with self._registration_lock:
             context = None if self._kv_caches_released else self.transfer_ctx
@@ -1904,6 +1938,13 @@ class LMCacheMPWorkerAdapter:
         if self._heartbeat_stop_requested():
             logger.info("Heartbeat stop requested; skipping server recovery")
             return False
+
+        if self._engine_warming_up:
+            # Late pings need no repair while the registration still exists.
+            # A lost one stays unhealthy until the first transfer.
+            with self._registration_lock:
+                expected = self._kv_caches_released or self.transfer_ctx is not None
+            return self._last_probe is True and expected
 
         if not _verify_recovered_chunk_size(
             self.req_client,
