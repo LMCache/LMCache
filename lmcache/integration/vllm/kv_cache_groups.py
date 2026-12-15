@@ -9,6 +9,9 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    # Third Party
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
     # First Party
     from lmcache.v1.common.utils import LayoutHints
 
@@ -173,7 +176,9 @@ def group_layer_specs(group: Any) -> dict[str, Any]:
     return {name: spec for name in group.layer_names}
 
 
-def model_kv_cache_groups(kv_cache_config: Any) -> Sequence[Any]:
+def model_kv_cache_groups(
+    kv_cache_config: KVCacheConfig | None,
+) -> Sequence[KVCacheGroup]:
     """Return KV cache groups for model-wide metadata decisions.
 
     Args:
