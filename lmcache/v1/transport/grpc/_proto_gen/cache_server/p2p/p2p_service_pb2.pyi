@@ -34,12 +34,14 @@ class MemoryLayoutDesc(_message.Message):
     def __init__(self, shapes: _Optional[_Iterable[_Union[TensorShape, _Mapping]]] = ..., dtypes: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class TransferChannelAddress(_message.Message):
-    __slots__ = ("offset", "size")
+    __slots__ = ("offset", "size", "registration_id")
     OFFSET_FIELD_NUMBER: _ClassVar[int]
     SIZE_FIELD_NUMBER: _ClassVar[int]
+    REGISTRATION_ID_FIELD_NUMBER: _ClassVar[int]
     offset: int
     size: int
-    def __init__(self, offset: _Optional[int] = ..., size: _Optional[int] = ...) -> None: ...
+    registration_id: str
+    def __init__(self, offset: _Optional[int] = ..., size: _Optional[int] = ..., registration_id: _Optional[str] = ...) -> None: ...
 
 class P2pLookupAndLockRequest(_message.Message):
     __slots__ = ("keys", "group_layout_descs")

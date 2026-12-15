@@ -11,6 +11,7 @@ public interface.
 
 # Standard
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 import itertools
 
 # Third Party
@@ -26,6 +27,9 @@ from lmcache.v1.distributed.transfer_channel import (
 )
 from lmcache.v1.distributed.transfer_channel.factory import (
     register_transfer_channel_factory,
+)
+from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (
+    NixlTransferChannelClient,
 )
 
 _name_counter = itertools.count()
@@ -74,6 +78,24 @@ def fake_type() -> Iterator[str]:
 
 def _l1_desc() -> L1MemoryDesc:
     return L1MemoryDesc(ptr=0, size=4096, align_bytes=256)
+
+
+def test_nixl_close_keeps_remote_descriptor_until_dma_stops() -> None:
+    """Even after a failed cancel, retry must release each resource only once."""
+    context = MagicMock()
+    client = NixlTransferChannelClient(context, "peer", MagicMock())
+    task = client.submit_write([], [])
+    agent = context.agent
+    agent.release_xfer_handle.side_effect = RuntimeError("still running")
+    assert not client.cancel(task)
+    with pytest.raises(RuntimeError, match="still running"):
+        client.close()
+    agent.release_dlist_handle.assert_not_called()
+    agent.release_xfer_handle.side_effect = None
+    client.close()
+    client.close()
+    agent.release_dlist_handle.assert_called_once()
+    assert agent.release_xfer_handle.call_count == 3
 
 
 def test_get_before_initialize_raises_runtime_error(fake_type):

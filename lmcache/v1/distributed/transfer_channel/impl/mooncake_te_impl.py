@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Union
 import os
 import threading
+import uuid
 
 # Third Party
 import msgspec
@@ -117,12 +118,14 @@ class InitReq(HandshakeMsgBase):
     advertise_url: str
     session_id: str
     buffer_base_ptr: int
+    registration_id: str = ""
 
 
 class InitResp(HandshakeMsgBase):
     advertise_url: str
     session_id: str
     buffer_base_ptr: int
+    registration_id: str = ""
 
 
 HandshakeMsg = Union[InitReq, InitResp]
@@ -137,8 +140,10 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         context: "MooncakeTeTransferChannelContext",
         remote_session_id: str,
         remote_buffer_ptr: int,
+        remote_registration_id: str = "",
     ):
         self._ctx = context
+        self.remote_registration_id = remote_registration_id
         self._remote_session_id = remote_session_id
         self._remote_buffer_ptr = remote_buffer_ptr
 
@@ -493,12 +498,14 @@ class MooncakeTeTransferChannelServer(TransferChannelServer):
                     context=self._ctx,
                     remote_session_id=req.session_id,
                     remote_buffer_ptr=req.buffer_base_ptr,
+                    remote_registration_id=req.registration_id,
                 ),
             )
             return InitResp(
                 advertise_url=self._ctx.advertise_url,
                 buffer_base_ptr=self._ctx.l1_memory_desc.ptr,
                 session_id=f"{self._ctx.advertise_host}:{self._ctx.mooncake_te_port}",
+                registration_id=self._ctx.registration_id,
             )
         else:
             raise ValueError(f"Unexpected handshake message: {type(req)}")
@@ -554,6 +561,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         host, port = _parse_url(listen_url)
         self._listen_host = host
         self._mooncake_te_engine = TransferEngine()
+        self.registration_id = uuid.uuid4().hex
         self._protocol, self._device_id = collect_env_var()
         ret = self._mooncake_te_engine.initialize(
             self._listen_host,
@@ -796,6 +804,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
                         advertise_url=self.advertise_url,
                         session_id=session_id,
                         buffer_base_ptr=self._l1_memory_desc.ptr,
+                        registration_id=self.registration_id,
                     )
                 )
             )
@@ -811,6 +820,7 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
             context=self,
             remote_session_id=remote_session_id,
             remote_buffer_ptr=init_resp.buffer_base_ptr,
+            remote_registration_id=init_resp.registration_id,
         )
 
 

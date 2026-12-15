@@ -33,7 +33,7 @@ the full system context.
 
 ```
 PeerL2AdapterBase             lookup/unlock RPCs, event fds, no-op stores, close
-├── P2PL2Adapter              import the peer region; RDMA load and, when enabled,
+├── P2PL2Adapter              lazily import the peer region; RDMA load and, when enabled,
 │                             RDMA store over the transfer channel
 └── BorrowingPeerL2AdapterBase  keep the owner's lock as a lease; no copy
     └── GdrPeerL2Adapter      see [gdr_peer_l2_adapter.md](gdr_peer_l2_adapter.md)
@@ -96,6 +96,59 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 `group_layout_descs` (one `MemoryLayoutDesc` per object group) is the advisory
 hint added to the L2 lookup interface; the P2P adapter forwards the real
 descriptors verbatim so the peer can size objects.
+
+## Lazy transfer-channel handshake
+
+The storage manager can build a copying adapter before the local transfer
+context exists. Construction takes an ownership reference for the advertised
+peer URL, not a connection. A valid load or a granted write starts the first
+handshake. Adapters for the same URL share one attempt, including its outcome:
+
+```
+idle → connecting → ready (reuse the client)
+           │
+           └─ failure → backoff → next request starts a new attempt
+```
+
+Only the handshake runs on a worker. It neither owns request buffers nor
+submits DMA. Each waiting task retains its original attempt, so even a poll
+after a successful retry still sees the failure of its own attempt. Failed
+connections affect only that peer: loads miss, writes return their granted
+buffers, and retries back off from 1 second to 30 seconds. Status reports
+consecutive failures without waiting for the worker.
+
+When one of two adapters for a URL goes away, the peer may have restarted.
+Retire the shared registration: tasks already using it finish first, and new
+work fails fast while it drains. The next dial removes the stale client before
+connecting. A terminal transport failure also retires the registration.
+NIXL must not free a descriptor while a transfer still owns it. If cancellation
+is refused, removal fails and a later attempt retries instead of reusing or
+freeing the registration.
+
+The lookup or reservation may predate the handshake. The peer attaches its
+registration ID to each valid address. Compare it with the registered client
+before submitting DMA. A mismatch means a peer restarted or an old client is
+cached: fail this task and retire the client. Never send a key-only discard
+for a write reservation from a different registration. NIXL uses the agent
+UUID; Mooncake exchanges a per-context UUID. The field is additive; legacy
+peers send no ID and cannot detect a restart across these two protocols.
+
+The existing periodic load and store pulses advance waiting tasks. Once
+connected, new reads and reserved writes submit immediately. Neither the
+gRPC callback nor either controller waits on a connection. The deadline
+starts at task submission and includes the handshake. A task that expires
+before submission cannot issue a late transfer; its destination has not been
+exposed to DMA and needs no quarantine. A timed-out read already submitted
+to the transport still requires quarantine.
+
+If the local context is not yet initialized, log the setup failure and fail
+the affected tasks without marking the peer unhealthy. The next request can
+connect immediately. A refused DMA submission is terminal, not a new dial.
+If the transport loses a submitted transfer's status, the task fails once:
+quarantine a read destination, or pin the write source and leave the remote
+target to the peer's write TTL. L1 withholds a pinned source from its allocator
+when the resident object is removed, including on the last temporary read.
+For a per-object undrained mask, finish only the drained reservations.
 
 ## Completion signaling
 
@@ -222,14 +275,15 @@ L2 adapter, so a slow or dead peer must not stall stores to other tiers.
 step to the next:
 
 ```
-RESERVING ──► WRITING ──► COMMITTING ──► success
-    │            │             │
-    └────────────┴─────────────┴──────► failure
+RESERVING ──► [CONNECTING] ──► WRITING ──► COMMITTING ──► success
+    │              │              │             │
+    └──────────────┴──────────────┴─────────────┴──────► failure
 ```
 
 | Step done | Noticed by | What happens |
 |---|---|---|
-| Reservation answered | the request's done-callback (`MessagingFuture.add_done_callback`), on the request client's receive thread | the transfer is submitted right there |
+| Reservation answered | the request's done-callback, on the receive or submitting thread | submit immediately on a ready channel, otherwise join the handshake |
+| Handshake finished | `pop_completed_store_tasks` on a store-fd pulse | submit only if connected and still in time; otherwise discard the reservation |
 | Transfer finished | `pop_completed_store_tasks` on a store-fd pulse (`query_status`; the transfer channel has no completion callback) | the commit request is sent |
 | Commit answered | the request's done-callback | it signals the store fd, so the store loop pops the result at once |
 | Deadline passed | `pop_completed_store_tasks` on a pulse | the store fails |
@@ -273,7 +327,7 @@ the keys that were written and committed.
 | Key already resident or being written on the peer | invalid address, task fails | untouched |
 | Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
 | RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
-| Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |
+| Transfer not finished at the deadline | try cancellation; discard only if stopped, otherwise pin sources and fail | unconfirmed targets expire by write TTL |
 | Requester dies mid-store | — | reservation expires by the L1 write TTL; eviction or the next writer of the key takes the buffer |
 | Reservation gone before the commit | `committed=False`, task fails | nothing admitted |
 
@@ -335,12 +389,23 @@ values from the server's P2P flags: `--enable-p2p-write`,
 
 ## close()
 
-`close()` calls `_unregister_peer_region()` first; for `P2PL2Adapter` that
-removes the transfer-channel client. If it succeeds, `close()` marks the
+`close()` calls `_unregister_peer_region()` first. The copying adapter stops
+submissions and returns granted but unsubmitted reservations once. Only the
+last owner of a URL waits for an outstanding handshake and drops the client,
+including a client registered by the peer's inbound connection. This wait
+is confined to teardown, outside controller and callback locks. If it
+succeeds, `close()` marks the
 adapter closed, unregisters the pulsed fds from the periodic notifier, and
 closes the request client and the three event fds. Later calls are no-ops.
-Stores still in flight are dropped; their reservations on the peer expire by
-its L1 write TTL.
+Reservations that were never acknowledged, or writes already in flight when
+the adapter shuts down, rely on the peer's L1 write TTL.
+
+The MP server closes modules before the storage manager. Join the discovery
+worker after requesting stop: it may still be closing a detached adapter
+that is no longer visible to the storage manager's active list. Before deleting
+the process-wide transfer context, `P2PController` must drain not only its
+discovered adapters but also configured copying adapters. Otherwise a
+handshake can still be using the local agent when it is deregistered.
 
 If `_unregister_peer_region()` raises, the adapter stays open with its
 request client and fds, and `close()` can be called again.

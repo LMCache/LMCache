@@ -194,9 +194,9 @@ def test_independent_peer_channel(
     """P2P has its own port and lifetime with either worker transport."""
     keys = [ObjectKey(b"chunk", "model", 0)]
     layouts = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
-    addresses = [TransferChannelAddress(offset=8, size=16)]
+    addresses = [TransferChannelAddress(offset=8, size=16, registration_id="peer-a")]
     write_addresses = [
-        TransferChannelAddress(offset=4096, size=16),
+        TransferChannelAddress(offset=4096, size=16, registration_id="peer-a"),
         TransferChannelAddress(offset=-1, size=0),
     ]
     unlocked = []
