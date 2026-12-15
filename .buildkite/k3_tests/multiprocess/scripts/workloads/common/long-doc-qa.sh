@@ -14,7 +14,6 @@ ENGINE_BASELINE_PORT="${ENGINE_BASELINE_PORT:-9000}"
 MODEL="${MODEL:-Qwen/Qwen3-14B}"
 BUILD_ID="${BUILD_ID:-local_$$}"
 RESULTS_DIR="${RESULTS_DIR:-/tmp/lmcache_ci_results_${BUILD_ID}}"
-LMCACHE_DIR="${LMCACHE_DIR:-$REPO_ROOT}"
 
 DOCUMENT_LENGTH="${DOCUMENT_LENGTH:-10000}"
 NUM_DOCUMENTS="${NUM_DOCUMENTS:-30}"
@@ -32,7 +31,6 @@ MAX_TTFT_SLOWDOWN_PCT="${MAX_TTFT_SLOWDOWN_PCT:--60}"
 MAX_ROUND_TIME_SLOWDOWN_PCT="${MAX_ROUND_TIME_SLOWDOWN_PCT:--15}"
 
 # Resolve paths before each benchmark changes its working directory.
-LMCACHE_DIR="$(cd "$LMCACHE_DIR" && pwd)"
 mkdir -p "$RESULTS_DIR/long_doc_qa"
 LONG_DOC_QA_DIR="$(cd "$RESULTS_DIR/long_doc_qa" && pwd)"
 
@@ -61,7 +59,7 @@ run_long_doc_qa() {
     local phase_dir="$LONG_DOC_QA_DIR/$description"
     mkdir -p "$phase_dir"
     local -a benchmark_command=(
-        python3 "$LMCACHE_DIR/benchmarks/long_doc_qa/long_doc_qa.py"
+        lmcache bench engine long-doc-replay
         --port "$port"
         --model "$MODEL"
         --document-length "$DOCUMENT_LENGTH"

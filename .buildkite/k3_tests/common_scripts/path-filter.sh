@@ -369,6 +369,13 @@ has_heavy_only_path_change() {
         [[ -z "$f" ]] && continue
         [[ "$f" == *.md ]] && continue
         case "$f" in
+            lmcache/cli/commands/bench/engine_bench/*)
+                case "${f##*/}" in
+                    runner.py|request_sender.py|replay_arguments.py|document_replay.py|command.py|stats.py)
+                        return 0
+                        ;;
+                esac
+                ;;
             lmcache/integration/sglang/*|lmcache/v1/common/kv_format/detectors/sglang.py|benchmarks/long_doc_qa/*)
                 return 0
                 ;;

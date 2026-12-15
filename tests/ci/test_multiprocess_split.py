@@ -398,6 +398,7 @@ exit $((r1 == 0 && r2 == 1 ? 0 : 1))
         ("lmcache/integration/sglang/adapter.py", 1),
         ("lmcache/v1/common/kv_format/detectors/sglang.py", 1),
         ("benchmarks/long_doc_qa/long_doc_qa.py", 1),
+        ("lmcache/cli/commands/bench/engine_bench/workloads/document_replay.py", 1),
         # Ordinary production code stays on the smoke tier (heavy bypassed).
         ("lmcache/v1/cache_engine.py", 0),
         ("lmcache/v1/common/kv_format/detectors/vllm.py", 0),

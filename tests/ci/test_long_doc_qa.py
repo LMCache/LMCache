@@ -63,14 +63,23 @@ def _run_workload(
     working_dir = tmp_path / "caller directory"
     working_dir.mkdir()
     stub_repo = working_dir / "stub repo"
-    benchmark = stub_repo / "benchmarks/long_doc_qa/long_doc_qa.py"
+    benchmark = stub_repo / "bin/benchmark.py"
     benchmark.parent.mkdir(parents=True)
     shutil.copyfile(STUB_BENCHMARK, benchmark)
+    cli = benchmark.with_name("lmcache")
+    cli.write_text(
+        '#!/bin/sh\n[ "$1 $2 $3" = "bench engine long-doc-replay" ] || exit 2\n'
+        'shift 3\nexec python3 "$(dirname "$0")/benchmark.py" "$@"\n',
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
     results_dir = working_dir / "test results"
 
     environment = {
         **os.environ,
-        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "PATH": os.pathsep.join(
+            [str(cli.parent), str(Path(sys.executable).parent), os.environ["PATH"]]
+        ),
         "INFERENCE_ENGINE": "vllm",
         "ENGINE_PORT": "8000",
         "ENGINE_BASELINE_PORT": "9000",
