@@ -42,6 +42,7 @@ from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
 from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap
 from lmcache.v1.platform.posix_shm import shm_unlink
+from lmcache.v1.transport.tensor_wire import encode_tensors
 from tests.v1.multiprocess.test_engine_driven_transfer import (
     _default_key,
     _default_register_payload,
@@ -389,6 +390,150 @@ def test_late_shm_prepare_retrieve_is_rejected_and_releases_read_locks(
         assert len(outcome) == 1 and isinstance(outcome[0], ValueError), outcome
         assert len(module._pending_shm_reads) == 0
         assert len(module._pending_transfers) == 0
+
+
+@pytest.mark.parametrize("page1_fails", [False, True])
+def test_paged_inline_retrieve_unregister_during_later_page_does_not_double_release(
+    monkeypatch: pytest.MonkeyPatch,
+    page1_fails: bool,
+) -> None:
+    """Unregistering during page > 0 must not release trailing chunks a second time."""
+    config = _make_storage_manager_config(pool_size=128 * 1024)
+    context = MPCacheServerContext(storage_manager_config=config, chunk_size=8)
+    module = EngineDrivenTransferModule(context)
+    lookup = LookupModule(context)
+    try:
+        module.register_kv_cache_engine_driven_context(
+            _default_register_payload(instance_id=3, chunk_size=8)
+        )
+        store_key = replace(_default_key(24), request_id="req-store-3p")
+        module.prepare_store(store_key, 3)
+        chunk_bytes = encode_tensors([torch.ones(2, 2, 8, 16) for _ in range(3)])
+        assert module.commit_store(store_key, 3, chunk_bytes) is True
+
+        key_a = replace(store_key, request_id="req-a")
+        key_b = replace(store_key, request_id="req-b")
+        lookup.lookup(key_a, 1)
+        assert lookup.wait_prefetch_status("req-a", 5.0) == 24
+        lookup.lookup(key_b, 1)
+        assert lookup.wait_prefetch_status("req-b", 5.0) == 24
+
+        entry = module._engine_driven_contexts[3]
+        obj_keys = module._resolve_single_group_obj_keys(
+            key_a, entry.token_hasher, entry.engine_id
+        )
+        assert len(obj_keys) == 3
+        chunk2 = obj_keys[2]
+
+        storage = context.storage_manager
+        release_counts: list[Any] = []
+        original_finish = storage.finish_read_prefetched
+
+        def _track_finish(keys: Any, *args: Any, **kwargs: Any) -> Any:
+            release_counts.extend(keys)
+            return original_finish(keys, *args, **kwargs)
+
+        monkeypatch.setattr(storage, "finish_read_prefetched", _track_finish)
+
+        # Page 0 succeeds and records unread pages starting at chunk 1.
+        resp0 = module.prepare_retrieve(key_a, 3, chunk_start=0, chunk_count=1)
+        assert resp0.success is True and resp0.data
+
+        # During page 1, unregister happens after strategy reads page 1, popping the
+        # unread entry (chunks 1 and 2) in _release_entry.
+        strategy = module._strategies[3]
+        original_strategy_retrieve = strategy.prepare_retrieve
+
+        def _unregister_after_read(*args: Any, **kwargs: Any) -> Any:
+            resp = original_strategy_retrieve(*args, **kwargs)
+            module.unregister_kv_cache(3)
+            if page1_fails:
+                return replace(resp, success=False, data=b"")
+            return resp
+
+        monkeypatch.setattr(strategy, "prepare_retrieve", _unregister_after_read)
+
+        resp1 = module.prepare_retrieve(key_a, 3, chunk_start=1, chunk_count=1)
+        assert resp1.success is (not page1_fails)
+
+        # Chunks 1 and 2 must each have been released only once, never twice.
+        assert release_counts.count(obj_keys[1]) == 1
+        assert release_counts.count(chunk2) == 1
+        assert len(module._unread_retrieve_pages) == 0
+
+        # The second reader's locks on chunks 1 and 2 must still be intact.
+        module.register_kv_cache_engine_driven_context(
+            _default_register_payload(instance_id=4, chunk_size=8)
+        )
+        resp_b = module.prepare_retrieve(key_b, 4)
+        assert resp_b.success is True and resp_b.data
+        assert release_counts.count(chunk2) == 2
+    finally:
+        for instance_id in list(module._engine_driven_contexts):
+            module.unregister_kv_cache(instance_id)
+        lookup.close()
+        module.close()
+        context.close()
+
+
+def test_paged_inline_retrieve_unregister_during_first_page_releases_unread_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unregistering during page 0 must still release trailing unread chunks once."""
+    config = _make_storage_manager_config(pool_size=128 * 1024)
+    context = MPCacheServerContext(storage_manager_config=config, chunk_size=8)
+    module = EngineDrivenTransferModule(context)
+    lookup = LookupModule(context)
+    try:
+        module.register_kv_cache_engine_driven_context(
+            _default_register_payload(instance_id=3, chunk_size=8)
+        )
+        store_key = replace(_default_key(24), request_id="req-store-p0")
+        module.prepare_store(store_key, 3)
+        chunk_bytes = encode_tensors([torch.ones(2, 2, 8, 16) for _ in range(3)])
+        assert module.commit_store(store_key, 3, chunk_bytes) is True
+
+        key_a = replace(store_key, request_id="req-a0")
+        lookup.lookup(key_a, 1)
+        assert lookup.wait_prefetch_status("req-a0", 5.0) == 24
+
+        entry = module._engine_driven_contexts[3]
+        obj_keys = module._resolve_single_group_obj_keys(
+            key_a, entry.token_hasher, entry.engine_id
+        )
+        assert len(obj_keys) == 3
+
+        storage = context.storage_manager
+        release_counts: list[Any] = []
+        original_finish = storage.finish_read_prefetched
+
+        def _track_finish(keys: Any, *args: Any, **kwargs: Any) -> Any:
+            release_counts.extend(keys)
+            return original_finish(keys, *args, **kwargs)
+
+        monkeypatch.setattr(storage, "finish_read_prefetched", _track_finish)
+
+        strategy = module._strategies[3]
+        original_strategy_retrieve = strategy.prepare_retrieve
+
+        def _unregister_during_page0(*args: Any, **kwargs: Any) -> Any:
+            resp = original_strategy_retrieve(*args, **kwargs)
+            module.unregister_kv_cache(3)
+            return resp
+
+        monkeypatch.setattr(strategy, "prepare_retrieve", _unregister_during_page0)
+
+        resp0 = module.prepare_retrieve(key_a, 3, chunk_start=0, chunk_count=1)
+        assert resp0.success is True and resp0.data
+        assert release_counts.count(obj_keys[1]) == 1
+        assert release_counts.count(obj_keys[2]) == 1
+        assert len(module._unread_retrieve_pages) == 0
+    finally:
+        for instance_id in list(module._engine_driven_contexts):
+            module.unregister_kv_cache(instance_id)
+        lookup.close()
+        module.close()
+        context.close()
 
 
 class _QStoreHarness:
