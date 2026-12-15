@@ -155,13 +155,14 @@ def test_a_failed_wait_keeps_the_event_for_the_life_of_the_backend(
 ) -> None:
     """Before HIP 7.14, releasing a pending imported event blocks the releasing
     thread until the event completes, which is never for a dead producer, so
-    the caller must not release it. A timed-out event is never released."""
+    the caller must not release it. A timed-out event is never released, and
+    the error reports how many are kept."""
     _set_hip_runtime_version(monkeypatch, 70_253_211)
     backend = _backend(_Clock(), timeout_s=2.0)
     event = _Event(pending=10**9)
     event_ref = weakref.ref(event)
 
-    with pytest.raises(LMCacheTimeoutError):
+    with pytest.raises(LMCacheTimeoutError, match=r"\(1 timed-out events kept\)"):
         backend.wait_event(event, "stream")
     del event
     gc.collect()
@@ -171,7 +172,7 @@ def test_a_failed_wait_keeps_the_event_for_the_life_of_the_backend(
     # Not even once it has completed and a later wait has failed.
     kept.pending = 0
     del kept
-    with pytest.raises(LMCacheTimeoutError):
+    with pytest.raises(LMCacheTimeoutError, match=r"\(2 timed-out events kept\)"):
         backend.wait_event(_Event(pending=10**9), "stream")
     gc.collect()
     assert event_ref() is not None

@@ -127,7 +127,8 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
         for its own lifetime: an event pending for that long has a dead
         producer, and releasing a pending imported event on such a runtime
         blocks the releasing thread until the event completes. It is also
-        kept if the runtime version cannot be read.
+        kept if the runtime version cannot be read. ``LMCacheTimeoutError``
+        reports how many timed-out events are kept.
 
         Args:
             event: Backend-native event to wait for.
@@ -150,7 +151,8 @@ class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
                     raise LMCacheTimeoutError(
                         f"Event still pending after {self._timeout_s:.0f} s on "
                         "the host; a stream wait before HIP 7.14 would hold a "
-                        "compute unit, so the wait fails"
+                        "compute unit, so the wait fails "
+                        f"({len(self._timed_out_events)} timed-out events kept)"
                     )
                 self._timed_out_events.remove(event)
                 logger.warning(

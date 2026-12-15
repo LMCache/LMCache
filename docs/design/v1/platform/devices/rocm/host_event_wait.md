@@ -93,7 +93,8 @@ event is kept before the runtime version is read, so it is kept even if that
 read fails, and released only on the 7.14+ fallback. An
 engine step that has not completed after 10 s is taken to have a dead
 producer, so these events are not expected to complete; each costs one small
-object.
+object. The timeout error reports how many are kept, so a growing count is
+visible in the server log.
 
 ## Selection
 
