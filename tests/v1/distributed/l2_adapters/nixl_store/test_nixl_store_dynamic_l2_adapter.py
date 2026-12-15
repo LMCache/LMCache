@@ -1608,3 +1608,47 @@ def test_overlap_stores_other_keys_without_waiting(adapter):
     assert complete[second].is_successful()
     assert complete[second].bytes_transferred() == PAGE_SIZE
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_announces_other_keys_before_owner_finishes(adapter):
+    """A key stored in an earlier round is counted and announced at once."""
+    adpt, buf, _ = adapter
+    shared, other = create_object_key(87), create_object_key(88)
+    started = threading.Event()
+    other_announced = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+
+    class _SignalingListener(_RecordingListener):
+        def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+            super().on_l2_keys_stored(keys, sizes)
+            if other in keys:
+                other_announced.set()
+
+    listener = _SignalingListener()
+    adpt.register_listener(listener)
+
+    async def hold_shared(mem_indices, key):
+        if key == shared and not started.is_set():
+            started.set()
+            await release.wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_shared):
+        first = adpt.submit_store_task([shared], [create_memory_obj(buf, 0)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [shared, other], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        announced_early = other_announced.wait(timeout=5)
+        usage_early = adpt.get_usage().total_bytes_used
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert announced_early, "A stored key must be announced before the owner finishes"
+    assert usage_early == PAGE_SIZE
+    assert complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert listener.stored.count([other]) == 1
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
