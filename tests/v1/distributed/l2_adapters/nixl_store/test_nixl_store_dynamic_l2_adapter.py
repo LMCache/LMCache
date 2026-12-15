@@ -1744,3 +1744,52 @@ def test_overlap_retries_key_whose_owner_failed_during_a_round(adapter):
     assert complete[third].bytes_transferred() == 2 * PAGE_SIZE
     assert attempts == {failed: 2, slow: 1, own: 1}
     assert adpt.get_usage().total_bytes_used == 3 * PAGE_SIZE
+
+
+def test_failed_key_is_released_before_the_rest_of_its_batch(adapter):
+    """A key whose write failed can be retried while its batch still writes."""
+    adpt, buf, _ = adapter
+    failed, slow = create_object_key(94), create_object_key(95)
+    started = {failed: threading.Event(), slow: threading.Event()}
+    release = {failed: asyncio.Event(), slow: asyncio.Event()}
+    retry_started = threading.Event()
+    release_retry = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_writes(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled write failure")
+        else:
+            retry_started.set()
+            await release_retry.wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_writes):
+        first = adpt.submit_store_task(
+            [failed, slow], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        second = adpt.submit_store_task([failed], [create_memory_obj(buf, 2)])
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retry_started.wait(timeout=5)
+        # The first task finishes while the second one is retrying the key.
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = _collect_store_results(adpt, 1)
+        reserved_after_first = adpt._total_bytes
+        adpt._loop.call_soon_threadsafe(release_retry.set)
+        complete.update(_collect_store_results(adpt, 1))
+
+    assert retried_early, "A failed key must be released before its batch ends"
+    assert not complete[first].is_successful()
+    assert reserved_after_first == 2 * PAGE_SIZE
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
