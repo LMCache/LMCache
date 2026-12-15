@@ -182,15 +182,24 @@ impl ObjectKeyBatch {
     #[allow(clippy::too_many_arguments)]
     fn from_packed(
         hashes: &Bound<'_, PyBytes>,
-        width: usize,
-        start: usize,
-        end: usize,
+        width: BigInt,
+        start: BigInt,
+        end: BigInt,
         kv_ranks: Vec<BigInt>,
         model_name: &Bound<'_, PyString>,
         object_group_id: BigInt,
         cache_salt: &Bound<'_, PyString>,
         tags: &Bound<'_, PyMapping>,
     ) -> PyResult<Self> {
+        let to_usize = |value: BigInt| {
+            if value < BigInt::ZERO {
+                return Err(PyValueError::new_err("invalid packed chunk hash range"));
+            }
+            usize::try_from(value).map_err(|_| PyOverflowError::new_err("integer too large for usize"))
+        };
+        let width = to_usize(width)?;
+        let start = to_usize(start)?;
+        let end = to_usize(end)?;
         let bytes = hashes.as_bytes();
         if width == 0 || bytes.len() % width != 0 || start > end || end > bytes.len() / width {
             return Err(PyValueError::new_err("invalid packed chunk hash range"));

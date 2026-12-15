@@ -244,7 +244,16 @@ def test_select_uses_current_view_positions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("width", "start", "end"), [(0, 0, 1), (3, 0, 1), (2, 2, 1), (2, 0, 3)]
+    ("width", "start", "end"),
+    [
+        (-1, 0, 1),
+        (2, -1, 1),
+        (2, 0, -1),
+        (0, 0, 1),
+        (3, 0, 1),
+        (2, 2, 1),
+        (2, 0, 3),
+    ],
 )
 def test_packed_rejects_invalid_ranges(width: int, start: int, end: int) -> None:
     with pytest.raises(ValueError, match="invalid packed chunk hash range"):
