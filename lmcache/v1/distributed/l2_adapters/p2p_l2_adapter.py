@@ -1260,6 +1260,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             return Bitmap(len(task.keys))
         if time.monotonic() > task.deadline:
             self._quarantine_objects(task_id, task.objects, "timed out")
+            self._tc_client.abandon(task.read_task_id)
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
@@ -1448,6 +1449,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if not result.is_finished():
             expired = self._fail_store_if_expired(task, now, "transfer")
             if expired is not None:
+                self._tc_client.abandon(write_task_id)
                 self._req_client.p2p_finish_write(
                     task.reserved_keys, [False] * len(task.reserved_keys)
                 )

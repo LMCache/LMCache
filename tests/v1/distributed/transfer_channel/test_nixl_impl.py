@@ -22,6 +22,7 @@ an existing context's connected clients short of closing it.
 # Standard
 from unittest.mock import MagicMock
 import itertools
+import logging
 import time
 
 # Third Party
@@ -33,6 +34,7 @@ nixl = pytest.importorskip("nixl")
 # First Party
 from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
+from lmcache.v1.distributed.transfer_channel.impl import nixl_impl  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
 )
@@ -138,6 +140,130 @@ def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
         client.query_status(task_id)
     with pytest.raises(KeyError):
         client.cancel(task_id)
+
+
+@pytest.fixture
+def recorded_client(fresh_contexts, monkeypatch):
+    """A client whose agent calls are recorded.
+
+    Returns ``(ctx_a, ctx_b, client, rec)``. ``rec["made"]`` lists the
+    transfer handles in posting order and ``rec["released"]`` every release
+    (``"dlist"`` for a descriptor list). While ``rec["hold"]`` is set, every
+    transfer reports ``PROC``; checking a handle in ``rec["check_fails"]`` or
+    releasing one in ``rec["fail"]`` raises.
+    """
+    ctx_a, _, ctx_b, _ = fresh_contexts
+    agent = ctx_a.agent
+    rec = {"made": [], "released": [], "hold": False, "fail": [], "check_fails": []}
+    make, check = agent.make_prepped_xfer, agent.check_xfer_state
+    release, release_dlist = agent.release_xfer_handle, agent.release_dlist_handle
+
+    def make_prepped_xfer(*args):
+        rec["made"].append(make(*args))
+        return rec["made"][-1]
+
+    def check_xfer_state(handle):
+        if any(handle is h for h in rec["check_fails"]):
+            raise RuntimeError("transfer failed")
+        return "PROC" if rec["hold"] else check(handle)
+
+    def release_xfer_handle(handle):
+        rec["released"].append(handle)
+        if any(handle is h for h in rec["fail"]):
+            raise RuntimeError("release failed")
+        release(handle)
+
+    def release_dlist_handle(handle):
+        rec["released"].append("dlist")
+        release_dlist(handle)
+
+    monkeypatch.setattr(agent, "make_prepped_xfer", make_prepped_xfer)
+    monkeypatch.setattr(agent, "check_xfer_state", check_xfer_state)
+    monkeypatch.setattr(agent, "release_xfer_handle", release_xfer_handle)
+    monkeypatch.setattr(agent, "release_dlist_handle", release_dlist_handle)
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    return ctx_a, ctx_b, client, rec
+
+
+def _submit_until_released(ctx_a, ctx_b, client, rec, handle) -> None:
+    """Submit reads until ``handle`` is released, then one more."""
+    deadline = time.monotonic() + 5.0
+    while not any(h is handle for h in rec["released"]):
+        assert time.monotonic() < deadline, "abandoned transfer never released"
+        _wait_finished(client, _read(ctx_a, ctx_b, client))
+    _wait_finished(client, _read(ctx_a, ctx_b, client))
+
+
+def _read(ctx_a, ctx_b, client) -> int:
+    spans = [(0, 512)]
+    return client.submit_read(
+        ctx_a.get_transfer_channel_address(spans),
+        ctx_b.get_transfer_channel_address(spans),
+    )
+
+
+def test_abandoned_transfer_is_released_once_after_it_ends(recorded_client):
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["hold"] = True
+    client.abandon(task_id)
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+    with pytest.raises(KeyError):
+        client.abandon(task_id)
+
+    # Still running: a later submit leaves it alone.
+    second = _read(ctx_a, ctx_b, client)
+    assert rec["released"] == []
+
+    rec["hold"] = False
+    assert _wait_finished(client, second).is_finished() is True
+    # Released once after it ends; the submits after that leave it alone.
+    _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+
+
+def test_an_abandoned_transfer_that_failed_is_released(recorded_client):
+    """A status check that raises means the transfer failed: it is released
+    once, and the error does not reach the submit."""
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["check_fails"].append(rec["made"][0])
+    client.abandon(task_id)
+    _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+
+
+def test_a_failed_abandoned_release_is_logged_not_raised(recorded_client, caplog):
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["fail"].append(rec["made"][0])
+    client.abandon(task_id)
+    # The module logger does not propagate, so attach caplog's handler.
+    module_logger = logging.getLogger(nixl_impl.__name__)
+    module_logger.addHandler(caplog.handler)
+    try:
+        _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    finally:
+        module_logger.removeHandler(caplog.handler)
+    # Dropped after the failure, not retried.
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+    assert any(
+        "abandoned nixl transfer" in r.getMessage() and r.exc_info
+        for r in caplog.records
+    )
+
+
+def test_close_releases_abandoned_transfers_before_the_remote_handle(
+    recorded_client,
+):
+    """``close`` releases an abandoned transfer even while it still runs,
+    before the remote handle."""
+    ctx_a, ctx_b, client, rec = recorded_client
+    rec["hold"] = True
+    client.abandon(_read(ctx_a, ctx_b, client))
+    ctx_a.remove_transfer_channel_client(ctx_b.advertise_url)
+    assert rec["released"] == [rec["made"][0], "dlist"]
 
 
 def test_read_copies_remote_data_into_local_buffer(shared_contexts):

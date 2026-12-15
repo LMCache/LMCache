@@ -207,6 +207,15 @@ points:
   url or a blocked port therefore raises a clear `TimeoutError` instead of
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
+- **Abandoned transfers.** A caller that gives up on a transfer (the P2P
+  adapter does so when a load or store times out) calls `abandon(task_id)`
+  instead of dropping the task id, which would keep the NIXL handle until the
+  client closes. The client keeps the handle and, before its next transfer
+  is posted, releases the abandoned ones that have ended, logging any error
+  instead of failing that transfer; `close` releases the rest before the
+  remote handle. `abandon` does not stop the transfer or change who owns
+  its buffers: the P2P adapter still quarantines a timed-out load's
+  destination and reports a timed-out store to the peer as failed.
 
 ## Extending: add a new transfer channel implementation
 
