@@ -11,6 +11,7 @@ See ``docs/design/v1/platform/devices/rocm/host_event_wait.md``.
 # Standard
 from typing import Callable
 import ctypes
+import functools
 import os
 import time
 
@@ -48,6 +49,7 @@ def is_rocm_host_event_wait_enabled() -> bool:
     )
 
 
+@functools.cache
 def _hip_runtime_version() -> int:
     """Return the version of the HIP runtime library this process has loaded.
 
