@@ -498,7 +498,7 @@ def test_lmcache_driven_worker_set_unregister_drops_mirrored_state(
     build.liveness_targets.append(mirror)
     for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2")):
         module._cache_contexts[instance_id] = ContextEntry(
-            MagicMock(), "m", 1, chunk_size=256, worker_set_id=set_id
+            MagicMock(), "m", 1, token_hasher=TokenHasher(256), worker_set_id=set_id
         )
     try:
         module.unregister_kv_cache(worker_set_id="p1")
