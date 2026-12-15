@@ -533,28 +533,29 @@ class _FakeMemoryObj:
     reason="Requires a GPU for TurboQuant kernels",
 )
 @pytest.mark.parametrize(
-    "preset",
+    ("preset", "head_dim"),
     [
-        "turboquant_k8v4",
-        "turboquant_4bit_nc",
-        "turboquant_k3v4_nc",
-        "turboquant_3bit_nc",
+        ("turboquant_k8v4", 128),
+        ("turboquant_4bit_nc", 128),
+        ("turboquant_k3v4_nc", 128),
+        ("turboquant_3bit_nc", 128),
+        ("turboquant_k3v4_nc", 8),
     ],
 )
 @pytest.mark.parametrize("num_tokens", [16, 17])
 @pytest.mark.parametrize("buffer_device", ["cpu", "gpu"])
 def test_turboquant_serialized_padding(
-    preset: str, num_tokens: int, buffer_device: str
+    preset: str, head_dim: int, num_tokens: int, buffer_device: str
 ) -> None:
     device = "cpu" if buffer_device == "cpu" else f"{torch_device_type}:0"
     cfg = TurboQuantSerdeConfig(
         preset=preset,
-        head_dim=128,
+        head_dim=head_dim,
         block_size=16,
         skip_first_layers=1,
         skip_last_layers=1,
     )
-    shape = torch.Size([2, 4, num_tokens, 256])
+    shape = torch.Size([2, 4, num_tokens, 2 * head_dim])
     original = torch.linspace(-1, 1, shape.numel(), device=device).reshape(shape)
     original = original.to(torch.float16)
     serializer = TurboQuantSerializer(cfg)
@@ -581,10 +582,12 @@ def test_turboquant_serialized_padding(
     compressed_layers = outputs[0][raw_first.numel() : -raw_last.numel()]
     slots = compressed_layers.reshape(2, -1, 2, cfg.slot_size_aligned)
     assert torch.count_nonzero(slots[:, num_tokens:]) == 0
+    assert torch.count_nonzero(slots[..., cfg.slot_size :]) == 0
 
     legacy = outputs[0].clone()
     legacy_slots = legacy[raw_first.numel() : -raw_last.numel()].reshape_as(slots)
     legacy_slots[:, num_tokens:].fill_(0x55)
+    legacy_slots[..., cfg.slot_size :].fill_(0x55)
     deserializer = TurboQuantDeserializer(cfg)
     recovered = []
     for record in (outputs[0], legacy):
