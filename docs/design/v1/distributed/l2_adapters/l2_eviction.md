@@ -75,7 +75,11 @@ JSON spec passed to `--l2-adapter`:
 |---------------------|---------|---------|-----------------------------------------------------------------|
 | `eviction_policy`   | string  | —       | Policy name: `"LRU"`, `"ARC"`, `"IsolatedLRU"`, or `"noop"`. Required. |
 | `trigger_watermark` | float   | `0.8`   | Usage fraction [0, 1] above which eviction is triggered.        |
-| `eviction_ratio`    | float   | `0.2`   | Fraction of **used** capacity to evict each cycle.              |
+| `eviction_ratio`    | float   | `0.2`   | Fraction [0, 1] of **used** capacity to evict each cycle.       |
+
+A `trigger_watermark` or `eviction_ratio` outside [0, 1] raises `ValueError`
+at startup: a percent such as `80` would keep usage below the watermark, so
+eviction would never run.
 
 If the `"eviction"` key is absent, no `L2AdapterEvictionState` is created for
 that adapter instance and it is excluded from the eviction loop.
