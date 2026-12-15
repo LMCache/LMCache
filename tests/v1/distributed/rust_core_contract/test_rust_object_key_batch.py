@@ -6,12 +6,14 @@
 from collections import UserDict
 from typing import Any
 import ctypes
+import gc
+import weakref
 
 # Third Party
 import pytest
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
@@ -50,15 +52,19 @@ def test_batch_matches_ipc_expansion(worker_id: int | None) -> None:
             ipc_key.cache_salt,
             {"tenant": "a", "chunk_size": "16"},
         )
-        assert len(batch) == len(expected)
-        for actual, key in zip(batch, expected, strict=True):
-            identity = key.identity
-            assert actual.chunk_hash == identity.chunk_hash
-            assert actual.kv_rank == identity.kv_rank
-            assert actual.model_name == identity.model_name
-            assert actual.object_group_id == identity.object_group_id
-            assert actual.cache_salt == identity.cache_salt
-            assert actual.tags == identity.tags
+        _assert_matches_expansion(batch, expected)
+
+
+def _assert_matches_expansion(batch: Any, expected: list[ObjectKey]) -> None:
+    assert len(batch) == len(expected)
+    for actual, key in zip(batch, expected, strict=True):
+        identity = key.identity
+        assert actual.chunk_hash == identity.chunk_hash
+        assert actual.kv_rank == identity.kv_rank
+        assert actual.model_name == identity.model_name
+        assert actual.object_group_id == identity.object_group_id
+        assert actual.cache_salt == identity.cache_salt
+        assert actual.tags == identity.tags
 
 
 def test_native_keys_respect_dict_subclass_items() -> None:
@@ -168,3 +174,124 @@ def test_batch_with_no_hashes_or_ranks_is_empty(
     assert list(batch[::-1]) == []
     with pytest.raises(IndexError):
         batch[0]
+
+
+@pytest.mark.parametrize("worker_id", [None, 1])
+def test_packed_range_matches_ipc_expansion(worker_id: int | None) -> None:
+    hashes = [bytes([n]) * CHUNK_HASH_BYTES for n in range(4)]
+    ipc = IPCCacheServerKey.from_chunk_hashes(
+        "model",
+        2,
+        worker_id,
+        hashes,
+        end=64,
+        cache_salt="tenant",
+        request_configs={"lmcache.tag.region": "west"},
+    )
+    ranks = [
+        ObjectKey.ComputeKVRank(2, worker, 2, worker)
+        for worker in (range(2) if worker_id is None else [worker_id])
+    ]
+    (expected,) = ipc_key_to_object_keys(
+        ipc, ipc.split_chunk_hashes()[1:3], [4], DEFAULT_SHARD_REPLICATION_DESC
+    )
+    batch = native.ObjectKeyBatch.from_packed(
+        ipc.chunk_hashes,
+        CHUNK_HASH_BYTES,
+        1,
+        3,
+        ranks,
+        ipc.model_name,
+        4,
+        ipc.cache_salt,
+        {"region": "west"},
+    )
+    _assert_matches_expansion(batch, expected)
+    assert list(batch.select([len(batch) - 1, 0])) == [batch[-1], batch[0]]
+
+
+def test_packed_views_share_the_list_constructor_contract() -> None:
+    payload = b"".join([b"aa", b"bb", b"cc"])
+    ranks = [-(2**90), 2**90]
+    tags = {"region": "west"}
+    batch = native.ObjectKeyBatch.from_packed(
+        payload, 2, 0, 3, ranks, "model", 1, "tenant", tags
+    )
+    expected = list(
+        native.ObjectKeyBatch([b"aa", b"bb", b"cc"], ranks, "model", 1, "tenant", tags)
+    )
+    view = batch[::-1].select([0, 3, 0, 1])
+    del payload, batch
+    ranks.clear()
+    tags.clear()
+    rows = [expected[5], expected[2], expected[5], expected[4]]
+    assert list(view) == rows
+    assert list(reversed(view)) == rows[::-1]
+    assert view[-1] == rows[-1]
+    assert list(view[::2].select([1, 0])) == [rows[2], rows[0]]
+    assert {key: i for i, key in enumerate(expected)}[view[0]] == 5
+
+
+def test_select_uses_current_view_positions() -> None:
+    batch = native.ObjectKeyBatch([b"", b"x", b"yz"], [1, 0], "model")
+    view = batch.select([4, 1, 1, 0])[::-1]
+    assert list(view.select([2, 0, 3])) == [batch[1], batch[0], batch[4]]
+    assert list(view.select([])) == []
+    with pytest.raises(IndexError):
+        view.select([0, len(view)])
+    with pytest.raises(OverflowError):
+        view.select([-1])
+
+
+@pytest.mark.parametrize(
+    ("width", "start", "end"), [(0, 0, 1), (3, 0, 1), (2, 2, 1), (2, 0, 3)]
+)
+def test_packed_rejects_invalid_ranges(width: int, start: int, end: int) -> None:
+    with pytest.raises(ValueError, match="invalid packed chunk hash range"):
+        native.ObjectKeyBatch.from_packed(
+            b"aabb", width, start, end, [0], "model", 0, "", {}
+        )
+
+
+@pytest.mark.parametrize(
+    ("payload", "start", "end", "ranks"),
+    [(b"", 0, 0, [0]), (b"aabb", 2, 2, [0]), (b"aabb", 0, 2, [])],
+)
+def test_empty_packed_batch(
+    payload: bytes, start: int, end: int, ranks: list[int]
+) -> None:
+    batch = native.ObjectKeyBatch.from_packed(
+        payload, 2, start, end, ranks, "model", 0, "", {}
+    )
+    assert list(reversed(batch.select([]))) == []
+    with pytest.raises(IndexError):
+        batch.select([0])
+
+
+def test_packed_validates_context_even_for_empty_batches() -> None:
+    with pytest.raises(ValueError, match="model_name"):
+        native.ObjectKeyBatch.from_packed(b"", 1, 0, 0, [], "a@b", 0, "", {})
+
+
+def test_packed_copies_bytes_subclasses() -> None:
+    class Marker:
+        pass
+
+    class Payload(bytes):
+        marker: Marker
+
+    payload = Payload(b"aabb")
+    payload.marker = Marker()
+    marker = weakref.ref(payload.marker)
+    batch = native.ObjectKeyBatch.from_packed(payload, 2, 0, 2, [0], "model", 0, "", {})
+    del payload
+    gc.collect()
+    assert marker() is None
+    assert batch[1].chunk_hash == b"bb"
+
+
+def test_packed_rejects_mutable_buffers() -> None:
+    with pytest.raises(TypeError):
+        native.ObjectKeyBatch.from_packed(
+            bytearray(b"ab"), 2, 0, 1, [0], "model", 0, "", {}
+        )

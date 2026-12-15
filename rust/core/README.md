@@ -23,6 +23,30 @@ Rust storage and keep it alive independently of the original batch. Native
 consumers can borrow a key for the batch's lifetime without copying its hash
 or rank. Only consumers that retain a key need to convert it to an owned key.
 
+For a contiguous `bytes` payload, use
+`ObjectKeyBatch.from_packed(hashes, width, start, end, kv_ranks, model_name, object_group_id, cache_salt, tags)`.
+The half-open range `[start, end)` counts chunks before expanding ranks.
+Each chunk occupies `width` bytes, so a fixed-width batch needs no offset
+table. The width must be positive and divide the payload length exactly.
+Use the original constructor for variable-length hashes.
+
+```python
+from lmcache.v1.distributed._rust_core import ObjectKeyBatch
+
+batch = ObjectKeyBatch.from_packed(b"aabbcc", 2, 1, 3, [0, 1], "model", 0, "", {})
+view = batch.select([3, 0, 3])
+assert [(key.chunk_hash, key.kv_rank) for key in view] == [
+    (b"cc", 1), (b"bb", 0), (b"cc", 1)
+]
+```
+
+A nonempty full-range batch retains the original built-in `bytes`. A
+subrange copies only its own bytes. A `bytes` subclass is copied so its
+attributes cannot form a cycle with the batch. Slices and `select(positions)`
+share the resulting storage. Positions are nonnegative indices into the
+current view after rank expansion. Order and duplicates are preserved.
+A small view can therefore keep the source batch's entire buffer alive.
+
 The Rust batch represents identity fields. Callers still own request metadata
 such as `ObjectKey.extra_attributes`. Equality and hashing apply within
 each identity type. An L1 implementation must convert incoming keys to one
