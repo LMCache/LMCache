@@ -210,6 +210,36 @@ def test_native_plan_specs_stamped_and_cached():
     assert keepalive2[0][0, :4].tolist() == [44, 45, 46, 47]
 
 
+def test_plan_spec_rotates_a_packed_record_through_its_bf16_view(monkeypatch):
+    """GLM under ``fp8_ds_mla``: one engine group holds the 656-byte latent
+    record and the 132-byte index row. The latent spec is in bf16 units for the
+    rope and in bytes for the scatter; the index row is only copied."""
+    # Third Party
+    import torch
+
+    eng, gpu_context, rope_state, _ = _build_plan_engine_and_context(head_size=64)
+    buffers = [torch.zeros(1, 2, 4, w, dtype=torch.uint8) for w in (656, 132)]
+    gpu_context.get_temp_kernel_group_buffer.side_effect = lambda s, g: buffers[g]
+    rope_state.group_rot = [(264, 64, 15)]
+    rope_state.group_head_size = [656]
+    monkeypatch.setattr(
+        retrieve_mod,
+        "device_ops",
+        SimpleNamespace(CBGroupSpec=lambda **kw: SimpleNamespace(**kw)),
+    )
+
+    resolved = eng._resolve_cb_plan_invariants(gpu_context, rope_state, 2)
+
+    assert resolved is not None
+    latent, index = resolved[0]
+    assert (latent.hidden_elems, latent.element_size) == (656, 1)
+    assert latent.key_scalar_type == 15
+    assert (latent.rope_num_kv_heads, latent.rope_head_stride) == (1, 328)
+    assert (latent.rope_base_offset, latent.rot_dim) == (528, 64)
+    assert latent.cos_sin_cache != 0
+    assert index.cos_sin_cache == 0
+
+
 @native_retrieve_plan_required
 def test_flat_plan_tables_encode_every_work_item():
     """The flat tables encode one staging row per chunk (dest = its wave

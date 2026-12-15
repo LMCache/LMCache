@@ -25,6 +25,11 @@ _FP8_FLAVOR_TO_AT_SCALAR = {
     "fp8_e5m2": 23,  # at::ScalarType::Float8_e5m2
 }
 
+# at::ScalarType -> item size of the float view a uint8 row can be rotated through.
+_VIEW_SCALAR_ITEMSIZE = {
+    scalar: dtype.itemsize for dtype, scalar in _TORCH_TO_AT_SCALAR.items()
+}
+
 
 @dataclass
 class _CBRopeState:
@@ -42,7 +47,9 @@ class _CBRopeState:
     # Per-group rotation window ``(offset_elems, width_elems)``; ``None``
     # skips re-RoPE for the group, empty list = legacy inferred geometry.
     # Required for MLA: inference would rotate the latent's content dims.
-    group_rot: "list[tuple[int, int] | None]" = field(default_factory=list)
+    # A third element (at::ScalarType) marks a packed uint8 record whose rope
+    # dims are stored as that float type; offset/width then count its elements.
+    group_rot: "list[tuple[int, ...] | None]" = field(default_factory=list)
     group_head_size: list[int] = field(default_factory=list)
     # fp8 flavor of the paged KV ("fp8_e4m3"/"fp8_e5m2"); "" = unquantized.
     kv_quant: str = ""
@@ -77,14 +84,15 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. The exception is a per-tensor fp8 MLA latent (uint8 under a
-        declared fp8 ``kv_quant``): its ``hidden_dim``-wide row is the one the
-        window ends, which an index row is not. Legacy registrations (empty
-        ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
+        rows. The exceptions are uint8 MLA latents whose ``hidden_dim``-byte
+        row is the one the window ends, which an index row is not: a per-tensor
+        fp8 latent (declared fp8 ``kv_quant``), and a packed record whose window
+        declares a float view. Legacy registrations (empty ``group_rot``) get
+        ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
-            ``(offset_elems, width_elems)``, or ``None`` when the group's
-            re-RoPE is skipped.
+            ``(offset_elems, width_elems)``, in view elements for a packed
+            record, or ``None`` when the group's re-RoPE is skipped.
 
         Raises:
             RuntimeError: If ``engine_group_idx`` is outside a non-empty map.
@@ -98,22 +106,31 @@ class _CBRopeState:
         if not self.group_rot:
             return (0, self.head_size)
         if dtype is not None and not dtype.is_floating_point:
-            rot = None
-            if (
-                dtype == torch.uint8
-                and self.kv_quant in _FP8_FLAVOR_TO_AT_SCALAR
-                and engine_group_idx < len(self.group_rot)
-            ):
-                rot = self.group_rot[engine_group_idx]
-            if rot is None or rot[0] <= 0 or rot[0] + rot[1] != hidden_dim:
+            if dtype != torch.uint8 or engine_group_idx >= len(self.group_rot):
                 return None
-            return rot
+            rot = self.group_rot[engine_group_idx]
+            view_scalar = self.view_scalar_for_group(engine_group_idx)
+            if view_scalar is None and self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR:
+                return None
+            itemsize = _VIEW_SCALAR_ITEMSIZE[view_scalar] if view_scalar else 1
+            if rot is None or rot[0] <= 0 or (rot[0] + rot[1]) * itemsize != hidden_dim:
+                return None
+            return (rot[0], rot[1])
         if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
                 f"geometry (map covers {len(self.group_rot)} groups)."
             )
-        return self.group_rot[engine_group_idx]
+        rot = self.group_rot[engine_group_idx]
+        return None if rot is None else (rot[0], rot[1])
+
+    def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":
+        """The float view (``at::ScalarType``) a group's uint8 row is rotated
+        through, or ``None`` when its window declares none."""
+        if not 0 <= engine_group_idx < len(self.group_rot):
+            return None
+        rot = self.group_rot[engine_group_idx]
+        return rot[2] if rot is not None and len(rot) == 3 else None
 
     def cache_for_group(self, engine_group_idx: int) -> "torch.Tensor | None":
         """The cos/sin cache for one engine group.
