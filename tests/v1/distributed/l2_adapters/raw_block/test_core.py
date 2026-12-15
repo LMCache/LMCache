@@ -754,6 +754,7 @@ def test_raw_block_core_io_uring_put_many_single_submit(tmp_path: Path) -> None:
         specs = [encode_object_key(make_object_key(i)) for i in range(10)]
         objects = [make_memory_obj(bytes([i + 1]) * 1024) for i in range(10)]
 
+        waits_before = fake.wait_iouring_count
         put_result = core.put_many(specs, objects)
 
         assert put_result.results == [True] * 10
@@ -764,7 +765,7 @@ def test_raw_block_core_io_uring_put_many_single_submit(tmp_path: Path) -> None:
         assert len(call.offsets) == 20
         assert len(call.buffer_byte_lens) == 20
         assert len(call.total_lens) == 20
-        assert fake.wait_iouring_count == 1
+        assert fake.wait_iouring_count - waits_before == 1
     finally:
         core.close()
 
@@ -782,12 +783,13 @@ def test_raw_block_core_io_uring_put_many_chunks_large_batches(
         payloads = [bytes([i + 1]) * 1024 for i in range(len(keys))]
         objects = [make_memory_obj(payload) for payload in payloads]
 
+        waits_before = fake.wait_iouring_count
         put_result = core.put_many(keys, objects)
 
         assert put_result.results == [True] * len(keys)
         assert put_result.stored_keys == [spec.encoded for spec in specs]
         assert [len(call.offsets) for call in fake.batched_write_calls] == [128, 12]
-        assert fake.wait_iouring_count == 2
+        assert fake.wait_iouring_count - waits_before == 2
 
         loaded = make_empty_memory_obj(len(payloads[0]))
         assert core.load_many_into([specs[0].encoded], [loaded]) == [True]
@@ -1318,6 +1320,7 @@ def test_raw_block_core_io_uring_put_many_completion_failure_rolls_back(
         specs = [encode_object_key(make_object_key(i)) for i in range(74, 78)]
         objects = [make_memory_obj(bytes([i]) * 1024) for i in range(4)]
 
+        waits_before = fake.wait_iouring_count
         result = core.put_many(specs, objects)
 
         assert result.results == [False] * 4
@@ -1325,7 +1328,7 @@ def test_raw_block_core_io_uring_put_many_completion_failure_rolls_back(
         # One submission, awaited once, with every header/payload entry written.
         assert len(fake.batched_write_calls) == 1
         assert len(fake.batched_write_calls[0].offsets) == 8
-        assert fake.wait_iouring_count == 1
+        assert fake.wait_iouring_count - waits_before == 1
         assert len(fake.store) == 8
 
         status = core.report_status()
@@ -1412,6 +1415,110 @@ def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
         assert memory_obj_bytes(loaded) == payload
     finally:
         recovered.close()
+
+
+def test_raw_block_core_adopts_checkpoint_seq_when_skipping_load(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "raw-block"
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    k1 = encode_object_key(make_object_key(801))
+    k2 = encode_object_key(make_object_key(802))
+    k3 = encode_object_key(make_object_key(803))
+
+    # Run 1 writes seq 1 (copy 0) and seq 2 (copy 1).
+    run1 = _make_core_with_fake(path, fake, "posix", load_checkpoint_on_init=True)
+    try:
+        assert run1.put_many([k1], [make_memory_obj(b"old-1")]).results == [True]
+        run1.checkpoint_now()
+        assert run1.put_many([k2], [make_memory_obj(b"old-2")]).results == [True]
+        run1.checkpoint_now()
+        assert run1.report_status()["metadata_seq"] == 2
+    finally:
+        run1.close()
+
+    # Run 2 skips loading the checkpoint, stores a new key, and writes one
+    # checkpoint on close. It must outrank copy 1 (seq 2).
+    run2 = _make_core_with_fake(path, fake, "posix", load_checkpoint_on_init=False)
+    try:
+        assert run2.report_status()["metadata_seq"] == 2
+        assert run2.contains_key(k2.encoded) is False
+        assert run2.put_many([k3], [make_memory_obj(b"new")]).results == [True]
+    finally:
+        run2.close()
+
+    # Run 3 must recover run 2's checkpoint, not run 1's older copy 1.
+    run3 = _make_core_with_fake(path, fake, "posix", load_checkpoint_on_init=True)
+    try:
+        assert run3.report_status()["metadata_seq"] == 3
+        assert run3.contains_key(k1.encoded) is False
+        assert run3.contains_key(k2.encoded) is False
+        assert run3.contains_key(k3.encoded) is True
+        loaded = make_empty_memory_obj(3)
+        assert run3.load_many_into([k3.encoded], [loaded]) == [True]
+        assert memory_obj_bytes(loaded) == b"new"
+    finally:
+        run3.close()
+
+
+@pytest.mark.parametrize(
+    ("second_path_name", "overrides"),
+    [
+        ("raw-block", {"slot_bytes": RAW_BLOCK_CI_SLOT_BYTES * 2}),
+        ("raw-block-renamed", {}),
+    ],
+    ids=["layout-change", "device-rename"],
+)
+def test_raw_block_core_adopts_checkpoint_seq_after_rejected_checkpoint(
+    tmp_path: Path,
+    second_path_name: str,
+    overrides: dict[str, Any],
+) -> None:
+    initial_path = tmp_path / "raw-block"
+    next_path = tmp_path / second_path_name
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    k1 = encode_object_key(make_object_key(811))
+    k2 = encode_object_key(make_object_key(812))
+    k3 = encode_object_key(make_object_key(813))
+
+    # Run 1 writes seq 1 (copy 0) and seq 2 (copy 1).
+    run1 = _make_core_with_fake(
+        initial_path, fake, "posix", load_checkpoint_on_init=True
+    )
+    try:
+        assert run1.put_many([k1], [make_memory_obj(b"old-1")]).results == [True]
+        run1.checkpoint_now()
+        assert run1.put_many([k2], [make_memory_obj(b"old-2")]).results == [True]
+        run1.checkpoint_now()
+        assert run1.report_status()["metadata_seq"] == 2
+    finally:
+        run1.close()
+
+    # Run 2 rejects run 1's checkpoint (layout or device_path mismatch), stores a
+    # new key, and writes a single checkpoint on close.
+    run2 = _make_core_with_fake(
+        next_path, fake, "posix", load_checkpoint_on_init=True, **overrides
+    )
+    try:
+        assert run2.report_status()["metadata_seq"] == 2
+        assert run2.contains_key(k2.encoded) is False
+        assert run2.put_many([k3], [make_memory_obj(b"fresh")]).results == [True]
+    finally:
+        run2.close()
+
+    # Run 3 with the same updated config must recover run 2's checkpoint.
+    run3 = _make_core_with_fake(
+        next_path, fake, "posix", load_checkpoint_on_init=True, **overrides
+    )
+    try:
+        assert run3.report_status()["metadata_seq"] == 3
+        assert run3.contains_key(k2.encoded) is False
+        assert run3.contains_key(k3.encoded) is True
+        loaded = make_empty_memory_obj(5)
+        assert run3.load_many_into([k3.encoded], [loaded]) == [True]
+        assert memory_obj_bytes(loaded) == b"fresh"
+    finally:
+        run3.close()
 
 
 @requires_rust_raw_block_io
