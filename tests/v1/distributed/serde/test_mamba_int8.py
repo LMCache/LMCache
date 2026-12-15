@@ -29,7 +29,12 @@ from lmcache.v1.distributed.serde.turboquant import (
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObj,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
 
 _RECURRENT_KEY = ObjectKey(
     chunk_hash=b"\x02" * 32, model_name="qwen36", kv_rank=0, object_group_id=1
@@ -174,6 +179,47 @@ def test_mamba_int8_non_matching_layout_falls_back_to_verbatim() -> None:
     )
     deserialize_recurrent_state(cast(MemoryObj, tmp), cast(MemoryObj, dst))
     assert torch.equal(dst.raw_data, raw)
+
+
+def test_truncated_int8_ssm_frame_in_padded_buffer_is_rejected() -> None:
+    """An INT8 SSM entry whose logical size ends before its row scales is
+    rejected even though its allocation continues with stale bytes that
+    would complete the payload: only the logical bytes are read, and the
+    destination is left untouched."""
+    shapes = [torch.Size([1, 4, 1, 64]), torch.Size([1, 4, 1, 512])]
+    dtypes = [torch.bfloat16, torch.float32]
+    layout = MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+    _, _, raw = _conv_ssm(shapes)
+    frame_nbytes = recurrent_state_frame_nbytes(layout, mamba_int8=True)
+    allocation = torch.zeros(frame_nbytes, dtype=torch.uint8)
+    serialize_recurrent_state(
+        cast(MemoryObj, _RecurrentObj(raw.clone(), shapes, dtypes)),
+        cast(MemoryObj, _ByteBufObj(allocation)),
+        mamba_int8=True,
+    )
+    # The entry loses its last row scale; the rest of the allocation holds
+    # stale, non-zero bytes from an earlier use.
+    logical_nbytes = frame_nbytes - 4
+    allocation[logical_nbytes:] = 0xCD
+    src = TensorMemoryObj(
+        allocation,
+        MemoryObjMetadata(
+            shape=torch.Size([logical_nbytes]),
+            dtype=torch.uint8,
+            address=0,
+            phy_size=frame_nbytes,
+            ref_count=1,
+            fmt=MemoryFormat.BINARY_BUFFER,
+        ),
+        parent_allocator=None,
+    )
+    assert src.get_size() == logical_nbytes
+    sentinel = torch.full((raw.numel(),), 0xAB, dtype=torch.uint8)
+    dst = _RecurrentObj(sentinel.clone(), shapes, dtypes)
+
+    with pytest.raises(ValueError, match="too small"):
+        deserialize_recurrent_state(src, cast(MemoryObj, dst))
+    assert torch.equal(dst.raw_data, sentinel)
 
 
 @pytest.mark.parametrize(("writer_int8", "reader_int8"), [(True, False), (False, True)])
