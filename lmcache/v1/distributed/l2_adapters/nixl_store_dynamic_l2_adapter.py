@@ -25,6 +25,7 @@ Secondary lookup (always on):
 from __future__ import annotations
 
 # Standard
+from dataclasses import dataclass, field
 from typing import Optional
 import asyncio
 import threading
@@ -91,6 +92,18 @@ def _create_dynamic_nixl_storage_agent(
 # ---------------------------------------------------------------
 # Dynamic L2 adapter
 # ---------------------------------------------------------------
+
+
+@dataclass
+class _StoreRound:
+    """Outcome of one store round over a task's pending keys."""
+
+    stored_keys: list[ObjectKey] = field(default_factory=list)
+    stored_sizes: list[int] = field(default_factory=list)
+    # Keys another task was still storing; the caller retries them after
+    # that task finishes.
+    overlapping: list[tuple[ObjectKey, MemoryObj]] = field(default_factory=list)
+    success: bool = True
 
 
 class DynamicNixlStoreL2Adapter(L2AdapterInterface):
@@ -415,45 +428,86 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     ) -> None:
         """Store each key-object pair to its own file via concurrent DMA writes.
 
-        All eligible keys in the batch are reserved under the lock first, then
-        their ``dynamic_store_file`` coroutines are launched concurrently via
-        ``asyncio.gather`` so the underlying io_uring ring can pipeline multiple
-        SQE submissions in a single pass -- the same pattern used by the load
-        path (``_execute_load_in_loop``).
-
-        Per-key failure isolation: ``return_exceptions=True`` means one file's
-        failure does not abort the rest of the batch; each key is committed or
-        un-reserved independently based on its own coroutine result.
-
-        Before reserving, the task waits for any other task that is still
-        storing one of its keys, then re-checks. Keys that are now stored are
-        skipped and the rest are stored by this task, so it never reports
-        success for a key that was not stored.
+        The task stores in rounds. Each round stores every pending key that
+        no other task is storing (see ``_store_round``). Keys another task is
+        still storing are not waited for up front: the task stores the other
+        keys first, then waits for those owners and runs another round. A key
+        the owner stored is skipped; a key whose store failed is stored by
+        this task. So the task never reports success for a key that was not
+        stored, and keys that do not overlap are not delayed.
         """
         success = True
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
+        pending = list(zip(keys, objects, strict=False))
+        try:
+            while pending:
+                result = await self._store_round(pending)
+                stored_keys.extend(result.stored_keys)
+                stored_sizes.extend(result.stored_sizes)
+                if not result.success:
+                    success = False
+                    break
+                pending = result.overlapping
+                if pending:
+                    await self._wait_for_inflight_stores([key for key, _ in pending])
+        except Exception:
+            logger.exception("Dynamic NIXL store task %d failed", task_id)
+            success = False
+
+        if stored_keys:
+            self._notify_keys_stored(stored_keys, stored_sizes)
+
+        bytes_transferred = sum(stored_sizes)
+        with self._lock:
+            self._completed_store_tasks[task_id] = L2StoreResult(
+                success, bytes_transferred
+            )
+        self._signal_store_event()
+
+    async def _store_round(
+        self, pending: list[tuple[ObjectKey, MemoryObj]]
+    ) -> _StoreRound:
+        """Store every pending key that no other task is storing.
+
+        All eligible keys are reserved under the lock first, then their
+        ``dynamic_store_file`` coroutines are launched concurrently via
+        ``asyncio.gather`` so the underlying io_uring ring can pipeline
+        multiple SQE submissions in a single pass -- the same pattern used by
+        the load path (``_execute_load_in_loop``).
+
+        Per-key failure isolation: ``return_exceptions=True`` means one
+        file's failure does not abort the rest of the round; each key is
+        committed or un-reserved independently based on its own coroutine
+        result.
+
+        Keys already stored are skipped. Keys another task is still storing
+        are returned in ``overlapping``.
+        """
+        result = _StoreRound()
         reserved_keys: list[tuple[ObjectKey, int]] = []
         try:
-            await self._wait_for_inflight_stores(keys)
             # ── Phase 1: reserve capacity and build the coroutine list ────────
             # Each entry in ``prepared`` carries everything needed to either
             # commit or roll back after the gather completes.
             coros = []
             prepared: list[tuple[ObjectKey, int, MemoryObj]] = []
 
-            for key, obj in zip(keys, objects, strict=False):
+            for key, obj in pending:
                 mem_size = obj.meta.phy_size
 
                 with self._lock:
-                    if key in self._memory_objects or key in self._inflight_stores:
+                    if key in self._memory_objects:
+                        continue
+                    if key in self._inflight_stores:
+                        result.overlapping.append((key, obj))
                         continue
                     if self._total_bytes + mem_size > self._max_capacity_bytes:
                         logger.warning(
                             "Storage capacity exceeded, skipping store for key %s",
                             key,
                         )
-                        success = False
+                        result.success = False
                         break
                     self._inflight_stores[key] = (
                         asyncio.get_running_loop().create_future()
@@ -470,19 +524,21 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             # ── Phase 2: run all DMA writes concurrently ──────────────────────
             if coros:
                 # return_exceptions=True: one file's failure does not abort the
-                # rest of the batch -- commit each key independently below.
+                # rest of the round -- commit each key independently below.
                 results = await asyncio.gather(*coros, return_exceptions=True)
 
-                for (key, mem_size, obj), result in zip(prepared, results, strict=True):
-                    if isinstance(result, BaseException):
+                for (key, mem_size, obj), outcome in zip(
+                    prepared, results, strict=True
+                ):
+                    if isinstance(outcome, BaseException):
                         logger.error(
-                            "Dynamic NIXL store failed for key %s: %r", key, result
+                            "Dynamic NIXL store failed for key %s: %r", key, outcome
                         )
                         # Un-reserve so capacity accounting stays correct.
                         with self._lock:
                             self._release_inflight_store_locked(key)
                             self._total_bytes -= mem_size
-                        success = False
+                        result.success = False
                     else:
                         store_obj = NixlStoreObj(
                             page_indices=[],  # not used in dynamic mode
@@ -497,14 +553,13 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                             self._release_inflight_store_locked(key)
                             self._memory_objects[key] = store_obj
                             store_obj.decrease_pin_count()
-                        stored_keys.append(key)
-                        stored_sizes.append(mem_size)
-
+                        result.stored_keys.append(key)
+                        result.stored_sizes.append(mem_size)
         except Exception:
-            logger.exception("Dynamic NIXL store task %d failed", task_id)
-            success = False
+            logger.exception("Dynamic NIXL store round failed")
+            result.success = False
         finally:
-            if not success:
+            if not result.success:
                 # Un-reserve any reserved keys that were not successfully
                 # stored and committed
                 with self._lock:
@@ -512,16 +567,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                         if key in self._inflight_stores:
                             self._release_inflight_store_locked(key)
                             self._total_bytes -= mem_size
-
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-
-        bytes_transferred = sum(stored_sizes)
-        with self._lock:
-            self._completed_store_tasks[task_id] = L2StoreResult(
-                success, bytes_transferred
-            )
-        self._signal_store_event()
+        return result
 
     def _execute_lookup_in_the_loop(
         self, keys: list[ObjectKey], task_id: L2TaskId
