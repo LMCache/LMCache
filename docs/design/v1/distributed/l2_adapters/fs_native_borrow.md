@@ -29,5 +29,10 @@ release:  L1 frees the view -> lease ends -> L2 unlock
   stores. List a copy adapter on the same path after it; prefetch plans L2
   lowest index first, so loads take the borrower.
 
-Limits: reads block the retrieve thread; the key address map only grows;
-kernels read host memory directly, which suits unified-memory GPUs.
+Unified memory only, for now: the kernels read host staging directly, so
+registering a device whose `DeviceSpec.has_unified_memory` is False fails with
+a `ValueError`. Use `load_mode: "copy"` or a GDS L1 there. A discrete GPU needs
+a route that ends in GPU staging, neither of which exists yet: a GDS read of
+the file, or a host-to-GPU staging copy.
+
+Limits: reads block the retrieve thread; the key address map only grows.

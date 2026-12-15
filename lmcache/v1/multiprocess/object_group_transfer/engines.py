@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Sequence, cast
+from typing import Callable, Hashable, Iterable, Sequence, cast
 import enum
 
 # Third Party
@@ -38,6 +38,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
     NvmeDmaEngine,
 )
+from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -146,6 +147,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     get_l1_memory_tags: Callable[[int], MemoryTags],
+    l1_memory_tags: Iterable[MemoryTags] = (),
 ) -> None:
     """Build and attach one context per engine.
 
@@ -156,11 +158,24 @@ def build_dma_contexts(
         cache_context: A cache context without DMA contexts.
         get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
             storage manager; select_engine asks it.
+        l1_memory_tags: Tags of every L1 the server has.
 
     Raises:
+        ValueError: If an L1 borrows files and the device has no unified
+            memory. Borrowed files only have a host staging route so far; a
+            GDS route into GPU staging would lift this.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
+    if MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW) in l1_memory_tags:
+        device = cache_context.device
+        spec = get_device_spec(device.type)
+        if spec is None or not spec.has_unified_memory(device):
+            raise ValueError(
+                "A 'storage' SHADOW L1 (fs_native load_mode 'borrow') reads into "
+                f"host staging, which needs unified memory; {device} has none. "
+                "Use load_mode 'copy' with a DRAM L1, or a GDS L1"
+            )
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
     }

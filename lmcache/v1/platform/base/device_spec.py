@@ -172,6 +172,11 @@ class DeviceSpec:
             return MPTransferMode.LMCACHE_DRIVEN
         return MPTransferMode.ENGINE_DRIVEN
 
+    def has_unified_memory(self, device: object) -> bool:
+        """Return whether ``device`` computes on host memory directly, with no
+        bus in between. False unless a platform says otherwise."""
+        return False
+
     def current_stream(self, device: object) -> object:
         """Return the current stream for ``device`` on the active platform."""
         return self._get_torch_module().current_stream(device)

@@ -18,7 +18,9 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     dispatch,
+    engines,
     gpu_dma,
     transfer_kv_per_object_group,
 )
@@ -105,6 +107,32 @@ def test_engine_follows_the_memory_tags_of_the_objects_l1(l1_manager_id, expecte
 def test_an_l1_with_unmapped_tags_selects_no_engine():
     with pytest.raises(KeyError):
         select_engine(_cache_context(), _owned_by(6))
+
+
+@pytest.mark.parametrize(
+    "segment, residency, unified, accepted",
+    [
+        (MemorySegment.STORAGE, MemoryResidency.SHADOW, True, True),
+        (MemorySegment.STORAGE, MemoryResidency.SHADOW, False, False),
+        (MemorySegment.GDS, MemoryResidency.LOCAL, False, True),
+    ],
+)
+def test_only_borrowed_files_need_unified_memory(
+    monkeypatch, segment, residency, unified, accepted
+):
+    """A discrete GPU is refused at registration, not at the first L2 hit."""
+    spec = MagicMock()
+    spec.has_unified_memory.return_value = unified
+    monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
+    context = MagicMock()
+    tags = [MemoryTags(segment, residency)]
+    if accepted:
+        build_dma_contexts(context, _TAGS_BY_L1.__getitem__, tags)
+        context.attach_dma_contexts.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="unified memory"):
+            build_dma_contexts(context, _TAGS_BY_L1.__getitem__, tags)
+        context.attach_dma_contexts.assert_not_called()
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):

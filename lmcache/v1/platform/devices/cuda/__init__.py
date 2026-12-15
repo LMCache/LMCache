@@ -110,6 +110,11 @@ class CudaDeviceSpec(DeviceSpec):
     def torch_module_name(self) -> str:
         return "cuda"
 
+    def has_unified_memory(self, device: object) -> bool:
+        """Return whether the GPU is integrated, e.g. GB10."""
+        properties = self._get_torch_module().get_device_properties(device)
+        return bool(properties.is_integrated)
+
     def get_stream_handle(self, stream: object) -> int:
         """Return CUDA's native handle for ``stream``."""
         stream_handle = getattr(stream, "cuda_stream", None)

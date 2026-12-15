@@ -56,6 +56,10 @@ class CpuDeviceSpec(DeviceSpec):
     def torch_module_name(self) -> str:
         return "cpu"
 
+    def has_unified_memory(self, device: object) -> bool:
+        """Return True: the device memory is the host memory."""
+        return True
+
     @property
     def event_ipc_backend(self) -> "EventIPCBackend":
         """Return the stub-backed CPU event IPC backend."""

@@ -532,7 +532,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+                cache_context,
+                self._ctx.storage_manager.get_l1_memory_tags,
+                [m.get_memory_tags() for m in self._ctx.storage_manager.l1_managers()],
             )
             rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
