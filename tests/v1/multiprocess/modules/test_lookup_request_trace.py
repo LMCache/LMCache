@@ -20,15 +20,13 @@ def test_lookup_event_carries_key_token_ids():
     ctx.event_bus.has_subscribers.side_effect = (
         lambda event_type: event_type is EventType.MP_LOOKUP
     )
-    ctx.layout_desc_registry.find.return_value = MagicMock(dtypes=[], shapes=[])
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1], world_size=1
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {}
-    token_hasher = MagicMock()
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.layout_desc = MagicMock(dtypes=[], shapes=[])
+    registration.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=1)
+    registration.group_layout_descs = {}
+    token_hasher = MagicMock(chunk_size=256)
     token_hasher.compute_packed_chunk_hashes.return_value = [b"h"]
-    ctx.layout_desc_registry.get_chunk_size.return_value = 256
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
     key = IPCCacheServerKey.from_token_ids(
         model_name="m",
         world_size=1,

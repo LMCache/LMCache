@@ -11,6 +11,7 @@ import "common.proto";
 message LookupRequest {
   IpcCacheServerKey key = 1;
   int64 tp_size = 2;
+  optional string engine_id = 3;
 }
 
 message LookupResponse {}

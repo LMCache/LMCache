@@ -28,8 +28,10 @@ from lmcache.v1.gpu_connector.gds_context import (
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
+    StagingBuffer,
     StepTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     UnconfirmedDMAError,
@@ -50,7 +52,7 @@ STAGING_ALIGNMENT = 64 * 1024
 _abandoned_slots: list[SlotStaging] = []
 
 
-class NvmeDmaEngine:
+class NvmeDmaEngine(DMAEngine):
     """Stages slab-backed objects with GDS reads and writes."""
 
     def stage(
@@ -79,7 +81,7 @@ class NvmeDmaEngine:
             )
 
 
-class _OneSlot:
+class _OneSlot(StagingBuffer):
     """One slot of a SlotStaging, as the staging of a one-chunk step."""
 
     def __init__(self, staging: SlotStaging, slot: int) -> None:

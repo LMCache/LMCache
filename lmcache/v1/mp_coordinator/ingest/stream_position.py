@@ -24,10 +24,13 @@ from typing import cast
 import threading
 
 # First Party
-from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    DurableComponent,
+    PersistenceType,
+)
 
 
-class StreamPosition:
+class StreamPosition(DurableComponent):
     """The last offset applied per ``(topic, partition)``.
 
     Recorded only after the gate has admitted the record it names, so a
