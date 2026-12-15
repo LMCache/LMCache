@@ -3,6 +3,7 @@
 """Tests for the eviction controllers' background thread lifecycle."""
 
 # Standard
+import threading
 import time
 
 # Third Party
@@ -20,6 +21,16 @@ from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L1EvictionController,
     L2EvictionController,
 )
+
+
+class _WaitObservedEvent(threading.Event):
+    def __init__(self):
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait(self, timeout=None):
+        self.waiting.set()
+        return super().wait(timeout)
 
 
 @pytest.fixture
@@ -49,7 +60,9 @@ def test_stop_does_not_wait_for_the_next_poll(tier, l1_manager):
         )
     else:
         controller = L2EvictionController([], quota_manager=None)
+    controller._stop_flag = _WaitObservedEvent()
     controller.start()
+    assert controller._stop_flag.waiting.wait(5)
 
     started = time.monotonic()
     controller.stop()
