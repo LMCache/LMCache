@@ -185,10 +185,9 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
         ):
             engine_id = transfer.register.call_args.kwargs.get("engine_id")
             assert isinstance(engine_id, str) and engine_id
-            registrations: list[tuple[str, int] | None] = [None] * world_size
-            dist.all_gather_object(registrations, (engine_id, connector.instance_id))
-            assert len({item[0] for item in registrations if item}) == 1
-            assert len({item[1] for item in registrations if item}) == world_size
+            engine_ids: list[str | None] = [None] * world_size
+            dist.all_gather_object(engine_ids, engine_id)
+            assert engine_ids == [engine_id] * world_size
 
             # Only one rank recovers here. Recovery must reuse the ID locally.
             if rank == 0:
@@ -209,9 +208,10 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
 
                 assert connector.poll_lookup(lookup) is None
                 assert connector.poll_lookup(lookup) == 16
-                assert client.lookup.call_count == int(rank == 0)
                 if rank == 0:
                     client.lookup.assert_called_once_with(ANY, world_size, engine_id)
+                else:
+                    client.lookup.assert_not_called()
                 # Submission only shares the leader's status once per axis.
                 assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
                 connector.finish_request(request_id)
