@@ -218,12 +218,22 @@ decode run asynchronously after submission, and the last worker of a model
 can unregister in between: a live lookup would then return `None`, and FP8
 would decode a recurrent frame header as FP8 values and report a hit. So:
 
-1. `submit_store_task` / `submit_load_task` resolve each object group's
-   kind once and pin it (reference counted per group) until the task
-   finishes; the codecs resolve through the pins.
-2. A group with no registered kind at submission fails the store or
+1. Codecs opt in with `requires_object_group_kind = True` (the
+   `RecurrentStateAware` mixin sets it, so `fp8`, `turboquant` and their
+   `mamba_int8` variants do); `SerdeProcessor.requires_object_group_kind`
+   is true when either codec opts in. For other serdes the wrapper never
+   resolves kinds, so writes the store controller queued before a model's
+   last worker unregistered are still stored.
+2. For an opted-in serde, `submit_store_task` / `submit_load_task` resolve
+   each object group's kind once and pin it (reference counted per group)
+   until the task finishes; the codecs resolve through the pins.
+3. A group with no registered kind at submission fails the store or
    reports the load as a miss, without touching L2.
-3. A codec that is asked for a kind its resolver cannot give raises
+4. Every exit after pinning finalizes the task, which releases its pins --
+   including a size estimate that raises (e.g. TurboQuant rejecting an
+   unsupported layout). A leaked pin would make a re-registration of the
+   group with a different kind fail every later task.
+5. A codec that is asked for a kind its resolver cannot give raises
    `ValueError` instead of assuming attention KV, so the task fails and a
    load reports a miss.
 

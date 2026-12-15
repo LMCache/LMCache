@@ -25,12 +25,15 @@ bitmap for load). This preserves the coarse-grained success semantic
 of ``L2AdapterInterface`` and means the caller's lock / lifecycle
 invariants don't need to change.
 
-Object group kinds: when a kind resolver is configured, each task resolves
-its keys' object group kinds once, at submission, and pins them until the
-task finishes. The serde reads the pinned kinds while it encodes / decodes
+Object group kinds: when a kind resolver is configured and the serde opts in
+(``SerdeProcessor.requires_object_group_kind``), each task resolves its
+keys' object group kinds once, at submission, and pins them until the task
+finishes. The serde reads the pinned kinds while it encodes / decodes
 asynchronously, so a worker unregistering mid-task cannot flip a recurrent
 group to "unknown" between submission and decode. A task whose keys have no
-registered kind at submission fails (store) or misses (load).
+registered kind at submission fails (store) or misses (load). Serdes that do
+not opt in never see kinds, so their tasks run even after the model's last
+worker unregistered (e.g. writes the store controller had queued).
 """
 
 # Future
@@ -190,8 +193,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         serde: The SerdeProcessor used to (de)serialize KV data.
         l1_manager: L1 manager used to allocate temp byte buffers.
         object_group_kind_resolver: Maps an object key to its object group's
-            kind, so codecs can tell recurrent state from attention KV. It
-            is consulted once per task at submission (see the module
+            kind, so codecs can tell recurrent state from attention KV. Used
+            only when ``serde.requires_object_group_kind``; then it is
+            consulted once per task at submission (see the module
             docstring). ``None`` treats every object as attention KV.
     """
 
@@ -207,7 +211,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         self._serde = serde
         self._l1_manager = l1_manager
         self._kind_pins: _GroupKindPins | None = None
-        if object_group_kind_resolver is not None:
+        if object_group_kind_resolver is not None and serde.requires_object_group_kind:
             self._kind_pins = _GroupKindPins(object_group_kind_resolver)
             serde.set_object_group_kind_resolver(self._kind_pins.resolve)
         # Wrapped task id -> object groups it pinned; store and load ids
@@ -270,6 +274,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         """Submit a wrapped store (serialize → inner.store).
 
         All-or-nothing: if a key's object group kind is unknown, temp
+        sizing raises (e.g. a layout the codec does not support), temp
         alloc fails for any key, or serialize submission raises, the whole
         task is marked failed and the caller's next
         ``pop_completed_store_tasks`` call sees it.
@@ -287,7 +292,16 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             self._finalize_store(wrapped_id, success=False)
             return wrapped_id
 
-        temp_keys, temp_objs = self._alloc_temp_buffers(keys, objects)
+        # From here on the task holds pins: every exit must finalize it.
+        try:
+            temp_keys, temp_objs = self._alloc_temp_buffers(keys, objects)
+        except Exception:
+            logger.exception(
+                "Serde wrapper: sizing temp buffers raised for store task %d",
+                wrapped_id,
+            )
+            self._finalize_store(wrapped_id, success=False)
+            return wrapped_id
         if temp_objs is None:
             logger.warning(
                 "Serde wrapper: temp alloc failed for store task %d",
@@ -375,9 +389,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     ) -> L2TaskId:
         """Submit a wrapped load (inner.load → deserialize).
 
-        All-or-nothing: if a key's object group kind is unknown, or temp
-        alloc or inner submission fails, the caller gets an all-zeros
-        bitmap on next ``query_load_result``.
+        All-or-nothing: if a key's object group kind is unknown, temp
+        sizing raises, or temp alloc or inner submission fails, the caller
+        gets an all-zeros bitmap on next ``query_load_result``.
         """
         with self._lock:
             wrapped_id = self._next_task_id
@@ -392,7 +406,16 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             self._finalize_load(wrapped_id, Bitmap(len(keys)))
             return wrapped_id
 
-        temp_keys, temp_objs = self._alloc_temp_buffers(keys, objects)
+        # From here on the task holds pins: every exit must finalize it.
+        try:
+            temp_keys, temp_objs = self._alloc_temp_buffers(keys, objects)
+        except Exception:
+            logger.exception(
+                "Serde wrapper: sizing temp buffers raised for load task %d",
+                wrapped_id,
+            )
+            self._finalize_load(wrapped_id, Bitmap(len(keys)))
+            return wrapped_id
         if temp_objs is None:
             logger.warning(
                 "Serde wrapper: temp alloc failed for load task %d",
@@ -747,6 +770,12 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                 group of a request in one task, and a recurrent-state group
                 serializes larger than attention KV -- so each temp buffer
                 is sized for its own object and key.
+
+        Raises:
+            Exception: Whatever the serde's size estimate raises (e.g. a
+                layout the codec does not support), before anything is
+                reserved; or whatever ``reserve_write`` raises, after the
+                temps already reserved are released.
         """
         temp_keys = [make_temp_key(k) for k in keys]
         # reserve_write takes one layout per call, so reserve per buffer
@@ -767,15 +796,23 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             nbytes = layout.shapes[0].numel()
             by_layout.setdefault(nbytes, (layout, []))[1].append(temp_key)
         results: dict[ObjectKey, tuple[L1Error, MemoryObj | None]] = {}
-        for layout, group_temp_keys in by_layout.values():
-            results.update(
-                self._l1_manager.reserve_write(
-                    keys=group_temp_keys,
-                    is_temporary=[True] * len(group_temp_keys),
-                    layout_desc=layout,
-                    tag=_L1_WRITE_TAG,
+        try:
+            for layout, group_temp_keys in by_layout.values():
+                results.update(
+                    self._l1_manager.reserve_write(
+                        keys=group_temp_keys,
+                        is_temporary=[True] * len(group_temp_keys),
+                        layout_desc=layout,
+                        tag=_L1_WRITE_TAG,
+                    )
                 )
+        except Exception:
+            # Release what earlier size groups reserved; the caller fails
+            # the task.
+            self._release_write_temps(
+                [k for k, (err, _) in results.items() if err == L1Error.SUCCESS]
             )
+            raise
         # First pass: collect every key whose reserve_write succeeded.
         # We must scan the full list (not bail on the first failure)
         # so a mixed-success result still releases all reserved keys.
@@ -810,7 +847,8 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
         Returns:
             ``False`` when a kind is unknown; ``True`` otherwise, including
-            when no resolver is configured.
+            when kinds are not required (no resolver, or a serde that does
+            not opt in).
         """
         if self._kind_pins is None:
             return True

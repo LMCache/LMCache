@@ -59,6 +59,13 @@ class Serializer(abc.ABC):
     Defines the pure transform from KV-shaped data to serialized bytes.
     """
 
+    requires_object_group_kind: bool = False
+    """Whether the encoding depends on the object group's kind (see
+    :meth:`set_object_group_kind_resolver`). Codecs that set it make the L2
+    wrapper resolve every key's kind at task submission, and fail tasks of
+    models that are no longer registered; content-agnostic codecs leave it
+    ``False`` and keep accepting such tasks."""
+
     @abc.abstractmethod
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
         """Serialize src KV data into dst byte buffer (in-place).
@@ -127,6 +134,9 @@ class Deserializer(abc.ABC):
 
     Defines the pure transform from serialized bytes to KV-shaped data.
     """
+
+    requires_object_group_kind: bool = False
+    """See :attr:`Serializer.requires_object_group_kind`."""
 
     @abc.abstractmethod
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
@@ -280,6 +290,19 @@ class SerdeProcessor(abc.ABC):
             Number of bytes to allocate per temp buffer.
         """
         return self.estimate_serialized_size(layout_desc)
+
+    @property
+    def requires_object_group_kind(self) -> bool:
+        """Whether this processor's codecs need each key's object group kind.
+
+        When ``True``, :class:`SerdeL2AdapterWrapper` resolves the kinds at
+        task submission, installs them through
+        :meth:`set_object_group_kind_resolver`, and fails tasks whose kind is
+        unknown. When ``False`` (the default) kinds are never resolved, so
+        tasks of an unregistered model still run. See
+        :attr:`Serializer.requires_object_group_kind`.
+        """
+        return False
 
     def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
         """Install the resolver that maps an object key to its group's kind.

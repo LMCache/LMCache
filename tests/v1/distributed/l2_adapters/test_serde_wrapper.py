@@ -290,8 +290,12 @@ class FakeSerde(SerdeProcessor):
     buffer lifetimes, not bytes. ``*_kinds`` record what the installed
     resolver returns for each key when a task starts, i.e. what a real
     codec would see while it encodes / decodes. With ``size_by_layout``
-    each buffer is sized 4 bytes per element of its layout.
+    each buffer is sized 4 bytes per element of its layout; with
+    ``fail_estimate`` sizing raises, as a codec does for a layout it does not
+    support. ``requires_object_group_kind`` is the opt-in under test.
     """
+
+    requires_object_group_kind = False
 
     def __init__(self) -> None:
         self.serialize_result: bool | None = True
@@ -305,6 +309,7 @@ class FakeSerde(SerdeProcessor):
         self.serialize_kinds: list[list[GroupKind | None]] = []
         self.deserialize_kinds: list[list[GroupKind | None]] = []
         self.size_by_layout = False
+        self.fail_estimate = False
         self.resolver: ObjectGroupKindResolver | None = None
         self.deserialize_submitted = threading.Event()
 
@@ -371,6 +376,8 @@ class FakeSerde(SerdeProcessor):
         self, layout_desc: MemoryLayoutDesc, keys: Sequence[ObjectKey]
     ) -> int:
         self.estimate_calls.append(list(keys))
+        if self.fail_estimate:
+            raise ValueError("injected unsupported layout")
         if self.size_by_layout:
             return 4 * layout_desc.shapes[0].numel()
         return SERIALIZED_BYTES
@@ -513,7 +520,8 @@ def test_store_success_reports_inner_bytes_and_releases_temps(
 
 class LiveRegistry:
     """Stands in for ``LayoutDescRegistry.find_object_group_kind``: every
-    group is ``kind`` until :meth:`unregister`, then unknown (``None``)."""
+    group is ``kind`` until :meth:`unregister`, then unknown (``None``);
+    assigning ``kind`` models a re-registration."""
 
     def __init__(self, kind: GroupKind) -> None:
         self.kind: GroupKind | None = kind
@@ -537,6 +545,8 @@ def kind_wrapper(
     serde: FakeSerde,
     registry: LiveRegistry,
 ) -> Iterator[SerdeL2AdapterWrapper]:
+    """A wrapper whose serde opts in to object group kinds."""
+    serde.requires_object_group_kind = True
     adapter = SerdeL2AdapterWrapper(
         inner, serde, l1, object_group_kind_resolver=registry
     )
@@ -585,7 +595,47 @@ def test_load_decodes_with_kinds_captured_before_worker_unregisters(
 
 
 @pytest.mark.parametrize("op", ["store", "load"])
-def test_task_of_unregistered_model_fails_without_touching_l2(
+@pytest.mark.parametrize("requires_kind", [True, False])
+def test_task_of_unregistered_model_runs_only_without_kind_requirement(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    registry: LiveRegistry,
+    op: str,
+    requires_kind: bool,
+) -> None:
+    """The store controller can submit queued writes after the model's last
+    worker unregistered. A kind-aware serde cannot know their encoding, so
+    the task fails (store) or misses (load) before any serde or L2 work; a
+    serde that does not opt in never consults kinds and runs it as usual."""
+    serde.requires_object_group_kind = requires_kind
+    wrapper = SerdeL2AdapterWrapper(
+        inner, serde, l1, object_group_kind_resolver=registry
+    )
+    try:
+        inner.load_hits = [0, 1]
+        keys, objs = commit_objects(l1, 2)
+        baseline = l1_usage(l1)
+        registry.unregister()
+
+        if op == "store":
+            task_id = wrapper.submit_store_task(keys, objs)
+            ok = wait_for_store_result(wrapper, task_id).is_successful()
+        else:
+            task_id = wrapper.submit_load_task(keys, objs)
+            ok = wait_for_load_result(wrapper, task_id).popcount() == 2
+        assert ok is not requires_kind
+        reached_l2 = inner.store_calls if op == "store" else inner.load_calls
+        assert reached_l2 == ([] if requires_kind else [keys])
+        # Only a kind-aware serde gets a resolver installed.
+        assert (serde.resolver is not None) is requires_kind
+        assert l1_usage(l1) == baseline
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.parametrize("op", ["store", "load"])
+def test_sizing_failure_releases_pins_for_a_later_re_registration(
     l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
@@ -593,21 +643,31 @@ def test_task_of_unregistered_model_fails_without_touching_l2(
     kind_wrapper: SerdeL2AdapterWrapper,
     op: str,
 ) -> None:
-    """With no registered kind at submission the encoding is unknowable, so a
-    store fails and a load misses before any serde or L2 work."""
+    """Sizing raises after the task pinned its group kinds (a codec rejecting
+    an unsupported layout): the task fails cleanly and releases its pins, so
+    a later task after the model re-registers with another kind runs."""
+
+    def run(keys: list[ObjectKey], objs: list[MemoryObj]) -> bool:
+        if op == "store":
+            task_id = kind_wrapper.submit_store_task(keys, objs)
+            return wait_for_store_result(kind_wrapper, task_id).is_successful()
+        task_id = kind_wrapper.submit_load_task(keys, objs)
+        return wait_for_load_result(kind_wrapper, task_id).popcount() == len(keys)
+
     inner.load_hits = [0, 1]
     keys, objs = commit_objects(l1, 2)
     baseline = l1_usage(l1)
-    registry.unregister()
 
-    if op == "store":
-        task_id = kind_wrapper.submit_store_task(keys, objs)
-        assert not wait_for_store_result(kind_wrapper, task_id).is_successful()
-    else:
-        task_id = kind_wrapper.submit_load_task(keys, objs)
-        assert wait_for_load_result(kind_wrapper, task_id).popcount() == 0
+    serde.fail_estimate = True
+    assert not run(keys, objs)
     assert inner.store_calls == [] and inner.load_calls == []
-    assert serde.serialize_calls == [] and serde.deserialize_calls == []
+    assert l1_usage(l1) == baseline
+
+    serde.fail_estimate = False
+    registry.kind = "attention"
+    assert run(keys, objs)
+    seen = serde.serialize_kinds if op == "store" else serde.deserialize_kinds
+    assert seen == [["attention", "attention"]]
     assert l1_usage(l1) == baseline
 
 

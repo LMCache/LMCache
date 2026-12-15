@@ -570,9 +570,7 @@ class TestStoreControllerHybridSerde:
         }
         return kinds.get(key.object_group_id)
 
-    def test_attention_then_larger_recurrent_object_round_trips(
-        self, l1_manager
-    ):
+    def test_attention_then_larger_recurrent_object_round_trips(self, l1_manager):
         """Attention KV first, then a recurrent object that serializes ~8x
         larger, written in one batch, are both stored through FP8 serde and
         load back in one mixed task: recurrent state bit-exact, attention KV

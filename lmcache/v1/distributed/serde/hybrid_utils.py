@@ -52,6 +52,8 @@ class RecurrentStateAware:
     as a hit.
     """
 
+    requires_object_group_kind = True
+
     _object_group_kind_resolver: ObjectGroupKindResolver | None = None
 
     def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:

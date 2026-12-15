@@ -164,6 +164,14 @@ class AsyncSerdeProcessor(SerdeProcessor):
             for key in per_group.values()
         )
 
+    @property
+    def requires_object_group_kind(self) -> bool:
+        """Whether either sync codec needs each key's object group kind."""
+        return (
+            self._serializer.requires_object_group_kind
+            or self._deserializer.requires_object_group_kind
+        )
+
     def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
         """Forward the resolver to the sync serializer and deserializer."""
         self._serializer.set_object_group_kind_resolver(resolver)
