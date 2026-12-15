@@ -911,6 +911,9 @@ class EngineDrivenTransferModule(
         )
         resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]]
         resolve_obj_keys = full_obj_keys
+        unread_keys = window_keys
+        unread_firsts = window_firsts
+        page_key = (instance_id, entry.generation, key.request_id, key)
         if not whole:
             if group_keys is not None:
                 firsts = group_first_chunk or [0] * len(group_keys)
@@ -920,14 +923,39 @@ class EngineDrivenTransferModule(
                 ]
                 group_first_chunk = [max(start, first) for first in firsts]
             else:
+                single_keys = full_obj_keys(key, entry.token_hasher)
+                unread_keys = [single_keys]
+                unread_firsts = [0]
 
                 def page_keys(
-                    key: IPCCacheServerKey, token_hasher: TokenHasher
+                    _key: IPCCacheServerKey, _token_hasher: TokenHasher
                 ) -> list[ObjectKey]:
-                    keys = full_obj_keys(key, token_hasher)
-                    return keys[start:end]
+                    return single_keys[start:end]
 
                 resolve_obj_keys = page_keys
+
+            # Claim [start, end) for this call and record [end, total) as unread
+            # before reading the page so a concurrent unregister releases only
+            # [end, total) (never double-releasing [start, end) or [end, total))
+            # and never needs layout_desc_registry after unregistration.
+            stale_before_read = False
+            with self._lock:
+                current = self._engine_driven_contexts.get(instance_id)
+                if current is entry and current.generation == entry.generation:
+                    if end < total:
+                        self._unread_retrieve_pages[page_key] = (
+                            end,
+                            unread_keys,
+                            unread_firsts,
+                        )
+                    else:
+                        self._unread_retrieve_pages.pop(page_key, None)
+                else:
+                    stale_before_read = True
+            if stale_before_read:
+                if chunk_start == 0:
+                    self._release_pages_from(key, entry, 0, unread_keys, unread_firsts)
+                return PrepareRetrieveResponse(success=False)
 
         try:
             response = strategy.prepare_retrieve(
@@ -946,9 +974,6 @@ class EngineDrivenTransferModule(
                     instance_id,
                     entry.generation,
                     chunk_start,
-                    end,
-                    window_keys,
-                    window_firsts,
                 )
             raise
         session = self._ctx.session_manager.get_or_create(
@@ -974,30 +999,7 @@ class EngineDrivenTransferModule(
                 instance_id,
                 entry.generation,
                 chunk_start,
-                end,
-                window_keys,
-                window_firsts,
             )
-        else:
-            page_key = (instance_id, entry.generation, key.request_id, key)
-            release_unread = False
-            with self._lock:
-                if end < total:
-                    current = self._engine_driven_contexts.get(instance_id)
-                    if current is entry and current.generation == entry.generation:
-                        self._unread_retrieve_pages[page_key] = (
-                            end,
-                            window_keys,
-                            window_firsts,
-                        )
-                    elif chunk_start == 0:
-                        # Later pages already recorded unread chunks on page 0,
-                        # which _release_entry popped and released on unregister.
-                        release_unread = True
-                else:
-                    self._unread_retrieve_pages.pop(page_key, None)
-            if release_unread:
-                self._release_pages_from(key, entry, end, window_keys, window_firsts)
         return response
 
     def _abandon_retrieve(
@@ -1007,15 +1009,13 @@ class EngineDrivenTransferModule(
         instance_id: int,
         generation: int,
         chunk_start: int,
-        end: int,
-        window_keys: "list[list[ObjectKey]] | None",
-        window_firsts: list[int],
     ) -> None:
         """End a paged retrieve after page ``[chunk_start, end)``.
 
         The page's own locks are released by the strategy or at
         ``commit_retrieve``; the pages after it are never requested, so their
-        prefetch read locks are released here.
+        prefetch read locks are released here if not already released by
+        unregistration.
         """
         with self._lock:
             removed = self._unread_retrieve_pages.pop(
@@ -1025,8 +1025,8 @@ class EngineDrivenTransferModule(
             self._finish_transfer(
                 key, instance_id, generation, EventType.MP_RETRIEVE_START, False
             )
-        if chunk_start == 0 or removed is not None:
-            self._release_pages_from(key, entry, end, window_keys, window_firsts)
+        if removed is not None:
+            self._release_pages_from(key, entry, *removed)
 
     def _release_pages_from(
         self,
