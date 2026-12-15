@@ -64,6 +64,7 @@ class Client:
         self.status = CheckedFuture()
         self.replies: deque[MessagingFuture[Any]] = deque([self.status])
         self.lookups: list[Any] = []
+        self.lookup_engine_id: str | None = None
         self.queries: list[str] = []
         self.frees: list[Any] = []
         self.ends: list[str] = []
@@ -78,10 +79,13 @@ class Client:
         """Advertise no optional server capabilities."""
         return ready([])
 
-    def lookup(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def lookup(
+        self, key: Any, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
         assert key.world_size == 1 and tp_size == 1
         self.lookups.append(key)
+        self.lookup_engine_id = engine_id
         return self.ack
 
     def query_prefetch_status(self, request_id: str) -> MessagingFuture[Any]:
@@ -125,6 +129,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         timeout: float = 5,
         nonblocking: bool | str | None = None,
         extra_config: dict[str, Any] | None = None,
+        engine_id: str | None = None,
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
         clients = [Client() for _ in range(count)]
@@ -147,6 +152,7 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
                 "lmcache.mp.nonblocking_lookup_status": nonblocking,
                 "lmcache.mp.mq_timeout": timeout,
             },
+            engine_id=engine_id,
         )
         adapters.append(adapter)
         return adapter, clients
@@ -469,7 +475,7 @@ def test_status_exception_is_requeried_without_raising(
 def test_unequal_hits_release_only_excess_tail_once(
     make_adapter: AdapterFactory,
 ) -> None:
-    adapter, clients = make_adapter(2)
+    adapter, clients = make_adapter(2, engine_id="replica")
     submit(adapter, clients)
     for client, chunks in zip(clients, (4, 2), strict=True):
         client.status.set_result(chunks * 64)
@@ -478,6 +484,8 @@ def test_unequal_hits_release_only_excess_tail_once(
     assert [(key.start, key.end) for key in clients[0].frees] == [(128, 256)]
     assert not clients[1].frees
     assert all(client.queries == ["r"] for client in clients)
+    assert all(client.lookup_engine_id == "replica" for client in clients)
+    assert clients[0].lookups[0].request_configs == {"tag": "value"}
 
 
 def test_cleanup_discards_old_status_before_request_id_reuse(

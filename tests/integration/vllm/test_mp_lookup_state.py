@@ -65,7 +65,9 @@ class FakeClient:
         self.violations: list[str] = []
         self.lock = threading.Lock()
 
-    def lookup(self, key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[Any]:
+    def lookup(
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[Any]:
         """Return the next prepared LOOKUP future, or a pending one."""
         assert tp_size == 1
         future = self.next_lookups.popleft() if self.next_lookups else MessagingFuture()

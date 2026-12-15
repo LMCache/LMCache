@@ -364,6 +364,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         self,
         key: IPCCacheServerKey,
         tp_size: int,
+        engine_id: str | None = None,
     ) -> None:
         """Submit a prefix lookup.
 
@@ -378,6 +379,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         Args:
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
+            engine_id: Optional ID shared with the registering workers.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
@@ -400,7 +402,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
 
         registration = self._ctx.layout_desc_registry.get_registration(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         if registration is None:
             logger.error(

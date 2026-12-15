@@ -106,6 +106,7 @@ class LookupState:
         tokens_per_chunk: int,
         timeout: float,
         blocking_lookup: bool,
+        engine_id: str | None = None,
     ) -> None:
         """
         Args:
@@ -119,6 +120,7 @@ class LookupState:
                 never waited for.
         """
         self._key = key
+        self._engine_id = engine_id
         self._tp_size = tp_size
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
@@ -148,7 +150,7 @@ class LookupState:
             if self._result is not None:
                 return False
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size)
+                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
                 server.future = future
                 self._rpc_futures[url].add(future)
                 server.deadline = deadline
