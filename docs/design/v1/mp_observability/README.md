@@ -94,7 +94,8 @@ CLI, pass the flags below; when embedding programmatically, construct an
 | `otlp_endpoint` | Mode | How to query |
 |---|---|---|
 | `http://host:4317` | OTLP push | Query the OTel collector's Prometheus exporter |
-| `None` | Prometheus pull fallback | `curl http://localhost:<prometheus-port>/metrics` |
+| `None` | Prometheus pull fallback (`lmcache server`) | `curl http://localhost:<http-port>/metrics` |
+| `None` | Prometheus pull fallback (other entrypoints) | `curl http://localhost:<prometheus-port>/metrics` |
 
 > **Note:** OTel counters only appear on `/metrics` after the first increment.
 > If you see only Python runtime metrics, trigger a store/retrieve first.
