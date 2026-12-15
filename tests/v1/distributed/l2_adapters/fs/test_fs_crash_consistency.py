@@ -113,3 +113,24 @@ def test_long_name_crash_keeps_the_pair_consistent(
     # I5: a visible sidecar always has a complete data file.
     for sidecar in sidecars:
         assert sidecar.with_suffix(".data").stat().st_size == len(_PAYLOAD)
+
+
+@pytest.mark.parametrize(("crash_at", "sidecar_visible"), [(1, True), (2, False)])
+def test_long_name_delete_crash_keeps_i5(
+    tmp_path: Path, crash_at: int, sidecar_visible: bool
+) -> None:
+    """Delete unlinks the sidecar first: no visible .key lacks its data.
+
+    Crash at unlink #1 leaves both files; crash at unlink #2 leaves the data
+    without its sidecar, the shape readers already accept.
+    """
+    rc = _run(tmp_path, "delete", "unlink", crash_at, keys=1, long_names=True)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+
+    data = _data_files(tmp_path)
+    sidecars = [p for p in tmp_path.iterdir() if p.suffix == ".key"]
+    assert len(data) == 1, "the data file must outlive its sidecar"
+    assert data[0].stat().st_size == len(_PAYLOAD)
+    assert len(sidecars) == (1 if sidecar_visible else 0)
+    for sidecar in sidecars:
+        assert sidecar.with_suffix(".data").stat().st_size == len(_PAYLOAD)

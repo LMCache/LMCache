@@ -740,12 +740,6 @@ class FSL2Adapter(L2AdapterInterface):
                     finally:
                         os.close(fd)
                 os.replace(tmp_path, file_path)
-                if digest_name:
-                    assert sidecar_path is not None
-                    assert sidecar_tmp is not None
-                    # Key last: a crash before this leaves the data file without
-                    # a sidecar, which readers treat as a pre-sidecar object.
-                    os.replace(sidecar_tmp, sidecar_path)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
                 for leftover in (tmp_path, sidecar_tmp):
@@ -760,6 +754,23 @@ class FSL2Adapter(L2AdapterInterface):
                         pass
                 failed = True
                 continue
+            if digest_name:
+                # The data file is committed; a sidecar that cannot be published
+                # leaves the pre-sidecar object, which is still readable and must
+                # be accounted for. Retries skip the existing data file.
+                assert sidecar_path is not None
+                assert sidecar_tmp is not None
+                try:
+                    os.replace(sidecar_tmp, sidecar_path)
+                except OSError:
+                    logger.exception(
+                        "FSL2Adapter stored %s but failed to publish its sidecar",
+                        file_path,
+                    )
+                    try:
+                        os.unlink(sidecar_tmp)
+                    except OSError:
+                        pass
             stored.append(key)
             sizes.append(size)
             logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
@@ -973,6 +984,19 @@ class FSL2Adapter(L2AdapterInterface):
         async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
             file_path = self._key_to_path(key)
             async with sem:
+                if is_digest_fs_name(file_path.name):
+                    # Sidecar first: a crash before the data unlink leaves a
+                    # data-only file, never a sidecar without its data.
+                    try:
+                        await aiofiles.os.unlink(self._key_to_sidecar_path(key))
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception(
+                            "FSL2Adapter failed to delete sidecar of %s",
+                            file_path,
+                        )
+                        return None
                 try:
                     size = (await aiofiles.os.stat(file_path)).st_size
                     await aiofiles.os.unlink(file_path)
@@ -984,18 +1008,6 @@ class FSL2Adapter(L2AdapterInterface):
                         file_path,
                     )
                     return None
-                if is_digest_fs_name(file_path.name):
-                    try:
-                        await aiofiles.os.unlink(self._key_to_sidecar_path(key))
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        # The data file is gone; a leftover sidecar is an orphan
-                        # for the scan, not a failed delete.
-                        logger.exception(
-                            "FSL2Adapter failed to delete sidecar of %s",
-                            file_path,
-                        )
             return key, size
 
         results = await asyncio.gather(*(_delete_one(k) for k in keys))

@@ -102,8 +102,8 @@ FS_NAME_MAX_BYTES = 255
 FS_LONG_NAME_PREFIX = "l-"
 
 
-def encode_key_sidecar(key: ObjectKey) -> str:
-    """Return the reversible storage name kept next to a digest-named object."""
+def _fs_filename(key: ObjectKey) -> str:
+    """Return the legacy FS storage name, without the ``.data`` suffix."""
     return format_storage_key(
         key,
         "{model}@{rank}@{group}@{hash}{suffix}",
@@ -112,19 +112,40 @@ def encode_key_sidecar(key: ObjectKey) -> str:
     )
 
 
+def fs_digest_name(key: ObjectKey) -> str:
+    """Return the digest filename for *key*'s unencoded FS name."""
+    name = _fs_filename(key) + ".data"
+    return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
+
+
+def encode_key_sidecar(key: ObjectKey) -> str:
+    """Return the unambiguous storage name kept next to a digest-named object.
+
+    The legacy filename replaces ``/`` with ``-SEP-``, which cannot tell a
+    literal ``-SEP-`` in ``model_name`` from a path separator. The sidecar
+    percent-encodes the model, so decoding restores the exact key while the
+    data filenames stay unchanged.
+    """
+    return format_storage_key(
+        key,
+        "{quoted_model}@{rank}@{group}@{hash}{suffix}",
+        rank_format="#010x",
+    )
+
+
 def encode_fs_filename(key: ObjectKey) -> str:
     """Return the Python/native FS filename, preserving legacy untagged names.
 
     A name over :data:`FS_NAME_MAX_BYTES` becomes ``l-<sha256>.data``, where the
-    digest is ``sha256(encode_key_sidecar(key) + ".data")``. The fallback keeps
-    key -> path deterministic for store, load and delete, but the name is no
-    longer reversible; callers that enumerate a directory get no key back for
-    it, which is what the sidecar solves.
+    digest is ``sha256(<legacy name> + ".data")``. The fallback keeps key -> path
+    deterministic for store, load and delete, but the name is no longer
+    reversible; callers that enumerate a directory get no key back for it,
+    which is what the sidecar solves.
     """
-    name = encode_key_sidecar(key) + ".data"
+    name = _fs_filename(key) + ".data"
     if len(name.encode()) <= FS_NAME_MAX_BYTES:
         return name
-    return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
+    return fs_digest_name(key)
 
 
 def decode_storage_key(
@@ -188,7 +209,7 @@ def decode_key_sidecar(payload: str) -> ObjectKey:
     Raises:
         ValueError: The payload is not a valid storage name.
     """
-    return decode_storage_key(payload, model_decoder=_decode_fs_model)
+    return decode_storage_key(payload, model_decoder=urllib.parse.unquote)
 
 
 def try_decode_fs_filename(filename: str) -> ObjectKey | None:

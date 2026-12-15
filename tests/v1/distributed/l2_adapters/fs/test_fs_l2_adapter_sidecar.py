@@ -10,6 +10,7 @@ next to it with the reversible storage name, and delete removes both.
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
+import os
 import time
 
 # Third Party
@@ -118,6 +119,47 @@ def test_sidecar_keeps_salt_and_tags(adapter: tuple[FSL2Adapter, Path]) -> None:
 
     _, sidecar = _paths(root, key)
     assert decode_key_sidecar(sidecar.read_text()) == key
+
+
+def test_sidecar_preserves_a_literal_sep_marker(
+    adapter: tuple[FSL2Adapter, Path],
+) -> None:
+    adp, root = adapter
+    key = ObjectKey(
+        chunk_hash=b"\x07" * 8,
+        model_name="m" * 230 + "-SEP-tail",
+        kv_rank=1,
+    )
+
+    _store_and_wait(adp, [key], [b"x" * 8])
+
+    data, sidecar = _paths(root, key)
+    assert is_digest_fs_name(data.name)
+    assert decode_key_sidecar(sidecar.read_text()) == key
+
+
+def test_a_sidecar_failure_still_accounts_for_the_object(
+    adapter: tuple[FSL2Adapter, Path], monkeypatch
+) -> None:
+    """The data file is committed before the sidecar; a failed sidecar rename
+    must not hide the stored bytes from the accounting or the listeners."""
+    adp, root = adapter
+    key = _long_key()
+    real_replace = os.replace
+
+    def fail_sidecar(src, dst, *args, **kwargs):
+        if str(dst).endswith(".key"):
+            raise OSError("simulated sidecar publish failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_sidecar)
+
+    _store_and_wait(adp, [key], [b"x" * 16])
+
+    data, sidecar = _paths(root, key)
+    assert data.exists()
+    assert not sidecar.exists()
+    assert adp.get_usage().total_bytes_used == 16
 
 
 def test_short_name_has_no_sidecar(adapter: tuple[FSL2Adapter, Path]) -> None:
