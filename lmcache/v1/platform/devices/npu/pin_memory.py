@@ -7,6 +7,7 @@ from typing import Protocol, cast
 import ctypes
 import ctypes.util
 import glob
+import mmap
 import os
 import threading
 
@@ -69,6 +70,21 @@ class _LibascendclRuntime(_AclRuntime):
     def host_unregister(self, ptr: int) -> int:
         """Call ``aclrtHostUnregister``; return the AscendCL status code."""
         return self._lib.aclrtHostUnregister(ctypes.c_void_p(ptr))
+
+    def host_get_device_pointer(self, ptr: int) -> int | None:
+        """Return the current device alias for host address ``ptr``, if available."""
+        query = getattr(self._lib, "aclrtHostGetDevicePointer", None)
+        if query is None:
+            return None
+        query.restype = ctypes.c_int32
+        query.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32,
+        ]
+        dev_ptr = ctypes.c_void_p()
+        ret = query(ctypes.c_void_p(ptr), ctypes.byref(dev_ptr), ctypes.c_uint32(0))
+        return dev_ptr.value if ret == _ACL_SUCCESS else None
 
 
 def _load_acl_rt() -> _AclRuntime | None:
@@ -141,7 +157,7 @@ def _bind_libascendcl(paths: list[str]) -> ctypes.CDLL | None:
     return None
 
 
-def _load_libascendcl() -> _AclRuntime | None:
+def _load_libascendcl() -> _LibascendclRuntime | None:
     """Load ``libascendcl`` via ctypes as an ``acl.rt``-shaped fallback.
 
     The :func:`ctypes.util.find_library` probe forks ``ldconfig`` and is
@@ -214,6 +230,10 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         """
         self._registered_bases: dict[int, int] = {}
         self._tls = threading.local()
+        self._probe_lock = threading.Lock()
+        self._lazy_l1_supported: bool | None = None
+        # Keep the mapping alive if cleanup fails while the driver still owns it.
+        self._active_probe: mmap.mmap | None = None
         if _torch_npu_available():
             self._rt: _AclRuntime | None = _load_acl_rt() or _load_libascendcl()
         else:
@@ -341,6 +361,26 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         del self._registered_bases[ptr]
         return True
 
+    def supports_lazy_l1(self) -> bool:
+        """Check a second visible device before allowing lazy host registration.
+
+        Returns:
+            True for single-device pinning or a successful cross-device probe.
+
+        Raises:
+            RuntimeError: Restoring the original device or unregistering the
+                probe failed. Do not allocate on an unknown device or unmap
+                memory still registered with the driver.
+        """
+        with self._probe_lock:
+            if self._active_probe is not None:
+                raise RuntimeError("Previous NPU host registration cleanup failed")
+            if not self.is_pin_supported:
+                return False
+            if self._lazy_l1_supported is None:
+                self._lazy_l1_supported = self._probe_lazy_l1()
+            return self._lazy_l1_supported
+
     @property
     def is_pin_supported(self) -> bool:
         """Whether AscendCL host registration is usable.
@@ -350,3 +390,47 @@ class NpuPinMemoryBackend(PinMemoryBackend):
             unavailability or a context-failure latch clears it.
         """
         return self._rt is not None
+
+    def _probe_lazy_l1(self) -> bool:
+        # Third Party
+        import torch
+
+        npu = torch.npu
+        if npu.device_count() <= 1:
+            return True
+
+        # The Python ACL binding may lack the DVA query even if CANN exports it.
+        rt = (
+            self._rt
+            if isinstance(self._rt, _LibascendclRuntime)
+            else _load_libascendcl()
+        )
+        if rt is None:
+            return False
+        previous = npu.current_device()
+        size = 2 << 20
+        probe = mmap.mmap(-1, size)
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(probe))
+        if not self.pin_memory(addr, size):
+            probe.close()
+            return False
+
+        self._active_probe = probe
+        try:
+            # Sample one peer to distinguish global from context-local mappings.
+            npu.set_device(1 if previous == 0 else 0)
+            return rt.host_get_device_pointer(addr) is not None
+        except (RuntimeError, OSError, ctypes.ArgumentError):
+            logger.exception("Could not verify cross-device host registration")
+            return False
+        finally:
+            try:
+                npu.set_device(previous)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"Failed to restore npu:{previous} after L1 probe"
+                ) from exc
+            if not self.unpin_memory(addr):
+                raise RuntimeError("Failed to unregister NPU L1 probe memory")
+            probe.close()
+            self._active_probe = None

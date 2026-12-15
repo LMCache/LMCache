@@ -296,6 +296,14 @@ class DeviceSpec:
         """
         return self._get_pin_backend().unpin_memory(ptr)
 
+    def supports_lazy_l1(self) -> bool:
+        """Return whether the pinning backend can safely serve lazy L1.
+
+        Raises:
+            RuntimeError: The backend could not safely clean up a probe.
+        """
+        return self._get_pin_backend().supports_lazy_l1()
+
     @property
     def is_pin_supported(self) -> bool:
         """Whether the current platform supports memory pinning."""

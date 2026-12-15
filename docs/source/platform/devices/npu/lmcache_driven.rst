@@ -62,7 +62,7 @@ installed.
    lmcache server \
        --chunk-size 4096 \
        --l1-size-gb 50 \
-       --eviction-policy LRU &
+       --eviction-policy LRU --no-l1-use-lazy &
 
 Wait for readiness before starting vLLM:
 

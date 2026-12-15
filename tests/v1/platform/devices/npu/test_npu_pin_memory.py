@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
+import ctypes
 import os
 import sys
 import threading
@@ -296,6 +297,126 @@ def test_ctypes_fallback_used_when_acl_module_missing(
 
     assert backend.unpin_memory(PAGE) is True
     assert unregister.call_args.args[0].value == PAGE
+
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 2, raising=False)
+    assert not backend.supports_lazy_l1()
+    assert backend.is_pin_supported
+
+
+def test_single_device_skips_registration_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single device never needs a cross-device mapping."""
+    rt = _FakeAclRt()
+    backend = _make_backend(monkeypatch, rt)
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 1, raising=False)
+    assert backend.supports_lazy_l1()
+    assert not rt.register_calls
+
+
+@pytest.mark.parametrize("failure", [None, "query", "restore", "unregister"])
+def test_probe_lifetime(monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
+    """Restore the registering device before unpinning; reject cleanup errors."""
+    rt = _FakeAclRt(unregister_codes=[1 if failure == "unregister" else 0])
+    backend = _make_backend(monkeypatch, rt)
+    device = 3
+
+    def select(target: int) -> None:
+        nonlocal device
+        if failure == "restore" and device != 3 and target == 3:
+            raise RuntimeError("restore failed")
+        device = target
+
+    def query(ptr: int) -> int:
+        assert device != 3
+        if failure == "query":
+            raise RuntimeError("query failed")
+        return 0xCAFE
+
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 4, raising=False)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: device)
+    monkeypatch.setattr(torch.npu, "set_device", select)
+    monkeypatch.setattr(
+        pin_memory_module,
+        "_load_libascendcl",
+        lambda: SimpleNamespace(host_get_device_pointer=query),
+    )
+    if failure in ("restore", "unregister"):
+        with pytest.raises(RuntimeError, match=failure):
+            backend.supports_lazy_l1()
+        with pytest.raises(RuntimeError, match="cleanup"):
+            backend.supports_lazy_l1()
+        if failure == "restore":
+            assert not rt.unregister_calls
+        return
+
+    assert backend.supports_lazy_l1() is (failure is None)
+    assert device == 3
+    assert rt.unregister_calls == [rt.register_calls[0][0]]
+    if failure is None:
+        assert backend.supports_lazy_l1()
+        assert len(rt.register_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("lazy", "dva", "status", "expect_lazy"),
+    [
+        (True, 0xCAFE, 0, True),
+        (True, 0, 0, False),
+        (True, 0xCAFE, 107000, False),
+        (False, 0, 0, False),
+    ],
+)
+def test_l1_allocator_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    lazy: bool,
+    dva: int,
+    status: int,
+    expect_lazy: bool,
+) -> None:
+    """Exercise the factory through the NPU spec without allocating a real pool."""
+    # First Party
+    from lmcache.v1.distributed import config as config_module
+    from lmcache.v1.distributed.memory_manager import l1_memory_manager as factory
+
+    rt = _FakeAclRt()
+    _install_acl_rt(monkeypatch, rt)
+    _install_fake_npu(monkeypatch)
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 2, raising=False)
+
+    def query(ptr: Any, out: Any, flags: Any) -> int:
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = dva
+        return status
+
+    lib = SimpleNamespace(
+        aclrtHostRegister=MagicMock(),
+        aclrtHostUnregister=MagicMock(),
+        aclrtHostGetDevicePointer=MagicMock(side_effect=query),
+    )
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/opt/ascend/ascend-toolkit")
+    monkeypatch.setattr(pin_memory_module.ctypes, "CDLL", lambda path: lib)
+    spec = NpuDeviceSpec()
+    monkeypatch.setattr(config_module, "current_device_spec", spec)
+    monkeypatch.setattr(factory, "current_device_spec", spec)
+    config = config_module.L1MemoryManagerConfig(
+        size_in_bytes=64 << 20, use_lazy=lazy, shm_name="existing"
+    )
+    lazy_alloc, eager_alloc, unlink = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(factory, "LazyMemoryAllocator", lazy_alloc)
+    monkeypatch.setattr(factory, "MixedMemoryAllocator", eager_alloc)
+    monkeypatch.setattr(factory, "_unlink_stale_shm", unlink)
+
+    allocator = factory.create_memory_allocator(config)
+    assert allocator is (lazy_alloc if expect_lazy else eager_alloc).return_value
+    assert config.use_lazy is lazy and config.shm_name == "existing"
+    if lazy:
+        lib.aclrtHostGetDevicePointer.assert_called_once()
+        unlink.assert_not_called()
+        if not expect_lazy:
+            assert not eager_alloc.call_args.kwargs.get("shm_name")
+    else:
+        assert not rt.register_calls
+        assert eager_alloc.call_args.kwargs["shm_name"] == "lmcache_l1_pool_existing"
 
 
 @pytest.mark.npu

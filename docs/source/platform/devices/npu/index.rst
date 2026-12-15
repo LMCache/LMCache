@@ -117,7 +117,10 @@ Start the LMCache server:
 .. code-block:: bash
 
    lmcache server --chunk-size 128 --l1-size-gb 50 \
-       --eviction-policy LRU
+       --eviction-policy LRU --no-l1-use-lazy
+
+On NPU, using ``--no-l1-use-lazy`` is recommended. It keeps L1 as one
+contiguous pinned arena and avoids per-context host-registration overhead.
 
 Wait for ``LMCache INFO: LMCache gRPC cache server is running on
 localhost:5555`` before starting vLLM. The server defaults to
@@ -236,15 +239,22 @@ retrieves them: the server log shows ``Stored ... tokens`` and
 ``Retrieved ... tokens``, and vLLM's ``External prefix cache hit rate`` rises
 above zero.
 
+.. _npu-troubleshooting:
+
 Troubleshooting
 ---------------
 
 ``lmcache server`` exits with ``This installation is missing LMCache's generated gRPC bindings``
    The editable build skipped the generator because ``grpcio-tools`` was not
-   installed. Run the two commands the message prints (``pip install -r
-   requirements/proto.txt``, then ``python
-   lmcache/v1/transport/grpc/_proto_gen/_generate.py`` from the repository
-   root), or reinstall with ``requirements/build.txt`` present first.
+   installed. From the repository root, run:
+
+   .. code-block:: bash
+
+      pip install -r requirements/proto.txt
+      python lmcache/v1/transport/grpc/_proto_gen/_generate.py
+
+   Alternatively, install ``requirements/build.txt`` before reinstalling
+   LMCache.
 
 ``ImportError: NPU MP ops require the in-tree lmcache.npu_ops extension``
    ``lmcache.npu_ops`` was not built: the install saw neither ``npu-smi`` nor
@@ -269,6 +279,21 @@ Workers log ``Creating EngineDrivenContextInline`` (``engine_driven`` only)
 ``third_party/hcomm`` fails to build, or HCCL fails at runtime
    The submodule tag does not match the container's CANN version. Check out
    the matching tag and rebuild LMCache-Ascend (see `Installation`_).
+
+Lazy L1 falls back on some Ascend drivers
+   Some Ascend drivers expose a host registration only to the ACL context
+   that created it, so other devices cannot reuse the mapping. LMCache
+   probes the driver at startup and falls back to the eager allocator
+   instead of degrading every transfer (observed on HDK 26.1.1).
+
+   Always use ``--no-l1-use-lazy`` on NPU. The eager allocator uses pinned
+   host memory that is DMA-ready on every device, keeps L1 contiguous, and is
+   the safer choice when L2 adapters, P2P, or O_DIRECT are used.
+
+``--l1-init-size-gb`` has no effect with ``--no-l1-use-lazy``
+   The eager allocator pins the full ``--l1-size-gb`` at startup and keeps it
+   resident. Size it against host memory; a very large L1 increases startup
+   time and RSS.
 
 MP mode documentation
 ---------------------
