@@ -184,9 +184,9 @@ listener plumbing or a dedicated flush task:
   synchronously with a short timeout (a slow coordinator briefly
   stalls the drain, bounded by the timeout). Overflow beyond the bus's
   bounded queue happens before the subscriber assigns `seq`, so it is
-  not a gate sequence gap. The subscriber instead listens for the bus's
-  drop notices (`EventBus.subscribe_drops`) and adds the bus's
-  cumulative discard count to `dropped_events`, so the gate still flags
+  not a gate sequence gap. The subscriber instead adds the bus's
+  cumulative discard count (`EventBus.dropped_events_count`) to
+  `dropped_events` when it builds each batch, so the gate still flags
   the instance.
 - **Coupling.** The stream requires the bus: enabling
   `--coordinator-event-reporting` together with
