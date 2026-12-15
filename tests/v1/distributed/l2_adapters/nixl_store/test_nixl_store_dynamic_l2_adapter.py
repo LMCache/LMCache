@@ -1652,3 +1652,95 @@ def test_overlap_announces_other_keys_before_owner_finishes(adapter):
     assert complete[second].bytes_transferred() == PAGE_SIZE
     assert listener.stored.count([other]) == 1
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_failed_key_while_another_owner_runs(adapter):
+    """A failed owner's key is retried without waiting for other owners."""
+    adpt, buf, _ = adapter
+    failed, slow = create_object_key(89), create_object_key(90)
+    started = {failed: threading.Event(), slow: threading.Event()}
+    release = {failed: asyncio.Event(), slow: asyncio.Event()}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_owners(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_owners):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        second = adpt.submit_store_task([slow], [create_memory_obj(buf, 1)])
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        third = adpt.submit_store_task(
+            [failed, slow], [create_memory_obj(buf, 2), create_memory_obj(buf, 3)]
+        )
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = _collect_store_results(adpt, 3)
+
+    assert retried_early, "A failed key must be retried before other owners finish"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[third].is_successful()
+    assert complete[third].bytes_transferred() == PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_key_whose_owner_failed_during_a_round(adapter):
+    """A key that left the in-flight set during a round is retried at once."""
+    adpt, buf, _ = adapter
+    failed, slow, own = [create_object_key(i) for i in [91, 92, 93]]
+    started = {key: threading.Event() for key in [failed, slow, own]}
+    release = {key: asyncio.Event() for key in [failed, slow, own]}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_first_attempt(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first_attempt):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        second = adpt.submit_store_task([slow], [create_memory_obj(buf, 1)])
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        third = adpt.submit_store_task(
+            [failed, slow, own],
+            [create_memory_obj(buf, i) for i in [2, 3, 4]],
+        )
+        assert started[own].wait(timeout=5)
+        # The owner fails while the third task is still writing its own key.
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        complete = _collect_store_results(adpt, 1)
+        adpt._loop.call_soon_threadsafe(release[own].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete.update(_collect_store_results(adpt, 2))
+
+    assert retried_early, "A key whose owner already failed must not wait"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[third].is_successful()
+    assert complete[third].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1, own: 1}
+    assert adpt.get_usage().total_bytes_used == 3 * PAGE_SIZE
