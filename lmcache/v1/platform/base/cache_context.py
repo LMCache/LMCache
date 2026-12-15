@@ -224,9 +224,8 @@ class BaseCacheContext(ABC):
                 context's own slots.
             alignment: Byte boundary each object group starts on, e.g. 4096
                 for page-aligned I/O. 1 packs them with no padding.
-            device: Where the slots live; None means the context's device.
-                Host slots of an accelerator context are pinned, so its
-                kernels can read them.
+            device: Where the slots live, by default the context's device.
+                An accelerator context's host slots are pinned.
 
         Returns:
             The slots, in one allocation the DMA may register with its driver.

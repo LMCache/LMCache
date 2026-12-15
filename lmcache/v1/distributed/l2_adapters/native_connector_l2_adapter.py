@@ -47,9 +47,6 @@ from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
 )
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
-    host_staging_address,
-)
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
@@ -413,10 +410,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def read_many(
         self, region_id: int, targets: Sequence[tuple[BorrowedMemoryObj, int]]
     ) -> NativeRead:
-        """Read bound views into an NVMe DMA host staging region.
+        """Read bound views into host memory.
 
         Args:
-            region_id: A register_host_staging region id.
+            region_id: The region's host address.
             targets: (view, byte offset in the region) pairs.
 
         Returns:
@@ -426,13 +423,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if not all(obj.is_valid() for obj, _ in targets):
             read.ok = False
             return read
-        base = host_staging_address(region_id)
         align = self._read_align_bytes
         buffers = [
             memoryview(
                 _cached_ubyte_array_type(
                     -(-obj.get_size() // align) * align
-                ).from_address(base + offset)
+                ).from_address(region_id + offset)
             )
             for obj, offset in targets
         ]

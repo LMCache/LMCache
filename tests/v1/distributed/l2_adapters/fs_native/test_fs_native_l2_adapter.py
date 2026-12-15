@@ -27,10 +27,6 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
-from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
-    register_host_staging,
-    unregister_host_staging,
-)
 
 try:
     # First Party
@@ -493,11 +489,9 @@ def test_borrowed_view_reads_its_file_until_released(tmp_path: Path) -> None:
     borrow.submit_unlock([key])  # the prefetch's unlock; the view keeps its own
 
     staging = torch.zeros(1024)
-    region = register_host_staging(staging)
-    read = view.read_many(region, [(view, 0)])
+    read = view.read_many(staging.data_ptr(), [(view, 0)])
     wait(read.is_finished)
     assert read.succeeded() and torch.all(staging == 7)
     view.release()
-    assert not view.read_many(region, [(view, 0)]).succeeded()
-    unregister_host_staging(region)
+    assert not view.read_many(staging.data_ptr(), [(view, 0)]).succeeded()
     borrow.close()

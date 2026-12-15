@@ -452,8 +452,7 @@ def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch)
 
     def read_many(region_id, targets):
         for obj, offset in targets:
-            address = nvme_dma.host_staging_address(region_id) + offset
-            ctypes.memset(address, obj.meta.address, obj.get_size())
+            ctypes.memset(region_id + offset, obj.meta.address, obj.get_size())
         return SimpleNamespace(is_finished=lambda: True, succeeded=lambda: True)
 
     dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
