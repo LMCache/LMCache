@@ -241,9 +241,10 @@ is enabled by default, and chunk size equal to the Mamba block size.
 ## Tensor-parallel replicated groups
 
 vLLM marks a layer whose KV cache is identical on every TP rank with
-`max_tp_shards == 1`; an `MLAAttentionSpec` that leaves the field unset is
-treated the same, since the latent cache is one head held in full on every
-rank. The connector tags each replicated group with the number of kv ranks
+`max_tp_shards == 1`. When the field is unset, `MLAAttentionSpec` and legacy
+`SlidingWindowMLASpec` use the same replication rule: each rank holds the
+full latent head. The sliding-window size still controls token retention.
+The connector tags each replicated group with the number of kv ranks
 that share its object, whether the model is pure MLA or, like Kimi K3, mixes
 MLA with sharded KDA state:
 
