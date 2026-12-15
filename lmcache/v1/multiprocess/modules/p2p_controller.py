@@ -507,6 +507,7 @@ class P2PController(DiscoverableModule, EngineModule):
         self,
         keys: list[ObjectKey],
         succeeded: list[bool],
+        registration_id: str = "",
     ) -> list[bool]:
         """Commit or discard reservations made by ``p2p_reserve_write``.
 
@@ -516,6 +517,8 @@ class P2PController(DiscoverableModule, EngineModule):
                 that key completed. ``True`` commits the reservation, so the
                 object becomes readable here. ``False`` discards it and frees
                 its memory; the object never becomes readable.
+            registration_id: Granting registration. A mismatch after a peer
+                restart rejects the entire batch without touching L1.
 
         Returns:
             Exactly one flag per key, in request order: ``True`` iff the key
@@ -527,6 +530,8 @@ class P2PController(DiscoverableModule, EngineModule):
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
         """
+        if registration_id and registration_id != self._registration_id:
+            return [False] * len(keys)
         written: list[ObjectKey] = []
         failed: list[ObjectKey] = []
         for key, ok in zip(keys, succeeded, strict=True):

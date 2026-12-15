@@ -129,7 +129,10 @@ The lookup or reservation may predate the handshake. The peer attaches its
 registration ID to each valid address. Compare it with the registered client
 before submitting DMA. A mismatch means a peer restarted or an old client is
 cached: fail this task and retire the client. Never send a key-only discard
-for a write reservation from a different registration. NIXL uses the agent
+for a write reservation from a different registration. Every write completion
+and discard echoes the granting registration ID, including late callbacks
+and shutdown before the first store poll. A replacement server rejects the
+stale RPC before touching L1. NIXL uses the agent
 UUID; Mooncake exchanges a per-context UUID. The field is additive; legacy
 peers send no ID and cannot detect a restart across these two protocols.
 

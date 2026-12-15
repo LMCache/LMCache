@@ -44,7 +44,7 @@ _reserve_write_request, _ = compile_request_codec_for_types(
     pb.P2pReserveWriteRequest, (list[ObjectKey], MemoryLayoutDesc)
 )
 _finish_write_request, _ = compile_request_codec_for_types(
-    pb.P2pFinishWriteRequest, (list[ObjectKey], list[bool])
+    pb.P2pFinishWriteRequest, (list[ObjectKey], list[bool], str)
 )
 _query_result = compile_response_decoder_for_type(
     pb.P2pQueryLookupResultsResponse, list[TransferChannelAddress] | None
@@ -148,12 +148,22 @@ class P2PClient:
 
     @rpc_method
     def p2p_finish_write(
-        self, keys: list[ObjectKey], succeeded: list[bool]
+        self, keys: list[ObjectKey], succeeded: list[bool], registration_id: str = ""
     ) -> MessagingFuture[list[bool]]:
-        """Commit successful peer writes, discard failures, and report residency."""
+        """Finish writes only on the peer that issued the reservation.
+
+        Args:
+            keys: Keys with granted buffers.
+            succeeded: Per-key commit flags; false discards the buffer.
+            registration_id: Granting registration, empty for legacy peers.
+
+        Returns:
+            Future containing one commit result per key.
+        """
         return _future(
             self._stub.P2PFinishWrite.future(
-                _finish_write_request((keys, succeeded), {}), wait_for_ready=True
+                _finish_write_request((keys, succeeded, registration_id), {}),
+                wait_for_ready=True,
             ),
             _finish_write_result,
         )

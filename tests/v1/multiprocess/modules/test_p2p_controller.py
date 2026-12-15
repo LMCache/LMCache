@@ -590,6 +590,15 @@ def test_finish_write_rejects_mismatched_lengths():
         controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
 
 
+def test_restarted_peer_rejects_stale_commit_and_discard() -> None:
+    """Neither commit nor cleanup can mutate a replacement process's L1."""
+    controller, _, l1 = _make_write_controller()
+    keys = [_make_key(0), _make_key(1)]
+    assert controller.p2p_finish_write(keys, [True, False], "old") == [False, False]
+    l1.finish_write.assert_not_called()
+    l1.finish_write_and_delete.assert_not_called()
+
+
 def test_report_status_counts_active_jobs():
     """report_status reflects the number of in-flight lookup jobs."""
     controller, ctx = _make_controller()

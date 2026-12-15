@@ -884,6 +884,44 @@ def test_failed_last_close_cannot_lend_a_partially_closed_client() -> None:
         adapter.close()
 
 
+@pytest.mark.parametrize("cleanup", ["close", "late", "commit"])
+def test_write_completion_targets_granting_registration(cleanup: str) -> None:
+    """Even when no DMA is polled, a discard must identify the original grant."""
+    keys = [_key(0)]
+    grant = TransferChannelAddress(100, 10, registration_id="original")
+    with (
+        _adapter(write_enabled=True) as (adapter, peer, context, transfer, _),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+        reserve: MessagingFuture = MessagingFuture()
+        peer.p2p_reserve_write.return_value = reserve
+        peer.p2p_finish_write.return_value = _answered([True])
+        transfer.remote_registration_id = "original"
+        transfer.query_status.return_value = TransferChannelTransferResult(True, [True])
+        task = adapter.submit_store_task(keys, _store_objects(1))
+        if cleanup == "late":
+            clock.monotonic.return_value = 1000.0
+            assert not _poll_store_result(adapter, task).is_successful()
+            reserve.set_result([grant])
+        elif cleanup == "close":
+            dial = threading.Event()
+            context.get_transfer_channel_client.side_effect = (
+                lambda url: dial.wait(2) and transfer
+            )
+            try:
+                reserve.set_result([grant])
+            finally:
+                dial.set()
+            adapter.close()
+        else:
+            reserve.set_result([grant])
+            assert _poll_store_result(adapter, task).is_successful()
+        peer.p2p_finish_write.assert_called_once_with(
+            keys, [cleanup == "commit"], "original"
+        )
+
+
 @pytest.mark.parametrize("operation", ["load", "store"])
 def test_restart_between_grant_and_handshake_rejects_stale_offsets(
     operation: str,
