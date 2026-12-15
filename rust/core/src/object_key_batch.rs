@@ -192,10 +192,8 @@ impl ObjectKeyBatch {
         tags: &Bound<'_, PyMapping>,
     ) -> PyResult<Self> {
         let to_usize = |value: BigInt| {
-            if value < BigInt::ZERO {
-                return Err(PyValueError::new_err("invalid packed chunk hash range"));
-            }
-            usize::try_from(value).map_err(|_| PyOverflowError::new_err("integer too large for usize"))
+            usize::try_from(value)
+                .map_err(|_| PyValueError::new_err("invalid packed chunk hash range"))
         };
         let width = to_usize(width)?;
         let start = to_usize(start)?;
@@ -236,19 +234,23 @@ impl ObjectKeyBatch {
 
     /// Gather nonnegative positions in this view, preserving order and duplicates.
     /// A position beyond the last key raises IndexError.
-    fn select(&self, mut positions: Vec<usize>) -> PyResult<Self> {
+    fn select(&self, positions: Vec<BigInt>) -> PyResult<Self> {
         let len = isize::try_from(positions.len())
             .map_err(|_| PyOverflowError::new_err("too many keys in batch"))?;
+        let limit = BigInt::from(self.len());
+        let mut selection = Vec::with_capacity(positions.len());
         // Flatten nested selections so lookup never walks a chain of views.
-        for pos in &mut positions {
-            if *pos >= self.len() {
+        for pos in positions {
+            if pos >= limit {
                 return Err(PyIndexError::new_err("object key batch index out of range"));
             }
-            *pos = self.position(*pos);
+            let pos = usize::try_from(pos)
+                .map_err(|_| PyOverflowError::new_err("can't convert negative int to unsigned"))?;
+            selection.push(self.position(pos));
         }
         Ok(Self {
             data: Arc::clone(&self.data),
-            selection: Some(Arc::new(positions)),
+            selection: Some(Arc::new(selection)),
             start: 0,
             step: 1,
             len,

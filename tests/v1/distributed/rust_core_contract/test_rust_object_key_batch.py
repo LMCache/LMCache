@@ -239,6 +239,8 @@ def test_select_uses_current_view_positions() -> None:
     assert list(view.select([])) == []
     with pytest.raises(IndexError):
         view.select([0, len(view)])
+    with pytest.raises(IndexError):
+        view.select([2**100])
     with pytest.raises(OverflowError):
         view.select([-1])
 
@@ -253,6 +255,9 @@ def test_select_uses_current_view_positions() -> None:
         (3, 0, 1),
         (2, 2, 1),
         (2, 0, 3),
+        (2**100, 0, 1),
+        (2, 2**100, 1),
+        (2, 0, 2**100),
     ],
 )
 def test_packed_rejects_invalid_ranges(width: int, start: int, end: int) -> None:
