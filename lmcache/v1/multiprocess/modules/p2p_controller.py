@@ -29,6 +29,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.error import L1Error
@@ -59,6 +60,12 @@ _MAX_MISSES = 3
 
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+
+# L2 that --p2p-serve-local-l2 serves peers from: storage on this host. Excludes the
+# P2P adapters themselves (a peer's DRAM, REMOTE), so a lookup never recurses.
+_P2P_SERVE_L2_TAGS = MemoryTags(
+    segment=MemorySegment.STORAGE, residency=MemoryResidency.LOCAL
+)
 
 # L1 writer tag of objects a peer writes into this instance.
 _P2P_WRITE_TAG = "p2p"
@@ -181,6 +188,11 @@ class P2PController(DiscoverableModule, EngineModule):
         coordinator_config: Coordinator connection used for peer discovery.
         instance_id: Stable id of this instance, used to exclude itself from the
             discovered peer set.
+
+    Raises:
+        ValueError: If ``serve_local_l2`` is set on a server with several L1
+            managers, or with an L1 read TTL not above the lookup and load
+            timeouts together.
     """
 
     module_name = "p2p_controller"
@@ -203,6 +215,23 @@ class P2PController(DiscoverableModule, EngineModule):
         coordinator_config: CoordinatorConfig,
         instance_id: str,
     ) -> None:
+        if p2p_config.serve_local_l2 and ctx.storage_manager.is_multi_l1:
+            # With several L1s an L2 load lands in the adapter's affinity L1,
+            # which may not be the L1 the transfer channel exposes to peers.
+            raise ValueError("--p2p-serve-local-l2 requires a single L1 manager")
+        if p2p_config.serve_local_l2:
+            # A peer's read lock lives from the lookup (which may wait on an
+            # L2 load) to the end of its read, so the TTL must outlast both;
+            # a lookup the requester gave up on is left to this TTL.
+            read_ttl = ctx.storage_manager.get_l1_manager_by_tags(
+                _P2P_L1_TAGS
+            ).config.read_ttl_seconds
+            if read_ttl <= p2p_config.lookup_timeout + p2p_config.load_timeout:
+                raise ValueError(
+                    f"--p2p-serve-local-l2 needs --l1-read-ttl-seconds ({read_ttl}) "
+                    "above --p2p-lookup-timeout plus --p2p-load-timeout "
+                    f"({p2p_config.lookup_timeout} + {p2p_config.load_timeout})"
+                )
         self._ctx = ctx
         self._p2p_config = p2p_config
         self._instance_id = instance_id
@@ -317,8 +346,10 @@ class P2PController(DiscoverableModule, EngineModule):
     ) -> int:
         """Submit a lookup and lock.
 
-        Read-locks every L1-resident key (sparse; gaps allowed), not only
-        the contiguous prefix.
+        Read-locks every key resident in the DRAM L1 (sparse; gaps allowed),
+        not only the contiguous prefix. With ``serve_local_l2``, keys found only in
+        local storage L2 are loaded into the DRAM L1 and locked too, so the
+        result may stay pending until those loads finish.
 
         Args:
             keys: the list of object keys to look up and lock.
@@ -339,15 +370,21 @@ class P2PController(DiscoverableModule, EngineModule):
 
         key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
         if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
-            # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
+            # NOTE: only objects in the local DRAM L1 (the L1 registered with
+            # the transfer channel) are locked, from no other L1; with
+            # serve_local_l2, keys in local storage L2 are first loaded into that
+            # L1. "full" keeps every found key, gaps allowed.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
                     fetching_policy="full",
                     allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-                    allowed_l2_memory_tags=frozenset(),
+                    allowed_l2_memory_tags=(
+                        frozenset({_P2P_SERVE_L2_TAGS})
+                        if self._p2p_config.serve_local_l2
+                        else frozenset()
+                    ),
+                    priority=PrefetchPriority.PEER,
                 ),
                 external_request_id=f"p2p-{task_id}",
             )
@@ -410,7 +447,7 @@ class P2PController(DiscoverableModule, EngineModule):
 
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
-            # Still in progress (only possible once L2 prefetch is enabled).
+            # Still loading from L2 (serve_local_l2); the peer asks again.
             return None
 
         addresses = self._build_addresses(job, result.hit_cells)

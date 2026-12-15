@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchPriority,
     PrefetchResult,
     ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
@@ -119,6 +120,52 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     assert spec.fetching_policy == "full"
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
+
+
+def test_serve_local_l2_allows_local_storage_l2_only():
+    """With serve_local_l2 the lookup also loads from local storage L2, never from
+    remote tiers such as the P2P adapters themselves, at PEER priority so it
+    does not wait for local lookups that may wait for this peer."""
+    ctx = MagicMock()
+    ctx.storage_manager.is_multi_l1 = False
+    ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = (
+        300
+    )
+    controller = P2PController(
+        ctx, P2PConfig(serve_local_l2=True), CoordinatorConfig(), instance_id="self"
+    )
+    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+
+    (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
+    assert spec.allowed_l2_memory_tags == frozenset(
+        {MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)}
+    )
+    assert spec.allowed_l1_memory_tags == frozenset(
+        {MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)}
+    )
+    assert spec.priority == PrefetchPriority.PEER
+
+
+def test_serve_local_l2_rejects_multi_l1():
+    """An L2 load could land in an L1 peers cannot read, so serve_local_l2 needs a
+    single L1."""
+    ctx = MagicMock()
+    ctx.storage_manager.is_multi_l1 = True
+    with pytest.raises(ValueError, match="single L1"):
+        P2PController(
+            ctx, P2PConfig(serve_local_l2=True), CoordinatorConfig(), instance_id="self"
+        )
+
+
+def test_serve_local_l2_rejects_a_read_ttl_within_the_timeouts():
+    """A peer's read lock must outlast its lookup and its read, so
+    serve_local_l2 needs a TTL above the lookup and load timeouts together."""
+    ctx = MagicMock()
+    ctx.storage_manager.is_multi_l1 = False
+    ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = 60
+    config = P2PConfig(serve_local_l2=True, lookup_timeout=30.0, load_timeout=30.0)
+    with pytest.raises(ValueError, match="read-ttl"):
+        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
 
 
 def test_lookup_and_lock_rows_in_first_seen_order() -> None:
