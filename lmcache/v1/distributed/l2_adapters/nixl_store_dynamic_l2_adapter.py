@@ -488,7 +488,22 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         are returned in ``overlapping``.
         """
         result = _StoreRound()
-        reserved_keys: list[tuple[ObjectKey, int]] = []
+        # Keys this round still holds in ``_inflight_stores``, with the bytes
+        # reserved for each. A key leaves when it is committed or released.
+        reserved: dict[ObjectKey, int] = {}
+
+        async def store_one(key: ObjectKey, mem_indices: list[int]) -> None:
+            try:
+                await self.nixl_agent.dynamic_store(mem_indices, key)
+            except BaseException:
+                # Release the key now, not after the whole gather, so a task
+                # waiting for it can retry while this round's other writes
+                # are still running.
+                with self._lock:
+                    self._release_inflight_store_locked(key)
+                    self._total_bytes -= reserved.pop(key)
+                raise
+
         try:
             # ── Phase 1: reserve capacity and build the coroutine list ────────
             # Each entry in ``prepared`` carries everything needed to either
@@ -516,12 +531,12 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                         asyncio.get_running_loop().create_future()
                     )
                     self._total_bytes += mem_size
-                    reserved_keys.append((key, mem_size))
+                    reserved[key] = mem_size
 
                 mem_indices = self.nixl_agent.get_memory_indices(
                     obj.meta.address, mem_size
                 )
-                coros.append(self.nixl_agent.dynamic_store(mem_indices, key))
+                coros.append(store_one(key, mem_indices))
                 prepared.append((key, mem_size, obj))
 
             # ── Phase 2: run all DMA writes concurrently ──────────────────────
@@ -534,13 +549,10 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     prepared, results, strict=True
                 ):
                     if isinstance(outcome, BaseException):
+                        # ``store_one`` already released and un-reserved it.
                         logger.error(
                             "Dynamic NIXL store failed for key %s: %r", key, outcome
                         )
-                        # Un-reserve so capacity accounting stays correct.
-                        with self._lock:
-                            self._release_inflight_store_locked(key)
-                            self._total_bytes -= mem_size
                         result.success = False
                     else:
                         store_obj = NixlStoreObj(
@@ -556,6 +568,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                             self._release_inflight_store_locked(key)
                             self._memory_objects[key] = store_obj
                             store_obj.decrease_pin_count()
+                        del reserved[key]
                         result.stored_keys.append(key)
                         result.stored_sizes.append(mem_size)
         except Exception:
@@ -563,13 +576,13 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             result.success = False
         finally:
             if not result.success:
-                # Un-reserve any reserved keys that were not successfully
-                # stored and committed
+                # Un-reserve the keys this round still holds. A key it
+                # already released may be in flight again for another task,
+                # and that reservation must be left alone.
                 with self._lock:
-                    for key, mem_size in reserved_keys:
-                        if key in self._inflight_stores:
-                            self._release_inflight_store_locked(key)
-                            self._total_bytes -= mem_size
+                    for key, mem_size in reserved.items():
+                        self._release_inflight_store_locked(key)
+                        self._total_bytes -= mem_size
         return result
 
     def _execute_lookup_in_the_loop(
