@@ -1581,14 +1581,22 @@ def test_heartbeat_lazy_start_wires_callback_before_start(fake_adapter) -> None:
 def test_worker_probes_selected_registration_and_skips_released_kv(
     fake_adapter, monkeypatch: pytest.MonkeyPatch, engine_driven: bool
 ) -> None:
-    """Sleep uses ordinary PING and never treats released KV as missing."""
+    """Active KV is checked directly and sleep uses ordinary PING."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
     if engine_driven:
         adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
     adapter.submit_store_request("start-probe", _op([[0]]), None)
     probe = FakeHeartbeatThread.instances[0].probe_callback
     assert probe is not None
+    client.ping_registered.return_value.result.return_value = True
+    assert probe() is True
+    client.get_experimental.assert_not_called()
+    client.ping_registered.reset_mock()
+
     client.ping_registered.return_value.result.return_value = False
     assert probe() is False
     expected_type = (
@@ -1818,6 +1826,23 @@ def test_dropped_retrieve_reported_once_via_healthy_get_finished(
 
     _ret_stores, finished_retrieves = adapter.get_finished(set())
     assert finished_retrieves == set()
+
+
+def test_polls_with_no_finished_requests_report_each_transfer_once(
+    fake_adapter,
+) -> None:
+    """vLLM polls ``get_finished(set())`` between steps. A finished retrieve
+    is reported on the first poll, and a finished store only once vLLM has
+    reported its request finished."""
+    adapter, _send_mock, _ = fake_adapter
+    adapter.transfer_ctx = MagicMock()
+    adapter.submit_retrieve_request("load", _op([[1]]), MagicMock())
+    adapter.submit_store_request("store", _op([[2]]), MagicMock())
+
+    assert adapter.get_finished(set()) == (set(), {"load"})
+    assert adapter.get_finished(set()) == (set(), set())
+    assert adapter.get_finished({"store"}) == ({"store"}, set())
+    assert adapter.get_finished(set()) == (set(), set())
 
 
 def test_shutdown_stops_heartbeat_before_unregister(fake_adapter) -> None:
