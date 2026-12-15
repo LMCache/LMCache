@@ -63,13 +63,20 @@ def test_legacy_grpc_fallback_shares_registration_probe_timeout(
         clock.return_value = 10.75
         return []
 
+    ping_future = MagicMock(spec=MessagingFuture)
+    ping_future.result.return_value = True
+
+    def submit_ping(instance_id: int) -> MagicMock:
+        clock.return_value = 10.875
+        return ping_future
+
     client.ping_registered.return_value.result.side_effect = reject_probe
     client.get_experimental.return_value.result.side_effect = discover
-    client.ping.return_value.result.return_value = True
+    client.ping.side_effect = submit_ping
 
     assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is True
     client.ping.assert_called_once_with(42)
-    client.ping.return_value.result.assert_called_once_with(timeout=0.25)
+    ping_future.result.assert_called_once_with(timeout=0.125)
 
 
 @pytest.mark.parametrize(
@@ -123,7 +130,7 @@ def test_expired_registration_probe_skips_fallback(
     client.ping.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["ping_registered", "get_experimental"])
+@pytest.mark.parametrize("operation", ["ping_registered", "get_experimental", "ping"])
 def test_cancel_probe_when_submission_exhausts_deadline(
     monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -143,12 +150,17 @@ def test_cancel_probe_when_submission_exhausts_deadline(
         client.ping_registered.return_value.result.side_effect = MPRequestError(
             "UNIMPLEMENTED", "registration probe is unavailable"
         )
-        client.get_experimental.side_effect = submit
+        if operation == "get_experimental":
+            client.get_experimental.side_effect = submit
+        else:
+            client.get_experimental.return_value.result.return_value = []
+            client.ping.side_effect = submit
 
     assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is None
     future.cancel.assert_called_once_with()
     future.result.assert_not_called()
-    client.ping.assert_not_called()
+    if operation != "ping":
+        client.ping.assert_not_called()
 
 
 @pytest.mark.parametrize("first_recovery", [True, False])

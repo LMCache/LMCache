@@ -90,7 +90,8 @@ def probe_worker_registration(
 
     If the registration probe fails, fall back to an ordinary ping only when
     capability discovery confirms the server does not support the probe.
-    Cancel outstanding probes when the shared deadline expires.
+    All three requests share one deadline, including time spent submitting
+    each request. Cancel outstanding probes when that deadline expires.
 
     Args:
         req_client: Client used for the probe and any compatibility requests.
@@ -119,10 +120,14 @@ def probe_worker_registration(
         return None
     if features is None or "ping_registered" in features:
         return None
-    remaining = deadline - time.monotonic()
-    if remaining > 0 and send_ping(req_client, remaining, instance_id):
-        return True
-    return None
+    if time.monotonic() >= deadline:
+        return None
+    try:
+        ping_future = req_client.ping(instance_id)
+        return True if _wait_for_probe(ping_future, deadline) else None
+    except REQUEST_FAILURES:
+        logger.debug("Worker heartbeat fallback ping failed", exc_info=True)
+        return None
 
 
 class HeartbeatThread(PeriodicThread):
