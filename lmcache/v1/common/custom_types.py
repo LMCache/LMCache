@@ -381,6 +381,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass

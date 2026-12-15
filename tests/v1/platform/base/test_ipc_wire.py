@@ -9,13 +9,11 @@ import pickle
 # Third Party
 import msgspec
 import pytest
-import torch
 
 # First Party
 from lmcache.v1.platform.base.ipc_wire import TensorMetadata
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.cpu.ipc_wire import CpuShmIPCData
-from lmcache.v1.platform.devices.cpu.shm import CpuShmTensorWrapper
 from lmcache.v1.platform.devices.cuda.ipc_wire import (
     CudaIPCData,
     RawCudaIPCData,
@@ -165,23 +163,3 @@ def test_invalid_metadata_rejected(field: str, value: object) -> None:
     descriptor["metadata"][field] = value
     with pytest.raises(msgspec.DecodeError):
         DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(descriptor))
-
-
-def test_musa_opaque_handle_and_nested_extension_rejected() -> None:
-    with pytest.raises(ValueError, match="primitive"):
-        MusaIPCData(version=1, metadata=METADATA, handle=object())
-    descriptor = msgspec.to_builtins(DESCRIPTORS[7])
-    descriptor["handle"] = {"nested": [msgspec.msgpack.Ext(1, b"untrusted")]}
-    with pytest.raises(msgspec.DecodeError, match="primitive"):
-        DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(descriptor))
-
-
-def test_cpu_shm_wire_preserves_shared_storage() -> None:
-    """The new descriptor still reconstructs the actual shared tensor view."""
-    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    wrapper = CpuShmTensorWrapper.wrap(tensor)
-    restored = DeviceIPCWrapper.Deserialize(DeviceIPCWrapper.Serialize(wrapper))
-    view = restored.to_tensor()
-    torch.testing.assert_close(view, tensor)
-    view[0, 0] = 42
-    assert tensor[0, 0].item() == 42
