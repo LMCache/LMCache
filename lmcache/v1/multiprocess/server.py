@@ -92,6 +92,7 @@ class MPCacheServer:
         context: The shared engine context.
         modules: Engine modules in construction and handler-registration order.
         p2p_server: Independent peer listener owned by this engine lifecycle.
+        configured_engine: Cache engine backend selected by the server config.
     """
 
     def __init__(
@@ -99,10 +100,12 @@ class MPCacheServer:
         context: MPCacheServerContext,
         modules: list[EngineModule],
         p2p_server: GrpcMultiprocessServerBase | None = None,
+        configured_engine: str = "default",
     ) -> None:
         self._context = context
         self._modules = modules
         self._p2p_server = p2p_server
+        self._configured_engine = configured_engine
 
     @property
     def context(self) -> MPCacheServerContext:
@@ -129,6 +132,7 @@ class MPCacheServer:
         status: dict = {
             "is_healthy": sm["is_healthy"],
             "engine_type": self.__class__.__name__,
+            "configured_engine": self._configured_engine,
             "chunk_size": self._context.default_chunk_size,
             "hash_algorithm": self._context.hash_algorithm_name,
             "active_sessions": self._context.session_manager.active_count(),
@@ -452,7 +456,9 @@ def _start_cache_server(
     with ExitStack() as startup_resources:
         # Registered before the peer listener is built, so a bind failure still
         # releases the modules and the context.
-        engine = MPCacheServer(ctx, components.modules)
+        engine = MPCacheServer(
+            ctx, components.modules, configured_engine=mp_config.engine_type
+        )
         startup_resources.callback(engine.close)
 
         p2p_server = None
