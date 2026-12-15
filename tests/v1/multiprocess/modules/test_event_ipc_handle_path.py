@@ -16,9 +16,9 @@ import torch
 # First Party
 from lmcache import device_ops
 from lmcache.utils import EngineType
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer
-from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
 from lmcache.v1.transport.rpc import get_rpc_spec
 from tests.v1.multiprocess.modules.event_ipc_test_utils import (
