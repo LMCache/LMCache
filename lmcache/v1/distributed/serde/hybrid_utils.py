@@ -46,7 +46,10 @@ class RecurrentStateAware:
 
     The resolver is installed through ``set_object_group_kind_resolver``
     (see :class:`~lmcache.v1.distributed.serde.base.Serializer`). Without
-    one, every object is treated as attention KV.
+    one, every object is treated as attention KV. With one, a key whose kind
+    it cannot resolve is an error, never attention KV: decoding a
+    recurrent-state frame as attention values would report corrupted state
+    as a hit.
     """
 
     _object_group_kind_resolver: ObjectGroupKindResolver | None = None
@@ -56,9 +59,24 @@ class RecurrentStateAware:
         self._object_group_kind_resolver = resolver
 
     def _is_recurrent_state(self, key: ObjectKey) -> bool:
-        """Whether ``key``'s object group is declared as recurrent state."""
+        """Whether ``key``'s object group is declared as recurrent state.
+
+        Raises:
+            ValueError: A resolver is installed but has no kind for ``key``
+                (e.g. its model was unregistered); the serde task fails and
+                a load reports a miss.
+        """
         resolver = self._object_group_kind_resolver
-        return resolver is not None and resolver(key) == "recurrent"
+        if resolver is None:
+            return False
+        kind = resolver(key)
+        if kind is None:
+            raise ValueError(
+                f"Object group {key.object_group_id} of model "
+                f"{key.model_name!r} has no registered kind; refusing to "
+                "guess its encoding"
+            )
+        return kind == "recurrent"
 
 
 def raw_layout_nbytes(layout_desc: MemoryLayoutDesc) -> int:

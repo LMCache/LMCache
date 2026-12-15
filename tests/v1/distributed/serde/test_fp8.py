@@ -239,9 +239,11 @@ _RECURRENT_GROUP = 1
 
 def _group_kind(key: ObjectKey) -> GroupKind | None:
     """Resolver for a model whose group 0 is attention and group 1 recurrent."""
-    return {_ATTN_GROUP: "attention", _RECURRENT_GROUP: "recurrent"}.get(
-        key.object_group_id
-    )
+    kinds: dict[int, GroupKind] = {
+        _ATTN_GROUP: "attention",
+        _RECURRENT_GROUP: "recurrent",
+    }
+    return kinds.get(key.object_group_id)
 
 
 def _key(object_group_id: int) -> ObjectKey:
@@ -446,6 +448,36 @@ def test_fp8_recurrent_frame_of_other_version_is_rejected() -> None:
     dst = _MultiTensorRecurrentObj(torch.zeros_like(raw), [shape], [torch.float32])
     with pytest.raises(ValueError):
         deserializer.deserialize(temp, dst, key)  # type: ignore[arg-type]
+
+
+def test_fp8_recurrent_frame_is_rejected_when_group_kind_is_lost() -> None:
+    """If the resolver loses a group's kind between store and decode (its last
+    worker unregistered), the frame is rejected rather than decoded as FP8
+    values, and the destination is left untouched."""
+    shape = torch.Size([1, 4, 1, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[torch.float32])
+    key = _key(_RECURRENT_GROUP)
+    serializer, _ = _codec_pair()
+    _, deserializer = _codec_pair(lambda _key: None)
+    raw = torch.randn(shape, dtype=torch.float32).view(torch.uint8).flatten()
+    temp = _FakeMemoryObj(
+        tensor=torch.zeros(
+            serializer.estimate_serialized_size_for_key(layout, key),
+            dtype=torch.uint8,
+        )
+    )
+    serializer.serialize(
+        _MultiTensorRecurrentObj(raw.clone(), [shape], [torch.float32]),  # type: ignore[arg-type]
+        temp,  # type: ignore[arg-type]
+        key,
+    )
+    # Single-tensor state: the FP8 attention path could decode it "successfully".
+    sentinel = torch.full(shape, 7.0, dtype=torch.float32)
+    dst = _FakeMemoryObj(tensor=sentinel.clone())
+
+    with pytest.raises(ValueError, match="no registered kind"):
+        deserializer.deserialize(temp, dst, key)  # type: ignore[arg-type]
+    assert torch.equal(dst.tensor, sentinel)
 
 
 def test_async_fp8_sizes_mixed_batch_and_fails_legacy_load() -> None:

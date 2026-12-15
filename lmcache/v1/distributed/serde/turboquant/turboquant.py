@@ -730,7 +730,8 @@ class TurboQuantDeserializer(RecurrentStateAware, Deserializer):
                 verbatim recurrent-state frame.
 
         Raises:
-            ValueError: If source or destination tensors are missing, if a
+            ValueError: If source or destination tensors are missing, if the
+                installed resolver has no kind for ``key``, if a
                 recurrent-state entry is not a current-version frame, if the
                 source buffer is too small, if the source dtype is not
                 ``torch.uint8``, or if the destination KV tensor layout is

@@ -101,14 +101,17 @@ classes and register a factory.
   any safety margin inside this method (the fp8 serializer returns
   `1.5 × num_elements` for exactly this reason).
 - Must only depend on `layout_desc` (shapes + dtypes). The wrapper
-  uses the first object's layout to size temps for the whole batch,
-  so a data-dependent estimate would break all-or-nothing allocation.
-- The wrapper actually calls
-  `SerdeProcessor.estimate_serialized_size_for_keys(layout_desc, keys)`,
-  which `AsyncSerdeProcessor` answers with the largest
-  `Serializer.estimate_serialized_size_for_key(layout_desc, key)` over the
-  batch's object groups. The per-key default ignores `key`; codecs that size
-  by object group kind (see below) override it.
+  reserves all temps of a task up front (all-or-nothing), so a
+  data-dependent estimate would break allocation.
+- The wrapper sizes **each temp for its own object**: it calls
+  `SerdeProcessor.estimate_serialized_size_for_keys(layout_desc, [key])`
+  with that object's layout and key, which `AsyncSerdeProcessor` answers
+  with `Serializer.estimate_serialized_size_for_key(layout_desc, key)`.
+  A task may mix layouts -- a prefetch loads every object group of a
+  request in one task, and recurrent state serializes larger than
+  attention KV -- so no object's size may be assumed from another's. The
+  per-key default ignores `key`; codecs that size by object group kind
+  (see below) override it.
 
 ### `Deserializer.deserialize(src, dst, key) -> None`
 
@@ -209,6 +212,20 @@ MPCacheServerContext
 `LayoutDescRegistry.find_object_group_kind(key)` resolves the kind from
 `(model_name, world size packed in kv_rank, object_group_id)`. Without a
 resolver every object is treated as attention KV.
+
+The wrapper does **not** hand the live registry to the codecs. Encode and
+decode run asynchronously after submission, and the last worker of a model
+can unregister in between: a live lookup would then return `None`, and FP8
+would decode a recurrent frame header as FP8 values and report a hit. So:
+
+1. `submit_store_task` / `submit_load_task` resolve each object group's
+   kind once and pin it (reference counted per group) until the task
+   finishes; the codecs resolve through the pins.
+2. A group with no registered kind at submission fails the store or
+   reports the load as a miss, without touching L2.
+3. A codec that is asked for a kind its resolver cannot give raises
+   `ValueError` instead of assuming attention KV, so the task fails and a
+   load reports a miss.
 
 Recurrent-state objects are stored as a versioned frame:
 

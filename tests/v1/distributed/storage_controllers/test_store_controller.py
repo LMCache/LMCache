@@ -11,6 +11,7 @@ the full integration without mocking internals.
 
 # Standard
 from typing import NoReturn
+import dataclasses
 import select
 import threading
 import time
@@ -21,6 +22,8 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import (
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
@@ -40,6 +43,8 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
 )
+from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
+from lmcache.v1.distributed.serde import SerdeConfig, create_serde_processor
 from lmcache.v1.distributed.storage_controllers.store_controller import (
     StoreController,
     StoreListener,
@@ -548,6 +553,100 @@ class TestStoreControllerSingleAdapter:
 
         ctrl.stop()
         adapter.close()
+
+
+class TestStoreControllerHybridSerde:
+    """Hybrid models put attention KV and recurrent state (Mamba/GDN) of the
+    same request in one store batch; their serialized sizes differ."""
+
+    ATTN_GROUP = 0
+    RECURRENT_GROUP = 1
+
+    @classmethod
+    def group_kind(cls, key: ObjectKey) -> GroupKind | None:
+        kinds: dict[int, GroupKind] = {
+            cls.ATTN_GROUP: "attention",
+            cls.RECURRENT_GROUP: "recurrent",
+        }
+        return kinds.get(key.object_group_id)
+
+    def test_attention_then_larger_recurrent_object_round_trips(
+        self, l1_manager
+    ):
+        """Attention KV first, then a recurrent object that serializes ~8x
+        larger, written in one batch, are both stored through FP8 serde and
+        load back in one mixed task: recurrent state bit-exact, attention KV
+        as its FP8 round trip. Sizing every temp from the first (attention)
+        object under-sizes the recurrent frame."""
+        inner = make_adapter()
+        wrapper = SerdeL2AdapterWrapper(
+            inner=inner,
+            serde=create_serde_processor(SerdeConfig(type="fp8")),
+            l1_manager=l1_manager,
+            object_group_kind_resolver=self.group_kind,
+        )
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[wrapper],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DefaultStorePolicy([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            attn_layout = MemoryLayoutDesc(
+                shapes=[torch.Size([2, 4, 16, 64])], dtypes=[torch.bfloat16]
+            )
+            recurrent_layout = MemoryLayoutDesc(
+                shapes=[torch.Size([1, 4, 1, 1024])], dtypes=[torch.float32]
+            )
+            layouts = [attn_layout, recurrent_layout]
+            keys = [
+                dataclasses.replace(make_object_key(0), object_group_id=group)
+                for group in (self.ATTN_GROUP, self.RECURRENT_GROUP)
+            ]
+            sources: list[torch.Tensor] = []
+            for key, layout in zip(keys, layouts, strict=True):
+                obj = l1_manager.reserve_write([key], [False], layout)[key][1]
+                assert obj is not None and obj.tensor is not None
+                obj.tensor.copy_(torch.randn_like(obj.tensor, dtype=torch.float32))
+                sources.append(obj.tensor.clone())
+            # One finish_write delivers both keys to the controller as one batch.
+            l1_manager.finish_write(keys)
+
+            assert wait_for_condition(
+                lambda: all(inner.debug_has_key(k) for k in keys)
+            ), "Both object groups should reach L2"
+
+            dst_keys = [
+                dataclasses.replace(k, chunk_hash=ObjectKey.IntHash2Bytes(1))
+                for k in keys
+            ]
+            dsts: list[MemoryObj] = []
+            for key, layout in zip(dst_keys, layouts, strict=True):
+                obj = l1_manager.reserve_write([key], [True], layout)[key][1]
+                assert obj is not None
+                dsts.append(obj)
+            task_id = wrapper.submit_load_task(keys, dsts)
+            results: list[Bitmap] = []
+
+            def load_done() -> bool:
+                bitmap = wrapper.query_load_result(task_id)
+                if bitmap is not None:
+                    results.append(bitmap)
+                return bool(results)
+
+            assert wait_for_condition(load_done), "Mixed load never completed"
+        finally:
+            ctrl.stop()
+            wrapper.close()
+
+        assert results[0].get_indices_list() == [0, 1]
+        attn_src, recurrent_src = sources
+        attn_dst, recurrent_dst = (d.tensor for d in dsts)
+        assert torch.equal(recurrent_dst, recurrent_src)
+        assert torch.equal(
+            attn_dst, attn_src.to(torch.float8_e4m3fn).to(attn_src.dtype)
+        )
 
 
 class TestStoreBudget:

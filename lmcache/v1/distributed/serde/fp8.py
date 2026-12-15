@@ -110,8 +110,9 @@ class Fp8QuantizationDeserializer(RecurrentStateAware, Deserializer):
 
         Raises:
             ValueError: A recurrent-state entry is not a current-version frame,
-                e.g. a legacy entry stored as one FP8 byte per element; the
-                wrapper reports it as a load miss.
+                e.g. a legacy entry stored as one FP8 byte per element, or the
+                installed resolver has no kind for ``key``; the wrapper
+                reports it as a load miss.
         """
         if self._is_recurrent_state(key):
             deserialize_recurrent_state(src, dst)
