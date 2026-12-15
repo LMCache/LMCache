@@ -1251,6 +1251,35 @@ class P2PL2Adapter(PeerL2AdapterBase):
         )
         return task_id
 
+    def abort_load_task(self, task_id: L2TaskId) -> None:
+        """Forget a load whose request was aborted, without cancelling it.
+
+        The task is queried once. A read that already finished, failed or
+        timed out is consumed as :meth:`query_load_result` would consume it,
+        so only its undrained or timed-out buffers stay pinned. A read still
+        running, or one whose status cannot be read, may still write its
+        destination buffers, so they are quarantined. The peer is unlocked as
+        usual: the read only reads the peer's memory, so a source reused
+        early can feed only these quarantined buffers.
+
+        Args:
+            task_id: The id ``submit_load_task`` returned.
+        """
+        task = self._load_tasks.get(task_id)
+        if task is None:
+            return
+        try:
+            # A finished transfer reports its result once; query it once.
+            if self.query_load_result(task_id) is not None:
+                return
+        except Exception:
+            # Must not raise (the caller is cleaning up an aborted request):
+            # an unreadable status is treated as a read still running.
+            logger.exception("P2P load task %d has no usable status", task_id)
+        if self._load_tasks.pop(task_id, None) is None:
+            return
+        self._quarantine_objects(task_id, task.objects, "was aborted")
+
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         task = self._load_tasks.get(task_id)
         if task is None:

@@ -87,7 +87,7 @@ the dropped bit positions back to keys; the result query is **non-idempotent**
 ## Delegation
 
 Everything other than the load-result query passes straight through to the
-inner adapter: store, lookup-and-lock, unlock, delete, the event fds,
+inner adapter (`abort_load_task` also forgets the task's stashed keys): store, lookup-and-lock, unlock, delete, the event fds,
 listener registration, usage, and global-eviction support. The fault layer
 holds no data of its own. `report_status()` returns the inner status annotated
 with a `fault_inject` sub-dict (`rate`, `seed`, `gap_indices`,

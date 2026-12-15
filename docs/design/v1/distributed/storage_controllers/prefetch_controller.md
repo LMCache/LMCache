@@ -224,7 +224,12 @@ decision: under `prefix` the fold, under `full` every locked cell, under
 (`_abort_request`): the three maps are walked to return L2 locks, delete
 staging buffers and release L1 read locks, an all-zero result is published,
 and the request is retired. `stop()` does the same for every in-flight
-request. Outstanding adapter tasks are left to complete on their own.
+request. Before the locks are returned, each load task still in flight is
+handed to its adapter's `abort_load_task`, which does not cancel the
+transfer: an adapter whose transfer may still write the staging buffers keeps
+them out of reuse (the P2P adapter pins them, as it already does for a timed
+out or undrained read). Outstanding lookup tasks are left to complete on their
+own.
 
 ## Policy
 
