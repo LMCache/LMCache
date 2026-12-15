@@ -99,6 +99,7 @@ def lookup(
         ctx.event_bus.has_subscribers.return_value = False
         layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
         registration = LayoutDescEntry(
+            model_key=("model", readers),
             chunk_size=4,
             token_hasher=ctx.token_hasher,
             layout_desc=layout,
