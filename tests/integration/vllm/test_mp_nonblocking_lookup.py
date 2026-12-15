@@ -70,7 +70,7 @@ class Client:
         self.frees: list[Any] = []
         self.ends: list[str] = []
         self.free_ack = ready(None)
-        self.end_ack: MessagingFuture[Any] = MessagingFuture()
+        self.end_ack = ready(None)
 
     def get_chunk_size(self) -> MessagingFuture[Any]:
         """Advertise the fixed chunk64 test geometry."""
@@ -401,54 +401,75 @@ def test_end_session_is_dropped_when_another_server_answers_before_the_late_call
     assert not adapter.is_healthy
 
 
-def test_reused_request_id_cancels_the_pending_end_session(
+def test_lookup_reusing_an_id_waits_until_the_old_session_has_ended(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter()
+    client.end_ack = MessagingFuture()
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    adapter.end_session("r")
+    adapter.cleanup_lookup_result("r")
+    first_ack, client.ack = client.ack, CheckedFuture()
+
+    def reuse() -> bool:
+        return adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+
+    assert not reuse() and adapter.check_lookup_result("r") is None
+    first_ack.set_result(None)
+    assert client.ends == ["r"]
+    assert not reuse() and adapter.check_lookup_result("r") is None
+    assert len(client.lookups) == 1
+
+    client.end_ack.set_result(None)
+    assert reuse() and len(client.lookups) == 2
+
+
+def test_ending_a_waiting_successor_keeps_the_old_end_session_order(
     make_adapter: AdapterFactory,
 ) -> None:
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     adapter.end_session("r")
     adapter.cleanup_lookup_result("r")
-
     first_ack, client.ack = client.ack, CheckedFuture()
-    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    first_ack.set_result(None)
+    assert not adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+
+    adapter.end_session("r")
     assert not client.ends
+    first_ack.set_result(None)
+    assert client.ends == ["r"]
 
 
-def test_end_session_goes_out_before_a_lookup_that_reuses_the_id(
+def test_unanswered_end_session_marks_the_server_unhealthy(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter(timeout=0.2)
+    client.end_ack = MessagingFuture()
+    adapter.end_session("r")
+    assert client.ends == ["r"]
+    assert adapter.check_lookup_result("r") is None
+
+    deadline = time.monotonic() + 5
+    while adapter.is_healthy and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert adapter.check_lookup_result("r") == 0
+
+
+def test_shutdown_lets_a_pending_end_session_go_out(
     make_adapter: AdapterFactory,
 ) -> None:
     adapter, (client,) = make_adapter()
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     adapter.end_session("r")
-    adapter.cleanup_lookup_result("r")
+    shutdown = threading.Thread(target=adapter.shutdown)
+    shutdown.start()
+    shutdown.join(0.2)
+    assert shutdown.is_alive()
 
-    first_ack, client.ack = client.ack, CheckedFuture()
-    sent: list[str] = []
-    lookup, end_session = client.lookup, client.end_session
-    reuse = threading.Thread(
-        target=adapter.maybe_submit_lookup_request,
-        args=("r", pack_token_ids(range(256))),
-    )
-
-    def record_lookup(
-        key: Any, tp_size: int, engine_id: str | None = None
-    ) -> MessagingFuture[Any]:
-        sent.append("LOOKUP")
-        return lookup(key, tp_size, engine_id)
-
-    def record_end_session(request_id: str) -> MessagingFuture[Any]:
-        # The scheduler reuses the ID while the old END_SESSION is being sent.
-        reuse.start()
-        reuse.join(0.2)
-        sent.append("END_SESSION")
-        return end_session(request_id)
-
-    client.lookup = record_lookup  # type: ignore[method-assign]
-    client.end_session = record_end_session  # type: ignore[method-assign]
-    first_ack.set_result(None)
-    reuse.join(5)
-    assert sent == ["END_SESSION", "LOOKUP"]
+    client.ack.set_result(None)
+    shutdown.join(5)
+    assert not shutdown.is_alive()
+    assert client.ends == ["r"]
 
 
 def test_no_status_query_after_cleanup(make_adapter: AdapterFactory) -> None:
