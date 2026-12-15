@@ -25,7 +25,10 @@ import httpx
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_coordinator.controllers.base import Controller
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.utils.histogram import (
     CHUNK_COUNT_BOUNDS,
     DURATION_SECONDS_BOUNDS,
@@ -93,7 +96,7 @@ class PrefetchStats:
     requests_abandoned: int = 0
 
 
-class PrefetchManager(Controller):
+class PrefetchManager(Controller, MetricSource):
     """Submit warm-prefetch requests to MP servers and proxy their status.
 
     The coordinator only relays, so to time prefetches it remembers each

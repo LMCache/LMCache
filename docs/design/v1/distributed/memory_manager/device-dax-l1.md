@@ -30,7 +30,7 @@ the memory manager, `BaseL1Manager`, `StorageManager`, and HTTP handlers. Manage
 raise it with a status code and message; HTTP handlers use its status code
 and `{"error": message}` payload to build the response.
 
-`lmcache/v1/memory_allocators/devdax_memory_allocator.py` defines
+`lmcache/v1/server_common/memory/allocators/devdax_memory_allocator.py` defines
 `DevDaxMemoryAllocator`, which owns the arena pool, the `host_mem_lock`, the
 per-arena `TensorMemoryAllocator` instances, the mmap lifecycle, and
 best-effort CUDA host-memory pinning. `_DevDaxArena` is the per-arena record.
@@ -320,7 +320,7 @@ remains the private allocator. The `shared` configuration is still rejected by
 
 A CXL [Shadow L1](../l1_manager/l1-manager-types.md#shadow-l1) uses the tensorless
 `BorrowedMemoryObj` in `memory_management.py`: a borrowing adapter binds its
-lease and `read_into(region_id, offset)` operation, not a local tensor. A
+lease and its batch read (`read_many`), not a local tensor. A
 Device-DAX adapter would need to acquire the orchestrator lease, apply the
 region's acquire fence, and keep the mapping GPU-registered until reads finish.
 Its release callback must follow the nonblocking `Lease` contract. The shadow

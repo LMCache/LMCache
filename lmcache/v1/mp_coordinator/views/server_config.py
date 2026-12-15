@@ -29,7 +29,9 @@ import threading
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ModuleMemoryCapacity, Tier
 from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
+from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventConsumer
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    Durability,
     DurableComponent,
     PersistenceType,
 )
@@ -42,7 +44,7 @@ logger = init_logger(__name__)
 UNDECLARED_CAPACITY = 0
 
 
-class ServerConfigRegistry(View):
+class ServerConfigRegistry(View, CacheEventConsumer, Durability, DurableComponent):
     """Thread-safe store of each MP server's declared capacities.
 
     A :class:`CacheEventConsumer`: :meth:`consume` accumulates ``config``

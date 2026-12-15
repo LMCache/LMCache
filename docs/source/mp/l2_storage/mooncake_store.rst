@@ -5,11 +5,11 @@ An L2 adapter backed by the native C++ Mooncake Store connector.  Uses
 `Mooncake <https://github.com/kvcache-ai/Mooncake>`_ for high-performance
 distributed KV cache storage with RDMA support.
 
-When Mooncake is configured with ``"protocol": "rdma"``, LMCache must also
-have a valid contiguous L1 memory region available.  The distributed storage
+When the client uses RDMA or requests NVMe-oF replicas, LMCache requires
+a contiguous L1 memory region for registration.  The distributed storage
 manager passes this L1 memory descriptor to the adapter factory automatically
 in MP mode.  If the descriptor is missing or invalid, adapter creation fails
-with ``ValueError`` instead of silently falling back to a non-RDMA path.
+with ``ValueError``.
 
 **Prerequisites -- Building with Mooncake support:**
 
@@ -58,9 +58,16 @@ If the Mooncake headers are not installed in the system include path
 
 **Mooncake fields:**
 
-All other keys in the JSON config (except ``type``, ``num_workers``,
-``per_op_workers``, and ``eviction``) are forwarded **as-is** to Mooncake's
-``setup_internal(ConfigDict)``.  Refer to the
+Set ``replica_num`` for memory replicas and ``nof_replica_num`` for NVMe-oF
+SSD replicas. These non-negative integer counts apply to both individual and
+batch writes. Omitted counts use the SDK defaults (one memory replica and zero
+SSD replicas). At least one count must be positive. Positive NoF counts
+require a configured NoF pool and a Mooncake SDK built with NoF.
+Compile the LMCache native Mooncake extension with the matching
+``-DUSE_NOF`` compiler flag.
+
+The connector forwards the remaining SDK settings to Mooncake's
+``setup_internal(ConfigDict)``. Refer to the
 `Mooncake documentation <https://github.com/kvcache-ai/Mooncake>`_
 for available setup keys (e.g., ``local_hostname``,
 ``metadata_server``, ``master_server_addr``, ``protocol``,
@@ -96,6 +103,55 @@ for available setup keys (e.g., ``local_hostname``,
       "protocol": "tcp"
     }'
 
+**SSD-only example (NVMe-oF over RDMA):**
+
+Reserve at least 1 GiB of free 2 MiB HugeTLB pages on the client for this
+example. Replace the client IP, master and metadata addresses, and RDMA
+device with those of your deployment. The server allocates a private L1 at
+startup and registers it before the first write. Leave ``--shm-name`` empty
+when using this configuration.
+
+.. code-block:: bash
+
+    lmcache server \
+      --supported-transfer-mode lmcache_driven \
+      --l1-size-gb 1 --no-l1-use-lazy --l1-use-hugepages \
+      --eviction-policy LRU \
+      --l2-adapter '{
+        "type": "mooncake_store",
+        "local_hostname": "192.0.2.10",
+        "metadata_server": "http://192.0.2.20:8080/metadata",
+        "master_server_addr": "192.0.2.20:50051",
+        "protocol": "rdma",
+        "rdma_devices": "mlx5_0",
+        "global_segment_size": "0",
+        "local_buffer_size": "0",
+        "replica_num": 0,
+        "nof_replica_num": 1
+      }'
+
+To use TCP for the Mooncake Transfer Engine, change ``"protocol": "rdma"`` to
+``"protocol": "tcp"`` and omit ``rdma_devices``. Omitting ``protocol`` also
+selects TCP. In both cases LMCache still registers L1 for the SPDK initiator.
+The NVMe-oF target address and transport are configured separately. An SSD
+exported over NVMe/RDMA continues to use RDMA for SSD reads and writes.
+
+When the adapter starts, it queries the logical sector size of each mounted
+NoF namespace. Mooncake chooses the SSD after LMCache submits the buffer, so
+LMCache rounds writes to the largest sector size in the pool. For example,
+an 8 MiB KV chunk encrypted with ``aesgcm`` has an 8,388,637-byte frame.
+It occupies 8,389,120 bytes on a 512-byte-sector pool and 8,392,704 bytes
+on a pool containing a 4 KiB-sector SSD. Padding is zeroed before the write.
+
+Set ``--l1-align-bytes`` (default 4096) to a multiple of every target's
+logical sector size. If the namespace list or sector sizes are unavailable
+(including when the master address is an HA discovery URI), LMCache logs
+a warning and writes the full aligned L1 slot. Recreate the adapter after
+adding a target with a larger sector size. Reads expose the full destination
+slot. For records written by older clients, the destination slot must be
+at least as large as the original padded record. Decryption uses the
+original frame length.
+
 For full Mooncake setup instructions (master service, metadata server,
 etc.), see `Mooncake <https://github.com/kvcache-ai/Mooncake>`_ .
 
@@ -105,7 +161,7 @@ etc.), see `Mooncake <https://github.com/kvcache-ai/Mooncake>`_ .
 - When using ``protocol: "rdma"``, it is recommended to disable lazy L1
   allocation with ``--no-l1-use-lazy`` so the L1 buffer is fully allocated
   before Mooncake registers it.
-- ``protocol: "tcp"`` does not require L1 preregistration.
+- TCP with only memory replicas does not require L1 preregistration.
 - If Mooncake RDMA initialization fails at adapter creation time, verify that
   LMCache L1 memory is enabled and that the descriptor has a non-zero pointer
   and size.

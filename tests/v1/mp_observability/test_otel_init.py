@@ -3,13 +3,14 @@
 
 # Standard
 from types import ModuleType
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import os
 import sys
 import threading
 
 # Third Party
 from prometheus_client.parser import text_string_to_metric_families
+import grpc
 import pytest
 
 # First Party
@@ -24,6 +25,9 @@ from lmcache.v1.mp_observability.otel_init import (
     init_otel_metrics,
 )
 
+# Saved before the autouse fixture below replaces it.
+_grpc_observability_version = otel_init._grpc_observability_version
+
 
 @pytest.fixture(autouse=True)
 def _mock_otel_provider(monkeypatch):
@@ -35,6 +39,14 @@ def _mock_otel_provider(monkeypatch):
     monkeypatch.setattr(otel_init, "_GRPC_METRICS_ENABLED", False)
     monkeypatch.setattr(otel_init, "_METRICS_RESOURCE", None)
     monkeypatch.setattr(otel_init, "_METRICS_SOURCES", [])
+
+
+@pytest.fixture(autouse=True)
+def _matching_grpcio_observability(monkeypatch):
+    """Keep the installed grpcio-observability version out of these tests."""
+    monkeypatch.setattr(
+        otel_init, "_grpc_observability_version", lambda: grpc.__version__
+    )
 
 
 def test_init_otel_metrics_starts_http_server_by_default():
@@ -159,6 +171,58 @@ def test_init_grpc_otel_metrics_is_idempotent(monkeypatch):
     monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", object())
 
     init_grpc_otel_metrics(object())
+
+
+@pytest.mark.parametrize("plugin_version", ["1.78.0", None])
+def test_init_grpc_otel_metrics_skips_unverified_plugin(monkeypatch, plugin_version):
+    plugin_cls = MagicMock()
+    module = ModuleType("grpc_observability")
+    module.OpenTelemetryPlugin = plugin_cls
+    monkeypatch.setitem(sys.modules, "grpc_observability", module)
+    monkeypatch.setattr(otel_init.sys, "platform", "linux")
+    monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
+    monkeypatch.setattr(grpc, "__version__", "1.81.1")
+    monkeypatch.setattr(
+        otel_init, "_grpc_observability_version", lambda: plugin_version
+    )
+
+    with patch("lmcache.v1.mp_observability.otel_init.logger.warning") as mock_warning:
+        init_grpc_otel_metrics(object())
+
+    plugin_cls.assert_not_called()
+    mock_warning.assert_called_once()
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_grpc_observability_version_checks_the_imported_copy(
+    monkeypatch, tmp_path, shadowed
+):
+    imported = tmp_path / "imported"
+    (imported / "grpc_observability").mkdir(parents=True)
+    (imported / "grpc_observability" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(imported))
+    monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+    dist = MagicMock(version="1.85.4")
+    dist.locate_file.side_effect = lambda name: (
+        (tmp_path / "installed" if shadowed else imported) / name
+    )
+    monkeypatch.setattr(otel_init.metadata, "distribution", lambda name: dist)
+
+    assert _grpc_observability_version() == (None if shadowed else "1.85.4")
+
+
+def test_grpc_observability_version_ignores_missing_metadata(monkeypatch, tmp_path):
+    (tmp_path / "grpc_observability").mkdir()
+    (tmp_path / "grpc_observability" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "grpc_observability", raising=False)
+    dist = MagicMock()
+    dist.locate_file.side_effect = lambda name: tmp_path / name
+    # What importlib_metadata raises when the METADATA file is missing.
+    type(dist).version = PropertyMock(side_effect=TypeError)
+    monkeypatch.setattr(otel_init.metadata, "distribution", lambda name: dist)
+
+    assert _grpc_observability_version() is None
 
 
 def test_init_grpc_otel_metrics_skips_non_linux_without_warning(monkeypatch):

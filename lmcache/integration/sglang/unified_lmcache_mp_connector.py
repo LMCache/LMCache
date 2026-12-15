@@ -14,6 +14,7 @@ from __future__ import annotations
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -29,7 +30,14 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheStoreOperation,
     SGLangKVComponentGroup,
 )
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.engine_dtype import (
+    KV_DTYPE_TAG_NAME,
+    kv_dtype_tag_code,
+)
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
 
 if TYPE_CHECKING:
     # First Party
@@ -40,6 +48,42 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MQ_TIMEOUT_SECONDS = 300.0
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+
+def pack_token_prefix(token_ids: Sequence[int], end: int) -> bytes:
+    """Encode a token prefix for the SGLang connector's lookup and store APIs.
+
+    Args:
+        token_ids: The token IDs backing the prefix.
+        end: Exclusive token index, using Python slice semantics.
+
+    Returns:
+        The packed token prefix accepted by the SGLang connector.
+
+    Raises:
+        OverflowError: If a selected token ID does not fit in the wire format.
+    """
+    return pack_token_ids(token_ids, end=end)
+
+
+def _token_count(token_ids: Sequence[int] | bytes) -> int:
+    """Count tokens in an unpacked sequence or a packed prefix.
+
+    Args:
+        token_ids: Token IDs or their big-endian uint32 wire representation.
+
+    Returns:
+        The number of tokens in the prefix.
+
+    Raises:
+        ValueError: If a packed buffer ends with an incomplete token.
+    """
+    if isinstance(token_ids, bytes):
+        count, remainder = divmod(len(token_ids), TOKEN_STRIDE)
+        if remainder:
+            raise ValueError("Packed SGLang tokens must contain whole uint32 words")
+        return count
+    return len(token_ids)
 
 
 class _ImmediateFuture:
@@ -61,6 +105,29 @@ class _ImmediateFuture:
 
     def retain_reference(self, value: object) -> None:
         del value
+
+
+#: Identity tags are capped at 256 characters; a longer list is digested.
+_MAX_DTYPE_TAG_LEN = 256
+_DTYPE_TAG_DIGEST_PREFIX = "sha256:"
+
+
+def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
+    """Return the per-group dtype signature for the identity tag.
+
+    Groups are separated by ``;`` and tensors by ``,`` in registration order.
+    A signature over ``_MAX_DTYPE_TAG_LEN`` becomes its SHA-256 digest.
+    """
+    group_codes: list[list[str]] = [
+        [kv_dtype_tag_code(tensor.dtype) for tensor in group.kv_tensors]
+        for group in groups
+    ]
+    readable = ";".join(",".join(codes) for codes in group_codes)
+    if len(readable) <= _MAX_DTYPE_TAG_LEN:
+        return readable
+    payload = json.dumps(group_codes, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{_DTYPE_TAG_DIGEST_PREFIX}{digest}"
 
 
 class UnifiedLMCacheMPConnector:
@@ -247,6 +314,7 @@ class UnifiedLMCacheMPConnector:
         )
 
         self.model_name = model_config.model_path
+        self._model_revision: str | None = model_config.revision
         (
             self.tp_size,
             self.tp_rank,
@@ -280,6 +348,8 @@ class UnifiedLMCacheMPConnector:
         self.device = kv_tensors[0].device
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._kv_caches = {f"kv_{i}": tensor for i, tensor in enumerate(kv_tensors)}
+        # One entry per registered group: groups can disagree on dtype.
+        self._kv_dtype_tag = _groups_kv_dtype_tag(wire_groups)
         self._kv_groups = tuple(wire_groups)
         (
             self._engine_group_info_specs,
@@ -467,33 +537,45 @@ class UnifiedLMCacheMPConnector:
     def ready_prefix_count(
         self, operations: Sequence[LMCacheLoadOperation | LMCacheStoreOperation]
     ) -> int:
-        """Return the cross-rank count of ready leading operations.
+        """Return the cross-rank count of ready leading operations."""
+        return self.ready_prefix_counts(operations)[0]
 
-        Synchronize store progress resets across TP/PP ranks.
+    def ready_prefix_counts(
+        self, *operation_groups: Sequence[LMCacheLoadOperation | LMCacheStoreOperation]
+    ) -> tuple[int, ...]:
+        """Agree on the ready prefix of each operation group in one collective.
+
+        Every rank supplies groups in the same order. Each count stops at the
+        first unready operation in its group. Communicate a store progress
+        reset in the same reduction, even when all groups are empty.
         """
-        count = 0
-        for operation in operations:
-            try:
-                ready = operation.query()
-            except Exception:
-                logger.exception(
-                    "LMCache operation readiness polling failed for %s",
-                    operation.request_id,
-                )
-                ready = True
-            if not ready:
-                break
-            count += 1
+        counts = []
+        for operations in operation_groups:
+            count = 0
+            for operation in operations:
+                try:
+                    ready = operation.query()
+                except Exception:
+                    logger.exception(
+                        "LMCache operation readiness polling failed for %s",
+                        operation.request_id,
+                    )
+                    ready = True
+                if not ready:
+                    break
+                count += 1
+            counts.append(count)
         with self._heartbeat_lock:
             keep_store_progress = not self._needs_store_progress_reset
             self._needs_store_progress_reset = False
         tensor = torch.tensor(
-            [count, int(keep_store_progress)], dtype=torch.int64, device="cpu"
+            [*counts, int(keep_store_progress)], dtype=torch.int64, device="cpu"
         )
         self._parallel_all_reduce(tensor, dist.ReduceOp.MIN)
-        if not tensor[1].item():
+        counts = tensor.tolist()
+        if not counts.pop():
             self._store_submitted_tokens.clear()
-        return int(tensor[0].item())
+        return tuple(counts)
 
     def _sync_leader_int(self, value: int) -> int:
         tensor = torch.tensor([value], dtype=torch.int64, device="cpu")
@@ -519,12 +601,38 @@ class UnifiedLMCacheMPConnector:
             dist.all_reduce(tensor, op=op, group=self.pp_group)
 
     def register_kv_cache(self) -> None:
-        """Register SGLang KV tensors with the selected transfer context."""
+        """Register SGLang KV tensors on every rank before starting heartbeats.
+
+        Initial registration synchronizes over the scheduler's TP and PP groups.
+        The process groups' timeouts bound the wait for a missing rank.
+
+        Raises:
+            RuntimeError: A rank failed to register, synchronization failed, or
+                this connector was already registered or closed.
+        """
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
-        if not self._register_transfer_context():
-            raise RuntimeError("LMCache connector closed during KV registration")
-        self._registered = True
+
+        registration_error: Exception | None = None
+        try:
+            if not self._register_transfer_context():
+                raise RuntimeError("LMCache connector closed during KV registration")
+            self._registered = True
+        except Exception as exc:
+            registration_error = exc
+
+        try:
+            # An IPC import on a peer can hold the LMCache server's GIL long
+            # enough to starve heartbeats during startup.
+            if not self._sync_success(registration_error is None):
+                if registration_error is not None:
+                    raise registration_error
+                raise RuntimeError("LMCache KV registration failed on another rank")
+        except Exception:
+            self.close()
+            raise
+
+        self._ensure_heartbeat_started()
 
     def _register_transfer_context(self) -> bool:
         """Build, register, and publish a replacement transfer context."""
@@ -592,7 +700,7 @@ class UnifiedLMCacheMPConnector:
         return True
 
     def _ensure_heartbeat_started(self) -> None:
-        """Lazily start health checks on the first cache operation."""
+        """Start health checks once after registration or on cache I/O."""
         if self._heartbeat is not None:
             return
 
@@ -606,12 +714,29 @@ class UnifiedLMCacheMPConnector:
                 instance_id=self.instance_id,
                 name="sglang-lmcache-heartbeat",
             )
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.register_recover_callback(
                 self._reregister_kv_cache_after_recovery
             )
             heartbeat.register_healthy_callback(self._mark_healthy)
             self._heartbeat = heartbeat
             heartbeat.start()
+
+    def _probe_registration(self) -> bool | None:
+        """Check the registration used by the active transfer context."""
+        with self._transfer_ctx_lock:
+            context = self._transfer_ctx
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        return probe_worker_registration(
+            self._req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _reregister_kv_cache_after_recovery(self) -> bool:
         """Re-register KV tensors and request a store progress reset."""
@@ -656,15 +781,27 @@ class UnifiedLMCacheMPConnector:
         end: int,
         worker_id: Optional[int],
         request_configs: Optional[dict[str, Any]] = None,
-    ) -> Any:
-        # First Party
-        from lmcache.v1.common.custom_types import IPCCacheServerKey
-
-        return IPCCacheServerKey.from_token_ids(
+    ) -> IPCCacheServerKey:
+        """Build the RPC key for a token range of the full prefix."""
+        if self._model_revision:
+            request_configs = {
+                **(request_configs or {}),
+                "lmcache.tag.revision": self._model_revision,
+            }
+        dtype_tag = getattr(self, "_kv_dtype_tag", "")
+        if dtype_tag:
+            request_configs = {
+                **(request_configs or {}),
+                KV_DTYPE_TAG_NAME: dtype_tag,
+            }
+        token_ids = operation.token_ids
+        return IPCCacheServerKey(
             model_name=self.model_name,
             world_size=self.kv_world_size,
             worker_id=worker_id,
-            token_ids=operation.token_ids,
+            token_bytes=(
+                token_ids if isinstance(token_ids, bytes) else pack_token_ids(token_ids)
+            ),
             start=start,
             end=end,
             request_id=operation.request_id,
@@ -675,25 +812,42 @@ class UnifiedLMCacheMPConnector:
     def submit_lookup(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         *,
         local_hit_tokens: int,
         cache_salt: str,
     ) -> LMCacheLookupOperation:
+        """Submit a lookup and retain the prefix for retrieve and lock release.
+
+        Args:
+            request_id: Request that owns the lookup.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+                Unpacked token IDs are copied before being retained.
+            local_hit_tokens: Tokens already present in the SGLang cache.
+            cache_salt: Salt used to namespace cache keys.
+
+        Returns:
+            The lookup to poll for the aligned hit length.
+
+        Raises:
+            ValueError: If a packed buffer ends with an incomplete token.
+        """
         self._ensure_heartbeat_started()
 
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
         operation = LMCacheLookupOperation(
             request_id=request_id,
-            token_ids=list(token_ids),
+            token_ids=token_ids if isinstance(token_ids, bytes) else list(token_ids),
             local_hit_tokens=int(local_hit_tokens),
             cache_salt=cache_salt,
         )
-        self._lookups[request_id] = operation
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
-        if aligned_end == 0:
+        if aligned_end == 0 or (
+            self.kv_world_size == 1 and operation.local_hit_tokens >= aligned_end
+        ):
             operation.total_hit_tokens = 0
             return operation
 
+        self._lookups[request_id] = operation
         submitted = True
         # The existing submission consensus propagates leader health without
         # adding a second collective to every lookup.
@@ -767,7 +921,9 @@ class UnifiedLMCacheMPConnector:
         result = self._sync_leader_int(result)
         if result < 0:
             return None
-        aligned_end = len(operation.token_ids) // self.chunk_size * self.chunk_size
+        aligned_end = (
+            _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
+        )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
@@ -1097,21 +1253,38 @@ class UnifiedLMCacheMPConnector:
     def submit_store(
         self,
         request_id: str,
-        token_ids: list[int],
+        token_ids: Sequence[int] | bytes,
         device_indices: list[torch.Tensor] | torch.Tensor,
         *,
         device_indices_start: int,
         cache_salt: str,
     ) -> Optional[LMCacheStoreOperation]:
+        """Submit the next chunk-aligned KV range for a request.
+
+        Args:
+            request_id: Request whose KV cache is being stored.
+            token_ids: Full prefix as token IDs or big-endian uint32 bytes.
+            device_indices: Device slots for each KV group, or one tensor for
+                a single group.
+            device_indices_start: Chunk-aligned token offset of the slots.
+            cache_salt: Salt used to namespace cache keys.
+
+        Returns:
+            The operation to complete, or None if no range can be submitted.
+
+        Raises:
+            ValueError: If the packed prefix has an incomplete token or the
+                store offset and device indices do not cover the store range.
+        """
         self._ensure_heartbeat_started()
 
-        aligned_end = len(token_ids) // self.chunk_size * self.chunk_size
+        aligned_end = _token_count(token_ids) // self.chunk_size * self.chunk_size
         start = self.get_store_start(request_id, aligned_end)
         if aligned_end <= start:
             return None
         lookup = LMCacheLookupOperation(
             request_id=request_id,
-            token_ids=list(token_ids),
+            token_ids=token_ids if isinstance(token_ids, bytes) else list(token_ids),
             local_hit_tokens=0,
             cache_salt=cache_salt,
         )

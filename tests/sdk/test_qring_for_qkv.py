@@ -116,10 +116,10 @@ class FakeServer:
         return _done([self.info()])
 
     def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
-        return _done(self._move(False, key, instance_id, piece_ids))
+        return _done(self._move(False, key, instance_id, group_ids, piece_ids))
 
     def sdk_store(self, key, instance_id, group_ids, piece_ids, _handle):
-        return _done(self._move(True, key, instance_id, piece_ids))
+        return _done(self._move(True, key, instance_id, group_ids, piece_ids))
 
     def free_lookup_locks(self, key: IPCCacheServerKey, _world_size: int):
         self.freed.append(key)
@@ -129,17 +129,23 @@ class FakeServer:
         block, layer = divmod(piece_id, RING_LAYERS)
         return self.ring[layer][block].reshape(-1).view(torch.uint8)
 
-    def _move(self, store, key, instance_id, piece_ids):
+    def _move(self, store, key, instance_id, group_ids, piece_ids):
         assert instance_id == self.instance_id
         assert not {p // RING_LAYERS for p in piece_ids} & set(self.used)
         self.calls.append((key.start, key.end))
         count = math.ceil(self.layout.num_bytes / PIECE_BYTES)
+        objects = []
         for index, start in enumerate(range(key.start, key.end, CHUNK)):
             prefix = key.token_bytes[: (start + CHUNK) * TOKEN_STRIDE]
             ids = piece_ids[index * count : (index + 1) * count]
+            objects.append((prefix, ids, self.layout.num_bytes))
+        if len(group_ids) > 1:  # the recurrent object, after the last chunk
+            ids = piece_ids[len(objects) * count :]
+            objects.append((prefix + b"state", ids, len(ids) * PIECE_BYTES))
+        for prefix, ids, num_bytes in objects:
             if store:
                 data = torch.cat([self._piece(p) for p in ids])
-                self.objects[prefix] = data[: self.layout.num_bytes].clone()
+                self.objects[prefix] = data[:num_bytes].clone()
             else:
                 data = self.objects[prefix]
                 for i, piece_id in enumerate(ids):
@@ -274,7 +280,7 @@ def test_kv_round_trip_avoids_the_blocks_vllm_holds():
     kv = _kv(3 * CHUNK)
 
     assert wrapper.store(_key(3 * CHUNK), 0, kv)
-    back = wrapper.retrieve(_key(3 * CHUNK), 0)
+    back, _ = wrapper.retrieve(_key(3 * CHUNK), 0)
 
     assert back is not None and torch.equal(back, kv)
     assert not ring_mapping._RESERVED[server.instance_id]
@@ -289,7 +295,7 @@ def test_a_range_larger_than_the_free_blocks_is_batched():
     server.calls.clear()
     server.used = [b for b in range(NUM_RING_BLOCKS) if b not in (3, 7)]
 
-    back = wrapper.retrieve(_key(3 * CHUNK), 0)
+    back, _ = wrapper.retrieve(_key(3 * CHUNK), 0)
 
     assert back is not None and torch.equal(back, kv)
     assert server.calls == [(0, 2 * CHUNK), (2 * CHUNK, 3 * CHUNK)]
@@ -344,7 +350,7 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
         )
     wrapper = _wrapper(server, writable=False)
 
-    back = wrapper.retrieve(_key(3 * CHUNK), 0)
+    back, _ = wrapper.retrieve(_key(3 * CHUNK), 0)
 
     assert back is not None and torch.equal(back, torch.cat(chunks, dim=2))
     with pytest.raises(NotImplementedError):
@@ -354,7 +360,7 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
 # Context: building the wrapper from the engine's /status.
 
 
-def _connect(world_size: int = 1, mutate=lambda groups: None, **kernel_group):
+def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_group):
     """Connect a bare KV context as /status would: object layouts from
     qstore's report, the kernel group from the registration's layout."""
     # First Party
@@ -362,11 +368,12 @@ def _connect(world_size: int = 1, mutate=lambda groups: None, **kernel_group):
     from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 
     ctx = object.__new__(LMCacheSDKContext)
-    ctx._kind = LMCacheSDKCacheKind.KV
+    ctx._kind = LMCacheSDKCacheKind[kind]
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
     ctx._chunk_size = CHUNK
     ctx._mq_timeout = 1.0
+    ctx._mp_conf = {}
     ctx._req_client = FakeServer()  # type: ignore[assignment]
     ctx._transfer_ctx = None
     groups = [
@@ -387,7 +394,7 @@ def _connect(world_size: int = 1, mutate=lambda groups: None, **kernel_group):
         }
     ]
     ctx._connect_sdk(
-        {"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}
+        [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}]
     )
     return ctx
 
@@ -407,6 +414,7 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
         (2, lambda groups: None, {}, "TP 1 only"),
         (1, lambda groups: groups.clear(), {}, "no object layout"),
         (1, lambda groups: groups[0].update(kind="recurrent"), {}, "full attention"),
+        (1, lambda groups: groups[0].update(num_chunks_in_sw=2), {}, "full attention"),
         (1, lambda groups: groups.append(dict(groups[0])), {}, "dense models"),
         (1, lambda groups: None, {"slots_per_block": 4}, "compressed"),
     ],
@@ -420,3 +428,107 @@ def test_the_context_rejects_layouts_the_sdk_cannot_serve(
 
     with pytest.raises(LMCacheSDKError, match=match):
         _connect(world_size, mutate, **kernel_group)
+
+
+def test_the_query_context_reads_only_a_sliding_windows_trailing_rows():
+    """vLLM's lmcache.mp.q.sw_size_tokens, as the server reports it: 12
+    tokens (chunk 8) keep the last 2 chunks."""
+
+    def windowed(groups):
+        groups[0].update(
+            num_chunks_in_sw=2, chunk_object_shapes=[[1, 2, CHUNK, Q_WIDTH]]
+        )
+
+    ctx = _connect(mutate=windowed, kind="QUERY")
+
+    assert not ctx._transfer_ctx._writable
+    assert ctx.windowed_range(5 * CHUNK + 3) == (3 * CHUNK, 2 * CHUNK)
+
+
+# Hybrid models: attention KV plus a recurrent state (object group 1).
+
+STATE = SDKObjectLayout(1, (1, 3, 2, 4), torch.float32)  # 3 layers, 96 bytes
+
+
+def test_hybrid_round_trip_carries_the_state_with_the_last_chunk():
+    """The last chunk goes in its own batch, with the recurrent object; a
+    sub-paged attention layout is stored in vLLM's kernel-page order and
+    comes back as true K and V."""
+    layout = SDKObjectLayout(0, (2, 2, CHUNK, 4), torch.float16, CHUNK, 4)
+    server = FakeServer(layout)
+    wrapper = RingSDKTransferWrapper(
+        _mapping(server), layout, CHUNK, timeout=1.0, recurrent=[STATE]
+    )
+    kv = _kv(3 * CHUNK)
+    state = tuple(torch.randn(1, 2, 4) for _ in range(3))
+
+    with pytest.raises(ValueError, match="one page per recurrent layer"):
+        wrapper.store(_key(3 * CHUNK), 0, kv)
+    assert wrapper.store(_key(3 * CHUNK), 0, kv, state)
+    # Each layer's block bytes are kernel pages of K's 4 rows then V's 4
+    # rows, which the registered view reads back as [2, CHUNK, W].
+    k, v = kv[0, :, :CHUNK], kv[1, :, :CHUNK]
+    pages = torch.cat(
+        [torch.cat([k[:, p : p + 4], v[:, p : p + 4]], dim=1) for p in (0, 4)],
+        dim=1,
+    )
+    expected = pages.view(2, 2, CHUNK, 4).transpose(0, 1)  # [planes, L, CHUNK, W]
+    first_object = next(iter(server.objects.values()))
+    assert torch.equal(first_object.view(torch.float16).view(layout.shape), expected)
+    back, back_state = wrapper.retrieve(_key(3 * CHUNK), 0)
+
+    assert torch.equal(back, kv)
+    assert all(map(torch.equal, back_state, state))
+    assert server.calls[-2:] == [(0, 2 * CHUNK), (2 * CHUNK, 3 * CHUNK)]
+
+
+@pytest.mark.parametrize(
+    ("heads", "override", "expected"),
+    [("2, 4", 0, CHUNK), ("1, 8", 4, 4), ("1, 8", 0, "sdk.kernel_block_size")],
+)
+def test_the_attention_kernel_block_size_detects_sub_paging(heads, override, expected):
+    """The model's 2 KV heads x 4 registered as is, or as one synthetic head
+    of 8 (sub-paged), whose kernel page size the server must set."""
+    # First Party
+    from lmcache.sdk.context import LMCacheSDKError, _attention_kernel_block_size
+
+    group = {
+        "kernel_group_idx": 0,
+        "tokens_per_block": CHUNK,
+        "engine_kv_format": "NL_X_NB_TWO_BS_NH_HS",
+        "engine_kv_concrete_shape": f"2 x [6, 2, {CHUNK}, {heads}]",
+    }
+    mp_conf = {
+        "runtime_plugin_config": {"extra_config": {"sdk.kernel_block_size": override}}
+    }
+    if isinstance(expected, str):
+        with pytest.raises(LMCacheSDKError, match=expected):
+            _attention_kernel_block_size(group, 2, 4, mp_conf)
+    else:
+        assert _attention_kernel_block_size(group, 2, 4, mp_conf) == expected
+
+
+def test_the_kv_context_takes_a_hybrid_layout(monkeypatch):
+    # First Party
+    from lmcache.sdk import context
+
+    monkeypatch.setattr(context, "_model_kv_heads", lambda *_: (2, 4))
+
+    def hybrid(groups):
+        groups.append(
+            {
+                "object_group_idx": 1,
+                "kind": "recurrent",
+                "num_chunks_in_sw": 1,
+                "chunk_object_shapes": [list(STATE.shape)],
+                "chunk_object_dtypes": ["torch.float32"],
+            }
+        )
+
+    ctx = _connect(
+        mutate=hybrid,
+        engine_kv_format="NL_X_NB_TWO_BS_NH_HS",
+        engine_kv_concrete_shape=f"2 x [6, 2, {CHUNK}, 2, 4]",
+    )
+
+    assert ctx._transfer_ctx._recurrent == (STATE,)

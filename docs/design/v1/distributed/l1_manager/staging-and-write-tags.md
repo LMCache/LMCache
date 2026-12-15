@@ -103,5 +103,5 @@ engine stores rely on.
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_l1_manager.py` (`TestStaging*` classes) and
-`tests/v1/distributed/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.
+`tests/v1/distributed/l1_manager/test_l1_manager.py` (`TestStaging*` classes)
+and `tests/v1/distributed/storage_controllers/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.
