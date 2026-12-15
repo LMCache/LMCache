@@ -121,7 +121,8 @@ Two kinds of loss, counted separately:
   before it was listening.
 - **Thrown away by the server.** Each batch carries the server's running count
   of dropped events (`dropped_events`): a full Kafka buffer, a failed delivery,
-  a failed HTTP post. The coordinator adds up the increases.
+  a failed HTTP post, or an event the server's EventBus discarded on overflow.
+  The coordinator adds up the increases.
 
 `server_view_incomplete` clears when the server's slice is rebuilt: the server
 restarts (its L1 is fenced) or leaves (deregister or heartbeat timeout). A
