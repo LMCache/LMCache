@@ -230,9 +230,17 @@ class NixlTransferChannelClient(TransferChannelClient):
         with self._lock:
             # A failed release can mean DMA is still live. Keep that handle
             # and the remote descriptor until a later close can stop it.
+            first_error: Exception | None = None
             for task_id, (handle, _) in list(self._tasks.items()):
-                self._ctx.agent.release_xfer_handle(handle)
-                del self._tasks[task_id]
+                try:
+                    self._ctx.agent.release_xfer_handle(handle)
+                except Exception as exc:  # noqa: BLE001 - NIXL may still be running DMA
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    del self._tasks[task_id]
+            if first_error is not None:
+                raise first_error
             if self._remote_handle is not None:
                 self._ctx.agent.release_dlist_handle(self._remote_handle)
                 self._remote_handle = None

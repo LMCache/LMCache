@@ -11,7 +11,7 @@ public interface.
 
 # Standard
 from collections.abc import Iterator
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 import itertools
 
 # Third Party
@@ -84,18 +84,24 @@ def test_nixl_close_keeps_remote_descriptor_until_dma_stops() -> None:
     """Even after a failed cancel, retry must release each resource only once."""
     context = MagicMock()
     client = NixlTransferChannelClient(context, "peer", MagicMock())
-    task = client.submit_write([], [])
     agent = context.agent
-    agent.release_xfer_handle.side_effect = RuntimeError("still running")
+    agent.make_prepped_xfer.side_effect = [1, 2, 3]
+    client.submit_write([], [])
+    task = client.submit_write([], [])
+    client.submit_write([], [])
+    busy = RuntimeError("still running")
+    agent.release_xfer_handle.side_effect = [busy, None, busy, None, None]
     assert not client.cancel(task)
+    agent.release_xfer_handle.reset_mock()
     with pytest.raises(RuntimeError, match="still running"):
         client.close()
+    assert agent.release_xfer_handle.call_args_list == [call(1), call(2), call(3)]
     agent.release_dlist_handle.assert_not_called()
-    agent.release_xfer_handle.side_effect = None
+    agent.release_xfer_handle.reset_mock()
     client.close()
     client.close()
     agent.release_dlist_handle.assert_called_once()
-    assert agent.release_xfer_handle.call_count == 3
+    agent.release_xfer_handle.assert_called_once_with(2)
 
 
 def test_get_before_initialize_raises_runtime_error(fake_type):
