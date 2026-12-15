@@ -38,12 +38,14 @@ class L1MemoryDesc:
             allocator, this is a snapshot of the currently pinned prefix and
             does not change as the allocator grows. ``None`` means that no
             stable size is exposed.
+        use_hugepages: Whether the L1 allocator was configured to use hugepages.
     """
 
     ptr: int
     size: int
     align_bytes: int
     stable_registration_size: int | None = None
+    use_hugepages: bool = False
 
 
 @dataclass(frozen=True)
