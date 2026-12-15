@@ -541,20 +541,16 @@ class CacheEventSubscriber(EventSubscriber):
         # ahead of the write-finished events), used to stamp STORE
         # entries. LRU-bounded; a miss stamps nothing.
         self._token_bindings: OrderedDict[bytes, _ChunkTokens] = OrderedDict()
-        # Events the bus discarded before they reached this subscriber.
-        # Cumulative and counted across all event types, so any bus
-        # overflow is reported as possible loss. Updated by drop notices.
-        self._bus_dropped_events = 0
+        # The bus this subscriber is registered on. Its discard count is
+        # cumulative and covers all event types, so any bus overflow is
+        # reported as possible loss. None until register() runs.
+        self._bus: EventBus | None = None
 
     def register(self, bus: EventBus) -> None:
-        """Subscribe the declared handlers, and listen for events the bus
-        discards so later batches report them as dropped."""
+        """Subscribe the declared handlers and keep the bus, whose discard
+        count each batch reports as dropped."""
         super().register(bus)
-
-        def record_bus_drops() -> None:
-            self._bus_dropped_events = bus.dropped_events_count()
-
-        bus.subscribe_drops(record_bus_drops)
+        self._bus = bus
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         """Return the bus events this subscriber consumes."""
@@ -586,7 +582,8 @@ class CacheEventSubscriber(EventSubscriber):
         capacity = self._pending_capacity
         self._pending_capacity = None
         ts = time.time()
-        dropped_events = self._sink.dropped_events + self._bus_dropped_events
+        bus_dropped = self._bus.dropped_events_count() if self._bus is not None else 0
+        dropped_events = self._sink.dropped_events + bus_dropped
         # Declaration first, so a flush that also carries placements gives
         # the coordinator its denominator before the bytes it divides.
         batches = self._capacity_batches(capacity, ts, dropped_events)

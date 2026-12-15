@@ -764,8 +764,8 @@ def test_bus_overflow_is_reported_in_dropped_events():
         )
     assert bus.dropped_events_count() == 2
 
-    # stop() drains the queue, notifies drop listeners, then shuts the
-    # subscriber down, which flushes the one event that was delivered.
+    # stop() drains the queue, then shuts the subscriber down, which
+    # flushes the one event that was delivered.
     bus.stop()
 
     [[batch]] = sink.published
