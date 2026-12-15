@@ -144,31 +144,33 @@ impl ObjectKeyContext {
 
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
-            let mut insert_tag = |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| -> PyResult<()> {
-                let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>())
-                else {
-                    return Err(PyValueError::new_err(
-                        "tags require non-empty string names and string values",
-                    ));
+            let mut insert_tag =
+                |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| -> PyResult<()> {
+                    let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>())
+                    else {
+                        return Err(PyValueError::new_err(
+                            "tags require non-empty string names and string values",
+                        ));
+                    };
+                    let name = encode_string(name)?;
+                    if name.is_empty() {
+                        return Err(PyValueError::new_err(
+                            "tags require non-empty string names and string values",
+                        ));
+                    }
+                    if encoded_tags.insert(name, encode_string(value)?).is_some() {
+                        return Err(PyValueError::new_err("duplicate encoded tag name"));
+                    }
+                    Ok(())
                 };
-                let name = encode_string(name)?;
-                if name.is_empty() {
-                    return Err(PyValueError::new_err(
-                        "tags require non-empty string names and string values",
-                    ));
-                }
-                if encoded_tags.insert(name, encode_string(value)?).is_some() {
-                    return Err(PyValueError::new_err("duplicate encoded tag name"));
-                }
-                Ok(())
-            };
 
             if let Ok(dict) = tags.as_any().cast_exact::<PyDict>() {
                 for (name, value) in dict {
                     insert_tag(name, value)?;
                 }
             } else {
-                let invalid_pair = || PyValueError::new_err("tag items must contain exactly two elements");
+                let invalid_pair =
+                    || PyValueError::new_err("tag items must contain exactly two elements");
                 for item in tags.items()? {
                     let mut pair = item.try_iter()?;
                     let name = pair.next().transpose()?.ok_or_else(invalid_pair)?;
