@@ -1793,3 +1793,49 @@ def test_failed_key_is_released_before_the_rest_of_its_batch(adapter):
     assert complete[second].bytes_transferred() == PAGE_SIZE
     assert attempts == {failed: 2, slow: 1}
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_stored_key_is_committed_before_the_rest_of_its_batch(adapter):
+    """A key whose write succeeded is usable while its batch still writes."""
+    adpt, buf, _ = adapter
+    fast, slow = create_object_key(96), create_object_key(97)
+    started = {fast: threading.Event(), slow: threading.Event()}
+    release = {fast: asyncio.Event(), slow: asyncio.Event()}
+    real_store = adpt.nixl_agent.dynamic_store
+    listener = _RecordingListener()
+    adpt.register_listener(listener)
+
+    async def hold_writes(mem_indices, key):
+        started[key].set()
+        await release[key].wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_writes):
+        first = adpt.submit_store_task(
+            [fast, slow], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started[fast].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        second = adpt.submit_store_task([fast], [create_memory_obj(buf, 2)])
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[fast].set)
+        # The second task only needs ``fast``, so it must finish while the
+        # first task is still writing ``slow``.
+        wait_for_event_fd(adpt.get_store_event_fd(), timeout=5)
+        early = adpt.pop_completed_store_tasks()
+        announced_early = list(listener.stored)
+        usage_early = adpt.get_usage().total_bytes_used
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second in early, "A waiter must not wait for the rest of the batch"
+    assert first not in early
+    assert announced_early == [[fast]]
+    assert usage_early == PAGE_SIZE
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 0
+    assert complete[first].is_successful()
+    assert complete[first].bytes_transferred() == 2 * PAGE_SIZE
+    assert listener.stored == [[fast], [slow]]
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
