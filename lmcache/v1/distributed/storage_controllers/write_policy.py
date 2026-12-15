@@ -11,8 +11,12 @@ batch, before any allocation.
 from abc import ABC, abstractmethod
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
+from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+
+logger = init_logger(__name__)
 
 
 class WritePolicy(ABC):
@@ -98,7 +102,9 @@ def create_write_policy(name: str) -> WritePolicy:
 
 class DefaultWritePolicy(WritePolicy):
     """
-    Default write policy: every key goes to the first L1 in placement order.
+    Default write policy: unfull-chunk keys (see
+    :func:`~lmcache.v1.distributed.api.is_unfull_chunk`) go to the unfull-chunk
+    L1, every other key to the first L1 in placement order.
     """
 
     def select_write_targets(
@@ -106,8 +112,31 @@ class DefaultWritePolicy(WritePolicy):
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
     ) -> dict[int, list[ObjectKey]]:
-        """Reserve all keys in the first L1 manager."""
-        return {l1_managers[0].l1_manager_id: list(keys)}
+        """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
+        first L1.
+
+        Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
+        with a warning.
+        """
+        unfull = [key for key in keys if is_unfull_chunk(key)]
+        if not unfull:
+            return {l1_managers[0].l1_manager_id: list(keys)}
+        unfull_l1 = next(
+            (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
+        )
+        if unfull_l1 is None:
+            logger.warning(
+                "No unfull-chunk L1: placing %d unfull-chunk keys in the first "
+                "L1, please use --unfull-chunk-l1-size-gb to configure memory "
+                "for unfull chunks",
+                len(unfull),
+            )
+            return {l1_managers[0].l1_manager_id: list(keys)}
+        targets = {unfull_l1.l1_manager_id: unfull}
+        rest = [key for key in keys if not is_unfull_chunk(key)]
+        if rest:
+            targets[l1_managers[0].l1_manager_id] = rest
+        return targets
 
 
 register_write_policy("default", DefaultWritePolicy)

@@ -8,12 +8,15 @@ much of each prompt was actually served by blending.
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 import re
 import time
+import urllib.error
 import urllib.request
 
 # First Party
+from lmcache.cli.http import UNAUTHORIZED_HINT
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -148,13 +151,17 @@ class BlendCounterSource(ABC):
 class PrometheusBlendCounters(BlendCounterSource):
     """Reads counters from a blend server's Prometheus endpoint."""
 
-    def __init__(self, metrics_url: str) -> None:
+    def __init__(
+        self, metrics_url: str, headers: Mapping[str, str] | None = None
+    ) -> None:
         """Bind to *metrics_url*.
 
         Args:
             metrics_url: Full URL of the ``/metrics`` endpoint.
+            headers: Request headers, such as the API key's ``Authorization``.
         """
         self._metrics_url = metrics_url
+        self._headers = dict(headers or {})
 
     @property
     def measures_engagement(self) -> bool:
@@ -171,12 +178,15 @@ class PrometheusBlendCounters(BlendCounterSource):
             The current cumulative counters.
 
         Raises:
-            RuntimeError: If :data:`FETCH_ATTEMPTS` fetches in a row fail.
+            RuntimeError: If :data:`FETCH_ATTEMPTS` fetches in a row fail, or
+                at once if the server requires an API key: retrying cannot
+                fix that.
         """
         for attempt in range(1, FETCH_ATTEMPTS):
             try:
                 return self._fetch()
             except OSError as e:
+                self._raise_if_unauthorized(e)
                 logger.warning(
                     "Blend-server metrics fetch %d/%d failed (%s); retrying",
                     attempt,
@@ -187,6 +197,7 @@ class PrometheusBlendCounters(BlendCounterSource):
         try:
             return self._fetch()
         except OSError as e:
+            self._raise_if_unauthorized(e)
             raise RuntimeError(
                 f"Could not read blend-server metrics from {self._metrics_url} "
                 f"after {FETCH_ATTEMPTS} attempts: {e}"
@@ -194,11 +205,22 @@ class PrometheusBlendCounters(BlendCounterSource):
 
     def _fetch(self) -> BlendCounters:
         """Fetch and parse the endpoint once, raises ``OSError`` on failure."""
-        with urllib.request.urlopen(
-            self._metrics_url, timeout=_FETCH_TIMEOUT_S
-        ) as response:
+        request = urllib.request.Request(self._metrics_url, headers=self._headers)
+        with urllib.request.urlopen(request, timeout=_FETCH_TIMEOUT_S) as response:
             body = response.read().decode("utf-8", errors="replace")
         return parse_blend_counters(body)
+
+    def _raise_if_unauthorized(self, error: OSError) -> None:
+        """Raise at once on a 401: retrying cannot supply a missing key.
+
+        Raises:
+            RuntimeError: If *error* is an HTTP 401.
+        """
+        if isinstance(error, urllib.error.HTTPError) and error.code == 401:
+            raise RuntimeError(
+                f"Could not read blend-server metrics from {self._metrics_url}: "
+                f"{UNAUTHORIZED_HINT}"
+            ) from error
 
 
 class UnmeasuredBlendCounters(BlendCounterSource):

@@ -7,6 +7,7 @@ Tests for the DAX MP L2 adapter.
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, cast
+import mmap
 import os
 import select
 import threading
@@ -750,47 +751,58 @@ def test_dax_config_parses_offset_gb(tmp_path: Path) -> None:
 
 def test_dax_one_device_backs_disjoint_ranges(tmp_path: Path) -> None:
     """Two servers, or two entries, may map disjoint ranges of one device."""
+    range_bytes = mmap.ALLOCATIONGRANULARITY
+    range_gib = range_bytes / (1024**3)
     device = tmp_path / "shared.bin"
-    device.write_bytes(bytes(4 * 4096))
-    gib = 1024**3
+    device.write_bytes(bytes(4 * range_bytes))
     adapter = DaxL2Adapter(
         DaxL2AdapterConfig(
             devices=[
-                DaxDeviceConfig(str(device), 4096 / gib),
-                DaxDeviceConfig(str(device), 4096 / gib, offset_gb=2 * 4096 / gib),
+                DaxDeviceConfig(str(device), range_gib),
+                DaxDeviceConfig(str(device), range_gib, offset_gb=2 * range_gib),
             ],
-            slot_bytes=4096,
+            slot_bytes=range_bytes,
             hotplug_enabled=True,
         )
     )
     try:
         statuses = adapter.hotplug_status()["devices"]
-        assert [s["offset_bytes"] for s in statuses] == [0, 2 * 4096]
+        assert [s["offset_bytes"] for s in statuses] == [0, 2 * range_bytes]
 
         # Overlapping range on the same device is rejected at hotplug time.
         with pytest.raises(L2ReconfigureError) as exc_info:
-            adapter.hotplug_add_device(str(device), 2 * 4096, offset_bytes=4096)
+            adapter.hotplug_add_device(
+                str(device), 2 * range_bytes, offset_bytes=range_bytes
+            )
         assert exc_info.value.status_code == 409
 
         # The remaining gap is addable; re-adding the same range is idempotent.
-        added = adapter.hotplug_add_device(str(device), 4096, offset_bytes=4096)
-        repeated = adapter.hotplug_add_device(str(device), 4096, offset_bytes=4096)
+        added = adapter.hotplug_add_device(
+            str(device), range_bytes, offset_bytes=range_bytes
+        )
+        repeated = adapter.hotplug_add_device(
+            str(device), range_bytes, offset_bytes=range_bytes
+        )
         assert repeated["device"]["device_id"] == added["device"]["device_id"]
         assert len(adapter.hotplug_status()["devices"]) == 3
 
         # Growing a range into its neighbour is rejected; shrinking is fine.
         with pytest.raises(L2ReconfigureError) as grow:
-            adapter.hotplug_resize_device(str(device), 2 * 4096, "migrate")
+            adapter.hotplug_resize_device(str(device), 2 * range_bytes, "migrate")
         assert grow.value.status_code == 409
-        assert adapter.hotplug_status()["devices"][0]["max_dax_size_bytes"] == 4096
+        assert (
+            adapter.hotplug_status()["devices"][0]["max_dax_size_bytes"] == range_bytes
+        )
 
         # Remove and resize address the entry by (path, offset).
         drained = adapter.hotplug_remove_device(
-            str(device), "drain", offset_bytes=2 * 4096
+            str(device), "drain", offset_bytes=2 * range_bytes
         )
         assert drained["state"] == "draining"
         with pytest.raises(L2ReconfigureError) as missing:
-            adapter.hotplug_remove_device(str(device), "drain", offset_bytes=3 * 4096)
+            adapter.hotplug_remove_device(
+                str(device), "drain", offset_bytes=3 * range_bytes
+            )
         assert missing.value.status_code == 404
     finally:
         adapter.close()
@@ -799,10 +811,10 @@ def test_dax_one_device_backs_disjoint_ranges(tmp_path: Path) -> None:
         DaxL2Adapter(
             DaxL2AdapterConfig(
                 devices=[
-                    DaxDeviceConfig(str(device), 2 * 4096 / gib),
-                    DaxDeviceConfig(str(device), 4096 / gib, offset_gb=4096 / gib),
+                    DaxDeviceConfig(str(device), 2 * range_gib),
+                    DaxDeviceConfig(str(device), range_gib, offset_gb=range_gib),
                 ],
-                slot_bytes=4096,
+                slot_bytes=range_bytes,
             )
         )
 
