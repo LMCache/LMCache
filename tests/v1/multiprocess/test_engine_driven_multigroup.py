@@ -34,6 +34,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.distributed.config import (
@@ -58,6 +59,8 @@ from lmcache.v1.transport.tensor_wire import (
     encode_grouped_tensors,
     encode_tensors,
 )
+
+_GROUP_TOKEN_HASHER = TokenHasher(chunk_size=8)
 
 
 def _detected_block_size(kv_caches: dict[str, torch.Tensor]) -> int:
@@ -159,7 +162,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
             key=key,
             instance_id=7,
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         ctx = prep.context
@@ -176,7 +180,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
                 instance_id=7,
                 cpu_data=b"",
                 context=metadata,
-                resolve_obj_keys=lambda _k: group_keys[0],
+                resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+                token_hasher=_GROUP_TOKEN_HASHER,
             )
             is True
         )
@@ -190,7 +195,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         ret = strategy.prepare_retrieve(
             key=key,
             instance_id=7,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         assert ret.success is True
@@ -205,7 +211,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         ret_miss = strategy.prepare_retrieve(
             key=key,
             instance_id=7,
-            resolve_obj_keys=lambda _k: partial_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: partial_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=partial_keys,
         )
         assert ret_miss.success is False
@@ -576,7 +583,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
             instance_id=7,
             cpu_data=encode_grouped_tensors([([0, 1], g) for g in payload]),
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         is True
@@ -588,7 +596,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     ret = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: group_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=group_keys,
     )
     assert ret.success is True
@@ -610,7 +619,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     ret_miss = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: partial_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: partial_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=partial_keys,
     )
     assert ret_miss.success is False
@@ -636,7 +646,8 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
             [([0, 1], [torch.zeros(shapes[g])] * 2) for g in (0, 1)]
         ),
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: group_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=group_keys,
     )
 
@@ -644,7 +655,8 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
     ret = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: missing_first[0],
+        resolve_obj_keys=lambda _key, _hasher: missing_first[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=missing_first,
     )
     assert ret.success is False
@@ -679,7 +691,8 @@ def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
             instance_id=7,
             cpu_data=encode_grouped_tensors([([0, 1], g) for g in payload]),
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         is False
@@ -739,6 +752,14 @@ def test_single_compressed_group_worker_server_roundtrip(
     key = IPCCacheServerKey.from_token_ids(
         "compressed", 1, 0, [1] * 1536, start=0, end=1536, request_id="compressed"
     )
+    engine.layout_desc_registry.register(
+        "compressed",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_tokens * 2,
+        "blake3",
+        engine_id="other",
+    )
     try:
         worker.register(
             source,
@@ -755,13 +776,14 @@ def test_single_compressed_group_worker_server_roundtrip(
                 )
             ],
             lmcache_chunk_tokens=chunk_tokens,
+            engine_id="replica",
         )
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
+        client.lookup(key, 1, "replica").result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == 3 * chunk_tokens
@@ -1071,7 +1093,8 @@ def test_inline_strategy_multigroup_rejects_payload_before_storage(
             instance_id=7,
             cpu_data=make_payload(shapes),
             context=_group_metadata(),
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
     assert sm.objs == {}
@@ -1401,7 +1424,8 @@ def test_inline_strategy_writes_only_the_chunks_the_payload_names() -> None:
         instance_id=7,
         cpu_data=payload,
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=_GROUP_KEYS,
     )
     assert set(sm.objs) == set(_GROUP_KEYS[0]) | {_GROUP_KEYS[1][2]}
@@ -1414,7 +1438,8 @@ def test_shm_strategy_reserves_no_slot_for_skipped_chunks() -> None:
         key=_KEY,
         instance_id=7,
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=_GROUP_KEYS,
         skipped_chunks=((), (0, 1)),
     )
@@ -1441,7 +1466,8 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     response = strategy.prepare_retrieve(
         key=_KEY,
         instance_id=7,
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=narrowed,
         group_first_chunk=[0, 2],
     )
