@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
 from vllm.v1 import kv_cache_interface  # noqa: E402
+from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
 from vllm.v1.outputs import KVConnectorOutput  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
@@ -73,6 +74,12 @@ def _supports_all_mode_mamba() -> bool:
 
 
 _SUPPORTS_ALL_MODE_MAMBA = _supports_all_mode_mamba()
+
+# The connector rejects align-mode Mamba with save_unfull_chunk on a vLLM
+# that does not hand boundary states to connectors.
+_HAS_BOUNDARY_STATE_HANDOFF = (
+    "kv_connector_block_state" in SchedulerOutput.__dataclass_fields__
+)
 
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
@@ -200,6 +207,10 @@ def test_unfull_chunk_accepts_all_mode_mamba_without_draft_tokens(
     _construct_scheduler(monkeypatch, num_speculative_tokens=0, mamba_cache_mode="all")
 
 
+@pytest.mark.skipif(
+    not _HAS_BOUNDARY_STATE_HANDOFF,
+    reason="installed vLLM does not hand boundary states to connectors",
+)
 def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -761,6 +772,10 @@ def test_tail_pin_is_released_once_every_worker_stored_the_tail():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
+@pytest.mark.skipif(
+    not _HAS_BOUNDARY_STATE_HANDOFF,
+    reason="installed vLLM does not hand boundary states to connectors",
+)
 def test_scheduler_pins_wait_for_every_vllm_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
