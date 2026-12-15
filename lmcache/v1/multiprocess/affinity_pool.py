@@ -73,8 +73,7 @@ class _Resume:
 class AffinityThreadPool:
     """Thread pool that routes tasks to workers by affinity key.
 
-    Not thread-safe: the request transport must serialize calls to ``submit()``.
-    The gRPC servers protect submission with a lock.
+    Submission and shutdown are serialized so no task follows a stop sentinel.
 
     Args:
         max_workers: Number of worker threads.
@@ -86,6 +85,8 @@ class AffinityThreadPool:
         max_workers: int,
         thread_name_prefix: str = "affinity",
     ) -> None:
+        self._submit_lock = threading.Lock()
+        self._shutdown = False
         self._num_workers = max_workers
         self._queues: list[queue.Queue] = [queue.Queue() for _ in range(max_workers)]
         self._threads: list[threading.Thread] = []
@@ -220,9 +221,12 @@ class AffinityThreadPool:
         Deferred, the future completes when that does, on the worker, and
         later tasks of *affinity_key* run after it.
         """
-        future: Future = Future()
-        slot = self._slot_for_key(affinity_key)
-        self._queues[slot].put(_Task(future, fn, args, kwargs, affinity_key))
+        with self._submit_lock:
+            if self._shutdown:
+                raise RuntimeError("Cannot submit after affinity pool shutdown")
+            future: Future = Future()
+            slot = self._slot_for_key(affinity_key)
+            self._queues[slot].put(_Task(future, fn, args, kwargs, affinity_key))
         return future
 
     def shutdown(self, wait: bool = True) -> None:
@@ -232,8 +236,11 @@ class AffinityThreadPool:
         until all workers have exited. A task whose Deferred is still pending
         then, and the tasks waiting behind it, fail with RuntimeError.
         """
-        for q in self._queues:
-            q.put(_SHUTDOWN)
+        with self._submit_lock:
+            if not self._shutdown:
+                self._shutdown = True
+                for q in self._queues:
+                    q.put(_SHUTDOWN)
         if wait:
             for t in self._threads:
                 t.join()

@@ -346,7 +346,7 @@ def run_cache_server(
     except KeyboardInterrupt:
         logger.info("Shutting down server...")
         event_bus.stop()
-        server.close()
+        server.close(wait=True)
         engine.close()
     finally:
         shutdown_gc_monitor()
