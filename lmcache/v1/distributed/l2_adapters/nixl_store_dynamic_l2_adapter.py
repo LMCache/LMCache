@@ -398,18 +398,21 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def _signal_load_event(self) -> None:
         self._load_efd.notify()
 
-    async def _wait_for_inflight_stores(self, keys: list[ObjectKey]) -> None:
-        """Wait until no key in ``keys`` is being stored by another task."""
-        while True:
-            with self._lock:
-                pending = {
-                    self._inflight_stores[key]
-                    for key in keys
-                    if key in self._inflight_stores
-                }
-            if not pending:
-                return
-            await asyncio.wait(pending)
+    async def _wait_for_any_inflight_store(self, keys: list[ObjectKey]) -> None:
+        """Wait until another task finishes storing one of ``keys``.
+
+        Returns at once when none of them is being stored. The caller runs
+        another store round after each return, so a key whose owner failed
+        is retried while other owners are still storing.
+        """
+        with self._lock:
+            pending = {
+                self._inflight_stores[key]
+                for key in keys
+                if key in self._inflight_stores
+            }
+        if pending:
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
 
     def _release_inflight_store_locked(self, key: ObjectKey) -> None:
         """Remove ``key`` from the in-flight set and wake its waiters.
@@ -431,7 +434,8 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         The task stores in rounds. Each round stores every pending key that
         no other task is storing (see ``_store_round``). Keys another task is
         still storing are not waited for up front: the task stores the other
-        keys first, then waits for those owners and runs another round. A key
+        keys first, then runs another round each time one of those owners
+        finishes. A key
         the owner stored is skipped; a key whose store failed is stored by
         this task. So the task never reports success for a key that was not
         stored, and keys that do not overlap are not delayed.
@@ -453,7 +457,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     break
                 pending = result.overlapping
                 if pending:
-                    await self._wait_for_inflight_stores([key for key, _ in pending])
+                    await self._wait_for_any_inflight_store([key for key, _ in pending])
         except Exception:
             logger.exception("Dynamic NIXL store task %d failed", task_id)
             success = False
