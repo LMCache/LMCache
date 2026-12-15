@@ -1205,7 +1205,10 @@ def test_plan_rotates_a_viewed_uint8_row_and_copies_its_side_plane():
 
     # Capture the spec arguments: the native spec hides most fields.
     with patch.object(
-        retrieve_mod.device_ops, "CBGroupSpec", lambda **kw: SimpleNamespace(**kw)
+        retrieve_mod.device_ops,
+        "CBGroupSpec",
+        lambda **kw: SimpleNamespace(**kw),
+        create=True,
     ):
         plan = eng._resolve_cb_plan_invariants(gpu_context, rope_state, 2)
 

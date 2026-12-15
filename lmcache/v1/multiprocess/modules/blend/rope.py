@@ -70,15 +70,25 @@ class _CBRopeState:
         return self.head_size
 
     def rot_for_group(
-        self, engine_group_idx: int, dtype: "torch.dtype | None" = None
+        self,
+        engine_group_idx: int,
+        dtype: "torch.dtype | None" = None,
+        hidden_dim: "int | None" = None,
     ) -> "tuple[int, int] | None":
         """The rotation window for one kernel group.
 
         A ``-1`` group is rope-less: ``None`` regardless of ``group_rot``
         (checked first, so the legacy ``(0, head_size)`` cannot claim it).
 
-        Under a declared map a non-float kernel group returns ``None`` unless its
-        window declares a float view; legacy (empty map) gets ``(0, head_size)``.
+        Under a declared map, a non-float kernel group returns ``None``: one
+        engine group can hold several kernel groups (e.g. a bf16 latent plus
+        a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
+        rows. There are two exceptions. A window that declares a float view
+        (a third element) rotates its uint8 row through that view. A
+        per-tensor fp8 MLA latent (uint8 under a declared fp8 ``kv_quant``)
+        is rotated when its ``hidden_dim``-wide row is the one the window
+        ends, which an index row is not. Legacy registrations (empty
+        ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
             ``(offset_elems, width_elems)``, or ``None`` when the group's
@@ -95,8 +105,9 @@ class _CBRopeState:
             return None  # rope-less group
         if not self.group_rot:
             return (0, self.head_size)
+        non_float = dtype is not None and not dtype.is_floating_point
         if engine_group_idx >= len(self.group_rot):
-            if dtype is not None and not dtype.is_floating_point:
+            if non_float:
                 return None
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
@@ -105,8 +116,15 @@ class _CBRopeState:
         entry = self.group_rot[engine_group_idx]
         if entry is None:
             return None
-        if dtype is not None and not dtype.is_floating_point and len(entry) < 3:
-            return None
+        if non_float and len(entry) < 3:
+            # No declared float view: only a per-tensor fp8 MLA latent rotates.
+            if (
+                dtype != torch.uint8
+                or self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR
+                or entry[0] <= 0
+                or entry[0] + entry[1] != hidden_dim
+            ):
+                return None
         return (entry[0], entry[1])
 
     def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":

@@ -266,7 +266,9 @@ class RetrieveMixin:
                 key_scalar_type=0,
                 **spec_common,
             )
-            rot = rope_state.rot_for_group(group.engine_group_idx, buf0.dtype)
+            rot = rope_state.rot_for_group(
+                group.engine_group_idx, buf0.dtype, hidden_dim
+            )
             if rot is None or not rope_state.cos_sin_caches:
                 group_specs.append(skipped_spec)
                 continue

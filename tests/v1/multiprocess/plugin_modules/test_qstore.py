@@ -16,9 +16,12 @@ import time
 import pytest
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.engine_module import discover_modules
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
@@ -38,6 +41,8 @@ def _ctx() -> MagicMock:
     """Creates a context stub to test QStoreModule."""
     ctx = MagicMock(name="ctx")
     ctx.default_chunk_size = 256
+    ctx.hash_algorithm_name = "blake3"
+    ctx.layout_desc_registry = MagicMock(wraps=LayoutDescRegistry())
     ctx.separate_object_groups = False
     ctx.full_sw_kv = False
     return ctx
@@ -51,7 +56,11 @@ def _module(ctx: MagicMock | None = None) -> QStoreModule:
 def _stub_registration(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Creates a stub for the create_cache_context call to test
     register_q_cache()."""
-    create = MagicMock(return_value=MagicMock(num_layers=2))
+    cache_context = MagicMock(num_layers=2)
+    cache_context.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc(
+        num_chunks_in_sw=[-1]
+    )
+    create = MagicMock(return_value=cache_context)
     event_backend = MagicMock(name="event_backend")
     monkeypatch.setattr(qstore_mod, "create_cache_context", create)
     monkeypatch.setattr(qstore_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
@@ -124,11 +133,14 @@ def test_reap_uses_two_tier_windows() -> None:
     This is a verbatim copy from tests/v1/multiprocess/test_worker_liveness.py"""
     module = _module()
     old = time.monotonic() - 1000.0
+    token_hasher = TokenHasher(256)
     module._q_contexts.update(
         {
-            1: ContextEntry(MagicMock(), *REGISTER_ARGS, 256, old, True),
-            2: ContextEntry(MagicMock(), *REGISTER_ARGS, 256, old, False),
-            3: ContextEntry(MagicMock(), *REGISTER_ARGS, 256, time.monotonic(), True),
+            1: ContextEntry(MagicMock(), *REGISTER_ARGS, token_hasher, old, True),
+            2: ContextEntry(MagicMock(), *REGISTER_ARGS, token_hasher, old, False),
+            3: ContextEntry(
+                MagicMock(), *REGISTER_ARGS, token_hasher, time.monotonic(), True
+            ),
         }
     )
 
@@ -154,7 +166,9 @@ def test_unregister_releases_context_and_layout(monkeypatch) -> None:
     module = _module()
     context = MagicMock()
     context.close.side_effect = lambda: calls.append("close")
-    module._q_contexts[1] = ContextEntry(context, *REGISTER_ARGS, 256, time.monotonic())
+    module._q_contexts[1] = ContextEntry(
+        context, *REGISTER_ARGS, TokenHasher(256), time.monotonic()
+    )
 
     module.unregister_q_cache(1)
 
@@ -176,7 +190,7 @@ def test_release_tolerates_backends_without_ipc_collect(monkeypatch) -> None:
     )
     module = _module()
     module._q_contexts[1] = ContextEntry(
-        MagicMock(), *REGISTER_ARGS, 256, time.monotonic()
+        MagicMock(), *REGISTER_ARGS, TokenHasher(256), time.monotonic()
     )
 
     module.unregister_q_cache(1)
@@ -271,7 +285,7 @@ def test_store_q_block_id_underflow_fails_closed(stub_device) -> None:
     module._q_contexts[1] = ContextEntry(
         cache_context,
         *REGISTER_ARGS,
-        512,
+        TokenHasher(512),
         time.monotonic(),
         event_backend=stub_device,
     )
@@ -492,7 +506,7 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     module._q_contexts[1] = ContextEntry(
         cache_context,
         *REGISTER_ARGS,
-        256,
+        TokenHasher(256),
         time.monotonic(),
         event_backend=stub_device,
     )
@@ -551,13 +565,12 @@ def _sdk_module(stub_device, monkeypatch):
     # Third Party
     import torch
 
-    # First Party
-    from lmcache.v1.common.attn_window import AttnWindowDesc
-
     ctx = _ctx()
     ctx.default_chunk_size = 4
     keys = {0: ["a0", "a1", "a2"]}
-    ctx.resolve_obj_keys.side_effect = lambda key, groups: [keys[g] for g in groups]
+    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [
+        keys[g] for g in groups
+    ]
     kv_context = MagicMock(name="kv_context")
     kv_context.kv_layer_groups_manager.num_object_groups = 1
     kv_context.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc(
@@ -565,7 +578,7 @@ def _sdk_module(stub_device, monkeypatch):
     )
     kv_module = MagicMock(name="kv_module")
     kv_module.context_entries_snapshot.return_value = {
-        9: ContextEntry(kv_context, "m", 1, 4, time.monotonic())
+        9: ContextEntry(kv_context, "m", 1, TokenHasher(4), time.monotonic())
     }
     module = QStoreModule(ctx, kv_module)
     ring_context = MagicMock(name="ring_context")
@@ -575,7 +588,7 @@ def _sdk_module(stub_device, monkeypatch):
     module._q_contexts[1] = ContextEntry(
         ring_context,
         *REGISTER_ARGS,
-        4,
+        TokenHasher(4),
         time.monotonic(),
         event_backend=stub_device,
     )
@@ -614,7 +627,7 @@ def test_ring_imports_are_held_on_the_workers_kv_registration(stub_device) -> No
     ring = ContextEntry(
         ring_context,
         *REGISTER_ARGS,
-        256,
+        TokenHasher(256),
         time.monotonic(),
         event_backend=stub_device,
     )
@@ -635,7 +648,7 @@ def test_ring_imports_without_kv_registration_synchronize(stub_device) -> None:
     ring = ContextEntry(
         ring_context,
         *REGISTER_ARGS,
-        256,
+        TokenHasher(256),
         time.monotonic(),
         event_backend=stub_device,
     )
@@ -824,9 +837,6 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     # Third Party
     import torch
 
-    # First Party
-    from lmcache.v1.common.attn_window import AttnWindowDesc
-
     module, ctx, ring_context, callbacks = _sdk_module(stub_device, monkeypatch)
     ring_context.kv_layer_groups_manager.num_object_groups = 1
     ring_context.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc(
@@ -839,7 +849,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
         return SimpleNamespace(shapes=[torch.Size([8])], dtypes=[torch.float32])
 
     monkeypatch.setattr(qstore_mod, "get_layout_desc", layout_desc)
-    ctx.resolve_obj_keys.side_effect = lambda key, groups: [["q0"]]
+    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [["q0"]]
     objects = {"q0": _Obj(torch.full((8,), 7.0))}
     ctx.storage_manager.unsafe_read.side_effect = lambda keys, l1_owners: (
         keys,
@@ -860,9 +870,7 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
     import torch
 
     # First Party
-    from lmcache.v1.common.attn_window import AttnWindowDesc
     from lmcache.v1.distributed.api import MemoryLayoutDesc
-    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 
     ctx = _ctx()
     ctx.layout_desc_registry = LayoutDescRegistry()
@@ -886,12 +894,14 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
     )
     kv_module = MagicMock(name="kv_module")
     kv_module.context_entries_snapshot.return_value = {
-        9: ContextEntry(MagicMock(), "m", 1, 256, time.monotonic())
+        9: ContextEntry(MagicMock(), "m", 1, TokenHasher(256), time.monotonic())
     }
     module = QStoreModule(ctx, kv_module)
     ring = MagicMock()
     ring.report_status.return_value = {}
-    module._q_contexts[1] = ContextEntry(ring, "m##query", 1, 256, time.monotonic())
+    module._q_contexts[1] = ContextEntry(
+        ring, "m##query", 1, TokenHasher(256), time.monotonic()
+    )
 
     layouts = module.report_status()["object_layouts"]
 
