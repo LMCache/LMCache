@@ -30,6 +30,10 @@ from lmcache.cli.commands.bench.engine_bench.progress import ProgressMonitor
 from lmcache.cli.commands.bench.engine_bench.quality.dataset import (
     describe_hub_datasets,
 )
+from lmcache.cli.commands.bench.engine_bench.replay_arguments import (
+    add_chat_arguments,
+    add_document_arguments,
+)
 from lmcache.cli.commands.bench.engine_bench.request_sender import (
     RequestSender,
 )
@@ -77,6 +81,18 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     Args:
         parser: The ``ArgumentParser`` for the engine bench subcommand.
     """
+
+    profiles = parser.add_subparsers(dest="replay_profile", title="Replay profiles")
+    add_document_arguments(
+        profiles.add_parser(
+            "long-doc-replay", help="Prime and replay a finite set of documents."
+        )
+    )
+    add_chat_arguments(
+        profiles.add_parser(
+            "multi-round-qa", help="Replay synthetic or ShareGPT user sessions."
+        )
+    )
 
     # --- Config file ---
     parser.add_argument(
@@ -747,6 +763,22 @@ def run_engine_bench(command: "BaseCommand", args: argparse.Namespace) -> None:
             ``create_metrics`` (inherited from ``BaseCommand``).
         args: Parsed CLI arguments for ``lmcache bench engine``.
     """
+    profile = getattr(args, "replay_profile", None)
+    if profile == "long-doc-replay":
+        # First Party
+        from lmcache.cli.commands.bench.engine_bench.workloads.document_replay import (
+            run,
+        )
+
+        run(args)
+        return
+    if profile == "multi-round-qa":
+        # First Party
+        from lmcache.cli.commands.bench.engine_bench.workloads.chat_replay import run
+
+        run(args)
+        return
+
     # 0. Resolve args (config file / interactive / pass-through)
     args = _resolve_args(args)
 
