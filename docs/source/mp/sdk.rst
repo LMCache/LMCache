@@ -32,6 +32,8 @@ prefill, modify, and store the cache back before decoding continues.
 Since many token dropping algorithms rely on the intermediate tensors, we also
 provided a flag to transfer the intermediate tensors from vLLM to LMCache.
 Currently, the SDK only supports transferring query intermediate tensors.
+For hybrid models, the query tensor transferred by the SDK are only those that
+belongs to full attention layers.
 
 
 How it works
@@ -47,6 +49,8 @@ A request flows through three phases on the batched-stream API:
 
 The SDK runs on **CPU** and hands you KV tensors in ``HND`` order with shape
 ``[2, L, T, D]`` (K/V, layers, chunk-aligned tokens, ``num_kv_heads * head_dim``).
+After decoding some amount of tokens, user can run modify again to drop tokens
+from the newly decoded KV cache.
 
 
 Configuration
@@ -87,11 +91,20 @@ The SDK and the vLLM connector both use the gRPC listener.
 Then start vLLM with the LMCache MP connector and
 ``"lmcache.mp.transfer_intermediate_tensors": true`` in
 ``kv_connector_extra_config``.
+
 By default, the QRingBuffer has the capacity to hold the query tensors of 2
 forward passes (``"lmcache.q.ring_depth":2``), or an explicit number of blocks
 with ``"lmcache.q.ring_blocks"``. The SDK transfers through the ring's free
 blocks, so it needs at least one chunk's worth of them; a larger ring moves a
 transfer in fewer batches.
+
+Query tensors are treated as sliding window type, controlled via 
+``"lmcache.mp.q.sw_size_tokens"``. To keep only the most recent query tensors, set
+``"lmcache.mp.q.sw_size_tokens"`` to a sliding-window size in tokens. It must be
+a positive multiple of the Q ring block size, and at least one LMCache chunk for
+the SDK, which reads only the last ``ceil(sw_size_tokens / chunk_size)`` chunks.
+The default, ``-1``, keeps and transfers all query tensors.
+
 Example:
 
 .. code-block:: bash
@@ -106,7 +119,8 @@ Example:
             "kv_connector_extra_config":{
                 "lmcache.mp.transfer_intermediate_tensors": true,
                 "lmcache.mp.port":6555,
-                "lmcache.q.ring_depth":2
+                "lmcache.mp.q.ring_depth":2,
+                "lmcache.mp.q.sw_size_tokens":544
             }
         }' \
         --trust-remote-code \

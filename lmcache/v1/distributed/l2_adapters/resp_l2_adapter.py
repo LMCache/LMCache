@@ -89,8 +89,10 @@ class RESPL2AdapterConfig(L2AdapterConfigBase):
         if not isinstance(num_workers, int) or num_workers <= 0:
             raise ValueError("num_workers must be a positive integer")
 
-        username = d.get("username", "")
-        password = d.get("password", "")
+        # A JSON null means the field is unset. str(None) would send the text
+        # "None" as the credential and hide the LMCACHE_RESP_* fallback.
+        username = d.get("username")
+        password = d.get("password")
 
         max_capacity_gb = d.get("max_capacity_gb", 0)
         if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
@@ -100,8 +102,8 @@ class RESPL2AdapterConfig(L2AdapterConfigBase):
             host=host,
             port=port,
             num_workers=num_workers,
-            username=str(username),
-            password=str(password),
+            username="" if username is None else str(username),
+            password="" if password is None else str(password),
             max_capacity_gb=float(max_capacity_gb),
         )
 

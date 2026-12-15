@@ -31,7 +31,7 @@ x-common-inference-engines: &common-inference-engines
   - "vllm"
   - "sglang"
 
-# Every workload runs on gRPC; ZMQ is deprecated and no longer tested here.
+# Every workload runs on gRPC, the only request transport.
 x-common-matrix: &common-matrix
   setup:
     inference_engine: *common-inference-engines
