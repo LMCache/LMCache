@@ -476,28 +476,36 @@ class LayoutDescRegistry:
         """Look up the declared kind of ``key``'s object group.
 
         Serde codecs use this to tell recurrent-state objects from attention
-        KV without guessing from tensor shapes.
+        KV without guessing from tensor shapes. Object keys carry no engine
+        ID, so when several engines serve the model and world size, the kind
+        resolves only if every one declares the same kind for the group;
+        other registration fields, such as the chunk size, may differ.
 
         Args:
             key: An object key; its ``model_name`` and the world size packed
-                in ``kv_rank`` select the registration.
+                in ``kv_rank`` select the registrations.
 
         Returns:
-            The group's kind; ``"attention"`` when the registration predates
-            kind labels; ``None`` when the pair is not registered or the
-            group id is outside its object groups.
+            The group's kind (``"attention"`` for a registration that predates
+            kind labels); ``None`` when the pair is not registered, the group
+            id is outside a matching registration's object groups, or the
+            matching registrations declare different kinds for the group.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        entry = self.get_registration(key.model_name, world_size)
-        if entry is None:
-            return None
-        attn_desc = entry.attn_desc
         group_id = key.object_group_id
-        if not 0 <= group_id < attn_desc.num_object_groups:
-            return None
-        if not attn_desc.group_kinds:
-            return "attention"
-        return attn_desc.group_kinds[group_id]
+        with self._lock:
+            matches = self._matches(key.model_name, world_size)
+        kinds: set[GroupKind] = set()
+        for entry in matches:
+            attn_desc = entry.attn_desc
+            if not 0 <= group_id < attn_desc.num_object_groups:
+                return None
+            kinds.add(
+                attn_desc.group_kinds[group_id]
+                if attn_desc.group_kinds
+                else "attention"
+            )
+        return kinds.pop() if len(kinds) == 1 else None
 
     def require_registration(
         self, model_name: str, world_size: int, engine_id: str | None = None

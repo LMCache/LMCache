@@ -210,8 +210,11 @@ MPCacheServerContext
 ```
 
 `LayoutDescRegistry.find_object_group_kind(key)` resolves the kind from
-`(model_name, world size packed in kv_rank, object_group_id)`. Without a
-resolver every object is treated as attention KV.
+`(model_name, world size packed in kv_rank, object_group_id)`. Object keys
+carry no engine ID, so when several engines serve the same model and world
+size the kind resolves only if they all declare the same kind for the group
+(their chunk sizes and other fields may differ); otherwise it is `None`.
+Without a resolver every object is treated as attention KV.
 
 The wrapper does **not** hand the live registry to the codecs. Encode and
 decode run asynchronously after submission, and the last worker of a model

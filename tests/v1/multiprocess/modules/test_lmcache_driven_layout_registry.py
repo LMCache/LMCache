@@ -12,6 +12,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 
@@ -320,6 +321,51 @@ def test_registry_resolves_object_group_kind_from_key() -> None:
     assert registry.find_object_group_kind(key("hybrid", 4, 1)) is None
     assert registry.find_object_group_kind(key("missing", 2, 0)) is None
     assert registry.find_object_group_kind(key("hybrid", 2, 2)) is None
+
+
+@pytest.mark.parametrize(
+    ("other_kinds", "expected"),
+    [
+        (("attention", "recurrent"), "recurrent"),
+        (("attention", "attention"), None),
+    ],
+    ids=["kinds_agree", "kinds_disagree"],
+)
+def test_registry_resolves_kind_across_engines_only_when_they_agree(
+    other_kinds: tuple[GroupKind, GroupKind], expected: GroupKind | None
+) -> None:
+    """Object keys carry no engine ID, so a (model, world size) served by two
+    engines resolves a group's kind only when every engine declares the same
+    kind for it; layout fields unrelated to the kind, such as the chunk size,
+    may differ."""
+    # First Party
+    from lmcache.v1.common.attn_window import AttnWindowDesc
+    from lmcache.v1.distributed.api import ObjectKey
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    engines: list[tuple[str, int, tuple[GroupKind, GroupKind]]] = [
+        ("a", 256, ("attention", "recurrent")),
+        ("b", 512, other_kinds),
+    ]
+    registry = LayoutDescRegistry()
+    for engine_id, chunk_size, kinds in engines:
+        registry.register(
+            "hybrid",
+            2,
+            _layout(),
+            chunk_size=chunk_size,
+            hash_algorithm="blake3",
+            attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 1], group_kinds=kinds),
+            engine_id=engine_id,
+        )
+
+    key = ObjectKey(
+        chunk_hash=b"\x00" * 32,
+        model_name="hybrid",
+        kv_rank=ObjectKey.ComputeKVRank(2, 1, 2, 1),
+        object_group_id=1,
+    )
+    assert registry.find_object_group_kind(key) == expected
 
 
 def test_registry_attn_desc_raises_when_unregistered() -> None:
