@@ -565,7 +565,6 @@ LookupResult = int
 _API_KEY_FILE_KEY = "lmcache.mp.api_key_file"
 
 _END_SESSION_SHUTDOWN_TIMEOUT_S = 5.0
-_END_SESSION_MAX_RETRIES = 3
 
 
 def _connector_request_api_key(extra_config: dict[str, Any] | None) -> str | None:
@@ -607,30 +606,17 @@ def _connector_request_api_key(extra_config: dict[str, Any] | None) -> str | Non
     return keys[0]
 
 
-@dataclass
+@dataclass(eq=False)
 class _PendingEndSession:
-    """A finished request's session, ended on each server once that server's
-    lookup RPCs are done."""
+    """A finished request whose END_SESSION waits for its lookup RPCs."""
 
-    lookups: dict[str, list[tuple[MessagingFuture[Any], float]]]
-    """``url -> [(future, deadline)]`` of lookup RPCs still in flight."""
+    request_id: str
 
-    unended: set[str]
-    """Servers that have not acknowledged END_SESSION yet."""
+    lookups: dict[str, tuple[MessagingFuture[Any], float]]
+    """``url -> (future, deadline)`` of the lookup RPC still in flight."""
 
-    end_sessions: dict[str, tuple[MessagingFuture[Any], float]] = field(
-        default_factory=dict
-    )
-    """``url -> (future, deadline)`` of END_SESSION RPCs in flight."""
-
-    failed: dict[str, float] = field(default_factory=dict)
-    """``url -> retry time`` of servers whose END_SESSION failed."""
-
-    retries: dict[str, int] = field(default_factory=dict)
-    """Failed END_SESSION attempts per server."""
-
-    timed_out: set[MessagingFuture[Any]] = field(default_factory=set)
-    """RPCs that already marked their server unhealthy."""
+    timed_out: set[str] = field(default_factory=set)
+    """Servers already marked unhealthy for this request."""
 
 
 class LMCacheMPSchedulerAdapter:
@@ -712,16 +698,10 @@ class LMCacheMPSchedulerAdapter:
         # server has handed the hit count over (exactly once).
         self._lookups: dict[str, LookupState] = {}
 
-        # Finished requests whose session has not ended yet, so a late LOOKUP
-        # cannot recreate it and a reused ID waits for it.
-        self._pending_end_sessions: dict[str, _PendingEndSession] = {}
-        self._pending_end_sessions_lock = threading.Lock()
-        self._pending_end_sessions_cv = threading.Condition(
-            self._pending_end_sessions_lock
-        )
+        self._pending_end_sessions: set[_PendingEndSession] = set()
+        self._pending_end_sessions_cv = threading.Condition()
         self._end_session_watcher: threading.Thread | None = None
         self._end_session_watcher_stopped = False
-        self._held_lookups: set[str] = set()
 
         self.model_name = model_name
         self.engine_id = engine_id
@@ -933,13 +913,6 @@ class LMCacheMPSchedulerAdapter:
             # Skip if there is already a lookup request
             return False
 
-        # The server may run END_SESSION and LOOKUP of one ID in any order.
-        with self._pending_end_sessions_lock:
-            if request_id in self._pending_end_sessions:
-                self._held_lookups.add(request_id)
-                return False
-            self._held_lookups.discard(request_id)
-
         lookup_tokens = max(
             0, num_packed_tokens(packed_token_ids) - int(reserve_last_token)
         )
@@ -985,11 +958,9 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        Also returns None while a previous request with the same ID is still
-        ending its session. A LOOKUP, status or END_SESSION RPC that is not
-        answered within ``mq_timeout`` marks that server unhealthy and makes
-        this return 0 from then on, matching the behaviour of a timed-out
-        synchronous submit.
+        A LOOKUP or status RPC that is not answered within ``mq_timeout``
+        marks that server unhealthy and makes this return 0 from then on,
+        matching the behaviour of a timed-out synchronous submit.
 
         Args:
             request_id: The ID of the lookup request submitted in
@@ -1001,11 +972,6 @@ class LMCacheMPSchedulerAdapter:
             None if the lookup request is not finished yet.
         """
         lookup = self._lookups.get(request_id)
-        if lookup is None and self.is_healthy:
-            with self._pending_end_sessions_lock:
-                if request_id in self._held_lookups:
-                    self._held_lookups.discard(request_id)
-                    return None
         if lookup is None or not self.is_healthy:
             # No job (unhealthy at submit time or already cleaned up), or a
             # server went down: give up on this lookup.
@@ -1035,8 +1001,6 @@ class LMCacheMPSchedulerAdapter:
         lookup = self._lookups.pop(request_id, None)
         if lookup is not None:
             lookup.close()
-        with self._pending_end_sessions_lock:
-            self._held_lookups.discard(request_id)
 
     def reset_cache(self) -> bool:
         """Ask every backing LMCache server to best-effort clear idle cache.
@@ -1077,18 +1041,20 @@ class LMCacheMPSchedulerAdapter:
         return success
 
     def shutdown(self) -> None:
-        """Join event receivers, let pending END_SESSIONs finish for a bounded
-        time, stop heartbeats, then close borrowed clients."""
+        """Join event receivers, give pending END_SESSIONs a bounded time to go
+        out, stop heartbeats, then close borrowed clients."""
         for subscriber in self._kv_event_subscriptions.values():
             subscriber.close()
         with self._pending_end_sessions_cv:
             self._pending_end_sessions_cv.wait_for(
-                lambda: not self._pending_end_sessions,
+                lambda: all(
+                    pending.lookups.keys() <= pending.timed_out
+                    for pending in self._pending_end_sessions
+                ),
                 _END_SESSION_SHUTDOWN_TIMEOUT_S,
             )
             self._end_session_watcher_stopped = True
             self._pending_end_sessions.clear()
-            self._held_lookups.clear()
             self._pending_end_sessions_cv.notify_all()
         if self._end_session_watcher is not None:
             self._end_session_watcher.join()
@@ -1177,34 +1143,26 @@ class LMCacheMPSchedulerAdapter:
         If the request's lookup still has LOOKUP or status RPCs in flight, it
         stops sending RPCs and END_SESSION is sent to each server once its
         RPCs complete, so their handlers cannot recreate the session. This
-        call never waits for them. If one is not answered by its deadline, the
-        server is marked unhealthy.
+        call never waits for them. An RPC unanswered at its deadline marks its
+        server unhealthy. An unhealthy server gets no END_SESSION unless it
+        has just answered the lookup RPC.
 
         Args:
             request_id: The ID of the finished request.
         """
-        if not self.is_healthy:
-            return
-
         lookup = self._lookups.get(request_id)
         in_flight = lookup.close_and_get_in_flight() if lookup is not None else []
+        pending = _PendingEndSession(
+            request_id, {url: (rpc, deadline) for url, rpc, deadline in in_flight}
+        )
+        for url in self._server_urls:
+            if url not in pending.lookups and self._health_events[url].is_set():
+                self._send_end_session(request_id, url)
+        if not pending.lookups:
+            return
+
         with self._pending_end_sessions_cv:
-            if request_id in self._pending_end_sessions:
-                return
-            pending = _PendingEndSession(
-                {url: [] for url in self._server_urls}, set(self._server_urls)
-            )
-            for url, rpc, deadline in in_flight:
-                pending.lookups[url].append((rpc, deadline))
-            self._pending_end_sessions[request_id] = pending
-            rpcs: list[tuple[str, MessagingFuture[Any]]] = [
-                (url, rpc) for url, rpc, _ in in_flight
-            ]
-            for url, lookups in pending.lookups.items():
-                if not lookups:
-                    end = self._send_end_session(request_id, pending, url)
-                    if end is not None:
-                        rpcs.append((url, end))
+            self._pending_end_sessions.add(pending)
             if self._end_session_watcher is None:
                 self._end_session_watcher = threading.Thread(
                     target=self._watch_end_session_deadlines,
@@ -1213,135 +1171,49 @@ class LMCacheMPSchedulerAdapter:
                 )
                 self._end_session_watcher.start()
             self._pending_end_sessions_cv.notify_all()
-        self._watch_replies(request_id, pending, rpcs)
+        for url, rpc, _ in in_flight:
+            rpc.add_done_callback(partial(self._on_lookup_rpc_done, pending, url))
 
-    def _watch_replies(
-        self,
-        request_id: str,
-        pending: _PendingEndSession,
-        rpcs: list[tuple[str, MessagingFuture[Any]]],
-    ) -> None:
-        for url, future in rpcs:
-            future.add_done_callback(
-                partial(self._on_lookup_rpc_done, request_id, pending, url)
-            )
-
-    def _send_end_session(
-        self, request_id: str, pending: _PendingEndSession, url: str
-    ) -> MessagingFuture[Any] | None:
-        pending.failed.pop(url, None)
+    def _send_end_session(self, request_id: str, url: str) -> None:
         try:
-            future = self.req_clients[url].end_session(request_id)
+            self.req_clients[url].end_session(request_id)
         except Exception as e:
-            self._end_session_failed(request_id, pending, url, e)
-            return None
-        pending.end_sessions[url] = (future, time.monotonic() + self._mq_timeout)
-        return future
-
-    def _end_session_failed(
-        self,
-        request_id: str,
-        pending: _PendingEndSession,
-        url: str,
-        error: BaseException,
-    ) -> None:
-        attempts = pending.retries.get(url, 0) + 1
-        pending.retries[url] = attempts
-        if attempts <= _END_SESSION_MAX_RETRIES:
-            logger.warning(
-                "END_SESSION to %s failed: %s. Retrying in %ss.",
-                url,
-                error,
-                self._heartbeat_interval,
-            )
-            pending.failed[url] = time.monotonic() + self._heartbeat_interval
-            self._pending_end_sessions_cv.notify_all()
-            return
-        logger.error(
-            "END_SESSION to %s failed %d times: %s. Giving up and marking "
-            "server as unhealthy.",
-            url,
-            attempts,
-            error,
-        )
-        self._health_events[url].clear()
-        pending.unended.discard(url)
-        if not pending.unended:
-            del self._pending_end_sessions[request_id]
-        self._pending_end_sessions_cv.notify_all()
+            logger.warning("END_SESSION to %s failed: %s", url, e)
 
     def _on_lookup_rpc_done(
-        self,
-        request_id: str,
-        pending: _PendingEndSession,
-        url: str,
-        done: MessagingFuture[Any],
+        self, pending: _PendingEndSession, url: str, done: MessagingFuture[Any]
     ) -> None:
         with self._pending_end_sessions_cv:
-            if self._pending_end_sessions.get(request_id) is not pending:
+            if pending not in self._pending_end_sessions:
                 return
-            end_session = pending.end_sessions.get(url)
-            if end_session is not None and end_session[0] is done:
-                del pending.end_sessions[url]
-                if done.exception_ is not None:
-                    self._end_session_failed(request_id, pending, url, done.exception_)
-                    return
-                pending.unended.discard(url)
-                if not pending.unended:
-                    del self._pending_end_sessions[request_id]
-                    self._pending_end_sessions_cv.notify_all()
-                return
-            lookups = pending.lookups[url]
-            lookups[:] = [rpc for rpc in lookups if rpc[0] is not done]
-            if lookups:
-                return
-            future = self._send_end_session(request_id, pending, url)
-            self._pending_end_sessions_cv.notify_all()
-        if future is not None:
-            self._watch_replies(request_id, pending, [(url, future)])
+            del pending.lookups[url]
+            # Under the lock, so shutdown cannot close the client first.
+            if done.exception_ is None or self._health_events[url].is_set():
+                self._send_end_session(pending.request_id, url)
+            if not pending.lookups:
+                self._pending_end_sessions.discard(pending)
+                self._pending_end_sessions_cv.notify_all()
 
     def _watch_end_session_deadlines(self) -> None:
-        """Mark a server unhealthy when an RPC of a pending session is
-        unanswered at its deadline, and resend failed END_SESSIONs."""
-        while True:
-            resent = []
-            with self._pending_end_sessions_cv:
-                if self._end_session_watcher_stopped:
-                    return
+        """Mark a server unhealthy when a lookup RPC of a finished request is
+        unanswered at its deadline, independently of later requests."""
+        with self._pending_end_sessions_cv:
+            while not self._end_session_watcher_stopped:
                 now = time.monotonic()
                 next_wake: float | None = None
-                for request_id, pending in list(self._pending_end_sessions.items()):
-                    for url, retry_at in list(pending.failed.items()):
-                        if now >= retry_at:
-                            future = self._send_end_session(request_id, pending, url)
-                            if future is not None:
-                                resent.append((request_id, pending, url, future))
-                    for retry_at in pending.failed.values():
-                        if next_wake is None or retry_at < next_wake:
-                            next_wake = retry_at
-                    rpcs = [
-                        (url, future, deadline)
-                        for url, lookups in pending.lookups.items()
-                        for future, deadline in lookups
-                    ]
-                    rpcs += [
-                        (url, future, deadline)
-                        for url, (future, deadline) in pending.end_sessions.items()
-                    ]
-                    for url, future, deadline in rpcs:
-                        if future in pending.timed_out or future.query():
+                for pending in self._pending_end_sessions:
+                    for url, (future, deadline) in pending.lookups.items():
+                        if url in pending.timed_out or future.query():
                             continue
                         if now >= deadline:
-                            pending.timed_out.add(future)
+                            pending.timed_out.add(url)
                             self._mark_lookup_timed_out(url)
+                            self._pending_end_sessions_cv.notify_all()
                         elif next_wake is None or deadline < next_wake:
                             next_wake = deadline
-                if not resent:
-                    self._pending_end_sessions_cv.wait(
-                        None if next_wake is None else next_wake - now
-                    )
-            for request_id, pending, url, future in resent:
-                self._watch_replies(request_id, pending, [(url, future)])
+                self._pending_end_sessions_cv.wait(
+                    None if next_wake is None else next_wake - now
+                )
 
     def report_block_allocations(
         self,
@@ -1550,10 +1422,9 @@ class LMCacheMPSchedulerAdapter:
             return False
 
     def _mark_lookup_timed_out(self, url: str) -> None:
-        """Log and mark ``url`` unhealthy after an unanswered RPC."""
+        """Log and mark ``url`` unhealthy after an unanswered lookup RPC."""
         logger.warning(
-            "Lookup or END_SESSION RPC to %s timed out after %ss. "
-            "Marking server as unhealthy.",
+            "Lookup RPC to %s timed out after %ss. Marking server as unhealthy.",
             url,
             self._mq_timeout,
         )

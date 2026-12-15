@@ -330,6 +330,8 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
     assert state.on_scheduler_check() == ["s0"]
     assert state.get_result() == 0
     assert state.on_scheduler_check() == []
+    in_flight = client.queries[0] if acked else client.lookups[0]
+    assert [rpc for _, rpc, _ in state.close_and_get_in_flight()] == [in_flight]
 
     sent = len(client.queries)
     client.lookups[0].set_result(None)

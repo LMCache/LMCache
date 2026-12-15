@@ -386,126 +386,13 @@ def test_end_session_goes_to_each_server_once_its_lookup_finishes(
 ) -> None:
     adapter, (first, second) = make_adapter(count=2)
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    adapter.end_session("r")
     HEARTBEATS[1].health_event.clear()
+    adapter.end_session("r")
 
     first.ack.set_result(None)
-    assert first.ends == ["r"] and not second.ends
+    assert first.ends == ["r"]
     second.ack.set_result(None)
     assert second.ends == ["r"]
-
-
-def test_lookup_reusing_an_id_waits_until_the_old_session_has_ended(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter()
-    client.end_ack = MessagingFuture()
-    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    adapter.end_session("r")
-    adapter.cleanup_lookup_result("r")
-    first_ack, client.ack = client.ack, CheckedFuture()
-
-    def reuse() -> bool:
-        return adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-    assert not reuse() and adapter.check_lookup_result("r") is None
-    first_ack.set_result(None)
-    assert client.ends == ["r"]
-    assert not reuse() and adapter.check_lookup_result("r") is None
-    assert len(client.lookups) == 1
-
-    client.end_ack.set_result(None)
-    assert reuse() and len(client.lookups) == 2
-
-
-def test_ending_a_waiting_successor_keeps_the_old_end_session_order(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter()
-    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    adapter.end_session("r")
-    adapter.cleanup_lookup_result("r")
-    first_ack, client.ack = client.ack, CheckedFuture()
-    assert not adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-    adapter.end_session("r")
-    assert not client.ends
-    first_ack.set_result(None)
-    assert client.ends == ["r"]
-
-
-def test_reply_between_a_held_lookup_and_its_check_retries_later(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter()
-    client.end_ack = MessagingFuture()
-    adapter.end_session("r")
-    assert not adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    client.end_ack.set_result(None)
-    assert adapter.check_lookup_result("r") is None
-    assert adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-
-def test_failed_end_session_holds_the_id_until_a_retry_succeeds(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter()
-    adapter._heartbeat_interval = 0.05
-    client.end_ack = MessagingFuture()
-    adapter.end_session("r")
-    client.end_ack.set_exception(RuntimeError("unavailable"))
-    client.end_ack = ready(None)
-    assert adapter.is_healthy
-    assert not adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-    deadline = time.monotonic() + 5
-    while len(client.ends) < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert client.ends == ["r", "r"]
-    assert adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-
-def test_end_session_that_keeps_failing_is_given_up_after_retries(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter()
-    adapter._heartbeat_interval = 0.05
-    calls: list[str] = []
-
-    def fail(request_id: str) -> MessagingFuture[Any]:
-        calls.append(request_id)
-        raise ValueError("Cannot invoke RPC on closed channel!")
-
-    client.end_session = fail  # type: ignore[method-assign]
-    adapter.end_session("r")
-
-    deadline = time.monotonic() + 5
-    while adapter.is_healthy and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert len(calls) == 4
-    assert not adapter.is_healthy
-    for event in adapter._health_events.values():
-        event.set()
-    assert adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-
-def test_unanswered_end_session_holds_the_id_after_recovery(
-    make_adapter: AdapterFactory,
-) -> None:
-    adapter, (client,) = make_adapter(timeout=0.2)
-    client.end_ack = MessagingFuture()
-    adapter.maybe_submit_lookup_request("other", pack_token_ids(range(256)))
-    adapter.end_session("r")
-
-    deadline = time.monotonic() + 5
-    while adapter.is_healthy and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not adapter.is_healthy
-    HEARTBEATS[0].health_event.set()
-    assert not adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-
-    client.end_ack.set_result(None)
-    assert adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
 
 
 def test_shutdown_lets_a_pending_end_session_go_out(

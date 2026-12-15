@@ -51,8 +51,8 @@ class _Server:
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
     future: _RpcFuture | None = None
-    """The RPC in flight, set only in LOOKUP_IN_FLIGHT and
-    QUERY_PREFETCH_STATUS_IN_FLIGHT."""
+    """The RPC in flight, set only in LOOKUP_IN_FLIGHT,
+    QUERY_PREFETCH_STATUS_IN_FLIGHT and TIMED_OUT."""
 
     deadline: float = 0.0
     """``time.monotonic()`` deadline of the RPC in flight, counted from when it
@@ -160,14 +160,15 @@ class LookupState:
         in flight.
 
         Returns:
-            ``(url, future, deadline)`` of every RPC sent and not yet handled.
+            ``(url, future, deadline)`` of every RPC sent and not yet answered,
+            including one past its deadline.
         """
         self.close()
         with self._lock:
             return [
                 (url, server.future, server.deadline)
                 for url, server in self._servers.items()
-                if server.future is not None
+                if server.future is not None and not server.future.query()
             ]
 
     def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
@@ -268,7 +269,6 @@ class LookupState:
             expired_urls = self._get_expired_servers(time.monotonic())
             for url in expired_urls:
                 self._servers[url].phase = _Phase.TIMED_OUT
-                self._servers[url].future = None
             if expired_urls:
                 self._result = 0
 
