@@ -315,6 +315,40 @@ semaphore-controlled concurrency.
        --ldqa-shuffle-policy tile
 
 
+Document and conversation replay
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Install the benchmark dependencies with ``pip install pandas openai``. To run
+the same long-document experiment as the multiprocess CI jobs:
+
+.. code-block:: bash
+
+   lmcache bench engine long-doc-replay --base-url http://localhost:8000/v1 \
+       --num-documents 4 --document-length 1024 --repeat-count 2 \
+       --repeat-mode tile --hit-miss-ratio 3:1 --json-output
+
+Five startup requests precede the warmup. The workload primes each document,
+then repeats the prompts in the requested order. It writes
+``warmup_round.csv`` and ``query_round.csv`` in the working directory.
+The final JSON line gives mean successful query TTFT and the elapsed time per
+prompt for each round, all in seconds. ``--trim-fraction`` trims both tails
+of the successful TTFT samples. The shared sender counts the first nonempty
+text or reasoning chunk. For an EOS-only stream with reported output tokens,
+it uses the first chunk arrival.
+
+To replay conversations for a fixed duration:
+
+.. code-block:: bash
+
+   lmcache bench engine multi-round-qa --base-url http://localhost:8000/v1 \
+       --model MODEL --num-users 2 --num-rounds 3 --qps 1 --time 60 \
+       --shared-system-prompt 64 --user-history-prompt 64 --answer-len 16
+
+Each user waits for its previous answer before sending the next turn.
+``--sharegpt`` reads a prepared ``ShareGPT.json`` from the working directory.
+The per-turn measurements are written to ``summary.csv``.
+
+
 multi-round-chat
 ^^^^^^^^^^^^^^^^
 

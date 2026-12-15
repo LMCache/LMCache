@@ -5,9 +5,16 @@
 ## Overview
 
 `lmcache bench engine` runs sustained benchmarks against an OpenAI-compatible
-inference engine. It ships six workloads exercising different caching
-patterns; shared modules handle request sending, stats, and live progress
-while each workload controls its own scheduling.
+inference engine. Each workload defines its cache-reuse pattern. The shared
+runner schedules due requests, bounds concurrency, and drains outstanding
+streams. `RequestSender` owns TTFT measurement for chat and completions.
+
+The positional profiles `long-doc-replay` and `multi-round-qa` accept the
+standalone benchmarks' options and produce their historical report formats.
+For example, `lmcache bench engine long-doc-replay --num-documents 2
+--repeat-count 2 --json-output` sends five engine warmup requests, primes
+two documents, then issues four measured queries. The priming and query rounds
+have separate stats collectors because CI consumes wall time for both rounds.
 
 If `--engine-url`, `--workload`, or either `--tokens-per-gb-kvcache` /
 `--lmcache-url` is missing, the command drops into a guided **interactive
@@ -56,6 +63,7 @@ lmcache/cli/commands/bench/
     ├── config.py                  # EngineBenchConfig, auto-detection helpers
     ├── stats.py                   # RequestResult, StatsCollector, FinalStats
     ├── request_sender.py          # RequestSender (async streaming)
+    ├── runner.py                  # RequestRunner and monotonic scheduling loop
     ├── progress.py                # ProgressMonitor (live terminal display)
     ├── tokenizers.py              # TokenPool, single-token word pools
     ├── interactive/               # Guided TUI (schema, state, terminal)
@@ -67,6 +75,8 @@ lmcache/cli/commands/bench/
     └── workloads/
         ├── __init__.py            # create_workload() factory
         ├── base.py                # BaseWorkload (ABC + run loop), MetricSection
+        ├── document_replay.py         # Finite document phases and CI artifacts
+        ├── chat_replay.py             # Synthetic and ShareGPT session replay
         ├── long_doc_permutator.py
         ├── long_doc_qa.py
         ├── multi_round_chat.py
@@ -75,7 +85,7 @@ lmcache/cli/commands/bench/
         └── random_prefill.py
 ```
 
-All concrete workloads depend on `BaseWorkload`, `RequestSender`,
+The workloads selected by `--workload` depend on `BaseWorkload`, `RequestSender`,
 `StatsCollector`, and `ProgressMonitor` — never on each other.
 
 ---
