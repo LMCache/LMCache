@@ -11,7 +11,7 @@ public interface.
 
 # Standard
 from collections.abc import Iterator
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 import itertools
 
 # Third Party
@@ -30,6 +30,7 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 )
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (
     NixlTransferChannelClient,
+    NixlTransferChannelContext,
 )
 
 _name_counter = itertools.count()
@@ -78,6 +79,34 @@ def fake_type() -> Iterator[str]:
 
 def _l1_desc() -> L1MemoryDesc:
     return L1MemoryDesc(ptr=0, size=4096, align_bytes=256)
+
+
+def test_nixl_context_close_retries_only_failed_peers() -> None:
+    """Keep local memory registered until every peer has stopped DMA."""
+    module = NixlTransferChannelContext.__module__
+    with (
+        patch(f"{module}._load_nixl", return_value=(MagicMock(), MagicMock())),
+        patch(f"{module}.NixlTransferChannelServer"),
+    ):
+        context = NixlTransferChannelContext(_l1_desc(), "listen", "local")
+    first = context.register_client("first", MagicMock())
+    second = context.register_client("second", MagicMock())
+    healthy = context.register_client("healthy", MagicMock())
+    first.close.side_effect = [RuntimeError("first busy"), None]
+    second.close.side_effect = [RuntimeError("second busy"), None]
+
+    with pytest.raises(RuntimeError, match="first busy"):
+        context.close()
+    healthy.close.assert_called_once()
+    assert context.get_num_connected_clients() == 2
+    context.agent.release_dlist_handle.assert_not_called()
+    context.agent.deregister_memory.assert_not_called()
+
+    context.close()
+    healthy.close.assert_called_once()
+    assert context.get_num_connected_clients() == 0
+    context.agent.release_dlist_handle.assert_called_once()
+    context.agent.deregister_memory.assert_called_once()
 
 
 def test_nixl_close_keeps_remote_descriptor_until_dma_stops() -> None:
