@@ -184,7 +184,7 @@ class _QRingState:
         self.pending_stores = still_running
 
 
-class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
+class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
     """Handles paged Q ring registration and store operations.
 
     Owns Q context registrations and provides handlers for register,

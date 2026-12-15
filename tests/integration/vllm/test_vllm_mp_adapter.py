@@ -7,8 +7,7 @@ recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import Any, Callable, ClassVar, Literal, cast
+from typing import Any, Callable, ClassVar, cast
 from unittest.mock import MagicMock
 import gc
 import os
@@ -48,7 +47,7 @@ from lmcache.v1.platform.ipc_policy import (
     set_isolated_ipc,
     set_use_vmm_api,
 )
-from lmcache.v1.transport.errors import MPRequestError, MPServerUnavailableError
+from lmcache.v1.transport.errors import MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -1582,14 +1581,22 @@ def test_heartbeat_lazy_start_wires_callback_before_start(fake_adapter) -> None:
 def test_worker_probes_selected_registration_and_skips_released_kv(
     fake_adapter, monkeypatch: pytest.MonkeyPatch, engine_driven: bool
 ) -> None:
-    """Sleep uses ordinary PING and never treats released KV as missing."""
+    """Active KV is checked directly and sleep uses ordinary PING."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
     if engine_driven:
         adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
     adapter.submit_store_request("start-probe", _op([[0]]), None)
     probe = FakeHeartbeatThread.instances[0].probe_callback
     assert probe is not None
+    client.ping_registered.return_value.result.return_value = True
+    assert probe() is True
+    client.get_experimental.assert_not_called()
+    client.ping_registered.reset_mock()
+
     client.ping_registered.return_value.result.return_value = False
     assert probe() is False
     expected_type = (
@@ -1605,53 +1612,6 @@ def test_worker_probes_selected_registration_and_skips_released_kv(
     assert probe() is True
     client.ping_registered.assert_not_called()
     client.ping.assert_called_once_with(adapter.instance_id)
-
-
-@pytest.mark.parametrize("operation", ["ping_registered", "get_experimental"])
-@pytest.mark.parametrize("expires_on_submit", [True, False])
-def test_worker_cancels_registration_probe_when_budget_expires(
-    fake_adapter: tuple,
-    monkeypatch: pytest.MonkeyPatch,
-    operation: Literal["ping_registered", "get_experimental"],
-    expires_on_submit: bool,
-) -> None:
-    """An already-submitted probe is cancelled when its budget expires."""
-    adapter, _ = _registered_adapter(fake_adapter, monkeypatch)
-    client = fake_adapter[1]
-    adapter.submit_store_request("start-probe", _op([[0]]), None)
-    probe = FakeHeartbeatThread.instances[0].probe_callback
-    assert probe is not None
-
-    now = 0.0
-    monkeypatch.setattr(adapter_mod, "time", SimpleNamespace(monotonic=lambda: now))
-    future = MagicMock(spec=MessagingFuture)
-
-    def submit(*_args: object) -> MagicMock:
-        nonlocal now
-        if expires_on_submit:
-            now = 1000.0
-        return future
-
-    def timeout(*, timeout: float) -> bool:
-        nonlocal now
-        now += timeout
-        raise TimeoutError("registration probe did not complete")
-
-    future.result.side_effect = timeout
-    if operation == "get_experimental":
-        registration_probe = MessagingFuture[bool]()
-        registration_probe.set_exception(MPRequestError("UNIMPLEMENTED", "old server"))
-        client.ping_registered.return_value = registration_probe
-        client.get_experimental.side_effect = submit
-    else:
-        client.ping_registered.side_effect = submit
-
-    assert probe() is None
-    future.cancel.assert_called_once_with()
-    if expires_on_submit:
-        future.result.assert_not_called()
-    if operation == "ping_registered":
-        client.get_experimental.assert_not_called()
 
 
 def test_timed_out_startup_capability_query_is_cancelled() -> None:

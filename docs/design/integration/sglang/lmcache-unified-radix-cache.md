@@ -167,7 +167,13 @@ sequenceDiagram
     M->>S: Register selected transfer context
     S-->>M: Establish handle or worker-driven context
     M->>M: Confirm registration across TP/PP ranks and start heartbeat
-    M->>S: Periodic PING with instance ID
+    M->>S: PING_REGISTERED with instance ID and registration type
+    alt Registration probe fails and time remains
+        M->>S: GET_EXPERIMENTAL
+        opt Server does not advertise ping_registered
+            M->>S: PING with instance ID
+        end
+    end
 ```
 
 SGLang constructs the connector after model warmup, CUDA graph capture, and
@@ -178,12 +184,19 @@ IPC handles. If a rank fails to register, all participating ranks abort startup
 without starting heartbeats. The process groups' timeouts bound the wait for
 a missing rank. The MP server's registration grace period covers workers
 waiting for their first heartbeat.
-SGLang uses the shared MP `HeartbeatThread`: a
-failed probe clears the connector's local health state. Existing operation
+
+SGLang uses the same registration probe as vLLM with the shared MP
+`HeartbeatThread`. It checks the active KV registration first. If that request
+fails and time remains, the worker checks server capabilities. It falls back
+to ordinary `PING` when a reachable gRPC server reports no `ping_registered`
+support. All requests share one heartbeat deadline.
+
+A failed probe clears the connector's local health state. Existing operation
 consensus propagates the resulting miss or failed transfer across TP/PP ranks,
-so health checking adds no extra collective to the request path. On the
-unhealthy-to-healthy edge, the recovery callback creates and registers a
-replacement transfer context before health is published. Replacing the context
+so health checking adds no extra collective to the request path. When a
+reachable server reports a missing registration, or becomes reachable after
+an outage, the recovery callback creates and registers a replacement transfer
+context before health is published. Replacing the context
 is required for engine-driven mode because a restarted server exposes a new
 shared-memory/IPC context. Operations skipped while unhealthy return cache
 misses or failed placeholders, allowing SGLang to recompute the KV data.

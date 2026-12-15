@@ -205,12 +205,9 @@ def test_lock_release_resolves_hash_keys_like_token_keys(hit_chunks: int) -> Non
     """free_lookup_locks resolves the same object keys from either key form."""
     ctx = MagicMock()
     token_hasher = TokenHasher(chunk_size=CHUNK, hash_algorithm="blake3")
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1, 2], world_size=1
-    )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
+    layout = ctx.layout_desc_registry.require_registration.return_value
+    layout.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1, 2], world_size=1)
+    layout.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
     tokens = _tokens(6 * CHUNK)
     token_key = IPCCacheServerKey.from_token_ids(
         "m", 1, None, tokens, CHUNK, 6 * CHUNK, "req"

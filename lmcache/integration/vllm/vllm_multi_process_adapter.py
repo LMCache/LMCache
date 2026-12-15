@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
 import os
 import threading
@@ -25,7 +25,11 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
+from lmcache.v1.client.heartbeat import (
+    HeartbeatThread,
+    probe_worker_registration,
+    send_ping,
+)
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
@@ -72,7 +76,6 @@ if TYPE_CHECKING:
     from lmcache.integration.vllm.experimental import Dispatcher
 
 logger = init_logger(__name__)
-_ProbeResult = TypeVar("_ProbeResult")
 
 # Export through vLLM's multiprocess Prometheus registry, independently of drains.
 _KV_EVENTS_BUFFERED = Gauge(
@@ -343,7 +346,7 @@ def get_experimental(
     req_client: RequestClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
-    """Query advertised experimental capabilities within a local wait budget.
+    """Query advertised experimental capabilities and cancel on timeout.
 
     Args:
         req_client: The LMCache multiprocess request client.
@@ -363,35 +366,6 @@ def get_experimental(
             timeout,
         )
         return set()
-
-
-def _wait_for_probe(
-    future: MessagingFuture[_ProbeResult], deadline: float
-) -> _ProbeResult | None:
-    """Wait within the shared heartbeat budget and cancel an abandoned probe.
-
-    Args:
-        future: Submitted probe future whose response is awaited.
-        deadline: Monotonic timestamp marking the end of the heartbeat budget.
-
-    Returns:
-        The probe response, or ``None`` if the budget already expired before
-        waiting (in which case ``future`` is cancelled).
-
-    Raises:
-        TimeoutError: If the local wait expires or the server disconnects
-            (after cancelling ``future``).
-        MPRequestError: If the server returns an RPC failure.
-    """
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        future.cancel()
-        return None
-    try:
-        return future.result(timeout=remaining)
-    except REQUEST_FAILURES:
-        future.cancel()
-        raise
 
 
 def _raise_server_unreachable(server_url: str, timeout: float) -> NoReturn:
@@ -646,6 +620,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        engine_id: str | None = None,
     ):
         """
         Args:
@@ -710,6 +685,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -944,6 +920,7 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            engine_id=self.engine_id,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1381,6 +1358,7 @@ class LMCacheMPWorkerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
+        engine_id: str | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
 
@@ -1565,6 +1543,7 @@ class LMCacheMPWorkerAdapter:
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
         )
+        self.engine_id = engine_id
         self.dispatcher: "Dispatcher | None" = None
 
         # Health state (shared with heartbeat thread)
@@ -1810,6 +1789,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                engine_id=self.engine_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
@@ -1895,27 +1875,12 @@ class LMCacheMPWorkerAdapter:
             if isinstance(context, EngineDrivenTransferContext)
             else "register_kv_cache"
         )
-        deadline = time.monotonic() + self._heartbeat_interval
-        try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
-            return _wait_for_probe(probe, deadline)
-        except REQUEST_FAILURES:
-            logger.debug("Worker registration probe failed", exc_info=True)
-
-        if time.monotonic() >= deadline:
-            return None
-        try:
-            capabilities = self.req_client.get_experimental()
-            features = _wait_for_probe(capabilities, deadline)
-        except REQUEST_FAILURES:
-            logger.debug("Worker heartbeat capability check failed", exc_info=True)
-            return None
-        if features is None or "ping_registered" in features:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
-            return True
-        return None
+        return probe_worker_registration(
+            self.req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
