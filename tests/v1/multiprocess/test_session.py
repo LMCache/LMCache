@@ -540,7 +540,7 @@ def test_mixed_group_reader_counts_partition_worker_and_free(
         "model", 3, None, range(4), end=4, request_id=session.request_id
     )
     keys = [ObjectKey(b"chunk", "model", 0, object_group_id=gid) for gid in (0, 1)]
-    session.begin_lookup(key, (-1, -1))
+    session.begin_lookup(key)
     session.record_prefetch_result(
         1,
         (0, 1),

@@ -94,16 +94,16 @@ def lookup(
         )
         ctx = MagicMock()
         ctx.chunk_size = 4
-        ctx.token_hasher = TokenHasher(chunk_size=4, hash_algorithm="blake3")
+        hasher = TokenHasher(chunk_size=4, hash_algorithm="blake3")
         ctx.layout_desc_registry.get_chunk_size.return_value = 4
-        ctx.layout_desc_registry.get_token_hasher.return_value = ctx.token_hasher
-        ctx.session_manager = SessionManager(ctx.token_hasher, cleanup_interval=None)
+        ctx.layout_desc_registry.get_token_hasher.return_value = hasher
+        ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
         ctx.event_bus.has_subscribers.return_value = False
         layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
         registration = LayoutDescEntry(
             model_key=("model", readers),
             chunk_size=4,
-            token_hasher=ctx.token_hasher,
+            token_hasher=hasher,
             layout_desc=layout,
             ref_count=1,
             attn_desc=AttnWindowDesc([-1], world_size=readers),
@@ -124,7 +124,7 @@ def lookup(
             end=4,
             request_id="A",
         )
-        chunk_hash = ctx.token_hasher.compute_packed_chunk_hashes(key.token_bytes)[0]
+        chunk_hash = hasher.compute_packed_chunk_hashes(key.token_bytes)[0]
         obj_key = ObjectKey(
             chunk_hash, "model", ObjectKey.ComputeKVRank(readers, 0, readers, 0)
         )
@@ -147,6 +147,12 @@ def start_lookup(module: LookupModule, key: IPCCacheServerKey) -> None:
     assert module.wait_prefetch_status(key.request_id, timeout=5) == key.end
 
 
+def lookup_hasher(module: LookupModule, key: IPCCacheServerKey) -> TokenHasher:
+    return module.context.layout_desc_registry.get_token_hasher(
+        key.model_name, key.world_size
+    )
+
+
 def seed_prompt(
     lookup: LookupFixture,
 ) -> tuple[IPCCacheServerKey, list[ObjectKey]]:
@@ -161,7 +167,7 @@ def seed_prompt(
         end=12,
         request_id=first.request_id,
     )
-    hashes = module.context.token_hasher.compute_packed_chunk_hashes(key.token_bytes)
+    hashes = lookup_hasher(module, key).compute_packed_chunk_hashes(key.token_bytes)
     kv_rank = ObjectKey.ComputeKVRank(first.world_size, 0, first.world_size, 0)
     keys = [ObjectKey(h, key.model_name, kv_rank) for h in hashes]
     layout = MemoryLayoutDesc([torch.Size([4])], [torch.float32])
@@ -249,7 +255,7 @@ def test_removed_session_cannot_release_another_reader(lookup) -> None:
 @pytest.fixture
 def retriever(lookup, monkeypatch: pytest.MonkeyPatch):
     """Use real lookup storage with only the device stream/backend simulated."""
-    lookup_module, sm, _key, obj_key = lookup
+    lookup_module, sm, key, obj_key = lookup
     ctx = lookup_module.context
     ctx.resolve_obj_keys.return_value = [[obj_key]]
     cache = MagicMock()
@@ -268,7 +274,7 @@ def retriever(lookup, monkeypatch: pytest.MonkeyPatch):
         cache_context=cache,
         model_name="model",
         event_backend=backend,
-        token_hasher=ctx.token_hasher,
+        token_hasher=lookup_hasher(lookup_module, key),
     )
     monkeypatch.setattr(
         module, "get_and_touch_context_entry", MagicMock(return_value=entry)
@@ -584,7 +590,7 @@ def test_apc_resolution_failure_does_not_consume_the_reservation(
         assert module.wait_prefetch_status(request.request_id, timeout=5) == 12
     module.free_lookup_locks(key, 1)
     with patch.object(
-        module.context.token_hasher,
+        lookup_hasher(module, key),
         "compute_packed_chunk_hashes",
         side_effect=ValueError("resolution failed"),
     ):
