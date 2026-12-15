@@ -447,6 +447,22 @@ def test_registry_requires_even_shard_geometry(
     assert registry.find("m", world_size) is None
 
 
+def test_registry_rejects_a_second_registration_with_other_layout_tags() -> None:
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    layout = _layout()
+    tagged = ShardReplicationDesc(group_layout_tags=("blocked_scale_v1",))
+    registry.register("m", 1, layout, 256, "blake3", shard_replication_desc=tagged)
+    registry.register("m", 1, layout, 256, "blake3", shard_replication_desc=tagged)
+
+    with pytest.raises(ValueError, match="conflicts with the active stored layout"):
+        registry.register("m", 1, layout, 256, "blake3")
+    assert registry.find_shard_replication_desc("m", 1) == tagged
+
+
 def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
     # First Party
     from lmcache.v1.distributed.api import ShardReplicationDesc
