@@ -401,16 +401,16 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     async def _wait_for_any_inflight_store(self, keys: list[ObjectKey]) -> None:
         """Wait until another task finishes storing one of ``keys``.
 
-        Returns at once when none of them is being stored. The caller runs
-        another store round after each return, so a key whose owner failed
-        is retried while other owners are still storing.
+        Returns at once when any of them is no longer being stored: its
+        owner finished while this task was busy, for example writing other
+        keys. The caller runs another store round after each return, so a
+        key whose owner failed is retried while other owners are still
+        storing.
         """
         with self._lock:
-            pending = {
-                self._inflight_stores[key]
-                for key in keys
-                if key in self._inflight_stores
-            }
+            if any(key not in self._inflight_stores for key in keys):
+                return
+            pending = {self._inflight_stores[key] for key in keys}
         if pending:
             await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
 
