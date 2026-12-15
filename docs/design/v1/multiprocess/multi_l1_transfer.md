@@ -147,8 +147,9 @@ topology is fixed at startup. `register_kv_cache` builds it from
 l1_memory_tags)`, which builds a context for each engine those tags select
 and keeps the mapping with the cache context's DMA contexts, so the transfer
 package needs no storage manager and no global. An id that is not in it
-raises `KeyError`. Every L1 that exists today selects the engine it did before. No
-L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
+raises `KeyError`. Every L1 that exists today selects the engine it did before. The
+CXL shadow L1 reports `(CXL, SHADOW)`: its objects are `BorrowedMemoryObj`s
+bound to a view of the owner's bytes, which GPU DMA reads like host memory.
 
 ## Dispatch
 

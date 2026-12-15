@@ -89,6 +89,9 @@ class ShadowL1Manager(BaseL1Manager):
         # shadow's keys are the peer's residency: an eviction event from a
         # DRAM shadow would be recorded against this node's own DRAM copy.
         self._event_bus = EventBus(EventBusConfig(enabled=False))
+        # (fresh, dead) views: a queued copy may still read the dead one, so
+        # it is freed with the fresh one.
+        self._replaced: list[tuple[BorrowedMemoryObj, BorrowedMemoryObj]] = []
 
     @property
     def backend_type(self) -> L1BackendType:
@@ -172,8 +175,9 @@ class ShadowL1Manager(BaseL1Manager):
         A key already resident keeps its view, read-locked for this request
         too; the view adopts the placeholder's lease when both are views of
         the same bytes, and the other lease goes back with the discarded
-        placeholder. A lease that ends from here on makes the view
-        ``KEY_NOT_READABLE`` to ``unsafe_read``.
+        placeholder. An unreadable resident view is replaced by the fresh
+        one, which takes over its read locks. A lease that ends from
+        here on makes the view ``KEY_NOT_READABLE`` to ``unsafe_read``.
         """
         for key in keys:
             staged = self._get_staging(key, tag)
@@ -182,11 +186,29 @@ class ShadowL1Manager(BaseL1Manager):
                 continue
             obj = cast(BorrowedMemoryObj, staged.memory_obj)
             resident = cast(BorrowedMemoryObj, entry.memory_obj)
-            if obj.is_bound and resident.same_bytes(obj):
+            if resident.valid and resident.same_bytes(obj):
                 older = resident.lease
                 resident.replace_lease(obj.lease)
                 obj.replace_lease(older)
+            elif (
+                obj.is_bound
+                and not resident.is_valid()
+                and staged.write_lock.is_locked()
+            ):
+                self._replaced.append((obj, resident))
+                staged.read_lock = entry.read_lock
+                del self._objects[key]
         return super().finish_write_and_reserve_read(keys, read_locks, tag)
+
+    @l1_mgr_synchronized
+    def finish_read(
+        self, keys: list[ObjectKey], read_locks: int = 1
+    ) -> dict[ObjectKey, L1Error]:
+        """Finish reads; free dead views whose replacement was freed."""
+        ret = super().finish_read(keys, read_locks)
+        if self._replaced:
+            self._free_replaced_locked()
+        return ret
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         """Read held views; one whose lease ended is ``KEY_NOT_READABLE``."""
@@ -206,11 +228,14 @@ class ShadowL1Manager(BaseL1Manager):
         view; a borrowed object is read into whichever device its reader
         chose, so every device is fenced."""
         with self._lock:
-            has_views = bool(self._objects)
+            has_views = bool(self._objects) or bool(self._replaced)
         if has_views and torch_dev.is_available():
             for index in range(torch_dev.device_count()):
                 torch_dev.synchronize(index)
         super().close()
+        with self._lock:
+            self._memory_manager.free([dead for _, dead in self._replaced])
+            self._replaced.clear()
 
     def _object_meta(self, memory_obj: MemoryObj) -> L1ObjectMeta:
         """Report borrowed views as holding no local bytes."""
@@ -228,3 +253,11 @@ class ShadowL1Manager(BaseL1Manager):
         self._memory_manager.free([self._objects.pop(key).memory_obj for key in lapsed])
         for key in list(self._staging):
             self._reclaim_staging(key, force=False)
+        self._free_replaced_locked()
+
+    def _free_replaced_locked(self) -> None:
+        """Free the dead views whose fresh replacement was freed."""
+        # Freeing a view can free the dead one it replaced: repeat until stable.
+        while freed := [dead for fresh, dead in self._replaced if not fresh.valid]:
+            self._replaced = [pair for pair in self._replaced if pair[0].valid]
+            self._memory_manager.free(cast(list[MemoryObj], freed))
