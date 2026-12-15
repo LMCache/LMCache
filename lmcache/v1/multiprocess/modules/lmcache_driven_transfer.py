@@ -4,7 +4,7 @@
 # Standard
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Sequence
 import threading
 import time
@@ -888,8 +888,11 @@ class LMCacheDrivenTransferModule(
                 attn_desc=attn_desc,
                 group_layout_descs=group_layout_descs,
                 group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
-                shard_replication_desc=_fold_shard_replication_desc(
-                    kv_groups_manager.object_groups, engine_group_infos
+                shard_replication_desc=replace(
+                    _fold_shard_replication_desc(
+                        kv_groups_manager.object_groups, engine_group_infos
+                    ),
+                    group_layout_tags=kv_groups_manager.stored_layout_tags(),
                 ),
             )
         except ValueError:

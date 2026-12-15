@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    STORED_LAYOUT_TAG,
     ObjectKey,
     ObjectKeyIdentity,
     ipc_key_to_object_keys,
@@ -199,7 +200,13 @@ def named_chunks_of_keys(keys: list[ObjectKey]) -> NamedChunks:
             key.identity.model_name,
             ObjectKey.WorldSizeFromKVRank(key.identity.kv_rank),
             key.identity.cache_salt,
-            tuple(key.identity.tags.items()),
+            # The stored-layout tag belongs to an object group, not to the
+            # setup; the registration adds it back per group.
+            tuple(
+                (name, value)
+                for name, value in key.identity.tags.items()
+                if name != STORED_LAYOUT_TAG
+            ),
         )
         for key in keys
     }

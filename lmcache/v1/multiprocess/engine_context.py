@@ -222,7 +222,10 @@ class LayoutDescRegistry:
             )
         geometry = _shard_geometry(shard_replication_desc)
         if not geometry:
-            shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+            # Nothing replicated; keep the layout tags.
+            shard_replication_desc = ShardReplicationDesc(
+                group_layout_tags=shard_replication_desc.group_layout_tags
+            )
 
         if group_layout_descs is None:
             group_layout_descs = {
@@ -264,6 +267,16 @@ class LayoutDescRegistry:
                 raise InvalidRequestError(
                     f"KV cache registration {key!r} conflicts with the active "
                     "shard geometry"
+                )
+
+            groups = range(attn_desc.num_object_groups)
+            if [entry.shard_replication_desc.layout_tag(g) for g in groups] != [
+                shard_replication_desc.layout_tag(g) for g in groups
+            ]:
+                # One key would otherwise name objects in two byte layouts.
+                raise InvalidRequestError(
+                    f"KV cache registration {key!r} conflicts with the active "
+                    "stored layout tags"
                 )
 
             self._registry[key] = replace(

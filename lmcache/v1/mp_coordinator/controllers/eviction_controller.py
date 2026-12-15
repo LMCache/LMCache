@@ -20,8 +20,14 @@ import httpx
 import msgspec
 
 # First Party
+from lmcache.v1.common.frozen_dict import freeze_dict
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
+from lmcache.v1.distributed.api import (
+    STORED_LAYOUT_TAG,
+    EncodedObjectKey,
+    ObjectKey,
+    Tier,
+)
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
@@ -564,11 +570,21 @@ def _pinned_chunk_key(key: ObjectKey) -> ObjectKey:
     unusable. Keys of one world size are the same chunk, as the directory
     treats them for a delete; another world size is a different parallel
     setup's object and keeps its own pins.
+
+    The stored-layout tag is dropped for the same reason: object groups of
+    one chunk can carry different layout tags.
     """
     world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
     kv_rank = ObjectKey.ComputeKVRank(world_size, 0, world_size, 0)
-    if key.object_group_id == 0 and key.kv_rank == kv_rank:
+    tags = key.identity.tags
+    if STORED_LAYOUT_TAG in tags:
+        tags = freeze_dict(
+            {k: v for k, v in tags.items() if k != STORED_LAYOUT_TAG},
+            sort_keys=True,
+        )
+    elif key.object_group_id == 0 and key.kv_rank == kv_rank:
         return key
     return replace(
-        key, identity=replace(key.identity, object_group_id=0, kv_rank=kv_rank)
+        key,
+        identity=replace(key.identity, object_group_id=0, kv_rank=kv_rank, tags=tags),
     )

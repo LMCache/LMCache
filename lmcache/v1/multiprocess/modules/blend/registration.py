@@ -19,6 +19,7 @@ import torch
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.multiprocess.modules.blend.rope import (
+    _AT_SCALAR_ITEMSIZE,
     _FP8_FLAVOR_TO_AT_SCALAR,
     _CBRopeState,
 )
@@ -133,20 +134,32 @@ class RegistrationMixin:
                 f"{sorted(_FP8_FLAVOR_TO_AT_SCALAR)} or ''."
             )
 
-        # Normalize rope windows (wire turns tuples into lists); validate now
-        # so a bad registration fails loudly instead of mid-retrieve.
-        norm_rot: "list[tuple[int, int] | None]" = []
+        # Normalize and validate rope windows; a third element is the float view
+        # (at::ScalarType) a uint8 row is rotated through.
+        norm_rot: "list[tuple[int, ...] | None]" = []
         for eg_idx, rot_entry in enumerate(group_rot or []):
             if rot_entry is None or len(rot_entry) == 0:
                 # None (direct call) / [] (wire encoding): skip this group.
                 norm_rot.append(None)
                 continue
-            if len(rot_entry) != 2 or int(rot_entry[0]) < 0 or int(rot_entry[1]) <= 0:
-                raise ValueError(
-                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected "
-                    "(offset >= 0, width > 0) or None."
+            if (
+                len(rot_entry) not in (2, 3)
+                or int(rot_entry[0]) < 0
+                or int(rot_entry[1]) <= 0
+                or (
+                    len(rot_entry) == 3
+                    and (
+                        int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE
+                        or int(rot_entry[0]) == 0
+                    )
                 )
-            norm_rot.append((int(rot_entry[0]), int(rot_entry[1])))
+            ):
+                raise ValueError(
+                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected (offset >= 0, "
+                    f"width > 0) or (offset > 0, width > 0, view scalar in "
+                    f"{sorted(_AT_SCALAR_ITEMSIZE)}), or None."
+                )
+            norm_rot.append(tuple(int(v) for v in rot_entry))
 
         cos_sin_caches: list[torch.Tensor] = []
         for cache_idx, cache_ipc in enumerate(cos_sin_caches_ipc):

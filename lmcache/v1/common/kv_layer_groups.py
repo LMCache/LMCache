@@ -309,6 +309,37 @@ class ObjectGroupInfo:
     pages; such groups keep their window even under ``full_sw_kv``."""
 
 
+def stored_layout_tag_for(
+    fmt: "lmcache_native.EngineKVFormat | None", row_bytes: int
+) -> str:
+    """The ``STORED_LAYOUT_TAG`` value for pages of one format and row width.
+
+    Args:
+        fmt: The pages' Engine KV format.
+        row_bytes: Bytes of one token's row.
+
+    Returns:
+        The tag for blocked-scale rows whose layout changed, else ``""``.
+    """
+    # Lazy: the specs package resolves ``lmcache.device_ops`` on import.
+    # First Party
+    from lmcache.v1.common.kv_format.specs.registry import get_spec_class
+    from lmcache.v1.common.kv_format.types import (
+        BLOCKED_SCALE_LAYOUT_TAG,
+        RELAID_BLOCKED_SCALE_ROWS,
+    )
+
+    if fmt is None or not get_spec_class(fmt).requires_blocked_scale_repacking:
+        return ""
+    return BLOCKED_SCALE_LAYOUT_TAG if row_bytes in RELAID_BLOCKED_SCALE_ROWS else ""
+
+
+def kernel_group_layout_tag(group: KernelGroupInfo) -> str:
+    """``stored_layout_tag_for`` one kernel group."""
+    sd = group.shape_desc
+    return stored_layout_tag_for(group.engine_kv_format, sd.hs * sd.element_size)
+
+
 class KVLayerGroupsManager:
     """Partition a model's KV layers into transfer-kernel dispatch units.
 
@@ -518,6 +549,28 @@ class KVLayerGroupsManager:
     def num_object_groups(self) -> int:
         """Number of :class:`ObjectGroupInfo` entries."""
         return len(self._object_groups)
+
+    def stored_layout_tags(self) -> tuple[str, ...]:
+        """Per object group, its ``STORED_LAYOUT_TAG`` value.
+
+        Returns:
+            One tag per object group, set when one of its kernel groups is a
+            blocked-scale page whose row layout changed (see
+            ``stored_layout_tag_for``); ``()`` when no group is tagged.
+        """
+        tags = []
+        for group in self.object_groups:
+            found = {
+                kernel_group_layout_tag(self.kernel_groups[i])
+                for i in group.kernel_group_indices
+            } - {""}
+            if len(found) > 1:
+                raise ValueError(
+                    f"object group {group.kernel_group_indices} mixes stored layouts "
+                    f"{sorted(found)}"
+                )
+            tags.append(found.pop() if found else "")
+        return tuple(tags) if any(tags) else ()
 
     @property
     @lmcache_deprecate("`num_groups` is an outdated alias for `num_kernel_groups`")

@@ -42,7 +42,7 @@ existing contract.
 
 | RPC | Payload → Response | Semantics |
 |---|---|---|
-| `CB_REGISTER_ROPE` | `(instance_id, cos_sin_ipc[], head_size, is_neox, group_to_cache[], group_rot[][])` → `None` | idempotent; strips baked mscale; MLA must declare its rope window; zero caches = NoPE |
+| `CB_REGISTER_ROPE` | `(instance_id, cos_sin_ipc[], head_size, is_neox, group_to_cache[], group_rot[][])` → `None` | idempotent; strips baked mscale; MLA must declare its rope window; zero caches = NoPE. `group_rot` entry: `[]` (skip), `[offset, width]`, or `[offset, width, at_scalar]` (uint8 row rotated through a float view) |
 | `CB_UNREGISTER_ROPE` | `(instance_id)` → `None` | KV cache stays registered |
 | `CB_UNIFIED_LOOKUP` | `(key, tp_size)` → `CBUnifiedLookupResult \| None` | submit-once / poll-on-recall; `None` = defer, client re-issues |
 | `CB_RETRIEVE_PRE_COMPUTED` | `(key, matches[], gpu_block_ids[][], instance_id, event_ipc)` → `(event_ipc, scatter_ran)` | event is server-recorded; may be called more than once per request |
@@ -216,6 +216,16 @@ mappings; work encoded as numpy int64 tables) enqueued in a single
 `cuda_ops` call. There is no fallback path: when the plan cannot be built
 the retrieve fails cleanly and the client degrades that request to full
 recompute.
+
+**Rope windows.** One window per engine group. If it does not fit a float
+row, the plan is declined; on a viewed uint8 row, a narrower kernel group in
+the same engine group (indexer K) is copied without rotation.
+
+**Compressed groups.** A group may keep one slot per `ratio` tokens
+(`tokens_per_block / slots_per_block`). The plan maps tokens to slots per
+group, scatters in slots, and steps the rope position by `ratio`. Shifted
+matches must land on the model's shift grid (its largest `ratio`); the
+matcher and coordinator leg drop the rest.
 
 A chunk matched at several positions is staged from host once per step:
 the planner groups its copies, and later copies in a step are

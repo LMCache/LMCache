@@ -17,6 +17,7 @@ from enum import Enum
 
 # First Party
 from lmcache.v1.distributed.api import (
+    STORED_LAYOUT_TAG,
     EncodedObjectKey,
     ObjectKey,
     ObjectKeyIdentity,
@@ -109,7 +110,8 @@ class BlendNamespace:
             model_name=key.model_name,
             cache_salt=key.cache_salt,
             world_size=ObjectKey.WorldSizeFromKVRank(key.kv_rank),
-            tags=key.identity.tags,
+            # Requesters never know the internal layout tag.
+            tags={k: v for k, v in key.identity.tags.items() if k != STORED_LAYOUT_TAG},
         )
 
 

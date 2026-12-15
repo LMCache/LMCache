@@ -32,6 +32,10 @@ class _FakeKVLayerGroupsManager:
         """Nothing replicated: no object groups to fold."""
         return []
 
+    def stored_layout_tags(self) -> tuple[str, ...]:
+        """No group is layout-tagged."""
+        return ()
+
 
 class _FakeGPUContext:
     """Small stand-in for GPUCacheContext used by registration tests."""
@@ -274,6 +278,30 @@ def test_registry_derives_group_layout_descs_when_not_given() -> None:
     assert registry.find_group_layout_descs("m2", 1) == {0: layout, 1: layout}
 
 
+def test_registry_keeps_layout_tags_when_nothing_is_replicated() -> None:
+    """Dropping an unreplicated geometry must not drop the layout tags, or old
+    objects of those groups would match again."""
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    registry.register(
+        "m",
+        1,
+        _layout(),
+        chunk_size=256,
+        hash_algorithm="blake3",
+        shard_replication_desc=ShardReplicationDesc(
+            group_layout_tags=("blocked_scale_v1",)
+        ),
+    )
+
+    desc = registry.find_shard_replication_desc("m", 1)
+    assert desc.layout_tag(0) == "blocked_scale_v1"
+    assert desc.tp_replicas(0) == 1
+
+
 def test_registry_attn_desc_raises_when_unregistered() -> None:
     """find_attn_desc raises for an unknown (model, world_size) pair."""
     # First Party
@@ -417,6 +445,22 @@ def test_registry_requires_even_shard_geometry(
             shard_replication_desc=ShardReplicationDesc((replicas,), (shards,)),
         )
     assert registry.find("m", world_size) is None
+
+
+def test_registry_rejects_a_second_registration_with_other_layout_tags() -> None:
+    # First Party
+    from lmcache.v1.distributed.api import ShardReplicationDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    layout = _layout()
+    tagged = ShardReplicationDesc(group_layout_tags=("blocked_scale_v1",))
+    registry.register("m", 1, layout, 256, "blake3", shard_replication_desc=tagged)
+    registry.register("m", 1, layout, 256, "blake3", shard_replication_desc=tagged)
+
+    with pytest.raises(ValueError, match="conflicts with the active stored layout"):
+        registry.register("m", 1, layout, 256, "blake3")
+    assert registry.find_shard_replication_desc("m", 1) == tagged
 
 
 def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
