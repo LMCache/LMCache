@@ -752,6 +752,14 @@ def test_single_compressed_group_worker_server_roundtrip(
     key = IPCCacheServerKey.from_token_ids(
         "compressed", 1, 0, [1] * 1536, start=0, end=1536, request_id="compressed"
     )
+    engine.layout_desc_registry.register(
+        "compressed",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_tokens * 2,
+        "blake3",
+        engine_id="other",
+    )
     try:
         worker.register(
             source,
@@ -768,13 +776,14 @@ def test_single_compressed_group_worker_server_roundtrip(
                 )
             ],
             lmcache_chunk_tokens=chunk_tokens,
+            engine_id="replica",
         )
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
+        client.lookup(key, 1, "replica").result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == 3 * chunk_tokens

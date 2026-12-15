@@ -2,14 +2,17 @@
 """Contract and CPU distributed tests for the unified SGLang MP connector."""
 
 # Standard
+from array import array
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 import threading
+import time
 import unittest
 
 # Third Party
@@ -27,14 +30,21 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
+    pack_token_prefix,
+)
+from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
 )
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import detect_format
-from lmcache.v1.common.token_codec import unpack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ipc_key_to_object_keys,
 )
+from lmcache.v1.transport.errors import MPRequestError
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -45,22 +55,39 @@ def _store_connector(
     *,
     revision: str | None = None,
     client: Mock | None = None,
+    hybrid: bool = False,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
+    heartbeat_interval: float | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
-    """Construct a connector with mocked transfer and heartbeat dependencies."""
+    """Construct a connector with mocked transport and optional real heartbeat."""
     adapter = Mock()
     adapter.resolve_registered_groups.return_value = [
         SGLangKVComponentGroup(
             "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
         )
     ]
+    if hybrid:
+        adapter.resolve_registered_groups.return_value.append(
+            SGLangKVComponentGroup(
+                "swa",
+                (torch.empty(32, 2, 3),),
+                sliding_window_size=8,
+                tokens_per_block=4,
+                slots_per_block=4,
+            )
+        )
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
     vars(adapter_module)["SGLangUnifiedKVAdapter"] = Mock(return_value=adapter)
     config = SimpleNamespace(mp_host="127.0.0.1", mp_port=5555)
-    config.get_extra_config_value = lambda _key, default: default
+    extra_config = (
+        {}
+        if heartbeat_interval is None
+        else {"lmcache.mp.heartbeat_interval": heartbeat_interval}
+    )
+    config.get_extra_config_value = extra_config.get
     if client is None:
         client = Mock()
     client.get_chunk_size.return_value.result.return_value = 8
@@ -87,6 +114,7 @@ def _store_connector(
         patch(
             "lmcache.integration.sglang.unified_lmcache_mp_connector.HeartbeatThread",
             return_value=heartbeat,
+            side_effect=HeartbeatThread if heartbeat_interval is not None else None,
         ),
     ):
         connector = UnifiedLMCacheMPConnector(
@@ -125,6 +153,122 @@ def _submit_store(
     )
     assert operation is not None
     return operation
+
+
+def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None:
+    """Verify lookup decisions on two ranks with FULL and SWA groups."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(True, 16)
+        with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
+            connector,
+            _,
+            _,
+        ):
+            for request_id, local_hit_tokens in (
+                ("covered", 16),
+                ("mixed", 16 - 4 * rank),
+                ("cold", 0),
+            ):
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                    lookup = connector.submit_lookup(
+                        request_id,
+                        list(range(20)),
+                        local_hit_tokens=local_hit_tokens,
+                        cache_salt="",
+                    )
+
+                assert connector.poll_lookup(lookup) is None
+                assert connector.poll_lookup(lookup) == 16
+                assert client.lookup.call_count == int(rank == 0)
+                # Submission needs one collective to share the leader's status.
+                reduce.assert_called_once()
+                connector.finish_request(request_id)
+                client.lookup.reset_mock()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("use_packed", [False, True], ids=["list", "packed"])
+def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) -> None:
+    """Both input formats produce the same token ranges and wire cache keys."""
+    client = Mock()
+    client.lookup.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.query.return_value = True
+    client.query_prefetch_status.return_value.result.return_value = 24
+    tokens = list(range(18))
+    extended = list(range(26))
+    packed = pack_token_ids(tokens)
+    packed_extended = pack_token_ids(extended)
+
+    with _store_connector(client=client, revision="revision") as (
+        connector,
+        transfer,
+        _,
+    ):
+        lookup = connector.submit_lookup(
+            "request",
+            pack_token_prefix(array("q", [*tokens, 2**40]), len(tokens))
+            if use_packed
+            else tokens,
+            local_hit_tokens=8,
+            cache_salt="tenant",
+        )
+        assert connector.poll_lookup(lookup) is None
+        assert connector.poll_lookup(lookup) == 16
+        connector.free_lookup_locks("request", start=0, end=8)
+        connector.submit_load(lookup, torch.arange(4, 12), local_hit_tokens=8)
+        store = connector.submit_store(
+            "request",
+            pack_token_prefix(array("q", extended), len(extended))
+            if use_packed
+            else extended,
+            torch.arange(12, 20),
+            device_indices_start=16,
+            cache_salt="tenant",
+        )
+        assert store is not None
+
+        keys = (
+            client.lookup.call_args.args[0],
+            client.free_lookup_locks.call_args.args[0],
+            transfer.submit_retrieve.call_args.args[1],
+            transfer.submit_store.call_args.args[1],
+        )
+        assert [(key.start, key.end, key.token_bytes) for key in keys] == [
+            (0, 16, packed),
+            (0, 8, packed),
+            (8, 16, packed),
+            (16, 24, packed_extended),
+        ]
+        assert all(key.cache_salt == "tenant" for key in keys)
+        assert all(
+            key.request_configs["lmcache.tag.revision"] == "revision" for key in keys
+        )
+
+
+def test_incomplete_packed_token_is_rejected_before_rpc() -> None:
+    """Lookup and store reject packed buffers ending in a partial token."""
+    client = Mock()
+    with _store_connector(client=client) as (connector, transfer, _):
+        with pytest.raises(ValueError, match="whole uint32 words"):
+            connector.submit_lookup(
+                "lookup", b"\x00", local_hit_tokens=0, cache_salt=""
+            )
+        with pytest.raises(ValueError, match="whole uint32 words"):
+            connector.submit_store(
+                "store", b"\x00", torch.empty(0), device_indices_start=0, cache_salt=""
+            )
+        client.lookup.assert_not_called()
+        transfer.submit_store.assert_not_called()
 
 
 def test_constructor_starts_heartbeat_before_first_cache_operation() -> None:
@@ -210,6 +354,107 @@ def test_startup_heartbeat_waits_for_tp_registration(
         ),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("engine_driven", [False, True])
+def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -> None:
+    """A reachable server can lose registration and reject the first retry."""
+    context_type = (
+        EngineDrivenTransferContext if engine_driven else LMCacheDrivenTransferContext
+    )
+    registration_type = (
+        "register_kv_cache_engine_driven_context"
+        if engine_driven
+        else "register_kv_cache"
+    )
+    client = Mock()
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
+    client.ping.return_value.result.return_value = True
+    registered = threading.Event()
+    registered.set()
+    failure_observed = threading.Event()
+    retry_probe_started = threading.Event()
+    allow_retry = threading.Event()
+    failed_context = Mock(spec=context_type)
+    recovered_context = Mock(spec=context_type)
+
+    def probe_registration(**kwargs: Any) -> bool:
+        if failure_observed.is_set() and not registered.is_set():
+            retry_probe_started.set()
+            assert allow_retry.wait(5)
+        return registered.is_set()
+
+    def fail_registration(*args: Any, **kwargs: Any) -> None:
+        failure_observed.set()
+        raise RuntimeError("server rejected registration")
+
+    def finish_registration(*args: Any, **kwargs: Any) -> None:
+        registered.set()
+
+    client.ping_registered.return_value.result.side_effect = probe_registration
+    failed_context.register.side_effect = fail_registration
+    recovered_context.register.side_effect = finish_registration
+    with _store_connector(
+        client=client,
+        transfer=Mock(spec=context_type),
+        heartbeat_interval=0.02,
+    ) as (connector, transfer, _):
+        assert connector.is_healthy
+        transfer.register.assert_called_once()
+        with patch(
+            "lmcache.v1.client.worker_transfer.create_transfer_context",
+            side_effect=[failed_context, recovered_context],
+        ):
+            registered.clear()
+            try:
+                assert retry_probe_started.wait(5), (
+                    "missing registration was not detected"
+                )
+                assert not connector.is_healthy
+            finally:
+                allow_retry.set()
+
+            assert registered.wait(5), "worker was not re-registered"
+            deadline = time.monotonic() + 5
+            while not connector.is_healthy and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert connector.is_healthy
+            failed_context.register.assert_called_once()
+            recovered_context.register.assert_called_once()
+            client.ping_registered.assert_any_call(
+                connector.instance_id, registration_type
+            )
+            client.get_experimental.assert_not_called()
+
+
+@pytest.mark.parametrize("supports_registration_probe", [False, True])
+def test_heartbeat_falls_back_only_on_legacy_server(
+    supports_registration_probe: bool,
+) -> None:
+    """An ordinary ping cannot mask a failed probe on a capable server."""
+    client = Mock()
+    client.ping_registered.return_value.result.side_effect = MPRequestError(
+        "INTERNAL" if supports_registration_probe else "UNIMPLEMENTED",
+        "registration probe failed",
+    )
+    client.get_experimental.return_value.result.return_value = (
+        ["ping_registered"] if supports_registration_probe else []
+    )
+    client.ping.return_value.result.return_value = True
+    with _store_connector(client=client) as (connector, _, heartbeat):
+        assert heartbeat.register_probe_callback.call_count == 1
+        probe = heartbeat.register_probe_callback.call_args.args[0]
+        expected = None if supports_registration_probe else True
+        assert probe() is expected
+        client.ping_registered.assert_called_once_with(
+            connector.instance_id, "register_kv_cache"
+        )
+        if supports_registration_probe:
+            client.ping.assert_not_called()
+        else:
+            client.ping.assert_called_once_with(connector.instance_id)
 
 
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:
@@ -335,6 +580,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._control_futures = []
     connector.tp_size = 1
     connector.pp_size = 1
+    connector.kv_world_size = 1
     connector.tp_group = None
     connector.pp_group = None
     return connector
@@ -620,6 +866,23 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector._req_client.close.assert_called_once_with()
         self.assertEqual(calls, ["heartbeat", "unregister"])
         self.assertFalse(connector.is_healthy)
+
+    def test_ready_prefix_counts_keep_load_and_store_order(self) -> None:
+        with _store_connector() as (connector, _, _):
+
+            def operation(request_id: str, ready: bool) -> LMCacheStoreOperation:
+                future = Mock()
+                future.query.return_value = ready
+                return LMCacheStoreOperation(request_id, 0, 8, future)
+
+            loads = [operation("load-1", True), operation("load-2", False)]
+            stores = [
+                operation("store-1", True),
+                operation("store-2", True),
+                operation("store-3", False),
+            ]
+            assert connector.ready_prefix_counts(loads, stores) == (1, 2)
+            assert connector.ready_prefix_counts([], stores) == (0, 2)
 
     def test_readiness_polling_failure_still_reaches_collective(self) -> None:
         connector = _new_connector()
@@ -1615,6 +1878,57 @@ class TestSGLangStoreRetry(unittest.TestCase):
         future.result.return_value = success
         self.transfer.submit_store.return_value = future
         return _submit_store(self.connector, end, request_id)
+
+
+class TestSGLangLocallyCoveredLookup:
+    """Exercise local coverage through the lookup and store entry points."""
+
+    @pytest.mark.skipif(
+        not dist.is_available() or not dist.is_gloo_available(),
+        reason="requires CPU Gloo process groups",
+    )
+    @pytest.mark.parametrize("parallel_axis", ["tp", "pp"])
+    def test_parallel_hybrid_lookup_preserves_leader_submission(
+        self, tmp_path: Path, parallel_axis: str
+    ) -> None:
+        """All ranks use the leader's lookup result for any GPU coverage."""
+        mp.spawn(
+            _run_parallel_lookup,
+            args=((tmp_path / "lookup").as_uri(), parallel_axis),
+            nprocs=2,
+            join=True,
+        )
+
+    @pytest.mark.parametrize(
+        "token_ids",
+        [list(range(20)), pack_token_ids(list(range(20)))],
+        ids=["list", "packed"],
+    )
+    def test_fully_covered_chunks_need_no_external_lookup(
+        self, token_ids: list[int] | bytes
+    ) -> None:
+        """A partial trailing chunk needs no query or remote session."""
+        client = Mock()
+        with _store_connector(client=client) as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "warm", token_ids, local_hit_tokens=16, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            connector.finish_request("warm")
+
+        client.lookup.assert_not_called()
+        client.query_prefetch_status.assert_not_called()
+        client.end_session.assert_not_called()
+
+    def test_skipped_lookup_leaves_prefix_eligible_for_store(self) -> None:
+        """A GPU prefix hit alone cannot advance LMCache's store cursor."""
+        with _store_connector() as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "warm", list(range(20)), local_hit_tokens=16, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            store = _submit_store(connector, 20, request_id="warm")
+            assert (store.start, store.end) == (0, 16)
 
 
 class TestSGLangRecovery:

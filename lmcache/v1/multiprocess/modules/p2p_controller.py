@@ -168,7 +168,7 @@ class _P2PLookupJob:
     the lookup timeout is treated as abandoned by its requester """
 
 
-class P2PController(DiscoverableModule):
+class P2PController(DiscoverableModule, EngineModule):
     """Serves peers' lookup and write requests and keeps one L2 adapter per peer.
 
     P2P is enabled when ``p2p_config`` carries an advertise URL; otherwise the

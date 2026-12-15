@@ -128,7 +128,7 @@ class CommittedKVResidency:
         self._owners.clear()
 
 
-class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
+class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
     """Own CPU event records, token bindings, and event subscriptions.
 
     Args:
