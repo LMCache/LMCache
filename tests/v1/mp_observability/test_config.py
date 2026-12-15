@@ -152,3 +152,13 @@ class TestTokenTraceArgs:
                     "--disable-observability",
                 ]
             )
+
+
+class TestTraceLevelArgs:
+    def test_storage_level_is_refused(self):
+        # No recorder may write storage traces that replay cannot read.
+        with pytest.raises(ValueError, match="temporarily disabled"):
+            _parse(["--trace-level", "storage"])
+
+    def test_events_level_is_accepted(self):
+        assert _parse(["--trace-level", "events"]).trace_level == "events"

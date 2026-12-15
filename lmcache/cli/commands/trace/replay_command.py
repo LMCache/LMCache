@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``lmcache trace replay`` — replay a trace file against a StorageManager."""
+"""``lmcache trace replay`` — replay a trace file against a StorageManager.
+
+Temporarily disabled: :meth:`ReplayCommand.execute` refuses while the
+``StorageManager`` interface is being frozen.  The replay code below is
+kept so it can be switched back on with a new trace schema version.
+"""
 
 # Future
 from __future__ import annotations
@@ -31,13 +36,34 @@ class ReplayCommand(BaseCommand):
         return "replay"
 
     def help(self) -> str:
-        return "Replay a trace file against a fresh StorageManager."
+        return (
+            "Replay a trace file against a fresh StorageManager (temporarily disabled)."
+        )
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         add_replay_arguments(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
-        run_trace_replay(args)
+        """Refuse to replay: exit with status 1 and one message on stderr.
+
+        Replay dispatches recorded calls by ``StorageManager`` method name,
+        and the interface freeze renames and removes those methods.  Rather
+        than keep the dispatcher in step with every interface change, replay
+        is off until the interface is frozen; it comes back with a new trace
+        schema version.  :func:`run_trace_replay` is kept for that re-enable.
+
+        Args:
+            args: Parsed CLI arguments (unused).
+
+        Raises:
+            SystemExit: Always, with status 1.
+        """
+        print(
+            "lmcache trace replay: storage-level trace replay is temporarily "
+            "disabled while the StorageManager interface is being frozen.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def add_replay_arguments(parser: argparse.ArgumentParser) -> None:

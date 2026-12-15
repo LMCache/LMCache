@@ -105,6 +105,10 @@ class TestCallDispatcher:
         assert "b" not in d.registered_qualnames()
 
 
+@pytest.mark.skip(
+    reason="storage-level trace replay is disabled until the "
+    "StorageManager interface is frozen"
+)
 class TestDefaultDispatcher:
     def test_registers_all_v1_qualnames(self):
         d = build_default_dispatcher()

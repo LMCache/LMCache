@@ -174,6 +174,14 @@ Trace Recording
    live OTel spans to an OTLP endpoint for online observability.
    The two features are independent and can be used together.
 
+.. warning::
+
+   ``--trace-level storage`` is temporarily disabled while the
+   ``StorageManager`` interface is being frozen: the server
+   refuses it at startup, and ``lmcache trace replay`` refuses to run. The
+   methods named below are being renamed and removed, so a trace recorded
+   now could not be replayed. ``--trace-level events`` is not affected.
+
 When ``--trace-level storage`` is set, LMCache records every call to
 ``StorageManager.{reserve_write, finish_write, submit_prefetch_task,
 read_prefetched_results, finish_read_prefetched}`` to a binary file

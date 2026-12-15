@@ -1,6 +1,19 @@
 Tracing and Debugging
 =====================
 
+.. warning::
+
+   **Storage-level trace recording and replay are temporarily disabled**
+   while the ``StorageManager`` interface is being frozen.
+   ``lmcache server --trace-level storage`` is refused at startup and
+   ``lmcache trace replay`` exits with status ``1``. A storage trace records
+   calls by ``StorageManager`` method name, and those names are changing,
+   so a trace recorded now could not be replayed later. The feature returns
+   with a new trace schema version once the interface is frozen; the rest of
+   this page describes it as it works then. ``lmcache trace info``,
+   ``--trace-level events`` and ``lmcache trace replay-events`` are not
+   affected (see :doc:`/cli/trace`).
+
 LMCache MP mode can record every ``StorageManager`` public-API call to a
 binary **trace file** and reissue those calls later against a fresh
 server via ``lmcache trace replay``. The feature is designed for:
