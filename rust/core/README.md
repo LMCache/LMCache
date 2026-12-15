@@ -4,6 +4,16 @@ The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity` an
 `ObjectKeyBatch`. The existing Python dataclass and server keep their current
 implementation.
 
+To migrate trusted native identity pickles with `@` in `model_name`, load them
+in an environment with the extension version that wrote them. Export the six
+constructor fields as plain Python data in this order: `chunk_hash`, `kv_rank`,
+`model_name`, `object_group_id`, `cache_salt`, and `dict(tags)`. Pickle those
+field tuples to transfer them to the new environment, where they can be loaded
+without importing the old identity class. Choose a distinct valid replacement
+for each legacy model name and use the same mapping wherever those keys are
+produced or looked up. Pass the migrated fields to `ObjectKeyIdentity` in the
+new environment and pickle the resulting identities.
+
 `ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
 cache_salt=None, tags=None)` holds the identities for one object group. It
 orders keys first by the supplied chunk hashes, then by the supplied KV ranks.
