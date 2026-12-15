@@ -161,8 +161,7 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.is_set():
-            time.sleep(1)
+        while not self._stop_flag.wait(1):
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
@@ -301,8 +300,7 @@ class L2EvictionController(StorageControllerInterface):
         }
 
     def _eviction_loop(self):
-        while not self._stop_flag.is_set():
-            time.sleep(1)
+        while not self._stop_flag.wait(1):
             # Hold the lock across the whole pass so remove_adapter_state
             # cannot detach (and the caller close) an adapter while we are
             # calling into it.
