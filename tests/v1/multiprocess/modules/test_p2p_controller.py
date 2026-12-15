@@ -679,6 +679,33 @@ def test_p2p_config_rejects_invalid_write_settings(
         P2PConfig(store_timeout=store_timeout, write_l1_usage_threshold=threshold)
 
 
+def test_p2p_config_rejects_negative_transfer_lanes():
+    with pytest.raises(ValueError, match="transfer lanes"):
+        P2PConfig(transfer_lanes=-1)
+
+
+@pytest.mark.parametrize("lanes", [0, 4])
+def test_transfer_lanes_reach_the_transfer_channel_factory(monkeypatch, lanes):
+    """Lanes above 1 are passed to the transfer channel; the default call
+    passes no lane argument."""
+    init = MagicMock()
+    monkeypatch.setattr(p2p_controller, "initialize_transfer_channel_context", init)
+    monkeypatch.setattr(p2p_controller, "delete_transfer_channel_context", MagicMock())
+    monkeypatch.setattr(p2p_controller, "create_periodic_thread", MagicMock())
+    controller = P2PController(
+        MagicMock(),
+        P2PConfig(advertise_url="127.0.0.1:8700", transfer_lanes=lanes),
+        CoordinatorConfig(url="http://coordinator:9000"),
+        instance_id="self",
+    )
+    controller.close()
+    _, kwargs = init.call_args
+    if lanes == 0:
+        assert "transfer_lanes" not in kwargs
+    else:
+        assert kwargs["transfer_lanes"] == 4
+
+
 def test_reconcile_no_op_when_peer_unchanged():
     """A still-present, unchanged peer is not re-added on the next cycle."""
     controller, ctx = _make_controller()

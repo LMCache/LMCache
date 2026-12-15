@@ -216,6 +216,42 @@ points:
   remote handle. `abandon` does not stop the transfer or change who owns
   its buffers: the P2P adapter still quarantines a timed-out load's
   destination and reports a timed-out store to the peer as failed.
+- **Transfer lanes (opt-in).** By default all transfers to a peer go through
+  one UCX worker and its endpoint to that peer. Work posted on one endpoint
+  is largely served in order, so a short read posted after a long one waits
+  for it. With `transfer_lanes = N > 1` (`--p2p-transfer-lanes`):
+  - *Threads and workers.* The context creates the UCX backend with
+    `num_workers=N` and posts every transfer from one of N lane threads
+    (`TransferLanes`). The UCX backend binds each posting thread to a worker
+    in round-robin order, and only lane threads post, so lane `i` keeps
+    worker `i` and its QPs. This binding is UCX backend behaviour, not a
+    NIXL API contract; if it changed, lanes would share workers and lose the
+    latency gain, but data would still move correctly. A lane thread polls
+    for the next post for 1 ms before it sleeps, because waking a sleeping
+    thread costs up to about a millisecond on hosts with deep CPU idle
+    states.
+  - *Lane choice.* A transfer goes to the lane with the fewest bytes in
+    flight, so no size threshold is needed. The bytes count from the post
+    until a query reports the task finished (or raises its error), it is
+    cancelled, its client closes, or, for an abandoned transfer, a submit
+    releases it after it ends. Lanes are shared by all peers, so any
+    client's submit reaps every client's ended abandoned transfers; a peer
+    that gets no more traffic does not keep stale bytes on a lane.
+  - *Thread safety and shutdown.* The agent uses `NIXL_THREAD_SYNC_RW`,
+    because completions are polled from the caller's thread while the lanes
+    post. The lane threads start last in the context constructor, so a
+    failed constructor leaves none running. `close` first runs the posts
+    already queued and stops all lane threads, then closes the clients.
+  - The NIXL Python API cannot choose a worker per transfer (the UCX plugin
+    reads `worker_id` only from the C++ `customParam`); once it can, the
+    caller can post directly and the lane threads can go
+    (ai-dynamo/nixl#2926).
+
+  ```text
+  caller ── submit_read(512 MB) ─▶ lane 0 (512 MB in flight) ─▶ UCX worker 0 ─▶ QP 0
+         ├─ submit_read(256 MB) ─▶ lane 1 (256 MB in flight) ─▶ UCX worker 1 ─▶ QP 1
+         └─ submit_read(16 MB)  ─▶ lane 2 (idle → 16 MB)     ─▶ UCX worker 2 ─▶ QP 2
+  ```
 
 ## Extending: add a new transfer channel implementation
 
