@@ -331,11 +331,17 @@ def test_registry_resolves_object_group_kind_from_key() -> None:
     ],
     ids=["kinds_agree", "kinds_disagree"],
 )
-def test_registry_resolves_kind_across_engines_only_when_they_agree(
-    other_kinds: tuple[GroupKind, GroupKind], expected: GroupKind | None
+@pytest.mark.parametrize(
+    "other_engine_id", ["b", None], ids=["two_engines", "engine_and_legacy"]
+)
+def test_registry_resolves_kind_across_registrations_only_when_they_agree(
+    other_kinds: tuple[GroupKind, GroupKind],
+    expected: GroupKind | None,
+    other_engine_id: str | None,
 ) -> None:
-    """Object keys carry no engine ID, so a (model, world size) served by two
-    engines resolves a group's kind only when every engine declares the same
+    """Object keys carry no engine ID, so a (model, world size) with several
+    registrations -- engine-ID ones and a legacy one without an engine ID --
+    resolves a group's kind only when every registration declares the same
     kind for it; layout fields unrelated to the kind, such as the chunk size,
     may differ."""
     # First Party
@@ -343,9 +349,9 @@ def test_registry_resolves_kind_across_engines_only_when_they_agree(
     from lmcache.v1.distributed.api import ObjectKey
     from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 
-    engines: list[tuple[str, int, tuple[GroupKind, GroupKind]]] = [
+    engines: list[tuple[str | None, int, tuple[GroupKind, GroupKind]]] = [
         ("a", 256, ("attention", "recurrent")),
-        ("b", 512, other_kinds),
+        (other_engine_id, 512, other_kinds),
     ]
     registry = LayoutDescRegistry()
     for engine_id, chunk_size, kinds in engines:

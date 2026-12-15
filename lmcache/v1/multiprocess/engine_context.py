@@ -477,9 +477,11 @@ class LayoutDescRegistry:
 
         Serde codecs use this to tell recurrent-state objects from attention
         KV without guessing from tensor shapes. Object keys carry no engine
-        ID, so when several engines serve the model and world size, the kind
-        resolves only if every one declares the same kind for the group;
-        other registration fields, such as the chunk size, may differ.
+        ID, so when the model and world size have several registrations
+        (engine-ID ones and a legacy one without an engine ID alike), the
+        kind resolves only if every one declares the same kind for the
+        group; other registration fields, such as the chunk size, may
+        differ.
 
         Args:
             key: An object key; its ``model_name`` and the world size packed
@@ -493,8 +495,15 @@ class LayoutDescRegistry:
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
         group_id = key.object_group_id
+        model_key = (key.model_name, world_size)
+        # Not _matches: it returns only the legacy entry when one exists,
+        # which would hide an engine-ID registration declaring another kind.
         with self._lock:
-            matches = self._matches(key.model_name, world_size)
+            matches = [
+                entry
+                for entry in self._registry.values()
+                if entry.model_key == model_key
+            ]
         kinds: set[GroupKind] = set()
         for entry in matches:
             attn_desc = entry.attn_desc
