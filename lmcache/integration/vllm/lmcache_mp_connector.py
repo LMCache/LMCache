@@ -70,6 +70,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_per_request_state_group,
     is_scratch_group,
     is_windowed_group,
+    model_has_mamba_layers,
     model_kv_cache_groups,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
@@ -755,9 +756,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             self._save_unfull_chunk
             and self._num_speculative_tokens > 0
-            and kv_cache_config is not None
-            and kv_cache_config.has_mamba_layers
             and mamba_cache_mode != "align"
+            and model_has_mamba_layers(kv_cache_config)
         ):
             # Draft tokens are written past the prompt end, so attention rows
             # and align-mode boundary-state snapshots of an unfull chunk stay

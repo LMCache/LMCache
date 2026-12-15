@@ -262,6 +262,29 @@ def group_mamba_cache_mode(group: Any, spec: Any) -> str:
     return "align" if getattr(params, "enable_prefix_caching", False) else "none"
 
 
+def model_has_mamba_layers(kv_cache_config: KVCacheConfig | None) -> bool:
+    """Return whether the model uses Mamba KV state on any pipeline stage.
+
+    Args:
+        kv_cache_config: vLLM's resolved KV cache config, or None.
+
+    Returns:
+        Whether a whole-model group contains Mamba. On older vLLM, keep
+        honoring the cache config's Mamba flag alongside its group specs.
+    """
+    if kv_cache_config is None:
+        return False
+    if not getattr(kv_cache_config, "global_kv_cache_groups", ()) and getattr(
+        kv_cache_config, "has_mamba_layers", False
+    ):
+        return True
+    return any(
+        _is_mamba_spec(spec)
+        for group in model_kv_cache_groups(kv_cache_config)
+        for spec in group_specs(group)
+    )
+
+
 def vllm_mamba_cache_mode(vllm_config: Any, kv_cache_config: Any) -> str:
     """Return vLLM's engine-wide Mamba cache mode.
 
@@ -282,11 +305,7 @@ def vllm_mamba_cache_mode(vllm_config: Any, kv_cache_config: Any) -> str:
     cache_config = vllm_config.cache_config
     if hasattr(cache_config, "mamba_cache_mode"):
         return cache_config.mamba_cache_mode
-    if kv_cache_config is None or not any(
-        _is_mamba_spec(spec)
-        for group in model_kv_cache_groups(kv_cache_config)
-        for spec in group_specs(group)
-    ):
+    if not model_has_mamba_layers(kv_cache_config):
         return "none"
     return "align" if cache_config.enable_prefix_caching else "none"
 

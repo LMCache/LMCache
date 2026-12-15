@@ -61,6 +61,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_layer_specs,
     group_mamba_cache_mode,
     group_specs,
+    model_has_mamba_layers,
     model_kv_cache_groups,
 )
 from lmcache.v1.common.kv_format.contiguity import (
@@ -1181,7 +1182,7 @@ def apply_kv_cache_group_edits(
     """
     # Backstop for connectors initialized without a kv_cache_config.
     validate_kv_cache_groups(kv_cache_config)
-    if kv_cache_config is None or not kv_cache_config.has_mamba_layers:
+    if kv_cache_config is None or not model_has_mamba_layers(kv_cache_config):
         return dict(kv_caches)
 
     edited = dict(kv_caches)
