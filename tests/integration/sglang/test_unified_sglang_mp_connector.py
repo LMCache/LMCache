@@ -10,7 +10,7 @@ from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 import threading
 import time
 import unittest
@@ -97,6 +97,15 @@ def _store_connector(
     transfer.submit_store.return_value.result.return_value = True
     if heartbeat is None:
         heartbeat = Mock(stop_requested=False)
+    tp_rank = rank if parallel_axis == "tp" else 0
+    pp_rank = rank if parallel_axis == "pp" else 0
+    tp_group = dist.group.WORLD if parallel_axis == "tp" else None
+    pp_group = dist.group.WORLD if parallel_axis == "pp" else None
+    if parallel_axis == "tp_pp":
+        pp_rank, tp_rank = divmod(rank, 2)
+        tp_groups = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])]
+        pp_groups = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
+        tp_group, pp_group = tp_groups[pp_rank], pp_groups[tp_rank]
     with (
         patch.dict("sys.modules", {adapter_name: adapter_module}),
         patch(
@@ -120,12 +129,12 @@ def _store_connector(
         connector = UnifiedLMCacheMPConnector(
             config_file=None,
             model_config=SimpleNamespace(model_path="test-model", revision=revision),
-            tp_size=2 if parallel_axis == "tp" else 1,
-            tp_rank=rank if parallel_axis == "tp" else 0,
-            tp_group=dist.group.WORLD if parallel_axis == "tp" else None,
-            pp_size=2 if parallel_axis == "pp" else 1,
-            pp_rank=rank if parallel_axis == "pp" else 0,
-            pp_group=dist.group.WORLD if parallel_axis == "pp" else None,
+            tp_size=2 if tp_group is not None else 1,
+            tp_rank=tp_rank,
+            tp_group=tp_group,
+            pp_size=2 if pp_group is not None else 1,
+            pp_rank=pp_rank,
+            pp_group=pp_group,
             page_size=4,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
@@ -156,12 +165,13 @@ def _submit_store(
 
 
 def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None:
-    """Verify lookup decisions on two ranks with FULL and SWA groups."""
+    """Verify registration and leader lookup across the scheduler mesh."""
+    world_size = 4 if parallel_axis == "tp_pp" else 2
     dist.init_process_group(
         "gloo",
         init_method=rendezvous,
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         timeout=timedelta(seconds=20),
     )
     try:
@@ -170,9 +180,20 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
         client.query_prefetch_status.return_value = _ResultFuture(True, 16)
         with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
             connector,
-            _,
-            _,
+            transfer,
+            heartbeat,
         ):
+            engine_id = transfer.register.call_args.kwargs.get("engine_id")
+            assert isinstance(engine_id, str) and engine_id
+            registrations: list[tuple[str, int] | None] = [None] * world_size
+            dist.all_gather_object(registrations, (engine_id, connector.instance_id))
+            assert len({item[0] for item in registrations if item}) == 1
+            assert len({item[1] for item in registrations if item}) == world_size
+
+            # Only one rank recovers here. Recovery must reuse the ID locally.
+            if rank == 0:
+                assert heartbeat.register_recover_callback.call_args.args[0]()
+                assert transfer.register.call_args.kwargs["engine_id"] == engine_id
             for request_id, local_hit_tokens in (
                 ("covered", 16),
                 ("mixed", 16 - 4 * rank),
@@ -189,12 +210,29 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 assert connector.poll_lookup(lookup) is None
                 assert connector.poll_lookup(lookup) == 16
                 assert client.lookup.call_count == int(rank == 0)
-                # Submission needs one collective to share the leader's status.
-                reduce.assert_called_once()
+                if rank == 0:
+                    client.lookup.assert_called_once_with(ANY, world_size, engine_id)
+                # Submission only shares the leader's status once per axis.
+                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
     finally:
         dist.destroy_process_group()
+
+
+def test_independent_sglang_connectors_register_distinct_engines() -> None:
+    """Two replicas with the same model and world size get separate layouts."""
+    with (
+        _store_connector() as (_, transfer_a, _),
+        _store_connector() as (
+            _,
+            transfer_b,
+            _,
+        ),
+    ):
+        engine_a = transfer_a.register.call_args.kwargs.get("engine_id")
+        engine_b = transfer_b.register.call_args.kwargs.get("engine_id")
+        assert engine_a and engine_b and engine_a != engine_b
 
 
 @pytest.mark.parametrize("use_packed", [False, True], ids=["list", "packed"])
@@ -575,6 +613,8 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._needs_store_progress_reset = False
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
+    connector._engine_id = None
+    connector._lookup_leader = True
     connector._model_revision = None
     connector._active_sessions = set()
     connector._control_futures = []
@@ -947,6 +987,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             engine_group_infos=[],
             engine_type=EngineType.SGLANG,
             lmcache_chunk_tokens=256,
+            engine_id=ANY,
         )
         self.assertIs(connector._transfer_ctx, transfer_ctx)
         self.assertTrue(connector._registered)
@@ -1887,15 +1928,15 @@ class TestSGLangLocallyCoveredLookup:
         not dist.is_available() or not dist.is_gloo_available(),
         reason="requires CPU Gloo process groups",
     )
-    @pytest.mark.parametrize("parallel_axis", ["tp", "pp"])
+    @pytest.mark.parametrize("parallel_axis", ["tp", "pp", "tp_pp"])
     def test_parallel_hybrid_lookup_preserves_leader_submission(
         self, tmp_path: Path, parallel_axis: str
     ) -> None:
-        """All ranks use the leader's lookup result for any GPU coverage."""
+        """All ranks register and look up the same engine layout."""
         mp.spawn(
             _run_parallel_lookup,
             args=((tmp_path / "lookup").as_uri(), parallel_axis),
-            nprocs=2,
+            nprocs=4 if parallel_axis == "tp_pp" else 2,
             join=True,
         )
 

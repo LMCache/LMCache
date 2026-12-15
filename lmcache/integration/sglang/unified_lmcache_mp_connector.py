@@ -358,6 +358,7 @@ class UnifiedLMCacheMPConnector:
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
+        self._engine_id: str | None = None
         self._registered = False
         self._is_kv_writer = True
         self._closed = False
@@ -587,6 +588,13 @@ class UnifiedLMCacheMPConnector:
         self._parallel_all_reduce(tensor, dist.ReduceOp.MIN)
         return bool(tensor.item())
 
+    def _sync_engine_id(self) -> str:
+        """Share the lookup leader's UUID once across this TP/PP replica."""
+        value = uuid.uuid4().bytes if self.is_lookup_leader else bytes(16)
+        tensor = torch.tensor(list(value), dtype=torch.uint8, device="cpu")
+        self._parallel_all_reduce(tensor, dist.ReduceOp.MAX)
+        return bytes(tensor.tolist()).hex()
+
     def _parallel_all_reduce(self, tensor: torch.Tensor, op: dist.ReduceOp) -> None:
         """Reduce over the Cartesian TP x PP scheduler mesh.
 
@@ -603,8 +611,9 @@ class UnifiedLMCacheMPConnector:
     def register_kv_cache(self) -> None:
         """Register SGLang KV tensors on every rank before starting heartbeats.
 
-        Initial registration synchronizes over the scheduler's TP and PP groups.
-        The process groups' timeouts bound the wait for a missing rank.
+        Initial registration shares one engine ID and synchronizes success
+        over the scheduler's TP and PP groups. The process groups' timeouts
+        bound the wait for a missing rank.
 
         Raises:
             RuntimeError: A rank failed to register, synchronization failed, or
@@ -613,15 +622,18 @@ class UnifiedLMCacheMPConnector:
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
 
-        registration_error: Exception | None = None
         try:
-            if not self._register_transfer_context():
-                raise RuntimeError("LMCache connector closed during KV registration")
-            self._registered = True
-        except Exception as exc:
-            registration_error = exc
+            self._engine_id = self._sync_engine_id()
+            registration_error: Exception | None = None
+            try:
+                if not self._register_transfer_context():
+                    raise RuntimeError(
+                        "LMCache connector closed during KV registration"
+                    )
+                self._registered = True
+            except Exception as exc:
+                registration_error = exc
 
-        try:
             # An IPC import on a peer can hold the LMCache server's GIL long
             # enough to starve heartbeats during startup.
             if not self._sync_success(registration_error is None):
@@ -661,6 +673,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                engine_id=self._engine_id,
             )
         except Exception:
             try:
@@ -868,7 +881,7 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size
+                    key, self.kv_world_size, self._engine_id
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
