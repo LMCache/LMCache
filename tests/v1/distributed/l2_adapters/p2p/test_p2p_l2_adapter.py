@@ -2,6 +2,7 @@
 """Unit tests for the P2P L2 adapter (mocked P2P client + transfer channel)."""
 
 # Standard
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -459,8 +460,9 @@ def test_long_handshake_failure_streak_keeps_backing_off() -> None:
             adapter.close()
 
 
-def test_status_does_not_wait_for_a_stalled_handshake() -> None:
-    """report_status returns while a handshake is still blocking its caller."""
+@pytest.mark.parametrize("operation", ["load", "store"])
+def test_status_does_not_wait_for_a_stalled_handshake(operation: str) -> None:
+    """Report pending work during a handshake and the failure once it ends."""
     stalled = threading.Event()
     release = threading.Event()
 
@@ -469,45 +471,32 @@ def test_status_does_not_wait_for_a_stalled_handshake() -> None:
         release.wait(timeout=30.0)
         raise TimeoutError("connect timed out")
 
-    context = MagicMock()
-    context.get_transfer_channel_client.side_effect = stall_handshake
-    client = MagicMock(spec=P2PClient)
-
-    def load() -> None:
-        _load_once(adapter, client)
-
-    status: dict[str, object] = {}
-
-    def read_status() -> None:
-        status.update(adapter.report_status())
-
     with (
-        patch.object(p2p_mod, "P2PClient", return_value=client),
-        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
-        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        _adapter(write_enabled=operation == "store") as (adapter, client, context, *_),
+        ThreadPoolExecutor(max_workers=2) as pool,
     ):
-        periodic.get.return_value = MagicMock()
-        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        context.get_transfer_channel_client.side_effect = stall_handshake
+        worker: Future[None] | Future[int]
+        if operation == "store":
+            reservation = MessagingFuture[list[TransferChannelAddress]]()
+            client.p2p_reserve_write.return_value = reservation
+            adapter.submit_store_task([_key(0)], _store_objects(1))
+            worker = pool.submit(reservation.set_result, [_PEER_BUFFERS[0]])
+        else:
+            worker = pool.submit(_load_once, adapter, client)
         try:
-            loader = threading.Thread(target=load, daemon=True)
-            loader.start()
-            assert stalled.wait(timeout=30.0)
-
-            reader = threading.Thread(target=read_status, daemon=True)
-            reader.start()
-            reader.join(timeout=5.0)
-            assert not reader.is_alive(), "report_status waited for the handshake"
+            assert stalled.wait(timeout=5.0)
+            status = pool.submit(adapter.report_status).result(timeout=2.0)
             assert status["is_healthy"] is True
             assert status["handshake_failures"] == 0
-
-            release.set()
-            loader.join(timeout=30.0)
-            assert not loader.is_alive()
-            assert adapter.report_status()["is_healthy"] is False
-            assert adapter.report_status()["handshake_failures"] == 1
+            assert status["in_flight_stores"] == (1 if operation == "store" else 0)
         finally:
             release.set()
-            adapter.close()
+        worker.result(timeout=5.0)
+        status = adapter.report_status()
+        assert status["is_healthy"] is False
+        assert status["handshake_failures"] == 1
+        assert status["in_flight_stores"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1436,6 +1425,37 @@ def test_store_whose_handshake_fails_releases_the_reservation(
         tc_client.submit_write.assert_not_called()
         handed_back = req_client.p2p_finish_write.call_args_list
         assert [c.args for c in handed_back] == [([keys[0]], [False])] * 2
+
+
+def test_store_expiring_during_handshake_does_not_start_a_write() -> None:
+    """A successful but late handshake must not write to an expired reservation."""
+    with (
+        _adapter(write_enabled=True, store_timeout_s=1.0) as (
+            adapter,
+            client,
+            context,
+            transfer,
+            _notifier,
+        ),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def connect(url: str) -> MagicMock:
+            clock.monotonic.return_value = 2.0
+            return transfer
+
+        context.get_transfer_channel_client.side_effect = connect
+        client.p2p_reserve_write.return_value = _answered(
+            [_PEER_BUFFERS[0], _NOT_RESERVED]
+        )
+        task_id = adapter.submit_store_task([_key(0), _key(1)], _store_objects(2))
+
+        transfer.submit_write.assert_not_called()
+        client.p2p_finish_write.assert_called_once_with([_key(0)], [False])
+        assert not _poll_store_result(adapter, task_id).is_successful()
+        assert adapter.report_status()["is_healthy"] is True
+        assert adapter.report_status()["in_flight_stores"] == 0
 
 
 def test_reservation_answered_after_the_deadline_is_handed_back():

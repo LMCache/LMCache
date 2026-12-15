@@ -1114,10 +1114,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
         self._tc_lock = threading.Lock()
         self._tc_context: TransferChannelContext | None = None
         self._tc_client: TransferChannelClient | None = None
-        # Consecutive handshake failures and the monotonic time before which
-        # the next handshake is skipped. Guarded by _tc_state_lock, which is
-        # never held across a handshake so report_status does not wait on it.
-        self._tc_state_lock = threading.Lock()
+        # A reservation callback can hold both _store_lock and _tc_lock
+        # throughout a handshake. Status must never acquire either lock.
+        self._status_lock = threading.Lock()
+        self._in_flight_stores = 0
         self._tc_handshake_failures = 0
         self._tc_retry_at = 0.0
         super().__init__(config)
@@ -1201,6 +1201,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 deadline=time.monotonic() + self._config.store_timeout_s,
                 reserve_future=reserve_future,
             )
+            self._publish_store_count()
         # Registered outside the lock: an already answered request runs the
         # callback right here, and the callback takes the lock.
         reserve_future.add_done_callback(
@@ -1227,6 +1228,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 result = self._advance_store_task(task, now)
                 if result is not None:
                     del self._store_tasks[task_id]
+                    self._publish_store_count()
                     completed[task_id] = result
         return completed
 
@@ -1336,16 +1338,18 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
     def report_status(self) -> dict[str, Any]:
-        """Return peer endpoints and the in-flight task counts.
+        """Return peer health and task counts without waiting for a handshake.
 
-        Unhealthy while lookups to the peer are skipped, and from the first
-        failed transfer-channel handshake until one succeeds. A peer that was
-        never contacted and is still answering lookups counts as healthy.
+        A store stays in flight during its handshake. Health reflects the
+        last completed handshake and whether lookups are being skipped.
+
+        Returns:
+            Peer endpoints, health, consecutive handshake failures, in-flight
+            task counts, write enablement and quarantined buffer statistics.
         """
-        with self._tc_state_lock:
+        with self._status_lock:
             handshake_failures = self._tc_handshake_failures
-        with self._store_lock:
-            in_flight_stores = len(self._store_tasks)
+            in_flight_stores = self._in_flight_stores
         with self._loaded_lock:
             loaded_objects, loaded_bytes = self._loaded_objects, self._loaded_bytes
         status = super().report_status()
@@ -1367,6 +1371,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
     def _stores_need_polling(self) -> bool:
         """Poll for store completions only when stores reach the peer."""
         return self._config.write_enabled
+
+    def _publish_store_count(self) -> None:
+        """Snapshot the task count after a change, with _store_lock held."""
+        with self._status_lock:
+            self._in_flight_stores = len(self._store_tasks)
 
     def _on_reservation_answered(
         self,
@@ -1400,6 +1409,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             if result is None:
                 return
             del self._store_tasks[task_id]
+            self._publish_store_count()
             self._completed_store_tasks[task_id] = result
         self._store_efd.notify()
 
@@ -1423,7 +1433,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
             key for key, addr in zip(keys, addresses, strict=True) if addr.is_valid()
         ]
         if reserved:
-            self._req_client.p2p_finish_write(reserved, [False] * len(reserved))
+            self._discard_reserved_buffers(reserved)
+
+    def _discard_reserved_buffers(self, keys: list[ObjectKey]) -> None:
+        """Tell the peer to discard only the buffers it actually reserved."""
+        self._req_client.p2p_finish_write(keys, [False] * len(keys))
 
     def _on_commit_answered(self, commit_future: MessagingFuture[list[bool]]) -> None:
         """Wake the store loop to collect a store whose commit was answered.
@@ -1463,9 +1477,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
             reserve_future: The answered reservation request.
 
         Returns:
-            A failure when the request failed, the peer reserved nothing, or
-            the transfer channel of the peer cannot be reached, else None:
-            the transfer is in flight.
+            A failure if the reservation or handshake failed, no buffers
+            were reserved, or the store expired before submission. Otherwise
+            None while the transfer is in flight.
         """
         try:
             addresses = reserve_future.result()
@@ -1494,13 +1508,14 @@ class P2PL2Adapter(PeerL2AdapterBase):
         try:
             context, client = self._ensure_transfer_channel()
         except _PeerHandshakeError:
-            # The peer already reserved buffers for these keys, so hand them
-            # back. Otherwise the store only fails at its deadline and the peer
-            # holds the reservation until its TTL.
-            self._req_client.p2p_finish_write(
-                task.reserved_keys, [False] * len(task.reserved_keys)
-            )
+            self._discard_reserved_buffers(task.reserved_keys)
             return L2StoreResult(False, 0)
+        # The first handshake can outlast the store deadline while the
+        # reservation callback holds the lock that excludes timeout polling.
+        expired = self._fail_store_if_expired(task, time.monotonic(), "handshake")
+        if expired is not None:
+            self._discard_reserved_buffers(task.reserved_keys)
+            return expired
 
         task.write_task_id = client.submit_write(
             context.get_transfer_channel_address(local_extents),
@@ -1517,9 +1532,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if not result.is_finished():
             expired = self._fail_store_if_expired(task, now, "transfer")
             if expired is not None:
-                self._req_client.p2p_finish_write(
-                    task.reserved_keys, [False] * len(task.reserved_keys)
-                )
+                self._discard_reserved_buffers(task.reserved_keys)
             return expired
 
         # The peer keeps the keys that were written and drops the rest, but
@@ -1625,7 +1638,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             client = self._tc_client
             if context is not None and client is not None:
                 return context, client
-            with self._tc_state_lock:
+            with self._status_lock:
                 failures = self._tc_handshake_failures
                 retry_at = self._tc_retry_at
             if retry_at > time.monotonic():
@@ -1640,7 +1653,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     self._config.peer_transfer_channel_server_url
                 )
             except (RuntimeError, OSError) as exc:
-                with self._tc_state_lock:
+                with self._status_lock:
                     self._tc_handshake_failures += 1
                     self._tc_retry_at = time.monotonic() + _handshake_backoff_s(
                         self._tc_handshake_failures
@@ -1650,7 +1663,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     self._config.peer_transfer_channel_server_url,
                 )
                 raise _PeerHandshakeError(str(exc)) from exc
-            with self._tc_state_lock:
+            with self._status_lock:
                 self._tc_handshake_failures = 0
                 self._tc_retry_at = 0.0
             self._tc_context = context
