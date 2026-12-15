@@ -435,16 +435,19 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         the owner stored is skipped; a key whose store failed is stored by
         this task. So the task never reports success for a key that was not
         stored, and keys that do not overlap are not delayed.
+
+        Keys stored in a round are announced (usage and listeners) as soon as
+        the round ends, since lookups can already see them.
         """
         success = True
-        stored_keys: list[ObjectKey] = []
-        stored_sizes: list[int] = []
+        bytes_transferred = 0
         pending = list(zip(keys, objects, strict=False))
         try:
             while pending:
                 result = await self._store_round(pending)
-                stored_keys.extend(result.stored_keys)
-                stored_sizes.extend(result.stored_sizes)
+                if result.stored_keys:
+                    self._notify_keys_stored(result.stored_keys, result.stored_sizes)
+                bytes_transferred += sum(result.stored_sizes)
                 if not result.success:
                     success = False
                     break
@@ -455,10 +458,6 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             logger.exception("Dynamic NIXL store task %d failed", task_id)
             success = False
 
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-
-        bytes_transferred = sum(stored_sizes)
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
                 success, bytes_transferred
