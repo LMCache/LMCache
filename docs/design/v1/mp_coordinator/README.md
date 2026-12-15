@@ -77,6 +77,7 @@ lmcache/v1/mp_coordinator/
     base.py             # View: the marker; may depend on other views only
     instance_registry.py  # InstanceRegistry + MPInstance: fleet membership
     key_directory.py    # KeyDirectory: placements + token bindings (a consumer)
+    prefix_tree_view.py # PrefixTreeView: the fleet's prefix tree of chunks (a consumer)
     server_config.py    # ServerConfigRegistry: per-server capacities (from registration)
     usage_manager.py    # per-tier usage view, by salt and by instance (a consumer)
   controllers/          # policy: loops and request handling, reading the views
