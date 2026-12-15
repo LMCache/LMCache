@@ -62,9 +62,11 @@ def test_stop_does_not_wait_for_the_next_poll(tier, l1_manager):
         controller = L2EvictionController([], quota_manager=None)
     controller._stop_flag = _WaitObservedEvent()
     controller.start()
-    assert controller._stop_flag.waiting.wait(5)
+    try:
+        assert controller._stop_flag.waiting.wait(5)
+    finally:
+        started = time.monotonic()
+        controller.stop()
+        elapsed = time.monotonic() - started
 
-    started = time.monotonic()
-    controller.stop()
-
-    assert time.monotonic() - started < 0.5
+    assert elapsed < 0.5
