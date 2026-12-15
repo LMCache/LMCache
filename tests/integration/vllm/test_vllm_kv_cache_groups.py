@@ -48,7 +48,7 @@ class SlidingWindowSpec(AttentionSpec):
 
 @dataclass
 class SlidingWindowMLASpec(SlidingWindowSpec):
-    pass
+    max_tp_shards: int | None = None
 
 
 @dataclass
@@ -851,35 +851,48 @@ def test_conversion_mixed_uniform_group_replicates_only_its_mla_layers():
     }
 
 
-def test_conversion_mla_spec_without_max_tp_shards_is_replicated():
-    """An MLA spec that leaves ``max_tp_shards`` unset is still one latent
-    head held in full on every TP rank, so it is tagged like a declared one."""
+@pytest.mark.parametrize(
+    ("spec", "expected_window"),
+    [
+        (MLAAttentionSpec(block_size=16), -1),
+        (SlidingWindowMLASpec(block_size=16, sliding_window=64), 64),
+    ],
+    ids=["full-mla", "sliding-window-mla"],
+)
+def test_conversion_mla_spec_without_max_tp_shards_is_replicated(
+    spec: AttentionSpec, expected_window: int
+) -> None:
+    """An implicit MLA replica keeps its window and DCP token shards."""
     infos = create_engine_group_infos_from_vllm(
         MockKVCacheConfig(
             kv_cache_groups=[
-                MockKVCacheGroup(["mla.0"], MLAAttentionSpec(block_size=16)),
-                MockKVCacheGroup(["attn.0"], FullAttentionSpec(block_size=16)),
+                MockKVCacheGroup(["mla.0"], spec),
+                MockKVCacheGroup(["swa.0"], SlidingWindowSpec(16, 64)),
             ]
         ),
-        _same_shape_caches(["mla.0", "attn.0"]),
+        {**_mla_caches(["mla.0"]), **_same_shape_caches(["swa.0"])},
+        dcp_size=2,
         kv_tp_size=8,
     )
 
-    assert [group.tp_replicas for group in infos] == [8, 1]
+    assert [
+        (group.tp_replicas, group.dcp_shards, group.sw_size_tokens) for group in infos
+    ] == [(8, 2, expected_window), (1, 1, 64)]
 
 
-def test_conversion_partial_tp_sharding_is_not_replicated():
-    """Only full replication shares an object: a cache split into fewer
-    shards than ranks is still stored per rank."""
+@pytest.mark.parametrize(
+    "spec",
+    [
+        MLAAttentionSpec(block_size=16, max_tp_shards=2),
+        SlidingWindowMLASpec(block_size=16, sliding_window=64, max_tp_shards=2),
+    ],
+    ids=["full-mla", "sliding-window-mla"],
+)
+def test_conversion_partial_tp_sharding_is_not_replicated(spec: AttentionSpec) -> None:
+    """An explicit sharding declaration takes precedence over the MLA fallback."""
     infos = create_engine_group_infos_from_vllm(
-        MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    ["mla.0"], MLAAttentionSpec(block_size=16, max_tp_shards=2)
-                ),
-            ]
-        ),
-        _same_shape_caches(["mla.0"]),
+        MockKVCacheConfig(kv_cache_groups=[MockKVCacheGroup(["mla.0"], spec)]),
+        _mla_caches(["mla.0"]),
         dcp_size=2,
         kv_tp_size=8,
     )

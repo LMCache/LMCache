@@ -57,17 +57,13 @@ def _ctx() -> MagicMock:
     ctx = MagicMock()
     ctx.default_chunk_size = CHUNK_SIZE
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1], world_size=1
-    )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
-    token_hasher = MagicMock()
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=1)
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {0: MagicMock()}
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = CHUNK_HASHES
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
     ctx.storage_manager.submit_prefetch_task.return_value = PrefetchHandle(
         prefetch_request_id=0,
         external_request_id="req-1",
