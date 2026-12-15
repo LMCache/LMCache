@@ -21,12 +21,15 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import (
-    MemoryLayoutDesc,
-    ObjectKey,
-    ShardReplicationDesc,
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, ShardReplicationDesc
+from lmcache.v1.distributed.internal_api import L1ReadReservation
+from lmcache.v1.distributed.storage_manager import (
+    L1ReadGenerationCompletion,
+    L1ReadTransferCompletion,
+    L1WriteCompletion,
+    StorageManager,
+    l1_owners_of,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -208,6 +211,7 @@ class _RetrieveCompletion:
         event: The completion event, recorded behind the last kernel.
         read_completion: Releases the retrieve's read locks; None if it
             holds none or must keep them.
+        storage_manager: Releases the reservation after a failed event submission.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -218,7 +222,8 @@ class _RetrieveCompletion:
     cache_context: BaseCacheContext | None
     event_backend: EventIPCBackend
     event: object
-    read_completion: L1WriteCompletion | None
+    read_completion: L1ReadTransferCompletion | None
+    storage_manager: StorageManager
     event_bus: EventBus
     end_event: Event
     tokens_if_succeeded: int
@@ -267,11 +272,22 @@ class _RetrieveCompletion:
                         logger.exception("Cannot record the completion event")
                         failure = error
                     if self.read_completion is not None:
-                        submit_callback_to_stream(
-                            cache_context.cupy_stream,
-                            "finish_read_by_owner",
-                            self.read_completion,
-                        )
+                        if failure is None:
+                            try:
+                                submit_callback_to_stream(
+                                    cache_context.cupy_stream,
+                                    "finish_read_transfer",
+                                    self.read_completion,
+                                )
+                            except Exception as error:
+                                logger.exception("Cannot enqueue read completion")
+                                failure = error
+                        if failure is not None:
+                            # Keep the source pinned if draining the stream fails.
+                            cache_context.stream.synchronize()
+                            self.storage_manager.finish_read_transfer(
+                                self.read_completion
+                            )
                     if succeeded and failure is None:
                         num_tokens = self.tokens_if_succeeded
                     self.end_event.metadata["num_tokens"] = num_tokens
@@ -473,6 +489,11 @@ class LMCacheDrivenTransferModule(
             "finish_read_by_owner",
             self._ctx.storage_manager.finish_read_by_owner,
             payload_type=L1WriteCompletion,
+        )
+        self._device_host_func_dispatcher.register(
+            "finish_read_transfer",
+            self._ctx.storage_manager.finish_read_transfer,
+            payload_type=L1ReadTransferCompletion,
         )
         self._device_host_func_dispatcher.register(
             "release_imported_event",
@@ -1588,7 +1609,6 @@ class LMCacheDrivenTransferModule(
             )
 
             prefetched_keys: list[ObjectKey] = []
-            read_owners = self._ctx.get_read_owners(key.request_id)
             retained_keys = [
                 obj_key
                 for group, keys in enumerate(obj_keys_per_obj_group)
@@ -1597,25 +1617,39 @@ class LMCacheDrivenTransferModule(
             ] + unfull_retained_keys
             # Capture every retained lock before enqueuing GPU work, including
             # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
-            )
+            claims: tuple[L1ReadReservation, ...] = ()
+            read_completion: L1ReadGenerationCompletion = ()
             total_bytes = 0
             retrieve_succeeded = True
             try:
+                session = self._ctx.session_manager.get(key.request_id)
+                claimed = (
+                    session.claim_worker_read(key, instance_id, retained_keys)
+                    if session is not None
+                    else None
+                )
+                if claimed is None:
+                    raise ValueError(
+                        "RETRIEVE read shares are already claimed or freed"
+                    )
+                claims = claimed
+                read_completion = (
+                    self._ctx.storage_manager.prepare_read_generation_completion(claims)
+                )
+                pinned = self._ctx.storage_manager.pin_read_buffers(
+                    read_completion, transfer_key
+                )
+                if any(obj_key not in pinned for obj_key in retained_keys):
+                    raise ValueError("RETRIEVE original read lease is unavailable")
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
                         continue
                     skip = group_skips[obj_group_id]
                     in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
-                    # Only an unfull chunk: no full chunk to read.
-                    if unfull_obj_keys and (not in_window_keys):
+                    if unfull_obj_keys and not in_window_keys:
                         continue
-                    found_keys, window_objs = self._ctx.storage_manager.unsafe_read(
-                        in_window_keys, l1_owners=read_owners
-                    )
-                    if not window_objs or found_keys != in_window_keys:
-                        logger.error("Some keys not found during retrieve!")
+                    window_objs = [pinned[obj_key] for obj_key in in_window_keys]
+                    if not window_objs:
                         retrieve_succeeded = False
                         break
 
@@ -1637,7 +1671,7 @@ class LMCacheDrivenTransferModule(
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,
-                        unfull_retained_keys,
+                        [pinned[obj_key] for obj_key in unfull_retained_keys],
                         [
                             group
                             for group in range(num_object_groups)
@@ -1651,18 +1685,23 @@ class LMCacheDrivenTransferModule(
             except UnconfirmedDMAError:
                 # The copy may still run: keep the read locks, and raise so
                 # the engine gets an error, not the completion event.
-                retained_keys = []
+                read_completion = ()
                 retrieve_succeeded = False
                 raise
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
+                if claims and not read_completion:
+                    self._ctx.storage_manager.finish_read_reservations(claims)
                 retrieve_succeeded = False
             finally:
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
                     event_backend=event_backend,
                     event=event,
-                    read_completion=read_completion if retained_keys else None,
+                    read_completion=(transfer_key, read_completion)
+                    if read_completion
+                    else None,
+                    storage_manager=self._ctx.storage_manager,
                     event_bus=self._ctx.event_bus,
                     end_event=Event(
                         event_type=EventType.MP_RETRIEVE_END,
@@ -1864,13 +1903,13 @@ class LMCacheDrivenTransferModule(
         self,
         cache_context: BaseCacheContext,
         key: IPCCacheServerKey,
-        obj_keys: list[ObjectKey],
+        memory_objs: list[MemoryObj],
         obj_group_ids: list[int],
         block_ids: list[list[int]],
         skip_first_n_tokens: int,
         chunk_size: int,
     ) -> int:
-        """Copy an unfull chunk's read-locked objects into the GPU blocks.
+        """Copy an unfull chunk's pinned objects into the GPU blocks.
 
         Runs inside a retrieve transaction, on its stream, after the producer
         event was waited on; the transaction releases the read locks.
@@ -1878,8 +1917,8 @@ class LMCacheDrivenTransferModule(
         Args:
             cache_context: The worker's cache context.
             key: The retrieve key; it addresses the unfull chunk.
-            obj_keys: The unfull chunk's object keys, one per entry of
-                ``obj_group_ids``.
+            memory_objs: The original pinned objects, one per entry of
+                ``obj_group_ids``, held until the retrieve completes.
             obj_group_ids: The object groups to retrieve.
             block_ids: The unfull chunk's block IDs per kernel group.
             skip_first_n_tokens: Leading tokens of the unfull chunk not to
@@ -1902,15 +1941,12 @@ class LMCacheDrivenTransferModule(
         )
         # Copied to the GPU only if an object takes the staged path.
         fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
-        found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
-            obj_keys, l1_owners=self._ctx.get_read_owners(key.request_id)
-        )
         object_buffers: list[torch.Tensor] = []
         for obj_group_id in obj_group_ids:
             object_buffer = get_unfull_chunk_staging_buffer(cache_context, obj_group_id)
             if object_buffer is not None:
                 object_buffers.append(object_buffer)
-        if found_keys != obj_keys or len(object_buffers) != len(obj_group_ids):
+        if len(object_buffers) != len(obj_group_ids):
             raise ValueError(
                 f"unfull chunk of request {key.request_id} not found during retrieve"
             )
