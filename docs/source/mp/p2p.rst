@@ -115,6 +115,32 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
        (default ``30``). Only used with ``--enable-p2p-write``.
+   * - ``--p2p-serve-local-l2``
+     - Also serve peers from this server's local storage L2 (such as
+       ``fs_native`` with ``shared`` off), not only from its DRAM L1. Off by
+       default. Requires a single L1, so it excludes ``--p2p-load-mode gdr``,
+       and ``--l1-read-ttl-seconds`` above
+       ``--p2p-lookup-timeout`` plus ``--p2p-load-timeout``. See below.
+
+With ``--p2p-serve-local-l2``, a key a peer asks for that this server holds
+only in local storage is loaded into the DRAM L1 and read by the peer, instead
+of the peer recomputing it:
+
+- **Admission.** A load from storage starts only when no local prefetch is
+  waiting, no other peer load is in flight and it fits the in-flight budget;
+  otherwise the peer gets only the keys already in L1.
+- **Retention.** Loaded objects leave L1 when their last reader releases them,
+  normally once the peer has read them, so peer reads do not keep this
+  server's L1 full. Objects already in L1 keep their retention.
+- **Failures.** If the peer gives up on a lookup, this server releases the
+  loaded objects within about two lookup timeouts. If only the answer is lost,
+  they stay until the read TTL lapses and are then ordinary evictable objects.
+- **Cost.** The whole request is loaded before the peer is answered, so the
+  load must finish within the requester's lookup timeout to count as a hit.
+  A peer asks for all keys of a prompt, so keys it could read from its own
+  storage are loaded here too, and it waits for that load.
+  Every peer that holds a key in its storage may load it for the same request.
+  Every instance is assumed to use the same P2P timeouts.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the
