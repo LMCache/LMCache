@@ -107,12 +107,14 @@ class P2pReserveWriteResponse(_message.Message):
     def __init__(self, addresses: _Optional[_Iterable[_Union[TransferChannelAddress, _Mapping]]] = ...) -> None: ...
 
 class P2pFinishWriteRequest(_message.Message):
-    __slots__ = ("keys", "succeeded")
+    __slots__ = ("keys", "succeeded", "registration_id")
     KEYS_FIELD_NUMBER: _ClassVar[int]
     SUCCEEDED_FIELD_NUMBER: _ClassVar[int]
+    REGISTRATION_ID_FIELD_NUMBER: _ClassVar[int]
     keys: _containers.RepeatedCompositeFieldContainer[ObjectKey]
     succeeded: _containers.RepeatedScalarFieldContainer[bool]
-    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., succeeded: _Optional[_Iterable[bool]] = ...) -> None: ...
+    registration_id: str
+    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., succeeded: _Optional[_Iterable[bool]] = ..., registration_id: _Optional[str] = ...) -> None: ...
 
 class P2pFinishWriteResponse(_message.Message):
     __slots__ = ("committed",)

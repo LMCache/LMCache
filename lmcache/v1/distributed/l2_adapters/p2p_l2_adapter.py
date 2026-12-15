@@ -1296,7 +1296,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             self._closing = True
             for task in self._store_tasks.values():
                 if task.reserved_keys and task.write_task_id is None:
-                    self._discard_reserved_buffers(task.reserved_keys)
+                    self._discard_reserved_buffers(task)
                 elif task.write_task_id is not None and task.commit_future is None:
                     self._protect_write_sources(task.sources)
                 self._channel.finish(task.handshake)
@@ -1684,15 +1684,30 @@ class P2PL2Adapter(PeerL2AdapterBase):
         except REQUEST_FAILURES:
             # The request itself failed, so the peer reserved nothing.
             return
-        reserved = [
-            key for key, addr in zip(keys, addresses, strict=True) if addr.is_valid()
-        ]
+        reserved = []
+        registration_id = ""
+        for key, addr in zip(keys, addresses, strict=True):
+            if addr.is_valid():
+                reserved.append(key)
+                registration_id = addr.registration_id
         if reserved:
-            self._discard_reserved_buffers(reserved)
+            self._finish_write(reserved, [False] * len(reserved), registration_id)
 
-    def _discard_reserved_buffers(self, keys: list[ObjectKey]) -> None:
+    def _discard_reserved_buffers(self, task: _StoreTask) -> None:
         """Tell the peer to discard only the buffers it actually reserved."""
-        self._req_client.p2p_finish_write(keys, [False] * len(keys))
+        self._finish_write(
+            task.reserved_keys,
+            [False] * len(task.reserved_keys),
+            task.remote_addresses[0].registration_id,
+        )
+
+    def _finish_write(
+        self, keys: list[ObjectKey], succeeded: list[bool], registration_id: str
+    ) -> MessagingFuture[list[bool]]:
+        """One reservation reply always belongs to one server registration."""
+        if registration_id:
+            return self._req_client.p2p_finish_write(keys, succeeded, registration_id)
+        return self._req_client.p2p_finish_write(keys, succeeded)
 
     def _on_commit_answered(self, commit_future: MessagingFuture[list[bool]]) -> None:
         """Wake the store loop to collect a store whose commit was answered.
@@ -1761,7 +1776,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         now = time.monotonic()
         expired = self._fail_store_if_expired(task, now, "reservation")
         if expired is not None:
-            self._discard_reserved_buffers(task.reserved_keys)
+            self._discard_reserved_buffers(task)
             return expired
         task.handshake = self._channel.connect()
         return self._advance_transfer(task, task.handshake, now)
@@ -1773,17 +1788,17 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if not handshake.done():
             expired = self._fail_store_if_expired(task, now, "handshake")
             if expired is not None:
-                self._discard_reserved_buffers(task.reserved_keys)
+                self._discard_reserved_buffers(task)
             return expired
         connection = handshake.result()
         if connection is None:
-            self._discard_reserved_buffers(task.reserved_keys)
+            self._discard_reserved_buffers(task)
             return L2StoreResult(False, 0)
         context, client = connection
         if task.write_task_id is not None:
             return self._check_write(task, client, task.write_task_id, now)
         if not self._matches_registration(client, task.remote_addresses):
-            # A key-only discard could free another writer's new reservation.
+            # Avoid sending an obsolete grant to a different registration.
             return L2StoreResult(False, 0)
         try:
             local = context.get_transfer_channel_address(
@@ -1798,9 +1813,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 "P2P write submission failed for %s", self._config.peer_mq_server_url
             )
             self._channel.retire()
-            self._discard_reserved_buffers(task.reserved_keys)
+            self._discard_reserved_buffers(task)
             return L2StoreResult(False, 0)
-        self._discard_reserved_buffers(task.reserved_keys)
+        self._discard_reserved_buffers(task)
         return expired
 
     def _protect_write_sources(self, sources: list[MemoryObj]) -> None:
@@ -1834,7 +1849,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     logger.exception("Cannot cancel P2P write %d", write_task_id)
                     stopped = False
                 if stopped:
-                    self._discard_reserved_buffers(task.reserved_keys)
+                    self._discard_reserved_buffers(task)
                 else:
                     self._protect_write_sources(task.sources)
             return expired
@@ -1857,15 +1872,19 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     succeeded.append(ok)
             self._protect_write_sources(live)
             if drained_keys:
-                self._req_client.p2p_finish_write(drained_keys, succeeded)
+                self._finish_write(
+                    drained_keys, succeeded, task.remote_addresses[0].registration_id
+                )
             return L2StoreResult(False, 0)
 
         if not all(result.succeeded_mask):
             self._channel.retire()
         # The peer keeps the keys that were written and drops the rest, but
         # the task only succeeds if every one of its keys made it.
-        future = self._req_client.p2p_finish_write(
-            task.reserved_keys, result.succeeded_mask
+        future = self._finish_write(
+            task.reserved_keys,
+            result.succeeded_mask,
+            task.remote_addresses[0].registration_id,
         )
         if len(task.reserved_keys) < len(task.keys) or not all(result.succeeded_mask):
             logger.debug(
