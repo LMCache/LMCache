@@ -360,19 +360,45 @@ def test_end_session_is_sent_after_lookup_rpcs_in_flight_without_waiting(
 
 
 def test_end_session_is_dropped_when_a_lookup_rpc_misses_its_deadline(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter(timeout=0.2)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    adapter.end_session("r")
+
+    deadline = time.monotonic() + 5
+    while adapter.is_healthy and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not adapter.is_healthy
+    client.ack.set_result(None)
+    assert not client.ends
+
+    adapter.shutdown()
+    assert not any(
+        thread.name == "lmcache-end-session-deadlines"
+        for thread in threading.enumerate()
+    )
+
+
+def test_end_session_is_dropped_when_another_server_answers_before_the_late_callback(
     make_adapter: AdapterFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = [10.0]
     monkeypatch.setattr(adapter_module.time, "monotonic", lambda: now[0])
-    adapter, (client,) = make_adapter(timeout=5)
+    adapter, (on_time, late) = make_adapter(count=2, timeout=5)
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    now[0] = 12.0
+    on_time.ack.set_result(None)
     adapter.end_session("r")
 
-    now[0] = 15.1
-    adapter.maybe_submit_lookup_request("r2", pack_token_ids(range(256)))
+    now[0] = 16.0
+    # Past its deadline, the reply is done but its callback has not run yet.
+    late.ack.result_ = None
+    late.ack.is_done_.set()
+    on_time.status.set_result(None)
+    late.ack._run_callbacks()
+    assert not on_time.ends and not late.ends
     assert not adapter.is_healthy
-    client.ack.set_result(None)
-    assert not client.ends
 
 
 def test_reused_request_id_cancels_the_pending_end_session(
@@ -387,6 +413,40 @@ def test_reused_request_id_cancels_the_pending_end_session(
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
     first_ack.set_result(None)
     assert not client.ends
+
+
+def test_end_session_goes_out_before_a_lookup_that_reuses_the_id(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter()
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    adapter.end_session("r")
+    adapter.cleanup_lookup_result("r")
+
+    first_ack, client.ack = client.ack, CheckedFuture()
+    sent: list[str] = []
+    lookup, end_session = client.lookup, client.end_session
+    reuse = threading.Thread(
+        target=adapter.maybe_submit_lookup_request,
+        args=("r", pack_token_ids(range(256))),
+    )
+
+    def record_lookup(key: Any, tp_size: int) -> MessagingFuture[Any]:
+        sent.append("LOOKUP")
+        return lookup(key, tp_size)
+
+    def record_end_session(request_id: str) -> MessagingFuture[Any]:
+        # The scheduler reuses the ID while the old END_SESSION is being sent.
+        reuse.start()
+        reuse.join(0.2)
+        sent.append("END_SESSION")
+        return end_session(request_id)
+
+    client.lookup = record_lookup  # type: ignore[method-assign]
+    client.end_session = record_end_session  # type: ignore[method-assign]
+    first_ack.set_result(None)
+    reuse.join(5)
+    assert sent == ["END_SESSION", "LOOKUP"]
 
 
 def test_no_status_query_after_cleanup(make_adapter: AdapterFactory) -> None:
