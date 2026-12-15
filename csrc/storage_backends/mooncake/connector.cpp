@@ -2,6 +2,7 @@
 
 // Standard
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -10,6 +11,14 @@
 
 // Third Party
 #include "config.h"
+#ifdef USE_NOF
+  #include "master_client.h"
+  #if __has_include("nof/spdk_initiator.h")
+    #include "nof/spdk_initiator.h"
+  #else
+    #include "spdk/spdk_wrapper.h"
+  #endif
+#endif
 
 // Local
 #include "connector.h"
@@ -18,6 +27,89 @@ namespace lmcache {
 namespace connector {
 
 namespace {
+
+// Remove per-write settings before forwarding the remaining SDK setup keys.
+size_t take_replica_count(mooncake::ConfigDict& config, const char* key,
+                          size_t default_count) {
+  auto entry = config.extract(key);
+  if (entry.empty()) return default_count;
+
+  const auto& value = entry.mapped();
+  const char* end = value.data() + value.size();
+  size_t count;
+  const auto result = std::from_chars(value.data(), end, count);
+  if (result.ec != std::errc{} || result.ptr != end) {
+    throw std::invalid_argument(std::string(key) +
+                                " must be a non-negative decimal integer");
+  }
+  return count;
+}
+
+size_t parse_write_config(mooncake::ConfigDict& config,
+                          mooncake::ReplicateConfig& write_config) {
+  write_config.replica_num =
+      take_replica_count(config, "replica_num", write_config.replica_num);
+#ifdef USE_NOF
+  const auto nof = take_replica_count(config, "nof_replica_num",
+                                      write_config.nof_replica_num);
+  write_config.nof_replica_num = nof;
+#else
+  const auto nof = take_replica_count(config, "nof_replica_num", 0);
+  if (nof > 0) {
+    throw std::invalid_argument(
+        "nof_replica_num > 0 requires a NoF-enabled build");
+  }
+#endif
+  if (write_config.replica_num == 0 && nof == 0) {
+    throw std::invalid_argument("Mooncake writes require at least one replica");
+  }
+  const auto protocol = config.find("protocol");
+  if (nof > 0 && protocol != config.end() && protocol->second != "tcp" &&
+      protocol->second != "rdma") {
+    throw std::invalid_argument(
+        "Mooncake NoF replicas require protocol=tcp or rdma");
+  }
+  return nof;
+}
+
+#ifdef USE_NOF
+// Placement is chosen inside batch_put_from. A single submitted buffer must
+// therefore satisfy every namespace to which the master can assign a replica.
+size_t discover_nof_alignment(const mooncake::ConfigDict& config) {
+  const auto addr = config.find("master_server_addr");
+  // HA discovery URIs are resolved internally by the store client.
+  if (addr != config.end() && addr->second.find("://") != std::string::npos)
+    return 0;
+  mooncake::MasterClient master(mooncake::generate_uuid(), nullptr);
+  const auto status =
+      addr == config.end() ? master.Connect() : master.Connect(addr->second);
+  if (status != mooncake::ErrorCode::OK) return 0;
+  auto segments = master.GetAllNoFSegments();
+  if (!segments || segments->empty()) return 0;
+  #if __has_include("nof/spdk_initiator.h")
+  mooncake::SpdkInitiator initiator;
+  #else
+  auto& initiator = mooncake::SpdkWrapper::GetInstance();
+  if (!initiator.InitializeEnv()) return 0;
+  #endif
+  size_t alignment = 1;
+  for (const auto& segment : *segments) {
+  #if __has_include("nof/spdk_initiator.h")
+    auto* handle = initiator.OpenSegment(segment.te_endpoint);
+  #else
+    auto* handle = initiator.OpenNofSegment(segment.te_endpoint);
+  #endif
+    const uint32_t bytes = handle ? initiator.GetBlockSize(handle) : 0;
+    // NVMe logical block sizes are powers of two. This also excludes the
+    // SDK's all-ones invalid-block-size sentinel.
+    if (bytes == 0 || (bytes & (bytes - 1)) != 0) {
+      return 0;
+    }
+    alignment = std::max(alignment, static_cast<size_t>(bytes));
+  }
+  return alignment;
+}
+#endif
 
 template <typename T>
 void ensure_batch_result_size(const std::vector<T>& results, size_t expected,
@@ -31,24 +123,44 @@ void ensure_batch_result_size(const std::vector<T>& results, size_t expected,
 
 }  // namespace
 
+L1Requirements get_l1_requirements(ConfigDict config) {
+  mooncake::ReplicateConfig write_config;
+  const auto nof = parse_write_config(config, write_config);
+  const auto protocol = config.find("protocol");
+  const bool rdma = protocol != config.end() && protocol->second == "rdma";
+  return {.requires_registration = rdma || nof > 0,
+          .requires_hugepages = nof > 0 && write_config.replica_num == 0,
+          .pad_buffers_to_alignment = nof > 0};
+}
+
 MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
                                      L1RegistrationConfig l1_registration,
                                      WorkerPoolConfig worker_pool_config)
     : ConnectorBase(num_workers, std::move(worker_pool_config)),
       config_(std::move(config)),
       l1_registration_(l1_registration) {
+  mooncake::ConfigDict mc_config(config_.begin(), config_.end());
+  const auto nof = parse_write_config(mc_config, write_config_);
+  if (nof > 0 && !l1_registration.is_valid()) {
+    throw std::invalid_argument("NoF replicas require a valid L1 registration");
+  }
+
   // Create a RealClient via the static factory.
   client_ = mooncake::RealClient::create();
   if (!client_) {
     throw std::runtime_error("Failed to create mooncake RealClient");
   }
 
-  // Forward the config dict to setup_internal().
-  mooncake::ConfigDict mc_config(config_.begin(), config_.end());
   auto result = client_->setup_internal(mc_config);
   if (!result.has_value()) {
     throw std::runtime_error("Mooncake setup_internal failed");
   }
+
+#ifdef USE_NOF
+  if (nof > 0) {
+    nof_alignment_ = discover_nof_alignment(mc_config);
+  }
+#endif
 
   if (l1_registration.is_valid()) {
     preregister_l1_memory(l1_registration.base, l1_registration.size);
@@ -87,7 +199,8 @@ void MooncakeConnector::do_single_set(WorkerMooncakeConn& conn,
                                       size_t len, size_t chunk_size) {
   (void)chunk_size;
   ensure_registered(buf, len);
-  int rc = conn.client->put_from(key, const_cast<void*>(buf), len);
+  int rc =
+      conn.client->put_from(key, const_cast<void*>(buf), len, write_config_);
   if (rc != 0) {
     throw std::runtime_error("Mooncake put_from failed for key: " + key);
   }
@@ -169,8 +282,8 @@ void MooncakeConnector::do_batch_set(WorkerMooncakeConn& conn,
     ensure_registered(req.buf_ptrs[i], req.buf_lens[i]);
   }
 
-  auto results =
-      conn.client->batch_put_from(req.keys, req.buf_ptrs, req.buf_lens);
+  auto results = conn.client->batch_put_from(req.keys, req.buf_ptrs,
+                                             req.buf_lens, write_config_);
   ensure_batch_result_size(results, req.keys.size(), "batch_put_from");
 
   for (size_t i = 0; i < results.size(); ++i) {

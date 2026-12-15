@@ -140,7 +140,7 @@ class HostAllocation(Protocol):
     def free_host(self, ptr: int) -> int: ...
 
 
-class _HostRegistration:
+class _HostRegistration(HostRegistration):
     def __init__(self, lib: ctypes.CDLL) -> None:
         self._lib = lib
         lib.aclrtHostRegister.restype = ctypes.c_int32
@@ -167,7 +167,7 @@ class _HostRegistration:
         return self._lib.aclrtHostUnregister(ctypes.c_void_p(ptr))
 
 
-class _HostAllocation:
+class _HostAllocation(HostAllocation):
     def __init__(self, lib: ctypes.CDLL) -> None:
         self._lib = lib
         lib.aclrtMallocHost.restype = ctypes.c_int32
