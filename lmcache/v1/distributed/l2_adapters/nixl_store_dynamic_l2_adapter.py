@@ -98,8 +98,8 @@ def _create_dynamic_nixl_storage_agent(
 class _StoreRound:
     """Outcome of one store round over a task's pending keys."""
 
-    stored_keys: list[ObjectKey] = field(default_factory=list)
-    stored_sizes: list[int] = field(default_factory=list)
+    # Bytes of the keys this round stored.
+    stored_bytes: int = 0
     # Keys another task was still storing; the caller retries them after
     # that task finishes.
     overlapping: list[tuple[ObjectKey, MemoryObj]] = field(default_factory=list)
@@ -440,8 +440,8 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         this task. So the task never reports success for a key that was not
         stored, and keys that do not overlap are not delayed.
 
-        Keys stored in a round are announced (usage and listeners) as soon as
-        the round ends, since lookups can already see them.
+        Each key is committed and announced (usage and listeners) as soon as
+        its own write finishes, not when the round ends (see ``_store_round``).
         """
         success = True
         bytes_transferred = 0
@@ -449,9 +449,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         try:
             while pending:
                 result = await self._store_round(pending)
-                if result.stored_keys:
-                    self._notify_keys_stored(result.stored_keys, result.stored_sizes)
-                bytes_transferred += sum(result.stored_sizes)
+                bytes_transferred += result.stored_bytes
                 if not result.success:
                     success = False
                     break
@@ -480,9 +478,10 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         the load path (``_execute_load_in_loop``).
 
         Per-key failure isolation: ``return_exceptions=True`` means one
-        file's failure does not abort the rest of the round; each key is
-        committed or un-reserved independently based on its own coroutine
-        result.
+        file's failure does not abort the rest of the round. Each key is
+        committed and announced, or un-reserved, as soon as its own write
+        finishes, so a task waiting for that key does not wait for the rest
+        of the round.
 
         Keys already stored are skipped. Keys another task is still storing
         are returned in ``overlapping``.
@@ -492,7 +491,9 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         # reserved for each. A key leaves when it is committed or released.
         reserved: dict[ObjectKey, int] = {}
 
-        async def store_one(key: ObjectKey, mem_indices: list[int]) -> None:
+        async def store_one(
+            key: ObjectKey, obj: MemoryObj, mem_indices: list[int]
+        ) -> None:
             try:
                 await self.nixl_agent.dynamic_store(mem_indices, key)
             except BaseException:
@@ -504,12 +505,32 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     self._total_bytes -= reserved.pop(key)
                 raise
 
+            # Commit and announce the key now, for the same reason: a task
+            # waiting only for this key must not wait for the round's other
+            # writes. There is no ``await`` between the commit and the
+            # announcement, so no lookup sees the key before it is counted.
+            mem_size = reserved[key]
+            store_obj = NixlStoreObj(
+                page_indices=[],  # not used in dynamic mode
+                size=mem_size,
+                layout=MemoryLayoutDesc(
+                    [obj.meta.shape],
+                    [obj.meta.dtype],
+                ),
+                pin_count=1,
+            )
+            with self._lock:
+                self._release_inflight_store_locked(key)
+                self._memory_objects[key] = store_obj
+                store_obj.decrease_pin_count()
+                del reserved[key]
+            result.stored_bytes += mem_size
+            self._notify_keys_stored([key], [mem_size])
+
         try:
             # ── Phase 1: reserve capacity and build the coroutine list ────────
-            # Each entry in ``prepared`` carries everything needed to either
-            # commit or roll back after the gather completes.
             coros = []
-            prepared: list[tuple[ObjectKey, int, MemoryObj]] = []
+            launched_keys: list[ObjectKey] = []
 
             for key, obj in pending:
                 mem_size = obj.meta.phy_size
@@ -536,41 +557,22 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                 mem_indices = self.nixl_agent.get_memory_indices(
                     obj.meta.address, mem_size
                 )
-                coros.append(store_one(key, mem_indices))
-                prepared.append((key, mem_size, obj))
+                coros.append(store_one(key, obj, mem_indices))
+                launched_keys.append(key)
 
             # ── Phase 2: run all DMA writes concurrently ──────────────────────
             if coros:
                 # return_exceptions=True: one file's failure does not abort the
-                # rest of the round -- commit each key independently below.
+                # rest of the round. ``store_one`` already committed or
+                # released each key; only the failures are reported here.
                 results = await asyncio.gather(*coros, return_exceptions=True)
 
-                for (key, mem_size, obj), outcome in zip(
-                    prepared, results, strict=True
-                ):
+                for key, outcome in zip(launched_keys, results, strict=True):
                     if isinstance(outcome, BaseException):
-                        # ``store_one`` already released and un-reserved it.
                         logger.error(
                             "Dynamic NIXL store failed for key %s: %r", key, outcome
                         )
                         result.success = False
-                    else:
-                        store_obj = NixlStoreObj(
-                            page_indices=[],  # not used in dynamic mode
-                            size=mem_size,
-                            layout=MemoryLayoutDesc(
-                                [obj.meta.shape],
-                                [obj.meta.dtype],
-                            ),
-                            pin_count=1,
-                        )
-                        with self._lock:
-                            self._release_inflight_store_locked(key)
-                            self._memory_objects[key] = store_obj
-                            store_obj.decrease_pin_count()
-                        del reserved[key]
-                        result.stored_keys.append(key)
-                        result.stored_sizes.append(mem_size)
         except Exception:
             logger.exception("Dynamic NIXL store round failed")
             result.success = False
