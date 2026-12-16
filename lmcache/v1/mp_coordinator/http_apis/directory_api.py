@@ -222,7 +222,7 @@ async def list_directory_keys(
             ],
         )
 
-    # ``total`` walks every matching record — keep the scan off the event loop.
+    # A filtered ``total`` walks every record — keep the scan off the event loop.
     return await asyncio.to_thread(_scan)
 
 
