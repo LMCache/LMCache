@@ -201,6 +201,13 @@ manager owns its allocator, eviction controller, and store controller (a
 shadow's are inert). Initialization rolls back already-created managers,
 adapters, and controllers on failure.
 
+Each L1 eviction controller constructs its own policy. For a trusted
+`package.module:Class` selector it imports and instantiates an
+`EvictionPolicy` subclass at startup. The existing listener supplies key
+events. The controller still checks the watermark, passes the eligibility
+filter and asks the manager to delete the selected keys. An import or
+constructor failure aborts startup. L2 adapter policies remain built-in.
+
 L2 affinity is resolved from memory tags (see `memory_tags.md`): each adapter's
 config lists the L1 memory tags it wants, most preferred first, and
 `resolve_l1_affinity` picks the first L1 in placement order that has the most
