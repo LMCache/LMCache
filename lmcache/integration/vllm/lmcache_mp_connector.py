@@ -1164,8 +1164,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._defer_kv_registration:
             self._register_kv_caches(kv_caches)
-            # Prove liveness now: a worker that dies in warmup without a ping
-            # would keep its KV memory for the server's registration grace.
+            # Ping now so the server soon frees a worker that dies in warmup.
             self.worker_adapter.start_heartbeat(warming_up=True)
             return
         if self._kv_cache_ready:

@@ -1554,8 +1554,7 @@ class LMCacheMPWorkerAdapter:
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
-        # Set while the engine may still be warming up: the heartbeat pings,
-        # but leaves re-registration to the first transfer.
+        # While set, the heartbeat pings but does not re-register.
         self._engine_warming_up = False
         self._last_probe: bool | None = None
         if 3 * heartbeat_interval > _SERVER_REAP_TIMEOUT_FLOOR_SECONDS:
@@ -1668,15 +1667,7 @@ class LMCacheMPWorkerAdapter:
     def start_heartbeat(self, *, warming_up: bool = False) -> None:
         """Start heartbeat once after registration, without waiting for I/O.
 
-        Args:
-            warming_up: The engine registered before its warmup and does not
-                report when that ends. Pings then prove the worker alive, so
-                the server reaps it on the short timeout if it dies, but the
-                heartbeat does not re-register KV caches until the first
-                transfer: warmup can delay pings past their timeout, and
-                exporting KV memory from this thread could overlap CUDA graph
-                capture. No effect once the heartbeat runs.
-        """
+        ``warming_up``: only ping; re-register from the first transfer on."""
         if not warming_up:
             self._ensure_heartbeat_started()
             return
@@ -1860,7 +1851,7 @@ class LMCacheMPWorkerAdapter:
         """Start once, after readiness or on direct adapter users' first I/O.
 
         Registration-aware probes recover lost KV state before restoring health.
-        The first call also ends the warmup phase of :meth:`start_heartbeat`.
+        The first call also ends the warmup phase.
         """
         if self._heartbeat is not None and not self._engine_warming_up:
             return
@@ -1870,7 +1861,7 @@ class LMCacheMPWorkerAdapter:
             elif self._engine_warming_up:
                 self._engine_warming_up = False
                 if not self.is_healthy:
-                    # Run the recovery warmup held back now, not next interval.
+                    # Recover now, not at the next interval.
                     self._heartbeat.wake()
 
     def _start_heartbeat_locked(self) -> None:
@@ -1940,8 +1931,7 @@ class LMCacheMPWorkerAdapter:
             return False
 
         if self._engine_warming_up:
-            # Late pings need no repair while the registration still exists.
-            # A lost one stays unhealthy until the first transfer.
+            # A lost registration stays unhealthy until the first transfer.
             with self._registration_lock:
                 expected = self._kv_caches_released or self.transfer_ctx is not None
             return self._last_probe is True and expected
