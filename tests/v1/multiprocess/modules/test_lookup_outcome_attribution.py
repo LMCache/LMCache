@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.session import SessionManager
 
 CHUNK_SIZE = 256
 
@@ -127,28 +128,26 @@ def _end_metadata(
     l2_rows = l2_rows if l2_rows is not None else miss_rows
 
     ctx = MagicMock()
-    # No previous lookup to settle: ``lookup`` claims any unreleased
-    # result before ``begin_lookup`` resets it.
-    _sess = ctx.session_manager.get_or_create.return_value
-    _sess.take_prefetch_release.return_value = None
-    ctx.default_chunk_size = CHUNK_SIZE
+    ctx.session_manager = SessionManager(
+        ctx.default_token_hasher, cleanup_interval=None
+    )
+    ctx.default_token_hasher.chunk_size = CHUNK_SIZE
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = MagicMock() if layout_found else None
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = (
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = (
         {group_id: MagicMock() for group_id in range(len(windows))}
         if group_layouts_found
         else {}
     )
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
+    if not layout_found:
+        ctx.layout_desc_registry.get_registration.return_value = None
     ctx.storage_manager.submit_prefetch_task.return_value = PrefetchHandle(
         prefetch_request_id=0,
         external_request_id="req-1",

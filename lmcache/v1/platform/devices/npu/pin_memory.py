@@ -48,7 +48,7 @@ class _AclRuntime(Protocol):
         ...
 
 
-class _LibascendclRuntime:
+class _LibascendclRuntime(_AclRuntime):
     """Adapter giving a ctypes-loaded ``libascendcl`` the ``acl.rt`` shape."""
 
     def __init__(self, lib: ctypes.CDLL) -> None:

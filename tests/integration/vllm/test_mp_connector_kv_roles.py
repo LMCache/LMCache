@@ -42,7 +42,7 @@ from vllm.v1.request import Request, RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
 
 # First Party
-from lmcache import torch_dev  # noqa: E402
+from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod
 from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
@@ -1661,7 +1661,7 @@ def test_load_without_an_event_from_the_bind_records_one_as_before(
 
 
 def _event_ipc_supported() -> bool:
-    if not torch_dev.is_available():
+    if torch_device_type != "cuda" or not torch_dev.is_available():
         return False
     try:
         get_event_ipc_backend(torch.device("cuda:0")).check_event_support(
@@ -1677,6 +1677,7 @@ _BEFORE_BIND_CYCLES = 1_000_000_000
 _FORWARD_CYCLES = 4_000_000_000
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not _event_ipc_supported(),
     reason="requires a CUDA device with interprocess event support",
