@@ -126,3 +126,35 @@ def test_rejects_duplicate_encoded_tag_names() -> None:
     assert len(tags) == 2
     with pytest.raises(ValueError, match="duplicate encoded tag name"):
         native.ObjectKeyIdentity(b"chunk", 7, "model", tags=tags)
+
+
+def test_for_chunks_shares_validated_fields(
+    identity_class: type[ObjectKeyIdentity],
+) -> None:
+    pairs = [(b"", 0), (b"a" * 32, 2**90), (b"b" * 33, -(2**90))]
+    tags = {"zone": "west"}
+    keys = identity_class.for_chunks(iter(pairs), "model", 5, "tenant", tags)
+    tags.clear()
+    assert keys == [
+        identity_class(chunk, rank, "model", 5, "tenant", {"zone": "west"})
+        for chunk, rank in pairs
+    ]
+    assert identity_class.for_chunks([], "bad@model") == []
+    with pytest.raises(ValueError, match="model_name"):
+        identity_class.for_chunks(pairs, "bad@model")
+
+
+def test_native_memory_handles_require_a_native_owner() -> None:
+    native = pytest.importorskip("lmcache.v1.distributed._rust_core")
+    with pytest.raises(TypeError):
+        native.MemoryHandle()
+
+
+def test_for_chunks_accepts_iterable_pairs(
+    identity_class: type[ObjectKeyIdentity],
+) -> None:
+    pairs = [[b"a", 1], [b"b", 2]]
+    assert identity_class.for_chunks(pairs, "m") == [  # type: ignore[arg-type]
+        identity_class(b"a", 1, "m"),
+        identity_class(b"b", 2, "m"),
+    ]

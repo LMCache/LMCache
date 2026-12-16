@@ -14,6 +14,7 @@ import pytest
 
 # First Party
 from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
+from lmcache.v1.common.identity import ObjectKeyIdentity
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     ObjectKey,
@@ -309,3 +310,46 @@ def test_packed_rejects_mutable_buffers() -> None:
         native.ObjectKeyBatch.from_packed(
             bytearray(b"ab"), 2, 0, 1, [0], "model", 0, "", {}
         )
+
+
+def test_mixed_batch_matches_reconstructed_lookup() -> None:
+    pairs = [(b"aa", 0), (b"aa", 1), (b"bb", 0), (b"bb", 1)]
+    keys = ObjectKeyIdentity.for_chunks(pairs, "model", 4, "tenant", {"zone": "a"})
+    packed = native.ObjectKeyBatch.from_packed(
+        b"aabb", 2, 0, 2, [0, 1], "model", 4, "tenant", {"zone": "a"}
+    )
+    other = native.ObjectKeyIdentity(b"aa", 0, "model", 5, "tenant", {"zone": "a"})
+    mixed = native.ObjectKeyBatch.from_identities([keys[3], other, *keys, keys[0]])
+    assert mixed[1] == other
+    assert mixed[2:6].matches(packed)
+    assert mixed[::-1].select([1, 2, 3, 4]).matches(packed[::-1])
+    assert not mixed[2:].matches(packed)
+    assert not packed.matches(packed[::-1])
+    assert mixed.has_duplicates()
+    assert not mixed[1:6].has_duplicates()
+    assert packed.select([2, 2]).has_duplicates()
+    assert mixed[:0].matches(native.ObjectKeyBatch.from_identities([]))
+    assert not mixed[:0].has_duplicates()
+
+
+def test_mixed_batch_snapshots_all_identity_fields() -> None:
+    original = ObjectKeyIdentity(b"x", 2**90, "m")
+    identities = [
+        original,
+        ObjectKeyIdentity(b"x", 2**90, "other"),
+        ObjectKeyIdentity(b"x", 2**90, "m", cache_salt="tenant"),
+        ObjectKeyIdentity(b"x", 2**90, "m", tags={"k": "v"}),
+        ObjectKeyIdentity(b"x", -(2**90), "m"),
+    ]
+    ref = weakref.ref(identities[1])
+    batch = native.ObjectKeyBatch.from_identities(identities)
+    identities.clear()
+    gc.collect()
+    assert ref() is None
+    assert not batch.has_duplicates()
+    assert [key.has_tags for key in batch] == [False, False, False, True, False]
+    assert batch.matches(native.ObjectKeyBatch.from_identities(list(batch)))
+    assert not batch[:1].matches(batch[2:3])
+    assert batch[-1].kv_rank == -(2**90)
+    assert batch[2].cache_salt == "tenant"
+    assert batch[3].tags == {"k": "v"}

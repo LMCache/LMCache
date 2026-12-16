@@ -1,8 +1,8 @@
 # LMCache Rust core
 
-The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity` and
-`ObjectKeyBatch`. The existing Python dataclass and server keep their current
-implementation.
+The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
+`ObjectKeyBatch`, and `MemoryHandle`. The Python dataclass and the server
+keep their current implementation.
 
 To migrate trusted native identity pickles with `@` in `model_name`, load them
 in an environment with the extension version that wrote them. Export the six
@@ -47,12 +47,23 @@ share the resulting storage. Positions are nonnegative indices into the
 current view after rank expansion. Order and duplicates are preserved.
 A small view can therefore keep the source batch's entire buffer alive.
 
-The Rust batch represents identity fields. Callers still own request metadata
-such as `ObjectKey.extra_attributes`. Equality and hashing apply within
-each identity type. An L1 implementation must convert incoming keys to one
-representation before indexing. Native DRAM L1 memory handles must retain
-buffers through async use and prevent reuse until those accesses finish.
-The L1 implementation will test this boundary alongside its locks and allocator.
+Use `ObjectKeyIdentity.for_chunks(chunks, model_name, object_group_id=0,
+cache_salt="", tags=None)` for an iterable of (hash, rank) pairs when a
+Python list of identities is required. It validates shared fields once, on
+the first item. Use `ObjectKeyBatch.from_identities(identities)` to snapshot
+Python or native identities with different groups, models, salts or tags.
+It preserves input order and leaves `ObjectKey.extra_attributes` with the caller.
+`matches(other)` compares the ordered identities of two views.
+`has_duplicates()` checks the full identity within the current view.
+Both operate on borrowed Rust keys. Python and native identities compare
+within their own types. Normalize keys at the boundary before indexing.
+
+`MemoryHandle` is a read-only lease issued by Rust. Its `offset` locates
+the block, `extent` includes padding and `used_size` counts payload bytes.
+`read()` returns a bytes snapshot of the payload. The last handle keeps the
+allocation alive even after its original owner releases it. Python cannot
+construct grants. Step 3 will provide the L1 index, allocation, write
+permissions and lock state. There is no change to the running server.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
