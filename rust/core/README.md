@@ -4,38 +4,14 @@ The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
 `ObjectKeyBatch`, and `MemoryHandle`. The Python dataclass and the server
 keep their current implementation.
 
-Trusted native identity pickles need migration if `model_name` contains `@`,
-`object_group_id` is negative, or `cache_salt` contains `@`, `/`, `\` or NUL
-or exceeds 128 Python characters. The new constructor rejects these values
-when reconstructing an identity.
+For one object group, `ObjectKeyBatch(chunk_hashes, kv_ranks, model_name,
+object_group_id=0, cache_salt=None, tags=None)` shares the common fields
+and expands ranks within each chunk. Rust can borrow a key for a lookup.
+Python indexing and iteration create individual identities on demand.
 
-Load affected pickles with the extension version that wrote them. Export the
-six constructor fields as plain Python data in this order: `chunk_hash`,
-`kv_rank`, `model_name`, `object_group_id`, `cache_salt`, and `dict(tags)`.
-Pickle those field tuples to transfer them to the new environment, where they
-can be loaded without importing the old identity class.
-
-For each affected field, map each distinct invalid value to a distinct valid
-replacement that does not collide with any existing valid value in that field.
-Keep valid values unchanged and use the same mappings wherever keys are
-produced or looked up. Pass the migrated fields to `ObjectKeyIdentity` in the
-new environment and pickle the resulting identities.
-
-`ObjectKeyBatch(chunk_hashes, kv_ranks, model_name, object_group_id=0,
-cache_salt=None, tags=None)` holds the identities for one object group. It
-orders keys first by the supplied chunk hashes, then by the supplied KV ranks.
-The batch owns packed hash bytes, ranks, and the group's shared identity
-fields. Indexing and iteration create identities on demand. Slices share the
-Rust storage and keep it alive independently of the original batch. Native
-consumers can borrow a key for the batch's lifetime without copying its hash
-or rank. Only consumers that retain a key need to convert it to an owned key.
-
-For a contiguous `bytes` payload, use
-`ObjectKeyBatch.from_packed(hashes, width, start, end, kv_ranks, model_name, object_group_id, cache_salt, tags)`.
-The half-open range `[start, end)` counts chunks before expanding ranks.
-Each chunk occupies `width` bytes, so a fixed-width batch needs no offset
-table. The width must be positive and divide the payload length exactly.
-Use the original constructor for variable-length hashes.
+Use `from_packed()` for fixed-width hashes. The width must be positive
+and divide the buffer length. The range counts chunks before rank expansion.
+`select()` takes nonnegative positions in the current view, including repeats.
 
 ```python
 from lmcache.v1.distributed._rust_core import ObjectKeyBatch
@@ -47,23 +23,23 @@ assert [(key.chunk_hash, key.kv_rank) for key in view] == [
 ]
 ```
 
-A nonempty full-range batch retains the original built-in `bytes`. A
-subrange copies only its own bytes. A `bytes` subclass is copied so its
-attributes cannot form a cycle with the batch. Slices and `select(positions)`
-share the resulting storage. Positions are nonnegative indices into the
-current view after rank expansion. Order and duplicates are preserved.
-A small view can therefore keep the source batch's entire buffer alive.
+A nonempty full range shares built-in `bytes`. Subranges copy just the selected
+bytes. Subclasses are copied to avoid reference cycles. Slices and selections
+retain the entire batch. `matches()` compares identities in order and
+`has_duplicates()` checks for repeated identities in the current view.
 
-Use `ObjectKeyIdentity.for_chunks(chunks, model_name, object_group_id=0,
-cache_salt="", tags=None)` for an iterable of (hash, rank) pairs when a
-Python list of identities is required. It validates shared fields once, on
-the first item. Use `ObjectKeyBatch.from_identities(identities)` to snapshot
-Python or native identities with different groups, models, salts or tags.
-It preserves input order and leaves `ObjectKey.extra_attributes` with the caller.
-`matches(other)` compares the ordered identities of two views.
-`has_duplicates()` checks the full identity within the current view.
-Both operate on borrowed Rust keys. Python and native identities compare
-within their own types. Normalize keys at the boundary before indexing.
+`ObjectKeyBatch.from_identities()` snapshots mixed Python and native identities
+in order. Request metadata stays with the caller. Python and native identities
+compare within their own types. `ObjectKeyIdentity.for_chunks()` builds a list
+from (hash, rank) pairs and validates shared fields on the first pair.
+
+**Trusted native pickles.** Older versions accepted `@` in model names, negative
+group IDs and salts containing `@`, `/`, `\`, NUL or over 128 characters.
+Before upgrading, use the original extension to export affected keys as plain
+`(chunk_hash, kv_rank, model_name, object_group_id, cache_salt, dict(tags))`
+tuples. Map each invalid value to a distinct unused valid value in its field,
+consistently across writers and readers. Leave valid values unchanged.
+Reconstruct with `ObjectKeyIdentity(*fields)` and pickle the migrated keys.
 
 `MemoryHandle` is a read-only lease issued by Rust. Its `offset` locates
 the block, `extent` includes padding and `used_size` counts payload bytes.

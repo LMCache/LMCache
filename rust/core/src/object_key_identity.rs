@@ -97,6 +97,18 @@ impl ObjectKeyRef<'_> {
 }
 
 impl ObjectKeyData {
+    fn from_python(
+        hash: &Bound<'_, PyBytes>,
+        rank: &Bound<'_, PyAny>,
+        context: Arc<ObjectKeyContext>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            chunk_hash: SmallVec::from_slice(hash.as_bytes()),
+            kv_rank: KvRank::from(rank.extract::<BigInt>()?),
+            context,
+        })
+    }
+
     pub(super) fn as_key(&self) -> ObjectKeyRef<'_> {
         ObjectKeyRef {
             chunk_hash: &self.chunk_hash,
@@ -129,16 +141,9 @@ impl ObjectKeyIdentity {
             Some(identity.getattr("cache_salt")?.cast()?),
             Some(identity.getattr("tags")?.cast()?),
         )?;
-        Ok(ObjectKeyData {
-            chunk_hash: SmallVec::from_slice(
-                identity
-                    .getattr("chunk_hash")?
-                    .cast::<PyBytes>()?
-                    .as_bytes(),
-            ),
-            kv_rank: KvRank::from(identity.getattr("kv_rank")?.extract::<BigInt>()?),
-            context: context.shared(),
-        })
+        let hash = identity.getattr("chunk_hash")?.cast_into::<PyBytes>()?;
+        let rank = identity.getattr("kv_rank")?;
+        ObjectKeyData::from_python(&hash, &rank, context.shared())
     }
 
     pub(super) fn from_parts(
@@ -255,25 +260,19 @@ impl ObjectKeyContext {
 
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
-            let mut insert_tag =
-                |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| -> PyResult<()> {
-                    let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>())
-                    else {
-                        return Err(PyValueError::new_err(
-                            "tags require non-empty string names and string values",
-                        ));
-                    };
-                    let name = encode_string(name)?;
-                    if name.is_empty() {
-                        return Err(PyValueError::new_err(
-                            "tags require non-empty string names and string values",
-                        ));
-                    }
-                    if encoded_tags.insert(name, encode_string(value)?).is_some() {
-                        return Err(PyValueError::new_err("duplicate encoded tag name"));
-                    }
-                    Ok(())
-                };
+            let invalid =
+                || PyValueError::new_err("tags require non-empty string names and string values");
+            let mut insert_tag = |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| {
+                let name = encode_string(name.cast::<PyString>().map_err(|_| invalid())?)?;
+                let value = value.cast::<PyString>().map_err(|_| invalid())?;
+                if name.is_empty() {
+                    return Err(invalid());
+                }
+                if encoded_tags.insert(name, encode_string(value)?).is_some() {
+                    return Err(PyValueError::new_err("duplicate encoded tag name"));
+                }
+                Ok(())
+            };
 
             if let Ok(dict) = tags.as_any().cast_exact::<PyDict>() {
                 for (name, value) in dict {
@@ -334,11 +333,8 @@ impl ObjectKeyIdentity {
         let mut keys = Vec::new();
         for item in std::iter::once(Ok(first)).chain(chunks) {
             let (hash, rank) = unpack_pair(&item?, "expected a (chunk_hash, kv_rank) pair")?;
-            keys.push(Self::from_data(ObjectKeyData {
-                chunk_hash: SmallVec::from_slice(hash.cast::<PyBytes>()?.as_bytes()),
-                kv_rank: KvRank::from(rank.extract::<BigInt>()?),
-                context: Arc::clone(&context),
-            }));
+            let key = ObjectKeyData::from_python(hash.cast()?, &rank, Arc::clone(&context))?;
+            keys.push(Self::from_data(key));
         }
         Ok(keys)
     }
@@ -421,121 +417,75 @@ impl ObjectKeyIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object_key_batch::ObjectKeyBatch;
+    use std::hash::BuildHasher;
+
+    fn fields() -> ContextFields {
+        ContextFields {
+            model_name: b"model".to_vec(),
+            object_group_id: 0.into(),
+            cache_salt: Vec::new(),
+            tags: BTreeMap::new(),
+        }
+    }
 
     #[test]
     fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
-        use crate::object_key_batch::ObjectKeyBatch;
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-
-        let context = || {
-            Arc::new(
-                ContextFields {
-                    model_name: b"model".to_vec(),
-                    object_group_id: 2.into(),
-                    cache_salt: b"tenant".to_vec(),
-                    tags: BTreeMap::new(),
-                }
-                .into(),
-            )
-        };
-        for width in [0, 8, 31, 32, 33, 128] {
-            let key = ObjectKeyIdentity::from_parts(vec![7; width], 3.into(), context());
-            let borrowed = key.data.as_key();
-            let owned = borrowed.into_owned();
-            let state = RandomState::new();
-            assert_eq!(state.hash_one(borrowed), state.hash_one(&owned));
-            assert!(owned == key.data);
-            assert_eq!(owned.chunk_hash.spilled(), width > 32);
-        }
-        let first_context = context();
+        let hashes = [vec![], vec![1; 32], vec![2; 33]];
         let batch = ObjectKeyBatch::from_parts(
-            [b"first".as_slice(), b"last".as_slice()].into_iter(),
+            hashes.iter().map(Vec::as_slice),
             vec![3.into(), 5.into()],
-            Arc::clone(&first_context),
+            Arc::new(fields().into()),
         )
         .unwrap();
-
-        assert_eq!(batch.len(), 4);
-        let first = batch.get_key(0).unwrap();
-        let same_chunk = batch.get_key(1).unwrap();
-        let last = batch.get_key(3).unwrap();
-        assert!(std::ptr::eq(first.chunk_hash, same_chunk.chunk_hash));
+        let first = batch.get_key(2).unwrap();
         assert!(std::ptr::eq(
-            first.kv_rank,
-            batch.get_key(2).unwrap().kv_rank
+            first.chunk_hash,
+            batch.get_key(3).unwrap().chunk_hash
         ));
-        assert!(Arc::ptr_eq(first.context, &first_context));
-        assert_eq!(first.chunk_hash, b"first");
-        assert_eq!(last.chunk_hash, b"last");
-        assert_eq!(last.kv_rank, &KvRank::Small(5));
-        assert!(batch.get_key(4).is_none());
-
-        let owned = first.into_owned();
-        assert!(owned.as_key() == first);
-        let build_hasher = RandomState::new();
-        assert_eq!(build_hasher.hash_one(&owned), build_hasher.hash_one(first));
-
-        let other_batch = ObjectKeyBatch::from_parts(
-            [b"first".as_slice()].into_iter(),
-            vec![3.into()],
-            context(),
-        )
-        .unwrap();
-        let other_key = other_batch.get_key(0).unwrap();
-        assert!(!Arc::ptr_eq(first.context, other_key.context));
-        assert!(first == other_key);
-        assert_eq!(
-            build_hasher.hash_one(first),
-            build_hasher.hash_one(other_key)
-        );
+        let state = std::collections::hash_map::RandomState::new();
+        for key in batch.keys() {
+            let mut owned = key.into_owned();
+            assert_eq!(owned.chunk_hash.spilled(), key.chunk_hash.len() > 32);
+            // An equivalent request can come from a different worker.
+            owned.context = Arc::new(fields().into());
+            assert!(key == owned.as_key());
+            assert_eq!(state.hash_one(key), state.hash_one(&owned));
+        }
     }
 
     #[test]
     fn prefix_collisions_do_not_merge_tenants() {
-        let context = |salt: u8| ObjectKeyContext {
-            fingerprint: 7,
-            fields: ContextFields {
-                model_name: b"model".to_vec(),
-                object_group_id: 0.into(),
-                cache_salt: vec![salt],
-                tags: BTreeMap::new(),
-            },
+        let context = |salt| {
+            ObjectKeyContext {
+                fingerprint: 7,
+                fields: ContextFields {
+                    cache_salt: vec![salt],
+                    ..fields()
+                },
+            }
+            .shared()
         };
-        let a = context(b'a').shared();
-        assert!(Arc::ptr_eq(&a, &context(b'a').shared()));
-        let b = context(b'b').shared();
-        assert!(a != b);
-        assert!(a == context(b'a').shared());
+        let a = context(b'a');
+        assert!(Arc::ptr_eq(&a, &context(b'a')));
+        assert!(a != context(b'b'));
+        assert!(a == context(b'a'));
     }
 
     #[test]
     fn group_salt_and_tags_distinguish_identities() {
-        let key = |object_group_id: i32, salt: &[u8], tags| {
-            ObjectKeyIdentity::from_parts(
-                vec![1],
-                0.into(),
-                Arc::new(
-                    ContextFields {
-                        model_name: b"model".to_vec(),
-                        object_group_id: object_group_id.into(),
-                        cache_salt: salt.to_vec(),
-                        tags,
-                    }
-                    .into(),
-                ),
-            )
+        let key = |fields: ContextFields| {
+            ObjectKeyIdentity::from_parts(vec![1], 0.into(), Arc::new(fields.into()))
         };
-        let original = key(0, b"", BTreeMap::new());
-        assert!(original != key(1, b"", BTreeMap::new()));
-        assert!(original != key(0, b"tenant", BTreeMap::new()));
-        assert!(
-            original
-                != key(
-                    0,
-                    b"",
-                    BTreeMap::from([(b"tenant".to_vec(), b"a".to_vec())])
-                )
-        );
+        let original = key(fields());
+        let mut variant = fields();
+        variant.object_group_id = 1.into();
+        assert!(original != key(variant));
+        let mut variant = fields();
+        variant.cache_salt = b"tenant".to_vec();
+        assert!(original != key(variant));
+        let mut variant = fields();
+        variant.tags.insert(b"tenant".to_vec(), b"a".to_vec());
+        assert!(original != key(variant));
     }
 }

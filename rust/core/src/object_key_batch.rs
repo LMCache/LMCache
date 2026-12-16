@@ -114,10 +114,7 @@ impl ObjectKeyBatch {
 
     /// Borrow a key without cloning its rank, hash bytes, or context.
     pub(super) fn get_key(&self, index: usize) -> Option<ObjectKeyRef<'_>> {
-        if index >= self.len() {
-            return None;
-        }
-        Some(self.key_at(index))
+        (index < self.len()).then(|| self.key_at(index))
     }
 
     fn key_at(&self, index: usize) -> ObjectKeyRef<'_> {
@@ -148,24 +145,22 @@ impl ObjectKeyBatch {
             .map_or(position, |indices| indices[position])
     }
 
-    fn slice(&self, slice: &Bound<'_, PySlice>) -> PyResult<Self> {
-        let indices = slice.indices(self.len)?;
-        let len = indices.slicelength as isize;
+    fn slice(&self, start: isize, step: isize, len: isize) -> Self {
         // Empty views never dereference their start. The stride is immaterial
         // for a singleton and need not multiply potentially huge slice steps.
         let start = if len == 0 {
             0
         } else {
-            self.start + indices.start * self.step
+            self.start + start * self.step
         };
-        let step = if len < 2 { 1 } else { self.step * indices.step };
-        Ok(Self {
+        let step = if len < 2 { 1 } else { self.step * step };
+        Self {
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start,
             step,
             len,
-        })
+        }
     }
 }
 
@@ -261,16 +256,14 @@ impl ObjectKeyBatch {
         cache_salt: &Bound<'_, PyString>,
         tags: &Bound<'_, PyMapping>,
     ) -> PyResult<Self> {
-        let to_usize = |value: BigInt| {
-            usize::try_from(value)
-                .map_err(|_| PyValueError::new_err("invalid packed chunk hash range"))
-        };
+        let invalid = || PyValueError::new_err("invalid packed chunk hash range");
+        let to_usize = |value: BigInt| usize::try_from(value).map_err(|_| invalid());
         let width = to_usize(width)?;
         let start = to_usize(start)?;
         let end = to_usize(end)?;
         let bytes = hashes.as_bytes();
         if width == 0 || bytes.len() % width != 0 || start > end || end > bytes.len() / width {
-            return Err(PyValueError::new_err("invalid packed chunk hash range"));
+            return Err(invalid());
         }
         let len = (end - start)
             .checked_mul(kv_ranks.len())
@@ -332,43 +325,30 @@ impl ObjectKeyBatch {
     }
 
     fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
-        let start = if self.len == 0 {
-            self.start
-        } else {
-            self.start + (self.len - 1) * self.step
-        };
-        let view = Self {
-            data: Arc::clone(&self.data),
-            selection: self.selection.clone(),
-            start,
-            step: -self.step,
-            len: self.len,
-        };
+        let view = self.slice(self.len - 1, -1, self.len);
         Py::new(py, view)?.bind(py).as_any().try_iter()
     }
 
     fn __getitem__(&self, item: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = item.py();
         if let Ok(slice) = item.cast::<PySlice>() {
-            return Ok(Py::new(py, self.slice(slice)?)?.into_any());
+            let s = slice.indices(self.len)?;
+            let view = self.slice(s.start, s.step, s.slicelength as isize);
+            return Ok(Py::new(py, view)?.into_any());
         }
 
         // SAFETY: item is valid while attached to Python. PyNumber_Index returns
         // a new reference on success or null with a Python exception on failure.
         let index =
             unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyNumber_Index(item.as_ptr()))? };
-        let index = index.extract::<isize>().map_err(|err| {
-            if err.is_instance_of::<PyOverflowError>(py) {
-                PyIndexError::new_err("object key batch index out of range")
-            } else {
-                err
-            }
-        })?;
+        let out_of_range = || PyIndexError::new_err("object key batch index out of range");
+        // PyNumber_Index returned an exact int. Only conversion overflow remains.
+        let index = index.extract::<isize>().map_err(|_| out_of_range())?;
         let index = if index < 0 { index + self.len } else { index };
         let key = usize::try_from(index)
             .ok()
             .and_then(|index| self.get_key(index))
-            .ok_or_else(|| PyIndexError::new_err("object key batch index out of range"))?;
+            .ok_or_else(out_of_range)?;
         Ok(Py::new(py, ObjectKeyIdentity::from_data(key.into_owned()))?.into_any())
     }
 }
