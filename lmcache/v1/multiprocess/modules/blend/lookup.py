@@ -102,8 +102,7 @@ class _CBUnifiedJob:
     # Either leg found no CB KV-cache layout for (model, world_size), so the
     # request cannot blend at all. Reported on CB_LOOKUP_END.
     no_gpu_context: bool = False
-    sparse_shards: ShardReplicationDesc | None = None
-    resolved: _BlendLayouts | None = None
+    resolved: _BlendLayouts | None = None  # shared across both legs and all polls
 
 
 class LookupMixin:
@@ -193,9 +192,7 @@ class LookupMixin:
         matches: list[CBMatchResult],
         priority: PrefetchPriority,
         held_bytes: int = 0,
-    ) -> tuple[
-        PrefetchHandle, dict[bytes, list], dict[bytes, int], ShardReplicationDesc
-    ]:
+    ) -> "tuple[PrefetchHandle, dict[bytes, list], dict[bytes, int]]":
         """Coalesce all matches into one sparse L2->L1 prefetch (non-blocking).
 
         The caller polls ``query_prefetch_status(handle)`` then calls
@@ -209,7 +206,7 @@ class LookupMixin:
             The prefetch handle, per-hash object keys (one per blend read
             group x rank, group-major / rank-minor), and each hash's column
             in the submitted key rows (maps the per-row found bitmaps back
-            to every chunk), and the shard geometry used to acquire the locks.
+            to every chunk).
         """
         read, layouts, registration = resolved
         attn_desc = registration.attn_desc
@@ -222,9 +219,13 @@ class LookupMixin:
                 hash_to_col[r.hash] = len(uniq_hashes)
                 uniq_hashes.append(r.hash)
 
-        shards = registration.shard_replication_desc
         key_groups = ipc_key_to_grouped_object_keys(
-            key, uniq_hashes, list(read.blend_gids), layouts, attn_desc, shards
+            key,
+            uniq_hashes,
+            list(read.blend_gids),
+            layouts,
+            attn_desc,
+            registration.shard_replication_desc,
         )
         # "full" fetching rejects windowed rows.
         key_groups = [
@@ -244,7 +245,7 @@ class LookupMixin:
             ),
             external_request_id=key.request_id,
         )
-        return handle, per_hash_obj_keys, hash_to_col, shards
+        return handle, per_hash_obj_keys, hash_to_col
 
     @staticmethod
     def _prefix_held_bytes(
@@ -401,8 +402,8 @@ class LookupMixin:
             or no full chunk (the poll then reports 0 coverage);
             ``no_gpu_context`` is True only for the former.
         """
-        model_name, world_size = key.model_name, key.world_size
         rid = key.request_id
+        model_name, world_size = key.model_name, key.world_size
         self._event_bus.publish(
             Event(event_type=EventType.CB_PREFIX_LOOKUP_START, session_id=rid)
         )
@@ -444,7 +445,6 @@ class LookupMixin:
                 )
             )
 
-        shard_desc = registration.shard_replication_desc
         # PREFIX leg reads attention + recurrent, never aux: one key row per
         # (read group, kv rank), each with its own attention window.
         spec = PrefetchTaskSpec(
@@ -454,7 +454,7 @@ class LookupMixin:
                 list(read.prefix_gids),
                 layouts,
                 attn_desc,
-                shard_desc,
+                registration.shard_replication_desc,
             ),
             fetching_policy="prefix",
         )
@@ -669,7 +669,6 @@ class LookupMixin:
                         job.handle,
                         job.per_hash_obj_keys,
                         job.hash_to_col,
-                        job.sparse_shards,
                     ) = self._sparse_prefetch_submit(
                         key,
                         resolved,
@@ -726,6 +725,7 @@ class LookupMixin:
 
         # --- BOTH legs ready: classify the complement + finalize. ---
         if job.handle is not None:
+            assert job.resolved is not None
             fetched = self._sparse_classify(
                 key,
                 job.non_prefix or [],
@@ -734,7 +734,7 @@ class LookupMixin:
                 job.hash_to_col or {},
                 job.avail_rows,
                 l1_owners=job.l1_owners,
-                shards=job.sparse_shards,
+                shards=job.resolved[2].shard_replication_desc,
             )
             # Resolve again over what actually landed (a safety net: the
             # set was already resolved before the prefetch).

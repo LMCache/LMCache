@@ -15,7 +15,6 @@ import pytest
 
 # First Party
 from lmcache import device_ops  # noqa: F401
-from lmcache.v1.common import custom_types
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -737,16 +736,20 @@ def _unretrieved_blend(ctx: MagicMock):
 def _run_unretrieved_lookup(
     blend, request_id: str, tp_replicas: int = 1, engine_id: str | None = None
 ):
-    """Return the lookup key and shifted matches whose locks the session owns."""
-    registry = blend._ctx.layout_desc_registry
-    shards = ShardReplicationDesc((tp_replicas,))
-    registry.register(
+    """Register ``_UNRETRIEVED_N_CHUNKS`` fingerprints and run a lookup that
+    finds them all shifted (prefix coverage 0), i.e. the sparse leg locks
+    every chunk once per rank sharing it (``tp_replicas``). Returns the
+    lookup key and shifted matches."""
+    # First Party
+    from lmcache.v1.common.custom_types import IPCCacheServerKey
+
+    blend._ctx.layout_desc_registry.register(
         "m",
         tp_replicas,
         MemoryLayoutDesc([], []),
         _UNRETRIEVED_CHUNK,
         "blake3",
-        shard_replication_desc=shards,
+        shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(tp_replicas,)),
         engine_id=engine_id,
     )
 
@@ -761,7 +764,7 @@ def _run_unretrieved_lookup(
     assert indexed == _UNRETRIEVED_N_CHUNKS
 
     query = list(range(50_000, 50_128)) + stored_tokens
-    key = custom_types.IPCCacheServerKey(
+    key = IPCCacheServerKey(
         model_name="m",
         world_size=tp_replicas,
         worker_id=None,
