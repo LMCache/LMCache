@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from lmcache.v1.multiprocess.modules.blend.matcher import (
         BlendTokenRangeMatcher,
     )
-    from lmcache.v1.multiprocess.session import Session
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -124,7 +123,6 @@ class LookupMixin:
         _STALE_STRIKE_THRESHOLD: int
 
         def _drain_fingerprints_sync(self) -> None: ...
-        def _release_unretrieved_locks(self, session: "Session") -> None: ...
 
     def _match_fingerprints(self, key: IPCCacheServerKey) -> list[CBMatchResult]:
         """Drain pending registrations, then return raw fingerprint matches
@@ -468,12 +466,6 @@ class LookupMixin:
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
         session.update_from_key(key)
-        # A retry after re-registration must release locks with the old layout.
-        if (
-            session.lookup_layout is not None
-            and session.lookup_layout is not registration
-        ):
-            self._release_unretrieved_locks(session)
         session.begin_lookup(key, registration)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,

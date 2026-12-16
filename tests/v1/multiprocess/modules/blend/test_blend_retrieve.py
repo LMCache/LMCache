@@ -833,11 +833,9 @@ def test_repeat_lookup_releases_superseded_stash():
     key = _run_unretrieved_lookup(blend, "req-repeat", tp_replicas=2)
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
-    # The same engine re-registers with one reader per key before the retry.
-    registry = ctx.layout_desc_registry
-    registry.unregister("m", 2)
-    registry.register("m", 2, MemoryLayoutDesc([], []), 256, "blake3")
-    result = blend.cb_unified_lookup(key, tp_size=2)
+    # Repeat lookup: a fresh reservation is taken and the previous stash's
+    # reservation is released at overwrite — never both held.
+    result = blend.cb_unified_lookup(key, tp_size=1)
     assert result is not None
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
