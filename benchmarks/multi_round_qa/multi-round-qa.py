@@ -275,7 +275,11 @@ class UserSession:
                 self.chat_history,
                 max_tokens,
                 self._on_request_finished,
-                extra_headers={"x-user-id": str(self.user_config.user_id)},
+                extra_headers=(
+                    {"x-user-id": str(self.user_config.user_id)}
+                    if self.user_config.enable_user_id
+                    else None
+                ),
             )
             self.has_unfinished_request = True
         else:  # dry-run
