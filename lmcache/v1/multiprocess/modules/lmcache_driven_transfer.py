@@ -380,13 +380,8 @@ class ContextEntry:
             ]
             self._pending_retrieves.append(completion)
 
-    def close(self) -> None:
-        """Wait for running retrieve handlers, fail the retrieves still
-        pending, then close the cache context.
-
-        Their replies are (event handle, False) and their read locks are
-        released before the context goes away.
-        """
+    def finish_retrieves(self) -> None:
+        """Stop admission and settle pending replies while callbacks are live."""
         with self._retrieves_changed:
             self._closed = True
             while not self._retrieves_changed.wait_for(
@@ -399,6 +394,10 @@ class ContextEntry:
             pending, self._pending_retrieves = self._pending_retrieves, []
         for completion in pending:
             completion.finish(False)
+
+    def close(self) -> None:
+        """Wait for running handlers and fail pending replies before release."""
+        self.finish_retrieves()
         self.cache_context.close()
 
     @property
@@ -703,14 +702,25 @@ class LMCacheDrivenTransferModule(
         }
 
     def close(self) -> None:
-        """Release GPU resources owned by this module."""
+        """Drain callback sources before releasing registered contexts.
+
+        Request handlers must have stopped submitting new work. A failed
+        stream wait keeps the context map and the dispatcher alive for retry.
+        """
         with self._lock:
             entries = list(self._cache_contexts.values())
+        # A pending retrieve can queue a read release when it is failed.
+        for entry in entries:
+            entry.finish_retrieves()
+            entry.cache_context.stream.synchronize()
+            del entry
+        # Imported events still need their instance IDs during this drain.
+        if entries:
+            self._device_host_func_dispatcher.drain()
+        with self._lock:
             self._cache_contexts.clear()
         self._release_entries(entries)
-        # Stop the drain thread before storage_manager.close() so any
-        # in-flight completions reach a live storage manager, and after the
-        # entries closed: closing one can queue a read-lock release.
+        # Keep the final drain after close for any release queued by teardown.
         self._device_host_func_dispatcher.stop()
         if self._fd_channel is not None:
             set_fd_resolver(None)
