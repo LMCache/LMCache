@@ -2,7 +2,7 @@
 
 """L1 failure metrics subscriber — OTel counters for L1 allocation and read failures.
 
-These counters cover the health-monitoring surface for L1 (see LM-291):
+These counters cover the health-monitoring surface for L1:
 
 - ``lmcache_mp.l1_allocation_failure`` — L1 memory allocation failures (OOM)
   during reserve_write. Tagged by ``during`` (``l1_store`` vs ``l2_prefetch``)
