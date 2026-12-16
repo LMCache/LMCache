@@ -311,6 +311,7 @@ def test_registry_windows_updated_on_reregister() -> None:
         hash_algorithm="blake3",
         attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1]),
     )
+    snapshot = registry.require_registration("m", 1)
     registry.register(
         "m",
         1,
@@ -321,6 +322,7 @@ def test_registry_windows_updated_on_reregister() -> None:
     )
 
     assert registry.find_attn_desc("m", 1).num_chunks_in_sw == [-1, 4]
+    assert snapshot.attn_desc.num_chunks_in_sw == [-1]
 
 
 def test_registry_keeps_hashing_metadata_until_last_unregister() -> None:
@@ -450,3 +452,27 @@ def test_registry_keeps_shard_geometry_until_last_unregister() -> None:
     assert registry.find("m", 4) is None
     registry.register("m", 4, layout, 256, "blake3", shard_replication_desc=replicated)
     assert registry.find_shard_replication_desc("m", 4) == replicated
+
+
+def test_engine_id_owns_one_layout_until_its_last_worker_unregisters() -> None:
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    registry = LayoutDescRegistry()
+    for engine_id in ("a", "a", "b"):
+        registry.register("m", 2, _layout(), 256, "blake3", engine_id=engine_id)
+    a, b = registry.get_by_engine_id("a"), registry.get_by_engine_id("b")
+    assert a is not None and b is not None and a is not b
+    assert registry.get_registration("m", 2) is not None
+    for model, size in (("other", 2), ("m", 4)):
+        with pytest.raises(ValueError, match="already registered"):
+            registry.register(model, size, _layout(), 256, "blake3", engine_id="a")
+        assert registry.get_registration(model, size, "a") is None
+        registry.unregister(model, size, "a")
+
+    registry.unregister("m", 2, "a")
+    assert registry.get_by_engine_id("a") is a
+    registry.unregister("m", 2, "a")
+    assert registry.get_by_engine_id("a") is None
+    assert registry.get_registration("m", 2, "a") is None
+    assert registry.get_registration("m", 2) is b

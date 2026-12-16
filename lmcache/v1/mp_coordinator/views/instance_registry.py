@@ -24,7 +24,10 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.views.base import View
 
 logger = init_logger(__name__)
@@ -81,7 +84,7 @@ class InstanceRegistryStats:
     membership_changes: dict[str, int]
 
 
-class InstanceRegistry(View):
+class InstanceRegistry(View, MetricSource):
     """Thread-safe in-memory registry of mp servers.
 
     All public methods acquire an internal lock, so the registry stays

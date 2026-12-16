@@ -390,6 +390,18 @@ class L2AdapterConfigBase(ABC):
         """Return whether this configuration requires L1 to have one memory region."""
         return False
 
+    def validate_l1_hugepages(self, use_hugepages: bool) -> None:
+        """Check whether the available L1 backing meets the adapter's requirements.
+
+        Args:
+            use_hugepages: Whether any configured L1 uses hugepages at startup,
+                or whether the selected L1 uses them during adapter construction.
+
+        Raises:
+            ValueError: If the backing is incompatible. The default accepts either.
+        """
+        return
+
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
         """
         Return the L1 memory tags this adapter can use for its buffers.
