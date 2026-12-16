@@ -326,15 +326,17 @@ def test_primary_returns_before_history_is_published(
     module, _, _ = _make_module(monkeypatch, 3, [-1, 1], ("attention", "recurrent"))
     module._recurrent_history = RecurrentReservations()
     context = module._ctx
-    context.chunk_size = 16
-    context.layout_desc_registry.get_chunk_size.return_value = 16
-    desc = SimpleNamespace(
+    registration = context.layout_desc_registry.require_registration.return_value
+    registration.chunk_size = 16
+    registration.token_hasher = TokenHasher(16)
+    registration.attn_desc = SimpleNamespace(
         group_kinds=["attention", "recurrent"], num_chunks_in_sw=[-1, 1]
     )
-    context.layout_desc_registry.find_attn_desc.return_value = desc
-    context.resolve_obj_keys.side_effect = lambda key, groups: [
-        [(key.worker_id, group, index) for index in range(3)] for group in groups
-    ]
+    context.resolve_obj_keys.side_effect = (
+        lambda key, groups, token_hasher, engine_id=None: [
+            [(key.worker_id, group, index) for index in range(3)] for group in groups
+        ]
+    )
     manager = MagicMock()
     manager.config.read_ttl_seconds = 60
     manager.reserve_read.side_effect = lambda keys: {
@@ -343,6 +345,7 @@ def test_primary_returns_before_history_is_published(
     context.storage_manager.l1_managers.return_value = [manager]
     entry = module.get_and_touch_context_entry(1)
     entry.world_size = tp
+    entry.token_hasher = registration.token_hasher
     cache = entry.cache_context
     cache.lmcache_tokens_per_chunk = 16
     cache.kv_layer_groups_manager.object_groups = [
@@ -476,7 +479,7 @@ def test_primary_returns_before_history_is_published(
     for rank in range(tp):
         _, ok = module.retrieve(
             replace(key, worker_id=rank), 1, [[1, 2, 3], [0, 0, 9]], b"event"
-        )
+        ).result()
         assert ok
         fences[rank].record.assert_not_called()
     update(primary=True)
@@ -508,7 +511,7 @@ def test_primary_returns_before_history_is_published(
             )
 
             def submit_retrieve(rid, cache_key, caches, blocks, event, block_size):
-                _, ok = module.retrieve(cache_key, 1, blocks, event)
+                _, ok = module.retrieve(cache_key, 1, blocks, event).result()
                 assert ok
                 return fences[cache_key.worker_id]
 
@@ -524,7 +527,7 @@ def test_primary_returns_before_history_is_published(
         else:
             _, ok = module.retrieve(
                 replace(key, worker_id=rank, history_copy=copy), 1, [], b"event"
-            )
+            ).result()
             assert ok
         fences[rank].record.assert_called_once()
         if cancel:
@@ -532,7 +535,7 @@ def test_primary_returns_before_history_is_published(
             break
     _, ok = module.retrieve(
         replace(key, request_id="B", worker_id=0), 1, [[1, 2, 3], [0, 0, 9]], b"event"
-    )
+    ).result()
     assert ok
     for _ in range(32):
         tick()

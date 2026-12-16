@@ -1496,9 +1496,8 @@ class LMCacheDrivenTransferModule(
                 )
                 completion = event_backend.create_event(cache_context.device)
                 event_backend.record_event(completion, cache_context.stream)
-                return event_backend.export_event(
-                    completion, cache_context.device
-                ), True
+                handle = event_backend.export_event(completion, cache_context.device)
+                return Deferred.completed((handle, True))
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(

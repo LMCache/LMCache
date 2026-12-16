@@ -300,8 +300,10 @@ def test_endpoint_limit_bounds_sparse_checkpoint_lookup() -> None:
 def test_history_plan_uses_all_ranks_and_preserves_primary_endpoint() -> None:
     key = replace(_key(world_size=2), end=3 * CHUNK)
     context = MagicMock(spec=MPCacheServerContext)
-    context.layout_desc_registry.get_chunk_size.return_value = CHUNK
-    context.layout_desc_registry.find_attn_desc.return_value = _groups().get_attn_desc()
+    registration = context.layout_desc_registry.require_registration.return_value
+    registration.chunk_size = CHUNK
+    registration.token_hasher = TokenHasher(CHUNK)
+    registration.attn_desc = _groups().get_attn_desc()
     rows = [
         [ObjectKey(bytes([index]), "native-state", rank, 1) for index in range(3)]
         for rank in range(2)
@@ -312,6 +314,12 @@ def test_history_plan_uses_all_ranks_and_preserves_primary_endpoint() -> None:
 
     assert groups == [1]
     assert candidates == {2 * CHUNK: (rows[0][1], rows[1][1])}
+    for rank, call in enumerate(context.resolve_obj_keys.call_args_list):
+        assert call.args == (
+            replace(key, worker_id=rank),
+            groups,
+            registration.token_hasher,
+        )
 
 
 def test_leaving_last_prompt_token_uncached_uses_previous_checkpoint() -> None:

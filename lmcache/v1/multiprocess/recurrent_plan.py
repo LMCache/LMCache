@@ -34,9 +34,10 @@ def earlier_checkpoint_keys(
     Raises:
         ValueError: If the prefix or resolved object geometry is invalid.
     """
-    chunk_size = context.layout_desc_registry.get_chunk_size(
+    registration = context.layout_desc_registry.require_registration(
         key.model_name, key.world_size
     )
+    chunk_size = registration.chunk_size
     if (
         key.worker_id is not None
         or key.world_size < 1
@@ -45,7 +46,7 @@ def earlier_checkpoint_keys(
         or key.end % chunk_size
     ):
         raise ValueError("History requires an aligned scheduler prefix key")
-    desc = context.layout_desc_registry.find_attn_desc(key.model_name, key.world_size)
+    desc = registration.attn_desc
     groups = [
         group for group, kind in enumerate(desc.group_kinds) if kind == "recurrent"
     ]
@@ -63,7 +64,9 @@ def earlier_checkpoint_keys(
     rows = [
         row
         for rank in range(key.world_size)
-        for row in context.resolve_obj_keys(replace(key, worker_id=rank), groups)
+        for row in context.resolve_obj_keys(
+            replace(key, worker_id=rank), groups, registration.token_hasher
+        )
     ]
     if len(rows) != key.world_size * len(groups) or any(
         len(row) != key.end // chunk_size for row in rows
