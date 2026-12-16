@@ -1611,7 +1611,7 @@ def test_overlap_stores_other_keys_without_waiting(adapter):
 
 
 def test_overlap_announces_other_keys_before_owner_finishes(adapter):
-    """A key stored in an earlier round is counted and announced at once."""
+    """A stored key is counted and announced before the owner finishes."""
     adpt, buf, _ = adapter
     shared, other = create_object_key(87), create_object_key(88)
     started = threading.Event()
@@ -1698,8 +1698,8 @@ def test_overlap_retries_failed_key_while_another_owner_runs(adapter):
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
 
 
-def test_overlap_retries_key_whose_owner_failed_during_a_round(adapter):
-    """A key that left the in-flight set during a round is retried at once."""
+def test_overlap_retries_key_whose_owner_failed_before_the_wait(adapter):
+    """A key whose owner failed before this task waited for it is retried."""
     adpt, buf, _ = adapter
     failed, slow, own = [create_object_key(i) for i in [91, 92, 93]]
     started = {key: threading.Event() for key in [failed, slow, own]}
