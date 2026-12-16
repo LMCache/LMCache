@@ -30,7 +30,8 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheStoreOperation,
     SGLangKVComponentGroup,
 )
-from lmcache.v1.client.heartbeat import HeartbeatThread
+from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
+from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
@@ -354,6 +355,10 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
+        leader_id = self._sync_leader_int(
+            self.instance_id if self.is_lookup_leader else 0
+        )
+        self._engine_id = f"sglang-{leader_id}"
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
@@ -660,6 +665,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                engine_id=self._engine_id,
             )
         except Exception:
             try:
@@ -713,12 +719,29 @@ class UnifiedLMCacheMPConnector:
                 instance_id=self.instance_id,
                 name="sglang-lmcache-heartbeat",
             )
+            heartbeat.register_probe_callback(self._probe_registration)
             heartbeat.register_recover_callback(
                 self._reregister_kv_cache_after_recovery
             )
             heartbeat.register_healthy_callback(self._mark_healthy)
             self._heartbeat = heartbeat
             heartbeat.start()
+
+    def _probe_registration(self) -> bool | None:
+        """Check the registration used by the active transfer context."""
+        with self._transfer_ctx_lock:
+            context = self._transfer_ctx
+        registration_type = (
+            "register_kv_cache_engine_driven_context"
+            if isinstance(context, EngineDrivenTransferContext)
+            else "register_kv_cache"
+        )
+        return probe_worker_registration(
+            self._req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _reregister_kv_cache_after_recovery(self) -> bool:
         """Re-register KV tensors and request a store progress reset."""
@@ -850,7 +873,7 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size
+                    key, self.kv_world_size, self._engine_id
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
