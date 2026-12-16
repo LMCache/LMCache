@@ -643,19 +643,18 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
         if not keys or self._closed:
             return
 
-        deleted_keys: list[ObjectKey] = []
+        deleted_keys: dict[ObjectKey, None] = {}
         with self._device_lock:
             for entry in self._devices:
                 deleted = entry.core.delete_many(keys, force=False)
                 for key, ok in zip(keys, deleted, strict=True):
                     if ok:
                         self._key_to_device.pop(key, None)
-                        if key not in deleted_keys:
-                            deleted_keys.append(key)
+                        deleted_keys[key] = None
 
         if deleted_keys:
             self._notify_keys_deleted(
-                deleted_keys,
+                list(deleted_keys),
                 [self._config.slot_bytes] * len(deleted_keys),
             )
 
