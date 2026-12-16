@@ -1839,3 +1839,45 @@ def test_stored_key_is_committed_before_the_rest_of_its_batch(adapter):
     assert complete[first].bytes_transferred() == 2 * PAGE_SIZE
     assert listener.stored == [[fast], [slow]]
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_failed_key_while_own_write_runs(adapter):
+    """A failed owner's key is retried while this task still writes others."""
+    adpt, buf, _ = adapter
+    failed, own = create_object_key(98), create_object_key(99)
+    started = {failed: threading.Event(), own: threading.Event()}
+    release = {failed: asyncio.Event(), own: asyncio.Event()}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_first_attempt(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first_attempt):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        assert started[failed].wait(timeout=5)
+        second = adpt.submit_store_task(
+            [failed, own], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        assert started[own].wait(timeout=5)
+        # The owner fails while the second task is still writing ``own``.
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[own].set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert retried_early, "A failed key must be retried while other writes run"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, own: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
