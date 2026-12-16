@@ -73,6 +73,9 @@ from lmcache.v1.distributed.l2_adapters.valkey.rdma_worker_pool import (
     ValkeyRdmaWorkerPool,
     normalize_rdma_interfaces,
 )
+from lmcache.v1.distributed.l2_adapters.valkey.sharded_rdma_worker_pool import (
+    ValkeyShardedRdmaPool,
+)
 from lmcache.v1.distributed.l2_adapters.valkey.worker_pool import ValkeyWorkerPool
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
@@ -615,8 +618,11 @@ class ValkeyL2Adapter(L2AdapterInterface):
         self._lock: threading.Lock = threading.Lock()
 
         # Shared glide client pool — owns clients, thread pool, copy-reduced
-        # primitives, capability probing, and reliable shutdown.
-        self._pool: ValkeyWorkerPool = self._create_pool(config)
+        # primitives, capability probing, and reliable shutdown.  May be a
+        # ValkeyShardedRdmaPool when multiple EFA interfaces are configured.
+        self._pool: Union[ValkeyWorkerPool, ValkeyShardedRdmaPool] = (
+            self._create_pool(config)
+        )
 
         self._closed: bool = False
         logger.info(
@@ -632,27 +638,50 @@ class ValkeyL2Adapter(L2AdapterInterface):
             config.key_prefix,
         )
 
-    def _create_pool(self, config: ValkeyL2AdapterConfig) -> ValkeyWorkerPool:
-        """Build the worker pool for the configured transport."""
+    def _create_pool(
+        self, config: ValkeyL2AdapterConfig
+    ) -> Union[ValkeyWorkerPool, ValkeyShardedRdmaPool]:
+        """Build the worker pool for the configured transport.
+
+        With ``transport="rdma"`` and more than one ``rdma_interface``, a
+        :class:`ValkeyShardedRdmaPool` is built: it partitions the L1 arena
+        across cards and auto-sizes shard width and workers-per-card to
+        maximize RDMA coverage and concurrency within each card's
+        ``max_mr_size`` budget.  A single interface (or none) uses the
+        existing single-pool path unchanged.
+        """
         if config.transport == "blob-tcp":
             return ValkeyBlobTcpWorkerPool(**self._pool_kwargs(config))
         if not config.uses_rdma:
             return ValkeyWorkerPool(**self._pool_kwargs(config))
         assert self._l1_memory_desc is not None  # checked in __init__
+
+        interfaces = config.rdma_interfaces
+        if len(interfaces) > 1:
+            # Multi-card: shard the arena across cards.
+            return ValkeyShardedRdmaPool(
+                l1_base=self._l1_memory_desc.ptr,
+                l1_size=self._l1_memory_desc.size,
+                rdma_provider=config.rdma_provider,
+                rdma_interfaces=interfaces,
+                num_workers_override=config.num_workers,
+                **self._pool_kwargs_base(config),
+            )
+
+        # Single card or provider's choice: register the whole arena.
         return ValkeyRdmaWorkerPool(
             l1_base=self._l1_memory_desc.ptr,
             l1_size=self._l1_memory_desc.size,
             rdma_provider=config.rdma_provider,
-            rdma_interface=config.rdma_interfaces or None,
+            rdma_interface=interfaces or None,
             **self._pool_kwargs(config),
         )
 
     @staticmethod
-    def _pool_kwargs(config: ValkeyL2AdapterConfig) -> dict[str, Any]:
-        """The ``ValkeyWorkerPool`` constructor arguments ``config`` names."""
+    def _pool_kwargs_base(config: ValkeyL2AdapterConfig) -> dict[str, Any]:
+        """Pool kwargs shared by every pool type (no ``num_workers``)."""
         return {
             "addresses": config.startup_nodes,
-            "num_workers": config.num_workers,
             "username": config.username,
             "password": config.password,
             "request_timeout": config.request_timeout,
@@ -661,6 +690,14 @@ class ValkeyL2Adapter(L2AdapterInterface):
             "cluster_mode": config.cluster_mode,
             "database_id": config.database_id,
             "ttl_seconds": config.ttl_seconds,
+        }
+
+    @staticmethod
+    def _pool_kwargs(config: ValkeyL2AdapterConfig) -> dict[str, Any]:
+        """``_pool_kwargs_base`` plus ``num_workers`` — for single-pool paths."""
+        return {
+            **ValkeyL2Adapter._pool_kwargs_base(config),
+            "num_workers": config.num_workers,
         }
 
     # ---------------------------------------------------------------
@@ -1214,6 +1251,11 @@ class ValkeyL2Adapter(L2AdapterInterface):
             status["rdma_provider"] = self._config.rdma_provider
             status["rdma_interfaces"] = list(self._config.rdma_interfaces)
             status["l1_arena_bytes"] = self._l1_memory_desc.size
+            if isinstance(self._pool, ValkeyShardedRdmaPool):
+                status["rdma_shards"] = self._pool.num_cards
+                status["rdma_shard_size_bytes"] = self._pool.shard_size
+                status["rdma_coverage_bytes"] = self._pool.rdma_coverage
+                status["rdma_fallback_bytes"] = self._pool.fallback_bytes
         # In cluster mode also expose the server's real per-node memory
         # (``current_size_bytes`` above is LMCache's aggregate logical
         # count and cannot reveal a hot shard). Best-effort: an empty
