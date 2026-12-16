@@ -249,10 +249,12 @@ class BlendModule(
             entry = cache_contexts.get(iid)
             return (entry.model_name, entry.world_size) if entry is not None else None
 
+        with self._cb_jobs_lock:
+            active_cb_lookups = len(self._cb_jobs)
         return {
             "registered_cb_rope_instances": list(self._cb_rope_state.keys()),
             "cb_rope_meta": {str(iid): _meta(iid) for iid in self._cb_rope_state},
-            "active_cb_lookups": len(self._cb_jobs),
+            "active_cb_lookups": active_cb_lookups,
         }
 
     @request_handler(HandlerType.BLOCKING)
@@ -298,20 +300,37 @@ class BlendModule(
         return [P[i] for i in perm] if perm else []
 
     def _release_unretrieved_locks(self, session: Session) -> None:
-        """Release read locks the request's retrieve never consumed.
+        """Abandon any in-flight blend lookup and release unretrieved read locks.
 
-        Without this, a request that never sends CB_RETRIEVE_PRE_COMPUTED
-        would pin its sparse-prefetched chunks in L1 forever. Session
-        destruction is the safe release point: no retrieve can arrive after.
+        Without this, a request that ends before ``cb_unified_lookup`` finishes
+        would leak its ``_cb_jobs`` entry, prefetch handles, coordinator match
+        entry, and L1 read locks; one that finishes lookup but never sends
+        ``CB_RETRIEVE_PRE_COMPUTED`` would pin its sparse chunks in L1 until TTL.
+        Session destruction is the safe release point: no poll or retrieve can
+        legitimately rely on this session after it is removed.
         """
+        try:
+            self._abandon_cb_job(session.request_id)
+        except Exception:
+            logger.exception(
+                "Failed to abandon in-flight CB lookup for ended request %s",
+                session.request_id,
+            )
         stash = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
         if not stash:
             return
         keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        assert session.lookup_layout is not None
-        desc = session.lookup_layout.shard_replication_desc
-        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"), desc)
+        desc = stash.get("shard_replication_desc")
+        if desc is None and session.lookup_layout is not None:
+            desc = session.lookup_layout.shard_replication_desc
+        finish_lookup_read(
+            self._ctx,
+            stash["key"],
+            keys,
+            stash.get("l1_owners"),
+            desc,
+        )
         logger.info(
             "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),
@@ -322,6 +341,17 @@ class BlendModule(
         listeners = self._ctx.session_manager.destroy_listeners
         if self._release_unretrieved_locks in listeners:
             listeners.remove(self._release_unretrieved_locks)
+        with self._cb_jobs_lock:
+            remaining = list(self._cb_jobs.items())
+            self._cb_jobs.clear()
+        for rid, job in remaining:
+            try:
+                with job.lock:
+                    self._release_job_resources(rid, job)
+            except Exception:
+                logger.exception(
+                    "Failed to clean up in-flight CB lookup %s during close", rid
+                )
         self._fingerprint_stop.set()
         if self._coordinator is not None:
             # Joins the client's daemon thread and closes its httpx.Client.

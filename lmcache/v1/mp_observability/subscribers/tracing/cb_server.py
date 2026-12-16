@@ -369,17 +369,29 @@ class BlendTracingSubscriber(EventSubscriber):
     # ------------------------------------------------------------------
 
     def _close_request_span(self, session_id: str, end_ts: float) -> None:
-        """End the ``"cb.request"`` root span and clean up per-session state.
+        """End the ``"cb.request"`` root span, any open child spans, and
+        per-session tracking state.
 
         Args:
             session_id: The request session identifier.
             end_ts: Wall-clock timestamp to stamp as the span end time.
         """
+        end_ns = int(end_ts * 1e9)
+        for start_type, span_name in self._SPAN_DEFS.items():
+            pending_entry = self._pending.pop(f"{session_id}:{start_type.value}", None)
+            if pending_entry is not None:
+                span, _ = pending_entry
+                try:
+                    span.end(end_time=end_ns)
+                except Exception:
+                    pass
+            self._registry.pop(session_id, span_name)
+
         entry = self._registry.pop(session_id, "cb.request")
         if entry is not None:
             root_span, _ = entry
             try:
-                root_span.end(end_time=int(end_ts * 1e9))
+                root_span.end(end_time=end_ns)
             except Exception:
                 pass
         self._pending_gpu_ops.pop(session_id, None)
