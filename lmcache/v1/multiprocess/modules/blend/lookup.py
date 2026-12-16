@@ -15,10 +15,10 @@ if TYPE_CHECKING:
     from lmcache.v1.multiprocess.modules.blend.matcher import (
         BlendTokenRangeMatcher,
     )
+    from lmcache.v1.multiprocess.session import Session
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import (
     CBMatchResult,
     CBUnifiedLookupResult,
@@ -29,7 +29,6 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
-    MemoryLayoutDesc,
     ObjectKey,
     PrefetchPriority,
     PrefetchTaskSpec,
@@ -41,7 +40,10 @@ from lmcache.v1.distributed.storage_manager import PrefetchHandle
 from lmcache.v1.mp_coordinator.api import BlendNamespace
 from lmcache.v1.mp_coordinator.blend_client import PENDING
 from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.engine_context import finish_lookup_read
+from lmcache.v1.multiprocess.engine_context import (
+    LayoutDescEntry,
+    finish_lookup_read,
+)
 from lmcache.v1.multiprocess.modules.blend.matcher import (
     _unique_token_coverage,
     covered_chunks,
@@ -53,6 +55,9 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 
 logger = init_logger(__name__)
+
+
+_BlendLayouts = tuple[_BlendReadGroups, LayoutDescEntry]
 
 
 #: ``_submit_prefix_leg`` result: ``(handle, prefix_gids, row_windows,
@@ -96,6 +101,7 @@ class _CBUnifiedJob:
     # Either leg found no CB KV-cache layout for (model, world_size), so the
     # request cannot blend at all. Reported on CB_LOOKUP_END.
     no_gpu_context: bool = False
+    resolved: _BlendLayouts | None = None  # shared across both legs and all polls
 
 
 class LookupMixin:
@@ -119,6 +125,7 @@ class LookupMixin:
         _STALE_STRIKE_THRESHOLD: int
 
         def _drain_fingerprints_sync(self) -> None: ...
+        def _release_unretrieved_locks(self, session: "Session") -> None: ...
 
     def _match_fingerprints(self, key: IPCCacheServerKey) -> list[CBMatchResult]:
         """Drain pending registrations, then return raw fingerprint matches
@@ -155,33 +162,32 @@ class LookupMixin:
         return kept
 
     def _resolve_cb_read_layouts(
-        self, model_name: str, world_size: int
-    ) -> "tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], AttnWindowDesc] | None":
+        self, key: IPCCacheServerKey, engine_id: str | None = None
+    ) -> _BlendLayouts | None:
         """Resolve blend's read set and layouts for ``(model_name, world_size)``.
 
-        Returns ``(read_groups, group_layout_descs, attn_desc)`` — the FULL
-        registration descriptor; each leg narrows it to its own gids — or
+        Returns ``(read_groups, registration)`` for both lookup legs, or
         ``None`` when no registered CB context matches.
 
         Raises:
             RuntimeError: If the layout has no resolvable blend read set.
         """
         registry = self._ctx.layout_desc_registry
-        layouts = registry.find_group_layout_descs(model_name, world_size)
-        if not layouts:
+        registration = registry.get_registration(
+            key.model_name, key.world_size, engine_id
+        )
+        if registration is None or not registration.group_layout_descs:
             return None
-        attn_desc = registry.find_attn_desc(model_name, world_size)
+        attn_desc = registration.attn_desc
         read = _classify_cb_read_groups(
             attn_desc.num_object_groups, attn_desc.group_kinds
         )
-        return read, layouts, attn_desc
+        return read, registration
 
     def _sparse_prefetch_submit(
         self,
         key: IPCCacheServerKey,
-        resolved: (
-            "tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], AttnWindowDesc]"
-        ),
+        resolved: _BlendLayouts,
         matches: list[CBMatchResult],
         priority: PrefetchPriority,
         held_bytes: int = 0,
@@ -201,7 +207,9 @@ class LookupMixin:
             in the submitted key rows (maps the per-row found bitmaps back
             to every chunk).
         """
-        read, layouts, attn_desc = resolved
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         # Dedup hashes before submit: sparse keeps one read lock per loaded
         # key, so a duplicate would leak.
         uniq_hashes: list[bytes] = []
@@ -216,10 +224,8 @@ class LookupMixin:
             uniq_hashes,
             list(read.blend_gids),
             layouts,
-            attn_desc,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
-            ),
+            registration.attn_desc,
+            registration.shard_replication_desc,
         )
         # "full" fetching rejects windowed rows.
         key_groups = [
@@ -244,12 +250,12 @@ class LookupMixin:
     @staticmethod
     def _prefix_held_bytes(
         job: "_CBUnifiedJob",
-        resolved: (
-            "tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], AttnWindowDesc]"
-        ),
+        resolved: _BlendLayouts,
     ) -> int:
         """L1 bytes the prefix leg holds read-locked for this lookup."""
-        read, layouts, _attn_desc = resolved
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         counts = job.prefix_hit_counts
         if not counts or not read.prefix_gids:
             return 0
@@ -273,6 +279,7 @@ class LookupMixin:
         hash_to_col: dict[bytes, int],
         avail_rows: list[Bitmap] | None = None,
         l1_owners: dict[ObjectKey, int] | None = None,
+        registration: LayoutDescEntry | None = None,
     ) -> list[CBMatchResult]:
         """Classify each prefetched chunk: found (every key loaded),
         skipped (exists per ``avail_rows`` but not fully staged: no strike,
@@ -307,7 +314,9 @@ class LookupMixin:
             else:
                 stale_hashes.append(r.hash)
         if partial_release_keys:
-            finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners)
+            assert registration is not None
+            shards = registration.shard_replication_desc
+            finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners, shards)
         # Dropped chunks silently shrink coverage — log for diagnosis.
         if stale_hashes or partial_seen:
             logger.warning(
@@ -355,16 +364,9 @@ class LookupMixin:
                 if r.hash in per_hash_obj_keys
             }
             session = self._ctx.session_manager.get_or_create(key.request_id)
-            # A repeat lookup replaces the stash; release the superseded
-            # reservation first or its locks leak.
-            prev = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
-            if prev:
-                finish_lookup_read(
-                    self._ctx,
-                    key,
-                    [k for ks in prev["per_hash"].values() for k in ks],
-                    prev.get("l1_owners"),
-                )
+            # A long prefetch can outlive its session. Keep the original layout.
+            if session.lookup_layout is None:
+                session.begin_lookup(key, registration)
             session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
                 "key": key,
                 "per_hash": cache_entry,
@@ -377,7 +379,7 @@ class LookupMixin:
     def _submit_prefix_leg(
         self,
         key: IPCCacheServerKey,
-        tp_size: int,
+        resolved: _BlendLayouts | None,
     ) -> _PrefixLegSubmit:
         """Submit the CB prefix prefetch (non-blocking).
 
@@ -386,7 +388,7 @@ class LookupMixin:
 
         Args:
             key: Request key (token IDs, request_id, model, world_size).
-            tp_size: Tensor-parallel size for MLA multi-reader locking.
+            resolved: Registration snapshot shared by both lookup legs.
 
         Returns:
             ``(handle, prefix_gids, row_windows, n_chunks, no_gpu_context)``.
@@ -401,7 +403,6 @@ class LookupMixin:
             Event(event_type=EventType.CB_PREFIX_LOOKUP_START, session_id=rid)
         )
 
-        resolved = self._resolve_cb_read_layouts(model_name, world_size)
         if resolved is None:
             logger.error(
                 "No CB GPU context for model %s ws %d during prefix lookup!",
@@ -409,13 +410,20 @@ class LookupMixin:
                 world_size,
             )
             return None, (), (), 0, True
-        read, layouts, attn_desc = resolved
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         # Group 0 may be recurrent, so use the first attention group.
         layout_desc = layouts[read.attn_gids[0]]
 
         chunk_hashes = self._ctx.default_token_hasher.compute_packed_chunk_hashes(
             key.token_bytes
         )
+        session = self._ctx.session_manager.get_or_create(rid)
+        # Release the previous sparse reservation before replacing its layout.
+        self._release_unretrieved_locks(session)
+        session.update_from_key(key)
+        session.begin_lookup(key, registration)
         if not chunk_hashes:
             return None, (), (), 0, False
 
@@ -446,17 +454,12 @@ class LookupMixin:
                 chunk_hashes,
                 list(read.prefix_gids),
                 layouts,
-                attn_desc,
-                self._ctx.layout_desc_registry.find_shard_replication_desc(
-                    key.model_name, key.world_size
-                ),
+                registration.attn_desc,
+                registration.shard_replication_desc,
             ),
             fetching_policy="prefix",
         )
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
-        session = self._ctx.session_manager.get_or_create(rid)
-        session.update_from_key(key)
-        session.begin_lookup(key)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
             external_request_id=rid,
@@ -520,14 +523,15 @@ class LookupMixin:
 
     @request_handler(HandlerType.BLOCKING)
     def cb_unified_lookup(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> CBUnifiedLookupResult | None:
         """Non-blocking single-RPC blend lookup (submit-once, poll-on-recall).
 
         First call submits the prefix lookup + fingerprint match; later calls
         poll, returning ``None`` until both legs are L1-resident (so a worker
         thread never blocks on the L2->L1 loads). The prefix job's L1 read
-        locks persist for the retrieve.
+        locks persist for the retrieve. Pass engine_id on the first call
+        to select among engines with different layouts.
 
         Returns:
             ``None`` while either leg is still loading (the caller re-issues
@@ -554,11 +558,11 @@ class LookupMixin:
             )
             # Segmented prefix is forced OFF when any prefix row is windowed:
             # only its in-window suffix is loaded, so a gap must truncate.
-            resolved_pre = self._resolve_cb_read_layouts(key.model_name, key.world_size)
+            resolved_pre = self._resolve_cb_read_layouts(key, engine_id)
             use_segmented = self._segmented_prefix and not (
                 resolved_pre is not None
                 and any(
-                    resolved_pre[2].num_chunks_in_sw[gid]
+                    resolved_pre[1].attn_desc.num_chunks_in_sw[gid]
                     != FULL_ATTENTION_WINDOW_CHUNKS
                     for gid in resolved_pre[0].prefix_gids
                 )
@@ -569,7 +573,7 @@ class LookupMixin:
                 prefix_windows,
                 prefix_n_chunks,
                 prefix_no_ctx,
-            ) = self._submit_prefix_leg(key, tp_size)
+            ) = self._submit_prefix_leg(key, resolved_pre)
             # With a coordinator the fleet directory is the only match source;
             # skip the local matcher.
             matches: list[CBMatchResult]
@@ -598,6 +602,7 @@ class LookupMixin:
                 prefix_windows=prefix_windows,
                 prefix_num_chunks=prefix_n_chunks,
                 no_gpu_context=prefix_no_ctx,
+                resolved=resolved_pre,
             )
             job.segmented = use_segmented
             job.coord_submitted = self._submit_coordinator_match(key)
@@ -657,7 +662,7 @@ class LookupMixin:
                 candidates, prefix_tokens
             )
             if job.non_prefix:
-                resolved = self._resolve_cb_read_layouts(key.model_name, key.world_size)
+                resolved = job.resolved
                 if resolved is not None:
                     (
                         job.handle,
@@ -719,6 +724,7 @@ class LookupMixin:
 
         # --- BOTH legs ready: classify the complement + finalize. ---
         if job.handle is not None:
+            assert job.resolved is not None
             fetched = self._sparse_classify(
                 key,
                 job.non_prefix or [],
@@ -727,6 +733,7 @@ class LookupMixin:
                 job.hash_to_col or {},
                 job.avail_rows,
                 l1_owners=job.l1_owners,
+                registration=job.resolved[1],
             )
             # Resolve again over what actually landed (a safety net: the
             # set was already resolved before the prefetch).

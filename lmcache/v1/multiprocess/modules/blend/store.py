@@ -108,7 +108,7 @@ class StoreMixin:
                         attn_desc.num_object_groups, attn_desc.group_kinds
                     ).blend_gids,
                     self._ctx.layout_desc_registry.find_shard_replication_desc(
-                        key.model_name, key.world_size
+                        key.model_name, key.world_size, entry.engine_id
                     ),
                 )
         except Exception:
