@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import argparse
 import asyncio
 import contextlib
+import copy
 import dataclasses
 
 # Third Party
@@ -20,6 +21,9 @@ from lmcache.v1.distributed.config import (
     add_storage_manager_args,
     l1_exposes_single_memory_region,
     parse_args_to_config,
+)
+from lmcache.v1.distributed.transfer_channel.factory import (
+    validate_transfer_channel_l1_config,
 )
 from lmcache.v1.mp_coordinator.cache_events import (
     maybe_create_cache_event_subscriber,
@@ -300,9 +304,9 @@ def run_http_server(
             ``None`` leaves authentication disabled.
 
     Raises:
-        ValueError: P2P requires a coordinator URL and a single registerable
-            L1 region. HIXL P2P disallows lazy allocation, named SHM and
-            hugepages. P2P writes require P2P. Coordinator event reporting
+        ValueError: P2P requires a coordinator URL and a single L1 region
+            compatible with the selected transfer channel. P2P writes
+            require P2P. Coordinator event reporting
             and ``--trace-level events`` require observability because the
             cache-event stream uses the event bus.
     """
@@ -319,21 +323,18 @@ def run_http_server(
                 "can register; it is incompatible with GDS L1 (--gds-l1-path) "
                 "and Device-DAX L1 (--l1-devdax-path)."
             )
-        if mp_config.p2p_config.transfer_engine == "hixl":
-            memory = storage_manager_config.l1_manager_config.memory_config
-            shm_name = memory.shm_name
-            # Engine-driven transfer applies the MP override before allocating L1.
-            if (
-                mp_config.supported_transfer_mode != "lmcache_driven"
-                and mp_config.shm_name is not None
-            ):
-                shm_name = mp_config.shm_name
-            if memory.use_lazy or shm_name or memory.use_hugepages:
-                raise ValueError(
-                    "HIXL P2P requires a fixed ACL Host L1 buffer without lazy "
-                    "allocation, named SHM or hugepages. Use --no-l1-use-lazy "
-                    '--shm-name "" and --no-l1-use-hugepages.'
-                )
+        memory = storage_manager_config.l1_manager_config.memory_config
+        # Preview the engine-driven SHM override without changing the stored config.
+        if (
+            mp_config.supported_transfer_mode != "lmcache_driven"
+            and mp_config.shm_name is not None
+            and mp_config.shm_name != memory.shm_name
+        ):
+            memory = copy.copy(memory)
+            memory.shm_name = mp_config.shm_name
+        validate_transfer_channel_l1_config(
+            mp_config.p2p_config.transfer_engine, memory
+        )
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:
             raise ValueError(

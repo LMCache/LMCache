@@ -2,19 +2,19 @@
 """
 Unit tests for the transfer channel factory registry.
 
-Tests are written against the documented contracts of
-``register_transfer_channel_factory`` and ``create_transfer_channel_context``
-in ``lmcache/v1/distributed/transfer_channel/factory.py`` and use only the
+Tests cover registration, L1 validation and context creation through the
 public interface.
 """
 
 # Standard
+from unittest.mock import Mock
 import itertools
 
 # Third Party
 import pytest
 
 # First Party
+from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.transfer_channel import (
     TransferChannelContext,
@@ -22,6 +22,7 @@ from lmcache.v1.distributed.transfer_channel import (
 from lmcache.v1.distributed.transfer_channel.factory import (
     create_transfer_channel_context,
     register_transfer_channel_factory,
+    validate_transfer_channel_l1_config,
 )
 
 # Unique-name generator so each test registers a fresh type name (the registry
@@ -91,6 +92,26 @@ def test_register_duplicate_type_raises_value_error():
     register_transfer_channel_factory(name, lambda **kw: _FakeContext(**kw))
     with pytest.raises(ValueError):
         register_transfer_channel_factory(name, lambda **kw: _FakeContext(**kw))
+
+
+# =========================================================
+# validate_transfer_channel_l1_config
+# =========================================================
+def test_validate_l1_config_calls_only_the_selected_validator():
+    name = _unique_type_name()
+    other = _unique_type_name()
+    factory = Mock()
+    validate = Mock()
+    register_transfer_channel_factory(name, factory, validate_l1_config=validate)
+    register_transfer_channel_factory(other, factory)
+
+    memory = L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False, shm_name="")
+    validate_transfer_channel_l1_config(other, memory)
+    validate.assert_not_called()
+
+    validate_transfer_channel_l1_config(name, memory)
+    validate.assert_called_once_with(memory)
+    factory.assert_not_called()
 
 
 # =========================================================

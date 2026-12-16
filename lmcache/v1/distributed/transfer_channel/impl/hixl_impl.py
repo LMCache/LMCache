@@ -47,6 +47,9 @@ if TYPE_CHECKING:
         TransferStatus,
     )
 
+    # First Party
+    from lmcache.v1.distributed.config import L1MemoryManagerConfig
+
 logger = init_logger(__name__)
 
 _ENV_PREFIX = "LMCACHE_HIXL_"
@@ -1021,6 +1024,16 @@ class HixlTransferChannelContext(TransferChannelContext):
 ############################################################
 # Factory registration
 ############################################################
+def _validate_hixl_l1_config(memory: L1MemoryManagerConfig) -> None:
+    """Reject L1 settings that bypass fixed ACL Host allocation."""
+    if memory.use_lazy or memory.shm_name or memory.use_hugepages:
+        raise ValueError(
+            "HIXL P2P requires a fixed ACL Host L1 buffer without lazy "
+            "allocation, named SHM or hugepages. Use --no-l1-use-lazy "
+            '--shm-name "" and --no-l1-use-hugepages.'
+        )
+
+
 def create_hixl_transfer_channel_context(
     l1_memory_desc: L1MemoryDesc,
     listen_url: str,
@@ -1050,4 +1063,8 @@ def create_hixl_transfer_channel_context(
     )
 
 
-register_transfer_channel_factory("hixl", create_hixl_transfer_channel_context)
+register_transfer_channel_factory(
+    "hixl",
+    create_hixl_transfer_channel_context,
+    validate_l1_config=_validate_hixl_l1_config,
+)
