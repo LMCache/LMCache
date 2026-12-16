@@ -39,9 +39,11 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
 from lmcache.v1.mp_coordinator.persistence.store import LocalArtifactStore
 from lmcache.v1.mp_coordinator.utils.encoding import EncodedKey, encode_key
+from lmcache.v1.mp_coordinator.utils.handoff_lock import HandoffLock
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.key_directory import (
     CAPTURE_PART_SIZE,
+    FENCE_PART_SIZE,
     KeyDirectory,
 )
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
@@ -50,8 +52,14 @@ from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 class _Coordinator:
     """The consumers a coordinator wires up, plus its capture."""
 
-    def __init__(self, capture_part_size: int = CAPTURE_PART_SIZE) -> None:
-        self.directory = KeyDirectory(capture_part_size=capture_part_size)
+    def __init__(
+        self,
+        capture_part_size: int = CAPTURE_PART_SIZE,
+        fence_part_size: int = FENCE_PART_SIZE,
+    ) -> None:
+        self.directory = KeyDirectory(
+            capture_part_size=capture_part_size, fence_part_size=fence_part_size
+        )
         self.usage = CacheUsageManager()
         self.controller = FleetEvictionController(
             usage_manager=self.usage, registry=InstanceRegistry()
@@ -302,6 +310,56 @@ class TestSurvivableFailures:
         assert path.read_bytes() == stored_before
         live.gate.ingest(_store(seq=3, keys=[_key(4)]))
         assert save_checkpoint(store, live.quiesce, live.components).result == "ok"
+
+    def test_a_checkpoint_never_holds_a_half_fenced_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A fence removes an instance's L1 placements a part at a time.
+        A checkpoint that arrives between two parts waits for the fence;
+        if it gives up, the stored checkpoint stays. The next one holds
+        the directory after the fence, and restores to exactly that."""
+        path = tmp_path / "checkpoint"
+        store = LocalArtifactStore(path)
+        keys = [_key(chunk_id) for chunk_id in range(1, 6)]
+        live = _Coordinator(fence_part_size=1)
+        live.gate.ingest(_store(seq=1, keys=keys[:2]))
+        live.gate.ingest(_store(seq=2, keys=keys, tier=Tier.L1))
+        save_checkpoint(store, live.quiesce, live.components)
+        stored_before = path.read_bytes()
+        between_two_parts = threading.Event()
+        go_on = threading.Event()
+        yield_to_waiters = HandoffLock.yield_to_waiters
+
+        def stop_between_parts(lock: HandoffLock) -> None:
+            between_two_parts.set()
+            assert go_on.wait(timeout=10), "the test never let the fence go on"
+            yield_to_waiters(lock)
+
+        monkeypatch.setattr(HandoffLock, "yield_to_waiters", stop_between_parts)
+        fencing = threading.Thread(
+            target=live.gate.drop_instance, args=("node-a",), daemon=True
+        )
+        fencing.start()
+        assert between_two_parts.wait(timeout=5)
+        assert live.directory.stats().l1_count > 0, "placements are still to remove"
+
+        during_the_fence = save_checkpoint(
+            store, live.quiesce, live.components, timeout=0.2
+        )
+
+        assert during_the_fence.result == "quiesce_timeout"
+        assert path.read_bytes() == stored_before
+        go_on.set()
+        fencing.join(timeout=5)
+        assert not fencing.is_alive()
+        assert save_checkpoint(store, live.quiesce, live.components).result == "ok"
+        restarted = _Coordinator()
+        load_checkpoint(store, restarted.components)
+        assert restarted.directory.list_keys(tier=Tier.L1) == (0, {})
+        assert restarted.directory.list_keys() == live.directory.list_keys()
+        assert restarted.directory.stats().num_placements == 2
+        assert restarted.usage.get_total_bytes(Tier.L1) == 0
+        assert _capture(restarted) == _capture(live)
 
 
 class TestReports:

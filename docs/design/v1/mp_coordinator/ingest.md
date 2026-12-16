@@ -71,6 +71,77 @@ re-registration (`readmit_instance`) starts a fresh cursor at any
 incarnation. L2 batches are still admitted, since L2 bytes outlive the
 process.
 
+### A fence takes seconds
+
+For an instance with 100,000 L1 placements the consumers need seconds to
+remove them. Three rules keep that from stopping the coordinator.
+
+**The gate's lock is released during a fence.** `stats()` (a metrics
+scrape) and `readmit_instance` (a registration) take that lock on the
+event loop, and so does `POST /events`. The gate lists the instance in
+`_fencing`, releases the lock, runs `fence_instance` on every consumer,
+and takes the lock again:
+
+| While instance A is fenced | Result |
+| --- | --- |
+| a batch of another instance | admitted and broadcast as usual |
+| a batch of A, at any incarnation and tier | waits until the fence has ended on every consumer |
+| a second fence of A | waits for the first |
+| a fence of another instance | runs at the same time |
+| `stats()`, `readmit_instance` | answer at once |
+| a checkpoint (`quiesced()`) | waits for the fence, which holds `applying()` for all of it |
+
+So the ordering the consumers rely on is per instance: a consumer never
+gets a batch of an instance while it fences that instance, and a fence
+never removes what a later batch of the instance stored. An instance
+that restarts and stores new L1 keys while its old placements are still
+being removed is held at the gate until the removal is complete. What is
+new for a consumer: `fence_instance(A)` and `consume` of a batch of
+*another* instance can now run on two threads at the same time.
+
+**A fence never runs on the event loop when a thread can run it.**
+
+| Fence caused by | Runs on |
+| --- | --- |
+| heartbeat timeout (health loop) | a worker thread, through `InstanceDepartures.drop` |
+| `DELETE /instances/{id}` | a worker thread, through `InstanceDepartures.drop` |
+| first batch of a new incarnation, Kafka source | the Kafka poll thread, inside `ingest` |
+| first batch of a new incarnation, HTTP source | the event loop, inside `POST /events` (see below) |
+
+The fence of a new incarnation stays inside `ingest`: the batch that
+causes it is broadcast right after it, on the same thread, which is what
+orders the two.
+
+**Departures keep their order off the event loop.**
+`InstanceDepartures` (`instance_departures.py`) wraps
+`drop_instance` for the health loop and `DELETE /instances`:
+
+- `drop(id)` runs `EventGate.drop_instance` on a worker thread, then
+  forgets the instance's capacity declaration. The wait for a
+  checkpoint's quiesce (`applying()`) is on that thread too. Drops run
+  one at a time, in the order they were asked for.
+- `POST /instances` awaits `wait_until_departed(id)` first. A slow
+  instance is dropped by the health loop and registers again at once. If
+  that registration ran before the drop reached the gate, the drop would
+  then mark the instance as departed, and its L1 batches would be
+  refused as stale until its next restart.
+- The health loop can drop several instances in one pass. It calls
+  `start_drop(id)` for each of them before it awaits the first, so an
+  instance that registers again during the fence of another one waits
+  for its own drop.
+- A drop is not tied to its caller. Shutdown cancels the health loop;
+  the lifespan then awaits `wait_until_idle()` before the last
+  checkpoint, which could not be taken during a fence.
+
+**Not covered: `POST /events`.** The HTTP source still calls
+`EventGate.ingest_batches` on the event loop. So with the HTTP source
+the event loop still waits (a) for the whole copy of a checkpoint, in
+`applying()`, (b) for the fence that the first batch of a new incarnation
+causes, and (c) for a fence in progress of the instance whose batch it
+carries. Moving that ingest to a worker thread is listed in
+[observability.md](observability.md) (P1). The Kafka source has its own
+thread and none of the three.
+
 ## Sources
 
 `ingest` is the only door, and every source must carry a stream:
@@ -160,7 +231,12 @@ Consumers implement two hooks:
   the instance reported (its per-instance reverse index makes this
   proportional to that instance's keys, not a full scan);
   `FleetEvictionController` no-ops, because the L2 bytes it accounts
-  outlive the process and leave only via `DELETE`.
+  outlive the process and leave only via `DELETE`. It may take seconds
+  and may run while batches of *other* instances are consumed on another
+  thread; no batch of the same instance is consumed until it returns
+  (see [A fence takes seconds](#a-fence-takes-seconds)). A consumer
+  whose removal is long releases its lock between parts, as
+  `KeyDirectory` does.
 
 A consumer that raises is logged with the batch's instance, incarnation
 and `seq`; the consumers after it still run. Only the one that raised misses the batch, and it is not retried:

@@ -72,7 +72,8 @@ MP server (store/lookup)
         │
         ▼
   the health loop reaps a timed-out instance
-    └─ EventGate.drop_instance → broadcaster.fence_instance
+    └─ InstanceDepartures.drop (worker thread)
+       └─ EventGate.drop_instance → broadcaster.fence_instance
          ├─ KeyDirectory:      its L1 placements
          └─ CacheUsageManager: its L1 bytes
 

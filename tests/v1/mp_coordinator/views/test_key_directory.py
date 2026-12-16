@@ -26,6 +26,7 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
     CaptureConflictError,
 )
 from lmcache.v1.mp_coordinator.utils.encoding import EncodedKey, encode_key
+from lmcache.v1.mp_coordinator.utils.handoff_lock import HandoffLock
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 
 
@@ -915,6 +916,194 @@ def test_capture_in_parts_restores_every_key_placement_and_token():
     restored.fence_instance("node-a")
     live.fence_instance("node-a")
     assert restored.list_keys() == live.list_keys(), "the L1 reverse index came back"
+
+
+# -- Fence in parts --------------------------------------------------------------
+#
+# ``fence_instance`` removes the placements a part at a time and, between
+# two parts, lets the threads that wait for the directory lock go first.
+# These tests reach "between two parts" by wrapping that step: it runs once
+# after each part, always outside the lock.
+
+
+def _fill_for_a_fence(directory: KeyDirectory) -> list[ObjectKey]:
+    """Store six keys: ``node-a`` holds each in L1, alone on two of them,
+    beside ``node-b`` in L1 on two, and beside its own L2 copy on two."""
+    keys = [_key(i) for i in range(1, 7)]
+    directory.consume(_batch(seq=1, keys=keys, token_ids=[5, 6, 7], token_offset=4))
+    directory.consume(_batch(instance_id="node-b", seq=1, keys=keys[2:4]))
+    directory.consume(_batch(seq=2, keys=keys[4:], tier=Tier.L2, backend="fs"))
+    return keys
+
+
+def _between_fence_parts(
+    monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]
+) -> None:
+    """Run ``action`` each time a fence has released the directory lock
+    after a part."""
+    yield_to_waiters = HandoffLock.yield_to_waiters
+
+    def run_then_yield(lock: HandoffLock) -> None:
+        action()
+        yield_to_waiters(lock)
+
+    monkeypatch.setattr(HandoffLock, "yield_to_waiters", run_then_yield)
+
+
+def _l1_placements_of(
+    directory: KeyDirectory, instance_id: str, keys: list[ObjectKey]
+) -> int:
+    """Count the L1 placements of ``instance_id`` that readers are given,
+    by ``lookup`` and by ``list_keys``."""
+    _, listed = directory.list_keys(tier=Tier.L1, instance_id=instance_id)
+    looked_up = [
+        placement
+        for placements in directory.lookup(keys)
+        for placement in placements
+        if placement.tier == Tier.L1 and placement.instance_id == instance_id
+    ]
+    return len(looked_up) + len(listed)
+
+
+def test_fence_rejects_a_part_size_below_one():
+    with pytest.raises(ValueError, match="fence_part_size"):
+        KeyDirectory(fence_part_size=0)
+
+
+def test_fence_hides_the_l1_placements_before_it_removes_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """From the first part on, no reader is given an L1 placement of the
+    fenced instance, also not one the fence has still to remove; a reader
+    waits for one part, not for the fence."""
+    directory = KeyDirectory(fence_part_size=1)
+    keys = _fill_for_a_fence(directory)
+    assert _l1_placements_of(directory, "node-a", keys) == 12
+    seen_between_parts: list[tuple[int, int]] = []
+
+    def read() -> None:
+        seen_between_parts.append(
+            (
+                _l1_placements_of(directory, "node-a", keys),
+                # Still to remove: node-b holds 2 of the L1 placements.
+                directory.stats().l1_count - 2,
+            )
+        )
+
+    _between_fence_parts(monkeypatch, lambda: _run_on_another_thread(read))
+
+    directory.fence_instance("node-a")
+
+    assert len(seen_between_parts) >= 3, "the fence took more than one part"
+    assert [visible for visible, _ in seen_between_parts] == [0] * len(
+        seen_between_parts
+    )
+    still_to_remove = [remaining for _, remaining in seen_between_parts]
+    assert min(still_to_remove) > 0, "each read came before the last removal"
+    assert still_to_remove == sorted(still_to_remove, reverse=True)
+    assert directory.stats().l1_count == 2
+    [beside_node_b] = directory.lookup([keys[2]])
+    assert [p.instance_id for p in beside_node_b] == ["node-b"]
+    [beside_l2] = directory.lookup([keys[4]])
+    assert [(p.instance_id, p.tier) for p in beside_l2] == [("node-a", Tier.L2)]
+
+
+def test_fence_in_parts_equals_fence_in_one_part():
+    in_parts = KeyDirectory(fence_part_size=1)
+    in_one_part = KeyDirectory(fence_part_size=1_000_000)
+    in_parts.enable_blend_lookup(chunk_size=3, probe_stride=1)
+    in_one_part.enable_blend_lookup(chunk_size=3, probe_stride=1)
+    keys = _fill_for_a_fence(in_parts)
+    _fill_for_a_fence(in_one_part)
+
+    in_parts.fence_instance("node-a")
+    in_one_part.fence_instance("node-a")
+
+    # Keys, placements, token bindings and the L1 reverse index.
+    assert in_parts.capture() == in_one_part.capture()
+    assert in_parts.lookup(keys) == in_one_part.lookup(keys)
+    assert in_parts.list_keys() == in_one_part.list_keys()
+    stats = in_parts.stats()
+    expected = in_one_part.stats()
+    assert (stats.num_keys, stats.num_placements) == (4, 4)
+    assert (stats.l1_count, stats.l1_size_bytes) == (2, 2048)
+    assert (stats.l2_count, stats.l2_size_bytes) == (2, 2048)
+    assert stats.l1_keys_by_instance == {"node-b": 2}
+    assert (
+        stats.num_keys,
+        stats.num_placements,
+        stats.l1_keys_by_instance,
+        stats.l1_count,
+        stats.l1_size_bytes,
+        stats.l2_count,
+        stats.l2_size_bytes,
+        stats.blend,
+    ) == (
+        expected.num_keys,
+        expected.num_placements,
+        expected.l1_keys_by_instance,
+        expected.l1_count,
+        expected.l1_size_bytes,
+        expected.l2_count,
+        expected.l2_size_bytes,
+        expected.blend,
+    )
+
+
+def test_fence_keeps_what_other_instances_store_between_parts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Batches of other instances are applied while a fence is in
+    progress, also on keys the fence has still to visit."""
+    directory = KeyDirectory(fence_part_size=1)
+    keys = _fill_for_a_fence(directory)
+    late_stores = [
+        _batch(instance_id="node-c", seq=seq, keys=[key])
+        for seq, key in enumerate(keys, start=1)
+    ]
+
+    def store_once() -> None:
+        if late_stores:
+            batch = late_stores.pop()
+            _run_on_another_thread(lambda: directory.consume(batch))
+
+    _between_fence_parts(monkeypatch, store_once)
+
+    directory.fence_instance("node-a")
+
+    assert len(late_stores) < 4, "stores happened during the fence"
+    for batch in late_stores:
+        directory.consume(batch)
+    assert _l1_placements_of(directory, "node-a", keys) == 0
+    assert _l1_placements_of(directory, "node-c", keys) == 12
+    assert directory.stats().l1_keys_by_instance == {"node-b": 2, "node-c": 6}
+
+
+def test_capture_fails_while_a_fence_is_in_progress(monkeypatch: pytest.MonkeyPatch):
+    """A half-fenced directory is never captured: restored, it would
+    bring back L1 placements that no later fence can find."""
+    directory = KeyDirectory(fence_part_size=1)
+    _fill_for_a_fence(directory)
+    captures: list[str] = []
+
+    def capture() -> None:
+        try:
+            directory.capture()
+        except CaptureConflictError:
+            captures.append("conflict")
+        else:
+            captures.append("captured")
+
+    _between_fence_parts(monkeypatch, lambda: _run_on_another_thread(capture))
+
+    directory.fence_instance("node-a")
+
+    assert captures, "a capture ran during the fence"
+    assert set(captures) == {"conflict"}
+    monkeypatch.undo()
+    restored = KeyDirectory()
+    restored.restore(directory.capture())
+    assert restored.list_keys() == directory.list_keys(), "the next capture works"
 
 
 # -- Shared locations ----------------------------------------------------------

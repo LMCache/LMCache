@@ -90,7 +90,14 @@ closes the window with a condition variable shared by two roles, and
   and `drop_instance` -- so the unit of atomicity is one batch (or one
   fence) applied *everywhere*, plus the cursor update that accompanies
   it. Arriving while a quiesce is pending parks the call before it starts,
-  so a quiesce never interrupts work half-done.
+  so a quiesce never interrupts work half-done. A fence of a large
+  instance is seconds of work done in parts, and it holds `applying()`
+  for all of them: a checkpoint that arrives during a fence waits for it
+  (or times out and keeps the stored checkpoint), and never copies a
+  directory with half of an instance's placements removed. A
+  `drop_instance` that arrives during a checkpoint parks for the whole
+  copy, which is why it runs on a worker thread
+  ([ingest.md](../ingest.md#a-fence-takes-seconds)).
 - **A capture** takes the same lock, reads every component, and
   releases. Nothing in this PR does so yet; the checkpoint module will,
   and it keeps the quiesce and the reads together so a caller cannot take
@@ -164,8 +171,10 @@ placements and token bindings enters through `EventGate.ingest` or
 `EventGate.drop_instance`, and both hold `applying()`. (`record_lookup`
 does not, and writes only lookup statistics, which are not captured.) The
 directory does not rely on that rule alone. It counts its own writes
-(`consume`, `fence_instance`, `restore`), and every hold of the lock in a
-capture compares the count with the one the capture started at:
+(`consume`, each part of `fence_instance`, `restore`), and every hold of
+the lock in a capture compares the count with the one the capture started
+at. A capture also refuses to start while a fence is in progress: it
+counts as a write that is not finished.
 
 | Writes during the capture | Result |
 |---|---|
