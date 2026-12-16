@@ -4,7 +4,10 @@
 # Standard
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 import asyncio
+import json
+import threading
 import time
 
 # Third Party
@@ -899,6 +902,135 @@ async def test_stop_drains_a_dispatch_the_last_sweep_sent():
         await asyncio.wait_for(serving, timeout=5.0)
 
     assert completed, "the in-flight dispatch never finished"
+
+
+# ============================================================================
+# the plan is computed off the event loop
+# ============================================================================
+
+
+class _HeldPlanController(FleetEvictionController):
+    """Computes the plan, then holds it until the test releases it.
+
+    Stands in for a plan that takes long to compute, so a test can act on
+    the event loop while the sweep is between "plan computed" and "plan
+    returned". Build it inside the running event loop.
+    """
+
+    def __init__(
+        self, usage: CacheUsageManager, registry: InstanceRegistry, **kwargs: Any
+    ) -> None:
+        super().__init__(usage_manager=usage, registry=registry, **kwargs)
+        self.plan_computed = asyncio.Event()
+        self.release = threading.Event()
+        self.computations = 0
+        self._test_loop = asyncio.get_running_loop()
+
+    def compute_eviction_plan(self) -> dict[str, list[ObjectKey]]:
+        plan = super().compute_eviction_plan()
+        self.computations += 1
+        self._test_loop.call_soon_threadsafe(self.plan_computed.set)
+        # Bounded, so a regression that computes the plan on the event loop
+        # fails the test instead of hanging it.
+        self.release.wait(timeout=2.0)
+        return plan
+
+
+def _held_plan_setup(
+    check_interval: float = 0.0,
+) -> tuple[_HeldPlanController, CacheUsageManager]:
+    """Build a ``_HeldPlanController`` that evicts every key of an
+    over-quota salt and has one MP server to dispatch to."""
+    usage = CacheUsageManager()
+    ctrl = _HeldPlanController(
+        usage,
+        _make_registry(_instance("mp-1")),
+        eviction_ratio=1.0,
+        check_interval=check_interval,
+    )
+    ctrl.quota.set_default_limit_bytes(0)
+    return ctrl, usage
+
+
+@pytest.mark.asyncio
+async def test_the_event_loop_keeps_running_while_the_plan_is_computed():
+    """A sweep must not stop the event loop: lookups, heartbeats and the
+    liveness probe are answered there. The test coroutine gets control while
+    the plan computation is still held, which it cannot if the computation
+    runs on the loop."""
+    ctrl, usage = _held_plan_setup()
+    k = _make_key("alice", h="aa")
+    _store(ctrl, usage, k, 100)
+    dispatched, handler = _recorder()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sweep = asyncio.create_task(ctrl.execute_evictions(client))
+        await asyncio.wait_for(ctrl.plan_computed.wait(), timeout=5.0)
+        assert not sweep.done(), "the plan was computed on the event loop"
+        ctrl.release.set()
+        plan = await asyncio.wait_for(sweep, timeout=5.0)
+        await ctrl.wait_for_in_flight_dispatches()
+
+    assert plan == {"alice": [k]}
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_key_pinned_while_the_plan_is_computed_is_not_evicted():
+    """A pin that is in the table when the sweep sends its DELETEs holds,
+    even if the plan selected the key before the pin arrived."""
+    ctrl, usage = _held_plan_setup()
+    pinned_late = _make_key("alice", h="aa")
+    loose = _make_key("alice", h="bb")
+    fully_pinned = _make_key("bob", h="cc")
+    for key in (pinned_late, loose, fully_pinned):
+        _store(ctrl, usage, key, 100)
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.read()))
+        return httpx.Response(200, json={"requested": 1, "adapter": "s3", "ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sweep = asyncio.create_task(ctrl.execute_evictions(client))
+        await asyncio.wait_for(ctrl.plan_computed.wait(), timeout=5.0)
+        # The plan already holds all three keys; these pins arrive after.
+        ctrl.pin([pinned_late, fully_pinned])
+        ctrl.release.set()
+        plan = await asyncio.wait_for(sweep, timeout=5.0)
+        await ctrl.wait_for_in_flight_dispatches()
+
+    # bob has nothing left to evict, so the salt leaves the plan.
+    assert plan == {"alice": [loose]}
+    sent = [key["chunk_hash_hex"] for body in bodies for key in body["keys"]]
+    assert sent == ["bb"]
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_a_plan_computation_and_does_not_dispatch_it():
+    """Cancelling the loop cannot stop the thread that computes the plan, so
+    shutdown waits for it; no thread reads the controller after ``run``
+    exits, and a plan that finishes during shutdown is not sent."""
+    ctrl, usage = _held_plan_setup(check_interval=0.01)
+    _store(ctrl, usage, _make_key("alice", h="aa"), 100)
+    dispatched, handler = _recorder()
+
+    async def serve(done: asyncio.Event) -> None:
+        async with ctrl.run(ControllerRuntime(http_client=client)):
+            await done.wait()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        done = asyncio.Event()
+        serving = asyncio.create_task(serve(done))
+        await asyncio.wait_for(ctrl.plan_computed.wait(), timeout=5.0)
+        done.set()  # begins the exit half, which must wait for the thread
+        await asyncio.sleep(0.05)
+        assert not serving.done(), "exited while a plan was being computed"
+        ctrl.release.set()
+        await asyncio.wait_for(serving, timeout=5.0)
+
+    assert ctrl.computations == 1
+    assert dispatched == []
 
 
 # ============================================================================

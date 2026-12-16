@@ -220,18 +220,60 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
   all), selecting ``eviction_ratio`` of the salt's LRU keys via
   ``policy.get_eviction_actions``. Salts without an explicit quota use the
   registry's default limit; while it is unset (``None``) they are skipped
-  entirely — see QuotaManager above. No network, no mutation.
+  entirely — see QuotaManager above. No network, no mutation. A sweep calls
+  it in a **worker thread** (see "Threads and the pin guarantee" below), so
+  it, an override of it, the policy's ``get_eviction_actions`` and the
+  eligibility filter must be thread-safe and must not touch the event loop.
 - ``run(runtime)`` — the ``Controller`` lifetime hook, an async context
   manager. Entering creates the loop task; ``EVICTION_CHECK_INTERVAL = 0``
-  creates none. Exiting cancels the loop, then drains the dispatches
-  already sent so a ``DELETE`` the last sweep launched still arrives.
-- ``execute_evictions(registry, http_client)`` — one pass: computes the plan and
+  creates none. Exiting cancels the loop, waits for a plan computation that
+  is in flight (a cancel cannot stop its thread; its plan is discarded), then
+  drains the dispatches already sent so a ``DELETE`` the last sweep launched
+  still arrives.
+- ``execute_evictions(http_client)`` — one pass: computes the plan and encodes
+  its keys in a worker thread, drops the keys pinned since the plan selected
+  them, and
   **fire-and-forget** ``DELETE /cache/objects`` to a holder MP server for each
   salt's victims; on confirmed deletion ``on_remove`` drops them from tracking.
   The plan's keys are split into chunks of at most ``MAX_DELETE_BATCH`` (imported
   from the MP server's ``object_service``) and each chunk is dispatched as its
   own request, because the endpoint rejects any single delete over that cap with
   HTTP 400 — a full-salt eviction (quota dropped to 0) routinely exceeds it.
+
+#### Threads and the pin guarantee
+
+The plan is plain synchronous Python whose cost grows with the number of
+tenants and of keys selected. On the event loop it would stop every lookup,
+heartbeat and ``/healthz`` answer for that time, so ``execute_evictions``
+runs it with ``asyncio.to_thread``, as the checkpoint loop runs
+``save_checkpoint``. The same thread encodes each selected key to its JSON
+form for the ``DELETE`` body, which costs more than selecting it. The event
+loop only checks the pins once more, joins the encoded keys into bodies and
+creates the ``DELETE`` tasks. One sweep has no limit on tenants or keys.
+
+What the plan computation touches, and what guards it:
+
+| State | Plan computation | Other users | Guard |
+| --- | --- | --- | --- |
+| LRU order (``IsolatedLRUEvictionPolicy``) | lists the salts; scans one salt's order per over-quota salt | ingest (the event loop for ``POST /events``, the poll thread for Kafka), the checkpoint thread | the policy's lock |
+| Usage (``CacheUsageManager``) | one read per salt, one per selected key | ingest, ``/quota`` reads, metrics, the checkpoint thread | the usage view's lock |
+| Quotas (``QuotaManager``) | one read per salt | ``/quota`` handlers | the registry's lock |
+| Pin table | one read per key scanned | ``/cache/pins`` and ``/cache/delete`` handlers | the controller's pin lock |
+
+The pin lock is taken inside the policy lock and never the other way round.
+The plan computation never takes the key directory's lock, which is the only
+lock a lookup takes, so a lookup never waits on a sweep for a lock. Two
+limits stay: Python runs one thread at a time, so requests are slower during
+a sweep (the event loop can wait a few interpreter switch intervals, 5 ms
+each by default, for its turn); and ingest takes the policy lock and the usage lock per entry, so it
+waits while the scan of one salt's order holds the policy lock.
+
+**Pin guarantee.** The plan is a snapshot, and a pin can arrive while it is
+computed. So after the thread returns, the event loop drops every planned key
+whose chunk is pinned and creates the dispatch tasks with no ``await`` in
+between. A chunk whose pin is in the table at that moment gets no ``DELETE``
+from that sweep. A pin that arrives after the dispatch does not recall the
+``DELETE``.
 
 ## REST endpoints (`controllers/eviction_http_api.py`)
 

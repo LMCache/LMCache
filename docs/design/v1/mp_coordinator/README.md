@@ -300,7 +300,9 @@ The previous design — `blend_directory.py` (`GlobalBlendMatcher`) with its own
 
 ## Concurrency & lifecycle
 
-- Everything runs on the uvicorn event loop; the registry lock guards
+- Request handlers and loops run on the uvicorn event loop; work that
+  would hold it runs in a worker thread (the checkpoint write, the eviction
+  plan, the Kafka poll). The registry lock guards
   membership, other managers own their own locks. The ingest gate's lock
   is held across the consumer fan-out so an emitter's batches are applied
   in admission order — consumers must not call back into the gate.
@@ -311,8 +313,10 @@ The previous design — `blend_directory.py` (`GlobalBlendMatcher`) with its own
   `EVICTION_CHECK_INTERVAL`).
 - The L2 eviction loop is the controller's own, not the app's: the lifespan
   enters every controller's `run` and names none of them.
-  `EVICTION_CHECK_INTERVAL = 0` makes `FleetEvictionController.start`
-  create no task.
+  `EVICTION_CHECK_INTERVAL = 0` makes `FleetEvictionController.run`
+  create no task. Each sweep computes its plan in a worker thread and
+  dispatches on the event loop; see
+  [usage_and_eviction.md](usage_and_eviction.md).
 - Registration is idempotent: re-registering replaces the entry. The registry
   is ephemeral — rebuilt from heartbeats after a coordinator restart. Durable
   state (registered quotas) belongs in an external store, not here. The

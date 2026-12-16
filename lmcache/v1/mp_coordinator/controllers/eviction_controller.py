@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, cast
 import asyncio
 import contextlib
+import threading
 
 # Third Party
 import httpx
@@ -74,6 +75,26 @@ class PinnedKey:
     pin_count: int
 
 
+@dataclass(frozen=True)
+class _ComputedPlan:
+    """What the worker thread of one sweep hands back to the event loop.
+
+    The three lists run in parallel, in the order of ``plan``'s salts and
+    of each salt's keys.
+
+    Attributes:
+        plan: The keys to evict, by ``cache_salt``.
+        keys: Every key of ``plan``.
+        chunk_keys: For each key, the key the pin table stores for its chunk.
+        wire_keys: For each key, its JSON form in a ``DELETE`` body.
+    """
+
+    plan: dict[str, list[ObjectKey]]
+    keys: list[ObjectKey]
+    chunk_keys: list[ObjectKey]
+    wire_keys: list[bytes]
+
+
 class FleetEvictionController(
     Controller, CacheEventConsumer, Durability, DurableComponent, HttpRoutes
 ):
@@ -82,6 +103,12 @@ class FleetEvictionController(
     Owns the quota registry it enforces (exposed for the ``/quota``
     endpoints) and reads the fleet usage view on the ``l2`` tier.
     :meth:`run` drives the loop, :meth:`execute_evictions` one pass of it.
+
+    Thread safety: a sweep computes its plan in a worker thread (see
+    :meth:`compute_eviction_plan`); every other method is called from the
+    event loop or the ingest thread. The pin table is guarded by its own
+    lock; the quota registry, the usage view and the eviction policy each
+    hold theirs.
 
     Args:
         usage_manager: The fleet usage view. A consumer in its own
@@ -116,6 +143,12 @@ class FleetEvictionController(
         self._token_delete_optional_tags = token_delete_optional_tags
         self._policy = IsolatedLRUEvictionPolicy()
         self._in_flight_dispatches: set[asyncio.Task] = set()
+        # Plan computations whose worker thread has not returned yet.
+        self._in_flight_plans: set[asyncio.Future[_ComputedPlan]] = set()
+        # Guards ``_pin_counts``: the event loop writes it, and the worker
+        # thread that computes a plan reads it. Never held while another
+        # lock is taken.
+        self._pin_lock = threading.Lock()
         self._pin_counts: dict[ObjectKey, int] = {}
 
     @property
@@ -187,19 +220,27 @@ class FleetEvictionController(
         of its world size (see :func:`_pinned_chunk_key`). Each chunk counts
         once per call, however many of its keys the call names: a tokens-form
         pin names a chunk once per rank, and one unpin must release it.
+
+        A sweep sends no DELETE for a chunk that is pinned when the sweep
+        dispatches, even if its plan selected the chunk before the pin (see
+        :meth:`execute_evictions`).
         """
-        for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
-            self._pin_counts[chunk_key] = self._pin_counts.get(chunk_key, 0) + 1
+        chunk_keys = dict.fromkeys(map(_pinned_chunk_key, keys))
+        with self._pin_lock:
+            for chunk_key in chunk_keys:
+                self._pin_counts[chunk_key] = self._pin_counts.get(chunk_key, 0) + 1
 
     def unpin(self, keys: list[ObjectKey]) -> None:
         """Decrement the pin count of each chunk ``keys`` name, once per call,
         floored at 0."""
-        for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
-            count = self._pin_counts.get(chunk_key, 0)
-            if count <= 1:
-                self._pin_counts.pop(chunk_key, None)
-            else:
-                self._pin_counts[chunk_key] = count - 1
+        chunk_keys = dict.fromkeys(map(_pinned_chunk_key, keys))
+        with self._pin_lock:
+            for chunk_key in chunk_keys:
+                count = self._pin_counts.get(chunk_key, 0)
+                if count <= 1:
+                    self._pin_counts.pop(chunk_key, None)
+                else:
+                    self._pin_counts[chunk_key] = count - 1
 
     @classmethod
     def from_config(
@@ -294,10 +335,12 @@ class FleetEvictionController(
             ``{"entries": [{"key": <EncodedObjectKey fields>, "count":
             int}]}``.
         """
+        with self._pin_lock:
+            pin_counts = list(self._pin_counts.items())
         return {
             "entries": [
                 {"key": asdict(key.to_encoded_object_key()), "count": count}
-                for key, count in self._pin_counts.items()
+                for key, count in pin_counts
             ]
         }
 
@@ -327,19 +370,28 @@ class FleetEvictionController(
         pin_counts: dict[ObjectKey, int] = {}
         for (chunk_key, _), count in counts_per_group.items():
             pin_counts[chunk_key] = pin_counts.get(chunk_key, 0) + count
-        self._pin_counts = pin_counts
+        with self._pin_lock:
+            self._pin_counts = pin_counts
 
     def filter_unpinned(self, keys: list[ObjectKey]) -> list[ObjectKey]:
         """Return the subset of ``keys`` with no active L2 pin, in input order.
 
         Used by non-force delete to skip L2-pinned keys.
         """
-        return [key for key in keys if _pinned_chunk_key(key) not in self._pin_counts]
+        chunk_keys = [_pinned_chunk_key(key) for key in keys]
+        with self._pin_lock:
+            return [
+                key
+                for key, chunk_key in zip(keys, chunk_keys, strict=True)
+                if chunk_key not in self._pin_counts
+            ]
 
     def drop_pins(self, keys: list[ObjectKey]) -> None:
         """Remove each key from the L2 pin set (used by force delete; idempotent)."""
-        for key in keys:
-            self._pin_counts.pop(_pinned_chunk_key(key), None)
+        chunk_keys = [_pinned_chunk_key(key) for key in keys]
+        with self._pin_lock:
+            for chunk_key in chunk_keys:
+                self._pin_counts.pop(chunk_key, None)
 
     def list_pins(
         self, cache_salt: str, model_name: str, offset: int, limit: int
@@ -358,12 +410,13 @@ class FleetEvictionController(
         Returns:
             The number of keys matching the filters, and the requested page.
         """
-        matching = [
-            PinnedKey(key=key, pin_count=count)
-            for key, count in self._pin_counts.items()
-            if (not cache_salt or key.cache_salt == cache_salt)
-            and (not model_name or key.model_name == model_name)
-        ]
+        with self._pin_lock:
+            matching = [
+                PinnedKey(key=key, pin_count=count)
+                for key, count in self._pin_counts.items()
+                if (not cache_salt or key.cache_salt == cache_salt)
+                and (not model_name or key.model_name == model_name)
+            ]
         return len(matching), matching[offset : offset + limit]
 
     def compute_eviction_plan(self) -> dict[str, list[ObjectKey]]:
@@ -375,6 +428,25 @@ class FleetEvictionController(
         (``QuotaManager.effective_limit_bytes``): until the external
         quota controller sets one (``PUT /quota/config``), the
         coordinator will not start evicting unquota'd salts.
+
+        Thread safety: :meth:`execute_evictions` calls this in a worker
+        thread, while the event loop and the ingest thread go on changing
+        the pins, the quotas, the usage and the LRU. An override must
+        therefore be thread-safe, must not touch the event loop, and must
+        not call ``asyncio`` APIs. It takes the policy lock, the usage
+        lock, the quota lock and the pin lock, and never the key
+        directory's. The same holds for the policy's
+        ``get_eviction_actions`` and the ``key_eligible_filter`` passed to
+        it, which run in that thread.
+
+        The plan is a snapshot: a key pinned after it was selected can
+        still be in it. :meth:`execute_evictions` drops such keys before it
+        sends anything, so callers that dispatch a plan themselves must
+        pass it through :meth:`filter_unpinned` first.
+
+        Returns:
+            The keys to evict, by ``cache_salt``; salts with nothing to
+            evict are absent.
         """
         tracked_salts = self._policy.get_tracked_salts()
         eviction_plan: dict[str, list[ObjectKey]] = {}
@@ -395,9 +467,7 @@ class FleetEvictionController(
             actions = self._policy.get_eviction_actions(
                 effective_ratio,
                 cache_salt=cache_salt,
-                key_eligible_filter=lambda key: (
-                    _pinned_chunk_key(key) not in self._pin_counts
-                ),
+                key_eligible_filter=self._is_unpinned,
             )
             keys_to_evict: list[ObjectKey] = []
             for action in actions:
@@ -423,12 +493,80 @@ class FleetEvictionController(
 
         return eviction_plan
 
+    def _compute_plan_for_dispatch(self) -> _ComputedPlan:
+        """Compute the plan and prepare its keys for the dispatch.
+
+        The worker-thread half of a sweep. Encoding the keys costs more
+        than selecting them, so it is done here and not on the event loop;
+        so is deriving each key's pin-table key, which the event loop needs
+        for its last check of the pins.
+        """
+        plan = self.compute_eviction_plan()
+        keys = [key for salt_keys in plan.values() for key in salt_keys]
+        return _ComputedPlan(
+            plan=plan,
+            keys=keys,
+            chunk_keys=[_pinned_chunk_key(key) for key in keys],
+            wire_keys=[
+                msgspec.json.encode(key.to_encoded_object_key()) for key in keys
+            ],
+        )
+
+    def _without_pinned(self, computed: _ComputedPlan) -> _ComputedPlan:
+        """Return ``computed`` without the keys whose chunk is pinned now.
+
+        Args:
+            computed: A plan as the worker thread returned it.
+
+        Returns:
+            ``computed`` itself when none of its keys is pinned; otherwise a
+            copy without the pinned keys and without the salts left empty.
+        """
+        with self._pin_lock:
+            if not self._pin_counts:
+                return computed
+            pinned = [
+                chunk_key in self._pin_counts for chunk_key in computed.chunk_keys
+            ]
+        if not any(pinned):
+            return computed
+        plan: dict[str, list[ObjectKey]] = {}
+        keys: list[ObjectKey] = []
+        chunk_keys: list[ObjectKey] = []
+        wire_keys: list[bytes] = []
+        start = 0
+        for cache_salt, salt_keys in computed.plan.items():
+            kept = [
+                index
+                for index in range(start, start + len(salt_keys))
+                if not pinned[index]
+            ]
+            start += len(salt_keys)
+            if not kept:
+                continue
+            plan[cache_salt] = [computed.keys[index] for index in kept]
+            keys.extend(plan[cache_salt])
+            chunk_keys.extend(computed.chunk_keys[index] for index in kept)
+            wire_keys.extend(computed.wire_keys[index] for index in kept)
+        return _ComputedPlan(
+            plan=plan, keys=keys, chunk_keys=chunk_keys, wire_keys=wire_keys
+        )
+
+    def _is_unpinned(self, key: ObjectKey) -> bool:
+        """Return whether ``key``'s chunk has no active pin. Thread-safe."""
+        chunk_key = _pinned_chunk_key(key)
+        with self._pin_lock:
+            return chunk_key not in self._pin_counts
+
     @asynccontextmanager
     async def run(self, runtime: ControllerRuntime) -> AsyncIterator[None]:
         """Sweep on a cadence while the app serves, then drain.
 
         A dispatch is fire-and-forget, so one the last sweep launched
         would otherwise die with the process; the exit half waits for it.
+        It also waits for a plan computation that is in flight: cancelling
+        the loop cannot stop the worker thread, so the exit half lets it
+        return, and discards its plan, before it lets teardown go on.
 
         Args:
             runtime: Supplies the client for the outbound DELETEs and the
@@ -450,6 +588,7 @@ class FleetEvictionController(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            await asyncio.gather(*self._in_flight_plans, return_exceptions=True)
             await self.wait_for_in_flight_dispatches()
 
     async def execute_evictions(
@@ -458,6 +597,18 @@ class FleetEvictionController(
     ) -> dict[str, list[ObjectKey]]:
         """Compute the plan and fire-and-forget ``DELETE /cache/objects``
         to one random registered MP server.
+
+        The plan is computed, and its keys encoded for the request body,
+        in a worker thread (:meth:`compute_eviction_plan`), so the event
+        loop keeps answering requests during a sweep. Back on the event
+        loop, keys pinned since the plan selected them are dropped and the
+        dispatch tasks are created with no ``await`` in between. So a chunk
+        whose pin is in the table at that moment gets no DELETE from this
+        sweep; a pin that arrives later does not recall a DELETE already
+        dispatched.
+
+        If the caller is cancelled while the plan is being computed, the
+        worker thread still runs to its end and its plan is discarded.
 
         Keys are chunked at ``MAX_DELETE_BATCH`` because the MP endpoint
         rejects a larger single request with HTTP 400. Returns as soon as
@@ -469,10 +620,23 @@ class FleetEvictionController(
             http_client: Client for the outbound DELETE requests.
 
         Returns:
-            The plan dispatched, keyed by ``cache_salt``; empty when
-            there was nothing to evict or no server to send it to.
+            The plan dispatched, keyed by ``cache_salt``, without the keys
+            pinned while it was computed; the plan that was not sent when
+            there is no server to send it to; empty when there was nothing
+            to evict.
         """
-        plan = self.compute_eviction_plan()
+        # Shielded, so that cancelling this coroutine leaves a future that
+        # ``run`` can wait on until the worker thread has returned.
+        computation = asyncio.ensure_future(
+            asyncio.to_thread(self._compute_plan_for_dispatch)
+        )
+        self._in_flight_plans.add(computation)
+        computation.add_done_callback(self._in_flight_plans.discard)
+        computed = await asyncio.shield(computation)
+        # From here to the last ``create_task`` there is no ``await``: a pin
+        # request cannot run between this check and the dispatch.
+        computed = self._without_pinned(computed)
+        plan = computed.plan
         if not plan:
             return plan
 
@@ -486,11 +650,11 @@ class FleetEvictionController(
             return plan
 
         url = instance_url(target, "/cache/objects")
-        all_keys: list[ObjectKey] = [k for keys in plan.values() for k in keys]
 
-        for start in range(0, len(all_keys), MAX_DELETE_BATCH):
-            chunk = all_keys[start : start + MAX_DELETE_BATCH]
-            body = {"keys": [asdict(k.to_encoded_object_key()) for k in chunk]}
+        for start in range(0, len(computed.keys), MAX_DELETE_BATCH):
+            chunk = computed.keys[start : start + MAX_DELETE_BATCH]
+            wire_keys = computed.wire_keys[start : start + MAX_DELETE_BATCH]
+            body = b'{"keys":[' + b",".join(wire_keys) + b"]}"
             task = asyncio.create_task(
                 self._dispatch_eviction(
                     http_client=http_client,
@@ -513,16 +677,30 @@ class FleetEvictionController(
     async def _dispatch_eviction(
         http_client: httpx.AsyncClient,
         url: str,
-        body: Mapping[str, object],
+        body: bytes,
         instance_id: str,
         key_count: int,
         salt_count: int,
     ) -> None:
-        """Send the DELETE and log the outcome. Failures are not retried."""
+        """Send the DELETE and log the outcome. Failures are not retried.
+
+        Args:
+            http_client: Client for the request.
+            url: The MP server's ``/cache/objects`` URL.
+            body: The JSON request body, already encoded.
+            instance_id: The MP server, for the log.
+            key_count: Keys in ``body``, for the log.
+            salt_count: Salts those keys belong to, for the log.
+        """
         try:
-            # ``httpx.AsyncClient.delete`` doesn't accept ``json=``;
+            # ``httpx.AsyncClient.delete`` takes no body;
             # ``request("DELETE", ...)`` is the supported form.
-            resp = await http_client.request("DELETE", url, json=body)
+            resp = await http_client.request(
+                "DELETE",
+                url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+            )
             resp.raise_for_status()
         except (httpx.HTTPError, ValueError) as e:
             logger.warning(
