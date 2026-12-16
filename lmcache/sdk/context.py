@@ -27,6 +27,10 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.auth import (
+    load_request_client_api_key,
+    request_client_auth_headers,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -145,7 +149,10 @@ class LMCacheSDKContext:
         timeout: float = 60.0,
     ) -> None:
         """
-        Initialize the SDK context.
+        Fetch the server configuration and status before opening the gRPC client.
+
+        The gRPC client and HTTP requests share the client key loaded from
+        ``LMCACHE_API_KEY`` or ``LMCACHE_API_KEY_FILE``.
 
         Args:
             url: Multiprocess request endpoint. The URL scheme selects the
@@ -159,19 +166,25 @@ class LMCacheSDKContext:
             LMCacheSDKContext instance.
 
         Raises:
-            LMCacheSDKError: If the server cannot be reached.
+            LMCacheSDKError: If fetching the server configuration or status fails.
+            OSError: If the configured client key file cannot be read.
+            ValueError: If the request URL or client key configuration is invalid.
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._req_client: RequestClient = RequestClientFactory.create(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._http_url = http_url
 
-        mp_conf = {}
+        api_key = load_request_client_api_key()
+        auth_headers = (
+            request_client_auth_headers(api_key=api_key) if api_key is not None else {}
+        )
         try:
-            response = requests.get(f"{self._http_url}/config", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             mp_conf = response.json()["mp"]
         except (requests.RequestException, KeyError, ValueError) as err:
@@ -187,10 +200,12 @@ class LMCacheSDKContext:
         # the L1 object layouts the server stores them with.
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
-        # L1 read-lock TTL in seconds, from /status (the server default if absent).
+        # L1 read-lock TTL in seconds, from /status or the server default.
         self._read_ttl = 300
         try:
-            response = requests.get(f"{self._http_url}/status", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
@@ -208,6 +223,10 @@ class LMCacheSDKContext:
             raise LMCacheSDKError(
                 f"failed to fetch server config from {self._http_url}/status"
             ) from err
+
+        self._req_client: RequestClient = RequestClientFactory.create(
+            url, api_key=api_key
+        )
 
         self._pending_lookups: set[str] = set()
         self._finished_lookups: dict[str, int] = {}
