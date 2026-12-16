@@ -933,9 +933,7 @@ def _classify_engine():
     eng._pending_fp_hashes = set()
     eng._stale_strike = {}
     eng._ctx = MagicMock()
-    eng._ctx.session_manager.get_or_create.return_value = SimpleNamespace(
-        extras={}, lookup_layout=MagicMock()
-    )
+    eng._ctx.session_manager.get_or_create.return_value = SimpleNamespace(extras={})
     eng._event_bus = MagicMock()
     eng._token_range_matcher = MagicMock()
     return eng

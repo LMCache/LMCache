@@ -313,7 +313,7 @@ class BlendModule(
         desc = session.lookup_layout.shard_replication_desc
         finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"), desc)
         logger.info(
-            "Released read locks on %d unretrieved keys for request %s",
+            "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),
             session.request_id,
         )

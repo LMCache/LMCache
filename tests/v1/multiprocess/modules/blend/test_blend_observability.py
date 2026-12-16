@@ -187,6 +187,7 @@ class TestPrefixLegNoGpuContext:
 
     def test_missing_layout_reports_no_gpu_context(self):
         eng = _make_engine()
+        eng._resolve_cb_read_layouts = MagicMock(return_value=None)
 
         handle, gids, windows, n_chunks, no_gpu_context = _bind(
             eng, "_submit_prefix_leg"
@@ -203,18 +204,18 @@ class TestPrefixLegNoGpuContext:
         misconfigured server, and must not trip the error counter."""
         eng = _make_engine()
         # Legacy fused layout: one object group, full attention.
-        resolved = (
-            _classify_cb_read_groups(1, ()),
-            MagicMock(
-                group_layout_descs={0: MagicMock()},
-                attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2),
-            ),
+        eng._resolve_cb_read_layouts = MagicMock(
+            return_value=(
+                _classify_cb_read_groups(1, ()),
+                {0: MagicMock()},
+                AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2),
+            )
         )
         eng._ctx = MagicMock()
         eng._ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
 
         handle, _, _, _, no_gpu_context = _bind(eng, "_submit_prefix_leg")(
-            self._key(), resolved
+            self._key(), MagicMock()
         )
 
         assert handle is None
@@ -440,7 +441,7 @@ class TestLookupOnlyRequestEnds:
         later = match(3 * _CHUNK, b"later")
         job = _CBUnifiedJob(
             matches=[later, overlapping, covered, first],
-            resolved=(MagicMock(), MagicMock()),
+            registration=MagicMock(),
             num_tokens=5 * _CHUNK,
             prefix_chunks=1,
             prefix_handle=MagicMock(),
@@ -465,14 +466,13 @@ class TestLookupOnlyRequestEnds:
             3: SimpleNamespace(shapes=[torch.Size([4, 8])], dtypes=[torch.int16]),
         }
         read = SimpleNamespace(prefix_gids=(0, 3))
-        resolved = (read, SimpleNamespace(group_layout_descs=layouts))
         job = _CBUnifiedJob(matches=[], prefix_hit_counts=(5, 5, 2, 1))
 
-        held = BlendModule._prefix_held_bytes(job, resolved)
+        held = BlendModule._prefix_held_bytes(job, (read, layouts, None))
 
         assert held == (5 + 5) * 32 + (2 + 1) * 64
         no_prefix = _CBUnifiedJob(matches=[])
-        assert BlendModule._prefix_held_bytes(no_prefix, resolved) == 0
+        assert BlendModule._prefix_held_bytes(no_prefix, (read, layouts, None)) == 0
 
     def test_lookup_with_retrievable_matches_leaves_request_open(self):
         """A retrieve will follow, and it owns CB_REQUEST_END (per rank at TP>1)."""
@@ -486,7 +486,6 @@ class TestLookupOnlyRequestEnds:
             prefix_chunks=1,
             sparse_started=True,
             non_prefix=[match],
-            resolved=(MagicMock(), MagicMock()),
             handle=MagicMock(),
             found_rows=[MagicMock()],
         )
