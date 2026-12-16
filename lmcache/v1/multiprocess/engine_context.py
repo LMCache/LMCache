@@ -92,9 +92,7 @@ def _merge_registrations(
     the registration with the most groups (the latest among ties) describes
     them all; a group id means the same KV on every stage that registers it.
     A group that not every registering worker stores is restricted to the
-    workers that do (:meth:`ShardReplicationDesc.storing_workers`), and a
-    worker whose layout of a group differs keeps its own
-    (``ShardReplicationDesc.rank_layout_descs``).
+    workers that do (:meth:`ShardReplicationDesc.storing_workers`).
 
     Args:
         model_key: The ``(model_name, world_size)`` of the registrations.
@@ -120,19 +118,8 @@ def _merge_registrations(
         else:
             storing_workers.append(frozenset(w for w in owners if w is not None))
 
-    world_size = base.attn_desc.world_size
-    rank_layout_descs = {
-        (
-            group,
-            ObjectKey.ComputeKVRank(world_size, r.worker_id, world_size, r.worker_id),
-        ): layout
-        for r in registrations
-        if r.worker_id is not None
-        for group, layout in r.group_layout_descs.items()
-        if layout != base.group_layout_descs[group]
-    }
     shard_replication_desc = base.shard_replication_desc
-    if rank_layout_descs or any(workers is not None for workers in storing_workers):
+    if any(workers is not None for workers in storing_workers):
         shard_replication_desc = ShardReplicationDesc(
             group_tp_replicas=tuple(
                 shard_replication_desc.tp_replicas(g) for g in range(num_groups)
@@ -141,7 +128,6 @@ def _merge_registrations(
                 shard_replication_desc.dcp_shards(g) for g in range(num_groups)
             ),
             group_storing_workers=tuple(storing_workers),
-            rank_layout_descs=rank_layout_descs,
         )
     return LayoutDescEntry(
         model_key=model_key,
@@ -337,13 +323,7 @@ class LayoutDescRegistry:
                 shard_replication_desc.dcp_shards(group_id),
             )
         geometry = _shard_geometry(shard_replication_desc)
-        # Per-rank geometry is stored as the default, unless the desc also
-        # names the workers storing each group or carries per-rank layouts.
-        if not (
-            geometry
-            or shard_replication_desc.group_storing_workers
-            or shard_replication_desc.rank_layout_descs
-        ):
+        if not geometry:
             shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
 
         if group_layout_descs is None:
