@@ -16,6 +16,7 @@ from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+import lmcache.v1.distributed.l1_manager.base as l1_manager_module
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -174,6 +175,81 @@ def test_tags_are_independent_writers(l1: L1ManagerInterface) -> None:
     assert l1.finish_write([key(4)], tag="a") == {key(4): L1Error.SUCCESS}
 
 
+@pytest.mark.parametrize("release", ["expiry", "free"])
+def test_transfer_pin_retains_buffer_until_completion(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch, release: str
+) -> None:
+    """Logical read release must not free memory still used by a device copy."""
+    clock = [1.0]
+    monkeypatch.setattr(l1_manager_module, "monotonic", lambda: clock[0])
+    keys = [key(5)]
+    generations: dict[ObjectKey, int] = {}
+    _, obj = l1.reserve_write(keys, [True], LAYOUT)[keys[0]]
+    assert obj is not None and obj.tensor is not None
+    obj.tensor.fill_(5)
+    l1.finish_write_and_reserve_read(keys, read_generations=generations)
+    assert l1.pin_read_buffers(keys, generations, "copy")[keys[0]] == (
+        L1Error.SUCCESS,
+        obj,
+    )
+    if release == "expiry":
+        clock[0] += l1.config.read_ttl_seconds + 1
+    else:
+        l1.finish_read(keys, read_generations=generations)
+    l1.clear()
+    assert l1.delete(keys) == {keys[0]: L1Error.KEY_IS_LOCKED}
+    assert not l1.is_key_evictable(keys[0])
+    assert obj.tensor is not None and torch.all(obj.tensor == 5)
+    l1.finish_read_transfer(keys, "copy")
+    assert l1.get_memory_usage()[0] == 0
+
+
+def test_expired_transfer_completion_preserves_new_generation(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed completion releases its pin without consuming a newer lease."""
+    clock = [1.0]
+    monkeypatch.setattr(l1_manager_module, "monotonic", lambda: clock[0])
+    keys = [key(6)]
+    old: dict[ObjectKey, int] = {}
+    new: dict[ObjectKey, int] = {}
+    l1.reserve_write(keys, [False], LAYOUT)
+    l1.finish_write_and_reserve_read(keys, read_generations=old)
+    assert l1.pin_read_buffers(keys, old, "old")[keys[0]][0] is L1Error.SUCCESS
+    clock[0] += l1.config.read_ttl_seconds + 1
+    l1.reserve_read(keys, read_generations=new)
+    assert old != new
+    assert l1.pin_read_buffers(keys, old, "stale")[keys[0]][0] is (
+        L1Error.KEY_NOT_READABLE
+    )
+    l1.finish_read_transfer(keys, "old")
+    l1.clear()
+    assert l1.unsafe_read(keys)[keys[0]][0] is L1Error.SUCCESS
+    l1.finish_read(keys, read_generations=new)
+    assert l1.delete(keys) == {keys[0]: L1Error.SUCCESS}
+
+
+def test_duplicate_transfer_completion_preserves_other_reader(
+    l1: L1ManagerInterface,
+) -> None:
+    """A tag's second completion must not consume another reader's count."""
+    keys = [key(7)]
+    generations: dict[ObjectKey, int] = {}
+    l1.reserve_write(keys, [False], LAYOUT)
+    l1.finish_write_and_reserve_read(keys, read_locks=2, read_generations=generations)
+    assert l1.pin_read_buffers(keys, generations, "copy")[keys[0]][0] is (
+        L1Error.SUCCESS
+    )
+    assert l1.finish_read_transfer(keys, "copy") == {keys[0]: L1Error.SUCCESS}
+    assert l1.finish_read_transfer(keys, "copy") == {
+        keys[0]: L1Error.KEY_IN_WRONG_STATE
+    }
+    l1.clear()
+    assert l1.unsafe_read(keys)[keys[0]][0] is L1Error.SUCCESS
+    l1.finish_read(keys, read_generations=generations)
+    assert l1.delete(keys) == {keys[0]: L1Error.SUCCESS}
+
+
 def test_medium_specific_calls_are_not_part_of_the_interface() -> None:
     # Device-DAX hot-plug and device ownership live on DevDaxL1Manager only.
     for name in (
@@ -242,3 +318,62 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
     assert l1.reserve_read([key(5)])[key(5)][0] is L1Error.SUCCESS
     assert l1.get_prefetch_locked_bytes() == 0
     l1.finish_read([key(5)])
+
+
+def test_prefetch_charge_ends_after_final_transfer(l1: L1ManagerInterface) -> None:
+    """A subsequent ordinary read cannot inherit a completed transfer's charge."""
+    keys = [key(7)]
+    k = keys[0]
+    generations: dict[ObjectKey, int] = {}
+    l1.reserve_write(keys, [False], LAYOUT, tag="pf")
+    l1.finish_write_and_reserve_read(keys, tag="pf", read_generations=generations)
+    l1.track_prefetch_locked(keys)
+    assert l1.pin_read_buffers(keys, generations, "copy")[k][0] is L1Error.SUCCESS
+    assert l1.finish_read_transfer(keys, "copy")[k] is L1Error.SUCCESS
+    # No accounting sweep between completion and the new reader.
+    assert l1.reserve_read(keys)[k][0] is L1Error.SUCCESS
+    assert l1.get_prefetch_locked_bytes() == 0
+    l1.finish_read(keys)
+
+
+def test_prefetch_charge_survives_a_partial_transfer(l1: L1ManagerInterface) -> None:
+    """A transfer can consume only its own share of a tracked read."""
+    keys = [key(8)]
+    k = keys[0]
+    generations: dict[ObjectKey, int] = {}
+    l1.reserve_write(keys, [False], LAYOUT, tag="pf")
+    l1.finish_write_and_reserve_read(keys, tag="pf", read_generations=generations)
+    l1.track_prefetch_locked(keys)
+    assert l1.reserve_read(keys)[k][0] is L1Error.SUCCESS
+    assert l1.pin_read_buffers(keys, generations, "copy")[k][0] is L1Error.SUCCESS
+    assert l1.finish_read_transfer(keys, "copy")[k] is L1Error.SUCCESS
+    assert l1.get_prefetch_locked_bytes() == ALIGN
+    l1.finish_read(keys)
+    assert l1.get_prefetch_locked_bytes() == 0
+
+
+@pytest.mark.parametrize("prefetch_again", [False, True])
+def test_expired_transfer_does_not_change_new_read_charge(
+    l1: L1ManagerInterface,
+    monkeypatch: pytest.MonkeyPatch,
+    prefetch_again: bool,
+) -> None:
+    """A new generation pays only for its own prefetch, even on late completion."""
+    now = [1.0]
+    monkeypatch.setattr(l1_manager_module, "monotonic", lambda: now[0])
+    keys = [key(9)]
+    k = keys[0]
+    generations: dict[ObjectKey, int] = {}
+    l1.reserve_write(keys, [False], LAYOUT, tag="pf")
+    l1.finish_write_and_reserve_read(keys, tag="pf", read_generations=generations)
+    l1.track_prefetch_locked(keys)
+    assert l1.pin_read_buffers(keys, generations, "copy")[k][0] is L1Error.SUCCESS
+    now[0] += l1.config.read_ttl_seconds + 1
+    assert l1.reserve_read(keys)[k][0] is L1Error.SUCCESS
+    if prefetch_again:
+        l1.track_prefetch_locked(keys)
+    expected = ALIGN if prefetch_again else 0
+    assert l1.get_prefetch_locked_bytes() == expected
+    assert l1.finish_read_transfer(keys, "copy")[k] is L1Error.KEY_IN_WRONG_STATE
+    assert l1.get_prefetch_locked_bytes() == expected
+    assert l1.finish_read(keys)[k] is L1Error.SUCCESS

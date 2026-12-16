@@ -37,10 +37,23 @@ from tests.v1.multiprocess.modules.event_ipc_test_utils import (
 )
 
 _CHUNK_SIZE = 256
-_COMPLETION = ["record", "finish_read_by_owner", EventType.MP_RETRIEVE_END]
+_COMPLETION = ["record", "finish_read_transfer", EventType.MP_RETRIEVE_END]
 
 
 class _Storage(FakeStorageManager):
+    def finish_read_transfer(self, completion):
+        assert completion
+
+    def prepare_read_generation_completion(self, claims):
+        return ((0, tuple((key, 1) for key in claims)),)
+
+    def pin_read_buffers(self, completion, key):
+        return {
+            k: SimpleNamespace(get_size=lambda: 64)
+            for _, group in completion
+            for k, _ in group
+        }
+
     def unsafe_read(self, keys, l1_owners=None):
         return list(keys), [SimpleNamespace(get_size=lambda: 64) for _ in keys]
 
@@ -89,6 +102,11 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         chunk_size=1,
         default_chunk_size=1,
         storage_manager=_Storage(),
+        session_manager=SimpleNamespace(
+            get=lambda rid: SimpleNamespace(
+                claim_worker_read=lambda key, instance, keys: tuple(keys)
+            )
+        ),
         get_read_owners=lambda request_id: None,
         event_bus=SimpleNamespace(
             publish=lambda event: None, publish_on_stream=publish_on_stream
@@ -97,6 +115,12 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     )
     module: Any = transfer.LMCacheDrivenTransferModule(cast(Any, ctx))
     backend = FakeEventBackend()
+
+    def finish_after_sync(completion):
+        assert completion
+        state.release("finish_read_transfer")
+
+    ctx.storage_manager.finish_read_transfer = finish_after_sync
     record = backend.record_event
 
     def record_event(event: object, stream: object) -> None:
@@ -114,7 +138,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(backend, "record_event", record_event)
     cache_context = MagicMock(
         device=torch.device("cpu"),
-        stream="stream",
+        stream=MagicMock(),
         cupy_stream="cupy",
         hold_imported_event=lambda event: 0,
         max_batch_size=4,
@@ -205,7 +229,7 @@ def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, flush) -> No
     response = harness.retrieve()
     assert response.result() == (b"completion-handle", False)
     assert harness.order[-3:] == _COMPLETION
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read_transfer") == 1
     assert harness.ended[-1]["num_tokens"] == 0
 
 
@@ -237,7 +261,7 @@ def test_an_error_while_completing_a_retrieve_becomes_the_reply(harness) -> None
     response = harness.retrieve()
     with pytest.raises(RuntimeError, match="record failed"):
         response.result()
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read_transfer") == 1
     assert harness.ended[-1]["num_tokens"] == 0
 
 
@@ -349,7 +373,7 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     assert harness.order[-4:] == [*_COMPLETION, "close"]
     for report in reports:
         report(True)
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read_transfer") == 1
 
 
 def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> None:
