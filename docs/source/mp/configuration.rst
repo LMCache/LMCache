@@ -1287,6 +1287,14 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
        at enqueue time.
+   * - ``lmcache.mp.single_flight``
+     - ``true``
+     - While one request loads a prefix from LMCache into the engine, other
+       requests that share that prefix wait for the load and reuse its blocks
+       through vLLM's prefix cache, instead of each loading its own copy.
+       A request stops waiting when the loading request ends, or after 10
+       seconds. Applies to models with one KV cache group. Set to ``false``
+       to let every request load on its own.
    * - ``lmcache.mp.request_snapshot``
      - ``false``
      - Publish request snapshots. See :ref:`mp-request-snapshot`.

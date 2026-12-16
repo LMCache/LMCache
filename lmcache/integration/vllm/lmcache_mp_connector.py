@@ -91,6 +91,7 @@ from lmcache.integration.vllm.lmcache_mp_metrics import (
 from lmcache.integration.vllm.mp_server_launcher import (
     is_mp_server_autostart_enabled,
 )
+from lmcache.integration.vllm.single_flight import InflightLoads
 from lmcache.integration.vllm.utils import (
     vllm_layout_hints,
 )
@@ -650,6 +651,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
       enters vLLM's waiting queue. Disabled by default.
+    - lmcache.mp.single_flight: a request waits for another request's load
+      of KV they share instead of loading a second copy. Enabled by default;
+      applies to models with one KV cache group. See
+      ``docs/design/integration/vllm/mp_single_flight.md``.
     - lmcache.mp.request_snapshot: report observed active requests for
       best-effort policy hints. Disabled by default.
     - lmcache.mp.request_snapshot_interval_ms: nonnegative integer milliseconds
@@ -674,6 +679,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+
+    # KV loads in flight on this engine; None when single flight is off. The
+    # scheduler role sets it from the vLLM config.
+    _inflight_loads: InflightLoads | None = None
 
     def __init__(
         self,
@@ -787,6 +796,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "lmcache.mp.eager_prefetch", False
             )
         )
+        single_flight = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lmcache.mp.single_flight", True
+        )
+        if not isinstance(single_flight, bool):
+            raise ValueError("lmcache.mp.single_flight must be a boolean")
+        # With one cache group, vLLM hashes prompts in scheduler blocks. With
+        # several, the hash unit and the reach of a prefix-cache hit differ
+        # per group, and a load does not tell what a follower will find.
+        if single_flight and len(group_tokens_per_block) == 1:
+            self._inflight_loads = InflightLoads(block_tokens=scheduler_block_size)
         self._request_snapshot_enabled: bool = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "lmcache.mp.request_snapshot", False
@@ -1583,6 +1602,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
             return 0, False
 
+        # Another request is loading KV this request shares. Once that load
+        # lands, vLLM's prefix cache serves the shared part and this request
+        # looks up only what is left. A lookup this request already made
+        # keeps its result and its locks meanwhile.
+        if self._inflight_loads is not None and self._inflight_loads.should_wait(
+            request.request_id, request.block_hashes, num_computed_tokens
+        ):
+            return None, False
+
         # APC-covered lookup start (0 = none; stays 0 after a shrink):
         # the vLLM hit floored to every group's paged-chunk boundary and the
         # LMCache chunk size. It never exceeds the aligned lookup end since
@@ -1806,6 +1834,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 if condition
                 else LMCacheMPRequestState.READY
             )
+            if condition and self._inflight_loads is not None:
+                self._inflight_loads.started(
+                    request.request_id,
+                    request.block_hashes,
+                    tracker.num_vllm_hit_tokens,
+                    tracker.num_vllm_hit_tokens + num_external_tokens,
+                )
             # Clean up lookup future in scheduler adapter
             self.scheduler_adapter.cleanup_lookup_result(request.request_id)
 
@@ -1857,6 +1892,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        if self._inflight_loads is not None:
+            # The pass that just ended published every load that had landed.
+            self._inflight_loads.sweep()
         metadata = LMCacheMPConnectorMetadata()
         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
         metadata.delay_free_req_ids = self._delay_free_req_ids
@@ -1916,6 +1954,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
+        if self._inflight_loads is not None:
+            for request_id in connector_output.finished_recving or ():
+                self._inflight_loads.landed(request_id)
         store_pins = self._store_pins
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, LMCacheMPWorkerMetadata):
@@ -2428,6 +2469,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         Clean up request tracker and associated lookup future for a request.
         This should be called when a request is finished to prevent memory leak.
         """
+        if self._inflight_loads is not None:
+            # A request that goes away while loading publishes nothing.
+            self._inflight_loads.forget(request_id)
         # Clean up request tracker
         if self.request_trackers.pop(request_id, None):
             logger.debug(

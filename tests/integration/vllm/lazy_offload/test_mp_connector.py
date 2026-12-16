@@ -419,6 +419,7 @@ def test_new_request_arrival_forwards_event_and_applies_release() -> None:
         cache_salt="",
         lora_request=None,
         all_token_ids=list(range(32)),
+        block_hashes=[],
         num_prompt_tokens=32,
     )
 
@@ -437,6 +438,7 @@ def test_preempted_tracker_reset_forwards_reset_before_rearrival() -> None:
         cache_salt="",
         lora_request=None,
         all_token_ids=list(range(32)),
+        block_hashes=[],
         num_prompt_tokens=32,
     )
     stale = LMCacheMPRequestTracker(request)  # type: ignore[arg-type]
@@ -462,6 +464,7 @@ def test_preempted_tracker_in_prefetching_state_is_kept() -> None:
         cache_salt="",
         lora_request=None,
         all_token_ids=list(range(32)),
+        block_hashes=[],
         num_prompt_tokens=32,
     )
     fresh = LMCacheMPRequestTracker(request)  # type: ignore[arg-type]
@@ -487,6 +490,7 @@ def test_lazy_new_request_store_routes_to_manager_not_metadata() -> None:
         cache_salt=None,
         lora_request=None,
         all_token_ids=tokens,
+        block_hashes=[],
         prompt_token_ids=tokens,
         num_prompt_tokens=len(tokens),
     )
@@ -526,6 +530,7 @@ def test_lazy_cached_request_store_routes_to_manager_not_metadata() -> None:
         cache_salt=None,
         lora_request=None,
         all_token_ids=tokens,
+        block_hashes=[],
         prompt_token_ids=tokens,
         num_prompt_tokens=len(tokens),
     )
@@ -650,6 +655,7 @@ def test_consumer_role_offers_no_new_request_store_to_the_manager() -> None:
         cache_salt=None,
         lora_request=None,
         all_token_ids=tokens,
+        block_hashes=[],
         prompt_token_ids=tokens,
         num_prompt_tokens=len(tokens),
     )
@@ -698,6 +704,7 @@ def test_consumer_tracks_cached_blocks_without_offering_stores(
         cache_salt=None,
         lora_request=None,
         all_token_ids=tokens,
+        block_hashes=[],
         prompt_token_ids=tokens,
         num_prompt_tokens=len(tokens),
     )
@@ -821,6 +828,7 @@ def _arrive(
         cache_salt=None,
         lora_request=None,
         all_token_ids=tokens,
+        block_hashes=[],
         prompt_token_ids=list(tokens),
         num_prompt_tokens=len(tokens),
     )
