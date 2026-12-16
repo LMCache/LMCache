@@ -355,10 +355,13 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
+        leader_id = self._sync_leader_int(
+            self.instance_id if self.is_lookup_leader else 0
+        )
+        self._engine_id = f"sglang-{leader_id}"
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
-        self._engine_id: str | None = None
         self._registered = False
         self._is_kv_writer = True
         self._closed = False
@@ -588,13 +591,6 @@ class UnifiedLMCacheMPConnector:
         self._parallel_all_reduce(tensor, dist.ReduceOp.MIN)
         return bool(tensor.item())
 
-    def _sync_engine_id(self) -> str:
-        """Share the lookup leader's UUID once across this TP/PP replica."""
-        value = uuid.uuid4().bytes if self.is_lookup_leader else bytes(16)
-        tensor = torch.tensor(list(value), dtype=torch.uint8, device="cpu")
-        self._parallel_all_reduce(tensor, dist.ReduceOp.MAX)
-        return bytes(tensor.tolist()).hex()
-
     def _parallel_all_reduce(self, tensor: torch.Tensor, op: dist.ReduceOp) -> None:
         """Reduce over the Cartesian TP x PP scheduler mesh.
 
@@ -611,9 +607,8 @@ class UnifiedLMCacheMPConnector:
     def register_kv_cache(self) -> None:
         """Register SGLang KV tensors on every rank before starting heartbeats.
 
-        Initial registration shares one engine ID and synchronizes success
-        over the scheduler's TP and PP groups. The process groups' timeouts
-        bound the wait for a missing rank.
+        Initial registration synchronizes over the scheduler's TP and PP groups.
+        The process groups' timeouts bound the wait for a missing rank.
 
         Raises:
             RuntimeError: A rank failed to register, synchronization failed, or
@@ -622,18 +617,15 @@ class UnifiedLMCacheMPConnector:
         if self._registered:
             raise RuntimeError("LMCache KV tensors are already registered")
 
+        registration_error: Exception | None = None
         try:
-            self._engine_id = self._sync_engine_id()
-            registration_error: Exception | None = None
-            try:
-                if not self._register_transfer_context():
-                    raise RuntimeError(
-                        "LMCache connector closed during KV registration"
-                    )
-                self._registered = True
-            except Exception as exc:
-                registration_error = exc
+            if not self._register_transfer_context():
+                raise RuntimeError("LMCache connector closed during KV registration")
+            self._registered = True
+        except Exception as exc:
+            registration_error = exc
 
+        try:
             # An IPC import on a peer can hold the LMCache server's GIL long
             # enough to starve heartbeats during startup.
             if not self._sync_success(registration_error is None):

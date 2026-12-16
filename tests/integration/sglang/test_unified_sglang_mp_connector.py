@@ -191,6 +191,7 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
 
             # Only one rank recovers here. Recovery must reuse the ID locally.
             if rank == 0:
+                assert engine_id == f"sglang-{connector.instance_id}"
                 assert heartbeat.register_recover_callback.call_args.args[0]()
                 assert transfer.register.call_args.kwargs["engine_id"] == engine_id
             for request_id, local_hit_tokens in (
@@ -613,8 +614,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._needs_store_progress_reset = False
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
-    connector._engine_id = None
-    connector._lookup_leader = True
+    connector._engine_id = "sglang-17"
     connector._model_revision = None
     connector._active_sessions = set()
     connector._control_futures = []
@@ -987,7 +987,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
             engine_group_infos=[],
             engine_type=EngineType.SGLANG,
             lmcache_chunk_tokens=256,
-            engine_id=ANY,
+            engine_id=connector._engine_id,
         )
         self.assertIs(connector._transfer_ctx, transfer_ctx)
         self.assertTrue(connector._registered)
