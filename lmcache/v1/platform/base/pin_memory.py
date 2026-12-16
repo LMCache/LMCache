@@ -39,6 +39,14 @@ class PinMemoryBackend:
         """
         return False
 
+    def supports_lazy_l1(self) -> bool:
+        """Return whether pinned chunks are usable by the visible devices.
+
+        Raises:
+            RuntimeError: A device probe could not safely release its resources.
+        """
+        return self.is_pin_supported
+
     @property
     def is_pin_supported(self) -> bool:
         """Whether the current platform supports memory pinning.

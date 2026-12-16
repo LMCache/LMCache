@@ -10,10 +10,27 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <torch_npu/csrc/core/npu/NPUFunctions.h>
+
+namespace {
+// MP can allocate its eager L1 before the first NPU operation. ACL contexts
+// are thread-local; leave the caller's context alone if one is already bound.
+void ensure_host_alloc_context() {
+  aclrtContext context = nullptr;
+  const aclError status = aclrtGetCurrentContext(&context);
+  if (status != ACL_SUCCESS && status != ACL_ERROR_RT_CONTEXT_NULL) {
+    throw std::runtime_error("aclrtGetCurrentContext failed: " +
+                             std::to_string(status));
+  }
+  if (context == nullptr) {
+    c10_npu::set_device(c10_npu::current_device());
+  }
+}
+}  // namespace
 
 uintptr_t alloc_pinned_ptr(std::size_t size, unsigned int flags) {
+  ensure_host_alloc_context();
   void* ptr = nullptr;
-  // no flags
   aclError err = aclrtMallocHost(&ptr, size);
   if (err != ACL_SUCCESS) {
     throw std::runtime_error("aclrtMallocHost failed: " + std::to_string(err));

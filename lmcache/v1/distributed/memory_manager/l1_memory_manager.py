@@ -17,6 +17,7 @@ from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
 )
+from lmcache.v1.platform import current_device_spec
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
     mlock_on_fault,
@@ -59,7 +60,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
     Returns:
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
-    if config.use_lazy:
+    if config.use_lazy and current_device_spec.supports_lazy_l1():
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "
             "final size is %d bytes, align bytes is %d bytes",
@@ -80,7 +81,16 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             config.align_bytes,
         )
+        # Lazy requests have already disabled SHM transport and skipped its checks.
         shm_name = config.shm_name
+        if config.use_lazy:
+            logger.warning(
+                "Cannot verify lazy L1 host registration across devices. "
+                "Falling back to eager L1 (--no-l1-use-lazy), pinning all "
+                "%d bytes at startup without shared memory.",
+                config.size_in_bytes,
+            )
+            shm_name = ""
         if shm_name:
             # Keep the lmcache_l1_pool_ prefix in normalized SHM names so
             # stale-segment cleanup can recognize and unlink user-provided names.
