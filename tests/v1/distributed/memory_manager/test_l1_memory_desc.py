@@ -45,6 +45,7 @@ class _FakeLazyMemoryAllocator(LazyMemoryAllocator):
     def __init__(self, heap_size: int) -> None:
         self.buffer = torch.empty(_FINAL_SIZE, dtype=torch.uint8)
         self.address_manager = _FakeAddressManager(heap_size)
+        self._pinned_prefix = _FINAL_SIZE
 
     def get_underlying_buffer(self) -> torch.Tensor:
         return self.buffer
@@ -111,5 +112,18 @@ def test_lazy_allocator_exposes_bounded_heap_snapshot(
 
         assert desc.size == _FINAL_SIZE
         assert desc.stable_registration_size == expected_stable_size
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("prefix", [0, _FINAL_SIZE // 2])
+def test_lazy_allocator_exposes_only_contiguous_pins(prefix: int) -> None:
+    allocator = _FakeLazyMemoryAllocator(_FINAL_SIZE)
+    allocator._pinned_prefix = prefix
+    manager = _make_manager(allocator)
+    try:
+        desc = manager.get_l1_memory_desc()
+        assert desc.size == _FINAL_SIZE
+        assert desc.stable_registration_size == (prefix or None)
     finally:
         manager.close()

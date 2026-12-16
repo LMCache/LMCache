@@ -21,9 +21,6 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
 from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
     MixedMemoryAllocator,
 )
-from lmcache.v1.server_common.memory.allocators.numa_sharded_pinned_allocator import (
-    NumaShardedPinnedAllocator,
-)
 
 logger = init_logger(__name__)
 
@@ -60,17 +57,6 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
     if config.use_lazy:
-        if config.use_numa_sharding:
-            logger.debug(
-                "Using NumaShardedPinnedAllocator: size=%d bytes, align=%d bytes",
-                config.size_in_bytes,
-                config.align_bytes,
-            )
-            return NumaShardedPinnedAllocator(
-                size_in_bytes=config.size_in_bytes,
-                align_bytes=config.align_bytes,
-                mlock=config.mlock,
-            )
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "
             "final size is %d bytes, align bytes is %d bytes",
@@ -78,6 +64,14 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             config.align_bytes,
         )
+        if config.numa_sizes is not None:
+            return LazyMemoryAllocator(
+                config.init_size_in_bytes,
+                config.size_in_bytes,
+                config.align_bytes,
+                mlock=config.mlock,
+                numa_sizes=config.numa_sizes,
+            )
         return LazyMemoryAllocator(
             config.init_size_in_bytes,
             config.size_in_bytes,
@@ -205,14 +199,13 @@ class L1MemoryManager:
         used_size = total_size - free_size
         return used_size, total_size
 
-    def get_l1_memory_desc(self) -> L1MemoryDesc | None:
+    def get_l1_memory_desc(self) -> L1MemoryDesc:
         """
-        Return an L1MemoryDesc describing the underlying memory buffer, or
-        ``None`` when the allocator spans multiple non-contiguous shards.
+        Return an L1MemoryDesc describing the underlying memory buffer.
 
         Returns:
             Descriptor containing the final L1 arena and its stable-size
-            snapshot, or ``None`` if no single contiguous region exists.
+            snapshot.
 
         Raises:
             NotImplementedError: If the allocator type does not support this operation.
@@ -224,18 +217,14 @@ class L1MemoryManager:
             stable_registration_size = (
                 None if self._allocator.shm_name else self._size_in_bytes
             )
-        elif isinstance(self._allocator, NumaShardedPinnedAllocator):
-            return None
         elif isinstance(self._allocator, LazyMemoryAllocator):
             # TODO(ApostaC): need to test if the RDMA registration works
             # before the lazy expansion is finished
             buffer = self._allocator.get_underlying_buffer()
-            # Lazy expansion pins each new prefix before publishing it through
-            # AddressManager.sbrk(), so the current heap size is a stable
-            # registration snapshot even though ``size`` remains final capacity.
+            # Unbound allocation permits synchronous fallback after a failed
+            # pin. Do not register the gap or a later successfully pinned tail.
             stable_registration_size = min(
-                self._size_in_bytes,
-                self._allocator.get_address_manager().get_heap_size(),
+                self._size_in_bytes, self._allocator.get_pinned_prefix_size()
             )
             if stable_registration_size <= 0:
                 stable_registration_size = None

@@ -16,9 +16,12 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable
+from functools import cached_property
+from pathlib import Path
 from typing import ClassVar
 import ctypes
 import math
+import subprocess
 
 # Third Party
 import torch
@@ -34,6 +37,25 @@ import lmcache.lmcache_native as lmcache_native
 
 #: Chunks per kernel launch, matching the CUDA kernel's limit.
 MAX_CHUNKS_PER_LAUNCH = 4
+PRODUCT = Path("/sys/class/dmi/id/product_name")
+
+
+class _PcieInfo(ctypes.Structure):
+    """Layout of DCMI's dcmi_pcie_info_all."""
+
+    _fields_ = [
+        ("ids", ctypes.c_uint * 4),
+        ("domain", ctypes.c_int),
+        ("bus", ctypes.c_uint),
+        ("device", ctypes.c_uint),
+        ("function", ctypes.c_uint),
+        ("reserved", ctypes.c_ubyte * 32),
+    ]
+
+
+def _check_topology_call(name: str, code: int) -> None:
+    if code:
+        raise RuntimeError(f"{name} failed with {code}. Set explicit numa_sizes_gb.")
 
 
 def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
@@ -77,6 +99,124 @@ class NpuDeviceOps(DeviceOps):
     def __init__(self) -> None:
         super().__init__()
         self._block_transfer_kernel: Callable[..., None] | None = None
+
+    @cached_property
+    def _dcmi(self) -> ctypes.CDLL:
+        driver = ctypes.CDLL("libdcmi.so")
+        _check_topology_call("dcmi_init", driver.dcmi_init())
+        return driver
+
+    def _device_ids(self, device_id: int) -> tuple[int, int, int]:
+        """Resolve a CANN ordinal to physical device, card and chip IDs."""
+        physical = ctypes.c_int(-1)
+        card = ctypes.c_int(-1)
+        chip = ctypes.c_int(-1)
+        try:
+            runtime = ctypes.CDLL("libascendcl.so")
+            _check_topology_call(
+                "aclrtGetPhyDevIdByUserDevId",
+                runtime.aclrtGetPhyDevIdByUserDevId(device_id, ctypes.byref(physical)),
+            )
+            _check_topology_call(
+                "dcmi_get_card_id_device_id_from_phyid",
+                self._dcmi.dcmi_get_card_id_device_id_from_phyid(
+                    ctypes.byref(card), ctypes.byref(chip), physical.value
+                ),
+            )
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(
+                "NPU PCI discovery requires CANN and DCMI. Set explicit numa_sizes_gb."
+            ) from exc
+        return physical.value, card.value, chip.value
+
+    def get_gpu_pci_bus_id(self, device_id: int = 0) -> str:
+        """Resolve a visible NPU ordinal to its physical PCI address.
+
+        Args:
+            device_id: Process-visible ordinal, possibly remapped by CANN.
+
+        Returns:
+            The PCI domain, bus, device and function used by Linux sysfs.
+
+        Raises:
+            RuntimeError: The runtime or driver cannot provide PCI topology.
+        """
+        _, card, chip = self._device_ids(device_id)
+        info = _PcieInfo()
+        try:
+            _check_topology_call(
+                "dcmi_get_device_pcie_info_v2",
+                self._dcmi.dcmi_get_device_pcie_info_v2(card, chip, ctypes.byref(info)),
+            )
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(
+                "NPU PCI discovery requires CANN and DCMI. Set explicit numa_sizes_gb."
+            ) from exc
+        return f"{info.domain:04x}:{info.bus:02x}:{info.device:02x}.{info.function:x}"
+
+    def has_uniform_numa_affinity(self) -> bool:
+        """Identify uniform CPU affinity before requesting per-device PCI IDs."""
+        # HDK npu-smi topo documents uniform CPU affinity for these families.
+        # A200T A3 Box8, for example, does have PCIe locality.
+        try:
+            product = PRODUCT.read_text().strip().lower()
+        except OSError:
+            return False
+        return product.startswith(
+            (
+                "atlas 900 a3 superpod",
+                "atlas 9000 a3 superpod",
+                "atlas 800t a3",
+                "atlas 800i a3",
+            )
+        )
+
+    @cached_property
+    def _cpu_affinities(self) -> dict[str, str]:
+        try:
+            topology = subprocess.check_output(
+                ["npu-smi", "info", "-t", "topo"], text=True, timeout=5
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                "Cannot query NPU affinity. Set explicit numa_sizes_gb."
+            ) from exc
+        rows: dict[str, str] = {}
+        column = None
+        for line in topology.splitlines():
+            fields = line.split()
+            if fields[-2:] == ["CPU", "Affinity"]:
+                column = len(fields) - 1  # Data rows also start with the device ID.
+            elif (
+                column is not None
+                and len(fields) == column + 1
+                and fields[0].startswith(("NPU", "Phy-ID"))
+            ):
+                if fields[0] in rows:
+                    raise RuntimeError("Duplicate NPU row. Set explicit numa_sizes_gb.")
+                rows[fields[0]] = fields[column]
+        return rows
+
+    def get_numa_cpu_affinity(self, device_id: int) -> str:
+        """Return the topology CPU list for a visible NPU with unknown PCI locality.
+
+        Args:
+            device_id: Process-visible ordinal.
+
+        Returns:
+            A Linux CPU list.
+
+        Raises:
+            RuntimeError: Topology does not identify the physical device.
+        """
+        rows = self._cpu_affinities
+        physical, card, _ = self._device_ids(device_id)
+        for key in (f"Phy-ID{physical}", f"NPU{card}"):
+            if key in rows:
+                return rows[key]
+        raise RuntimeError(
+            f"No CPU affinity for NPU {card}. Set explicit numa_sizes_gb."
+        )
 
     def ensure_native(self) -> None:
         """Load and bind the in-tree ``lmcache.npu_ops`` extension.

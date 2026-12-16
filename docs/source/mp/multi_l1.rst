@@ -33,6 +33,49 @@ write those aliases concurrently. GDS uses
 an ephemeral slab that is cleared at initialization; it does not restore
 cached objects after a server restart.
 
+**NUMA placement for lazy DRAM**
+
+On Linux, opt in per pool with ``numa_sizes_gb``. Omit the field to keep
+the usual allocation behavior. Both forms require lazy allocation, the
+common ``lmcache_native`` extension, permission to call ``mbind`` and a device
+runtime that supports registering anonymous host memory.
+
+.. code-block:: bash
+
+   lmcache server --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"dram","size_gb":64,"init_size_gb":4,"numa_sizes_gb":"auto"}'
+
+   lmcache server --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"dram","size_gb":64,"numa_sizes_gb":{"0":48,"1":16}}'
+
+Auto starts with shares proportional to the visible device count on each
+allowed memory node. On recognized uniform-affinity A3 systems it divides
+the pool equally among allowed online memory nodes. Each node's
+budget is its current free memory less 5% of its total memory (up to 8 GiB
+reserved). Shortfalls go to the same socket first, then to other sockets
+in NUMA distance order. Equally close nodes take only the excess in
+proportion to their remaining budgets. If all shares fit, they stay
+unchanged. Insufficient aggregate capacity fails at startup.
+This estimate does not account for cgroup limits or concurrent allocations.
+
+Uniform-affinity A3 hosts skip PCI discovery. Other Ascend systems use CANN
+and DCMI to find PCI addresses. If PCI locality is unknown, auto can use
+the CPU affinity from ``npu-smi info -t topo``. Use explicit
+quotas for missing or ambiguous topology. Explicit quotas must be
+positive multiples of 0.0625 GiB (64 MiB) and sum to ``size_gb``. Omitted
+nodes receive no memory. Both modes require ``align_bytes`` at most 64 MiB.
+Neither form routes requests by worker ID.
+The initial prefix follows ``init_size_gb``. If initial registration fails,
+pool creation fails. If background registration fails, the server logs the
+error and keeps only the successfully registered prefix.
+
+For ``O_DIRECT``, check the alignment of individual L1 objects. With
+``fs_native``, set ``align_bytes`` to a multiple of the filesystem block size.
+A misaligned address can fail an otherwise block-sized transfer. With
+``raw_block``, use at least ``block_align``. The ``io_uring`` backend can use
+ordinary I/O on the same direct file descriptor if fixed-buffer registration
+fails.
+
 Use these combinations of ``--l1-manager`` arguments for the six profiles:
 
 .. list-table::

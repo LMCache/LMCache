@@ -8,6 +8,7 @@
 #include "cache_flush.h"
 #include "bitmap.h"
 #include "fold.h"
+#include "numa_buffer.h"
 #include "periodic_event_notifier.h"
 #include "utils.h"
 #include "engine_kv_format.h"
@@ -17,6 +18,7 @@
 namespace py = pybind11;
 
 using lmcache::lmcache_native::Bitmap;
+using lmcache::lmcache_native::NumaBuffer;
 using lmcache::lmcache_native::PeriodicEventNotifier;
 using lmcache::lmcache_native::TTLLock;
 using lmcache::utils::ParallelPatternMatcher;
@@ -45,6 +47,26 @@ void plane_array_set(int64_t (&arr)[N], const std::vector<int64_t>& v) {
 
 PYBIND11_MODULE(lmcache_native, m) {
   m.doc() = "Native operations for LMCache (device-independent)";
+
+  // The memoryview retains its exporter, so tensor slices can outlive the pool.
+  py::class_<NumaBuffer>(m, "_NumaBuffer", py::buffer_protocol())
+      .def_buffer([](NumaBuffer& buffer) {
+        return py::buffer_info(buffer.data(), buffer.size());
+      });
+  m.def(
+      "alloc_numa_ptr_multi",
+      [](const NumaBuffer::Runs& runs, size_t alignment) {
+        try {
+          auto buffer = std::make_unique<NumaBuffer>(runs, alignment);
+          return py::memoryview(py::cast(std::move(buffer)));
+        } catch (const std::system_error& e) {
+          auto args = py::make_tuple(e.code().value(), e.what());
+          PyErr_SetObject(PyExc_OSError, args.ptr());
+          throw py::error_already_set();
+        }
+      },
+      py::arg("runs"), py::arg("alignment"),
+      "Reserve one aligned mapping for ordered (NUMA node, byte count) runs.");
 
   // Device-independent KV-format and transfer enums. These live in the
   // common (non-CUDA) native module so they are available regardless of the
