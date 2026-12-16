@@ -45,7 +45,7 @@ def harness(monkeypatch):
     cc.kv_layer_groups_manager = SimpleNamespace(
         object_groups=[SimpleNamespace(kernel_group_indices=[0])],
         get_attn_desc=lambda: SimpleNamespace(is_full_attention=lambda og: True),
-        get_subchunk_sw_size_tokens=lambda kg: CHUNK,
+        get_subchunk_sw_transfer_tokens=lambda kg: CHUNK,
     )
     cc.calculate_num_blocks.side_effect = lambda tokens, kg: tokens // BLOCK
     cc.get_temp_object_group_buffer.side_effect = lambda slot, og: slot

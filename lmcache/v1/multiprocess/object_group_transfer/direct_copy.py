@@ -177,7 +177,7 @@ def run_direct_transfer(
         )
         tokens_per_window = min(
             lmcache_chunk_size,
-            kv_groups_manager.get_subchunk_sw_size_tokens(kernel_group_id),
+            kv_groups_manager.get_subchunk_sw_transfer_tokens(kernel_group_id),
         )
         blocks_per_window = cache_context.calculate_num_blocks(
             tokens_per_window, kernel_group_id

@@ -126,7 +126,7 @@ def _staging_context(
     context.kv_layer_groups_manager = SimpleNamespace(
         num_kernel_groups=num_kernel_groups,
         object_groups=object_groups,
-        get_subchunk_sw_size_tokens=lambda group: window_tokens,
+        get_subchunk_sw_transfer_tokens=lambda group: window_tokens,
     )
     context.stage_block_ids.side_effect = lambda ids: ids
     return context
@@ -506,7 +506,7 @@ def _dsv4_swa_cache_context(chunk_tokens: int, sw_tokens: int, tpb: int):
 
     kgm = SimpleNamespace(
         num_kernel_groups=1,
-        get_subchunk_sw_size_tokens=lambda kg: sw_tokens,
+        get_subchunk_sw_transfer_tokens=lambda kg: sw_tokens,
     )
     ctx = SimpleNamespace(
         kv_layer_groups_manager=kgm,
