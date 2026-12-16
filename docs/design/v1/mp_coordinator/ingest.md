@@ -236,7 +236,7 @@ Consumers implement two hooks:
   thread; no batch of the same instance is consumed until it returns
   (see [A fence takes seconds](#a-fence-takes-seconds)). A consumer
   whose removal is long releases its lock between parts, as
-  `KeyDirectory` does.
+  `KeyDirectory` and `CacheUsageManager` do.
 
 A consumer that raises is logged with the batch's instance, incarnation
 and `seq`; the consumers after it still run. Only the one that raised misses the batch, and it is not retried:

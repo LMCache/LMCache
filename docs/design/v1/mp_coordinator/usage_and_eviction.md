@@ -156,7 +156,11 @@ Both L1 cases arrive as ``fence_instance``, which the ingest gate raises
 on an incarnation bump (restart) and on ``drop_instance`` (departure) —
 see [ingest.md](ingest.md). The view keeps an instance → L1-placement
 index so a fence costs that instance's placements rather than a full
-scan. ``FleetEvictionController`` no-ops the same hook: its LRU is
+scan. It removes them in parts of ``FENCE_PART_SIZE`` (500) and hands its
+lock to the threads that wait between two parts, so a read during the
+fence of a large instance (a metrics scrape, a quota check) waits for
+one part; until the last part the totals still hold the bytes not yet
+removed. ``FleetEvictionController`` no-ops the same hook: its LRU is
 L2-only, and L2 outlives the reporter.
 
 Shared pools are owned by ``""``, not by any reporter, so a fence never
