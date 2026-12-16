@@ -3,15 +3,18 @@
 
 Operators take them through ``POST /cache/pins``. Fleet eviction and
 ``/cache/delete`` read the table; it decides nothing itself.
+Operator and policy pins are separate, so neither can release the other's.
 """
 
 # Future
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import cast
+import threading
+import time
 
 # Third Party
 import msgspec
@@ -36,10 +39,20 @@ class PinnedKey:
 
 
 class PinTable(View):
-    """Operator pins on L2 keys."""
+    """Operator and policy pins on L2 keys.
 
-    def __init__(self) -> None:
+    Args:
+        clock: current time (in seconds), to set cache policy's pin TTL
+               deadlines.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
         self._pin_counts: dict[ObjectKey, int] = {}
+        self._policy_pin_deadlines: dict[ObjectKey, float | None] = {}
+
+    # -- operator pins ---------------------------------------------------------
 
     def pin(self, keys: list[ObjectKey]) -> None:
         """Increment the pin count of each chunk ``keys`` name, excluding it
@@ -50,18 +63,20 @@ class PinTable(View):
         once per call, however many of its keys the call names: a tokens-form
         pin names a chunk once per rank, and one unpin must release it.
         """
-        for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
-            self._pin_counts[chunk_key] = self._pin_counts.get(chunk_key, 0) + 1
+        with self._lock:
+            for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
+                self._pin_counts[chunk_key] = self._pin_counts.get(chunk_key, 0) + 1
 
     def unpin(self, keys: list[ObjectKey]) -> None:
         """Decrement the pin count of each chunk ``keys`` name, once per call,
         floored at 0."""
-        for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
-            count = self._pin_counts.get(chunk_key, 0)
-            if count <= 1:
-                self._pin_counts.pop(chunk_key, None)
-            else:
-                self._pin_counts[chunk_key] = count - 1
+        with self._lock:
+            for chunk_key in dict.fromkeys(map(_pinned_chunk_key, keys)):
+                count = self._pin_counts.get(chunk_key, 0)
+                if count <= 1:
+                    self._pin_counts.pop(chunk_key, None)
+                else:
+                    self._pin_counts[chunk_key] = count - 1
 
     def list_pins(
         self, cache_salt: str, model_name: str, offset: int, limit: int
@@ -80,12 +95,13 @@ class PinTable(View):
         Returns:
             The number of keys matching the filters, and the requested page.
         """
-        matching = [
-            PinnedKey(key=key, pin_count=count)
-            for key, count in self._pin_counts.items()
-            if (not cache_salt or key.cache_salt == cache_salt)
-            and (not model_name or key.model_name == model_name)
-        ]
+        with self._lock:
+            matching = [
+                PinnedKey(key=key, pin_count=count)
+                for key, count in self._pin_counts.items()
+                if (not cache_salt or key.cache_salt == cache_salt)
+                and (not model_name or key.model_name == model_name)
+            ]
         return len(matching), matching[offset : offset + limit]
 
     def capture(self) -> Mapping[str, object]:
@@ -95,12 +111,13 @@ class PinTable(View):
             ``{"entries": [{"key": <EncodedObjectKey fields>, "count":
             int}]}``.
         """
-        return {
-            "entries": [
-                {"key": asdict(key.to_encoded_object_key()), "count": count}
-                for key, count in self._pin_counts.items()
-            ]
-        }
+        with self._lock:
+            return {
+                "entries": [
+                    {"key": asdict(key.to_encoded_object_key()), "count": count}
+                    for key, count in self._pin_counts.items()
+                ]
+            }
 
     def restore(self, state: Mapping[str, object]) -> None:
         """Replace the pin table with a captured one.
@@ -128,23 +145,78 @@ class PinTable(View):
         pin_counts: dict[ObjectKey, int] = {}
         for (chunk_key, _), count in counts_per_group.items():
             pin_counts[chunk_key] = pin_counts.get(chunk_key, 0) + count
-        self._pin_counts = pin_counts
+        with self._lock:
+            self._pin_counts = pin_counts
+
+    # -- policy pins -----------------------------------------------------------
+
+    def set_policy_pins(
+        self, keys: Iterable[ObjectKey], pinned: bool, ttl_s: float | None = None
+    ) -> None:
+        """Pin or unpin ``keys``, not their chunks. Pin again renews the TTL.
+        Unpin removes it regardless of TTL. Pin with ``ttl_s=None`` is kept
+        until released.
+
+        Args:
+            keys: The keys to pin or unpin.
+            pinned: True means pin, unpin otherwise.
+            ttl_s: Seconds until the pin expires (unpinned).
+        """
+        with self._lock:
+            now = self._clock()
+            self._delete_expired_policy_pins(now)
+            if not pinned:
+                for key in keys:
+                    self._policy_pin_deadlines.pop(key, None)
+                return
+            deadline = None if ttl_s is None else now + ttl_s
+            for key in keys:
+                self._policy_pin_deadlines[key] = deadline
+
+    def policy_pins(self) -> dict[ObjectKey, float | None]:
+        """Return the live policy pins and their deadlines on ``clock``."""
+        with self._lock:
+            self._delete_expired_policy_pins(self._clock())
+            return dict(self._policy_pin_deadlines)
+
+    # -- shared ----------------------------------------------------------------
 
     def is_pinned(self, key: ObjectKey) -> bool:
         """Whether a pin on ``key``'s chunk holds it."""
-        return _pinned_chunk_key(key) in self._pin_counts
+        with self._lock:
+            return self._is_pinned(key, self._clock())
 
     def filter_unpinned(self, keys: list[ObjectKey]) -> list[ObjectKey]:
         """Return the subset of ``keys`` with no active L2 pin, in input order.
 
         Used by non-force delete to skip L2-pinned keys.
         """
-        return [key for key in keys if _pinned_chunk_key(key) not in self._pin_counts]
+        with self._lock:
+            now = self._clock()
+            return [key for key in keys if not self._is_pinned(key, now)]
 
     def drop_pins(self, keys: list[ObjectKey]) -> None:
         """Remove each key from the L2 pin set (used by force delete; idempotent)."""
-        for key in keys:
-            self._pin_counts.pop(_pinned_chunk_key(key), None)
+        with self._lock:
+            for key in keys:
+                self._pin_counts.pop(_pinned_chunk_key(key), None)
+                self._policy_pin_deadlines.pop(key, None)
+
+    def _is_pinned(self, key: ObjectKey, now: float) -> bool:
+        if _pinned_chunk_key(key) in self._pin_counts:
+            return True
+        if key not in self._policy_pin_deadlines:
+            return False
+        deadline = self._policy_pin_deadlines[key]
+        return deadline is None or deadline > now
+
+    def _delete_expired_policy_pins(self, now: float) -> None:
+        """Drop the policy pins whose deadline has passed; caller holds the lock."""
+        self._policy_pin_deadlines = {
+            key: deadline
+            for key, deadline in self._policy_pin_deadlines.items()
+            if deadline is None or deadline > now
+        }
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

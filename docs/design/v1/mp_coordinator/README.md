@@ -77,7 +77,7 @@ lmcache/v1/mp_coordinator/
     base.py             # View: the marker; may depend on other views only
     instance_registry.py  # InstanceRegistry + MPInstance: fleet membership
     key_directory.py    # KeyDirectory: placements + token bindings (a consumer)
-    pin_table.py        # PinTable: operator pins on L2 keys
+    pin_table.py        # PinTable: operator and policy pins on L2 keys
     server_config.py    # ServerConfigRegistry: per-server capacities (from registration)
     usage_manager.py    # per-tier usage view, by salt and by instance (a consumer)
   controllers/          # policy: loops and request handling, reading the views
@@ -234,6 +234,7 @@ Where the coordinator's fleet-level *doing* lives — the counterpart to
   that table. Reachable as
   `ctx.eviction_controller`, with `.quota` for the `/quota` endpoints.
   Pins live in the `PinTable` view.
+  Operators and the cache policy can both write to it.
 - `views/usage_manager.py` — `CacheUsageManager`, byte totals per tier rolled
   up per `cache_salt` (the tenant axis the eviction controller enforces
   against) and per `(instance_id, backend)` (the capacity axis: how full
