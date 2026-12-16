@@ -1677,10 +1677,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # resets the field on every poll, so set it on every poll.
         engine_junction = getattr(request, "shared_prefix_boundary", 0)
         if (
-            hit.attention_tokens > max(ret, num_computed_tokens, engine_junction)
+            hit.missing_state_boundary > max(ret, num_computed_tokens, engine_junction)
             and self._boundary_state_groups
         ):
-            request.shared_prefix_boundary = hit.attention_tokens
+            request.shared_prefix_boundary = hit.missing_state_boundary
 
         if ret == 0:
             return 0, False

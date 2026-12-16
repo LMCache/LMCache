@@ -225,7 +225,7 @@ vLLM saves a recurrent state only where a prefill chunk ends. Two prompts that
 share a document and then differ leave states inside their own text, so LMCache
 can hold the document's attention data with no state at its end, and the hit
 is 0. The server reports how far the attention data reaches with the hit
-(`PrefetchHit.attention_tokens`), and the connector raises
+(`PrefetchHit.missing_state_boundary`), and the connector raises
 `request.shared_prefix_boundary` to it. vLLM then saves a state there while it
 computes the prompt, and the next prompt with the document hits. vLLM does the
 same on its own for prefixes in its GPU cache.

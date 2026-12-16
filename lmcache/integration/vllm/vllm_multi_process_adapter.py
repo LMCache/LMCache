@@ -949,7 +949,7 @@ class LMCacheMPSchedulerAdapter:
 
         Returns:
             The total number of tokens matched in LMCache (prefix matching),
-            with how far its attention data reaches (see PrefetchHit), or
+            with the missing-state boundary (see PrefetchHit), or
             None if the lookup request is not finished yet.
         """
         lookup = self._lookups.get(request_id)

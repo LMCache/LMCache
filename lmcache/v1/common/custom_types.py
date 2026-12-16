@@ -467,16 +467,16 @@ class RequestSnapshot:
 class PrefetchHit(int):
     """Hit token count of a finished lookup.
 
-    attention_tokens is how far the stored full-attention data reaches, if only
-    a missing recurrent-state or sliding-window object keeps the hit from
-    reaching it. Otherwise it is 0.
+    missing_state_boundary is the token position up to which full-attention data
+    is stored, past the hit because the recurrent-state (or sliding-window)
+    object there is missing. It is 0 when no such object is missing.
     """
 
-    attention_tokens: int
+    missing_state_boundary: int
 
-    def __new__(cls, hit_tokens: int, attention_tokens: int = 0) -> "PrefetchHit":
+    def __new__(cls, hit_tokens: int, missing_state_boundary: int = 0) -> "PrefetchHit":
         hit = super().__new__(cls, hit_tokens)
-        hit.attention_tokens = attention_tokens
+        hit.missing_state_boundary = missing_state_boundary
         return hit
 
 

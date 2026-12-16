@@ -625,7 +625,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             request_id: The external request ID passed in the lookup key.
 
         Returns:
-            Hit tokens when done, with how far the attention data reaches
+            Hit tokens when done, with the missing-state boundary
             (see PrefetchHit). None if still in progress, 0 if the
             request_id is unknown (already completed and consumed, or
             invalid). The hit is a multiple of the chunk size unless it ends
@@ -976,15 +976,15 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Returns:
             The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens. It carries how
-            far the attention data reaches (see PrefetchHit).
+            after the hit prefix, else the hit prefix's tokens. It carries
+            the missing-state boundary (see PrefetchHit).
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             return None
-        attention_count = 0
+        missing_state_chunks = 0
         if job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
@@ -1002,7 +1002,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             if 0 < len(attention) < len(found):
                 reach, _ = fold_unfold_grouped(attention, [-1] * len(attention))
                 if reach > fold_unfold_grouped(found, job.row_windows)[0]:
-                    attention_count = job.start_chunk + reach
+                    missing_state_chunks = job.start_chunk + reach
         else:
             # Nothing was submitted (early exit), so nothing can be hit.
             found_count = 0
@@ -1086,7 +1086,7 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         return PrefetchHit(
             unfull_chunk_boundary or found_count * chunk_size,
-            attention_count * chunk_size,
+            missing_state_chunks * chunk_size,
         )
 
     def _lock_unfull_chunk(

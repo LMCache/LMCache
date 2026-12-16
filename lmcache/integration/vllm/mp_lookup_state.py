@@ -65,8 +65,8 @@ class _Server:
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
-    attention_tokens: int = 0
-    """Tokens the server's attention data reaches, at least the hit."""
+    full_attention_hit_tokens: int = 0
+    """Tokens the server's full-attention data reaches, at least the hit."""
 
 
 class LookupState:
@@ -292,8 +292,8 @@ class LookupState:
         Returns:
             None while the lookup is unresolved and open; otherwise the
             matched token count, which is 0 after a timeout or ``close``. Its
-            attention_tokens is the prefix on every server that only lacks a
-            recurrent-state or sliding-window object, in whole chunks.
+            missing_state_boundary is where every server holds the attention
+            data but at least one lacks the state, in whole chunks.
         """
         with self._lock:
             return self._result
@@ -349,8 +349,8 @@ class LookupState:
                 server.phase = _Phase.RESOLVED
                 server.future = None
                 server.hit_tokens = int(reply)
-                server.attention_tokens = max(
-                    server.hit_tokens, getattr(reply, "attention_tokens", 0)
+                server.full_attention_hit_tokens = max(
+                    server.hit_tokens, getattr(reply, "missing_state_boundary", 0)
                 )
                 self._maybe_resolve_lookup_result()
                 return []
@@ -408,10 +408,10 @@ class LookupState:
                 )
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
-        attention_tokens = min(s.attention_tokens for s in self._servers.values())
-        attention_tokens -= attention_tokens % self._tokens_per_chunk
+        boundary = min(s.full_attention_hit_tokens for s in self._servers.values())
+        boundary -= boundary % self._tokens_per_chunk
         self._result = PrefetchHit(
-            common_tokens, attention_tokens if attention_tokens > common_tokens else 0
+            common_tokens, boundary if boundary > common_tokens else 0
         )
 
     def _get_expired_servers(self, now: float) -> list[str]:

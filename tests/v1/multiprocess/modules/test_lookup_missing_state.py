@@ -205,7 +205,7 @@ def test_hybrid_reply_tells_the_hit_from_the_attention_data(
 
     hit = server.lookup(HYBRID, start=start * CHUNK)
 
-    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected
+    assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected
 
 
 def test_attention_only_model_lacks_no_state(server: _Server) -> None:
@@ -213,7 +213,7 @@ def test_attention_only_model_lacks_no_state(server: _Server) -> None:
 
     hit = server.lookup(DENSE)
 
-    assert (hit, hit.attention_tokens) == (3 * CHUNK, 0)
+    assert (hit, hit.missing_state_boundary) == (3 * CHUNK, 0)
 
 
 def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
@@ -221,7 +221,7 @@ def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
 ) -> None:
     """The reply names the point where one more state is enough."""
     server.store(HYBRID, ATTENTION, (0, 1, 2))
-    missing = server.lookup(HYBRID).attention_tokens
+    missing = server.lookup(HYBRID).missing_state_boundary
 
     server.store(HYBRID, STATE, (missing // CHUNK - 1,))
 
@@ -245,7 +245,7 @@ def test_data_held_only_in_l2_counts(
 
     hit = server.lookup(HYBRID)
 
-    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected
+    assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected
 
 
 @pytest.mark.parametrize(
@@ -268,4 +268,4 @@ def test_every_rank_must_hold_its_shard(
 
     hit = server.lookup(TWO_RANKS)
 
-    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected
+    assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected

@@ -484,7 +484,7 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
     assert not any(client.violations for client in clients)
 
 
-def test_attention_tokens_are_the_chunks_every_server_reaches() -> None:
+def test_missing_state_boundary_are_the_chunks_every_server_reaches() -> None:
     state, (first, second) = make_state(2)
     state.submit()
     for client in (first, second):
@@ -497,4 +497,4 @@ def test_attention_tokens_are_the_chunks_every_server_reaches() -> None:
     hit = state.get_result()
 
     assert isinstance(hit, PrefetchHit)
-    assert (hit, hit.attention_tokens) == (0, 3 * TOKENS_PER_CHUNK)
+    assert (hit, hit.missing_state_boundary) == (0, 3 * TOKENS_PER_CHUNK)

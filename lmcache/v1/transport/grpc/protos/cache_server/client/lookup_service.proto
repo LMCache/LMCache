@@ -22,7 +22,7 @@ message QueryPrefetchStatusRequest {
 
 message QueryPrefetchStatusResponse {
   optional int64 chunk_count = 1;
-  int64 attention_tokens = 2;  // See PrefetchHit.
+  int64 missing_state_boundary = 2;  // See PrefetchHit.
 }
 
 message WaitPrefetchStatusRequest {

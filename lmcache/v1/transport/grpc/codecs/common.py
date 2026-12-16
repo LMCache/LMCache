@@ -31,7 +31,7 @@ def _write_prefetch_hit(
 ) -> None:
     message.chunk_count = value
     # A handler may return a plain int.
-    message.attention_tokens = getattr(value, "attention_tokens", 0)
+    message.missing_state_boundary = getattr(value, "missing_state_boundary", 0)
 
 
 def _read_prefetch_hit(
@@ -39,7 +39,7 @@ def _read_prefetch_hit(
 ) -> PrefetchHit | None:
     if not message.HasField("chunk_count"):
         return None
-    return PrefetchHit(message.chunk_count, message.attention_tokens)
+    return PrefetchHit(message.chunk_count, message.missing_state_boundary)
 
 
 def get_message_codecs() -> tuple[RegisteredMessageCodec[Any, Any], ...]:
