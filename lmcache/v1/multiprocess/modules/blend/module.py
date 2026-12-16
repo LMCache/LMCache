@@ -300,20 +300,18 @@ class BlendModule(
     def _release_unretrieved_locks(self, session: Session) -> None:
         """Release read locks the request's retrieve never consumed.
 
-        Without this, a request that never sends CB_RETRIEVE_PRE_COMPUTED
-        would pin its sparse-prefetched chunks in L1 forever. Session
-        destruction is the safe release point: no retrieve can arrive after.
+        A retry must release them before replacing the session's lookup layout.
         """
         stash = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
         if not stash:
             return
         keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        finish_lookup_read(
-            self._ctx, stash["key"], keys, stash.get("l1_owners"), stash.get("shards")
-        )
+        assert session.lookup_layout is not None
+        desc = session.lookup_layout.shard_replication_desc
+        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"), desc)
         logger.info(
-            "Released %d unretrieved read lock(s) for ended request %s",
+            "Released read locks on %d unretrieved keys for request %s",
             len(keys),
             session.request_id,
         )

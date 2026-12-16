@@ -810,11 +810,8 @@ def test_failed_retrieve_after_unregister_releases_read_locks_at_session_end():
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
     _, gpu_context, rope, _ = _build_plan_engine_and_context(num_groups=1)
-    blend._transfer_module.get_and_touch_context_entry.return_value.cache_context = (
-        gpu_context
-    )
     entry = blend._transfer_module.get_and_touch_context_entry.return_value
-    entry.model_name, entry.world_size, entry.engine_id = "m", 2, "a"
+    entry.cache_context, entry.engine_id = gpu_context, "a"
     blend._cb_rope_state[1] = rope
     registry.unregister("m", 2, "a")
     blocks = [[0] * (key.end // 4)]
@@ -828,10 +825,9 @@ def test_failed_retrieve_after_unregister_releases_read_locks_at_session_end():
     assert storage.outstanding() == 0
 
 
-def test_repeat_lookup_releases_superseded_stash():
-    """A second lookup for the same request (e.g. re-issued after a
-    preemption) replaces the stash; the superseded reservation must be
-    released at overwrite, and the live one at session end."""
+@pytest.mark.parametrize("prefix_hit", [False, True])
+def test_repeat_lookup_releases_superseded_stash(prefix_hit):
+    """A retry releases old sparse locks even when it only hits the prefix."""
     storage = _LockCountingStorageManager()
     ctx = _unretrieved_ctx(storage)
     blend = _unretrieved_blend(ctx)
@@ -839,11 +835,13 @@ def test_repeat_lookup_releases_superseded_stash():
     key, _ = _run_unretrieved_lookup(blend, "req-repeat", tp_replicas=2)
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
-    # Repeat lookup: a fresh reservation is taken and the previous stash's
-    # reservation is released at overwrite — never both held.
+    if prefix_hit:
+        ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = [
+            bytes([i]) for i in range(_UNRETRIEVED_N_CHUNKS)
+        ]
     result = blend.cb_unified_lookup(key, tp_size=2)
     assert result is not None
-    assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
+    assert storage.outstanding() == (0 if prefix_hit else _UNRETRIEVED_N_CHUNKS * 2)
 
     ctx.session_manager.remove("req-repeat")
     assert storage.outstanding() == 0
@@ -937,7 +935,9 @@ def _classify_engine():
     eng._pending_fp_hashes = set()
     eng._stale_strike = {}
     eng._ctx = MagicMock()
-    eng._ctx.session_manager.get_or_create.return_value = SimpleNamespace(extras={})
+    eng._ctx.session_manager.get_or_create.return_value = SimpleNamespace(
+        extras={}, lookup_layout=MagicMock()
+    )
     eng._event_bus = MagicMock()
     eng._token_range_matcher = MagicMock()
     return eng
@@ -985,9 +985,8 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
 
     eng = _classify_engine()
     # Eight ranks share each object, so the lookup took eight locks per key.
-    eng._ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        ShardReplicationDesc(group_tp_replicas=(8,))
-    )
+    session = eng._ctx.session_manager.get_or_create.return_value
+    session.lookup_layout.shard_replication_desc = ShardReplicationDesc((8,))
     key = _classify_key()
     matches = [_classify_match(0, b"whole"), _classify_match(1, b"partial")]
     per_hash_obj_keys = {

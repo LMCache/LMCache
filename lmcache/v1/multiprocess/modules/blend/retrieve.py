@@ -792,6 +792,7 @@ class RetrieveMixin:
             if session is not None
             else None
         )
+        cached = _stash["per_hash"] if _stash else None
         l1_owners = (
             _stash.get("l1_owners")
             if _stash
@@ -802,8 +803,7 @@ class RetrieveMixin:
         # The connector may have dropped matches after the lookup read-locked
         # the full found set; release those orphan locks now (disjoint from
         # all_obj_keys, which retrieve still consumes).
-        if _stash is not None:
-            cached = _stash["per_hash"]
+        if cached is not None:
             retrieved_hashes = {r.hash for r in cb_match_result}
             orphan_keys = [
                 k for h, ks in cached.items() if h not in retrieved_hashes for k in ks
@@ -811,13 +811,9 @@ class RetrieveMixin:
             if orphan_keys:
                 # Nothing will read these keys: release every lock the lookup
                 # took.
-                finish_lookup_read(
-                    self._ctx,
-                    _stash["key"],
-                    orphan_keys,
-                    l1_owners,
-                    _stash.get("shards"),
-                )
+                assert session is not None and session.lookup_layout is not None
+                shards = session.lookup_layout.shard_replication_desc
+                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners, shards)
                 logger.debug(
                     "CB released %d prefetched-but-unretrieved keys (req=%s)",
                     len(orphan_keys),

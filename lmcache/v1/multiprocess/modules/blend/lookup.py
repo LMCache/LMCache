@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from lmcache.v1.multiprocess.modules.blend.matcher import (
         BlendTokenRangeMatcher,
     )
+    from lmcache.v1.multiprocess.session import Session
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -32,7 +33,6 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchPriority,
     PrefetchTaskSpec,
-    ShardReplicationDesc,
     get_request_tags,
     ipc_key_to_grouped_object_keys,
 )
@@ -126,6 +126,7 @@ class LookupMixin:
         _STALE_STRIKE_THRESHOLD: int
 
         def _drain_fingerprints_sync(self) -> None: ...
+        def _release_unretrieved_locks(self, session: "Session") -> None: ...
 
     def _match_fingerprints(self, key: IPCCacheServerKey) -> list[CBMatchResult]:
         """Drain pending registrations, then return raw fingerprint matches
@@ -277,7 +278,7 @@ class LookupMixin:
         hash_to_col: dict[bytes, int],
         avail_rows: list[Bitmap] | None = None,
         l1_owners: dict[ObjectKey, int] | None = None,
-        shards: ShardReplicationDesc | None = None,
+        registration: LayoutDescEntry | None = None,
     ) -> list[CBMatchResult]:
         """Classify each prefetched chunk: found (every key loaded),
         skipped (exists per ``avail_rows`` but not fully staged: no strike,
@@ -311,7 +312,13 @@ class LookupMixin:
                     )
             else:
                 stale_hashes.append(r.hash)
+        session = self._ctx.session_manager.get_or_create(key.request_id)
+        # A long prefetch can outlive its session. Keep the original layout.
+        if session.lookup_layout is None:
+            session.begin_lookup(key, registration)
         if partial_release_keys:
+            assert session.lookup_layout is not None
+            shards = session.lookup_layout.shard_replication_desc
             finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners, shards)
         # Dropped chunks silently shrink coverage — log for diagnosis.
         if stale_hashes or partial_seen:
@@ -359,23 +366,10 @@ class LookupMixin:
                 for r in found_cb_match_result
                 if r.hash in per_hash_obj_keys
             }
-            session = self._ctx.session_manager.get_or_create(key.request_id)
-            # A repeat lookup replaces the stash; release the superseded
-            # reservation first or its locks leak.
-            prev = session.extras.pop(self.UNRETRIEVED_KEYS_EXTRA, None)
-            if prev:
-                finish_lookup_read(
-                    self._ctx,
-                    prev["key"],
-                    [k for ks in prev["per_hash"].values() for k in ks],
-                    prev.get("l1_owners"),
-                    prev.get("shards"),
-                )
             session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
                 "key": key,
                 "per_hash": cache_entry,
                 "l1_owners": l1_owners,
-                "shards": shards,
             }
             session.extras["cb.sparse_l1_owners"] = l1_owners
 
@@ -423,6 +417,11 @@ class LookupMixin:
         chunk_hashes = self._ctx.default_token_hasher.compute_packed_chunk_hashes(
             key.token_bytes
         )
+        session = self._ctx.session_manager.get_or_create(rid)
+        # Release the previous sparse reservation before replacing its layout.
+        self._release_unretrieved_locks(session)
+        session.update_from_key(key)
+        session.begin_lookup(key, registration)
         if not chunk_hashes:
             return None, (), (), 0, False
 
@@ -459,9 +458,6 @@ class LookupMixin:
             fetching_policy="prefix",
         )
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
-        session = self._ctx.session_manager.get_or_create(rid)
-        session.update_from_key(key)
-        session.begin_lookup(key, registration)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
             external_request_id=rid,
@@ -559,13 +555,13 @@ class LookupMixin:
             )
             # Segmented prefix is forced OFF when any prefix row is windowed:
             # only its in-window suffix is loaded, so a gap must truncate.
-            resolved = self._resolve_cb_read_layouts(key, engine_id)
+            resolved_pre = self._resolve_cb_read_layouts(key, engine_id)
             use_segmented = self._segmented_prefix and not (
-                resolved is not None
+                resolved_pre is not None
                 and any(
-                    resolved[2].attn_desc.num_chunks_in_sw[gid]
+                    resolved_pre[2].attn_desc.num_chunks_in_sw[gid]
                     != FULL_ATTENTION_WINDOW_CHUNKS
-                    for gid in resolved[0].prefix_gids
+                    for gid in resolved_pre[0].prefix_gids
                 )
             )
             (
@@ -574,7 +570,7 @@ class LookupMixin:
                 prefix_windows,
                 prefix_n_chunks,
                 prefix_no_ctx,
-            ) = self._submit_prefix_leg(key, resolved)
+            ) = self._submit_prefix_leg(key, resolved_pre)
             # With a coordinator the fleet directory is the only match source;
             # skip the local matcher.
             matches: list[CBMatchResult]
@@ -603,7 +599,7 @@ class LookupMixin:
                 prefix_windows=prefix_windows,
                 prefix_num_chunks=prefix_n_chunks,
                 no_gpu_context=prefix_no_ctx,
-                resolved=resolved,
+                resolved=resolved_pre,
             )
             job.segmented = use_segmented
             job.coord_submitted = self._submit_coordinator_match(key)
@@ -734,7 +730,7 @@ class LookupMixin:
                 job.hash_to_col or {},
                 job.avail_rows,
                 l1_owners=job.l1_owners,
-                shards=job.resolved[2].shard_replication_desc,
+                registration=job.resolved[2],
             )
             # Resolve again over what actually landed (a safety net: the
             # set was already resolved before the prefetch).
