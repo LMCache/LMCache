@@ -51,8 +51,8 @@ from tests.v1.distributed.utils import single_row_spec
 import lmcache.v1.mp_observability.event_bus as _bus_module
 
 pytestmark = pytest.mark.skip(
-    reason="storage-level trace replay is disabled until the StorageManager "
-    "interface is frozen"
+    reason="storage-level trace replay is temporarily disabled until the "
+    "StorageManager refactoring is done"
 )
 
 # ---------------------------------------------------------------------------

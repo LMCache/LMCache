@@ -357,8 +357,8 @@ def test_single_manager_write_prefetch_and_read(
 
 
 @pytest.mark.skip(
-    reason="storage-level trace replay is disabled until the "
-    "StorageManager interface is frozen"
+    reason="storage-level trace replay is temporarily disabled until the "
+    "StorageManager refactoring is done"
 )
 def test_single_l1_completion_trace_replays_without_process_local_owners(
     storage_factory: StorageFactory,
@@ -400,8 +400,8 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
 
 
 @pytest.mark.skip(
-    reason="storage-level trace replay is disabled until the "
-    "StorageManager interface is frozen"
+    reason="storage-level trace replay is temporarily disabled until the "
+    "StorageManager refactoring is done"
 )
 def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     storage_factory: StorageFactory,

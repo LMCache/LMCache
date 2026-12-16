@@ -106,8 +106,8 @@ class TestCallDispatcher:
 
 
 @pytest.mark.skip(
-    reason="storage-level trace replay is disabled until the "
-    "StorageManager interface is frozen"
+    reason="storage-level trace replay is temporarily disabled until the "
+    "StorageManager refactoring is done"
 )
 class TestDefaultDispatcher:
     def test_registers_all_v1_qualnames(self):

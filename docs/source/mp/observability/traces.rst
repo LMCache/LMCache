@@ -176,11 +176,8 @@ Trace Recording
 
 .. warning::
 
-   ``--trace-level storage`` is temporarily disabled while the
-   ``StorageManager`` interface is being frozen: the server
-   refuses it at startup, and ``lmcache trace replay`` refuses to run. The
-   methods named below are being renamed and removed, so a trace recorded
-   now could not be replayed. ``--trace-level events`` is not affected.
+   ``--trace-level storage`` is temporarily disabled until the
+   StorageManager refactoring is done.
 
 When ``--trace-level storage`` is set, LMCache records every call to
 ``StorageManager.{reserve_write, finish_write, submit_prefetch_task,

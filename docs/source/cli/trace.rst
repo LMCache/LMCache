@@ -19,12 +19,9 @@ emits for the MP coordinator. It has three sub-commands:
 
 .. warning::
 
-   ``replay`` and ``storage``-level recording are temporarily disabled while
-   the ``StorageManager`` interface is being frozen: ``replay``
-   exits with status ``1`` and ``--trace-level storage`` is refused at server
-   startup. A ``storage`` trace names the ``StorageManager`` methods it
-   recorded, and those are changing, so it could not be replayed. ``info``,
-   ``replay-events`` and the ``events`` level work as described below.
+   Storage-level trace recording (``--trace-level storage``) and replay
+   (``lmcache trace replay``) are temporarily disabled until the
+   StorageManager refactoring is done.
 
 Trace *capture* is not a ``trace`` sub-command — recording is bound to a live
 server via ``lmcache server --trace-level {storage,events} [--trace-output ...]``
@@ -103,12 +100,6 @@ The only argument is the positional ``FILE`` (path to a ``.lct`` trace file).
 
 replay
 ------
-
-.. note::
-
-   Temporarily disabled: ``lmcache trace replay`` prints one
-   message saying so and exits with status ``1`` without reading the file.
-   This section describes the command as it will work when re-enabled.
 
 Reissue every recorded call against a fresh ``StorageManager``, honoring the
 recorded inter-call timings. ``replay`` accepts ``storage`` files only; an

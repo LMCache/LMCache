@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``lmcache trace replay`` is disabled while the StorageManager interface
-is being frozen."""
+"""``lmcache trace replay`` is temporarily disabled."""
 
 # Third Party
 import pytest
@@ -23,5 +22,5 @@ def test_replay_refuses_with_one_message(tmp_path, capsys):
         )
     assert exc.value.code == 1
     err = capsys.readouterr().err
-    assert "storage-level trace replay is temporarily disabled" in err
+    assert "temporarily disabled" in err
     assert not out_dir.exists()
