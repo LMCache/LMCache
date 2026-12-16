@@ -705,7 +705,11 @@ class StorageManager:
             adapter.submit_touch(keys)
 
     def delete_l1_keys(
-        self, keys: list[ObjectKey], force: bool = False
+        self,
+        keys: list[ObjectKey],
+        force: bool = False,
+        *,
+        l1_manager_id: int | None = None,
     ) -> tuple[int, int]:
         """Delete the given keys from L1.
 
@@ -713,6 +717,7 @@ class StorageManager:
             keys (list[ObjectKey]): List of object keys to delete.
             force (bool): When True, delete even read/write-locked keys; else
                 skip them.
+            l1_manager_id: Only delete the keys in this L1 manager.
 
         Returns:
             tuple[int, int]: ``(deleted, skipped)`` -- the number of keys removed
@@ -722,6 +727,8 @@ class StorageManager:
         """
         results: dict[ObjectKey, L1Error] = {}
         for manager in self._l1_managers:
+            if l1_manager_id is not None and manager.l1_manager_id != l1_manager_id:
+                continue
             for key, error in manager.delete(keys, force=force).items():
                 if error == L1Error.KEY_IS_LOCKED or (
                     error != L1Error.KEY_NOT_EXIST
