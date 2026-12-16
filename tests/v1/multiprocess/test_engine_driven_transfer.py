@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from enum import IntEnum
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from unittest.mock import MagicMock, PropertyMock, patch
 import os
@@ -2262,6 +2263,213 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             management.close()
             module.close()
         create_cleanup.return_value.stop.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("configured_ttl", "expected_ttl"),
+    [(None, 600.0), (240, 240.0)],
+    ids=["default-600s", "custom-l1-240s"],
+)
+def test_abandoned_shm_prepare_records_expire_after_write_lease_ttl(
+    server_module_factory: ServerModuleFactory,
+    configured_ttl: int | None,
+    expected_ttl: float,
+) -> None:
+    """Abandoned SHM store PREPARE records expire once the L1 write lease elapses.
+
+    Active workers that keep pinging remain registered, observation expiry at
+    120s leaves live SHM write records intact, and write-lease expiry purges
+    abandoned entries from ``_pending_shm_writes`` and aborts them rather than
+    calling ``finish_write``.
+    """
+    tensor = torch.ones(2, 2, 8, 16)
+    storage = MagicMock()
+    if configured_ttl is not None:
+        storage.l1_managers.return_value = [
+            SimpleNamespace(
+                config=SimpleNamespace(tag="_default", write_ttl_seconds=configured_ttl)
+            )
+        ]
+    else:
+        storage.l1_managers.return_value = []
+
+    def _reserve_write(obj_keys: list[Any], _layout: Any) -> dict[Any, MagicMock]:
+        out: dict[Any, MagicMock] = {}
+        for idx, obj_key in enumerate(obj_keys):
+            mem = MagicMock(
+                tensor=tensor, shm_offset=idx * 4096, shm_byte_length=tensor.nbytes
+            )
+            mem.get_l1_manager.return_value = 0
+            out[obj_key] = mem
+        return out
+
+    storage.reserve_write.side_effect = _reserve_write
+
+    with (
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer."
+            "create_periodic_thread"
+        ) as create_cleanup,
+        patch(
+            "lmcache.v1.multiprocess.modules.management.create_periodic_thread"
+        ) as create_reaper,
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer.time", wraps=time
+        ) as clock,
+    ):
+        module, _, _, ctx = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="abandoned-prepare", pool_size=8192
+            ),
+            mock_storage=storage,
+        )
+        clock.monotonic.return_value = 1000.0
+        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        management = ManagementModule(
+            ctx,
+            liveness_targets=[module],
+            worker_reap_timeout_seconds=30.0,
+            worker_registration_grace_seconds=3600.0,
+        )
+        try:
+            # First Party
+            from lmcache.v1.common.custom_types import IPCCacheServerKey
+
+            cleanup = create_cleanup.call_args.kwargs["execute_fn"]
+            reap = create_reaper.call_args.kwargs["execute_fn"]
+            keys = [
+                IPCCacheServerKey.from_token_ids(
+                    "m",
+                    1,
+                    0,
+                    [i + 1] * 8,
+                    0,
+                    8,
+                    f"abandoned-{i}",
+                )
+                for i in range(3)
+            ]
+            for key in keys:
+                resp = module.prepare_store(key, 1)
+                assert len(resp.context["slots"]) == 1
+
+            assert len(module._pending_shm_writes) == 3
+            assert len(module._pending_shm_write_times) == 3
+
+            # Past 120s observation timeout, still within write lease TTL.
+            clock.monotonic.return_value = 1000.0 + 181.0
+            management.ping(1)
+            reap()
+            summary_obs = cleanup()
+            assert summary_obs.message == "expired=3"
+            assert module.tracked_instance_count() == 1
+            assert len(module._pending_shm_writes) == 3
+            assert len(module._pending_shm_write_times) == 3
+            storage.abort_write.assert_not_called()
+            storage.finish_write.assert_not_called()
+
+            # Past write lease TTL while worker stays alive.
+            clock.monotonic.return_value = 1000.0 + expected_ttl + 1.0
+            management.ping(1)
+            reap()
+            summary_ttl = cleanup()
+            assert "expired_shm_writes=3" in summary_ttl.message
+            assert module.tracked_instance_count() == 1
+            assert len(module._pending_shm_writes) == 0
+            assert len(module._pending_shm_write_times) == 0
+            assert storage.abort_write.call_count == 3
+            storage.finish_write.assert_not_called()
+
+            # Late commit after expiry must fail without admitting unwritten data.
+            assert module.commit_store(keys[0], 1, b"") is False
+            storage.finish_write.assert_not_called()
+        finally:
+            management.close()
+            module.close()
+
+
+def test_late_shm_commit_store_rejected_after_write_lease_ttl_before_cleanup(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """A late SHM commit after write-lease expiry fails and aborts before cleanup."""
+    tensor = torch.ones(2, 2, 8, 16)
+    memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
+    memory_obj.get_l1_manager.return_value = 0
+
+    with (
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer."
+            "create_periodic_thread"
+        ),
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer.time", wraps=time
+        ) as clock,
+    ):
+        module, storage, _, _ = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="late-commit", pool_size=8192
+            )
+        )
+        storage.reserve_write.return_value = {"obj": memory_obj}
+        clock.monotonic.return_value = 1000.0
+        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        try:
+            key = _default_key()
+            resp = module.prepare_store(key, 1)
+            assert len(resp.context["slots"]) == 1
+            assert len(module._pending_shm_writes) == 1
+
+            clock.monotonic.return_value = 1600.0
+            assert module.commit_store(key, 1, b"") is False
+            assert len(module._pending_shm_writes) == 0
+            assert len(module._pending_shm_write_times) == 0
+            storage.abort_write.assert_called_once_with(["obj"], l1_owners={"obj": 0})
+            storage.finish_write.assert_not_called()
+        finally:
+            module.close()
+
+
+def test_shm_prepare_store_overwrite_aborts_only_superseded_keys(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """Re-preparing the same transfer key aborts only keys not in the new set."""
+    tensor = torch.ones(2, 2, 8, 16)
+
+    def _mem() -> MagicMock:
+        mem = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
+        mem.get_l1_manager.return_value = 0
+        return mem
+
+    with patch(
+        "lmcache.v1.multiprocess.modules.engine_driven_transfer.create_periodic_thread"
+    ):
+        module, storage, _, _ = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="overwrite-prepare", pool_size=8192
+            )
+        )
+        storage.reserve_write.side_effect = [
+            {"k1": _mem(), "k2": _mem()},
+            {"k2": _mem(), "k3": _mem()},
+        ]
+        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        try:
+            key = _default_key()
+            with patch.object(
+                module,
+                "_resolve_single_group_obj_keys",
+                side_effect=[["k1", "k2"], ["k2", "k3"]],
+            ):
+                module.prepare_store(key, 1)
+                module.prepare_store(key, 1)
+
+            storage.abort_write.assert_called_once_with(["k1"], l1_owners={"k1": 0})
+            assert module.commit_store(key, 1, b"") is True
+            storage.finish_write.assert_called_once_with(
+                ["k2", "k3"], l1_owners={"k2": 0, "k3": 0}
+            )
+        finally:
+            module.close()
 
 
 def test_server_pairs_interleaved_worker_transfers(

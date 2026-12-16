@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 import abc
+import time
 
 # Third Party
 import torch
@@ -46,6 +47,15 @@ def _dtype_to_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
+def abort_shm_write(storage_manager: Any, owners: dict[ObjectKey, int]) -> None:
+    """Abort and discard uncommitted SHM write reservations when supported."""
+    if not owners:
+        return
+    abort_write = getattr(storage_manager, "abort_write", None)
+    if callable(abort_write):
+        abort_write(list(owners.keys()), l1_owners=owners)
+
+
 def create_transfer_strategy(
     storage_manager: "StorageManager",
     *,
@@ -56,6 +66,9 @@ def create_transfer_strategy(
     pending_reads: dict[TransferKey, list[ObjectKey]],
     pending_lock: LockType,
     transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
+    pending_write_times: dict[TransferKey, float] | None = None,
+    write_ttl_seconds: float | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> "TransferStrategy":
     """Create the non-GPU transfer strategy for a registered context.
 
@@ -69,6 +82,11 @@ def create_transfer_strategy(
         pending_lock: Lock guarding shared pending SHM reservation state.
         transfer_key_factory: Factory for `(instance_id, key, tags)` lookup keys
             used in the pending SHM reservation maps.
+        pending_write_times: Optional map recording each pending SHM write's
+            monotonic preparation timestamp for write-lease expiry.
+        write_ttl_seconds: Optional L1 write-lease TTL in seconds used to reject
+            late SHM store commits after the reservation lease has elapsed.
+        clock: Optional monotonic clock callable (defaults to ``time.monotonic``).
 
     Returns:
         ``ShmTransferStrategy`` when SHM is configured with a non-empty pool name and
@@ -85,6 +103,9 @@ def create_transfer_strategy(
             fallback_strategy=InlineTransferStrategy(
                 storage_manager, read_owner_resolver
             ),
+            pending_write_times=pending_write_times,
+            write_ttl_seconds=write_ttl_seconds,
+            clock=clock,
         )
 
     logger.info("Using safe inline engine-driven transfer strategy")
@@ -509,6 +530,9 @@ class ShmTransferStrategy(TransferStrategy):
         pending_lock: LockType,
         transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
         fallback_strategy: InlineTransferStrategy,
+        pending_write_times: dict[TransferKey, float] | None = None,
+        write_ttl_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         """Initialize SHM transfer strategy.
 
@@ -520,6 +544,10 @@ class ShmTransferStrategy(TransferStrategy):
             transfer_key_factory: Factory for `(instance_id, key, tags)` transfers.
             fallback_strategy: Safe inline fallback for non-empty ``cpu_data``
                 payloads.
+            pending_write_times: Optional map storing each pending write's
+                monotonic preparation time.
+            write_ttl_seconds: Optional L1 write-lease TTL in seconds.
+            clock: Optional monotonic clock callable (defaults to ``time.monotonic``).
         """
         self._storage_manager = storage_manager
         self._pending_writes = pending_writes
@@ -527,6 +555,9 @@ class ShmTransferStrategy(TransferStrategy):
         self._pending_lock = pending_lock
         self._transfer_key_factory = transfer_key_factory
         self._fallback_strategy = fallback_strategy
+        self._pending_write_times = pending_write_times
+        self._write_ttl_seconds = write_ttl_seconds
+        self._clock = clock or time.monotonic
 
     def prepare_store(
         self,
@@ -611,8 +642,16 @@ class ShmTransferStrategy(TransferStrategy):
                 empty["group_ids"] = []
             return PrepareStoreResponse(context=empty)
         transfer_key = self._transfer_key_factory(key, instance_id)
+        prepared_at = self._clock()
         with self._pending_lock:
+            previous = self._pending_writes.get(transfer_key)
             self._pending_writes[transfer_key] = owners
+            if self._pending_write_times is not None:
+                self._pending_write_times[transfer_key] = prepared_at
+        if previous:
+            superseded = {k: v for k, v in previous.items() if k not in owners}
+            if superseded:
+                abort_shm_write(self._storage_manager, superseded)
         ctx: dict[str, Any] = {"slots": slots, "chunk_indices": chunk_indices}
         if grouped:
             ctx["group_ids"] = group_ids
@@ -648,7 +687,26 @@ class ShmTransferStrategy(TransferStrategy):
         transfer_key = self._transfer_key_factory(key, instance_id)
         with self._pending_lock:
             pending = self._pending_writes.pop(transfer_key, None)
+            prepared_at = (
+                self._pending_write_times.pop(transfer_key, None)
+                if self._pending_write_times is not None
+                else None
+            )
         if pending is None:
+            return False
+        if (
+            prepared_at is not None
+            and self._write_ttl_seconds is not None
+            and self._clock() - prepared_at >= self._write_ttl_seconds
+        ):
+            logger.warning(
+                "Rejecting late SHM store commit for instance %d "
+                "(request_id=%s) after write lease TTL (%.1fs)",
+                instance_id,
+                key.request_id,
+                self._write_ttl_seconds,
+            )
+            abort_shm_write(self._storage_manager, pending)
             return False
         if pending:
             self._storage_manager.finish_write(list(pending.keys()), l1_owners=pending)
