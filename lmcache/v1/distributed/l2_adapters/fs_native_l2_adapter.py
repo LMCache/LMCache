@@ -11,15 +11,21 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Optional
+import os
+import weakref
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
         L1MemoryDesc,
     )
+    from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+        BorrowedKeys,
+    )
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
 )
@@ -38,6 +44,11 @@ logger = init_logger(__name__)
 # ceiling, which takes a few hundred reads in flight.  Idle readers hold no
 # file descriptor.
 DEFAULT_NUM_READ_WORKERS = 256
+
+# The borrowed keys of each directory, shared by its adapters.
+_BORROWED: weakref.WeakValueDictionary[str, BorrowedKeys] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def _validate_non_negative_int(name: str, raw: object) -> int:
@@ -261,6 +272,7 @@ def _create_fs_native_l2_adapter(
     # Lazy import to avoid circular dependency
     # First Party
     from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (  # noqa: E501
+        BorrowedKeys,
         NativeConnectorL2Adapter,
     )
 
@@ -317,6 +329,12 @@ def _create_fs_native_l2_adapter(
         },
         borrow_source=f"file://{config.base_path}" if borrow else "",
         read_align_bytes=align,
+        borrowed=_BORROWED.setdefault(
+            os.path.realpath(config.base_path), BorrowedKeys()
+        ),
+        is_stored=lambda key: os.path.exists(
+            os.path.join(config.base_path, encode_fs_filename(key))
+        ),
     )
 
 

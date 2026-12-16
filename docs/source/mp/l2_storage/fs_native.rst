@@ -26,8 +26,8 @@ I/O queue depth on a single Python thread.
   GPU with unified memory (e.g. DGX Spark), a shadow L1
   (``--l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}'``),
   and a copy adapter on the same ``base_path``, listed after it, to store.
-  Give both the same ``use_odirect``, and neither an ``eviction`` block:
-  eviction does not see borrowed files in use.
+  Give both the same ``use_odirect``; an ``eviction`` block goes on the copy
+  adapter.
 - ``read_ahead_size`` (int, optional): Trigger filesystem readahead by
   issuing a warm-up read of this many bytes at open time.  This is skipped
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.

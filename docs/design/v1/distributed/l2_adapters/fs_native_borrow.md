@@ -4,9 +4,9 @@
 unified-memory hosts without GDS.
 
 ```text
-prefetch: lookup (L2 lock) -> bind a (STORAGE, SHADOW) L1 view, which takes its own L2 lock
+prefetch: lookup (L2 lock) -> bind a (STORAGE, SHADOW) L1 view, which holds the key
 retrieve: NvmeDmaContext: read_many (O_DIRECT) -> pinned host slots -> kernels -> paged KV
-release:  L1 frees the view -> lease ends -> L2 unlock
+release:  L1 frees the view -> lease ends -> hold released
 ```
 
 - **Staging** is server-owned: two sets of `max_batch_size` slots, used in
@@ -16,7 +16,9 @@ release:  L1 frees the view -> lease ends -> L2 unlock
 - **Discrete GPUs** are refused at registration
   (`DeviceSpec.has_unified_memory`): borrowed files have no route into GPU
   staging yet, neither a GDS read nor a host-to-GPU copy.
-- **No eviction:** the view's lock is the borrower's own. The copy adapter
-  sees neither it nor the borrowed reads, so its eviction could delete a file
-  before its retrieve, which then fails, and would drop hot keys first.
+- **Eviction:** the adapters of one directory share their `BorrowedKeys`.
+  `delete` skips a held key, which eviction retries later, and a borrow counts
+  as a use in the copy adapter's policy. A key deleted between lookup and bind
+  is a miss. Another server sharing the directory is not covered: if it deletes
+  a held file, the retrieve fails.
 - **Limits:** reads block the retrieve thread; the key address map only grows.
