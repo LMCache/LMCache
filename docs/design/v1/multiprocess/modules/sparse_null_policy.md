@@ -73,6 +73,19 @@ by the transfer helper. Block IDs are therefore staged with the existing
 slice-only behavior; a null ID may be present in the staged tensor, but it is
 outside every launched kernel's block-ID range and is never dereferenced.
 
+The kept-window rule is applied by the lmcache-driven full-chunk store
+(`store_with_chunk_mask`) and by the engine-driven worker. It leaves three
+places unchanged:
+
+- The unfull-chunk store (`_store_unfull_chunk_objects`) still skips an object
+  group only when every block ID of the unfull chunk is the sentinel.
+- The SGLang connector's admission check (`_store_group_blocks_are_valid`)
+  returns `True` for every `recurrent_state` group without inspecting the null
+  sentinel. The connector submits such a store, and only the rule above skips
+  the chunk.
+- The `qstore` plugin module stages the downsampled block IDs without a
+  null-block check.
+
 Connectors that use an unallocated sentinel such as `-1` must put only kernel
 groups with a shared presence domain in the same object group. ATOM satisfies
 this contract because its native STATE image is indivisible: every STATE

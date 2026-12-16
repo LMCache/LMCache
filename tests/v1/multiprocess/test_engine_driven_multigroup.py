@@ -1263,8 +1263,8 @@ def test_store_multigroup_leaves_out_chunk_whose_kept_window_is_null(
         "req", MagicMock(), kv, [[0, 0, 4, 0], [0, 6]], MagicMock(), 2
     )
     assert future.result(timeout=1) is True
-    # Group 0's only chunk is skipped, so it is never gathered; group 1 stores
-    # chunk 1 and its payload is the only non-empty one.
+    # Both chunks of group 0 end in the null block, so group 0 is never
+    # gathered; group 1 skips chunk 0 and stores chunk 1.
     assert [c.get("chunk_indices") for c in calls] == [[1]]
     assert committed == [[([], []), ([1], ["chunk1"])]]
 
