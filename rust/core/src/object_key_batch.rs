@@ -4,7 +4,7 @@ use super::object_key_identity::{
     KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
 };
 use num_bigint::BigInt;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOverflowError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -189,9 +189,40 @@ impl ObjectKeyBatch {
     }
 
     /// Check for repeated identities in the current view.
-    fn has_duplicates(&self) -> bool {
-        let mut seen = HashSet::new();
-        self.keys().any(|key| !seen.insert(key))
+    fn has_duplicates(&self) -> PyResult<bool> {
+        fn repeated<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> PyResult<bool> {
+            let mut seen = HashSet::new();
+            for item in items {
+                seen.try_reserve(1)
+                    .map_err(|_| PyMemoryError::new_err("cannot allocate duplicate check"))?;
+                if !seen.insert(item) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        if self.len() < 2 {
+            return Ok(false);
+        }
+        if let ObjectKeyBatchData::Grid {
+            hashes,
+            hash_ranges,
+            kv_ranks,
+            ..
+        } = self.data.as_ref()
+        {
+            let chunks = match hash_ranges {
+                HashRanges::Offsets(offsets) => offsets.len() - 1,
+                HashRanges::Fixed(width) => hashes.as_ref().len() / width,
+            };
+            // A complete grid repeats a key exactly when either axis repeats.
+            if self.selection.is_none() && self.len() == chunks * kv_ranks.len() {
+                let chunk_hashes = (0..chunks).map(|i| &hashes.as_ref()[hash_ranges.range(i)]);
+                return Ok(repeated(kv_ranks.iter())? || repeated(chunk_hashes)?);
+            }
+        }
+        repeated(self.keys())
     }
 
     /// Snapshot the hashes, ranks and one group's common identity fields.

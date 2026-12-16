@@ -4,13 +4,20 @@ The extension `lmcache.v1.distributed._rust_core` exports `ObjectKeyIdentity`,
 `ObjectKeyBatch`, and `MemoryHandle`. The Python dataclass and the server
 keep their current implementation.
 
-To migrate trusted native identity pickles with `@` in `model_name`, load them
-in an environment with the extension version that wrote them. Export the six
-constructor fields as plain Python data in this order: `chunk_hash`, `kv_rank`,
-`model_name`, `object_group_id`, `cache_salt`, and `dict(tags)`. Pickle those
-field tuples to transfer them to the new environment, where they can be loaded
-without importing the old identity class. Choose a distinct valid replacement
-for each legacy model name and use the same mapping wherever those keys are
+Trusted native identity pickles need migration if `model_name` contains `@`,
+`object_group_id` is negative, or `cache_salt` contains `@`, `/`, `\` or NUL
+or exceeds 128 Python characters. The new constructor rejects these values
+when reconstructing an identity.
+
+Load affected pickles with the extension version that wrote them. Export the
+six constructor fields as plain Python data in this order: `chunk_hash`,
+`kv_rank`, `model_name`, `object_group_id`, `cache_salt`, and `dict(tags)`.
+Pickle those field tuples to transfer them to the new environment, where they
+can be loaded without importing the old identity class.
+
+For each affected field, map each distinct invalid value to a distinct valid
+replacement that does not collide with any existing valid value in that field.
+Keep valid values unchanged and use the same mappings wherever keys are
 produced or looked up. Pass the migrated fields to `ObjectKeyIdentity` in the
 new environment and pickle the resulting identities.
 
