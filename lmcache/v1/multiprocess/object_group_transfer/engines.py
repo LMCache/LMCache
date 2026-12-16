@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Sequence, cast
+from typing import Hashable, Mapping, Sequence, cast
 import enum
 
 # Third Party
@@ -69,10 +69,10 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 
 
 class _L1TagLookup(AttachedDMA):
-    """The storage manager's L1 tag lookup, held with the DMA contexts."""
+    """The storage manager's L1 tags by id, held with the DMA contexts."""
 
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
-        self.get_l1_memory_tags = get_l1_memory_tags
+    def __init__(self, l1_memory_tags: Mapping[int, MemoryTags]) -> None:
+        self.l1_memory_tags = l1_memory_tags
 
     def close(self) -> None:
         """Nothing to release."""
@@ -102,7 +102,7 @@ def select_engine(
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
-    return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
+    return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {
@@ -146,8 +146,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
-    l1_memory_tags: Sequence[MemoryTags] = (),
+    l1_memory_tags: Mapping[int, MemoryTags],
 ) -> None:
     """Build and attach one context per engine.
 
@@ -156,9 +155,8 @@ def build_dma_contexts(
 
     Args:
         cache_context: A cache context without DMA contexts.
-        get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
-            storage manager; select_engine asks it.
-        l1_memory_tags: Tags of every L1 the server has.
+        l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
+            storage manager; select_engine looks objects' L1s up in it.
 
     Raises:
         ValueError: If an L1 borrows files and the device has no unified
@@ -166,7 +164,8 @@ def build_dma_contexts(
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    if MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW) in l1_memory_tags:
+    borrowed_files = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
+    if borrowed_files in l1_memory_tags.values():
         device = cache_context.device
         spec = get_device_spec(device.type)
         if spec is None or not spec.has_unified_memory(device):
@@ -176,7 +175,7 @@ def build_dma_contexts(
                 "Use load_mode 'copy' with a DRAM L1, or a GDS L1"
             )
     contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
+        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():

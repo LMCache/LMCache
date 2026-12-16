@@ -131,12 +131,12 @@ def select_engine(cache_context, memory_obj) -> TransferEngine:
     l1_manager_id = memory_obj.get_l1_manager()     # stamped at reserve
     if l1_manager_id is None:                       # no L1 owns it: host memory
         return GPU_DMA
-    return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
+    return ENGINE_BY_MEMORY_TAGS[l1_memory_tags[l1_manager_id]]
 ```
 
-`get_l1_memory_tags` is `StorageManager.get_l1_memory_tags`: the storage
-manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
-`build_dma_contexts(cache_context, get_l1_memory_tags)`, which keeps it with
+`l1_memory_tags` is the map `StorageManager.get_l1_memory_tags()` returns, from
+L1 id to tags; the L1s are fixed at startup. `register_kv_cache` hands it to
+`build_dma_contexts(cache_context, l1_memory_tags)`, which keeps it with
 the cache context's DMA contexts, so the transfer package needs no storage
 manager and no global. An id the storage manager does not know raises
 `LookupError`. Every L1 that exists today selects the engine it did before. No

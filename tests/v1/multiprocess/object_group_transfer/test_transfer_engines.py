@@ -39,7 +39,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
-from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts, no_l1
+from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
 
 GPU = TransferEngine.GPU_DMA
@@ -59,7 +59,7 @@ _TAGS_BY_L1 = {
 
 def _cache_context() -> MagicMock:
     """A cache context whose storage manager has L1 managers 1 to 6."""
-    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1.__getitem__)
+    return attach_dma_contexts(MagicMock(), _TAGS_BY_L1)
 
 
 def _owned_by(l1_manager_id: int | None) -> MemoryObj:
@@ -129,7 +129,7 @@ def test_borrowed_files_need_unified_memory(
     spec = MagicMock(has_unified_memory=lambda device: unified)
     monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
     with outcome:
-        build_dma_contexts(MagicMock(), no_l1, [MemoryTags(segment, residency)])
+        build_dma_contexts(MagicMock(), {1: MemoryTags(segment, residency)})
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
