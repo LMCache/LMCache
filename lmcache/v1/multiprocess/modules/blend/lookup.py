@@ -375,7 +375,9 @@ class LookupMixin:
                     prev.get("l1_owners"),
                     session.lookup_layout.shard_replication_desc,
                 )
-            # The prefetch may have outlived the original session.
+            # Keep the lookup layout for sparse lock cleanup, even if the
+            # original session expired during prefetch. Calling begin_lookup()
+            # here would clear the prefix results.
             session.lookup_layout = registration
             session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
                 "key": key,
