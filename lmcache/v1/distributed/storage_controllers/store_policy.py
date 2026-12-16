@@ -197,5 +197,20 @@ class BufferOnlyStorePolicy(DefaultStorePolicy):
         return list(keys)
 
 
+class ControllerStorePolicy(DefaultStorePolicy):
+    """Store nothing to L2 when a key is written.
+    CachePolicy can control cache movements through cache actions
+    (``POST /cache/actions``), including what reaches L2."""
+
+    def select_store_targets(
+        self,
+        keys: list[ObjectKey],
+        adapters: list[L2AdapterDescriptor],
+    ) -> dict[int, list[ObjectKey]]:
+        """Store nothing at write time."""
+        return {}
+
+
 register_store_policy("default", DefaultStorePolicy)
 register_store_policy("skip_l1", BufferOnlyStorePolicy)
+register_store_policy("controller", ControllerStorePolicy)
