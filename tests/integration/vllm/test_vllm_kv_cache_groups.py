@@ -681,6 +681,29 @@ def test_vllm_mamba_cache_mode(
     assert vllm_mamba_cache_mode(vllm_config, kv_cache_config) == expected
 
 
+@pytest.mark.parametrize("project_worker_groups", [False, True], ids=["pp1", "pp2"])
+def test_vllm_mamba_cache_mode_with_global_groups(
+    project_worker_groups: bool,
+) -> None:
+    """Mamba detection includes layers on other pipeline stages."""
+    attention = SimpleNamespace(kv_cache_specs={"layer.0": AttentionSpec(16)})
+    mamba = SimpleNamespace(kv_cache_specs={"layer.1": MambaSpec(16)})
+    global_groups = (attention, mamba)
+    worker_groups = (
+        [attention, SimpleNamespace(kv_cache_specs={})]
+        if project_worker_groups
+        else list(global_groups)
+    )
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=worker_groups, global_kv_cache_groups=global_groups
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True)
+    )
+
+    assert vllm_mamba_cache_mode(vllm_config, kv_cache_config) == "align"
+
+
 @dataclass
 class CircularBufferSpec(AttentionSpec):
     """Per-request scratch ring (QSA compressor state); opts out of caching."""
