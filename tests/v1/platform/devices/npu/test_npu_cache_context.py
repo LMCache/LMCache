@@ -289,6 +289,65 @@ def test_device_spec_creates_npu_cache_context(
     assert created["chunk"] == 128
 
 
+def test_stage_block_ids_pins_host_source_for_npu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NpuCacheContext stages flattened group indices via NPU-pinned host memory."""
+    pinned_calls: list[tuple[list[int], object]] = []
+
+    class _FakeHostTensor:
+        def __init__(self, values: list[int], pinned: bool = False) -> None:
+            self.values = values
+            self.pinned = pinned
+
+        def pin_memory(self, device: object = None) -> "_FakeHostTensor":
+            pinned_calls.append((list(self.values), device))
+            return _FakeHostTensor(self.values, pinned=True)
+
+    class _FakeBufferSlice:
+        def __init__(self, parent: "_FakeDeviceBuffer", start: int, stop: int) -> None:
+            self.parent = parent
+            self.bounds = (start, stop)
+
+        def copy_(self, source: _FakeHostTensor, non_blocking: bool = False) -> None:
+            assert source.pinned is True
+            assert non_blocking is True
+            self.parent.copied = list(source.values)
+
+    class _FakeDeviceBuffer:
+        def __init__(self, capacity: int) -> None:
+            self.shape = (capacity,)
+            self.copied: list[int] | None = None
+
+        def __getitem__(self, key: slice) -> _FakeBufferSlice:
+            return _FakeBufferSlice(self, key.start or 0, key.stop or 0)
+
+    class _TestContext(NpuCacheContext):
+        def __init__(self, capacity: int) -> None:
+            self.block_ids_buffer_ = _FakeDeviceBuffer(capacity)  # type: ignore[assignment]
+
+    monkeypatch.setattr(
+        torch,
+        "frombuffer",
+        lambda buf, dtype: _FakeHostTensor(list(buf)),
+    )
+
+    ctx = _TestContext(capacity=8)
+    views = ctx.stage_block_ids([[10, 20], [], [30]])
+    assert [v.bounds for v in views] == [(0, 2), (2, 2), (2, 3)]  # type: ignore[attr-defined]
+    assert pinned_calls == [([10, 20, 30], "npu")]
+    assert ctx.block_ids_buffer_.copied == [10, 20, 30]  # type: ignore[attr-defined]
+
+    empty_ctx = _TestContext(capacity=8)
+    empty_views = empty_ctx.stage_block_ids([[], []])
+    assert [v.bounds for v in empty_views] == [(0, 0), (0, 0)]  # type: ignore[attr-defined]
+    assert empty_ctx.block_ids_buffer_.copied is None  # type: ignore[attr-defined]
+
+    small_ctx = _TestContext(capacity=2)
+    with pytest.raises(ValueError, match="exceeds the pre-allocated buffer"):
+        small_ctx.stage_block_ids([[1, 2, 3]])
+
+
 @requires_npu
 @pytest.mark.npu
 def test_temp_buffer_allocates_on_device() -> None:
