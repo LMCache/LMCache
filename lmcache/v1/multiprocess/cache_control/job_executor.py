@@ -3,13 +3,13 @@
 See lmcache/v1/distributed/cache_policy/actions.py for the action types."""
 
 # Standard
-from collections import Counter
 from collections.abc import Sequence
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.cache_policy.actions import (
+    ActionId,
     ActionResult,
     ActionStatus,
     Delete,
@@ -33,23 +33,25 @@ class JobExecutor:
     def __init__(self, storage: StorageManager) -> None:
         self._storage = storage
 
-    def execute(self, actions: Sequence[Move | Delete]) -> dict[str, int]:
-        """Apply ``actions`` in order and count their outcomes."""
+    def execute(self, actions: Sequence[Move | Delete]) -> None:
+        """Apply ``actions`` in order, logging those this server cannot run."""
         if len(actions) > MAX_ACTIONS_PER_REQUEST:
             raise InvalidRequest(f"too many actions (limit={MAX_ACTIONS_PER_REQUEST})")
-        counts: Counter[str] = Counter()
         for action in actions:
-            counts[self._apply(action)] += 1
-        return {"actions": len(actions), **counts}
+            self._apply(action)
 
-    def _move(self, action: Move, dst: Location, keys: list[ObjectKey]) -> bool:
+    def _move(self, action: Move, dst: Location, keys: list[ObjectKey]) -> None:
         src = action.src
         if (
             src.instance != dst.instance
             or src.tier is not Tier.L1
             or dst.tier is not Tier.L2
         ):
-            return False
+            logger.debug(
+                "Cache action %d skipped: moves run only from L1 to L2 on one instance",
+                action.id,
+            )
+            return
 
         def on_done(result: ActionResult) -> None:
             if result.status is not ActionStatus.SUCCEEDED:
@@ -60,39 +62,48 @@ class JobExecutor:
                     result.reason,
                 )
             elif not action.keep_src:
-                self._drop(src, keys)
+                self._drop(action.id, src, keys)
 
-        return self._storage.submit_job_request(
+        if not self._storage.submit_job_request(
             action.id, src.index, dst.index, keys, on_done
-        )
+        ):
+            logger.debug(
+                "Cache action %d skipped: no store route from L1 index %d to "
+                "L2 index %d",
+                action.id,
+                src.index,
+                dst.index,
+            )
 
-    def _apply(self, action: Move | Delete) -> str:
+    def _apply(self, action: Move | Delete) -> None:
         keys = _distinct_keys(action)
         if isinstance(action, Move):
             if action.dst is not None:
-                moved = self._move(action, action.dst, keys)
-                return "store_queued" if moved else "skipped"
+                self._move(action, action.dst, keys)
+                return
             # A move without a destination deletes at its source.
             # This is pending on my question on PR #7314.
             loc = action.src
         else:
             loc = action.location
-        return "delete" if self._drop(loc, keys) else "skipped"
+        self._drop(action.id, loc, keys)
 
-    def _drop(self, loc: Location, keys: list[ObjectKey]) -> bool:
+    def _drop(self, action_id: ActionId, loc: Location, keys: list[ObjectKey]) -> None:
         if loc.tier is Tier.L1:
-            if not any(
-                m.l1_manager_id == loc.index for m in self._storage.l1_managers()
-            ):
-                return False
-            self._storage.delete_l1_keys(keys, l1_manager_id=loc.index)
-            return True
-        if loc.tier is Tier.L2:
+            if any(m.l1_manager_id == loc.index for m in self._storage.l1_managers()):
+                self._storage.delete_l1_keys(keys, l1_manager_id=loc.index)
+                return
+        elif loc.tier is Tier.L2:
             for descriptor, adapter in self._storage.l2_adapters():
                 if descriptor.index == loc.index:
                     adapter.delete(keys)
-                    return True
-        return False
+                    return
+        logger.debug(
+            "Cache action %d skipped: no %s index %d on this server",
+            action_id,
+            loc.tier.name,
+            loc.index,
+        )
 
 
 def _distinct_keys(action: Move | Delete) -> list[ObjectKey]:

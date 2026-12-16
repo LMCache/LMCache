@@ -23,6 +23,25 @@ from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.cache_control.job_executor import JobExecutor
 
 
+@pytest.fixture
+def logger(monkeypatch):
+    """The executor's logger, replaced so a test can read what was logged."""
+    mock = Mock()
+    monkeypatch.setattr(
+        "lmcache.v1.multiprocess.cache_control.job_executor.logger", mock
+    )
+    return mock
+
+
+def _skips(logger):
+    """The skip messages ``logger`` received, formatted."""
+    return [
+        c.args[0] % c.args[1:]
+        for c in logger.debug.call_args_list
+        if " skipped: " in c.args[0]
+    ]
+
+
 @pytest.mark.parametrize(
     ("status", "keep_src"),
     [
@@ -50,14 +69,13 @@ def test_drop_precedes_store_and_only_successful_moves_delete(status, keep_src):
     storage.delete_l1_keys = partial(StorageManager.delete_l1_keys, storage)
 
     move = Move([key], l1, l2, keep_src=keep_src)
-    result = JobExecutor(storage).execute([Delete([old], l2), move])
+    JobExecutor(storage).execute([Delete([old], l2), move])
 
     callback = actions.store.call_args.args[4]
     assert actions.mock_calls == [
         call.l2.delete([old]),
         call.store(move.id, 0, 0, [key], callback),
     ]
-    assert result == {"actions": 2, "delete": 1, "store_queued": 1}
 
     callback(ActionResult(move.id, status))
 
@@ -67,7 +85,26 @@ def test_drop_precedes_store_and_only_successful_moves_delete(status, keep_src):
         actions.drop_l1.assert_not_called()
 
 
-def test_an_l2_delete_targets_the_adapter_id():
+@pytest.mark.parametrize(
+    ("dst_tier", "reason"),
+    [
+        (Tier.L1, "moves run only from L1 to L2 on one instance"),
+        (Tier.L2, "no store route from L1 index 0 to L2 index 0"),
+    ],
+)
+def test_a_move_the_server_cannot_run_is_logged(logger, dst_tier, reason):
+    key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
+    storage = SimpleNamespace(submit_job_request=Mock(return_value=False))
+    move = Move(
+        [key], Location(Tier.L1, 0, "mp"), Location(dst_tier, 0, "mp"), keep_src=False
+    )
+
+    JobExecutor(storage).execute([move])
+
+    assert _skips(logger) == [f"Cache action {move.id} skipped: {reason}"]
+
+
+def test_an_l2_delete_targets_the_adapter_id(logger):
     key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
     adapter = Mock()
     other = Mock()
@@ -82,15 +119,17 @@ def test_an_l2_delete_targets_the_adapter_id():
         Delete([key], Location(Tier.L2, 5, "mp")),
     ]
 
-    result = JobExecutor(storage).execute(actions)
+    JobExecutor(storage).execute(actions)
 
     assert adapter.mock_calls == [call.delete([key])]
     assert not other.mock_calls
-    assert result == {"actions": 2, "delete": 1, "skipped": 1}
+    assert _skips(logger) == [
+        f"Cache action {actions[1].id} skipped: no L2 index 5 on this server"
+    ]
 
 
-@pytest.mark.parametrize(("manager_id", "expected"), [(0, "delete"), (7, "skipped")])
-def test_l1_delete_uses_the_selected_manager_without_forcing(manager_id, expected):
+@pytest.mark.parametrize("manager_id", [0, 7])
+def test_l1_delete_uses_the_selected_manager_without_forcing(logger, manager_id):
     key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
     dram = Mock()
     dram.l1_manager_id = 0
@@ -103,11 +142,15 @@ def test_l1_delete_uses_the_selected_manager_without_forcing(manager_id, expecte
     storage.delete_l1_keys = partial(StorageManager.delete_l1_keys, storage)
 
     action = Delete([key], Location(Tier.L1, manager_id, "mp"))
-    assert JobExecutor(storage).execute([action]) == {"actions": 1, expected: 1}
+    JobExecutor(storage).execute([action])
     if manager_id == 0:
         dram.delete.assert_called_once_with([key], force=False)
+        assert _skips(logger) == []
     else:
         dram.delete.assert_not_called()
+        assert _skips(logger) == [
+            f"Cache action {action.id} skipped: no L1 index 7 on this server"
+        ]
     other.delete.assert_not_called()
 
 
@@ -117,5 +160,5 @@ def test_a_move_without_destination_deletes_at_its_source():
     storage = SimpleNamespace(l2_adapters=lambda: [(SimpleNamespace(index=0), adapter)])
     action = Move([key], Location(Tier.L2, 0, "mp"), None, keep_src=False)
 
-    assert JobExecutor(storage).execute([action]) == {"actions": 1, "delete": 1}
+    JobExecutor(storage).execute([action])
     adapter.delete.assert_called_once_with([key])
