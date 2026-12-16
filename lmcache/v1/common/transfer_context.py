@@ -53,7 +53,7 @@ class ShmSlotDescriptor:
     dtype: str
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the slot descriptor into the MQ context schema.
+        """Serialize the slot descriptor into the request context schema.
 
         Returns:
             Dict payload shared between the server and worker for one SHM slot.
@@ -67,7 +67,7 @@ class ShmSlotDescriptor:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ShmSlotDescriptor":
-        """Parse a slot descriptor from the MQ context schema.
+        """Parse a slot descriptor from the request context schema.
 
         Args:
             d: Mapping containing ``offset``, ``length``, ``shape``, and

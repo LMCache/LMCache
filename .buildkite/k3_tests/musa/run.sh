@@ -238,6 +238,7 @@ from pathlib import Path
 allowlist = (
     "tests/test_*.py",
     "tests/cli/**/test_*.py",
+    "tests/integration/**/test_*.py",
     "tests/lmcache_native/test_*.py",
     "tests/v1/**/test_*.py",
 )

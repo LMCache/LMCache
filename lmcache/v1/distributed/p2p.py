@@ -17,8 +17,8 @@ from lmcache.v1.transport.auth import (
     load_request_client_api_key,
 )
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc._proto_gen import p2p_service_pb2 as pb
-from lmcache.v1.transport.grpc._proto_gen.p2p_service_pb2_grpc import (
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2_grpc import (
     P2PServiceStub,
 )
 from lmcache.v1.transport.grpc.auth import (

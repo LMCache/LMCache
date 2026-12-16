@@ -420,9 +420,9 @@ class TensorMemoryObj(MemoryObj):
             self.meta.ref_count -= 1
             if self.meta.ref_count < 0:
                 logger.warning(
-                    "Ref count of MemoryObj %s"
-                    "is negative: %s."
-                    "Double free occurred somewhere."
+                    "Ref count of MemoryObj %s "
+                    "is negative: %s. "
+                    "Double free occurred somewhere. "
                     "Setting ref count back to 0 as a hack but please find the bug.",
                     self.meta.address,
                     self.meta.ref_count,
@@ -456,7 +456,7 @@ class TensorMemoryObj(MemoryObj):
             if self.meta.pin_count <= 0 and self.meta.ref_count <= 0:
                 if self.parent_allocator is None:
                     logger.error(
-                        "Parent allocator is None when trying to free MemoryObj."
+                        "Parent allocator is None when trying to free MemoryObj. "
                         "This could cause memory leak"
                     )
                 else:
@@ -464,9 +464,9 @@ class TensorMemoryObj(MemoryObj):
 
             if self.meta.pin_count < 0:
                 logger.warning(
-                    "Pin count of MemoryObj %s"
-                    "is negative: %s."
-                    "Double unpin occurred somewhere."
+                    "Pin count of MemoryObj %s "
+                    "is negative: %s. "
+                    "Double unpin occurred somewhere. "
                     "Setting pin count back to 0 as a hack but please find the bug.",
                     self.meta.address,
                     self.meta.pin_count,
@@ -628,9 +628,9 @@ class BytesBufferMemoryObj(MemoryObj):
         self.metadata.pin_count -= 1
         if self.metadata.pin_count < 0:
             logger.warning(
-                "Pin count of MemoryObj %s"
-                "is negative: %s."
-                "Double unpin occurred somewhere."
+                "Pin count of MemoryObj %s "
+                "is negative: %s. "
+                "Double unpin occurred somewhere. "
                 "Setting pin count back to 0 as a hack but please find the bug.",
                 self.meta.address,
                 self.meta.pin_count,

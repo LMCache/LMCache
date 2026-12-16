@@ -15,6 +15,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 # Third Party
 import pytest
@@ -1607,6 +1608,52 @@ class TestUsageTracking:
         assert adp.get_usage().usage_fraction == pytest.approx(0.0)
         assert adp.get_usage().total_bytes_used == 0
 
+    def test_delete_that_outlives_the_wait_is_still_accounted(self):
+        """A delete still running when ``delete()`` stops waiting releases its
+        keys' usage when the backend completes it."""
+
+        class SlowDeleteConnector(MockNativeConnector):
+            """Holds delete completions back, like a backend still unlinking."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.held: list[tuple[int, bool, str, list[bool] | None]] = []
+
+            def submit_batch_delete(self, keys: list[str]) -> int:
+                with self._lock:
+                    fid = self._next_id
+                    self._next_id += 1
+                results = [self._store.pop(key, None) is not None for key in keys]
+                self.held.append((fid, True, "", results))
+                return fid
+
+            def finish_deletes(self) -> None:
+                for completion in self.held:
+                    self._push_completion(*completion)
+                self.held.clear()
+
+        client = SlowDeleteConnector()
+        adp = NativeConnectorL2Adapter(
+            client, _MEMORY_TAGS, max_capacity_gb=2000 / (1024**3)
+        )
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            key = create_object_key(1)
+            adp.submit_store_task([key], [create_memory_obj(size=100)])
+            assert wait_for_event_fd(adp.get_store_event_fd())
+            assert adp.get_usage().total_bytes_used == 400
+
+            adp.delete([key])  # stops waiting; the backend is still deleting
+            assert adp.get_usage().total_bytes_used == 400
+
+            client.finish_deletes()
+            deadline = time.monotonic() + 5.0
+            while adp.get_usage().total_bytes_used and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert adp.get_usage().total_bytes_used == 0
+        finally:
+            adp.close()
+
     def test_get_usage_store_delete_cycle(self, adapter_with_capacity):
         adp = adapter_with_capacity
         store_fd = adp.get_store_event_fd()
@@ -1680,7 +1727,7 @@ class RecordingNativeConnector(MockNativeConnector):
 
 
 def create_unaligned_memory_obj(
-    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7
+    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7, alignment: int = 1
 ) -> tuple[TensorMemoryObj, torch.Tensor]:
     """Build an arena-backed TensorMemoryObj with alignment padding.
 
@@ -1689,7 +1736,9 @@ def create_unaligned_memory_obj(
     at the start of a ``phy_size``-byte physical slot. Returns the object and
     the backing arena (kept alive and inspected by round-trip tests).
     """
-    arena = torch.full((phy_size,), fill, dtype=torch.uint8)
+    backing = torch.full((phy_size + alignment - 1,), fill, dtype=torch.uint8)
+    offset = -backing.data_ptr() % alignment
+    arena = backing[offset : offset + phy_size]
     raw_data = arena[:logical_size]
     metadata = MemoryObjMetadata(
         shape=torch.Size([logical_size]),
@@ -1724,6 +1773,29 @@ def padded_adapter():
 
 class TestPadBuffersToAlignment:
     """Tests for the pad_buffers_to_alignment mode of submit_store/load."""
+
+    @pytest.mark.parametrize(
+        ("alignment", "expected_bytes"), [(512, 4608), (4096, 8192), (0, 8192)]
+    )
+    def test_store_alignment_rounds_frame_within_slot(
+        self, alignment: int, expected_bytes: int
+    ) -> None:
+        client = RecordingNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            client,
+            _MEMORY_TAGS,
+            pad_buffers_to_alignment=True,
+            store_alignment=alignment,
+        )
+        try:
+            obj, slot = create_unaligned_memory_obj(4125, 8192, fill=7, alignment=4096)
+            adapter.submit_store_task([create_object_key(1)], [obj])
+            assert client.set_lengths == [expected_bytes]
+            assert torch.all(slot[:4125] == 7)
+            assert not slot[4125:expected_bytes].any()
+            assert torch.all(slot[expected_bytes:] == 7)
+        finally:
+            adapter.close()
 
     def test_padded_view_covers_physical_size_and_is_zero_copy(self):
         """The padded view spans phy_size and shares the logical prefix."""

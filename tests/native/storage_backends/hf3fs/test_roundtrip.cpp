@@ -26,7 +26,7 @@ void roundtrip(lmcache::connector::Hf3fsConnector& client,
   for (size_t i = 0; i < size; ++i) payload[i] = static_cast<char>(i % 251);
   auto set = wait_for_completion(
       client, client.submit_batch_set({key}, {payload.data()}, {size}, size));
-  require(set.ok, "store failed");
+  require(set.ok, set.error.c_str());
   require(exists(client, key) == std::vector<uint8_t>{1},
           "stored key reported absent");
 
@@ -54,6 +54,17 @@ int main(int argc, char** argv) {
                                               kIovSize, 200, key_buffer);
     roundtrip(client, "model@00000000@0@1234", 4);
     roundtrip(client, "model@00000000@0@5678", 2 * kIovSize + 100);
+    client.close();
+  }
+  for (bool shard_dirs : {false, true}) {
+    lmcache::connector::Hf3fsConnector client(argv[1], argv[1], 2, 256, 0, -1,
+                                              kIovSize, 200, false, shard_dirs);
+    // Lengths include the encoded suffix; 256 exercises the digest fallback.
+    constexpr size_t kSuffixBytes = sizeof("@0x00000000@0@1234.data") - 1;
+    for (size_t length : {244, 254, 255, 256}) {
+      std::string model(length - kSuffixBytes, 'm');
+      roundtrip(client, model + "@00000000@0@1234", 4);
+    }
     client.close();
   }
   require(hf3fs_mock::created > 0, "workers created no SDK resources");

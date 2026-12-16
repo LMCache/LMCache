@@ -157,6 +157,28 @@ A full docstring must include:
   mechanisms only for a demonstrated requirement, document the invariant, and
   test failure behavior.
 
+#### Keep LMCache Core L2-agnostic
+
+- Shared Core code, including the storage manager, store and prefetch
+  controllers, and cache policies, must use
+  [`L2AdapterInterface`](../lmcache/v1/distributed/l2_adapters/base.py) and
+  backend-neutral capability contracts. Do not import concrete adapters or
+  their configs, branch on a backend name or concrete type, or inspect
+  adapter-specific fields or private state from these paths. This rule also
+  applies to fixes and fast paths for an existing adapter.
+- Keep backend-specific configuration validation, I/O, layout, and recovery
+  inside the adapter and its helpers. Backend names and concrete types are
+  appropriate at the registration, configuration parsing, and construction
+  boundary, where a backend is selected and instantiated.
+- If Core needs to coordinate optional behavior, reuse a backend-neutral
+  capability or define a narrow contract for the demonstrated need. Specify
+  behavior for adapters that lack the capability. For example, use
+  `supports_global_eviction` when wiring an adapter into global eviction.
+- Before submitting an L2 change, check whether a different adapter with the
+  same interface and capabilities could use the shared path unchanged. Keep
+  backend-specific regression coverage with the adapter and exercise any
+  changed shared behavior through the common contract.
+
 ---
 
 ## 5. New Functionality
