@@ -358,11 +358,13 @@ an operator can act on after a crash or a bad deploy.
 
    Scanned 12840 files under /mnt/lmcache-l2
    Found 2 problems: 1 staging_leftover, 1 undecodable_name
-     [staging_leftover] cache/a.data.tmp: staging file with a .tmp suffix
-     [undecodable_name] cache/README.txt: name does not decode to an object key
+     [staging_leftover] a.tmp: staging file with a .tmp suffix
+     [undecodable_name] README.txt: name does not decode to an object key
 
 The scan is read-only: it never renames, deletes or rewrites a file, and only
-direct children of the given directory are treated as cache objects.
+direct children of the given directory are treated as cache objects. Run it
+against a quiesced cache (server stopped or writes drained): an in-flight
+store's staging file looks like a leftover.
 
 .. list-table::
    :header-rows: 1
@@ -376,15 +378,13 @@ direct children of the given directory are treated as cache objects.
      - The name decodes, but is not the encoding the adapter writes (for
        example uppercase hex), so a lookup could never produce it.
    * - ``zero_byte_file``
-     - A file whose name decodes but which has no bytes.
+     - An object file with no bytes (decodable or digest-named).
    * - ``staging_leftover``
      - A staging file the writer did not rename into place: a ``.tmp`` file, or
        a file under the configured ``relative_tmp_dir``.
-   * - ``duplicate_key``
-     - Two names decode to the same object key; the second one is reported.
 
-Long names (``l-<sha256>.data``) are healthy: the key is simply not recoverable
-from the name, and the run exits ``0``.
+Long names (``l-<sha256>.data``) are healthy when non-empty: the key is simply
+not recoverable from the name.
 
 Options
 ~~~~~~~
@@ -399,11 +399,10 @@ Options
      - FS L2 ``base_path`` to scan (positional, required).
    * - ``--tmp-dir REL``
      - The adapter's ``relative_tmp_dir``. Files under it are reported as
-       staging leftovers. Absolute paths and ``..`` are rejected.
+       staging leftovers. Absolute paths, ``..``, the root itself and a
+       missing directory are rejected.
    * - ``--json``
      - Print a machine-readable JSON report. ``--format json`` does the same.
-   * - ``--workers N``
-     - Number of threads used to inspect files (default: 1).
 
 The command needs the full ``lmcache`` install, because it decodes object keys
 with the shared codec; the lightweight ``lmcache-cli`` wheel does not ship it.
@@ -428,12 +427,12 @@ JSON Output
      "findings": [
        {
          "kind": "staging_leftover",
-         "path": "cache/a.data.tmp",
+         "path": "a.tmp",
          "detail": "staging file with a .tmp suffix"
        },
        {
          "kind": "undecodable_name",
-         "path": "cache/README.txt",
+         "path": "README.txt",
          "detail": "name does not decode to an object key"
        }
      ]
@@ -455,4 +454,5 @@ Exit Codes
    * - ``2``
      - Usage error: the path is not a directory, or ``--tmp-dir`` is invalid.
    * - ``3``
-     - The scan itself failed (for example an unreadable directory).
+     - The scan or the report write failed (for example an unreadable
+       directory or a full disk).

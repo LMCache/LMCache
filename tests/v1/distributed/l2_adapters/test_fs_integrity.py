@@ -3,6 +3,7 @@
 
 # Standard
 from pathlib import Path
+import os
 import subprocess
 import sys
 
@@ -118,7 +119,7 @@ def test_files_under_the_configured_tmp_dir_are_leftovers(tmp_path):
     assert with_tmp_dir.findings[0].path == f"staging/{name}"
 
 
-def test_non_canonical_duplicate_does_not_point_at_the_live_file(tmp_path):
+def test_a_legacy_duplicate_name_is_reported_as_non_canonical(tmp_path):
     encoded = encode_fs_filename(_key(0xAB))
     legacy = encoded[: -len(".data")] + "@.data"
     _write(tmp_path, encoded)
@@ -126,20 +127,31 @@ def test_non_canonical_duplicate_does_not_point_at_the_live_file(tmp_path):
 
     report = scan_fs_directory(tmp_path)
 
-    # Only the non-canonical name is a problem; the canonical file is not
-    # reported as the duplicate of a foreign entry.
+    # The canonical file stays clean; the legacy name is the only finding.
     assert [item.kind for item in report.findings] == [NON_CANONICAL_NAME]
     assert report.findings[0].path == legacy
 
 
-def test_workers_do_not_change_the_result(tmp_path):
-    _write(tmp_path, encode_fs_filename(_key()), payload=b"")
-    _write(tmp_path, "README.txt")
+def test_zero_byte_digest_name_is_reported(tmp_path):
+    _write(tmp_path, "l-" + "a" * 64 + ".data", payload=b"")
 
-    sequential = scan_fs_directory(tmp_path)
-    parallel = scan_fs_directory(tmp_path, workers=4)
+    report = scan_fs_directory(tmp_path)
 
-    assert sequential.findings == parallel.findings
+    assert [item.kind for item in report.findings] == [ZERO_BYTE_FILE]
+
+
+def test_a_decodable_non_utf8_name_is_a_finding(tmp_path):
+    """A surrogate-escaped name must not abort the scan.
+
+    ``encode_fs_filename`` cannot encode it, which used to surface as a
+    ``ValueError`` and a usage exit.
+    """
+    name = os.fsdecode(b"\xff") + "@0x00000000@0@" + "ab" * 32 + ".data"
+    _write(tmp_path, name)
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [NON_CANONICAL_NAME]
 
 
 def test_missing_directory_is_an_error(tmp_path):
@@ -147,12 +159,24 @@ def test_missing_directory_is_an_error(tmp_path):
         scan_fs_directory(tmp_path / "missing")
 
 
-@pytest.mark.parametrize("tmp_dir", ["/abs/staging", "../staging"])
+@pytest.mark.parametrize("tmp_dir", ["/abs/staging", "../staging", ".", "missing"])
 def test_invalid_tmp_dir_is_rejected(tmp_path, tmp_dir):
     _write(tmp_path, encode_fs_filename(_key()))
 
     with pytest.raises(ValueError):
         scan_fs_directory(tmp_path, tmp_dir=tmp_dir)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_an_unreadable_tmp_dir_is_an_error(tmp_path):
+    staging = tmp_path / "staging"
+    _write(staging, "leftover.tmp")
+    staging.chmod(0o000)
+    try:
+        with pytest.raises(OSError):
+            scan_fs_directory(tmp_path, tmp_dir="staging")
+    finally:
+        staging.chmod(0o755)
 
 
 @pytest.mark.parametrize(
@@ -195,7 +219,7 @@ def test_objects_the_adapter_writes_scan_clean(tmp_path, key):
 # ------------------------------------------------------------------ P1-C
 _CHILD = Path(__file__).parent / "fs" / "fs_crash" / "child.py"
 
-pytestmark = pytest.mark.skipif(
+_crash_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="crash harness is POSIX-only"
 )
 
@@ -221,6 +245,7 @@ def _run_crash(tmp_path: Path, mode: str, op: str, at: int) -> int:
     return proc.returncode
 
 
+@_crash_only
 def test_a_crashed_store_scans_as_staging_only(tmp_path):
     # replace@3 is the first data rename: exists and open consume calls 1 and 2.
     rc = _run_crash(tmp_path, "store", "replace", 3)
@@ -233,6 +258,7 @@ def test_a_crashed_store_scans_as_staging_only(tmp_path):
     assert {item.kind for item in report.findings} == {STAGING_LEFTOVER}
 
 
+@_crash_only
 def test_a_crashed_delete_scans_clean(tmp_path):
     rc = _run_crash(tmp_path, "delete", "stat", 1)
     assert rc == 42, f"crash was not injected: rc={rc}"

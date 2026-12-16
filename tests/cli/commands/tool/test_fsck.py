@@ -22,7 +22,6 @@ def _args(path, **overrides) -> argparse.Namespace:
         "path": str(path),
         "tmp_dir": None,
         "json": False,
-        "workers": 1,
         "format": None,
         "output": None,
         "quiet": False,
@@ -99,7 +98,7 @@ def test_missing_directory_is_a_usage_error(tmp_path, capsys):
     assert "not a directory" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("tmp_dir", ["/abs", "../up"])
+@pytest.mark.parametrize("tmp_dir", ["/abs", "../up", ".", "missing"])
 def test_invalid_tmp_dir_is_a_usage_error(tmp_path, capsys, tmp_dir):
     _write_key(tmp_path)
 
@@ -132,6 +131,16 @@ def test_non_utf8_name_does_not_break_stdout(tmp_path, capsys):
 
     assert _run(_args(tmp_path)) == 1
     assert "undecodable_name" in capsys.readouterr().out
+
+
+def test_output_write_failure_exits_three(tmp_path, capsys):
+    (tmp_path / "README.txt").write_text("foreign")
+
+    assert _run(_args(tmp_path, output=tmp_path)) == 3
+
+    captured = capsys.readouterr()
+    assert "undecodable_name" in captured.out
+    assert "cannot write report" in captured.err
 
 
 def test_scan_error_exits_three(tmp_path, capsys, monkeypatch):

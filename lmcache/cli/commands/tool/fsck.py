@@ -4,7 +4,7 @@
 Usage::
 
     lmcache tool fsck /mnt/cache --json
-    lmcache tool fsck /mnt/cache --tmp-dir staging --workers 8
+    lmcache tool fsck /mnt/cache --tmp-dir staging
 """
 
 # Future
@@ -18,7 +18,7 @@ import json
 import sys
 
 # First Party
-from lmcache.cli.commands.base import BaseCommand, positive_int
+from lmcache.cli.commands.base import BaseCommand
 
 if TYPE_CHECKING:
     # First Party
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 EXIT_PROBLEMS = 1
 EXIT_USAGE = 2
-EXIT_SCAN_ERROR = 3
+EXIT_IO_ERROR = 3
 
 
 def _escape_surrogates(text: str) -> str:
@@ -120,13 +120,6 @@ class FsckCommand(BaseCommand):
             action="store_true",
             help="Print a machine-readable JSON report.",
         )
-        parser.add_argument(
-            "--workers",
-            type=positive_int,
-            default=1,
-            metavar="N",
-            help="Number of scan workers (default: 1).",
-        )
 
     def execute(self, args: argparse.Namespace) -> None:
         try:
@@ -144,15 +137,13 @@ class FsckCommand(BaseCommand):
             sys.exit(EXIT_USAGE)
 
         try:
-            report = scan_fs_directory(
-                args.path, tmp_dir=args.tmp_dir, workers=args.workers
-            )
+            report = scan_fs_directory(args.path, tmp_dir=args.tmp_dir)
         except (NotADirectoryError, ValueError) as exc:
             print(f"fsck: {exc}", file=sys.stderr)
             sys.exit(EXIT_USAGE)
         except OSError as exc:
             print(f"fsck: scan failed: {exc}", file=sys.stderr)
-            sys.exit(EXIT_SCAN_ERROR)
+            sys.exit(EXIT_IO_ERROR)
 
         as_json = args.json or getattr(args, "format", None) == "json"
         text = (
@@ -160,16 +151,20 @@ class FsckCommand(BaseCommand):
             if as_json
             else render_report(report)
         )
+        if not getattr(args, "quiet", False):
+            print(text)
         output = getattr(args, "output", None)
         if output:
             # A non-UTF-8 filename arrives surrogate-escaped; strict UTF-8
             # would raise and leave a truncated report. Render those bytes as
             # \xff escapes instead, so the operator can still find the file.
             # The JSON path is safe because json.dumps keeps ensure_ascii=True.
-            Path(output).write_text(
-                text + "\n", encoding="utf-8", errors="backslashreplace"
-            )
-        if not getattr(args, "quiet", False):
-            print(text)
+            try:
+                Path(output).write_text(
+                    text + "\n", encoding="utf-8", errors="backslashreplace"
+                )
+            except OSError as exc:
+                print(f"fsck: cannot write report: {exc}", file=sys.stderr)
+                sys.exit(EXIT_IO_ERROR)
         if not report.clean:
             sys.exit(EXIT_PROBLEMS)
