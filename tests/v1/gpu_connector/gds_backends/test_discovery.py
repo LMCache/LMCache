@@ -24,6 +24,7 @@ from lmcache.v1.gpu_connector._gds_backends import available_backends, create_ba
         ("hipfile", "hip", "hipfile"),
         ("ugds", "cuda", "ugds"),
         ("phx", "hip", "phx"),
+        ("opends", "cuda", "opends"),
         ("auto", "cuda", "cufile"),
         ("auto", "hip", "hipfile"),
         ("auto", "both", "hipfile"),
@@ -58,6 +59,7 @@ def test_lazy_imports_in_fresh_interpreter(
         selection, platform, expected = sys.argv[1:]
         torch.version.cuda = "test" if platform in ("cuda", "both") else None
         torch.version.hip = "test" if platform in ("hip", "both") else None
+        torch.version.xpu = None
         names = factory.available_backends()
         assert "base" not in names
         with patch("lmcache.v1.distributed.config.add_l2_adapters_args"):

@@ -307,6 +307,33 @@ def test_subpaged_edit_fires_on_split_kv_layout(edits):
     assert _edit_attention(edits, cache).shape[2] == LOGICAL_BLOCK_SIZE
 
 
+def test_subpaged_edit_with_mamba_on_another_stage(edits: ModuleType) -> None:
+    """A worker re-pages its attention tensor using the model's Mamba layout."""
+
+    class MambaSpec(_Spec):
+        pass
+
+    attention_group = SimpleNamespace(kv_cache_specs={"attn.0": _attention_spec()})
+    mamba_group = SimpleNamespace(
+        kv_cache_specs={"mamba.0": MambaSpec(_SpecKind.MAMBA, LOGICAL_BLOCK_SIZE, 1024)}
+    )
+    config = SimpleNamespace(
+        kv_cache_groups=[attention_group, SimpleNamespace(kv_cache_specs={})],
+        global_kv_cache_groups=(attention_group, mamba_group),
+        has_mamba_layers=False,
+    )
+    cache = _split_kv_cache()
+
+    edited = edits.apply_kv_cache_group_edits(
+        config, {"attn.0": cache}, layout_hints={}
+    )
+
+    assert set(edited) == {"attn.0"}
+    assert edited["attn.0"].shape[0] == NUM_LOGICAL_BLOCKS
+    assert edited["attn.0"].shape[2] == LOGICAL_BLOCK_SIZE
+    assert edited["attn.0"].data_ptr() == cache.data_ptr()
+
+
 @pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache])
 def test_subpaged_edit_skips_unsubpaged_tensor(edits, make_cache):
     """A backend paging at the logical block size needs no edit.
