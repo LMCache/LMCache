@@ -16,6 +16,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
+    PrefetchResult,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -752,9 +753,7 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         hit_chunks = session.prefetch_hit_chunks
         if hit_chunks < 0:
-            # No lookup result exists (never looked up, or the session was
-            # recreated after END_SESSION). L1 locks are anonymous refcounts:
-            # guessing a range could strip a concurrent reader's lock.
+            # No prefetch result was recorded for this session.
             logger.warning(
                 "free_lookup_locks for request %s without a lookup result; "
                 "nothing to release",
@@ -813,12 +812,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         if not obj_keys:
             return
 
-        finish_lookup_read(
-            self._ctx,
-            key,
-            obj_keys,
-            self._ctx.get_read_owners(key.request_id),
-            lookup_layout.shard_replication_desc,
+        self._ctx.storage_manager.finish_read_reservations(
+            session.claim_free_reads(key, obj_keys)
         )
 
     @request_handler(HandlerType.BLOCKING)
@@ -1011,15 +1006,24 @@ class LookupModule(DiscoverableModule, EngineModule):
             job.request_id, job.token_hasher
         )
         layout = session.lookup_layout
-        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
+        unfull_chunk_boundary, unfull_chunk_probes, unfull_result = (
             self._lock_unfull_chunk(job.unfull_chunk_lookup_key, found_count, layout)
             if job.unfull_chunk_lookup_key is not None and layout is not None
-            else (0, 0, {})
+            else (0, 0, None)
         )
+        owners = result.l1_owners.copy()
+        generations = result.read_generations.copy()
+        read_counts = result.read_counts.copy()
+        if unfull_result is not None:
+            owners.update(unfull_result.l1_owners)
+            generations.update(unfull_result.read_generations)
+            read_counts.update(unfull_result.read_counts)
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
+            owners,
+            read_generations=generations,
+            read_counts=read_counts,
         )
 
         chunk_size = job.chunk_size
@@ -1077,7 +1081,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         key: IPCCacheServerKey,
         hit_chunks: int,
         registration: LayoutDescEntry,
-    ) -> tuple[int, int, dict[ObjectKey, int]]:
+    ) -> tuple[int, int, PrefetchResult | None]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
@@ -1094,8 +1098,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
-            locked), the number of boundaries checked, and the L1 owner of
-            each locked key.
+            locked), the number of boundaries checked, and the successful
+            reservation's owners, generations and reader counts, or None.
 
         Note:
             Each candidate is tried with its own L1-only prefetch, longest
@@ -1131,7 +1135,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             or not self._ctx.stores_unfull_chunks
             or not group_layout_descs
         ):
-            return 0, 0, {}
+            return 0, 0, None
         object_group_ids = list(range(attn_desc.num_object_groups))
         shard_replication_desc = registration.shard_replication_desc
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
@@ -1167,8 +1171,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 result.hit_cells, [row.sliding_window_size for row in key_groups]
             )
             if hit:
-                return boundary, num_checked, result.l1_owners
-        return 0, len(candidate_boundaries), {}
+                return boundary, num_checked, result
+        return 0, len(candidate_boundaries), None
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
         """Drop the destroyed session's lookup job if its result was never
