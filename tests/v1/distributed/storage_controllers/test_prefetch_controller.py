@@ -23,6 +23,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
@@ -1075,6 +1076,291 @@ class TestAdmission:
             adapter.close()
             l1_manager.close()
 
+    @pytest.mark.parametrize(
+        "queued_priority", [None, PrefetchPriority.NORMAL, PrefetchPriority.HIGH]
+    )
+    def test_peer_request_never_waits(self, queued_priority):
+        """A ``PEER`` request that L1 cannot admit at once, or that would pass
+        a waiting request, is answered from L1 alone instead of waiting: a
+        local request may hold the budget while it waits for that peer."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 16 + 65536, use_lazy=False)
+        )
+        peer = StalledLookupAdapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        local_l2 = make_adapter()
+        in_l1 = [make_object_key(0)]
+        write_keys_to_l1(l1_manager, in_l1, layout)
+        # One key fits beside the stalled lookup's 6; three keys do not.
+        in_l2 = [
+            make_object_key(i) for i in range(1, 4 if queued_priority is None else 2)
+        ]
+        store_keys_in_l2(local_l2, in_l2, layout)
+        local_keys = [make_object_key(100 + i) for i in range(6)]
+        # The budget is 8 objects; the stalled lookup reserves 6.
+        ctrl = make_controller(l1_manager, [peer, local_l2], inflight_watermark=0.5)
+        ctrl.start()
+        try:
+            ctrl.submit_prefetch_request(single_row_spec(local_keys))
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_request_count"] == 1
+            )
+            if queued_priority is not None:
+                waiting = [make_object_key(200 + i) for i in range(4)]
+                ctrl.submit_prefetch_request(
+                    single_row_spec(waiting, priority=queued_priority)
+                )
+                queue_name = (
+                    "high_priority_queue_size"
+                    if queued_priority == PrefetchPriority.HIGH
+                    else "pending_queue_size"
+                )
+                assert wait_for_condition(lambda: ctrl.report_status()[queue_name] == 1)
+            # Like a P2P lookup: only local storage, not the stalled peer.
+            req = ctrl.submit_prefetch_request(
+                single_row_spec(
+                    in_l1 + in_l2,
+                    priority=PrefetchPriority.PEER,
+                    allowed_l2_memory_tags=frozenset({LOCAL_STORAGE_TAGS}),
+                )
+            )
+            result = wait_for_result(ctrl, req)
+            assert hit_counts(result) == (1, 0)
+            assert_read_locked(l1_manager, in_l1)
+            l1_manager.finish_read(in_l1)
+        finally:
+            peer.release.set()
+            ctrl.stop()
+            peer.close()
+            local_l2.close()
+            l1_manager.close()
+
+    @pytest.mark.parametrize("fails_at", [None, "lock", "plan"])
+    def test_second_peer_request_falls_back_to_l1(self, fails_at):
+        """While one ``PEER`` request is in flight, the next is answered from
+        L1 alone: a PEER load holds budget that local requests wait for. If
+        that L1 answer raises, before or after its L1 hits are locked, the
+        peer still gets an answer, a miss, and no lock is left."""
+        layout = make_layout()
+        l1_manager = DramL1Manager(make_l1_config(use_lazy=False))
+        peer = StalledLookupAdapter(
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        )
+        local_l2 = make_adapter()
+        in_l1 = [make_object_key(0)]
+        write_keys_to_l1(l1_manager, in_l1, layout)
+        in_l2 = [make_object_key(1)]
+        store_keys_in_l2(local_l2, in_l2, layout)
+        policy = BufferOnlyPrefetchPolicy()
+        ctrl = make_controller(l1_manager, [peer, local_l2], policy=policy)
+        ctrl.start()
+        try:
+            # Stays in flight until the stalled adapter answers.
+            ctrl.submit_prefetch_request(
+                single_row_spec([make_object_key(100)], priority=PrefetchPriority.PEER)
+            )
+            assert wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_request_count"] == 1
+            )
+            spec = single_row_spec(
+                in_l1 + in_l2,
+                priority=PrefetchPriority.PEER,
+                allowed_l2_memory_tags=frozenset({LOCAL_STORAGE_TAGS}),
+            )
+            if fails_at is not None:
+                target, method = (
+                    (l1_manager, "reserve_read")
+                    if fails_at == "lock"
+                    else (policy, "plan_load")
+                )
+                with patch.object(target, method, side_effect=RuntimeError("boom")):
+                    failed = ctrl.submit_prefetch_request(spec)
+                    assert hit_counts(wait_for_result(ctrl, failed)) == (0, 0)
+                assert l1_manager.is_key_evictable(in_l1[0])
+            second = ctrl.submit_prefetch_request(spec)
+            assert hit_counts(wait_for_result(ctrl, second)) == (1, 0)
+            l1_manager.finish_read(in_l1)
+        finally:
+            peer.release.set()
+            ctrl.stop()
+            peer.close()
+            local_l2.close()
+            l1_manager.close()
+
+    @pytest.mark.parametrize(
+        ("priority", "retained"),
+        [
+            (PrefetchPriority.PEER, False),
+            (PrefetchPriority.NORMAL, True),
+        ],
+    )
+    def test_peer_load_leaves_l1_after_it_is_read(self, priority, retained):
+        """With nothing waiting and room in the budget, a ``PEER`` request
+        loads its L2 keys like any request; the load is temporary and freed
+        once its reader finishes, even under a retaining policy, while a
+        ``NORMAL`` load stays resident in L1."""
+        layout = make_layout()
+        l1_manager = DramL1Manager(make_l1_config(use_lazy=False))
+        adapter = make_adapter()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter], policy=DefaultPrefetchPolicy())
+        ctrl.start()
+        try:
+            req = ctrl.submit_prefetch_request(single_row_spec(keys, priority=priority))
+            assert hit_counts(wait_for_result(ctrl, req)) == (0, 3)
+            assert_read_locked(l1_manager, keys)
+            l1_manager.finish_read(keys)
+            if retained:
+                res = l1_manager.reserve_read(keys)
+                for key in keys:
+                    assert res[key][0] == L1Error.SUCCESS
+                l1_manager.finish_read(keys)
+            else:
+                assert_absent(l1_manager, keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    @pytest.mark.parametrize("first_ends", ["finished", "aborted"])
+    def test_peer_slot_is_freed_when_a_peer_request_ends(self, first_ends):
+        """Once a ``PEER`` request finishes or is aborted, the next ``PEER``
+        request loads from L2 again instead of falling back to L1."""
+        layout = make_layout()
+        l1_manager = DramL1Manager(make_l1_config(use_lazy=False))
+        adapter = make_adapter()
+        first_keys = [make_object_key(0)]
+        second_keys = [make_object_key(1)]
+        store_keys_in_l2(adapter, first_keys + second_keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            first_spec = single_row_spec(first_keys, priority=PrefetchPriority.PEER)
+            if first_ends == "aborted":
+                with patch.object(
+                    adapter, "query_load_result", side_effect=RuntimeError("boom")
+                ):
+                    first = ctrl.submit_prefetch_request(first_spec)
+                    assert hit_counts(wait_for_result(ctrl, first)) == (0, 0)
+            else:
+                first = ctrl.submit_prefetch_request(first_spec)
+                assert hit_counts(wait_for_result(ctrl, first)) == (0, 1)
+                l1_manager.finish_read(first_keys)
+            second = ctrl.submit_prefetch_request(
+                single_row_spec(second_keys, priority=PrefetchPriority.PEER)
+            )
+            assert hit_counts(wait_for_result(ctrl, second)) == (0, 1)
+            l1_manager.finish_read(second_keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_peer_load_keeps_a_resident_copy(self):
+        """A ``PEER`` request leaves keys already resident in L1 untouched
+        while freeing keys it loaded from L2 once read."""
+        layout = make_layout()
+        l1_manager = DramL1Manager(make_l1_config(use_lazy=False))
+        adapter = make_adapter()
+        resident = [make_object_key(0)]
+        l2_only = [make_object_key(1)]
+        write_keys_to_l1(l1_manager, resident, layout)
+        store_keys_in_l2(adapter, resident + l2_only, layout)
+        ctrl = make_controller(l1_manager, [adapter], policy=DefaultPrefetchPolicy())
+        ctrl.start()
+        try:
+            req = ctrl.submit_prefetch_request(
+                single_row_spec(resident + l2_only, priority=PrefetchPriority.PEER)
+            )
+            assert hit_counts(wait_for_result(ctrl, req)) == (1, 1)
+            assert_read_locked(l1_manager, resident + l2_only)
+            l1_manager.finish_read(resident + l2_only)
+            res = l1_manager.reserve_read(resident)
+            assert res[resident[0]][0] == L1Error.SUCCESS
+            l1_manager.finish_read(resident)
+            assert_absent(l1_manager, l2_only)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    def test_temporary_peer_load_lives_until_its_last_reader(self) -> None:
+        """A temporary ``PEER`` load hit by a concurrent local reader stays
+        readable until both readers release their locks."""
+        layout = make_layout()
+        l1_manager = DramL1Manager(make_l1_config(use_lazy=False))
+        adapter = make_adapter()
+        key = make_object_key(0)
+        store_keys_in_l2(adapter, [key], layout)
+        ctrl = make_controller(l1_manager, [adapter], policy=DefaultPrefetchPolicy())
+        ctrl.start()
+        try:
+            peer_req = ctrl.submit_prefetch_request(
+                single_row_spec([key], priority=PrefetchPriority.PEER)
+            )
+            assert hit_counts(wait_for_result(ctrl, peer_req)) == (0, 1)
+            local_req = ctrl.submit_prefetch_request(
+                single_row_spec([key], priority=PrefetchPriority.NORMAL)
+            )
+            assert hit_counts(wait_for_result(ctrl, local_req)) == (1, 0)
+
+            # Each reader holds one lock on the same key.
+            l1_manager.finish_read([key])
+            assert_read_locked(l1_manager, [key])
+            l1_manager.finish_read([key])
+            assert_absent(l1_manager, [key])
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
+    @pytest.mark.parametrize(
+        ("priority", "expected_hits"),
+        [
+            (PrefetchPriority.PEER, (1, 0)),
+            (PrefetchPriority.NORMAL, (1, 5)),
+        ],
+    )
+    def test_peer_request_is_not_admitted_past_the_budget_when_idle(
+        self, priority, expected_hits
+    ):
+        """Even on an idle controller, a ``PEER`` request larger than the
+        watermark budget falls back to L1 alone instead of using the idle
+        exception that still admits local requests."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        # L1 holds ~8.32 objects; at inflight_watermark=0.5 the budget is ~4.16
+        # objects. A 6-key request (1 in L1 + 5 in L2) exceeds the budget (6 >
+        # 4.16) so PEER falls back to L1, while all 6 keys fit in L1 (6 < 8.32)
+        # so NORMAL is admitted via the idle exception and loads all 5 from L2.
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 8 + 65536, use_lazy=False)
+        )
+        adapter = make_adapter()
+        in_l1 = [make_object_key(0)]
+        write_keys_to_l1(l1_manager, in_l1, layout)
+        in_l2 = [make_object_key(i) for i in range(1, 6)]
+        store_keys_in_l2(adapter, in_l2, layout)
+        ctrl = make_controller(l1_manager, [adapter], inflight_watermark=0.5)
+        ctrl.start()
+        try:
+            req = ctrl.submit_prefetch_request(
+                single_row_spec(in_l1 + in_l2, priority=priority)
+            )
+            result = wait_for_result(ctrl, req)
+            assert hit_counts(result) == expected_hits
+            locked = in_l1 if priority == PrefetchPriority.PEER else in_l1 + in_l2
+            assert_read_locked(l1_manager, locked)
+            l1_manager.finish_read(locked)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
     def test_request_waits_for_l1_free_space(self):
         """Below the watermark, a request still waits while L1 lacks free
         space for all of its loads, and starts once space is freed."""
@@ -1998,6 +2284,20 @@ class RemoteMockL2Adapter(MockL2Adapter):
         return REMOTE_STORAGE_TAGS
 
 
+class StalledLookupAdapter(RemoteMockL2Adapter):
+    """Remote adapter whose lookups answer only after ``release`` is set,
+    like a peer that has not answered yet."""
+
+    def __init__(self, config: MockL2AdapterConfig) -> None:
+        super().__init__(config)
+        self.release = Event()
+
+    def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
+        if not self.release.is_set():
+            return None
+        return super().query_lookup_and_lock_result(task_id)
+
+
 def make_dram_cxl_controller(
     dram_l1: DramL1Manager, cxl_inner: DramL1Manager, adapters: list
 ) -> PrefetchController:
@@ -2727,3 +3027,100 @@ class TestPrefetchLockedBudget:
             ctrl.stop()
             adapter.close()
             l1_manager.close()
+
+
+class TestAbortWithLoadsInFlight:
+    def test_request_abort_precedes_l2_unlock(self, l1_manager):
+        """A request aborted with a load in flight aborts that load task at
+        its adapter before deleting its staging buffers and returning the L2
+        locks, so the adapter can keep what its transfer may still touch
+        safe."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        submitted: list[L2TaskId] = []
+        events: list[tuple[str, L2TaskId | None]] = []
+        real_submit = adapter.submit_load_task
+        real_unlock = adapter.submit_unlock
+        real_delete = l1_manager.finish_write_and_delete
+
+        def record_submit(*args, **kwargs) -> L2TaskId:
+            task_id = real_submit(*args, **kwargs)
+            submitted.append(task_id)
+            return task_id
+
+        def record_unlock(unlock_keys: list[ObjectKey]) -> None:
+            events.append(("unlock", None))
+            real_unlock(unlock_keys)
+
+        def record_delete(*args, **kwargs):
+            events.append(("delete", None))
+            return real_delete(*args, **kwargs)
+
+        def fail_query(task_id: L2TaskId) -> Bitmap | None:
+            raise RuntimeError("boom")
+
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            with (
+                patch.object(adapter, "submit_load_task", side_effect=record_submit),
+                patch.object(adapter, "query_load_result", side_effect=fail_query),
+                patch.object(
+                    adapter,
+                    "abort_load_task",
+                    side_effect=lambda task_id: events.append(("abort", task_id)),
+                ),
+                patch.object(adapter, "submit_unlock", side_effect=record_unlock),
+                patch.object(
+                    l1_manager, "finish_write_and_delete", side_effect=record_delete
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert events[0] == ("abort", submitted[0])
+            assert ("delete", None) in events[1:]
+            assert ("unlock", None) in events[1:]
+            assert_l2_unlocked(adapter)
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_absent(l1_manager, keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_stop_aborts_a_load_in_flight(self, l1_manager):
+        """Stopping the controller with a load in flight aborts that load at
+        its adapter before releasing the request."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        submitted: list[L2TaskId] = []
+        load_submitted = Event()
+        real_submit = adapter.submit_load_task
+
+        def record_submit(*args, **kwargs) -> L2TaskId:
+            task_id = real_submit(*args, **kwargs)
+            submitted.append(task_id)
+            load_submitted.set()
+            return task_id
+
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            # The load never reports a result, so it stays in flight.
+            with (
+                patch.object(adapter, "submit_load_task", side_effect=record_submit),
+                patch.object(adapter, "query_load_result", return_value=None),
+                patch.object(adapter, "abort_load_task") as abort,
+            ):
+                ctrl.submit_prefetch_request(single_row_spec(keys))
+                assert load_submitted.wait(timeout=5.0)
+                # stop() joins the loop thread, which records the task first.
+                ctrl.stop()
+        finally:
+            adapter.close()
+        abort.assert_called_once_with(submitted[0])
+        assert l1_manager.get_staging_memory_usage() == 0

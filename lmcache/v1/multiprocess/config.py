@@ -271,6 +271,11 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    serve_local_l2: bool = False
+    """Also serve peers' lookups from this server's local L2 (storage on this
+    host): a hit there is loaded into the DRAM L1 and then read by the peer.
+    Off: peers are served from the DRAM L1 only."""
+
     def __post_init__(self) -> None:
         """Validate the write settings.
 
@@ -814,6 +819,15 @@ def add_p2p_args(
         "below --eviction-trigger-watermark. Default is 0.7.",
     )
     group.add_argument(
+        "--p2p-serve-local-l2",
+        action="store_true",
+        help="Also serve peers from this server's local L2 (storage on this "
+        "host, such as fs_native): a key found there is loaded into the "
+        "DRAM L1 and read by the peer, instead of the peer recomputing it. "
+        "Requires a single L1 and --l1-read-ttl-seconds above "
+        "--p2p-lookup-timeout plus --p2p-load-timeout.",
+    )
+    group.add_argument(
         "--p2p-store-timeout",
         type=float,
         default=30.0,
@@ -843,6 +857,7 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        serve_local_l2=getattr(args, "p2p_serve_local_l2", False),
     )
 
 

@@ -127,6 +127,28 @@ def _store_objects(count: int) -> list[MagicMock]:
     return objects
 
 
+def _lock_on_peer(
+    adapter: P2PL2Adapter, req_client: MagicMock, keys: list[ObjectKey], times: int = 1
+) -> None:
+    """Look up and lock ``keys`` on the mocked peer ``times`` times; all hit."""
+    addresses = [
+        TransferChannelAddress(offset=100 * (i + 1), size=10) for i in range(len(keys))
+    ]
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+    req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+    for _ in range(times):
+        lookup_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        bitmap = adapter.query_lookup_and_lock_result(lookup_id)
+        assert bitmap is not None and bitmap.popcount() == len(keys)
+
+
+def _buffers(count: int, base: int = 1000) -> list[MagicMock]:
+    """Destination buffers for a load of ``count`` keys."""
+    return [
+        MagicMock(shm_offset=base + 1000 * i, shm_byte_length=10) for i in range(count)
+    ]
+
+
 def _store_fd_signaled(adapter: P2PL2Adapter) -> bool:
     """Whether the store event fd would wake the store loop right now."""
     readable, _, _ = select.select([adapter.get_store_event_fd()], [], [], 0)
@@ -1602,6 +1624,118 @@ def test_quarantined_bytes_logging_status_and_gauge() -> None:
         "releasing 3 quarantined object(s) (768 bytes) on close" in m
         for m in l1_info_msgs
     ), l1_info_msgs
+
+
+def test_aborting_a_running_load_quarantines_its_buffers() -> None:
+    """Aborting a load whose read may still run pins its destination buffers
+    and forgets the task; the peer is unlocked as usual."""
+    key = _key(0)
+    with _adapter() as (adapter, req_client, _, tc_client, _):
+        _lock_on_peer(adapter, req_client, [key])
+        tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False, succeeded_mask=[]
+        )
+        task_id = adapter.submit_load_task([key], _buffers(1))
+
+        adapter.abort_load_task(task_id)
+        assert adapter.report_status()["quarantined_object_count"] == 1
+        assert adapter.report_status()["in_flight_loads"] == 0
+        assert adapter.query_load_result(task_id) is None
+        adapter.submit_unlock([key])
+        req_client.p2p_unlock_objects.assert_called_once_with([key])
+
+
+def test_aborting_a_finished_load_releases_it_normally() -> None:
+    """Aborting a load whose read already finished pins nothing, since no
+    transfer can touch the buffers any more."""
+    key = _key(0)
+    with _adapter() as (adapter, req_client, _, tc_client, _):
+        _lock_on_peer(adapter, req_client, [key])
+        tc_client.submit_read.return_value = 1
+        # A finished transfer reports its result once, as the channel contract
+        # says; a second query of the same transfer fails.
+        tc_client.query_status.side_effect = [
+            TransferChannelTransferResult(finished=True, succeeded_mask=[True]),
+            KeyError(1),
+        ]
+        task_id = adapter.submit_load_task([key], _buffers(1))
+
+        adapter.abort_load_task(task_id)
+        assert tc_client.query_status.call_count == 1
+        assert adapter.report_status()["quarantined_object_count"] == 0
+        assert adapter.report_status()["in_flight_loads"] == 0
+        assert adapter.query_load_result(task_id) is None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        KeyError(1),
+        # A mask of the wrong length cannot be applied to the task's keys.
+        TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False, False], undrained_mask=[True]
+        ),
+    ],
+    ids=["unreadable", "malformed"],
+)
+def test_aborting_a_load_without_a_usable_status_pins_it_once(status) -> None:
+    """When the read's status cannot be read or applied, abort treats the
+    read as still running: each buffer is pinned once and abort does not
+    raise."""
+    keys = [_key(0), _key(1)]
+    with _adapter() as (adapter, req_client, _, tc_client, _):
+        _lock_on_peer(adapter, req_client, keys)
+        tc_client.submit_read.return_value = 1
+        if isinstance(status, Exception):
+            tc_client.query_status.side_effect = status
+        else:
+            tc_client.query_status.return_value = status
+        task_id = adapter.submit_load_task(keys, _buffers(2))
+
+        adapter.abort_load_task(task_id)
+        assert adapter.report_status()["quarantined_object_count"] == 2
+        assert adapter.report_status()["in_flight_loads"] == 0
+
+
+def test_aborting_a_finished_partly_undrained_load_pins_only_undrained() -> None:
+    """Aborting a finished load whose transport left one read undrained pins
+    only that buffer."""
+    undrained_key, drained_key = _key(0), _key(1)
+    with _adapter() as (adapter, req_client, _, tc_client, _):
+        _lock_on_peer(adapter, req_client, [undrained_key, drained_key])
+        tc_client.submit_read.return_value = 1
+        tc_client.query_status.side_effect = [
+            TransferChannelTransferResult(
+                finished=True,
+                succeeded_mask=[False, True],
+                undrained_mask=[True, False],
+            ),
+            KeyError(1),
+        ]
+        task_id = adapter.submit_load_task([undrained_key, drained_key], _buffers(2))
+
+        adapter.abort_load_task(task_id)
+        assert adapter.report_status()["quarantined_object_count"] == 1
+        assert adapter.report_status()["in_flight_loads"] == 0
+
+
+def test_aborting_an_unknown_or_consumed_load_is_a_noop() -> None:
+    """Abort of an id never issued, or of a load already queried, pins
+    nothing."""
+    key = _key(0)
+    with _adapter() as (adapter, req_client, _, tc_client, _):
+        _lock_on_peer(adapter, req_client, [key])
+        tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        task_id = adapter.submit_load_task([key], _buffers(1))
+        assert adapter.query_load_result(task_id) is not None
+
+        adapter.abort_load_task(task_id)
+        adapter.abort_load_task(task_id + 100)
+        assert adapter.report_status()["quarantined_object_count"] == 0
 
 
 def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():

@@ -453,6 +453,12 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-store-timeout``
      - ``30.0``
      - Seconds before a store into a peer counts as a failure.
+   * - ``--p2p-serve-local-l2``
+     - off
+     - Also serve peers from this server's local storage L2 (such as
+       ``fs_native``): a key found there is loaded into the DRAM L1 and read by
+       the peer. Requires a single L1 and ``--l1-read-ttl-seconds`` above
+       ``--p2p-lookup-timeout`` plus ``--p2p-load-timeout``.
 
 L1 Memory Manager
 ------------------

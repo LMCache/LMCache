@@ -347,6 +347,16 @@ class FaultInjectL2Adapter(L2AdapterInterface):
             self._load_keys[task_id] = keys
         return task_id
 
+    def abort_load_task(self, task_id: L2TaskId) -> None:
+        """Abort the inner load task and forget its keys.
+
+        Args:
+            task_id: The task id returned by ``submit_load_task``.
+        """
+        self._inner.abort_load_task(task_id)
+        with self._keys_lock:
+            self._load_keys.pop(task_id, None)
+
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Query the load result, clearing the dropped keys' bits.
 

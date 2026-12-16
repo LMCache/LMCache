@@ -129,6 +129,11 @@ Commonly used flags include:
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
+   * - ``--p2p-serve-local-l2``
+     - Also serve peers from local storage L2, loading a hit into the DRAM L1
+       first (off by default; requires a single L1 and
+       ``--l1-read-ttl-seconds`` above ``--p2p-lookup-timeout`` plus
+       ``--p2p-load-timeout``).
    * - ``--server-module JSON``
      - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
        See :doc:`/developer_guide/extending_lmcache/server_modules`.
