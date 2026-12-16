@@ -25,9 +25,9 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.tp_retrieve_broadcast import (
-    TPGroup,
+    BroadcastGroup,
     TPRetrieveBroadcast,
-    load_tp_group,
+    create_broadcast_group,
     tp_broadcast_layout_issue,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
@@ -166,7 +166,7 @@ class ExtraConfigDefault(enum.Enum):
     rebuild_sliding_window = False
     # Whether a retrieve for KV that every TP rank replicates (MLA) is
     # copied from the LMCache server on the TP root only and broadcast to
-    # the other ranks over the TP group; see
+    # the other ranks over a communication group of their own; see
     # lmcache.integration.vllm.tp_retrieve_broadcast. Other ranks still
     # answer their lookup, so the read locks the lookup reserved for them
     # are released.
@@ -1617,6 +1617,9 @@ class LMCacheMPWorkerAdapter:
             extra_config, ExtraConfigDefault.tp_broadcast_retrieve
         )
         self._tp_broadcast: TPRetrieveBroadcast | None = None
+        # The broadcast's communication group, created once in
+        # ``register_kv_caches`` on every rank alike and never created again.
+        self._broadcast_group: BroadcastGroup | None = None
 
     @property
     def is_healthy(self) -> bool:
@@ -1631,9 +1634,10 @@ class LMCacheMPWorkerAdapter:
 
     @property
     def broadcasts_retrieves(self) -> bool:
-        """Whether this worker's retrieves may be broadcast over the TP group.
+        """Whether this worker's retrieves may be broadcast over a dedicated group.
 
-        True when ``lmcache.mp.tp_broadcast_retrieve`` is enabled and the
+        That group has the ranks of the TP group. True when
+        ``lmcache.mp.tp_broadcast_retrieve`` is enabled and the
         parallel configuration does not rule the broadcast out. The KV caches,
         which are known only at registration, can still rule it out.
         """
@@ -1676,6 +1680,8 @@ class LMCacheMPWorkerAdapter:
             ValueError: if the LMCache chunk size is not a multiple of an
                 engine group's ``tokens_per_block`` (chunk boundaries would
                 not align with that group's paged-chunk boundaries).
+            Exception: whatever creating the broadcast's communication group
+                raises, when ``lmcache.mp.tp_broadcast_retrieve`` is enabled.
         """
         logger.info("Registering kv caches")
         for info in engine_group_infos:
@@ -1694,6 +1700,13 @@ class LMCacheMPWorkerAdapter:
         self._layout_hints = (
             layout_hints if layout_hints is not None else vllm_layout_hints()
         )
+        if self.broadcasts_retrieves and self._broadcast_group is None:
+            # Creating the broadcast's communication group is a collective
+            # call over the whole engine, so it happens here, where every rank
+            # runs the same code at the same point of its start-up. A later
+            # registration, such as the one heartbeat recovery does, only
+            # reuses the group made here.
+            self._broadcast_group = create_broadcast_group()
         self._send_register_kv_caches_request(kv_caches)
 
     def start_heartbeat(self) -> None:
@@ -1721,7 +1734,7 @@ class LMCacheMPWorkerAdapter:
             if self._kv_caches_released or not self.kv_caches:
                 return
             self._wait_for_inflight_transfers()
-            # Retrieves still waiting for the TP group are dropped the same
+            # Retrieves still waiting for a broadcast are dropped the same
             # way on every rank: each rank unregisters in the same step.
             self._tp_broadcast = None
             with self._transfer_ctx_lock:
@@ -1792,8 +1805,12 @@ class LMCacheMPWorkerAdapter:
         use it.
 
         Keeps a coordinator that already exists: it may hold retrieves that
-        are waiting for the TP group, which a heartbeat re-registration must
+        are waiting for a broadcast, which a heartbeat re-registration must
         not drop.
+
+        Runs on the communication group that :meth:`register_kv_caches` made
+        and never creates one: a heartbeat re-registration runs at a different
+        time on each rank, and creating a group takes every rank at once.
 
         Args:
             transfer_ctx: The worker's transfer context.
@@ -1802,23 +1819,24 @@ class LMCacheMPWorkerAdapter:
             return
         # The protocol addresses KV tensors by their position in this dict.
         kv_caches = list(self.kv_caches.values())
-        tp_group = load_tp_group()
-        issue = self._tp_broadcast_issue(transfer_ctx, kv_caches, tp_group)
+        group = self._broadcast_group
+        issue = self._tp_broadcast_issue(transfer_ctx, kv_caches, group)
         if issue is not None:
             logger.warning(
-                "lmcache.mp.tp_broadcast_retrieve is enabled but retrieves are "
-                "not broadcast over the TP group: %s",
+                "lmcache.mp.tp_broadcast_retrieve is enabled but this worker does "
+                "not broadcast its retrieves: %s",
                 issue,
             )
-        elif tp_group is not None:
+        elif group is not None:
             self._tp_broadcast = TPRetrieveBroadcast(
-                tp_group,
+                group,
                 kv_caches,
                 self.engine_group_infos,
                 is_root=self.parallel_strategy.kv_worker_id == 0,
             )
             logger.info(
-                "Retrieves are broadcast over the TP group; this worker %s the KV",
+                "Retrieves are broadcast over a dedicated communication group; "
+                "this worker %s the KV",
                 "copies and broadcasts" if self._tp_broadcast.is_root else "receives",
             )
 
@@ -1842,18 +1860,20 @@ class LMCacheMPWorkerAdapter:
         self,
         transfer_ctx: TransferContext,
         kv_caches: list[torch.Tensor],
-        tp_group: TPGroup | None,
+        group: BroadcastGroup | None,
     ) -> str | None:
-        """Return why retrieves cannot be broadcast over the TP group.
+        """Return why retrieves cannot be broadcast over the broadcast's group.
 
         Args:
             transfer_ctx: The worker's transfer context.
             kv_caches: The registered KV tensors, in protocol order.
-            tp_group: vLLM's tensor parallel group.
+            group: The broadcast's communication group, made when the KV caches
+                were registered. ``None`` when it could not be created.
 
         Returns:
             The reason, or ``None`` when the KV caches are the same on every
-            TP rank and the LMCache server copies them into one rank.
+            TP rank, the LMCache server copies them into one rank, and the
+            group spans the TP ranks.
         """
         issue = self._tp_broadcast_config_issue()
         if issue is not None:
@@ -1878,8 +1898,10 @@ class LMCacheMPWorkerAdapter:
         issue = tp_broadcast_layout_issue(kv_caches, self.engine_group_infos)
         if issue is not None:
             return issue
-        if tp_group is None or tp_group.world_size != tp_size:
-            return "the TP group does not match the KV caches' TP size"
+        if group is None:
+            return "the broadcast's communication group could not be created"
+        if group.world_size != tp_size:
+            return "the communication group does not match the KV caches' TP size"
         return None
 
     def _send_register_kv_caches_request(
@@ -2439,7 +2461,7 @@ class LMCacheMPWorkerAdapter:
                 self._failed_request_ids.add(item.request_id)
                 logger.error(
                     "Something went wrong when processing the "
-                    "retrieve request for request_id=%s over the TP group",
+                    "retrieve request for request_id=%s on the broadcast group",
                     item.request_id,
                 )
             self.retrieve_futures.pop(item.request_id, None)

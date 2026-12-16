@@ -2,9 +2,9 @@
 """Tests for the TP retrieve broadcast in ``tp_retrieve_broadcast``.
 
 The ranks of a tensor-parallel group run in one thread each and meet in a CPU
-stand-in for vLLM's ``broadcast``, which copies the root's tensor into every
-peer's. Each rank owns its own KV tensors, so a test can tell the rows a drain
-filled from those it must leave alone.
+stand-in for the broadcast's communication group, which copies the root's
+tensor into every peer's. Each rank owns its own KV tensors, so a test can tell
+the rows a drain filled from those it must leave alone.
 """
 
 # Standard
@@ -25,7 +25,7 @@ from lmcache.integration.vllm import tp_retrieve_broadcast as mod
 from lmcache.integration.vllm.tp_retrieve_broadcast import (
     ResolvedRetrieve,
     TPRetrieveBroadcast,
-    load_tp_group,
+    create_broadcast_group,
     tp_broadcast_layout_issue,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -67,8 +67,8 @@ _COLLECTIVE_TIMEOUT = 5.0
 _JOIN_TIMEOUT = 10.0
 
 
-class FakeTPGroup:
-    """CPU stand-in for the tensor-parallel group of the ranks of a test.
+class FakeBroadcastGroup:
+    """CPU stand-in for the broadcast's communication group of the ranks of a test.
 
     A collective completes once every rank entered it, and copies the root's
     tensor into each peer's. A test can hold the collectives to observe a rank
@@ -156,9 +156,9 @@ class FakeTPGroup:
 
 
 class _RankGroup:
-    """One rank's view of a ``FakeTPGroup``, as vLLM's group is seen."""
+    """One rank's view of a ``FakeBroadcastGroup``, as one rank sees the group."""
 
-    def __init__(self, group: FakeTPGroup, rank: int) -> None:
+    def __init__(self, group: FakeBroadcastGroup, rank: int) -> None:
         self._group = group
         self._rank = rank
 
@@ -196,7 +196,7 @@ def _kv_layers(seed: int = 0) -> list[torch.Tensor]:
 
 
 def _make_ranks(
-    group: FakeTPGroup,
+    group: FakeBroadcastGroup,
     groups: Sequence[EngineGroupInfo] = _GROUPS,
     max_slice_bytes: int = 1 << 20,
 ) -> list[_Rank]:
@@ -341,7 +341,7 @@ def _expect_rows(peer: _Rank, root: _Rank, copied: Mapping[int, Sequence[int]]) 
 def test_ready_retrieve_is_copied_from_the_root_into_every_peer() -> None:
     """Every peer receives the root's KV in the retrieved blocks and every
     rank reports the retrieve."""
-    group = FakeTPGroup(world_size=3)
+    group = FakeBroadcastGroup(world_size=3)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -369,7 +369,7 @@ def test_blocks_the_engine_already_holds_are_left_alone(
 ) -> None:
     """Only the blocks after the skipped tokens are filled; the block that
     straddles the boundary is filled whole."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks, skip_first_n_tokens=skip_first_n_tokens)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -381,7 +381,7 @@ def test_blocks_the_engine_already_holds_are_left_alone(
 
 def test_a_retrieve_whose_blocks_are_all_skipped_sends_no_kv() -> None:
     """Nothing is broadcast for a retrieve whose blocks the engine holds."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks, skip_first_n_tokens=2 * _TOKENS_PER_BLOCK)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -398,7 +398,7 @@ def test_a_retrieve_whose_blocks_are_all_skipped_sends_no_kv() -> None:
 def test_a_pending_retrieve_is_resolved_by_a_later_drain() -> None:
     """A retrieve that the root is still waiting for stays registered on every
     rank and is not answered twice."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future_in("pending"))
@@ -427,7 +427,7 @@ def test_a_failed_retrieve_fails_on_every_rank(
 ) -> None:
     """A retrieve that failed on the root sends no KV and is reported as failed
     everywhere, so the engine invalidates the same blocks on every rank."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future_in(kind))
@@ -450,7 +450,7 @@ def test_a_failed_retrieve_fails_on_every_rank(
 def test_an_unhealthy_root_stops_waiting_for_its_retrieve() -> None:
     """A root whose worker adapter is unhealthy reports its unfinished
     retrieves as failed instead of making every rank wait for them."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future_in("pending"))
@@ -465,7 +465,7 @@ def test_an_unhealthy_root_stops_waiting_for_its_retrieve() -> None:
 def test_a_peer_whose_blocks_differ_from_the_roots_fails_that_retrieve() -> None:
     """A peer that planned other bytes than the root broadcasts discards the
     KV and reports a failure; its other retrieves resolve normally."""
-    group = FakeTPGroup(world_size=3)
+    group = FakeBroadcastGroup(world_size=3)
     ranks = _make_ranks(group)
     for request_id, block_ids, error_block_ids in (
         ("req-8", ((1, 4), (2, 6)), (8,)),
@@ -493,7 +493,7 @@ def test_a_peer_whose_blocks_differ_from_the_roots_fails_that_retrieve() -> None
 def test_a_retrieve_the_root_never_resolves_fails_on_the_peer() -> None:
     """Once the root has nothing left to wait for, a peer reports as failed
     the retrieves that the root did not answer."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     _register(ranks[1:], "orphan", ((0,), (7,)), error_block_ids=(0, 7))
@@ -513,7 +513,7 @@ def test_a_retrieve_the_root_never_resolves_fails_on_the_peer() -> None:
 def test_one_drain_resolves_each_retrieve_the_root_finished() -> None:
     """One drain reports the ready and the failed retrieves and keeps the
     pending one for a later drain."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     for request_id, block_ids, kind in (
         ("a", ((0,), (3,)), "true"),
@@ -563,7 +563,7 @@ def test_a_peer_warns_when_its_lock_only_retrieve_is_known_to_hold_locks(
     """A peer warns about read locks that its lock-only retrieve is known to
     keep, not about an answer it is still waiting for; it receives the root's
     KV either way."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -582,7 +582,7 @@ def test_a_peer_warns_when_its_lock_only_retrieve_is_known_to_hold_locks(
 
 def test_a_rank_without_retrieves_enters_no_collective() -> None:
     """A drain of a rank that holds no retrieve does nothing."""
-    group = FakeTPGroup(world_size=1)
+    group = FakeBroadcastGroup(world_size=1)
     broadcast = _make_ranks(group)[0].broadcast
 
     broadcast.drain(root_healthy=True)
@@ -594,7 +594,7 @@ def test_a_rank_without_retrieves_enters_no_collective() -> None:
 def test_holds_is_answered_while_a_drain_waits_for_the_group() -> None:
     """A drain that waits in a collective leaves its rank's state readable, so
     ``get_finished`` on another thread is not held up by it."""
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group)
     _register(ranks)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -634,7 +634,7 @@ def _probe(
 def test_add_rejects_block_ids_that_do_not_fit_the_groups() -> None:
     """A retrieve whose block IDs do not fit the groups is refused on the
     model thread, before a drain could divide the ranks."""
-    group = FakeTPGroup(world_size=1)
+    group = FakeBroadcastGroup(world_size=1)
     broadcast = _make_ranks(group)[0].broadcast
 
     with pytest.raises(ValueError):
@@ -651,7 +651,7 @@ def test_attaching_a_future_of_an_unknown_retrieve_only_warns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A future attached for a retrieve that was never registered is dropped."""
-    broadcast = _make_ranks(FakeTPGroup(world_size=1))[0].broadcast
+    broadcast = _make_ranks(FakeBroadcastGroup(world_size=1))[0].broadcast
     warning = MagicMock()
     monkeypatch.setattr(mod.logger, "warning", warning)
 
@@ -665,7 +665,7 @@ def test_a_group_without_a_declared_block_size_reads_it_from_its_tensor() -> Non
     """The tokens that the engine already holds skip as many blocks with a
     group that declares no block size as with one that does."""
     groups = (EngineGroupInfo(engine_group_id=0, layer_indices=(0, 1, 2)),)
-    group = FakeTPGroup(world_size=2)
+    group = FakeBroadcastGroup(world_size=2)
     ranks = _make_ranks(group, groups)
     _register(ranks, block_ids=((1, 4),), skip_first_n_tokens=_TOKENS_PER_BLOCK + 3)
     ranks[0].broadcast.attach_future(_REQUEST_ID, _future(result=True))
@@ -678,7 +678,7 @@ def test_a_group_without_a_declared_block_size_reads_it_from_its_tensor() -> Non
 def test_units_are_slices_of_at_most_max_slice_bytes() -> None:
     """A unit holds up to ``max_slice_bytes`` of block rows of one layer."""
     broadcast = TPRetrieveBroadcast(
-        _RankGroup(FakeTPGroup(world_size=1), 0),
+        _RankGroup(FakeBroadcastGroup(world_size=1), 0),
         _kv_layers(),
         _GROUPS,
         is_root=True,
@@ -789,7 +789,7 @@ def test_the_broadcast_refuses_an_unsupported_layout() -> None:
     """Building the broadcast for an unsupported layout fails."""
     with pytest.raises(ValueError, match="has no layers"):
         TPRetrieveBroadcast(
-            _RankGroup(FakeTPGroup(world_size=1), 0),
+            _RankGroup(FakeBroadcastGroup(world_size=1), 0),
             _kv_layers(),
             (EngineGroupInfo(engine_group_id=0),),
             is_root=True,
@@ -810,23 +810,62 @@ def test_layout_issue_is_empty_for_a_supported_layout(
     assert tp_broadcast_layout_issue(_kv_layers(), groups) is None
 
 
-def test_load_tp_group_is_none_without_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_broadcast_group_is_none_without_vllm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Without vLLM's distributed module there is no group to broadcast in."""
     monkeypatch.setitem(sys.modules, "vllm.distributed", None)
 
-    assert load_tp_group() is None
+    assert create_broadcast_group() is None
 
 
-def test_load_tp_group_follows_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The broadcast uses vLLM's tensor-parallel group once vLLM has one."""
+def test_create_broadcast_group_is_none_before_vllm_has_a_tp_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ranks of the group are those of vLLM's tensor-parallel group."""
     pytest.importorskip("vllm.distributed")
-    tp_group: MagicMock = MagicMock()
 
     def uninitialized() -> None:
         raise AssertionError("tensor model parallel group is not initialized")
 
     monkeypatch.setattr("vllm.distributed.get_tp_group", uninitialized)
-    assert load_tp_group() is None
 
+    assert create_broadcast_group() is None
+
+
+def test_create_broadcast_group_makes_a_sibling_of_the_tp_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The group has the ranks of the TP group and a communicator of its own.
+
+    vLLM runs the collectives of the model, CUDA graphs included, on the
+    communicator of the tensor-parallel group. The broadcast must not share
+    that communicator, so it takes the sibling group that vLLM makes for it.
+    """
+    pytest.importorskip("vllm.distributed")
+    tp_group: MagicMock = MagicMock()
+    tp_group.ranks = [3, 1, 2, 0]
+    sibling: MagicMock = MagicMock(name="sibling_device_group")
+    tp_group.make_sibling_device_group.return_value = sibling
     monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: tp_group)
-    assert load_tp_group() is tp_group
+
+    group = create_broadcast_group()
+
+    assert group is not None
+    assert group.world_size == 4
+    tp_group.make_sibling_device_group.assert_called_once_with(
+        group_desc="lmcache_tp_retrieve_broadcast"
+    )
+
+    # torch.distributed names the source of a broadcast by its global rank.
+    calls: list[tuple[int, object]] = []
+
+    def record(input_: torch.Tensor, src: int, group: object) -> None:
+        calls.append((src, group))
+
+    monkeypatch.setattr(torch.distributed, "broadcast", record)
+    tensor = torch.zeros(2)
+
+    assert group.broadcast(tensor, src=0) is tensor
+    group.broadcast(tensor, src=2)
+    assert calls == [(3, sibling), (2, sibling)]

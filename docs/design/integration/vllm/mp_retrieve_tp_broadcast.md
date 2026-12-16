@@ -9,8 +9,9 @@ every rank.
 With `lmcache.mp.tp_broadcast_retrieve` enabled, one rank retrieves for the
 whole TP group. TP rank 0, the *root*, sends the RETRIEVE that copies the KV
 into its blocks. Every other rank, a *peer*, sends a request that only returns
-the read locks of its lookup and takes the KV from the root through vLLM's TP
-group (`lmcache/integration/vllm/tp_retrieve_broadcast.py`). The server then
+the read locks of its lookup and takes the KV from the root over a
+communication group dedicated to the broadcast
+(`lmcache/integration/vllm/tp_retrieve_broadcast.py`). The server then
 reads the objects and copies them from the host once per TP group. The peers
 receive the KV over the links between the devices.
 
@@ -41,6 +42,35 @@ A peer whose worker is unhealthy sends no request. Its locks expire with the
 read-lock TTL or are returned when the session ends. The
 `free_lookup_locks()` call of the scheduler adapter is the existing way to
 return the locks of a lookup whose retrieve does not follow.
+
+## The communication group
+
+The broadcast does not run on vLLM's tensor-parallel group. It runs on a group
+of its own with the same ranks: `create_broadcast_group()` in
+`lmcache/integration/vllm/tp_retrieve_broadcast.py` makes it with
+`GroupCoordinator.make_sibling_device_group()`, so it has a communicator of
+its own.
+
+vLLM issues the collectives of the model on the communicator of the
+tensor-parallel group, inside CUDA graphs as well. A communicator requires
+every rank to issue the same collectives in the same order. A broadcast issued
+between two steps on that communicator could therefore meet a collective that
+another rank replays from a graph, and the two ranks would wait for each
+other. The dedicated group shares no collective with the model.
+
+- The worker adapter creates the group in `register_kv_caches()`, where every
+  rank of the engine runs the same code at the same point of its start-up.
+  Creating it is a collective call over the whole engine. The group is created
+  whenever the flag and the parallel configuration allow the broadcast, even if
+  the KV cache groups rule the broadcast out later; such a group is never used.
+- A later registration, such as the one heartbeat recovery or
+  `restore_kv_caches()` does, runs at a time each rank picks for itself. It only
+  reuses the group and never creates one.
+- The source of a broadcast is named by its global rank, as `torch.distributed`
+  does, whatever group the broadcast runs on.
+- The backend initializes the communicator of the dedicated group at the first
+  broadcast, so the first drain that holds a retrieve pays for that.
+- Unregistering the KV caches keeps the group. The next registration reuses it.
 
 ## The drain
 
@@ -91,7 +121,7 @@ every rank in the same step.
 
 vLLM also asks a worker for finished transfers between two steps, at a time
 that each rank picks for itself (`supports_transfer_polling`). The drain
-issues broadcasts on the TP group, and every rank has to issue the same
+issues broadcasts on the dedicated group, and every rank has to issue the same
 broadcasts in the same order. So `LMCacheMPConnector.supports_transfer_polling`
 is `False` for a worker that may broadcast, and such a worker reports its
 finished transfers only when vLLM asks for the results of a step.
@@ -113,7 +143,7 @@ looks at the configuration alone.
 - A lock-only RETRIEVE of a peer is known to have kept its locks: the peer
   logs a warning. Its KV still arrives from the root.
 - A broadcast raises: the exception propagates like the exception of any other
-  failed collective of the TP group.
+  failed collective of the dedicated group.
 
 ## When the worker does not broadcast
 
@@ -131,7 +161,8 @@ the KV groups are all full-attention KV that every TP rank replicates, and:
 - the transfer mode is `lmcache_driven`, so the server copies the KV;
 - every layer of every group is registered as a KV cache with block rows of
   the same layout;
-- vLLM provides a TP group whose size is the TP size.
+- vLLM provides a tensor-parallel group whose size is the TP size, and the
+  dedicated communication group could be created from it.
 
 A model such as DeepSeek-V3 mixes dense attention layers with MLA layers, so
 its MLA group is replicated by a part of the TP group only. Such a group does
@@ -139,15 +170,19 @@ not meet the `tp_replicas` condition and is not broadcast.
 
 The first three conditions and the flag are known before the KV caches are
 registered. When one of them fails, the worker never builds the broadcast and
-keeps vLLM's between-step polling. When they all hold, the worker opts out of
+keeps vLLM's between-step polling. When they all hold, the worker creates the
+dedicated communication group as it registers the KV caches and opts out of
 the polling, even if its KV cache groups or its transfer mode rule the
-broadcast out later.
+broadcast out later. Such a group is never used.
 
 ## Costs
 
 - A step in which the TP group holds a retrieve adds two short broadcasts and
   one broadcast per KV unit. That includes the steps that run no forward pass
   while a request waits for its KV.
+- The dedicated group takes one more communicator per TP group. Creating the
+  group is a collective call at start-up, and the backend initializes its
+  communicator at the first broadcast.
 - The root allocates the contiguous copy of each unit. A peer allocates the
   temporary buffer of each unit.
 - The prelude and the header are device tensors. A peer reads them on the
@@ -170,28 +205,32 @@ broadcast out later.
 
 ## Tests
 
-The tests run on CPU tensors with a fake TP group. The broadcast has not run
-on GPUs yet.
+The tests run on CPU tensors with a fake communication group. Neither the
+creation of the dedicated group's communicator nor the broadcast has run on a
+device yet.
 
 - `tests/v1/multiprocess/test_retrieve_lock_only.py` (11 tests): a lock-only
   retrieve returns the read locks of the lookup, skips auxiliary object
   groups, and leaves the copying mode unchanged. The RPC carries the mode on
   every transport.
-- `tests/integration/vllm/test_tp_retrieve_broadcast.py` (39 tests): the drain
-  with a fake TP group. The KV reaches every peer, blocks that the engine
+- `tests/integration/vllm/test_tp_retrieve_broadcast.py` (40 tests): the drain
+  with a fake group. The KV reaches every peer, blocks that the engine
   already holds stay untouched, a pending retrieve resolves in a later drain,
   and a failure or an unhealthy root fails the retrieve on every rank. A peer
   whose blocks differ from the ones of the root, or that holds a retrieve the
   root never resolves, fails that retrieve. The layout checks have one test
-  per reason.
-- `tests/integration/vllm/test_vllm_mp_adapter_tp_broadcast.py` (33 tests):
-  the worker adapter with a stubbed client, transfer context and TP group.
-  The root copies and a peer only returns its locks. An unhealthy worker
-  leaves its retrieve to the TP group. A retrieve is reported once, in the
-  same step on every rank, by `get_finished()` alone: between the submit and
-  the report the tests call no other connector method, as in a step without a
-  forward pass. Unregistering the KV caches drops the broadcast, and
-  registering them again keeps it. Every reason for not broadcasting has a
-  test. The connector opts
-  a worker that may broadcast out of the polling of vLLM and keeps polling
-  the other workers.
+  per reason. `create_broadcast_group()` has its own tests: it makes the group
+  as a sibling of the tensor-parallel group, and a broadcast names its source
+  by its global rank.
+- `tests/integration/vllm/test_vllm_mp_adapter_tp_broadcast.py` (40 tests):
+  the worker adapter with a stubbed client, transfer context and communication
+  group. The root copies and a peer only returns its locks. The group is
+  created once, when the KV caches are registered, and only when the worker
+  may broadcast; a worker without a group does not broadcast. An unhealthy
+  worker leaves its retrieve to the TP group. A retrieve is reported once, in
+  the same step on every rank, by `get_finished()` alone: between the submit
+  and the report the tests call no other connector method, as in a step
+  without a forward pass. Unregistering the KV caches drops the broadcast and
+  keeps the group, and registering them again keeps both. Every reason for not
+  broadcasting has a test. The connector opts a worker that may broadcast out
+  of the polling of vLLM and keeps polling the other workers.

@@ -1404,10 +1404,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """Whether vLLM may poll this worker for finished transfers between steps.
 
         vLLM reads this property once, right after ``register_kv_caches``. A
-        worker that may broadcast retrieves over the TP group opts out: the
-        broadcast's collectives are issued when vLLM asks for finished
-        transfers, which must happen once per engine step on every TP rank,
-        not at the rank-local times at which vLLM polls.
+        worker that may broadcast its retrieves opts out: the broadcast's
+        collectives are issued when vLLM asks for finished transfers, which
+        must happen once per engine step on every TP rank, not at the
+        rank-local times at which vLLM polls.
         """
         worker_adapter = getattr(self, "worker_adapter", None)
         return worker_adapter is None or not worker_adapter.broadcasts_retrieves

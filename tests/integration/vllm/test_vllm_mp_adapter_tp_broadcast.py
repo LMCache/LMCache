@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker-adapter tests for the TP broadcast of replicated-KV retrieves.
 
-The request client and the transfer context are stubbed, and the TP group is
-a fake that records what the root broadcasts and replays it to a peer, so no
-GPU or LMCache server is needed. The broadcast protocol itself is covered by
-``test_tp_retrieve_broadcast.py``; these tests check that the adapter routes
-each rank's retrieves through it and reports every retrieve exactly once.
+The request client and the transfer context are stubbed, and the broadcast's
+communication group is a fake that records what the root broadcasts and
+replays it to a peer, so no GPU or LMCache server is needed. The broadcast
+protocol itself is covered by ``test_tp_retrieve_broadcast.py``; these tests
+check that the adapter routes each rank's retrieves through it and reports
+every retrieve exactly once.
 """
 
 # Standard
@@ -23,7 +24,7 @@ pytest.importorskip("vllm", reason="the MP adapter imports vLLM at module top")
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_mod  # noqa: E402
 from lmcache.integration.vllm.tp_retrieve_broadcast import (  # noqa: E402
-    TPGroup,
+    BroadcastGroup,
     TPRetrieveBroadcast,
 )
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
@@ -44,7 +45,7 @@ from lmcache.v1.transport.request_client import RequestClient  # noqa: E402
 _Broadcast = tuple[tuple[int, ...], torch.dtype, torch.Tensor]
 
 
-class _TapeTPGroup:
+class _TapeBroadcastGroup:
     """Records what the root broadcasts, for a peer to replay later."""
 
     def __init__(self, world_size: int = 2) -> None:
@@ -57,7 +58,7 @@ class _TapeTPGroup:
         return input_
 
 
-class _ReplayTPGroup:
+class _ReplayBroadcastGroup:
     """Feeds a peer what the root broadcast, one collective at a time."""
 
     world_size = 2
@@ -76,6 +77,18 @@ class _ReplayTPGroup:
                 f"{tuple(input_.shape)} {input_.dtype}"
             )
         return input_.copy_(payload)
+
+
+class _CountingGroupFactory:
+    """A replacement for ``create_broadcast_group`` that counts its calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.group = _TapeBroadcastGroup()
+
+    def __call__(self) -> BroadcastGroup:
+        self.calls += 1
+        return self.group
 
 
 class _Future:
@@ -125,7 +138,7 @@ def _make_adapter(
     groups: Sequence[EngineGroupInfo] | None = None,
     kv_caches: dict[str, torch.Tensor] | None = None,
     context_kind: type[TransferContext] = LMCacheDrivenTransferContext,
-    tp_group_factory: Callable[[], TPGroup | None] = _TapeTPGroup,
+    group_factory: Callable[[], BroadcastGroup | None] = _TapeBroadcastGroup,
     tp_broadcast: bool = True,
     register: bool = True,
 ) -> tuple[LMCacheMPWorkerAdapter, MagicMock]:
@@ -139,7 +152,7 @@ def _make_adapter(
         groups: KV cache groups the engine reports.
         kv_caches: KV tensors keyed by layer; one 16-token block per row.
         context_kind: class the stubbed transfer context impersonates.
-        tp_group_factory: replacement for ``load_tp_group``.
+        group_factory: replacement for ``create_broadcast_group``.
         tp_broadcast: whether ``lmcache.mp.tp_broadcast_retrieve`` is enabled.
         register: whether to register the KV caches, which joins the broadcast.
 
@@ -174,7 +187,7 @@ def _make_adapter(
     monkeypatch.setattr(
         adapter_mod, "create_transfer_context", lambda *a, **kw: transfer_ctx
     )
-    monkeypatch.setattr(adapter_mod, "load_tp_group", tp_group_factory)
+    monkeypatch.setattr(adapter_mod, "create_broadcast_group", group_factory)
 
     extra_config = {"lmcache.mp.tp_broadcast_retrieve": True} if tp_broadcast else None
     adapter = LMCacheMPWorkerAdapter(
@@ -229,7 +242,7 @@ def test_eligible_worker_joins_the_tp_broadcast(
     broadcast = adapter._tp_broadcast
     assert broadcast is not None
     assert broadcast.is_root == (rank == 0)
-    assert "Retrieves are broadcast over the TP group" in caplog.text
+    assert "Retrieves are broadcast over a dedicated communication group" in caplog.text
     assert ("this worker copies and broadcasts the KV" in caplog.text) == (rank == 0)
 
 
@@ -295,16 +308,16 @@ _AdapterFactory = Callable[
             id="engine-driven",
         ),
         pytest.param(
-            lambda mp: _make_adapter(mp, tp_group_factory=lambda: None),
-            "the TP group does not match the KV caches' TP size",
+            lambda mp: _make_adapter(mp, group_factory=lambda: None),
+            "the broadcast's communication group could not be created",
             True,
-            id="no-tp-group",
+            id="no-broadcast-group",
         ),
         pytest.param(
-            lambda mp: _make_adapter(mp, tp_group_factory=lambda: _TapeTPGroup(4)),
-            "the TP group does not match the KV caches' TP size",
+            lambda mp: _make_adapter(mp, group_factory=lambda: _TapeBroadcastGroup(4)),
+            "the communication group does not match the KV caches' TP size",
             True,
-            id="tp-group-size",
+            id="broadcast-group-size",
         ),
         pytest.param(
             lambda mp: _make_adapter(
@@ -390,14 +403,14 @@ def test_peer_only_releases_the_read_locks_of_its_lookup(
     )
 
 
-def test_unhealthy_peer_leaves_its_retrieve_to_the_tp_group(
+def test_unhealthy_peer_leaves_its_retrieve_to_the_broadcast_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root_kv = torch.arange(128, dtype=torch.float32).reshape(4, 16, 2, 1)
     peer_kv = torch.zeros(4, 16, 2, 1)
-    tape = _TapeTPGroup()
+    tape = _TapeBroadcastGroup()
     root, root_ctx = _make_adapter(
-        monkeypatch, kv_caches={"layer_0": root_kv}, tp_group_factory=lambda: tape
+        monkeypatch, kv_caches={"layer_0": root_kv}, group_factory=lambda: tape
     )
     root_ctx.submit_retrieve.return_value = _Future(done=True)
     root.submit_retrieve_request("req", _retrieve_op(), None)
@@ -405,13 +418,13 @@ def test_unhealthy_peer_leaves_its_retrieve_to_the_tp_group(
         monkeypatch,
         rank=1,
         kv_caches={"layer_0": peer_kv},
-        tp_group_factory=lambda: _ReplayTPGroup(tape.tape),
+        group_factory=lambda: _ReplayBroadcastGroup(tape.tape),
     )
     peer._health_event.clear()
     peer.submit_retrieve_request("req", _retrieve_op(), None)
 
     peer_ctx.submit_lock_only_retrieve.assert_not_called()
-    # This rank drops nothing on its own: the TP group reports the retrieve
+    # This rank drops nothing on its own: the broadcast reports the retrieve
     # on every rank in the same step.
     assert peer._dropped_retrieves == set()
     assert peer.error_block_ids == set()
@@ -433,12 +446,12 @@ def test_unhealthy_peer_leaves_its_retrieve_to_the_tp_group(
 def test_unhealthy_root_fails_the_retrieve_on_every_rank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    tape = _TapeTPGroup()
-    root, _ = _make_adapter(monkeypatch, tp_group_factory=lambda: tape)
+    tape = _TapeBroadcastGroup()
+    root, _ = _make_adapter(monkeypatch, group_factory=lambda: tape)
     root._health_event.clear()
     root.submit_retrieve_request("req", _retrieve_op(), None)
     peer, _ = _make_adapter(
-        monkeypatch, rank=1, tp_group_factory=lambda: _ReplayTPGroup(tape.tape)
+        monkeypatch, rank=1, group_factory=lambda: _ReplayBroadcastGroup(tape.tape)
     )
     peer.submit_retrieve_request("req", _retrieve_op(), None)
 
@@ -453,12 +466,12 @@ def test_unhealthy_root_fails_the_retrieve_on_every_rank(
 def test_failed_root_retrieve_fails_on_every_rank(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    tape = _TapeTPGroup()
-    root, root_ctx = _make_adapter(monkeypatch, tp_group_factory=lambda: tape)
+    tape = _TapeBroadcastGroup()
+    root, root_ctx = _make_adapter(monkeypatch, group_factory=lambda: tape)
     root_ctx.submit_retrieve.return_value = _Future(done=True, ok=False)
     root.submit_retrieve_request("req", _retrieve_op(), None)
     peer, _ = _make_adapter(
-        monkeypatch, rank=1, tp_group_factory=lambda: _ReplayTPGroup(tape.tape)
+        monkeypatch, rank=1, group_factory=lambda: _ReplayBroadcastGroup(tape.tape)
     )
     peer.submit_retrieve_request("req", _retrieve_op(), None)
 
@@ -467,7 +480,7 @@ def test_failed_root_retrieve_fails_on_every_rank(
         assert adapter.error_block_ids == {1, 2}
         assert adapter._failed_request_ids == {"req"}
 
-    assert "over the TP group" in caplog.text
+    assert "on the broadcast group" in caplog.text
 
 
 def test_held_retrieve_is_reported_only_once_the_broadcast_resolves_it(
@@ -494,9 +507,9 @@ def test_retrieves_resolve_in_the_same_step_on_every_rank(
 ) -> None:
     root_kv = torch.arange(128, dtype=torch.float32).reshape(4, 16, 2, 1)
     peer_kv = torch.zeros(4, 16, 2, 1)
-    tape = _TapeTPGroup()
+    tape = _TapeBroadcastGroup()
     root, root_ctx = _make_adapter(
-        monkeypatch, kv_caches={"layer_0": root_kv}, tp_group_factory=lambda: tape
+        monkeypatch, kv_caches={"layer_0": root_kv}, group_factory=lambda: tape
     )
     root_ctx.submit_retrieve.return_value = _Future(done=True)
     root.submit_retrieve_request("req", _retrieve_op(), None)
@@ -504,7 +517,7 @@ def test_retrieves_resolve_in_the_same_step_on_every_rank(
         monkeypatch,
         rank=1,
         kv_caches={"layer_0": peer_kv},
-        tp_group_factory=lambda: _ReplayTPGroup(tape.tape),
+        group_factory=lambda: _ReplayBroadcastGroup(tape.tape),
     )
     peer.submit_retrieve_request("req", _retrieve_op(), None)
 
@@ -525,13 +538,13 @@ def test_pending_retrieve_resolves_through_get_finished_alone(
     The drain there must keep the ranks in step while the root's retrieve is
     pending, and resolve the retrieve on every rank in the same step.
     """
-    tape = _TapeTPGroup()
-    root, root_ctx = _make_adapter(monkeypatch, tp_group_factory=lambda: tape)
+    tape = _TapeBroadcastGroup()
+    root, root_ctx = _make_adapter(monkeypatch, group_factory=lambda: tape)
     future = _Future(done=False)
     root_ctx.submit_retrieve.return_value = future
     root.submit_retrieve_request("req", _retrieve_op(), None)
     peer, _ = _make_adapter(
-        monkeypatch, rank=1, tp_group_factory=lambda: _ReplayTPGroup(tape.tape)
+        monkeypatch, rank=1, group_factory=lambda: _ReplayBroadcastGroup(tape.tape)
     )
     peer.submit_retrieve_request("req", _retrieve_op(), None)
 
@@ -586,8 +599,10 @@ def test_lazy_offload_get_finished_reports_broadcast_retrieves_once(
 def test_unregister_drops_the_broadcast_and_restore_rebuilds_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, _ = _make_adapter(monkeypatch, rank=1)
+    factory = _CountingGroupFactory()
+    adapter, _ = _make_adapter(monkeypatch, rank=1, group_factory=factory)
     first = adapter._tp_broadcast
+    group = adapter._broadcast_group
 
     adapter.unregister_kv_caches()
     assert adapter._tp_broadcast is None
@@ -597,12 +612,17 @@ def test_unregister_drops_the_broadcast_and_restore_rebuilds_it(
     assert second is not None
     assert second is not first
     assert not second.is_root
+    # The restore runs at a different time on each rank, so it reuses the group
+    # that the registration made instead of creating one.
+    assert adapter._broadcast_group is group
+    assert factory.calls == 1
 
 
 def test_re_registration_keeps_the_broadcast_and_its_pending_retrieves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, transfer_ctx = _make_adapter(monkeypatch)
+    factory = _CountingGroupFactory()
+    adapter, transfer_ctx = _make_adapter(monkeypatch, group_factory=factory)
     broadcast = adapter._tp_broadcast
     assert broadcast is not None
     transfer_ctx.submit_retrieve.return_value = _Future(done=False)
@@ -614,6 +634,102 @@ def test_re_registration_keeps_the_broadcast_and_its_pending_retrieves(
     assert adapter._tp_broadcast is broadcast
     assert broadcast.holds("req")
     assert set(adapter.retrieve_futures) == {"req"}
+    # A re-registration runs at a different time on each rank, so it must not
+    # create a communication group again.
+    assert factory.calls == 1
+
+
+_GroupAdapterFactory = Callable[
+    [pytest.MonkeyPatch, _CountingGroupFactory],
+    tuple[LMCacheMPWorkerAdapter, MagicMock],
+]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda mp, factory: _make_adapter(mp, rank=0, group_factory=factory),
+            id="root",
+        ),
+        pytest.param(
+            lambda mp, factory: _make_adapter(mp, rank=1, group_factory=factory),
+            id="peer",
+        ),
+        pytest.param(
+            lambda mp, factory: _make_adapter(mp, groups=(), group_factory=factory),
+            id="no-kv-cache-groups",
+        ),
+    ],
+)
+def test_broadcast_group_is_created_when_the_kv_caches_are_registered(
+    make: _GroupAdapterFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Creating the group takes every rank at once.
+
+    Every rank registers its KV caches at the same point of its start-up, so
+    the group is made there. The parallel configuration alone decides whether
+    it is made: the KV cache groups are known only afterwards, and a group
+    without a broadcast is harmless.
+    """
+    factory = _CountingGroupFactory()
+    adapter, _ = make(monkeypatch, factory)
+
+    assert factory.calls == 1
+    assert adapter._broadcast_group is factory.group
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda mp, factory: _make_adapter(
+                mp, tp_broadcast=False, group_factory=factory
+            ),
+            id="flag-off",
+        ),
+        pytest.param(
+            lambda mp, factory: _make_adapter(
+                mp, strategy=_tp_strategy(n_servers=2), group_factory=factory
+            ),
+            id="two-servers",
+        ),
+        pytest.param(
+            lambda mp, factory: _make_adapter(
+                mp, register=False, group_factory=factory
+            ),
+            id="kv-caches-not-registered",
+        ),
+    ],
+)
+def test_broadcast_group_is_not_created_unless_the_worker_may_broadcast(
+    make: _GroupAdapterFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No rank creates the group unless the configuration lets every rank do so."""
+    factory = _CountingGroupFactory()
+    adapter, _ = make(monkeypatch, factory)
+
+    assert factory.calls == 0
+    assert adapter._broadcast_group is None
+
+
+def test_deferred_registration_creates_the_broadcast_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM 0.35 and later register the KV caches once they are allocated."""
+    factory = _CountingGroupFactory()
+    adapter, _ = _make_adapter(monkeypatch, register=False, group_factory=factory)
+    assert adapter._broadcast_group is None
+
+    adapter.register_kv_caches(
+        {"layer_0": torch.zeros(4, 16, 2, 1)},
+        (EngineGroupInfo(0, (0,), tokens_per_block=16, tp_replicas=2),),
+        layout_hints={},
+    )
+
+    assert factory.calls == 1
+    assert adapter._broadcast_group is factory.group
+    assert adapter._tp_broadcast is not None
 
 
 ####
@@ -638,6 +754,7 @@ def test_broadcasting_is_decided_before_the_kv_caches_are_registered(
     adapter, _ = _make_adapter(monkeypatch, rank=rank, register=False)
     assert adapter.broadcasts_retrieves is True
     assert adapter._tp_broadcast is None
+    assert adapter._broadcast_group is None
 
 
 def _connector(

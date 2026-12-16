@@ -19,7 +19,17 @@ retrieve in the step that resolved it. Loads are asynchronous, so the engine
 runs a request's forward only after its worker reported the load, which
 happens no earlier than the drain that filled the blocks.
 
-A drain runs in every engine step while the TP group holds a retrieve. It
+The broadcast runs on a communication group of its own rather than on vLLM's
+tensor-parallel group: the ranks are the same, but the group has a separate
+communicator. vLLM issues the collectives of the model on the tensor-parallel
+group's communicator, inside CUDA graphs as well, and a communicator requires
+the same order of collectives on every rank. A broadcast issued between two
+steps on that communicator could therefore meet a collective that another
+rank replays from a graph, and the two ranks would wait for each other. The
+worker adapter creates the dedicated group with :func:`create_broadcast_group`
+when the KV caches are registered.
+
+A drain runs in every engine step while the ranks hold a retrieve. It
 exchanges its header through device tensors, so a peer synchronizes its host
 thread with the device twice per drain. The worker adapter enables the
 broadcast only for layouts whose KV groups are all replicated plain
@@ -29,7 +39,7 @@ full-attention KV.
 # Standard
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Protocol
 import math
 import threading
 import zlib
@@ -70,8 +80,8 @@ _RESULT_TIMEOUT = 60.0
 """Seconds to wait for the response of a retrieve that is complete."""
 
 
-class TPGroup(Protocol):
-    """The part of vLLM's tensor-parallel group that the broadcast uses."""
+class BroadcastGroup(Protocol):
+    """The dedicated communication group over which the broadcast runs."""
 
     @property
     def world_size(self) -> int:
@@ -87,8 +97,39 @@ class TPGroup(Protocol):
         ...
 
 
-def load_tp_group() -> TPGroup | None:
-    """Return vLLM's tensor-parallel group, or ``None`` when there is none.
+class _SiblingGroup:
+    """The ranks of vLLM's tensor-parallel group on a communicator of their own.
+
+    vLLM keeps the collectives of the model on the communicator of the
+    tensor-parallel group. A process group with the same ranks but another
+    communicator lets the broadcast run between two steps without taking part
+    in the order of those collectives.
+    """
+
+    def __init__(
+        self, ranks: Sequence[int], group: "torch.distributed.ProcessGroup"
+    ) -> None:
+        self._ranks = list(ranks)
+        self._group = group
+
+    @property
+    def world_size(self) -> int:
+        return len(self._ranks)
+
+    def broadcast(self, input_: torch.Tensor, src: int = 0) -> torch.Tensor:
+        # torch.distributed names the source rank of a broadcast by its global
+        # rank, whatever group the broadcast runs on.
+        torch.distributed.broadcast(input_, src=self._ranks[src], group=self._group)
+        return input_
+
+
+def create_broadcast_group() -> BroadcastGroup | None:
+    """Create the dedicated communication group of the TP retrieve broadcast.
+
+    The group has the ranks of vLLM's tensor-parallel group and a communicator
+    of its own. Creating a process group is a collective call over the whole
+    engine: every rank has to call this function, in the same order as its
+    other process group creations.
 
     Returns:
         The group, or ``None`` when vLLM is not installed or its distributed
@@ -100,9 +141,13 @@ def load_tp_group() -> TPGroup | None:
     except ImportError:
         return None
     try:
-        return cast(TPGroup, get_tp_group())
+        tp_group = get_tp_group()
     except AssertionError:
         return None
+    return _SiblingGroup(
+        tp_group.ranks,
+        tp_group.make_sibling_device_group(group_desc="lmcache_tp_retrieve_broadcast"),
+    )
 
 
 def tp_broadcast_layout_issue(
@@ -187,7 +232,7 @@ class TPRetrieveBroadcast:
 
     def __init__(
         self,
-        tp_group: TPGroup,
+        group: BroadcastGroup,
         kv_caches: Sequence[torch.Tensor],
         engine_group_infos: Sequence[EngineGroupInfo],
         *,
@@ -197,8 +242,9 @@ class TPRetrieveBroadcast:
         """Store the KV layout this rank's broadcast works on.
 
         Args:
-            tp_group: vLLM's tensor-parallel group. Its local rank 0 must be
-                the root.
+            group: The broadcast's dedicated communication group, whose ranks
+                are those of vLLM's tensor-parallel group. Its local rank 0
+                must be the root.
             kv_caches: The registered KV tensors, indexed by layer.
             engine_group_infos: The registered LMCache KV groups, in protocol
                 order.
@@ -211,7 +257,7 @@ class TPRetrieveBroadcast:
         issue = tp_broadcast_layout_issue(kv_caches, engine_group_infos)
         if issue is not None:
             raise ValueError(issue)
-        self._tp_group = tp_group
+        self._group = group
         self._layers = list(kv_caches)
         self._engine_group_infos = tuple(engine_group_infos)
         self._is_root = is_root
@@ -322,7 +368,7 @@ class TPRetrieveBroadcast:
                 completed. Peers pass their own state; the root decides.
 
         Raises:
-            Exception: Whatever the tensor-parallel group raises, which leaves
+            Exception: Whatever the communication group raises, which leaves
                 the group unusable like any failed collective.
         """
         with self._lock:
@@ -363,7 +409,7 @@ class TPRetrieveBroadcast:
             dtype=torch.int64,
             device=self._device,
         )
-        self._tp_group.broadcast(prelude, src=0)
+        self._group.broadcast(prelude, src=0)
         header = torch.tensor(
             [
                 *statuses,
@@ -374,7 +420,7 @@ class TPRetrieveBroadcast:
             dtype=torch.int64,
             device=self._device,
         )
-        self._tp_group.broadcast(header, src=0)
+        self._group.broadcast(header, src=0)
         for _, units in retrieves:
             for layer, idx, _ in units:
                 payload = (
@@ -383,7 +429,7 @@ class TPRetrieveBroadcast:
                     .reshape(-1)
                     .view(torch.uint8)
                 )
-                self._tp_group.broadcast(payload, src=0)
+                self._group.broadcast(payload, src=0)
         with self._lock:
             for entry, status in zip(entries, statuses, strict=True):
                 if status == _PENDING:
@@ -400,12 +446,12 @@ class TPRetrieveBroadcast:
     def _drain_peer(self) -> None:
         """Receive the root's header, then its KV into this rank's blocks."""
         prelude = torch.empty(_PRELUDE_FIELDS, dtype=torch.int64, device=self._device)
-        self._tp_group.broadcast(prelude, src=0)
+        self._group.broadcast(prelude, src=0)
         n_entries, last, n_units = prelude.tolist()
         header = torch.empty(
             _ENTRY_FIELDS * n_entries + n_units, dtype=torch.int64, device=self._device
         )
-        self._tp_group.broadcast(header, src=0)
+        self._group.broadcast(header, src=0)
         values = header.tolist()
         statuses = values[:n_entries]
         counts = values[2 * n_entries : _ENTRY_FIELDS * n_entries]
@@ -430,7 +476,7 @@ class TPRetrieveBroadcast:
                 for (layer, idx, _), nbytes in zip(units, unit_sizes, strict=True):
                     leaf = self._layers[layer]
                     buffer = torch.empty(nbytes, dtype=torch.uint8, device=leaf.device)
-                    self._tp_group.broadcast(buffer, src=0)
+                    self._group.broadcast(buffer, src=0)
                     leaf.index_copy_(
                         0,
                         idx,
@@ -442,7 +488,7 @@ class TPRetrieveBroadcast:
                         scratch = torch.empty(
                             nbytes, dtype=torch.uint8, device=self._device
                         )
-                    self._tp_group.broadcast(scratch[:nbytes], src=0)
+                    self._group.broadcast(scratch[:nbytes], src=0)
             if match is not None:
                 self._warn_locks_held(match)
                 outcomes.append(
