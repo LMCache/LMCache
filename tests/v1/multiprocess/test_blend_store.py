@@ -453,8 +453,7 @@ def test_register_rope_accepts_ropeless_group_sentinel():
 
 
 def test_register_rope_normalizes_rope_windows():
-    """Wire lists become tuples; ``[]`` and ``None`` skip the group; a third
-    element (the float view of a packed uint8 record) is kept."""
+    """Wire lists become tuples; ``[]`` and ``None`` skip the group."""
     eng = _rope_registration_engine(engine_group_indices=[0, 1, 2, 3])
 
     eng.cb_register_rope(

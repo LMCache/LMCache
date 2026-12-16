@@ -47,8 +47,7 @@ class _CBRopeState:
     # Per-group rotation window ``(offset_elems, width_elems)``; ``None``
     # skips re-RoPE for the group, empty list = legacy inferred geometry.
     # Required for MLA: inference would rotate the latent's content dims.
-    # A third element (at::ScalarType) marks a packed uint8 record whose rope
-    # dims are stored as that float type; offset/width then count its elements.
+    # A third element is a packed uint8 record's rope at::ScalarType.
     group_rot: "list[tuple[int, ...] | None]" = field(default_factory=list)
     group_head_size: list[int] = field(default_factory=list)
     # fp8 flavor of the paged KV ("fp8_e4m3"/"fp8_e5m2"); "" = unquantized.
@@ -84,11 +83,9 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. The exceptions are uint8 MLA latents whose ``hidden_dim``-byte
-        row is the one the window ends, which an index row is not: a per-tensor
-        fp8 latent (declared fp8 ``kv_quant``), and a packed record whose window
-        declares a float view. Legacy registrations (empty ``group_rot``) get
-        ``(0, head_size)`` with no dtype-based skip.
+        rows. Exceptions: a per-tensor fp8 latent or a packed record whose
+        window ends its ``hidden_dim``-byte row. Legacy registrations (empty
+        ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
             ``(offset_elems, width_elems)``, in view elements for a packed
@@ -125,8 +122,7 @@ class _CBRopeState:
         return None if rot is None else (rot[0], rot[1])
 
     def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":
-        """The float view (``at::ScalarType``) a group's uint8 row is rotated
-        through, or ``None`` when its window declares none."""
+        """The group's packed-record float view (``at::ScalarType``), or ``None``."""
         if not 0 <= engine_group_idx < len(self.group_rot):
             return None
         rot = self.group_rot[engine_group_idx]

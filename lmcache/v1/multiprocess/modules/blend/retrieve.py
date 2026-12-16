@@ -267,10 +267,8 @@ class RetrieveMixin:
                     )
                 )
                 continue
-            # uint8 K planes are rope-able only with a declared fp8 flavor;
-            # the kernel then dequant-rotates-requants, scale-free (rotation
-            # commutes with the per-tensor scale). A packed record instead
-            # rotates its rope dims in place through their own float type.
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
             rope_itemsize = buf0.element_size()
             at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
             if buf0.dtype == torch.uint8:

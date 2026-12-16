@@ -311,8 +311,7 @@ def test_rot_for_group_rotates_a_per_tensor_fp8_latent():
 
 
 def test_rot_for_group_rotates_a_packed_record_through_its_view():
-    """vLLM's 656-byte ``fp8_ds_mla`` record: the window counts bf16 elements
-    and must end the row, which the 132-byte index row beside it does not."""
+    """The window counts bf16 elements and must end the row."""
     # First Party
     from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
 
@@ -579,9 +578,8 @@ def test_native_plan_fp8_latent_window():
 
 @_gpu
 def test_native_plan_packed_record_bf16_view():
-    """A packed record (``fp8_ds_mla``: fp8 content, fp32 scales, bf16 rope) in
-    uint8 slots, rotated through its bf16 view. Every content and scale byte
-    must survive; the rope dims must match the fp32 reference."""
+    """``fp8_ds_mla`` rotated through its bf16 view: content and scale bytes
+    survive, rope dims match the fp32 reference."""
     cuda_ops = _cuda_ops()
     if not hasattr(cuda_ops, "execute_cb_retrieve_plan_flat"):
         pytest.skip("cuda_ops build lacks execute_cb_retrieve_plan_flat")

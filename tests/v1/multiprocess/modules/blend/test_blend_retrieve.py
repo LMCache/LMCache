@@ -211,9 +211,8 @@ def test_native_plan_specs_stamped_and_cached():
 
 
 def test_plan_spec_rotates_a_packed_record_through_its_bf16_view(monkeypatch):
-    """GLM under ``fp8_ds_mla``: one engine group holds the 656-byte latent
-    record and the 132-byte index row. The latent spec is in bf16 units for the
-    rope and in bytes for the scatter; the index row is only copied."""
+    """``fp8_ds_mla``: the latent rotates in bf16 units and scatters in bytes;
+    the index row is only copied."""
     # Third Party
     import torch
 
