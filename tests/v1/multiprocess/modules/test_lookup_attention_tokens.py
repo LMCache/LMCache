@@ -3,7 +3,8 @@
 
 A hybrid prefix is servable only where its attention data and a recurrent
 state are both stored. These tests store a chosen set of objects in a real
-L1-only storage manager and read the reply through a real gRPC server.
+storage manager (L1 over a mock L2) and read the reply through a real gRPC
+server.
 """
 
 # Standard
@@ -26,6 +27,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     MemoryLayoutDesc,
+    ObjectKey,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import (
@@ -35,6 +37,10 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
+    MockL2Adapter,
+    MockL2AdapterConfig,
+)
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -52,18 +58,20 @@ TOKENS = list(range(NUM_CHUNKS * CHUNK))
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([CHUNK, 1, 8])], dtypes=[torch.uint8])
 HYBRID = "hybrid"
 DENSE = "dense"
+TWO_RANKS = "hybrid-two-ranks"
+WORLD_SIZE = {HYBRID: 1, DENSE: 1, TWO_RANKS: 2}
 ATTENTION, STATE = 0, 1
 
 
-def _key(model: str, start: int = 0, request_id: str = "r") -> IPCCacheServerKey:
+def _key(model: str, start: int = 0, worker_id: int | None = None) -> IPCCacheServerKey:
     return IPCCacheServerKey(
         model_name=model,
-        world_size=1,
-        worker_id=None,
+        world_size=WORLD_SIZE[model],
+        worker_id=worker_id,
         token_bytes=pack_token_ids(TOKENS),
         start=start,
         end=len(TOKENS),
-        request_id=request_id,
+        request_id="r",
     )
 
 
@@ -75,10 +83,12 @@ class _Server:
     storage: StorageManager
     hasher: TokenHasher
 
-    def store(self, model: str, group: int, chunks: tuple[int, ...]) -> None:
-        """Store one object group's objects for the given chunk indices."""
+    def store(
+        self, model: str, group: int, chunks: tuple[int, ...], rank: int = 0
+    ) -> list[ObjectKey]:
+        """Store one rank's objects of a group for the given chunk indices."""
         rows = ipc_key_to_object_keys(
-            _key(model),
+            _key(model, worker_id=rank),
             self.hasher.compute_chunk_hashes(TOKENS, end=len(TOKENS)),
             [group],
             DEFAULT_SHARD_REPLICATION_DESC,
@@ -87,6 +97,19 @@ class _Server:
         reserved = self.storage.reserve_write(keys, LAYOUT)
         assert set(reserved) == set(keys)
         self.storage.finish_write(keys, l1_owners_of(reserved))
+        return keys
+
+    def move_to_l2(self, keys: list[ObjectKey]) -> None:
+        """Wait until L2 holds the keys, then drop them from L1."""
+        ((_, adapter),) = self.storage.l2_adapters()
+        l2 = cast(MockL2Adapter, adapter)
+        deadline = time.monotonic() + 10
+        while not all(l2.debug_has_key(key) for key in keys):
+            assert time.monotonic() < deadline, "the keys did not reach L2"
+            time.sleep(0.01)
+        while self.storage.delete_l1_keys(keys)[1]:
+            assert time.monotonic() < deadline, "the keys stayed locked in L1"
+            time.sleep(0.01)
 
     def lookup(self, model: str, start: int = 0) -> PrefetchHit:
         """Look the prompt up and poll until the server is done."""
@@ -111,7 +134,9 @@ def server() -> Iterator[_Server]:
                 ),
             ),
             eviction_config=EvictionConfig(eviction_policy="LRU"),
-            l2_adapter_config=L2AdaptersConfig(adapters=[]),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
+            ),
         )
     )
     hasher = TokenHasher(chunk_size=CHUNK)
@@ -124,10 +149,14 @@ def server() -> Iterator[_Server]:
     ctx.event_bus.has_subscribers.return_value = False
     ctx.stores_unfull_chunks = False
     ctx.layout_desc_registry = LayoutDescRegistry()
-    for model, windows in ((HYBRID, [-1, 1]), (DENSE, [-1])):
+    for model, windows in (
+        (HYBRID, [-1, 1]),
+        (DENSE, [-1]),
+        (TWO_RANKS, [-1, 1]),
+    ):
         ctx.layout_desc_registry.register(
             model,
-            1,
+            WORLD_SIZE[model],
             LAYOUT,
             CHUNK,
             hasher.hash_algorithm_name,
@@ -197,3 +226,46 @@ def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
     server.store(HYBRID, STATE, (missing // CHUNK - 1,))
 
     assert server.lookup(HYBRID) == missing
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        pytest.param((), (0, 3), id="no_state"),
+        pytest.param((2,), (3, 0), id="state_at_the_end"),
+    ],
+)
+def test_data_held_only_in_l2_counts(
+    server: _Server, states: tuple[int, ...], expected: tuple[int, int]
+) -> None:
+    """After L1 eviction the reply is the same as before it."""
+    keys = server.store(HYBRID, ATTENTION, (0, 1, 2))
+    keys += server.store(HYBRID, STATE, states)
+    server.move_to_l2(keys)
+
+    hit = server.lookup(HYBRID)
+
+    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected
+
+
+@pytest.mark.parametrize(
+    ("attention", "states", "expected"),
+    [
+        pytest.param(((0, 1, 2), (0, 1, 2)), ((2,), (2,)), (3, 0), id="complete"),
+        pytest.param(((0, 1, 2), (0, 1, 2)), ((2,), ()), (0, 3), id="state_missing"),
+        pytest.param(((0, 1, 2), (0, 1)), ((), ()), (0, 2), id="attention_missing"),
+    ],
+)
+def test_every_rank_must_hold_its_shard(
+    server: _Server,
+    attention: tuple[tuple[int, ...], ...],
+    states: tuple[tuple[int, ...], ...],
+    expected: tuple[int, int],
+) -> None:
+    for rank in range(WORLD_SIZE[TWO_RANKS]):
+        server.store(TWO_RANKS, ATTENTION, attention[rank], rank)
+        server.store(TWO_RANKS, STATE, states[rank], rank)
+
+    hit = server.lookup(TWO_RANKS)
+
+    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected

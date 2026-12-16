@@ -43,6 +43,7 @@ from lmcache.integration.vllm.lmcache_mp_metrics import (  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LoadStoreOp,
 )
+from lmcache.v1.common.custom_types import PrefetchHit  # noqa: E402
 from lmcache.v1.common.token_codec import (  # noqa: E402
     pack_token_ids,
 )
@@ -123,7 +124,7 @@ class _FakeSchedulerAdapter:
         self.call_log = call_log
         self.ended_sessions: list[str] = []
         self.shutdown_calls = 0
-        self.lookup_result: int | None = 0
+        self.lookup_result: PrefetchHit | None = PrefetchHit(0)
         self.lmcache_tokens_per_chunk = TOKENS_PER_BLOCK
         self.lookup_requests: list[str] = []
         self.cleaned_up_lookups: list[str] = []
@@ -150,7 +151,7 @@ class _FakeSchedulerAdapter:
         """Record one lookup submission."""
         self.lookup_requests.append(request_id)
 
-    def check_lookup_result(self, request_id: str) -> int | None:
+    def check_lookup_result(self, request_id: str) -> PrefetchHit | None:
         """Report the canned lookup outcome."""
         return self.lookup_result
 

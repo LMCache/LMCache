@@ -37,6 +37,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestTracker,
 )
 from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
+from lmcache.v1.common.custom_types import PrefetchHit  # noqa: E402
 from lmcache.v1.common.token_codec import (  # noqa: E402
     pack_token_ids,
     unpack_token_ids,
@@ -378,7 +379,7 @@ def test_recurrent_lookup_reserves_final_prompt_token() -> None:
     request = _FakeRequest(list(range(128)))
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = 64
-    scheduler_adapter.check_lookup_result.return_value = 64
+    scheduler_adapter.check_lookup_result.return_value = PrefetchHit(64)
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector.request_trackers = {}
     connector.scheduler_adapter = scheduler_adapter

@@ -30,7 +30,8 @@ def _write_prefetch_hit(
     message: lookup_service_pb2.QueryPrefetchStatusResponse, value: PrefetchHit
 ) -> None:
     message.chunk_count = value
-    message.attention_tokens = value.attention_tokens
+    # A handler may return a plain int.
+    message.attention_tokens = getattr(value, "attention_tokens", 0)
 
 
 def _read_prefetch_hit(

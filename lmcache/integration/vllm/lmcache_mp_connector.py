@@ -1616,9 +1616,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if submitted:
             tracker.apc_covered_tokens = lookup_start
 
-        ret = self.scheduler_adapter.check_lookup_result(request.request_id)
-        if ret is None:
+        hit = self.scheduler_adapter.check_lookup_result(request.request_id)
+        if hit is None:
             return None, True
+        # vLLM's encoder rejects int subclasses, so keep only a plain int.
+        ret = int(hit)
         assert tracker.lookup_started_at is not None
         self._connector_stats.record_lookup(
             time.monotonic() - tracker.lookup_started_at
@@ -1673,13 +1675,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # LMCache holds attention data past the reusable prefix but no recurrent
         # state there. Have vLLM save one, so later prompts can reuse it. vLLM
         # resets the field on every poll, so set it on every poll.
-        junction = getattr(ret, "attention_tokens", 0)
         engine_junction = getattr(request, "shared_prefix_boundary", 0)
         if (
-            junction > max(ret, num_computed_tokens, engine_junction)
+            hit.attention_tokens > max(ret, num_computed_tokens, engine_junction)
             and self._boundary_state_groups
         ):
-            request.shared_prefix_boundary = junction
+            request.shared_prefix_boundary = hit.attention_tokens
 
         if ret == 0:
             return 0, False

@@ -625,7 +625,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             request_id: The external request ID passed in the lookup key.
 
         Returns:
-            Hit tokens (int) when done, None if still in progress, 0 if the
+            Hit tokens when done, with how far the attention data reaches
+            (see PrefetchHit). None if still in progress, 0 if the
             request_id is unknown (already completed and consumed, or
             invalid). The hit is a multiple of the chunk size unless it ends
             with an unfull chunk.
@@ -975,7 +976,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Returns:
             The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens.
+            after the hit prefix, else the hit prefix's tokens. It carries how
+            far the attention data reaches (see PrefetchHit).
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """

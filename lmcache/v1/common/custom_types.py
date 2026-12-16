@@ -467,9 +467,9 @@ class RequestSnapshot:
 class PrefetchHit(int):
     """Hit token count of a finished lookup.
 
-    attention_tokens is how far the stored full-attention data reaches when it
-    is past the hit only because a recurrent-state or sliding-window object was
-    never stored there; otherwise 0.
+    attention_tokens is how far the stored full-attention data reaches, if only
+    a missing recurrent-state or sliding-window object keeps the hit from
+    reaching it. Otherwise it is 0.
     """
 
     attention_tokens: int

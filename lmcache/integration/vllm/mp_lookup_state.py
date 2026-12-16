@@ -133,7 +133,7 @@ class LookupState:
         self._servers = {url: _Server(client) for url, client in clients.items()}
 
         # Matched token count; None until final, then never changes.
-        self._result: int | None = None
+        self._result: PrefetchHit | None = None
 
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
@@ -156,7 +156,7 @@ class LookupState:
         """Stop sending RPCs; an unresolved result becomes 0."""
         with self._lock:
             if self._result is None:
-                self._result = 0
+                self._result = PrefetchHit(0)
 
     def drain(self) -> str | None:
         """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
@@ -281,17 +281,19 @@ class LookupState:
                 self._servers[url].phase = _Phase.TIMED_OUT
                 self._servers[url].future = None
             if expired_urls:
-                self._result = 0
+                self._result = PrefetchHit(0)
 
         self._add_query_prefetch_status_callbacks(sent_queries)
         return expired_urls
 
-    def get_result(self) -> int | None:
+    def get_result(self) -> PrefetchHit | None:
         """Return the matched token count.
 
         Returns:
             None while the lookup is unresolved and open; otherwise the
-            matched token count, which is 0 after a timeout or ``close``.
+            matched token count, which is 0 after a timeout or ``close``. Its
+            attention_tokens is the prefix on every server that only lacks a
+            recurrent-state or sliding-window object, in whole chunks.
         """
         with self._lock:
             return self._result
@@ -407,9 +409,9 @@ class LookupState:
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
         attention_tokens = min(s.attention_tokens for s in self._servers.values())
+        attention_tokens -= attention_tokens % self._tokens_per_chunk
         self._result = PrefetchHit(
-            common_tokens,
-            attention_tokens - attention_tokens % self._tokens_per_chunk,
+            common_tokens, attention_tokens if attention_tokens > common_tokens else 0
         )
 
     def _get_expired_servers(self, now: float) -> list[str]:

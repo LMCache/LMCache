@@ -48,6 +48,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
+    PrefetchHit,
     RequestSnapshot,
     RequestSnapshotEntry,
 )
@@ -926,7 +927,7 @@ class LMCacheMPSchedulerAdapter:
         return True
 
     @_lmcache_nvtx_annotate
-    def check_lookup_result(self, request_id: str) -> int | None:
+    def check_lookup_result(self, request_id: str) -> PrefetchHit | None:
         """
         Check the result of a previously submitted lookup request.
 
@@ -947,15 +948,15 @@ class LMCacheMPSchedulerAdapter:
                 `maybe_submit_lookup_request`
 
         Returns:
-            An integer representing the total number of tokens matched
-            in LMCache (prefix matching), or
+            The total number of tokens matched in LMCache (prefix matching),
+            with how far its attention data reaches (see PrefetchHit), or
             None if the lookup request is not finished yet.
         """
         lookup = self._lookups.get(request_id)
         if lookup is None or not self.is_healthy:
             # No job (unhealthy at submit time or already cleaned up), or a
             # server went down: give up on this lookup.
-            return 0
+            return PrefetchHit(0)
 
         for url in lookup.on_scheduler_check():
             self._mark_lookup_timed_out(url)
