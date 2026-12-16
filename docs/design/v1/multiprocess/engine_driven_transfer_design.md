@@ -411,8 +411,10 @@ Constraints:
 - A group id must mean the same KV on every stage that registers it, which
   holds when stage-only groups follow the shared ones (the drafter, the
   indexer cache).
-- A group's layout is the describing registration's; stages that hold
-  different layer counts of the same group share it, as before.
+- A group's layout is the describing registration's. A worker whose own
+  registration gave the group another layout (stages hold different layer
+  counts of one group) keeps it in `ShardReplicationDesc.rank_layout_descs`,
+  and its lookup rows carry it.
 - A registration without `worker_id` counts its groups as stored by every
   worker. The LMCache-driven `REGISTER_KV_CACHE` does not carry the worker id
   yet.

@@ -1720,12 +1720,15 @@ def test_register_restricts_a_stage_only_group_to_its_workers(
     """Pipeline stages of one model register different object groups: stage 0
     holds only dense layers (one K/V cache), stage 1 also a sparse layer's
     indexer cache. Whichever registers last, the server describes both groups
-    and stores the indexer group on worker 1 only, until stage 1 leaves."""
+    and stores the indexer group on worker 1 only, until stage 1 leaves.
+    Worker 0 holds two K/V layers where stage 1 holds one, so it keeps its own
+    layout of that group."""
     # First Party
     from lmcache.v1.common.custom_types import (
         GroupLayout,
         RegisterEngineDrivenContextPayload,
     )
+    from lmcache.v1.distributed.api import ObjectKey
 
     module, _, _, ctx = server_module_factory(chunk_size=16)
     # Stage 0: a single group, registered the legacy single-group way.
@@ -1763,11 +1766,19 @@ def test_register_restricts_a_stage_only_group_to_its_workers(
     shards = registry.find_shard_replication_desc("m", 2)
     assert registry.find_attn_desc("m", 2).num_object_groups == 2
     assert [shards.storing_workers(g) for g in range(2)] == [None, frozenset({1})]
+    group_layouts = registry.find_group_layout_descs("m", 2)
+    assert group_layouts is not None
+    ((key, worker0_layout),) = shards.rank_layout_descs.items()
+    assert key == (0, ObjectKey.ComputeKVRank(2, 0, 2, 0))
+    assert worker0_layout != group_layouts[0]
 
     module.unregister_kv_cache(11)
 
     assert registry.find_attn_desc("m", 2).num_object_groups == 1
-    assert registry.find_shard_replication_desc("m", 2).storing_workers(0) is None
+    shards = registry.find_shard_replication_desc("m", 2)
+    assert shards.storing_workers(0) is None
+    assert not shards.rank_layout_descs
+    assert registry.find_group_layout_descs("m", 2) == {0: worker0_layout}
 
 
 @pytest.mark.parametrize(

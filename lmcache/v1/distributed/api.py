@@ -212,7 +212,10 @@ class ShardReplicationDesc:
     own layers: only the last stage holds a speculative drafter's KV.
     ``group_storing_workers[g]`` names the workers that store group ``g``
     (``None``: every worker), and a lookup skips the other workers' ranks.
-    It is empty when every worker stores every group, the default.
+    It is empty when every worker stores every group, the default. Stages
+    also hold different layer counts of one group: ``rank_layout_descs`` maps
+    ``(object group, kv rank)`` to that rank's layout where it differs from
+    the registration's.
 
     Examples, for one chunk of object group ``0`` with 8 kv ranks:
 
@@ -236,6 +239,9 @@ class ShardReplicationDesc:
     group_tp_replicas: tuple[int, ...] = ()
     group_dcp_shards: tuple[int, ...] = ()
     group_storing_workers: tuple[frozenset[int] | None, ...] = ()
+    rank_layout_descs: Mapping[tuple[int, int], MemoryLayoutDesc] = field(
+        default_factory=dict, compare=False
+    )
 
     def __post_init__(self) -> None:
         for name, entries in (
@@ -1081,7 +1087,7 @@ def ipc_key_to_grouped_object_keys(
             tags,
         )
         num_chunks = len(chunk_hashes)
-        for row in range(len(kv_ranks)):
+        for row, kv_rank in enumerate(kv_ranks):
             row_identities = identities[row * num_chunks : (row + 1) * num_chunks]
             rows.append(
                 GroupedObjectKeys(
@@ -1090,7 +1096,9 @@ def ipc_key_to_grouped_object_keys(
                         for i in row_identities
                     ],
                     object_group_id=object_group_id,
-                    layout_desc=layout_desc,
+                    layout_desc=shard_replication_desc.rank_layout_descs.get(
+                        (object_group_id, kv_rank), layout_desc
+                    ),
                     sliding_window_size=window,
                     num_kv_readers=num_kv_readers,
                 )

@@ -205,6 +205,23 @@ class TestIpcKeyToGroupedObjectKeys:
             (k for g in flat for k in g), key=repr
         )
 
+    def test_row_carries_its_ranks_own_layout(self):
+        """A rank whose objects of a group differ in size from the group's
+        layout (pipeline stages hold different layers) gets its own layout on
+        its row; the other rows keep the group's."""
+        own = MemoryLayoutDesc(shapes=[torch.Size([1, 3])], dtypes=LAYOUT.dtypes)
+        rank0 = ObjectKey.ComputeKVRank(2, 0, 2, 0)
+        rows = ipc_key_to_grouped_object_keys(
+            _ipc_key(2),
+            [b"c0"],
+            [0, 1],
+            {0: LAYOUT, 1: LAYOUT},
+            AttnWindowDesc(num_chunks_in_sw=[-1, -1], world_size=2),
+            ShardReplicationDesc(rank_layout_descs={(1, rank0): own}),
+        )
+
+        assert [row.layout_desc for row in rows] == [LAYOUT, LAYOUT, own, LAYOUT]
+
     @pytest.mark.parametrize("hashes", [[], [b"c0"], [b"c0", b"c1", b"c2"]])
     def test_one_row_per_rank_with_every_chunk(self, hashes: list[bytes]):
         attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=8)
