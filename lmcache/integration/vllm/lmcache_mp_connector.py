@@ -1670,7 +1670,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 tracker.lookup_started_at = time.monotonic()
             return None, True
 
-        self._mark_shared_prefix_junction(request, max(ret, num_computed_tokens))
+        # LMCache holds attention data past the reusable prefix but no recurrent
+        # state there. Have vLLM save one, so later prompts can reuse it. vLLM
+        # resets the field on every poll, so set it on every poll.
+        junction = getattr(ret, "attention_tokens", 0)
+        engine_junction = getattr(request, "shared_prefix_boundary", 0)
+        if (
+            junction > max(ret, num_computed_tokens, engine_junction)
+            and self._boundary_state_groups
+        ):
+            request.shared_prefix_boundary = junction
 
         if ret == 0:
             return 0, False
@@ -1723,33 +1732,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
         return need_to_load, need_to_load > 0
-
-    def _mark_shared_prefix_junction(
-        self, request: "Request", num_reusable_tokens: int
-    ) -> None:
-        """Ask vLLM to save a recurrent state where LMCache lacks one.
-
-        When LMCache holds attention data past the reusable prefix, an earlier
-        prompt shared those tokens but left no state where the two diverge.
-        vLLM ends a prefill chunk at shared_prefix_boundary, so the state
-        there is saved and stored, and later prompts can reuse the prefix.
-
-        vLLM resets the field each time it looks the request up, so call this
-        on every poll that may admit the request.
-
-        Args:
-            request: The request whose lookup finished.
-            num_reusable_tokens: Prefix tokens vLLM or LMCache can serve.
-        """
-        if not self._boundary_state_groups:
-            return
-        junction = self.scheduler_adapter.get_lookup_attention_tokens(
-            request.request_id
-        )
-        # The field is absent on a vLLM without shared-prefix junctions.
-        engine_junction = getattr(request, "shared_prefix_boundary", 0)
-        if junction > max(num_reusable_tokens, engine_junction):
-            request.shared_prefix_boundary = junction
 
     def on_new_request(self, request: "Request") -> None:
         """Submit an LMCache lookup when a request enters the waiting queue.

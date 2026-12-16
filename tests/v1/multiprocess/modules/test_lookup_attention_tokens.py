@@ -20,7 +20,7 @@ import torch
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
@@ -88,13 +88,13 @@ class _Server:
         assert set(reserved) == set(keys)
         self.storage.finish_write(keys, l1_owners_of(reserved))
 
-    def lookup(self, model: str, start: int = 0) -> PrefetchStatus:
+    def lookup(self, model: str, start: int = 0) -> PrefetchHit:
         """Look the prompt up and poll until the server is done."""
         self.client.lookup(_key(model, start), 1).result(timeout=10)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             status = self.client.query_prefetch_status("r").result(timeout=10)
-            if status.hit_tokens is not None:
+            if status is not None:
                 return status
             time.sleep(0.01)
         raise AssertionError("the prefetch did not finish")
@@ -156,12 +156,12 @@ def server() -> Iterator[_Server]:
         # does not find it.
         pytest.param((0, 1, 2), (4,), 0, (0, 3), id="state_past_the_shared_part"),
         pytest.param((0, 1, 2, 3), (1,), 0, (2, 4), id="partial_hit"),
-        pytest.param((0, 1, 2), (2,), 0, (3, 3), id="state_at_the_end"),
+        pytest.param((0, 1, 2), (2,), 0, (3, 0), id="state_at_the_end"),
         pytest.param((0, 2, 3), (), 0, (0, 1), id="gap_in_attention"),
         pytest.param((), (0, 1), 0, (0, 0), id="state_without_attention"),
         # The engine holds the first two chunks and looks up the rest.
         pytest.param((2, 3), (), 2, (2, 4), id="after_engine_hit"),
-        pytest.param((), (), 2, (2, 2), id="nothing_after_engine_hit"),
+        pytest.param((), (), 2, (2, 0), id="nothing_after_engine_hit"),
     ],
 )
 def test_hybrid_reply_tells_the_hit_from_the_attention_data(
@@ -174,17 +174,17 @@ def test_hybrid_reply_tells_the_hit_from_the_attention_data(
     server.store(HYBRID, ATTENTION, attention)
     server.store(HYBRID, STATE, states)
 
-    status = server.lookup(HYBRID, start=start * CHUNK)
+    hit = server.lookup(HYBRID, start=start * CHUNK)
 
-    assert status == PrefetchStatus(
-        hit_tokens=expected[0] * CHUNK, attention_tokens=expected[1] * CHUNK
-    )
+    assert (hit // CHUNK, hit.attention_tokens // CHUNK) == expected
 
 
-def test_attention_only_model_reports_its_hit(server: _Server) -> None:
+def test_attention_only_model_lacks_no_state(server: _Server) -> None:
     server.store(DENSE, ATTENTION, (0, 1, 2))
 
-    assert server.lookup(DENSE) == PrefetchStatus(3 * CHUNK, 3 * CHUNK)
+    hit = server.lookup(DENSE)
+
+    assert (hit, hit.attention_tokens) == (3 * CHUNK, 0)
 
 
 def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
@@ -196,10 +196,4 @@ def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
 
     server.store(HYBRID, STATE, (missing // CHUNK - 1,))
 
-    assert server.lookup(HYBRID).hit_tokens == missing
-
-
-def test_unknown_request_is_a_miss(server: _Server) -> None:
-    status = server.client.query_prefetch_status("never-looked-up").result(timeout=10)
-
-    assert status == PrefetchStatus(hit_tokens=0)
+    assert server.lookup(HYBRID) == missing

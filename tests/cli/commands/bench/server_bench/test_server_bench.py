@@ -36,7 +36,7 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
 from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
@@ -796,7 +796,7 @@ class TestAllocateKVCache:
 def test_lookup_and_poll_prefetch_over_grpc() -> None:
     """A void lookup succeeds and subsequent polls use its request ID."""
     key = _make_key((1, 9906, 9906), request_id="req-42")
-    polls = iter((PrefetchStatus(None), PrefetchStatus(5)))
+    polls = iter((None, PrefetchHit(5)))
 
     class Lookup:
         @request_handler()
@@ -806,7 +806,7 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
             pass
 
         @request_handler()
-        def query_prefetch_status(self, request_id: str) -> PrefetchStatus:
+        def query_prefetch_status(self, request_id: str) -> PrefetchHit | None:
             assert request_id == key.request_id
             return next(polls)
 
@@ -1083,7 +1083,7 @@ class TestClientMultiWorker:
 
             def query_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("query_prefetch_status", payloads))
-                return SimpleNamespace(result=lambda timeout=None: PrefetchStatus(0))
+                return SimpleNamespace(result=lambda timeout=None: 0)
 
             def end_session(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("end_session", payloads))

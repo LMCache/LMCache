@@ -464,23 +464,20 @@ class RequestSnapshot:
     requests: tuple[RequestSnapshotEntry, ...]
 
 
-@dataclass(frozen=True)
-class PrefetchStatus:
-    """Reply of QUERY_PREFETCH_STATUS.
+class PrefetchHit(int):
+    """Hit token count of a finished lookup.
 
-    Attributes:
-        hit_tokens: Leading tokens the server can serve. None while the
-            prefetch is still running.
-        attention_tokens: Leading tokens whose full-attention data the server
-            holds. It is past hit_tokens only when the hit stopped because a
-            sliding-window or recurrent-state object is missing, so an engine
-            that saves its state there makes that prefix reusable. Otherwise
-            it equals hit_tokens. 0 while the prefetch is running, and from a
-            server that predates the field.
+    attention_tokens is how far the stored full-attention data reaches when it
+    is past the hit only because a recurrent-state or sliding-window object was
+    never stored there; otherwise 0.
     """
 
-    hit_tokens: int | None
-    attention_tokens: int = 0
+    attention_tokens: int
+
+    def __new__(cls, hit_tokens: int, attention_tokens: int = 0) -> "PrefetchHit":
+        hit = super().__new__(cls, hit_tokens)
+        hit.attention_tokens = attention_tokens
+        return hit
 
 
 @dataclass

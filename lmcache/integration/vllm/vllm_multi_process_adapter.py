@@ -961,22 +961,6 @@ class LMCacheMPSchedulerAdapter:
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
 
-    def get_lookup_attention_tokens(self, request_id: str) -> int:
-        """Return how far LMCache holds a looked-up prompt's attention data.
-
-        Args:
-            request_id: The ID of the lookup request submitted in
-                maybe_submit_lookup_request
-
-        Returns:
-            Leading tokens, a whole number of chunks. It is past the
-            check_lookup_result count only when LMCache lacks nothing but a
-            sliding-window or recurrent-state object up to there. 0 if the
-            lookup is unknown, unfinished or failed.
-        """
-        lookup = self._lookups.get(request_id)
-        return lookup.get_attention_tokens() if lookup is not None else 0
-
     def num_blocks_per_chunk(self) -> int:
         """
         Returns:

@@ -101,7 +101,6 @@ def _scheduler_connector(scheduler_adapter: MagicMock) -> LMCacheMPConnector:
     connector.lazy_offload = False
     connector._save_unfull_chunk = False
     connector._hit_alignment_tokens = 64
-    connector._boundary_state_groups = []
     connector._connector_stats = MagicMock()
     connector._mamba_relocation_window = 0
     return connector

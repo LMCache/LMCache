@@ -254,7 +254,7 @@ def _lookup(
     ctx.event_bus.has_subscribers.return_value = False
     module = LookupModule(cast(MPCacheServerContext, ctx))
     module.lookup(key, tp_size=world_size)
-    hit_tokens = module.query_prefetch_status(key.request_id).hit_tokens
+    hit_tokens = module.query_prefetch_status(key.request_id)
     assert hit_tokens is not None and hit_tokens % CHUNK == 0
     return hit_tokens // CHUNK, storage, module, key
 

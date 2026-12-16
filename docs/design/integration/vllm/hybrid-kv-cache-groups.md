@@ -221,41 +221,14 @@ no cross-backend cache sharing).
 
 ### Shared prefixes without a saved state
 
-A hybrid prefix is reusable only where a recurrent state was saved, and vLLM
-saves one only where a prefill chunk ends. Two prompts that share a document
-and then differ leave states inside their own text, so LMCache holds the
-document's attention data but no state at its end:
-
-```text
-LMCache chunk      0   1   2   3   4
-attention data     x   x   x              shared document, chunks 0-2
-recurrent state                    x      prompt 1's own end
-prompt 2           hit = 0 chunks, attention reaches 3 chunks
-```
-
-vLLM repairs this for prefixes in its own GPU cache: it sets
-`request.shared_prefix_boundary`, ends a prefill chunk there, and so saves the
-state. It cannot see a prefix that only LMCache holds. The connector covers
-that case:
-
-1. The server's lookup reply carries `attention_tokens` next to the hit. It is
-   past the hit only when a windowed object (recurrent state or sliding-window
-   KV) is what stopped the hit.
-2. `get_num_new_matched_tokens` raises `shared_prefix_boundary` to that point
-   when it is past everything vLLM or LMCache can serve. It never lowers a
-   boundary vLLM set.
-3. vLLM computes the prompt, saves the state there, and the connector stores
-   it. The next prompt with the document gets a hit.
-
-So the first two prompts with a prefix miss and later ones hit, as in vLLM's
-own cache. The boundary is a multiple of the LMCache chunk.
-
-vLLM overwrites `shared_prefix_boundary` each time it looks a request up, and
-it does so again whenever a request could not be admitted. The connector
-therefore sets the field on every poll, not once per request.
-
-Only models with align-mode Mamba groups take this path. A vLLM without the
-field ignores it.
+vLLM saves a recurrent state only where a prefill chunk ends. Two prompts that
+share a document and then differ leave states inside their own text, so LMCache
+can hold the document's attention data with no state at its end, and the hit
+is 0. The server reports how far the attention data reaches with the hit
+(`PrefetchHit.attention_tokens`), and the connector raises
+`request.shared_prefix_boundary` to it. vLLM then saves a state there while it
+computes the prompt, and the next prompt with the document hits. vLLM does the
+same on its own for prefixes in its GPU cache.
 
 ### MTP and the last prompt block
 

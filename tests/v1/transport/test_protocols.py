@@ -5,7 +5,7 @@
 from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
-    PrefetchStatus,
+    PrefetchHit,
 )
 from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
@@ -34,7 +34,7 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
 
     query = get_rpc_spec("query_prefetch_status")
     assert query.payload_types == (str,)
-    assert query.response_type is PrefetchStatus
+    assert query.response_type == PrefetchHit | None
 
     clear = get_rpc_spec("clear")
     assert clear.payload_types == (bool,)

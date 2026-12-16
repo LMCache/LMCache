@@ -624,6 +624,10 @@ def _compile_response_writer(
     Raises:
         TypeError: If no codec maps ``response_type`` to the message.
     """
+    registered = get_message_codec_registry().find(descriptor, response_type)
+    if registered is not None:
+        return registered.writer
+
     py_fields = _structured_fields(response_type)
     if py_fields is not None and len(py_fields) == len(proto_fields):
         writer, _reader = _compile_message_codec(descriptor, response_type)
@@ -675,6 +679,11 @@ def compile_response_decoder_for_type(
         return lambda _message: None
 
     response_type, optional = _unwrap_optional(response_type)
+    registered = get_message_codec_registry().find(
+        message_cls.DESCRIPTOR, response_type
+    )
+    if registered is not None:
+        return registered.reader
     if optional:
         if len(fields) != 1 or not fields[0].has_presence:
             raise TypeError(

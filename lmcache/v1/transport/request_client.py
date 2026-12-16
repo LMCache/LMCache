@@ -13,7 +13,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventProfile,
-    PrefetchStatus,
+    PrefetchHit,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -166,7 +166,7 @@ class RequestClient(Protocol):
     @rpc_method
     def query_prefetch_status(
         self, request_id: str
-    ) -> MessagingFuture[PrefetchStatus]: ...
+    ) -> MessagingFuture[PrefetchHit | None]: ...
 
     @rpc_method
     def wait_prefetch_status(

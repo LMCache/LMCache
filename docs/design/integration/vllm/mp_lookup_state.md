@@ -14,7 +14,6 @@ server acks, not one scheduler step later.
 |---|---|
 | `maybe_submit_lookup_request` | create, `submit()` (sends LOOKUP to every server) |
 | `check_lookup_result` | `on_scheduler_check()`, then `get_result()` |
-| `get_lookup_attention_tokens` | `get_attention_tokens()` |
 | `cleanup_lookup_result` | `close()` and forget the object |
 | `end_session` | `drain()` before END_SESSION |
 
@@ -27,11 +26,11 @@ touched only on the scheduler thread.
 Each server runs its own chain; no server waits for another's ack.
 
 ```
- submit()                  ack (own server)                                    hit count
+ submit()                  ack (own server)                                    reply int
  ───────► LOOKUP_IN_FLIGHT ─────────────────► QUERY_PREFETCH_STATUS_IN_FLIGHT ─────────► RESOLVED
                │                                │                  │        ▲
                │ deadline passed                │ deadline passed  │        │ re-sent by the callback if a check
-               ▼                                │  still running / │        │ ran since the query was sent,
+               ▼                                │     reply None / │        │ ran since the query was sent,
            TIMED_OUT ◄──────────────────────────┘        exception ▼        │ otherwise by the next check
        (lookup result = 0, final)                            NEEDS_REQUERY ─┘
 ```
@@ -39,11 +38,6 @@ Each server runs its own chain; no server waits for another's ack.
 When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
 Each server that reported more than the minimum gets a `free_lookup_locks` for
 `[min, hits)`, because those chunks are locked but will never be retrieved.
-
-Each reply also says how far the server's full-attention data reaches
-(`PrefetchStatus.attention_tokens`). The minimum across servers, floored to a
-chunk, is what `get_attention_tokens()` returns. The connector uses it to
-[save a missing recurrent state](hybrid-kv-cache-groups.md#shared-prefixes-without-a-saved-state).
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.
@@ -58,8 +52,8 @@ between two RPCs to the same server, so each server's ack is enough; there is
 no cross-server barrier.
 
 **At most one QUERY_PREFETCH_STATUS per server per scheduler check.** While a
-prefetch runs the server answers at once with `hit_tokens=None`, so re-sending
-on every `None` would spin an RPC loop on the shared client receive thread and the
+prefetch runs the server answers `None` immediately, so re-sending on every
+`None` would spin an RPC loop on the shared client receive thread and the
 server pool.
 The reply callback re-sends only if a check has run since that query was sent;
 otherwise the next check sends it. Example timeline for one server:

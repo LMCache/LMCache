@@ -145,8 +145,8 @@ def _poll_prefetch_status(
         if result is _TIMEOUT:
             # RPC timeout — treat as giving up on this poll cycle.
             return None
-        if result.hit_tokens is not None:
-            return result.hit_tokens
+        if result is not None:
+            return result
         time.sleep(poll_interval)
     return None
 

@@ -209,10 +209,7 @@ details. The handler scheduling contract is transport-neutral.
    * - ``QUERY_PREFETCH_STATUS``
      - BLOCKING
      - Poll a prefetch job by request_id. Returns the hit token count
-       when done, or ``None`` while the prefetch is still in progress, and
-       how many leading tokens have their full-attention data stored. The
-       second count is past the hit when only a sliding-window or
-       recurrent-state object is missing.
+       when done, or ``None`` while the prefetch is still in progress.
    * - ``WAIT_PREFETCH_STATUS``
      - BLOCKING
      - (SGLang only) Block until a prefetch job completes, then return its

@@ -10,7 +10,7 @@ import threading
 import time
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
@@ -18,7 +18,7 @@ from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
-_QueryPrefetchStatusFuture = MessagingFuture[PrefetchStatus]
+_QueryPrefetchStatusFuture = MessagingFuture[PrefetchHit | None]
 _RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
 
 
@@ -32,7 +32,7 @@ class _Phase(enum.Enum):
     """QUERY_PREFETCH_STATUS sent; its reply has not been handled."""
 
     NEEDS_REQUERY = enum.auto()
-    """The last QUERY_PREFETCH_STATUS found the prefetch running or failed; the next
+    """The last QUERY_PREFETCH_STATUS reply was None or failed; the next
     scheduler check re-sends it."""
 
     RESOLVED = enum.auto()
@@ -66,7 +66,7 @@ class _Server:
     """Final hit token count, set in RESOLVED."""
 
     attention_tokens: int = 0
-    """Tokens the server's full-attention data reaches, set in RESOLVED."""
+    """Tokens the server's attention data reaches, at least the hit."""
 
 
 class LookupState:
@@ -74,8 +74,8 @@ class LookupState:
     matched token count.
 
     Each server runs its own chain: LOOKUP, then QUERY_PREFETCH_STATUS as soon
-    as that server acknowledges the LOOKUP, re-queried while the prefetch is
-    running. Once every server reports a hit (in tokens; it may end with an
+    as that server acknowledges the LOOKUP, re-queried while the server answers
+    None. Once every server reports a hit (in tokens; it may end with an
     unfull chunk), the result is the minimum across servers; servers that
     reported more get their excess tail locks released.
 
@@ -87,7 +87,7 @@ class LookupState:
     Note:
         - A QUERY_PREFETCH_STATUS is sent to a server **only after** that
           server's LOOKUP completed, and at most one is in flight per server.
-        - After an unfinished or failed reply, the query is re-sent from the reply
+        - After a None or failed reply, the query is re-sent from the reply
           callback only if a scheduler check ran since it was sent; otherwise
           the next check re-sends it. So each server gets **at most one** new
           QUERY_PREFETCH_STATUS per scheduler check.
@@ -134,10 +134,6 @@ class LookupState:
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
-
-        # Tokens the full-attention data reaches on every server; set together
-        # with _result when all servers resolved, else 0.
-        self._attention_tokens: int = 0
 
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
@@ -213,8 +209,8 @@ class LookupState:
     ) -> None:
         """Handle a completed QUERY_PREFETCH_STATUS.
 
-        A finished status resolves the server, and the last one resolves the
-        lookup. An unfinished or failed reply is re-queried. Stale futures and calls
+        An int reply resolves the server, and the last one resolves the
+        lookup. A None or failed reply is re-queried. Stale futures and calls
         after the result is final are ignored.
 
         Args:
@@ -300,18 +296,6 @@ class LookupState:
         with self._lock:
             return self._result
 
-    def get_attention_tokens(self) -> int:
-        """Return how far the full-attention data reaches on every server.
-
-        Returns:
-            A whole number of chunks in tokens. It is past get_result()
-            only when a sliding-window or recurrent-state object is all that
-            is missing up to there. 0 while the lookup is unresolved, and
-            after a timeout or close().
-        """
-        with self._lock:
-            return self._attention_tokens
-
     def _handle_completed_rpcs(self) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Handle every in-flight RPC that has completed; caller holds the lock."""
         sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]] = []
@@ -359,11 +343,13 @@ class LookupState:
             )
         else:
             reply = future.result(timeout=0)
-            if reply is not None and reply.hit_tokens is not None:
+            if reply is not None:
                 server.phase = _Phase.RESOLVED
                 server.future = None
-                server.hit_tokens = reply.hit_tokens
-                server.attention_tokens = reply.attention_tokens
+                server.hit_tokens = int(reply)
+                server.attention_tokens = max(
+                    server.hit_tokens, getattr(reply, "attention_tokens", 0)
+                )
                 self._maybe_resolve_lookup_result()
                 return []
 
@@ -421,10 +407,10 @@ class LookupState:
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
         attention_tokens = min(s.attention_tokens for s in self._servers.values())
-        self._attention_tokens = (
-            attention_tokens - attention_tokens % self._tokens_per_chunk
+        self._result = PrefetchHit(
+            common_tokens,
+            attention_tokens - attention_tokens % self._tokens_per_chunk,
         )
-        self._result = common_tokens
 
     def _get_expired_servers(self, now: float) -> list[str]:
         """Return the servers whose LOOKUP or QUERY_PREFETCH_STATUS is still

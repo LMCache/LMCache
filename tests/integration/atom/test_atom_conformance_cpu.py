@@ -341,10 +341,8 @@ def test_a_store_written_by_atom_is_found_by_the_converted_key() -> None:
             deadline = time.monotonic() + 90.0
             hit_tokens = None
             while time.monotonic() < deadline:
-                hit_tokens = (
-                    client.query_prefetch_status(lookup_id)
-                    .result(timeout=_RPC_TIMEOUT_S)
-                    .hit_tokens
+                hit_tokens = client.query_prefetch_status(lookup_id).result(
+                    timeout=_RPC_TIMEOUT_S
                 )
                 if hit_tokens == expected_hit_tokens:
                     break
