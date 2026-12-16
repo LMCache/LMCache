@@ -140,6 +140,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         self.use_odirect = use_odirect
         self.read_ahead_size = read_ahead_size
         self.max_capacity_gb = max_capacity_gb
+        if load_mode not in ("copy", "borrow"):
+            raise ValueError("load_mode must be 'copy' or 'borrow'")
         self.load_mode = load_mode
         self.num_read_workers = _validate_non_negative_int(
             "num_read_workers", num_read_workers
@@ -191,9 +193,6 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
                 base_path,
             )
 
-        load_mode = d.get("load_mode", "copy")
-        if load_mode not in ("copy", "borrow"):
-            raise ValueError("load_mode must be 'copy' or 'borrow'")
         return cls(
             base_path=base_path,
             num_workers=num_workers,
@@ -203,7 +202,7 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             max_capacity_gb=float(max_capacity_gb),
             num_read_workers=d.get("num_read_workers", DEFAULT_NUM_READ_WORKERS),
             read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
-            load_mode=load_mode,
+            load_mode=d.get("load_mode", "copy"),
         )
 
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
@@ -296,6 +295,11 @@ def _create_fs_native_l2_adapter(
     borrow = config.load_mode == "borrow"
     if borrow and config.serde_config is not None:
         raise ValueError("fs_native borrow mode reads raw bytes: no serde")
+    align = native_client.disk_block_size() if borrow and config.use_odirect else 1
+    if align > 64 * 1024:  # staging regions start on 64 KiB
+        raise ValueError(
+            f"fs_native borrow mode: {align}-byte disk blocks, over 64 KiB"
+        )
     return NativeConnectorL2Adapter(
         native_client,
         memory_tags,
@@ -312,9 +316,7 @@ def _create_fs_native_l2_adapter(
             "pad_buffers_to_alignment": config.use_odirect,
         },
         borrow_source=f"file://{config.base_path}" if borrow else "",
-        read_align_bytes=(
-            native_client.disk_block_size() if borrow and config.use_odirect else 1
-        ),
+        read_align_bytes=align,
     )
 
 

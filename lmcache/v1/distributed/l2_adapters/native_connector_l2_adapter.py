@@ -45,6 +45,7 @@ from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     Lease,
     MemoryObj,
+    PendingRead,
     TensorMemoryObj,
 )
 from lmcache.v1.platform import create_event_notifier
@@ -52,8 +53,8 @@ from lmcache.v1.platform import create_event_notifier
 logger = init_logger(__name__)
 
 
-class NativeRead:
-    """A PendingRead whose outcome the demux thread sets."""
+class NativeRead(PendingRead):
+    """A read whose outcome the demux thread sets."""
 
     ok: bool | None = None
 
@@ -261,6 +262,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._pending_reads: dict[int, NativeRead] = {}
         self._addresses: dict[ObjectKey, int] = {}
         self._keys_by_address: dict[int, ObjectKey] = {}
+        self._live_leases = 0
 
         # Task ID counter
         self._next_task_id: L2TaskId = 0
@@ -420,9 +422,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             The read; failed, with no I/O, if a lease has ended.
         """
         read = NativeRead()
-        if not all(obj.is_valid() for obj, _ in targets):
-            read.ok = False
-            return read
         align = self._read_align_bytes
         buffers = [
             memoryview(
@@ -433,6 +432,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             for obj, offset in targets
         ]
         with self._lock:
+            # Under the lock, so close cannot stop the client in between.
+            if not all(obj.is_valid() for obj, _ in targets):
+                read.ok = False
+                return read
             keys = [self._keys_by_address[obj.meta.address] for obj, _ in targets]
             names = [_object_key_to_string(k) for k in keys]
             future_id = int(self._client.submit_batch_get(names, buffers))
@@ -529,13 +532,19 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         return self._memory_tags
 
     def close(self) -> None:
-        self._stop.set()
+        """Stop the demux thread and the client.
+
+        Raises:
+            RuntimeError: While a borrowed view is held or being read; the
+                caller retries.
+        """
+        with self._lock:
+            if self._live_leases or self._pending_reads:
+                raise RuntimeError("Cannot close an L2 adapter with borrowed views")
+            self._stop.set()
         self._demux_thread.join(timeout=5)
 
         self._client.close()
-        # The client no longer writes into read buffers.
-        for read in self._pending_reads.values():
-            read.ok = False
 
         self._store_efd.close()
         self._lookup_efd.close()
@@ -565,12 +574,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def _lease(self, key: ObjectKey) -> Lease:
         """Lock key once more, until the lease ends; call under _lock."""
         self._locked_keys[key] += 1
+        self._live_leases += 1
         ended = threading.Event()
 
         def end() -> None:
-            if not ended.is_set():
+            with self._lock:
+                if ended.is_set():
+                    return
                 ended.set()
-                self.submit_unlock([key])
+                self._live_leases -= 1
+            self.submit_unlock([key])
 
         return lambda: not (ended.is_set() or self._stop.is_set()), end
 

@@ -16,4 +16,7 @@ release:  L1 frees the view -> lease ends -> L2 unlock
 - **Discrete GPUs** are refused at registration
   (`DeviceSpec.has_unified_memory`): borrowed files have no route into GPU
   staging yet, neither a GDS read nor a host-to-GPU copy.
+- **No eviction:** the view's lock is the borrower's own. The copy adapter
+  sees neither it nor the borrowed reads, so its eviction could delete a file
+  before its retrieve, which then fails, and would drop hot keys first.
 - **Limits:** reads block the retrieve thread; the key address map only grows.

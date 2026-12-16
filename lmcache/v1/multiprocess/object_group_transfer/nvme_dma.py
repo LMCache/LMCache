@@ -12,7 +12,7 @@ their borrower into pinned host slots, then copied by the step's kernels.
 # Standard
 from collections import deque
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, Callable, cast
 import time
 
 # Third Party
@@ -59,8 +59,20 @@ STAGING_ALIGNMENT = 64 * 1024
 # Slots a DMA may still use: kept, never freed.
 _abandoned_slots: list[SlotStaging] = []
 
-# A step's borrowed reads must finish within this.
+# Borrowed reads, and the kernels after them, must finish within this.
 READ_TIMEOUT_S = 60.0
+
+
+def _wait(uses: Sequence[Callable[[], bool]]) -> None:
+    """Poll until every use of some host slots is over; RuntimeError after
+    READ_TIMEOUT_S."""
+    deadline = time.monotonic() + READ_TIMEOUT_S
+    pause = 20e-6
+    while not all(over() for over in uses):
+        if time.monotonic() > deadline:
+            raise RuntimeError("Borrowed NVMe staging is still in use")
+        time.sleep(pause)
+        pause = min(2 * pause, 500e-6)
 
 
 class NvmeDmaEngine(DMAEngine):
@@ -133,10 +145,9 @@ class NvmeDmaContext(DMAContext):
         """
         super().__init__(engine, cache_context)
         # Two sets of host slots, used in turn so a borrowed step's reads
-        # overlap the last step's kernels, and those kernels' event.
-        self._host_halves: list[
-            tuple[SlotStaging, platform_stream.CompletionEvent | None]
-        ] = []
+        # overlap the last step's kernels. Each comes with a check per read
+        # or kernel that may still use it: True once that is over.
+        self._host_halves: list[tuple[SlotStaging, list[Callable[[], bool]]]] = []
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
@@ -209,9 +220,12 @@ class NvmeDmaContext(DMAContext):
     def close(self) -> None:
         """Release the slot streams, then the slots, unless a DMA may still
         use them."""
-        for _, done in self._host_halves:
-            while done is not None and not done.is_complete():
-                time.sleep(50e-6)
+        for host_slots, uses in self._host_halves:
+            try:
+                _wait(uses)
+            except RuntimeError:
+                _abandoned_slots.append(host_slots)
+                logger.exception("Host staging slots kept")
         self._host_halves = []
         slots, self._slots = self._slots, None
         if slots is None:
@@ -234,37 +248,41 @@ class NvmeDmaContext(DMAContext):
             logger.error("NVMe staging slots kept: a DMA may still use them")
 
     def _run_borrowed_step(self, step: StepTransfer) -> None:
-        """Read borrowed files into host slots the kernels are done with, then
-        queue the step's kernels."""
+        """Read borrowed files into free host slots, then queue the step's
+        kernels.
+
+        Args:
+            step: A retrieve step of borrowed views.
+
+        Raises:
+            ValueError: If a view and its region differ in size.
+            RuntimeError: If a read failed, or the slots stayed in use.
+        """
         context = self._cache_context
         while len(self._host_halves) < 2:
             slots = context.allocate_dma_staging(
                 context.max_batch_size, STAGING_ALIGNMENT, torch.device("cpu")
             )
-            self._host_halves.append((slots, None))
+            self._host_halves.append((slots, []))
         self._host_halves.reverse()
-        slots, done = self._host_halves[0]
-        while done is not None and not done.is_complete():
-            time.sleep(50e-6)
+        slots, uses = self._host_halves[0]
+        _wait(uses)
+        uses.clear()
+        reads = []
         views = cast(Sequence[BorrowedMemoryObj], step.memory_objs)
-        reads = [
-            view.read_many(region.data_ptr(), [(view, 0)])
-            for view, region in zip(views, step.staging_regions(slots), strict=True)
-        ]
-        deadline = time.monotonic() + READ_TIMEOUT_S
-        pause = 20e-6
-        while not all(read.is_finished() for read in reads):
-            if time.monotonic() > deadline:
-                raise RuntimeError("Borrowed NVMe reads did not finish in time")
-            time.sleep(pause)
-            pause = min(2 * pause, 500e-6)
+        for view, region in zip(views, step.staging_regions(slots), strict=True):
+            if view.get_size() != region.numel():
+                raise ValueError("A borrowed view and its region differ in size")
+            reads.append(view.read_many(region.data_ptr(), [(view, 0)]))
+            uses.append(reads[-1].is_finished)
+        _wait(uses)
         if not all(read.succeeded() for read in reads):
             raise RuntimeError("A borrowed NVMe read failed")
         step.launch_kernels(slots, step.block_ids)
         done = platform_stream.record_completion_event(
             context.device, platform_stream.current_stream(context.device)
         )
-        self._host_halves[0] = (slots, done)
+        uses.append(done.is_complete)
 
     def _register_slots(self, slots: SlotStaging, count: int) -> None:
         """Register each slot as its own buffer, so no registered region

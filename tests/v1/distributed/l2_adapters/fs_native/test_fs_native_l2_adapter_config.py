@@ -107,4 +107,4 @@ def test_load_mode_borrow_loads_into_the_storage_shadow():
     assert _from_dict(load_mode="borrow")[0].get_wanted_l1_memory_tags() == (shadow,)
     assert shadow not in _from_dict()[0].get_wanted_l1_memory_tags()
     with pytest.raises(ValueError, match="load_mode"):
-        _from_dict(load_mode="x")
+        FSNativeL2AdapterConfig("/x", load_mode="x")

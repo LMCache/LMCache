@@ -173,8 +173,14 @@ class DeviceSpec:
         return MPTransferMode.ENGINE_DRIVEN
 
     def has_unified_memory(self, device: object) -> bool:
-        """Return whether ``device`` computes on host memory directly, with no
-        bus in between. False unless a platform says otherwise."""
+        """Return whether a device computes on host memory with no bus between.
+
+        Args:
+            device: A device of this platform.
+
+        Returns:
+            False unless a platform overrides this.
+        """
         return False
 
     def current_stream(self, device: object) -> object:

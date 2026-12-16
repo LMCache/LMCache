@@ -492,6 +492,13 @@ def test_borrowed_view_reads_its_file_until_released(tmp_path: Path) -> None:
     read = view.read_many(staging.data_ptr(), [(view, 0)])
     wait(read.is_finished)
     assert read.succeeded() and torch.all(staging == 7)
+    for file in tmp_path.rglob("*.data"):
+        file.unlink()
+    read = view.read_many(staging.data_ptr(), [(view, 0)])
+    wait(read.is_finished)
+    assert not read.succeeded()
+    with pytest.raises(RuntimeError, match="borrowed"):
+        borrow.close()
     view.release()
     assert not view.read_many(staging.data_ptr(), [(view, 0)]).succeeded()
     borrow.close()

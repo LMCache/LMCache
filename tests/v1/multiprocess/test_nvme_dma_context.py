@@ -441,25 +441,70 @@ def test_close_releases_the_slot_streams_then_the_slots(setup):
     assert released[4:].count(("deregister_stream", MAIN)) == 1
 
 
-def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch):
-    """Each borrowed step is read by its borrower into the context's host
-    slots, then its kernels copy them into the KV."""
-    setup.streams.current = setup.main
-    done = SimpleNamespace(is_complete=lambda: True)
-    monkeypatch.setattr(
-        nvme_dma.platform_stream, "record_completion_event", lambda *a: done
-    )
+class Borrower:
+    """A fake borrower of files filled with one value; a read or a kernel
+    event stays pending while its step is in stalled."""
 
-    def read_many(region_id, targets):
+    def __init__(self, setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.stalled: set[int] = set()
+        self.reads: list[int] = []
+        self._setup = setup
+        self._step = 0
+        setup.streams.current = setup.main
+        monkeypatch.setattr(nvme_dma, "READ_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(
+            nvme_dma.platform_stream,
+            "record_completion_event",
+            lambda *a: SimpleNamespace(is_complete=self._ready(-self._step)),
+        )
+        self.dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
+
+    def _ready(self, step: int):
+        return lambda: step not in self.stalled
+
+    def _read_many(self, region_id, targets):
+        self.reads.append(self._step)
         for obj, offset in targets:
             ctypes.memset(region_id + offset, obj.meta.address, obj.get_size())
-        return SimpleNamespace(is_finished=lambda: True, succeeded=lambda: True)
+        ready = self._ready(self._step)
+        return SimpleNamespace(is_finished=ready, succeeded=lambda: True)
 
-    dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
-    for index in range(3):
-        obj = BorrowedMemoryObj(_objects(1)[0].meta)
+    def run(self, step: int, size: int = CHUNK_BYTES) -> None:
+        """Read a file of step into KV row step."""
+        self._step = step
+        meta = MemoryObjMetadata(torch.Size([size]), torch.uint8, 0, size, 0)
+        obj = BorrowedMemoryObj(meta)
         lease = (lambda: True, lambda: None)
-        obj.bind(lease, read_many=read_many, address=7 + index, source="file://x")
-        dma.run_step(_step(setup, index, obj, torch.arange(1), H2D))
-    dma.close()
-    assert setup.kv[:3, [0, -1]].tolist() == [[7, 7], [8, 8], [9, 9]]
+        obj.bind(lease, read_many=self._read_many, address=step, source="file://x")
+        self.dma.run_step(_step(self._setup, step, obj, torch.arange(1), H2D))
+
+
+def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch):
+    borrower = Borrower(setup, monkeypatch)
+    for step in (1, 2, 3):
+        borrower.run(step)
+    borrower.dma.close()
+    assert setup.kv[1:4, [0, -1]].tolist() == [[1, 1], [2, 2], [3, 3]]
+    with pytest.raises(ValueError):
+        Borrower(setup, monkeypatch).run(4, size=CHUNK_BYTES + 1)
+
+
+@pytest.mark.parametrize("pending", [2, -2], ids=["read", "kernels"])
+def test_host_slots_in_use_are_neither_reused_nor_freed(setup, monkeypatch, pending):
+    """Step 2's read, or its kernels, never finish: step 4 may not read into
+    the same slots, and close keeps them."""
+    monkeypatch.setattr(nvme_dma, "_abandoned_slots", [])
+    borrower = Borrower(setup, monkeypatch)
+    borrower.stalled = {pending}
+    borrower.run(1)
+    if pending > 0:
+        with pytest.raises(RuntimeError):
+            borrower.run(2)
+    else:
+        borrower.run(2)
+    borrower.run(3)
+    with pytest.raises(RuntimeError):
+        borrower.run(4)
+    assert borrower.reads == [1, 2, 3]
+    borrower.dma.close()
+    assert len(nvme_dma._abandoned_slots) == 1

@@ -931,7 +931,8 @@ class BorrowedMemoryObj(MemoryObj):
         local device region.
 
         Args:
-            region_id: Local region registered with the borrower's transport.
+            region_id: Local region registered with the borrower's transport;
+                for a file, which needs no registration, its host address.
             targets: ``(object, offset)`` pairs: objects of this object's
                 :attr:`source` and the byte offset of each destination
                 within the region.

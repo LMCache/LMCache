@@ -17,7 +17,9 @@
 >    engine that moves an L1 object from the tags of the object's L1
 >    (`ENGINE_BY_MEMORY_TAGS` in
 >    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
->    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
+>    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA. Registering a
+>    device fails if an L1's engine has no route on it: `(STORAGE, SHADOW)`
+>    needs unified memory.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
@@ -49,7 +51,7 @@ class MemorySegment(str, enum.Enum):
 class MemoryResidency(str, enum.Enum):
     LOCAL = "local"      # bytes reside on this host
     REMOTE = "remote"    # bytes reside elsewhere, or in a domain shared with other hosts
-    SHADOW = "shadow"    # bytes reside elsewhere, owned by a remote host and leased by the local host
+    SHADOW = "shadow"    # bytes reside elsewhere (a remote host, a local file), leased by this host
 
 @dataclass(frozen=True)
 class MemoryTags:
@@ -108,7 +110,8 @@ L1 managers that own payload are `LOCAL`. The segment names the primary pool:
 | `GDS` slab | `(GDS, LOCAL)` |
 | `SHADOW` (for borrowing L2 adapters) | the borrowed segment, `SHADOW` |
 
-The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`.
+The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`, and `fs_native` in borrow mode
+`((STORAGE, SHADOW),)`.
 
 ### L2 own tags
 
