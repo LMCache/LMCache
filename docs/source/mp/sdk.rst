@@ -277,6 +277,10 @@ Functions and methods
    * - ``ctx.register_caches()``
      - Fetch the server-registered layout for this model + kind (called by
        ``connect``).
+   * - ``ctx.lookup(tokens, cache_salt="")``
+     - Return the cached prefix length in tokens. A cache miss or an input
+       shorter than one chunk returns ``0``. A lookup timeout raises
+       ``context.LMCacheSDKError``.
    * - ``ctx.retrieve(tokens, cache_salt="")``
      - Pull the cached tensor for a token sequence (``None`` on miss).
    * - ``ctx.store(kv, tokens, cache_salt="")``

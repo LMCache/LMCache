@@ -216,16 +216,16 @@ class LMCacheRequestStream:
             throughputs, ttft, tpot — all times in seconds).
 
         Raises:
+            LMCacheSDKError: If the prefix lookup times out. The prompt and
+                pending suffix are unchanged, so the caller can retry.
             LMCacheRequestStreamError: If post_completion fails mid-stream.
         """
         pending = self._suffix_tokens + list(suffix_tokens)
+        prompt = self.tokens + pending if pending else self.tokens
+        # Only consume the tail once we know where the query segment starts.
+        self._segment_start_token_id = self._cached_prefix_len(prompt)
+        self.tokens = prompt
         self._suffix_tokens = []
-        if pending:
-            self.tokens.extend(pending)
-
-        # Need to take note of the token id where the generate() starts computing,
-        # to get the key for the query tensor.
-        self._segment_start_token_id = self._cached_prefix_len()
 
         events = self.post_completion(self.tokens, sampling_params, self.cache_salt)
 
@@ -269,8 +269,11 @@ class LMCacheRequestStream:
             ttft=time_between_tokens[0] if time_between_tokens else 0.0,
         )
 
-    def _cached_prefix_len(self) -> int:
-        """The number of available cached tokens for the current request stream.
+    def _cached_prefix_len(self, prompt: Sequence[int]) -> int:
+        """Look up the cached prefix before committing the pending suffix.
+
+        Args:
+            prompt: Tokens for the next inference pass, including both suffixes.
 
         Returns:
             The cached prefix length in tokens, or 0 when the stream has no KV
@@ -279,7 +282,7 @@ class LMCacheRequestStream:
         ctx = self._contexts.get(LMCacheSDKCacheKind.KV)
         if ctx is None:
             return 0
-        return ctx.lookup(self.tokens, self.cache_salt)
+        return ctx.lookup(prompt, self.cache_salt)
 
     def _key_origin(self, kind: LMCacheSDKCacheKind) -> int:
         """The first token id to get the key.
