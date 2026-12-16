@@ -29,7 +29,6 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
-    MemoryLayoutDesc,
     ObjectKey,
     PrefetchPriority,
     PrefetchTaskSpec,
@@ -58,7 +57,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 logger = init_logger(__name__)
 
 
-_BlendLayouts = tuple[_BlendReadGroups, dict[int, MemoryLayoutDesc], LayoutDescEntry]
+_BlendLayouts = tuple[_BlendReadGroups, LayoutDescEntry]
 
 
 #: ``_submit_prefix_leg`` result: ``(handle, prefix_gids, row_windows,
@@ -167,8 +166,7 @@ class LookupMixin:
     ) -> _BlendLayouts | None:
         """Resolve blend's read set and layouts for ``(model_name, world_size)``.
 
-        Returns ``(read_groups, group_layout_descs, registration)`` — the FULL
-        registration descriptor; each leg narrows it to its own gids — or
+        Returns ``(read_groups, registration)`` for both lookup legs, or
         ``None`` when no registered CB context matches.
 
         Raises:
@@ -184,7 +182,7 @@ class LookupMixin:
         read = _classify_cb_read_groups(
             attn_desc.num_object_groups, attn_desc.group_kinds
         )
-        return read, registration.group_layout_descs, registration
+        return read, registration
 
     def _sparse_prefetch_submit(
         self,
@@ -209,8 +207,9 @@ class LookupMixin:
             in the submitted key rows (maps the per-row found bitmaps back
             to every chunk).
         """
-        read, layouts, registration = resolved
-        attn_desc = registration.attn_desc
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         # Dedup hashes before submit: sparse keeps one read lock per loaded
         # key, so a duplicate would leak.
         uniq_hashes: list[bytes] = []
@@ -225,7 +224,7 @@ class LookupMixin:
             uniq_hashes,
             list(read.blend_gids),
             layouts,
-            attn_desc,
+            registration.attn_desc,
             registration.shard_replication_desc,
         )
         # "full" fetching rejects windowed rows.
@@ -254,7 +253,9 @@ class LookupMixin:
         resolved: _BlendLayouts,
     ) -> int:
         """L1 bytes the prefix leg holds read-locked for this lookup."""
-        read, layouts, _ = resolved
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         counts = job.prefix_hit_counts
         if not counts or not read.prefix_gids:
             return 0
@@ -409,8 +410,9 @@ class LookupMixin:
                 world_size,
             )
             return None, (), (), 0, True
-        read, layouts, registration = resolved
-        attn_desc = registration.attn_desc
+        read, registration = resolved
+        layouts = registration.group_layout_descs
+        assert layouts is not None
         # Group 0 may be recurrent, so use the first attention group.
         layout_desc = layouts[read.attn_gids[0]]
 
@@ -452,7 +454,7 @@ class LookupMixin:
                 chunk_hashes,
                 list(read.prefix_gids),
                 layouts,
-                attn_desc,
+                registration.attn_desc,
                 registration.shard_replication_desc,
             ),
             fetching_policy="prefix",
@@ -559,7 +561,7 @@ class LookupMixin:
             use_segmented = self._segmented_prefix and not (
                 resolved_pre is not None
                 and any(
-                    resolved_pre[2].attn_desc.num_chunks_in_sw[gid]
+                    resolved_pre[1].attn_desc.num_chunks_in_sw[gid]
                     != FULL_ATTENTION_WINDOW_CHUNKS
                     for gid in resolved_pre[0].prefix_gids
                 )
@@ -730,7 +732,7 @@ class LookupMixin:
                 job.hash_to_col or {},
                 job.avail_rows,
                 l1_owners=job.l1_owners,
-                registration=job.resolved[2],
+                registration=job.resolved[1],
             )
             # Resolve again over what actually landed (a safety net: the
             # set was already resolved before the prefetch).
