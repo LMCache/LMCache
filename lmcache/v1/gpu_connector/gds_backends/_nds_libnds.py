@@ -447,9 +447,11 @@ class OpenEulerNDSLibrary:
             ret = self._lib.nds_io_getevents(ctx, 1, 1, events, None)
         if ret != 1:
             _posix_errno(ret if ret < 0 else -5, "nds_io_getevents")
-        if events[0].res != 0:
-            raise OSError(-int(events[0].res), "nds_io completion")
-        return size
+        completion_result = int(events[0].res)
+        if completion_result < 0:
+            raise OSError(-completion_result, "nds_io completion")
+        # Legacy kernels return zero on success; newer ones return bytes done.
+        return size if completion_result == 0 else completion_result
 
 
 @lru_cache(maxsize=1)
