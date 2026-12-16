@@ -106,7 +106,7 @@ async def lookup_placements(
             DirectoryKeyPlacements(
                 key=encoded,
                 placements=key_placements,
-                token_ids=list(tokens),
+                token_ids=tokens,
                 access_count=access_count,
             )
             for encoded, key_placements, tokens, access_count in zip(

@@ -94,6 +94,10 @@ The lookups this serves:
   (`get_token_ids(chunk_hashes)`, served by `POST /directory/lookup`'s
   keys form). Content only — the stored position reaches the blend path
   as a match's `old_st`, never as a standalone lookup.
+  The directory lock covers only the read of the array references. The
+  conversion to one `list[int]` per chunk runs after the lock is
+  released: a binding's array is read-only and is replaced, never
+  changed in place.
 - **prefix tokens → keys**: stateless — `POST /directory/lookup`'s
   tokens form recomputes keys from the sequence; no index involved.
 - **fragment tokens → keys** (blend-style): rolling

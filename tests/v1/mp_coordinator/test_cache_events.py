@@ -857,8 +857,8 @@ def test_token_bindings_feed_the_key_directory_end_to_end():
 
     key_directory = app.state.ctx.views.get(KeyDirectory)
     assert key_directory.get_token_ids([_key(1).chunk_hash, _key(2).chunk_hash]) == [
-        (1, 2),
-        (3, 4),
+        [1, 2],
+        [3, 4],
     ]
     # The offsets survive the emitter -> HTTP -> directory round trip, and
     # reach a match as the re-RoPE source position.

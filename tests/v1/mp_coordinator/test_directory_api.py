@@ -264,7 +264,7 @@ def test_store_entry_with_tokens_populates_bindings():
         assert data == {"applied": 1, "duplicates": 0, "stale": 0}
 
         key_directory = client.app.state.ctx.views.get(KeyDirectory)
-        assert key_directory.get_token_ids([bytes.fromhex("aa")]) == [(1, 2, 3)]
+        assert key_directory.get_token_ids([bytes.fromhex("aa")]) == [[1, 2, 3]]
 
 
 def test_lookup_returns_the_chunks_token_ids():
