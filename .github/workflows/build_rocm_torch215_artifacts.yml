@@ -1,0 +1,151 @@
+name: Build ROCm Torch 2.15 Artifacts
+
+# Reusable workflow for the wheel built against AMD's ROCm 10.2.0 /
+# torch 2.15.0 build, for CPython 3.12 and 3.14.
+#
+# AMD publishes torch for ROCm 10.x on its own wheel index, next to ROCm itself
+# as pip packages, and the upstream vLLM ROCm image is built from them. The
+# wheel is therefore built in plain ubuntu:24.04 with rocm[devel] from that
+# index, then smoke-tested in a second container that holds only what
+# `pip install torch` gives a user.
+#
+# Built on `full` PRs only; no release publishes this wheel yet.
+
+on:
+    workflow_call:
+        secrets:
+            dockerhub_token:
+                description: DockerHub token used to avoid image pull rate limits.
+                required: false
+    workflow_dispatch:
+
+env:
+    LC_ALL: en_US.UTF-8
+    BUILD_IMAGE: ubuntu:24.04
+    ROCM_WHEEL_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+    # One ABI tuple. The wheel links torch and the HIP runtime as external
+    # dependencies, so these move together: the install specs, the versions the
+    # validator requires, and the local version that labels the wheel.
+    TORCH_ROCM_SPEC: torch==2.15.0+rocm10.2.0
+    ROCM_SDK_DEVEL_SPEC: rocm[devel]==10.2.0
+    EXPECTED_TORCH_VERSION: 2.15.0+rocm10.2.0
+    EXPECTED_TORCH_GIT_VERSION: cac467815a8fc2062c5a9be323ce3580e689c1c3
+    EXPECTED_HIP_VERSION: "7.17.26434"
+    EXPECTED_ROCM_VERSION: "10.2.0"
+    EXPECTED_CXX11_ABI: "1"
+    MANYLINUX_PLATFORM: manylinux_2_39_x86_64
+    # Instinct (gfx942: MI300X/MI325X, gfx950: MI350X/MI355X, gfx1250: MI455X)
+    # and Radeon (gfx1151: Strix Halo, gfx1201: RX 9070 series).
+    PYTORCH_ROCM_ARCH: gfx942;gfx950;gfx1250;gfx1151;gfx1201
+    ROCM_TORCH215_LOCAL_VERSION: rocm10.2.0.torch2.15
+
+defaults:
+    run:
+        shell: bash
+
+permissions:
+    contents: read
+
+jobs:
+    build-rocm-torch215-artifacts:
+        name: Build ROCm torch 2.15 wheel (${{ matrix.abi }})
+        runs-on: ubuntu-24.04
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - python: "3.12"
+                      abi: cp312
+                    - python: "3.14"
+                      abi: cp314
+        env:
+            PYTHON_VERSION: ${{ matrix.python }}
+            EXPECTED_PYTHON_ABI: ${{ matrix.abi }}
+        steps:
+            - name: Harden Runner
+              uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+              with:
+                  disable-sudo-and-containers: false
+                  egress-policy: audit
+
+            - name: Checkout code
+              uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+              with:
+                  fetch-depth: 0
+
+            - name: Prepare artifact build
+              id: prepare
+              uses: ./.github/actions/build-artifacts
+              with:
+                  dockerhub_login: "true"
+                  dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+                  dockerhub_token: ${{ secrets.dockerhub_token }}
+                  free_disk_space: "true"
+                  resolve_version: "true"
+                  fallback_version: 0.0.0.dev
+                  version_suffix: +${{ env.ROCM_TORCH215_LOCAL_VERSION }}
+                  version_environment_variable: ROCM_TORCH215_VERSION
+
+            # No GPU is needed to compile HIP kernels; PYTORCH_ROCM_ARCH bakes
+            # one code object per target into the extension.
+            - name: Build ROCm torch 2.15 wheel
+              run: |
+                  docker run --rm \
+                    -e PYTHON_VERSION -e ROCM_WHEEL_INDEX -e TORCH_ROCM_SPEC \
+                    -e ROCM_SDK_DEVEL_SPEC \
+                    -e EXPECTED_TORCH_VERSION -e EXPECTED_TORCH_GIT_VERSION \
+                    -e EXPECTED_HIP_VERSION -e EXPECTED_ROCM_VERSION \
+                    -e EXPECTED_PYTHON_ABI -e EXPECTED_CXX11_ABI \
+                    -e PYTORCH_ROCM_ARCH -e MANYLINUX_PLATFORM \
+                    -e SETUPTOOLS_SCM_PRETEND_VERSION="${ROCM_TORCH215_VERSION}" \
+                    -v "${PWD}:/work/LMCache" \
+                    "${BUILD_IMAGE}" \
+                    /work/LMCache/.github/scripts/build_rocm_torch215_wheel.sh
+
+            # The second container has no rocm[devel] and no LD_LIBRARY_PATH:
+            # torch finds the HIP runtime the way it does for a user. Importing
+            # the native extensions there catches a torch C++ ABI mismatch and
+            # an unresolved runtime library without a GPU. On-device kernel
+            # validation remains a separate AMD-hosted check.
+            - name: Smoke-test wheel in a clean container
+              env:
+                  EXPECTED_WHEEL_TAG: ${{ matrix.abi }}-${{ matrix.abi }}-${{ env.MANYLINUX_PLATFORM }}
+              run: |
+                  docker run --rm \
+                    -e PYTHON_VERSION -e ROCM_WHEEL_INDEX -e TORCH_ROCM_SPEC \
+                    -e EXPECTED_TORCH_VERSION -e EXPECTED_TORCH_GIT_VERSION \
+                    -e EXPECTED_HIP_VERSION -e EXPECTED_ROCM_VERSION \
+                    -e EXPECTED_PYTHON_ABI -e EXPECTED_CXX11_ABI \
+                    -e EXPECTED_WHEEL_TAG \
+                    -v "${PWD}/dist_rocm_torch215:/wheel:ro" \
+                    -v "${PWD}/.github/scripts:/scripts:ro" \
+                    "${BUILD_IMAGE}" bash -c '
+                      set -euo pipefail
+                      /scripts/setup_rocm_torch_env.sh /opt/venv
+                      py=/opt/venv/bin/python
+                      # Minimal dependencies needed to import the native and ATOM
+                      # integration modules; never resolve the unpinned torch
+                      # dependency from the wheel metadata. numba selects a
+                      # numpy it supports on each CPython.
+                      "${py}" -m pip install \
+                        aiohttp \
+                        cachetools \
+                        msgspec \
+                        numba \
+                        "prometheus-client>=0.18.0,<=0.24.1" \
+                        psutil \
+                        py-cpuinfo \
+                        pyyaml \
+                        "pyzmq>=25.0.0" \
+                        requests \
+                        sortedcontainers
+                      "${py}" -m pip install --no-deps /wheel/*.whl
+                      cd /tmp
+                      "${py}" /scripts/validate_rocm_torch_wheel.py
+                    '
+
+            - name: Upload ROCm torch 2.15 release artifacts to GHA
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                  name: release-rocm-torch215-artifacts-${{ matrix.abi }}
+                  path: dist_rocm_torch215/
