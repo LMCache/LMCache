@@ -301,8 +301,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_prefetch_controller.py` drives the public interface
-with a real `DramL1Manager` and `MockL2Adapter`:
+`tests/v1/distributed/storage_controllers/test_prefetch_controller.py`
+drives the public interface with a real `DramL1Manager` and `MockL2Adapter`:
 
 - `TestL1AndL2` — an L1 suffix extends an L2 prefix into one hit; resident
   keys are not reloaded; L1 hits outside the prefix are released.
@@ -326,10 +326,10 @@ with a real `DramL1Manager` and `MockL2Adapter`:
 - `TestRuntimeAdapters`, `TestShutdown` — draining adapters are not planned
   and detach once unreferenced; `stop()` releases what the maps record.
 
-`tests/v1/distributed/test_prefetch_prefix_retention.py` runs on CPU with
-native bitmaps, a real L1 manager and LRU, and a mock L2. It checks reusable
-prefixes after eviction, sparse/windowed chunk positions, and per-L1 touch
-ownership, including an unselected duplicate in another L1.
+`tests/v1/distributed/storage_controllers/test_prefetch_prefix_retention.py`
+runs on CPU with native bitmaps, a real L1 manager and LRU, and a mock L2. It
+checks reusable prefixes after eviction, sparse/windowed chunk positions, and
+per-L1 touch ownership, including an unselected duplicate in another L1.
 
-`tests/v1/distributed/test_prefetch_policy.py` tests the policies black-box
-against their docstrings.
+`tests/v1/distributed/storage_controllers/test_prefetch_policy.py`
+tests the policies black-box against their docstrings.

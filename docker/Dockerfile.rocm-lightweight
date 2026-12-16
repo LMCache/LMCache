@@ -10,6 +10,11 @@ FROM vllm/vllm-openai-rocm:latest
 ARG PYTORCH_ROCM_ARCH="gfx942,gfx950"
 ENV PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH}
 
+RUN if ! command -v curl >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Build LMCache from source with HIP extensions.
 # PyPI lmcache>=0.4 ships only binary wheels (no sdist), so `--no-binary`
 # cannot force a source build.  Cloning the repo ensures HIP extensions
@@ -21,6 +26,7 @@ ENV MAX_JOBS=${max_jobs}
 ARG LMCACHE_VERSION=dev
 RUN git clone --depth 1 -b ${LMCACHE_VERSION} https://github.com/LMCache/LMCache.git /tmp/lmcache && \
     cd /tmp/lmcache && \
+    { [ ! -f tools/ensure_rust.sh ] || . tools/ensure_rust.sh; } && \
     uv pip install --system --no-cache -r requirements/build.txt && \
     BUILD_WITH_HIP=1 CXX=hipcc \
     uv pip install --system --no-cache --no-build-isolation . && \

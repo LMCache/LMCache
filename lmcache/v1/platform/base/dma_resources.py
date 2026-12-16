@@ -32,8 +32,8 @@ class SlotStaging:
             object_groups: The kernel groups of each object group, in order.
             device: Device the slots live on.
             slots: Number of slots.
-            alignment: Each slot starts on a multiple of this many bytes
-                from the start of the allocation.
+            alignment: Byte boundary each object group starts on, e.g. 4096
+                for page-aligned I/O. 1 packs them with no padding.
         """
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
@@ -43,8 +43,8 @@ class SlotStaging:
 
         offset = 0
         for slot in range(slots):
-            offset = -(-offset // alignment) * alignment
             for object_group_idx, kernel_group_indices in enumerate(object_groups):
+                offset = -(-offset // alignment) * alignment
                 start = offset
                 for kernel_group_idx in kernel_group_indices:
                     shape, dtype = self._kernel_group_views[kernel_group_idx]
@@ -58,12 +58,30 @@ class SlotStaging:
                     start,
                     offset - start,
                 )
-        self._buffer = torch.empty(offset, dtype=torch.uint8, device=device)
+        size = -(-offset // alignment) * alignment
+        # Over-allocated, so an aligned view of size bytes fits.
+        storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
+        first = -storage.data_ptr() % alignment
+        self._buffer = storage[first : first + size]
 
     @property
     def buffer(self) -> torch.Tensor:
         """The whole allocation, as one flat uint8 tensor."""
         return self._buffer
+
+    def slot_buffer(self, slot: int) -> torch.Tensor:
+        """Return one whole slot, up to the next slot or the buffer's end.
+
+        Raises:
+            ValueError: If the slot does not exist.
+        """
+        if not 0 <= slot < self._slots:
+            raise ValueError(f"Invalid slot {slot} of {self._slots} slots")
+        start, _ = self._object_group_regions[(slot, 0)]
+        end, _ = self._object_group_regions.get(
+            (slot + 1, 0), (self._buffer.numel(), 0)
+        )
+        return self._buffer[start:end]
 
     def get_temp_object_group_buffer(
         self, batch_idx: int, object_group_idx: int

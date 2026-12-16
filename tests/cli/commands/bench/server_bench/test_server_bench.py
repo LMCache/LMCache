@@ -671,6 +671,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is not None
         assert result == {"layer_0": ["a" * 32, "b" * 32]}
@@ -689,6 +690,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is None
 
@@ -798,7 +800,9 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
 
     class Lookup:
         @request_handler()
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
+        def lookup(
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+        ) -> None:
             pass
 
         @request_handler()

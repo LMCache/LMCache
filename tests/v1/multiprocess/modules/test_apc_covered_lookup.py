@@ -81,7 +81,7 @@ def _make_key(n_chunks: int, start_chunks: int = 0) -> IPCCacheServerKey:
 def _ctx_with_hashes(n_chunks: int) -> MagicMock:
     ctx = MagicMock()
     ctx.default_chunk_size = CHUNK_SIZE
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([i]) * 4 for i in range(n_chunks)
     ]
@@ -93,9 +93,12 @@ def _ctx_with_hashes(n_chunks: int) -> MagicMock:
 def test_resolve_sliding_window_floored_by_key_start():
     # Sliding window w=2, hit=4 => window [2,4); start=3 floors it to [3,4).
     ctx = _ctx_with_hashes(1)  # hashes for [3, 4)
-    ctx.layout_desc_registry.find_attn_desc.return_value.num_chunks_in_sw = [2]
+    layout = ctx.layout_desc_registry.require_registration.return_value
+    layout.attn_desc.num_chunks_in_sw = [2]
     key = _make_key(4, start_chunks=3)
-    obj_keys = resolve_prefetched_obj_keys(ctx, key, hit_chunks=4, locked_gids=())
+    obj_keys = resolve_prefetched_obj_keys(
+        ctx, key, 4, (), ctx.layout_desc_registry.get_token_hasher.return_value
+    )
     assert len(obj_keys) == 1
 
 
@@ -287,14 +290,11 @@ def test_shrink_cannot_recur_once_fallen_back():
 def _lookup_ctx(n_chunks: int) -> MagicMock:
     """Mock engine context sufficient to drive ``LookupModule.lookup``."""
     ctx = _ctx_with_hashes(n_chunks)
-    ctx.layout_desc_registry.find.return_value = MagicMock()
-    ctx.layout_desc_registry.find_attn_desc.return_value = MagicMock(
-        num_chunks_in_sw=[-1], num_object_groups=1
-    )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.token_hasher = ctx.layout_desc_registry.get_token_hasher.return_value
+    registration.attn_desc = MagicMock(num_chunks_in_sw=[-1], num_object_groups=1)
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {0: MagicMock()}
     return ctx
 
 
@@ -354,6 +354,7 @@ def test_end_session_refreshes_both_tiers():
     ctx = _lookup_ctx(4)
     session = MagicMock()
     session.lookup_ipc_key = _make_key(4)
+    session.lookup_layout = ctx.layout_desc_registry.get_registration.return_value
     session.get_hashes.return_value = [1, 2, 3, 4]
     ctx.session_manager.remove.return_value = session
 

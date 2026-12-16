@@ -270,7 +270,7 @@ class TransferContext(ABC):
 
     Concrete implementations encapsulate how worker-side store/retrieve
     operations are transmitted to the multiprocess server. Device-handle paths
-    return event-aware futures backed by MQ requests, while CPU paths may perform
+    return event-aware futures backed by server requests, while CPU paths may perform
     gather/scatter synchronously and return already-resolved futures.
     """
 
@@ -346,6 +346,7 @@ class TransferContext(ABC):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the server and wait for ACK.
 
@@ -543,7 +544,7 @@ class TransferContext(ABC):
 
 
 class LMCacheDrivenTransferContext(TransferContext):
-    """LMCache-driven IPC + MQ future transport context.
+    """LMCache-driven IPC + request future transport context.
 
     In this mode the serving engine provides device handles (accelerator IPC,
     or SHM wrappers for CPU with IPC-like semantics) and the LMCache server
@@ -608,6 +609,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register the worker KV cache with the LMCache server.
 
@@ -651,6 +653,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     None,
                     lmcache_chunk_tokens,
                     self._worker_set_id,
+                    engine_id,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -833,7 +836,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         )
 
     def close(self) -> None:
-        """Release the message queue and cached event-backend state."""
+        """Mark the context closed and drop cached device and event-backend state."""
         self._mark_closed()
         self._device = None
         self._event_backend = None
@@ -951,6 +954,7 @@ class EngineDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the engine-driven context server.
 
@@ -1129,6 +1133,7 @@ class EngineDrivenTransferContext(TransferContext):
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
                     worker_set_id=self._worker_set_id,
+                    engine_id=engine_id,
                 )
             )
         )

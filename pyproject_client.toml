@@ -63,6 +63,10 @@ py-modules = [
     "lmcache.__init__",
     "lmcache._version",
     "lmcache.v1.__init__",
+    # Old import paths that the built-in LMCacheMPConnector in vLLM v0.34.0
+    # imports; both re-export lmcache.v1.common.
+    "lmcache.utils",
+    "lmcache.v1.multiprocess.custom_types",
 ]
 
 [tool.setuptools.packages.find]
