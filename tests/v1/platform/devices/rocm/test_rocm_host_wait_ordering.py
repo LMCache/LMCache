@@ -12,6 +12,9 @@ runtime whose ``query`` reported an imported event complete too early would
 let the consumer read unwritten memory without any error.
 """
 
+# Standard
+import time
+
 # Third Party
 import pytest
 import torch
@@ -24,14 +27,40 @@ from lmcache.v1.platform.devices.rocm.event_ipc import RocmHostWaitEventIPCBacke
 
 MAGIC = 7.0
 NUMEL = 1 << 22
-# ~2 s of device busy-wait, against a sub-millisecond handle round trip.
-SLEEP_CYCLES = 4_000_000_000
+# Device busy-wait ahead of the producer's write: long against a
+# sub-millisecond handle round trip, short against the host wait's fallback.
+DELAY_S = 2.0
+# Clock ticks of the probe that measures how fast ``torch.cuda._sleep`` runs.
+PROBE_CYCLES = 10_000_000
 HANDLE_TIMEOUT_S = 180.0
 
 pytestmark = pytest.mark.skipif(
     not RocmDeviceSpec().is_available(),
     reason="requires a ROCm device",
 )
+
+
+def _sleep_cycles(seconds: float) -> int:
+    """Return the ``torch.cuda._sleep`` cycle count that lasts ``seconds``.
+
+    ``_sleep`` spins until a device clock has advanced by that many ticks, and
+    the clock's rate depends on the GPU: on gfx1201 it is 100 MHz, where a
+    count sized for two seconds elsewhere lasted 40. So the rate is measured,
+    as torch's own tests do.
+
+    Args:
+        seconds: Wanted duration of the busy-wait.
+
+    Returns:
+        The cycle count to pass to ``torch.cuda._sleep``.
+    """
+    # The first launch loads the kernel; time the second.
+    torch.cuda._sleep(PROBE_CYCLES)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    torch.cuda._sleep(PROBE_CYCLES)
+    torch.cuda.synchronize()
+    return int(PROBE_CYCLES * seconds / (time.perf_counter() - start))
 
 
 def _producer(buf: torch.Tensor, handle_q: "mp.Queue") -> None:
@@ -51,10 +80,11 @@ def _producer(buf: torch.Tensor, handle_q: "mp.Queue") -> None:
     # so that the export below is not held up behind the delay.
     buf.fill_(0.0)
     torch.cuda.synchronize()
+    delay_cycles = _sleep_cycles(DELAY_S)
 
     event = backend.create_event(device)
     with torch.cuda.stream(stream):
-        torch.cuda._sleep(SLEEP_CYCLES)
+        torch.cuda._sleep(delay_cycles)
         buf.fill_(MAGIC)
         backend.record_event(event, stream)
     # No synchronize: the real producer also ships the handle while its work
