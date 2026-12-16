@@ -824,6 +824,10 @@ class UnifiedLMCacheMPConnector:
     ) -> LMCacheLookupOperation:
         """Submit a lookup and retain the prefix for retrieve and lock release.
 
+        With pipeline parallelism, submission must return before SGLang
+        forwards the request. Polling shares the leader's result, including
+        a miss if submission failed.
+
         Args:
             request_id: Request that owns the lookup.
             token_ids: Full prefix as token IDs or big-endian uint32 bytes.
@@ -854,8 +858,6 @@ class UnifiedLMCacheMPConnector:
 
         self._lookups[request_id] = operation
         submitted = True
-        # The existing submission consensus propagates leader health without
-        # adding a second collective to every lookup.
         if self.is_lookup_leader and not self.is_healthy:
             submitted = False
         elif self.is_lookup_leader:
@@ -878,9 +880,12 @@ class UnifiedLMCacheMPConnector:
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
                 submitted = False
-        if self._sync_success(submitted):
-            # This lookup has reached the server and will create/update its
-            # Session. STORE tracks its own actual submissions separately.
+        if self.pp_size > 1:
+            # Downstream stages are waiting for this request. Only the leader
+            # needs to send END_SESSION if it is cancelled before the first poll.
+            if self.is_lookup_leader and submitted:
+                self._active_sessions.add(request_id)
+        elif self._sync_success(submitted):
             self._active_sessions.add(request_id)
         else:
             operation.total_hit_tokens = 0
@@ -1480,8 +1485,11 @@ class UnifiedLMCacheMPConnector:
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
+        """End active sessions and discard local lookups on every rank."""
         for request_id in list(self._active_sessions):
             self.end_session(request_id)
+        # PP followers can hold lookups without owning a server session.
+        self._lookups.clear()
 
     def clear(self) -> bool:
         self._ensure_heartbeat_started()

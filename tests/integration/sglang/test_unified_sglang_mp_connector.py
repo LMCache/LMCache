@@ -199,13 +199,18 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 ("mixed", 16 - 4 * rank),
                 ("cold", 0),
             ):
-                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
-                    lookup = connector.submit_lookup(
-                        request_id,
-                        list(range(20)),
-                        local_hit_tokens=local_hit_tokens,
-                        cache_salt="",
-                    )
+                # SGLang forwards each request only after local ingestion returns.
+                tokens = torch.arange(20)
+                if connector.pp_rank == 1:
+                    dist.recv(tokens, src=rank - connector.tp_size)
+                lookup = connector.submit_lookup(
+                    request_id,
+                    tokens.tolist(),
+                    local_hit_tokens=local_hit_tokens,
+                    cache_salt="",
+                )
+                if connector.pp_size > 1 and connector.pp_rank == 0:
+                    dist.send(tokens, dst=rank + connector.tp_size)
 
                 assert connector.poll_lookup(lookup) is None
                 assert connector.poll_lookup(lookup) == 16
@@ -213,10 +218,24 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                     client.lookup.assert_called_once_with(ANY, world_size, engine_id)
                 else:
                     client.lookup.assert_not_called()
-                # Submission only shares the leader's status once per axis.
-                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
+
+            client.end_session.reset_mock()
+            connector.submit_lookup(
+                "cancel", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            connector.finish_request("cancel")
+            assert client.end_session.call_count == int(rank == 0)
+
+            client.end_session.reset_mock()
+            client.lookup.side_effect = RuntimeError("submission failed")
+            lookup = connector.submit_lookup(
+                "failed", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            connector.finish_request("failed")
+            client.end_session.assert_not_called()
     finally:
         dist.destroy_process_group()
 
@@ -616,6 +635,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._closed = False
     connector._engine_id = "sglang-17"
     connector._model_revision = None
+    connector._lookups = {}
     connector._active_sessions = set()
     connector._control_futures = []
     connector.tp_size = 1
