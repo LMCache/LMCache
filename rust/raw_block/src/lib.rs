@@ -35,6 +35,21 @@ use io_uring::squeue::{Entry as SqueueEntry, Entry128};
 use io_uring::types::Fd;
 use io_uring::{opcode, IoUring};
 
+mod align;
+mod aligned_buf;
+
+use align::round_up;
+use aligned_buf::AlignedBuf;
+mod posix;
+mod sys;
+
+use posix::{fd_size_bytes, is_character_device, pread_into, pwrite_from_ptr, FdGuard};
+use sys::{
+    check_nvme_ioctl_result, os_err, NvmeIdNs, NvmeUringCmd, NVME_ADMIN_IDENTIFY,
+    NVME_IDENTIFY_CNS_NS, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID, NVME_IOCTL_IO_CMD,
+    NVME_IO_MGMT_RECV, NVME_IO_READ, NVME_IO_WRITE, NVME_URING_CMD_IO,
+};
+
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
 #[derive(Clone)]
@@ -117,111 +132,6 @@ impl IoUringWrapper {
     }
 }
 
-// NVMe identify namespace data structure
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeIdNs {
-    nsze: u64,
-    ncap: u64,
-    nuse: u64,
-    nsfeat: u8,
-    nlbaf: u8,
-    flbas: u8,
-    mc: u8,
-    dpc: u8,
-    dps: u8,
-    nmic: u8,
-    rescap: u8,
-    fpi: u8,
-    dlfeat: u8,
-    nawun: u16,
-    nawupf: u16,
-    nacwu: u16,
-    nabsn: u16,
-    nabo: u16,
-    nabspf: u16,
-    noiob: u16,
-    nvmcap: [u8; 16],
-    npwg: u16,
-    npwa: u16,
-    npdg: u16,
-    npda: u16,
-    nows: u16,
-    mssrl: u16,
-    mcl: u32,
-    msrc: u8,
-    rsvd81: [u8; 11],
-    anagrpid: u32,
-    rsvd96: [u8; 3],
-    nsattr: u8,
-    nvmsetid: u16,
-    endgid: u16,
-    nguid: [u8; 16],
-    eui64: [u8; 8],
-    lbaf: [NvmeLbaf; 64],
-    vs: [u8; 3712],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeLbaf {
-    ms: u16,
-    ds: u8,
-    rp: u8,
-}
-
-// NVMe admin opcodes
-const NVME_ADMIN_IDENTIFY: u8 = 0x06;
-
-// NVMe identify CNS values
-const NVME_IDENTIFY_CNS_NS: u32 = 0x00;
-
-// NVMe I/O opcodes
-const NVME_IO_READ: u8 = 0x02;
-const NVME_IO_WRITE: u8 = 0x01;
-const NVME_IO_MGMT_RECV: u8 = 0x12;
-
-// NVMe uring command structure (80 bytes)
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeUringCmd {
-    opcode: u8,
-    flags: u8,
-    rsvd1: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    rsvd2: [u32; 4],
-}
-
-// Linux ioctl for NVMe admin command
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ADMIN_CMD _IOWR ('N', 0x41)
-const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xC048_4E41;
-
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_IO_CMD _IOWR ('N', 0x43)
-const NVME_IOCTL_IO_CMD: libc::c_ulong = 0xC048_4E43;
-
-// NVMe io_uring_cmd opcodes
-const NVME_URING_CMD_IO: u32 = 0xC048_4E80;
-
-// Linux ioctl for NVMe namespace ID
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ID _IO ('N', 0x40)
-const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
-
-// Linux ioctl for block device size in bytes.
-// Defined in <linux/fs.h>: BLKGETSIZE64 _IOR(0x12,114,size_t)
-const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
-
 // Buffer protocol flags (from CPython C-API).
 const PYBUF_WRITABLE: i32 = 0x0001; // buffer must be writable
 const PYBUF_ND: i32 = 0x0008; // request N-dimensional buffer
@@ -251,8 +161,7 @@ fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<b
 
 ///Per batch tracking for in flight I/O operation
 type BatchTracking = (Arc<AtomicU64>, Arc<Condvar>);
-type IoUringCompletionErrors = Vec<(usize, String)>;
-type IoUringBatchResults = (Vec<bool>, IoUringCompletionErrors);
+type IoUringBatchResults<E> = (Vec<bool>, Vec<(usize, E)>);
 
 /// One kernel-registered fixed-buffer region.
 ///
@@ -350,120 +259,10 @@ fn build_fixed_buffer_regions(
     Ok(regions)
 }
 
-/// Round up to nearest multiple of alignment (required for O_DIRECT).
-#[allow(clippy::manual_div_ceil)]
-// Small helper used to align sizes for O_DIRECT I/O.
-fn round_up(x: usize, align: usize) -> usize {
-    (x + align - 1) / align * align
-}
-
-// Fetch errno for the last libc call on this thread.
-fn errno() -> i32 {
-    // SAFETY: libc call.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location()
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error()
-    }
-}
-
-// Convert errno to a Python OSError with a message.
-fn os_err(msg: &str) -> PyErr {
-    PyOSError::new_err((errno(), msg.to_string()))
-}
-
-// Convert an NVMe passthrough ioctl return value to a Python result.
-// Negative values are syscall errors reported through errno, while positive
-// values are NVMe command completion status codes returned by the kernel.
-fn check_nvme_ioctl_result(rc: libc::c_int, msg: &str) -> Result<(), PyErr> {
-    if rc < 0 {
-        return Err(os_err(msg));
-    }
-    if rc > 0 {
-        return Err(PyRuntimeError::new_err(format!(
-            "{msg}: NVMe status 0x{rc:x}"
-        )));
-    }
-    Ok(())
-}
-
-// Low-level write loop that retries until all bytes are written.
-// This isolates the raw syscalls from Python-facing logic.
-fn pwrite_from_ptr(
-    fd: RawFd,
-    mut offset: u64,
-    mut ptr: *const u8,
-    mut len: usize,
-) -> Result<(), PyErr> {
-    while len > 0 {
-        // SAFETY: caller guarantees ptr is valid for len bytes.
-        let chunk = unsafe { slice::from_raw_parts(ptr, len) };
-        let n = unsafe {
-            libc::pwrite(
-                fd,
-                chunk.as_ptr() as *const libc::c_void,
-                chunk.len(),
-                offset as libc::off_t,
-            )
-        };
-        if n < 0 {
-            return Err(os_err("pwrite failed"));
-        }
-        let n = n as usize;
-        offset += n as u64;
-        // SAFETY: advance ptr by n bytes.
-        unsafe {
-            ptr = ptr.add(n);
-        }
-        len -= n;
-    }
-    Ok(())
-}
-
-// Low-level read loop that retries until all bytes are read.
-// We treat EOF as an error because the caller expects a full read.
-fn pread_into(fd: RawFd, offset: u64, mut dst: *mut u8, mut size: usize) -> Result<(), PyErr> {
-    let mut off = offset;
-    while size > 0 {
-        // SAFETY: pread writes into dst for size bytes.
-        let n = unsafe { libc::pread(fd, dst as *mut libc::c_void, size, off as libc::off_t) };
-        if n < 0 {
-            return Err(os_err("pread failed"));
-        }
-        if n == 0 {
-            return Err(PyRuntimeError::new_err("unexpected EOF"));
-        }
-        let n = n as usize;
-        // SAFETY: advance dst by n bytes.
-        unsafe {
-            dst = dst.add(n);
-        }
-        off += n as u64;
-        size -= n;
-    }
-    Ok(())
-}
-
-// Determine file/device size in bytes (ioctl for block device, fstat fallback).
-fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
-    // Try ioctl first (block device / loop device).
-    let mut size: u64 = 0;
-    // SAFETY: ioctl expects pointer to u64 for BLKGETSIZE64.
-    let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut size as *mut u64) };
-    if rc == 0 {
-        return Ok(size);
-    }
-
-    // Fallback to fstat for regular files.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc2 = unsafe { libc::fstat(fd, &mut st as *mut libc::stat) };
-    if rc2 != 0 {
-        return Err(os_err("fstat failed"));
-    }
-    Ok(st.st_size as u64)
+fn submission_capacity(ring_size: usize, in_flight: usize, queued_sqes: usize) -> usize {
+    ring_size
+        .saturating_sub(in_flight)
+        .min(ring_size.saturating_sub(queued_sqes))
 }
 
 // NVMe helper functions for io_uring command support
@@ -471,21 +270,6 @@ fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
 // Calculate NVMe namespace size in bytes from identify namespace data
 fn nvme_ns_size_bytes(id_ns: &NvmeIdNs, lba_size: u32) -> u64 {
     id_ns.nsze * lba_size as u64
-}
-
-/// Check if device path is a character device (e.g., /dev/ng0n1)
-fn is_character_device(path: &str) -> Result<bool, PyErr> {
-    let cpath = CString::new(path).map_err(|_| PyValueError::new_err("path contains NUL"))?;
-
-    // SAFETY: stat call
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st as *mut libc::stat) };
-
-    if rc != 0 {
-        return Err(os_err("stat failed"));
-    }
-
-    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFCHR)
 }
 
 /// Get namespace ID from NVMe device using ioctl.
@@ -776,63 +560,6 @@ struct NvmeCmdData {
     dspec: u16,     // Directive Specific
 }
 
-/// Aligned buffer for O_DIRECT I/O.
-/// Allocated with posix_memalign so the pointer satisfies alignment requirements.
-/// Automatically freed on drop.
-struct AlignedBuf {
-    ptr: *mut u8,
-    #[allow(dead_code)]
-    len: usize,
-    #[allow(dead_code)]
-    align: usize,
-}
-
-unsafe impl Send for AlignedBuf {}
-unsafe impl Sync for AlignedBuf {}
-
-impl AlignedBuf {
-    // Allocate an aligned buffer suitable for O_DIRECT.
-    fn new(len: usize, align: usize) -> Result<Self, PyErr> {
-        let mut p: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: posix_memalign writes to p.
-        let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
-        if rc != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "posix_memalign failed rc={rc}"
-            )));
-        }
-        if p.is_null() {
-            return Err(PyRuntimeError::new_err("posix_memalign returned null"));
-        }
-        Ok(Self {
-            ptr: p as *mut u8,
-            len,
-            align,
-        })
-    }
-
-    // Mutable pointer for read/write syscalls.
-    fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    // Const pointer for write syscalls.
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr as *const u8
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                libc::free(self.ptr as *mut libc::c_void);
-            }
-            self.ptr = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Source description for one prepared io_uring write.
 ///
 /// Fields:
@@ -1002,7 +729,7 @@ impl IoCompletion {
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
-) -> IoUringBatchResults {
+) -> IoUringBatchResults<PyErr> {
     let Some(completions) = completions else {
         return (Vec::new(), Vec::new());
     };
@@ -1014,7 +741,7 @@ fn collect_iouring_completion_results(
             Ok(()) => results.push(true),
             Err(error) => {
                 results.push(false);
-                errors.push((operation_index, error.to_string()));
+                errors.push((operation_index, error));
             }
         }
     }
@@ -1252,6 +979,114 @@ fn fail_submissions(
     shutdown.store(true, Ordering::Relaxed);
 }
 
+pyo3::create_exception!(
+    lmcache_rust_raw_block_io,
+    NvmeUnrecoveredReadError,
+    PyOSError
+);
+
+fn nvme_completion_error(sub: &IoSubmission, status: i32) -> PyErr {
+    if is_unrecovered_read_error(sub.nvme_cmd_data.is_some(), sub.is_write, status) {
+        NvmeUnrecoveredReadError::new_err((
+            status,
+            format!(
+                "offset={} len={} status=0x{status:04x}",
+                sub.offset, sub.len
+            ),
+        ))
+    } else {
+        PyOSError::new_err((status, "io_uring_cmd NVMe error"))
+    }
+}
+
+/// Return whether a completion result is an NVMe Unrecovered Read Error.
+///
+/// UECC is only observable on passthrough (`io_uring_cmd`) reads: plain
+/// io_uring and POSIX reads surface the kernel's `-ENODATA`/`-EIO` errno
+/// instead of the NVMe status word. `res` is the completion result, which
+/// for `io_uring_cmd` carries the NVMe status field (SCT in bits 10:8 via
+/// the masked compare, SC in bits 7:0). The `0x07ff` mask ignores the CRD,
+/// More and DNR bits, so every retry/durability variant of SCT 2 / SC 0x81
+/// counts. Every other result keeps its current handling.
+fn is_unrecovered_read_error(is_passthrough: bool, is_write: bool, res: i32) -> bool {
+    is_passthrough && !is_write && res > 0 && (res & 0x07ff) == 0x0281
+}
+
+#[cfg(test)]
+mod unrecovered_read_error_tests {
+    use super::*;
+
+    #[test]
+    fn matches_unrecovered_read_error_statuses() {
+        assert!(is_unrecovered_read_error(true, false, 0x0281));
+        // DNR set in bit 14 (0x4000) is ignored by the status mask.
+        assert!(is_unrecovered_read_error(true, false, 0x4281));
+    }
+
+    #[test]
+    fn batch_reports_uecc_on_only_the_failed_entry() {
+        pyo3::prepare_freethreaded_python();
+        let sub = IoSubmission {
+            offset: 8192,
+            len: 4096,
+            nvme_cmd_data: Some(NvmeCmdData {
+                nsid: 1,
+                lba_shift: 12,
+                dtype: 0,
+                dspec: 0,
+            }),
+            ..IoSubmission::default()
+        };
+        let sibling = Arc::new(IoCompletion::new());
+        sibling.set(Ok(()));
+        sub.completion.set(Err(nvme_completion_error(&sub, 0x4281)));
+        let (hits, errors) =
+            collect_iouring_completion_results(Some(vec![sibling, sub.completion]));
+        assert_eq!(hits, vec![true, false]);
+        assert_eq!(errors.len(), 1);
+        let (index, error) = &errors[0];
+        assert_eq!(*index, 1);
+        Python::with_gil(|py| {
+            assert!(error.is_instance_of::<NvmeUnrecoveredReadError>(py));
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                0x4281
+            );
+            assert_eq!(
+                value
+                    .getattr("strerror")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "offset=8192 len=4096 status=0x4281"
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_other_statuses_and_errnos() {
+        for res in [
+            -libc::EIO,
+            -libc::ENODATA,
+            -libc::EINTR,
+            0x0081,
+            0x0282,
+            0x0287,
+        ] {
+            assert!(!is_unrecovered_read_error(true, false, res), "res={res}");
+        }
+    }
+
+    #[test]
+    fn rejects_regular_reads_and_passthrough_writes() {
+        // A non-passthrough read completing with a byte count must keep its
+        // regular-I/O handling even when the value collides with the mask.
+        assert!(!is_unrecovered_read_error(false, false, 641));
+        assert!(!is_unrecovered_read_error(true, true, 0x0281));
+    }
+}
+
 const SUBMISSION_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(1);
 const SUBMISSION_RETRY_MAX_DELAY: Duration = Duration::from_millis(100);
 const SUBMISSION_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1486,41 +1321,6 @@ struct RawBlockDevice {
 }
 
 /// RAII guard for a raw file descriptor
-struct FdGuard {
-    fd: RawFd,
-}
-
-impl FdGuard {
-    /// Takes ownership of an open file descriptor.
-    ///
-    /// Args:
-    /// - `fd`: a descriptor returned by a successful `open()`.
-    fn new(fd: RawFd) -> Self {
-        FdGuard { fd }
-    }
-
-    /// Releases ownership of the fd to the caller, disarming the guard so the
-    /// descriptor is not closed on drop.
-    ///
-    /// Returns the raw descriptor, now owned by the caller.
-    fn disarm(self) -> RawFd {
-        let fd = self.fd;
-        std::mem::forget(self);
-        fd
-    }
-}
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        // SAFETY: `fd` was returned by a successful `open()` and ownership has
-        // not been released via `disarm()`, so this is the only close of this
-        // descriptor.
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
 impl RawBlockDevice {
     /// Internal constructor performs all low level setup.
     #[allow(clippy::too_many_arguments)]
@@ -1726,9 +1526,8 @@ impl RawBlockDevice {
                 } else if is_uring_cmd {
                     // Non-zero result indicates NVMe command error
                     if cqe_result != 0 {
-                        let code = cqe_result;
                         let _ = sub.bounce.take();
-                        Err(PyOSError::new_err((code, "io_uring_cmd NVMe error")))
+                        Err(nvme_completion_error(sub, cqe_result))
                     } else {
                         // io_uring_cmd successful completion (result == 0)
                         // For reads with bounce buffer, copy data back to original buffer
@@ -1843,9 +1642,9 @@ impl RawBlockDevice {
                         IoUringWrapper::Big(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission()
-                                    .push(&sqe128)
-                                    .expect("failed to push sqe128");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(_) => {
@@ -1887,13 +1686,17 @@ impl RawBlockDevice {
                             let mut ring = ring.lock().unwrap();
                             let sqe128: Entry128 = sqe.into();
                             unsafe {
-                                ring.submission().push(&sqe128).expect("failed to push sqe");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission().push(&sqe).expect("failed to push sqe");
+                                ring.submission().push(&sqe).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                     }
@@ -2165,7 +1968,14 @@ impl RawBlockDevice {
                             let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
                             let batch_len = batch.len();
 
-                            let available = ring_size - ring_clone.submission_len();
+                            // Submitted SQEs disappear from the SQ before completing.
+                            // Keep their CQ capacity reserved until they are reaped.
+                            ring_clone.submission_sync();
+                            let available = submission_capacity(
+                                ring_size,
+                                in_flight.len(),
+                                ring_clone.submission_len(),
+                            );
                             let to_submit_count = std::cmp::min(available, batch_len);
 
                             if to_submit_count < batch_len {
@@ -2886,7 +2696,25 @@ impl RawBlockDevice {
     /// batch ID is returned, I/O completion failures are reported in both
     /// returned collections.
     #[pyo3(signature = (batch_id))]
-    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults> {
+    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults<String>> {
+        let (results, errors) = self.wait_iouring_exceptions(py, batch_id)?;
+        Ok((
+            results,
+            errors
+                .into_iter()
+                .map(|(i, err)| (i, err.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// Consume a batch like wait_iouring, returning the original Python exception
+    /// objects in the sparse (operation_index, exception) list.
+    #[pyo3(signature = (batch_id))]
+    fn wait_iouring_exceptions(
+        &self,
+        py: Python<'_>,
+        batch_id: u64,
+    ) -> PyResult<IoUringBatchResults<PyErr>> {
         if !self.use_iouring {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -3868,7 +3696,11 @@ impl Drop for RawBlockDevice {
 }
 
 #[pymodule]
-fn lmcache_rust_raw_block_io(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "NvmeUnrecoveredReadError",
+        py.get_type::<NvmeUnrecoveredReadError>(),
+    )?;
     m.add_class::<RawBlockDevice>()?;
     Ok(())
 }

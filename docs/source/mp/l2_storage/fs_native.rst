@@ -26,10 +26,13 @@ I/O queue depth on a single Python thread.
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.
 - ``max_capacity_gb`` (float, default ``0``): Maximum L2 capacity in GB
   for client-side usage tracking.  Default ``0`` disables tracking.
-- ``num_read_workers`` (int, default ``256``): Threads dedicated to reads,
-  and so the maximum reads in flight.  ``0`` keeps the legacy path, where
-  the depth equals ``num_workers``, usually far below what an array of
-  several devices needs.  Each reader thread holds one file open at a time.
+- ``num_read_workers`` (int, default ``256``): Threads that run lookups
+  and reads, and so the maximum reads in flight.  Lookups and reads go
+  straight to these threads, so they do not queue behind writes on the
+  ``num_workers`` threads.  ``0`` keeps the legacy path, where both run on
+  the ``num_workers`` threads and the read depth equals ``num_workers``,
+  usually far below what an array of several devices needs.  Each reader
+  thread holds one file open at a time.
 - ``read_max_bytes_in_flight`` (int, default ``0``): With ``num_read_workers``
   positive, the bytes kept outstanding against the device.  ``0``
   selects 1536 MiB, chosen for its worst
@@ -62,6 +65,15 @@ I/O queue depth on a single Python thread.
       the buffer is misaligned, the connector reports a runtime error instead
       of silently falling back to buffered I/O.  This protects real-disk
       benchmark runs from accidentally measuring the page cache.
+
+   The block size here is ``statvfs().f_bsize`` of ``base_path``; on NFS,
+   mounting with ``bsize=4096`` sets it to 4096.  With ``use_odirect: true``
+   the adapter logs a warning at startup unless both ``--l1-align-bytes``
+   and the L1 base address are multiples of it.  Only the lazy L1 allocator
+   (``--l1-use-lazy``, the default) aligns its base to ``--l1-align-bytes``;
+   the others guarantee page alignment only.  ``lmcache bench l2-adapter``
+   defaults to ``--l1-align-bytes 1``, so pass a multiple of the block size
+   when benchmarking with ``use_odirect: true``.
 
    If unsure, start with ``use_odirect: false`` and confirm correctness
    before enabling ``O_DIRECT``.

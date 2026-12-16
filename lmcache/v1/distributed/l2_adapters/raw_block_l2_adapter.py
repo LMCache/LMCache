@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache import torch_dev
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     MemoryResidency,
@@ -50,7 +50,6 @@ from lmcache.v1.distributed.l2_adapters.raw_block import (
     encode_object_key,
     normalize_raw_block_io_engine,
     normalize_raw_block_placement_ids,
-    validate_raw_block_io_options,
 )
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import EventNotifier, create_event_notifier
@@ -225,7 +224,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
     def __init__(
         self,
         *,
-        device_path: str,
+        device_path: str = "",
         slot_bytes: int,
         capacity_bytes: int = 0,
         use_odirect: bool = True,
@@ -252,6 +251,12 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         num_store_workers: int = 2,
         num_lookup_workers: int = 1,
         num_load_workers: int = 4,
+        # SPDK-specific configuration (only used when io_engine="spdk")
+        spdk_transport_type: str = "tcp",
+        spdk_target_ip: str = "127.0.0.1",
+        spdk_target_port: str = "4420",
+        spdk_target_nqn: str = "nqn.2016-06.io.spdk:cnode1",
+        spdk_core_mask: str = "",
     ):
         """Initialize raw-block MP adapter configuration.
 
@@ -266,7 +271,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             meta_magic: Eight-byte ASCII metadata checkpoint magic.
             meta_version: Metadata checkpoint version.
             meta_checkpoint_interval_sec: Periodic checkpoint interval.
-            meta_idle_quiet_ms: Quiet period before periodic checkpoints.
+            meta_idle_quiet_ms: Quiet period before periodic checkpoints. A
+                checkpoint that has waited a full interval does not wait for it.
             meta_enable_periodic: Whether to run the checkpoint thread.
             load_checkpoint_on_init: Whether to load existing checkpoint metadata.
             meta_verify_on_load: Whether recovery verifies slot headers.
@@ -295,6 +301,20 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             num_store_workers: Number of store worker threads.
             num_lookup_workers: Number of lookup worker threads.
             num_load_workers: Number of load worker threads.
+            spdk_transport_type: SPDK NVMe transport type. ``"pcie"`` for local
+                NVMe devices, ``"tcp"`` for NVMe over Fabrics over TCP,
+                ``"rdma"`` for NVMe over Fabrics over RDMA
+                (default ``"tcp"``).
+            spdk_target_ip: SPDK target address. For TCP transport, this is the
+                IP address of the NVMe-oF target (default ``"127.0.0.1"``).
+                For PCIe transport, this is the PCIe address (e.g.,
+                ``"0000:01:00.0"``).
+            spdk_target_port: SPDK target port (TCP only, default ``"4420"``).
+            spdk_target_nqn: SPDK NVMe Qualified Name for the target subsystem
+                (default ``"nqn.2016-06.io.spdk:cnode1"``).
+            spdk_core_mask: Hex core mask for SPDK poller/dpdk cores
+                (e.g., ``"0x3f"`` for cores 0-5). An empty string is rejected
+                at initialization; worker cores are derived from this mask.
         """
         super().__init__()
         self.device_path = device_path
@@ -314,9 +334,6 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         self.enable_zero_copy = bool(enable_zero_copy)
         self.io_engine = normalize_raw_block_io_engine(io_engine)
         self.iouring_queue_depth = int(iouring_queue_depth)
-        validate_raw_block_io_options(
-            iouring_queue_depth=self.iouring_queue_depth,
-        )
         self.use_uring_cmd = bool(use_uring_cmd)
         self.max_data_transfer_size = int(max_data_transfer_size)
         self.fdp_enabled = bool(fdp_enabled)
@@ -358,12 +375,26 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         self.num_store_workers = int(num_store_workers)
         self.num_lookup_workers = int(num_lookup_workers)
         self.num_load_workers = int(num_load_workers)
+        # SPDK-specific configuration
+        self.spdk_transport_type = spdk_transport_type
+        self.spdk_target_ip = spdk_target_ip
+        self.spdk_target_port = spdk_target_port
+        self.spdk_target_nqn = spdk_target_nqn
+        self.spdk_core_mask = spdk_core_mask
 
     @classmethod
     def from_dict(cls, d: dict) -> "RawBlockL2AdapterConfig":
         """Build and validate a raw-block config from ``--l2-adapter`` JSON."""
-        device_path = d.get("device_path")
-        if not isinstance(device_path, str) or not device_path:
+        io_engine = normalize_raw_block_io_engine(
+            d.get("io_engine"),
+            use_iouring=d.get("use_iouring"),
+            use_uring=d.get("use_uring"),
+        )
+        device_path = d.get("device_path", "")
+        if not isinstance(device_path, str):
+            device_path = ""
+        # device_path is optional for SPDK mode (NVMe-oF/PCIe managed by SPDK)
+        if io_engine != "spdk" and (not device_path or device_path == ""):
             raise ValueError("device_path must be a non-empty string")
         if "per_tp_device_paths" in d:
             raise ValueError(
@@ -380,11 +411,6 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         header_bytes = int(d.get("header_bytes", 4096))
         meta_total_bytes = int(d.get("meta_total_bytes", 256 * 1024 * 1024))
         capacity_bytes = int(d.get("capacity_bytes", 0))
-        io_engine = normalize_raw_block_io_engine(
-            d.get("io_engine"),
-            use_iouring=d.get("use_iouring"),
-            use_uring=d.get("use_uring"),
-        )
         iouring_queue_depth = int(
             d.get("iouring_queue_depth", DEFAULT_IOURING_QUEUE_DEPTH)
         )
@@ -413,9 +439,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             raise ValueError("slot_bytes must be >= header_bytes + 1")
         if capacity_bytes > 0 and capacity_bytes <= meta_total_bytes:
             raise ValueError("capacity_bytes must leave space for at least one slot")
-        validate_raw_block_io_options(
-            iouring_queue_depth=iouring_queue_depth,
-        )
+        if iouring_queue_depth <= 0:
+            raise ValueError("iouring_queue_depth must be > 0")
         if use_uring_cmd and io_engine != "io_uring":
             raise ValueError("use_uring_cmd requires io_uring io_engine")
         if fdp_enabled and (io_engine != "io_uring" or not use_uring_cmd):
@@ -470,6 +495,12 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             num_store_workers=worker_counts["num_store_workers"],
             num_lookup_workers=worker_counts["num_lookup_workers"],
             num_load_workers=worker_counts["num_load_workers"],
+            # SPDK-specific configuration
+            spdk_transport_type=str(d.get("spdk_transport_type", "tcp")),
+            spdk_target_ip=str(d.get("spdk_target_ip", "127.0.0.1")),
+            spdk_target_port=str(d.get("spdk_target_port", "4420")),
+            spdk_target_nqn=str(d.get("spdk_target_nqn", "nqn.2016-06.io.spdk:cnode1")),
+            spdk_core_mask=str(d.get("spdk_core_mask", "")),
         )
 
     @classmethod
@@ -477,7 +508,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         """Return human-readable raw-block adapter configuration help."""
         return (
             "raw_block L2 adapter config fields:\n"
-            "- device_path (str): raw device or file path (required)\n"
+            "- device_path (str): raw device or file path; optional for "
+            'io_engine=spdk (SPDK manages NVMe connection) (default "")\n'
             "- slot_bytes (int): slot size in bytes, aligned to block_align "
             "(required)\n"
             "- capacity_bytes (int): optional usable capacity cap "
@@ -501,7 +533,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "(default true)\n"
             "- enable_zero_copy (bool): use aligned direct buffers when possible "
             "(default true)\n"
-            "- io_engine (str): posix or io_uring (default posix)\n"
+            "- io_engine (str): posix, io_uring, or spdk (default posix)\n"
             "- iouring_queue_depth (int): Rust io_uring queue depth "
             f"(default {DEFAULT_IOURING_QUEUE_DEPTH})\n"
             "- use_uring_cmd (bool): enable NVMe io_uring_cmd path "
@@ -525,7 +557,16 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "identifier for metadata checkpoints; requires io_uring_cmd\n"
             "- num_store_workers (int): store worker threads (default 2)\n"
             "- num_lookup_workers (int): lookup worker threads (default 1)\n"
-            "- num_load_workers (int): load worker threads (default 4)"
+            "- num_load_workers (int): load worker threads (default 4)\n"
+            "- spdk_transport_type (str): NVMe transport type: pcie, tcp, or "
+            "rdma (default tcp)\n"
+            "- spdk_target_ip (str): target address (IP for TCP, PCIe addr "
+            "for pcie) (default 127.0.0.1)\n"
+            "- spdk_target_port (str): target port (TCP only, default 4420)\n"
+            "- spdk_target_nqn (str): NVMe Qualified Name for subsystem "
+            '(default "nqn.2016-06.io.spdk:cnode1")\n'
+            "- spdk_core_mask (str): hex core mask for SPDK poller cores "
+            '(e.g., "0x3f", empty is rejected)'
         )
 
     def to_core_config(self) -> RawBlockCoreConfig:
@@ -554,6 +595,12 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             fdp_slot_affinity_enabled=(
                 self.fdp_slot_reuse_policy == _FDP_SLOT_REUSE_POLICY_PID_AFFINITY
             ),
+            # SPDK-specific configuration (consumed when io_engine="spdk")
+            spdk_transport_type=self.spdk_transport_type,
+            spdk_target_ip=self.spdk_target_ip,
+            spdk_target_port=self.spdk_target_port,
+            spdk_target_nqn=self.spdk_target_nqn,
+            spdk_core_mask=self.spdk_core_mask,
         )
 
 
@@ -584,13 +631,21 @@ class RawBlockL2Adapter(L2AdapterInterface):
         """
         super().__init__()
         if (
-            (config.use_odirect or config.use_uring_cmd)
+            (config.use_odirect or config.use_uring_cmd or config.io_engine == "spdk")
             and l1_memory_desc is not None
             and l1_memory_desc.align_bytes < config.block_align
         ):
             raise ValueError(
                 "raw_block requires l1_align_bytes >= block_align when "
-                "use_odirect=true or use_uring_cmd=true"
+                "use_odirect=true, use_uring_cmd=true, or io_engine=spdk"
+            )
+
+        # SPDK zero-copy has no fallback to ordinary I/O.
+        if config.io_engine == "spdk" and l1_memory_desc is None:
+            raise ValueError(
+                "raw_block SPDK mode requires l1_memory_desc for zero-copy DMA; "
+                "there is no fallback to ordinary I/O (unlike io_uring). Provide "
+                "a stable, registered L1 memory descriptor."
             )
 
         self._closed = False
@@ -617,7 +672,7 @@ class RawBlockL2Adapter(L2AdapterInterface):
         self._fdp_fallback_warning_emitted = False
 
         try:
-            self._core = RawBlockCore(config.to_core_config(), key_namespace="object")
+            self._core = RawBlockCore(config.to_core_config())
             self._fdp_enabled = bool(config.fdp_enabled)
             self._fdp_discovered_status: list[tuple[int, int]] = []
             self._fdp_placement_ids: list[int] = []
@@ -635,7 +690,7 @@ class RawBlockL2Adapter(L2AdapterInterface):
                     )
                 else:
                     try:
-                        self._core.register_fixed_buffer_range(
+                        self._core.register_io_buffer_range(
                             l1_memory_desc.ptr,
                             l1_memory_desc.stable_registration_size,
                         )
@@ -646,6 +701,30 @@ class RawBlockL2Adapter(L2AdapterInterface):
                             "io_uring I/O.",
                             e,
                         )
+            if config.io_engine == "spdk":
+                logger.info(
+                    "RawBlockL2Adapter: MP raw_block using SPDK I/O engine "
+                    "(transport=%s, target=%s:%s, nqn=%s)",
+                    config.spdk_transport_type,
+                    config.spdk_target_ip,
+                    config.spdk_target_port,
+                    config.spdk_target_nqn,
+                )
+                # SPDK zero-copy has no fallback: a registration failure is
+                # fatal.
+                assert l1_memory_desc is not None
+                try:
+                    self._core.register_io_buffer_range(
+                        l1_memory_desc.ptr,
+                        l1_memory_desc.size,
+                    )
+                except Exception as e:
+                    raise RuntimeError(
+                        "RawBlockL2Adapter: failed to register L1 buffer with "
+                        "SPDK; SPDK zero-copy has no fallback to ordinary I/O. "
+                        "Ensure the L1 memory arena is stable and registered. "
+                        f"Details: {e}"
+                    ) from e
             self._max_capacity_bytes = int(
                 self._core.report_status().get("usable_capacity_bytes", 0)
             )
@@ -1349,7 +1428,9 @@ class RawBlockL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
     ) -> tuple[Bitmap, list[ObjectKey]]:
         specs = [encode_object_key(key) for key in keys]
-        results = self._core.load_many_into([spec.encoded for spec in specs], objects)
+        results = self._core.load_many_into(
+            [spec.encoded for spec in specs], objects, on_quarantine=self._on_quarantine
+        )
         bitmap = _make_bitmap(len(keys))
         accessed_keys: list[ObjectKey] = []
         for i, ok in enumerate(results):
@@ -1357,6 +1438,21 @@ class RawBlockL2Adapter(L2AdapterInterface):
                 bitmap.set(i)
                 accessed_keys.append(keys[i])
         return bitmap, accessed_keys
+
+    def _on_quarantine(self, encoded_keys: list[str]) -> None:
+        """Refresh capacity and notify eviction listeners about removed slot owners."""
+        with self._usage_lock:
+            self._max_capacity_bytes = self._core.report_status()[
+                "usable_capacity_bytes"
+            ]
+        if encoded_keys:
+            keys = [decode_object_key(key) for key in encoded_keys]
+            try:
+                self._notify_keys_deleted(keys, [self._core.slot_bytes] * len(keys))
+            except Exception as e:
+                logger.warning(
+                    "RawBlockL2Adapter quarantine notification failed: %s", e
+                )
 
     def _finish_load_task(
         self, task_id: L2TaskId, bitmap_size: int, future: Future[Any]

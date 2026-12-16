@@ -15,12 +15,9 @@ class EngineKVFormat(IntEnum):
     NL_X_TWO_NB_BS_NH_HS = 1
     NL_X_NB_TWO_BS_NH_HS = 2
     NL_X_NB_BS_HS = 3
-    TWO_X_NL_X_NBBS_NH_HS = 4
-    NL_X_NBBS_ONE_HS = 5
     NL_X_TWO_NB_NH_BS_HS = 6
     NL_X_NB_TWO_NH_BS_HS = 7
     NB_NL_TWO_NH_BS_HS = 8
-    TWO_X_NL_X_NB_BS_NH_HS = 9
     NL_X_NB_NH_BS_TWO_HS = 10
     NL_X_NB_BS_NH_TWO_HS = 11
     NL_X_NB_NH_BS_CS = 12
@@ -53,6 +50,11 @@ class PageBufferShapeDesc:
     element_size: int
     block_stride_elems: int
     dtype: Any
+    # Per-plane byte geometry for plane-tuple formats
+    # (NL_X_NP_X_NB_BS_ONE_HS / NL_X_TWO_X_NB_BS_NH_HS)
+    num_planes: int
+    plane_slot_bytes: tuple[int, ...]
+    plane_block_stride_bytes: tuple[int, ...]
 
     def __init__(self) -> None: ...
 
@@ -343,6 +345,12 @@ def unfold_grouped(
         ``j``.
     """
     ...
+
+def cache_flush_supported() -> bool:
+    """Return whether :func:`cache_flush_range` works on this CPU."""
+
+def cache_flush_range(ptr: int, size: int) -> None:
+    """Write back and invalidate the CPU cache lines of ``[ptr, ptr + size)``."""
 
 class ParallelPatternMatcher:
     """

@@ -3,7 +3,7 @@
 
 # First Party
 from lmcache.sdk import batch, context, kvcache, qcache, request
-from lmcache.sdk.cache_kind import LMCacheSDKCacheKind
+from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 
 __all__ = ["batch", "context", "kvcache", "qcache", "request", "LMCacheSDKCacheKind"]
 
@@ -21,10 +21,10 @@ def connect(
     Args:
         kind: Which cache to connect to (``LMCacheSDKCacheKind.KV`` or
             ``LMCacheSDKCacheKind.QUERY``).
-        url: Multiprocess request endpoint. Its scheme selects ZMQ or gRPC.
+        url: Multiprocess request endpoint.
         http_url: HTTP endpoint URL for fetching server configuration.
         model_name: Model name used by the running LMCache server instance.
-        timeout: Timeout in seconds for blocking MQ calls. Defaults to 60.
+        timeout: Timeout in seconds for blocking server calls. Defaults to 60.
 
     Returns:
         An initialized LMCacheSDKContext for the requested kind.

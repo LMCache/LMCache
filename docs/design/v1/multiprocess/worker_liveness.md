@@ -1,7 +1,7 @@
 # Worker Liveness Tracking and Reaping (Multiprocess Mode)
 
-Covers the MP server (`lmcache/v1/multiprocess/`) and the worker heartbeat in
-the vLLM multiprocess adapter.
+Covers the MP server (`lmcache/v1/multiprocess/`) and the shared client
+heartbeat used by the vLLM, SGLang, and ATOM multiprocess adapters.
 
 ## 1. Problem
 
@@ -22,20 +22,21 @@ The server already receives a periodic signal from every actively serving worker
 the heartbeat PING. The design adds the worker's `instance_id` to that message,
 stamps `last_seen` on the per-instance entries that already exist, and runs one
 periodic scan that reaps entries silent longer than a timeout via the same cleanup
-as a client unregister. The heartbeat keeps its lazy start (first store/retrieve)
-and starts healthy; a live worker pings every interval, refreshing its `last_seen`,
-so it is never reaped while alive. Entries that never produced a liveness signal
-fall under a generous registration grace. Recovery reuses existing client
-machinery: on a genuine outage the heartbeat's pings fail, clearing `health_event`;
-when the server returns the unhealthy-to-healthy edge fires the recover callback,
-which re-registers — a noop when the entry survived.
+as a client unregister. `HeartbeatThread` centralizes the probe, health-edge,
+recovery-before-healthy, and stop-race behavior; each adapter still chooses when
+to start it and how to recover. A live worker pings every interval, refreshing its
+`last_seen`, so it is never reaped while alive. Entries that never produced a
+liveness signal fall under a generous registration grace. On a genuine outage
+the heartbeat's pings fail, clearing `health_event`; when the server returns the
+unhealthy-to-healthy edge fires the adapter's recover callback, which re-registers
+— a noop when the entry survived.
 
 ```
 engine worker adapter                            MP server
 +---------------------------+                   +--------------------------------------+
 | HeartbeatThread           |   PING [id]       | ManagementModule                     |
 |  (instance_id, 10s)  -----+------------------>|  ping(id) -> touch_instance(id)      |
-|  lazy start on first req, |   (NORMAL pool)   |  reaper thread (scan = timeout/4)    |
+|  adapter-owned start,     |   (NORMAL pool)   |  reaper thread (scan = timeout/4)    |
 |   (starts healthy)        |                   |   -> reap_stale_instances(           |
 |  unhealthy->healthy edge  |                   |        timeout, registration_grace)  |
 |   -> re-register callback |   REGISTER        |   -> drop_instance_state(id) fan-out |
@@ -53,10 +54,12 @@ engine worker adapter                            MP server
 ## 3. Protocol Change
 
 The PING payload changes in place from `[]` to `[int | None]`; the response stays
-`bool`, always `True` (`None` marks an untracked prober such as the scheduler
-adapter, which registers nothing and is never reapable). PING keeps its BLOCKING
+`bool`, always `True`. `None` marks an untracked prober, including schedulers
+with KV events disabled. Event-enabled schedulers pass their UUID-derived
+subscription identity; the event module refreshes the subscription without
+creating a transfer registration. PING keeps its BLOCKING
 dispatch on the NORMAL thread pool. SERIALIZED dispatch was considered but rejected:
-SERIALIZED runs on the MQ main loop, where a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
+SERIALIZED handlers run one at a time, so a slow `REGISTER_KV_CACHE` (also SERIALIZED) would
 block PING and make a live worker look dead. Sharing the NORMAL pool is in fact
 desirable — if the pool cannot answer PING within the heartbeat timeout, the
 worker *should* enter degraded mode (the same back-pressure signal). The payload
@@ -86,7 +89,7 @@ path, so a worker mid-transfer is never reaped; traffic never latches the flag.
 ### 5.2 Locking
 
 The reaper runs on its own thread, so the per-instance dicts are now mutated off
-the MQ handler threads. Each transfer module gains one `threading.Lock` so the
+the request handler threads. Each transfer module gains one `threading.Lock` so the
 reaper's scan-and-pop cannot race a concurrent register/unregister/transfer (which
 would otherwise corrupt the dict or hand out a half-removed entry). In
 `EngineDrivenTransferModule` the context and strategy dicts mutate as a pair under
@@ -115,10 +118,11 @@ is stopped and joined before any module clears state.
 ```python
 class InstanceLivenessTarget(Protocol):
     # All methods default to a no-op; an implementer overrides only its role.
-    def touch_instance(self, instance_id: int) -> None: ...
+    def touch_instance(self, instance_id: int) -> bool | None: ...
     def reap_stale_instances(
         self, reap_timeout_s: float, registration_grace_s: float
     ) -> list[int]: ...
+    def list_worker_sets(self) -> list[str]: ...
     def tracked_instance_count(self) -> int: ...
     def drop_instance_state(self, instance_id: int) -> None: ...
 ```
@@ -126,9 +130,9 @@ class InstanceLivenessTarget(Protocol):
 One protocol covers both reaper-driven roles. The transfer modules override the
 liveness methods (`touch`/`reap`/`count`); `BlendModule` overrides only
 `drop_instance_state` to drop its mirrored CB state. `ManagementModule` receives
-all targets in a single injected list. (Earlier a separate one-method
-`InstanceReapListener` held `drop_instance_state`; it was folded in since only
-`BlendModule` ever implemented it.)
+all targets in a single injected list. `ListWorkerSets` reads the current
+primary KV registries without refreshing liveness. Explicit set unregister
+uses the same `drop_instance_state` fan-out as the reaper.
 
 Config: `worker_reap_timeout_seconds` (default `120.0`; `0` disables, otherwise
 `>= 30.0`) and `worker_registration_grace_seconds` (default `3600.0`; `>=` the
@@ -139,18 +143,50 @@ the worker adapter warns at startup when `3 x interval` exceeds the 30 s floor.
 
 ## 6. Adapter Side
 
-### 6.1 Lazy start
+### 6.1 Start policy
 
-The heartbeat keeps its lazy start on first store/retrieve — no pings during
-warmup; the registration grace covers that window. It starts healthy (the event
-is set at construction), so the first store/retrieve is not gated. A live worker
-then pings every interval, refreshing its server-side `last_seen`, so it is never
-reaped while alive — no re-registration is needed at start. The recover callback
-re-registers only on a genuine recovery edge (Section 6.2). A retrieve dropped
-while the server is unhealthy is still reported via `get_finished` so async loads
-cannot hang.
+The shared heartbeat does not choose its start time. vLLM with the readiness hook
+defers GPU KV registration until its startup-ready callback and starts the
+heartbeat after successful registration, before accepting requests. Older vLLM
+warns, registers immediately, and retains lazy heartbeat startup on the first
+cache operation.
+SGLang and ATOM start after successful KV-cache registration. SGLang constructs
+its connector after model warmup and final KV sizing, so no first cache operation
+is required to keep an idle worker live. The registration grace still covers
+clients that start heartbeats lazily and interrupted registration/ACK exchanges.
+Each adapter starts
+its heartbeat healthy, so initial work is not gated.
+A live worker then pings every interval, refreshing its server-side `last_seen`,
+so it is never reaped while alive. The recover callback re-registers after an
+outage or, for vLLM, a missing registration (Section 6.2). vLLM and SGLang report
+or return failed placeholders for cache work dropped while unhealthy, so their schedulers can
+recompute instead of hanging.
 
 ### 6.2 Recovery after a reap
+
+vLLM workers use `ping_registered(instance_id, registration_type)` after
+registration. It refreshes the same liveness targets as PING, but reports
+whether the selected primary KV registration exists. Transfer-module factories
+contribute registration RPC names and owners through `ModuleBuildContext`.
+The check and refresh share the owner's registry lock. Ordinary PING and
+other adapters keep their existing behavior.
+
+| Probe result | Worker behavior |
+|---|---|
+| `True` | Registration exists. Recover first if the worker was unhealthy. |
+| `False` | Server answered but registration is missing. Clear health, then recover. |
+| No response / RPC failure | Keep health cleared and retry on a later heartbeat. |
+
+Recovery reuses the existing chunk-size check and ACK-before-publish context
+replacement. Failure leaves the worker unhealthy and retries on the next
+reachable probe. During sleep, the worker uses ordinary PING and recovery
+respects `unregister_kv_caches()` until `restore_kv_caches()` re-backs the KV.
+The primary probe does not detect independent loss of optional QStore state.
+After a registration probe RPC failure, the worker checks `get_experimental`.
+If the server responds without advertising `ping_registered`, the worker uses
+ordinary PING for that heartbeat. This lets an upgraded worker use a server
+that still supports the ordinary PING payload. Ordinary PING refreshes
+liveness without checking for a missing registration.
 
 ```
 T0        outage begins; pings time out -> health_event cleared, traffic stops
@@ -164,9 +200,15 @@ T1        recover callback re-registers (id absent -> fresh context) before
 A shorter outage hits the NOOP register path, which refreshes `last_seen` and
 builds nothing — the server never asks a worker to re-register.
 
+A paused worker can also miss its reap window without observing a failed PING.
+After it resumes, ordinary PING still succeeds, and the worker may send cache
+requests before its next heartbeat. Once the registration-aware probe returns
+`False`, the heartbeat clears health and gates new cache work until
+re-registration succeeds.
+
 ### 6.3 Shutdown
 
-`shutdown()` stops the heartbeat before sending UNREGISTER, so no stray ping
+Adapter shutdown stops the heartbeat before sending UNREGISTER, so no stray ping
 lands on a closing client. The heartbeat cycle skips the recover callback and
 `health_event.set()` once stopped, and the callback skips re-registration when a
 stop is already requested — a straggling cycle cannot re-create a ghost context.
@@ -176,6 +218,7 @@ stop is already requested — a straggling cycle cannot re-create a ghost contex
 | Scenario | Behavior |
 |---|---|
 | Worker crash (SIGKILL, no UNREGISTER) after serving | Pings stop; reaped within ~`timeout + timeout/4`. Context, IPC handles, layout-desc refcount, and non-GPU strategy released via the same cleanup as a clean unregister; blend rope state dropped via the reap listener. The bug being fixed. |
+| External caller confirms a whole worker set has exited | Set unregister releases matching primary KV registrations and mirrored state. QStore rings keep their own unregister and reap lifecycle. |
 | Worker crash during warmup (registered, never pinged) | Reaped on the registration grace. Bounded leak instead of a permanent one. |
 | Worker alive but never pinged, idle past the grace | Reaped while alive only if it never pinged (heartbeat never started). Once the heartbeat is running, pings refresh `last_seen` every interval, so a live worker is never reaped regardless of traffic. |
 | Heartbeat thread starved, worker transferring | Store/retrieve/prepare/commit refresh `last_seen`; never reaped. |
