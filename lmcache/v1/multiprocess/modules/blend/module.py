@@ -71,6 +71,7 @@ class BlendModule(
     RetrieveMixin,
     StoreMixin,
     InstanceLivenessTarget,
+    EngineModule,
 ):
     """Paged-aware blend. Wraps LMCacheDrivenTransfer STORE to register
     fingerprints; serves CB rope/lookup/retrieve RPCs; reads cross-module

@@ -6,7 +6,7 @@ must not import the server-side ``distributed`` package.
 """
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 # First Party
@@ -67,3 +67,42 @@ class ObjectKeyIdentity:
             raise ValueError("cache_salt exceeds max length 128")
         validate_identity_tags(self.tags)
         object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+
+    @classmethod
+    def for_chunks(
+        cls,
+        chunks: Iterable[tuple[bytes, int]],
+        model_name: str,
+        object_group_id: int = 0,
+        cache_salt: str = "",
+        tags: Mapping[str, str] | None = None,
+    ) -> list["ObjectKeyIdentity"]:
+        """Build one identity per ``(chunk_hash, kv_rank)`` in ``chunks``.
+
+        The identities share every other field, so those fields are checked
+        once, when the first identity is constructed.
+        """
+        identities: list[ObjectKeyIdentity] = []
+        for chunk_hash, kv_rank in chunks:
+            if chunk_hash is None or kv_rank is None:
+                raise TypeError("chunk_hash and kv_rank are required")
+            if identities:
+                identities.append(identities[0]._with_chunk(chunk_hash, kv_rank))
+            else:
+                identities.append(
+                    cls(
+                        chunk_hash,
+                        kv_rank,
+                        model_name,
+                        object_group_id,
+                        cache_salt,
+                        {} if tags is None else tags,
+                    )
+                )
+        return identities
+
+    def _with_chunk(self, chunk_hash: bytes, kv_rank: int) -> "ObjectKeyIdentity":
+        """Copy this identity with another chunk hash and kv rank, unchecked."""
+        identity = object.__new__(type(self))
+        vars(identity).update(vars(self), chunk_hash=chunk_hash, kv_rank=kv_rank)
+        return identity

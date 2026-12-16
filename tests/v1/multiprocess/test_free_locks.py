@@ -142,13 +142,14 @@ def _make_free_locks_ctx(
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
     ctx.layout_desc_registry.get_chunk_size.return_value = 256
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+    session = ctx.session_manager.get.return_value
+    ctx.session_manager.get_or_create.return_value = session
+    session.hasher = token_hasher
+    session.lookup_layout.token_hasher = token_hasher
+    session.lookup_layout.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        shard_replication_desc
-    )
-    session = ctx.session_manager.get_or_create.return_value
+    session.lookup_layout.shard_replication_desc = shard_replication_desc
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
@@ -334,7 +335,7 @@ def test_server_free_lookup_locks_without_result_releases_nothing():
 def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
-    session = ctx.session_manager.get_or_create.return_value
+    session = ctx.session_manager.get.return_value
     session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
         setattr(session, "prefetch_hit_chunks", hit),
         setattr(session, "prefetch_locked_gids", gids),
