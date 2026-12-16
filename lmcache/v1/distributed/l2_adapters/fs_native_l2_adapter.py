@@ -112,6 +112,13 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
       the adapter spec also carries an ``eviction`` block, e.g.
       ``{"eviction": {"eviction_policy": "LRU"}}``. Without one,
       files accumulate past the declared capacity.
+    - per_op_workers: optional per-lane worker counts, e.g.
+      ``{"delete": 2}``. Valid lane keys: lookup / retrieve / store /
+      delete; unlisted lanes share the num_workers pool. The lookup /
+      retrieve lanes only run on the legacy path (num_read_workers=0):
+      with a read pool the connector dispatches lookups and reads
+      directly to the pool, so configuring them is rejected rather
+      than spawning idle threads.
     """
 
     def __init__(
@@ -130,7 +137,10 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
 
         Raises:
             ValueError: If ``num_read_workers`` or
-                ``read_max_bytes_in_flight`` is not a non-negative integer.
+                ``read_max_bytes_in_flight`` is not a non-negative
+                integer, or if ``per_op_workers`` configures the
+                ``lookup`` / ``retrieve`` lanes while ``num_read_workers``
+                is positive (those lanes only run on the legacy path).
         """
         self.base_path = base_path
         self.num_workers = num_workers
@@ -153,6 +163,19 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
                 "num_read_workers=0 selects the legacy read path.",
                 read_max_bytes_in_flight,
             )
+        if self.per_op_workers and self.num_read_workers > 0:
+            inactive_lanes = sorted(
+                {"lookup", "retrieve"}.intersection(self.per_op_workers)
+            )
+            if inactive_lanes:
+                raise ValueError(
+                    "fs_native: per_op_workers lanes "
+                    f"{inactive_lanes} would only spawn idle threads "
+                    f"while the read pool serves lookups and reads "
+                    f"(num_read_workers={self.num_read_workers}). "
+                    "Set num_read_workers=0 (legacy path) to use "
+                    "per-op lookup/retrieve lanes, or drop those keys."
+                )
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSNativeL2AdapterConfig":
@@ -231,10 +254,13 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             "bound disk usage by itself; add an 'eviction' block "
             "to enforce it\n"
             "- per_op_workers (dict[str, int]): optional per-lane "
-            "worker counts, e.g. {\"delete\": 2}. Valid lane keys: "
+            'worker counts, e.g. {"delete": 2}. Valid lane keys: '
             "lookup / retrieve / store / delete. Unlisted lanes share "
-            "the num_workers pool; configuring the \"delete\" lane "
-            "isolates eviction storms from the request serving path."
+            'the num_workers pool; configuring the "delete" lane '
+            "isolates eviction storms from the request serving path. "
+            "lookup / retrieve lanes require num_read_workers=0 "
+            "(legacy path): with a read pool they are rejected "
+            "instead of spawning idle threads."
         )
 
 
