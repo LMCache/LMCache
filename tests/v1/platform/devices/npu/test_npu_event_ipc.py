@@ -325,6 +325,7 @@ def test_settle_failure_does_not_block_export() -> None:
 
     class _BrokenSettleEvent(_FakeEvent):
         def synchronize(self) -> None:
+            self.calls.append(("synchronize",))
             raise RuntimeError("device gone")
 
     class _BrokenSettleModule(_FakeNpuModule):
