@@ -77,6 +77,11 @@ needs:
 
 The SDK and the vLLM connector both use the gRPC listener.
 
+To connect to an authenticated server, set either ``LMCACHE_API_KEY`` or
+``LMCACHE_API_KEY_FILE`` in the SDK process. During ``connect()``, the SDK reads
+the key once and uses it for the HTTP requests to ``/config`` and ``/status``.
+Only after both requests succeed does it open the gRPC client with the same key.
+
 .. code-block:: bash
 
     lmcache server \

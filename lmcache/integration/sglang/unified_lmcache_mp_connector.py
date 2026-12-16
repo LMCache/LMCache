@@ -355,6 +355,10 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
+        leader_id = self._sync_leader_int(
+            self.instance_id if self.is_lookup_leader else 0
+        )
+        self._engine_id = f"sglang-{leader_id}"
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
@@ -661,6 +665,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                engine_id=self._engine_id,
             )
         except Exception:
             try:
@@ -868,7 +873,7 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size
+                    key, self.kv_world_size, self._engine_id
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
