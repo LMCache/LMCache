@@ -21,7 +21,10 @@ message QueryPrefetchStatusRequest {
 }
 
 message QueryPrefetchStatusResponse {
-  optional int64 chunk_count = 1;
+  // Unset while the prefetch is still running.
+  optional int64 hit_tokens = 1;
+  // How far the stored full-attention data reaches; see PrefetchStatus.
+  int64 attention_tokens = 2;
 }
 
 message WaitPrefetchStatusRequest {

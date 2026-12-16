@@ -464,6 +464,25 @@ class RequestSnapshot:
     requests: tuple[RequestSnapshotEntry, ...]
 
 
+@dataclass(frozen=True)
+class PrefetchStatus:
+    """Reply of QUERY_PREFETCH_STATUS.
+
+    Attributes:
+        hit_tokens: Leading tokens the server can serve. None while the
+            prefetch is still running.
+        attention_tokens: Leading tokens whose full-attention data the server
+            holds. It is past hit_tokens only when the hit stopped because a
+            sliding-window or recurrent-state object is missing, so an engine
+            that saves its state there makes that prefix reusable. Otherwise
+            it equals hit_tokens. 0 while the prefetch is running, and from a
+            server that predates the field.
+    """
+
+    hit_tokens: int | None
+    attention_tokens: int = 0
+
+
 @dataclass
 class CBMatchResult:
     """Result of a sub-sequence match from BlendTokenRangeMatcher.

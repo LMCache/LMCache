@@ -37,7 +37,7 @@ from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     LMCacheDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.custom_types import EngineType, PrefetchStatus
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
@@ -177,7 +177,9 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
     try:
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
-        client.query_prefetch_status.return_value = _ResultFuture(True, 16)
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(16)
+        )
         with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
             connector,
             transfer,
@@ -242,7 +244,7 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
     client = Mock()
     client.lookup.return_value.query.return_value = True
     client.query_prefetch_status.return_value.query.return_value = True
-    client.query_prefetch_status.return_value.result.return_value = 24
+    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(24)
     tokens = list(range(18))
     extended = list(range(26))
     packed = pack_token_ids(tokens)
@@ -1185,8 +1187,8 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._req_client = Mock()
         self.connector._sync_leader_int = lambda value: value
         self.connector._store_submitted_tokens = {}
-        pending_query = _ResultFuture(False, None)
-        completed_query = _ResultFuture(True, 12)
+        pending_query = _ResultFuture(False, PrefetchStatus(None))
+        completed_query = _ResultFuture(True, PrefetchStatus(12))
         self.connector._req_client.query_prefetch_status.side_effect = [
             pending_query,
             completed_query,
@@ -1205,7 +1207,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertIsNone(self.connector.poll_lookup(operation))
         self.assertEqual(self.connector._req_client.query_prefetch_status.call_count, 1)
 
-        # A None response means prefetch is still running. The following
+        # No hit count means prefetch is still running. The following
         # scheduler pass issues a fresh query, which returns the final hit.
         pending_query.ready = True
         self.assertIsNone(self.connector.poll_lookup(operation))
@@ -2077,7 +2079,9 @@ class TestSGLangModelRevision(unittest.TestCase):
         tokens = list(range(16))
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
-        client.query_prefetch_status.return_value = _ResultFuture(True, len(tokens))
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(len(tokens))
+        )
         client.free_lookup_locks.return_value = _ResultFuture(True, None)
 
         with _store_connector(revision=revision, client=client) as (connector, _, _):

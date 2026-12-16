@@ -240,12 +240,13 @@ class AtomMPSchedulerAdapter:
             return self._lookup_results[request_id]
         if request_id not in self._pending_lookups:
             return 0
-        result = self._client.query_prefetch_status(request_id).result(
-            timeout=self._mq_timeout
+        matched_tokens = (
+            self._client.query_prefetch_status(request_id)
+            .result(timeout=self._mq_timeout)
+            .hit_tokens
         )
-        if result is None:
+        if matched_tokens is None:
             return None
-        matched_tokens = int(result)
         self._lookup_results[request_id] = matched_tokens
         return matched_tokens
 

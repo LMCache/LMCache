@@ -2,14 +2,16 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 import threading
 import time
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -235,6 +237,30 @@ def resolve_prefetched_obj_keys(
             )[0]
         )
     return obj_keys
+
+
+def _stateless_prefix_chunks(rows: Sequence[Bitmap], windows: Sequence[int]) -> int:
+    """Count the leading chunks that only lack a windowed object to be servable.
+
+    Args:
+        rows: Bitmaps of the stored keys, one per key row.
+        windows: Sliding window of each row, parallel to rows; <= 0 means full
+            attention.
+
+    Returns:
+        The leading chunks every full-attention row holds, if that is more than
+        the chunks all rows together can serve; otherwise 0.
+    """
+    attention_rows = [
+        row for row, window in zip(rows, windows, strict=True) if window <= 0
+    ]
+    if not attention_rows or len(attention_rows) == len(rows):
+        return 0
+    attention_chunks, _ = fold_unfold_grouped(
+        attention_rows, [-1] * len(attention_rows)
+    )
+    servable_chunks, _ = fold_unfold_grouped(rows, windows)
+    return attention_chunks if attention_chunks > servable_chunks else 0
 
 
 @dataclass
@@ -613,22 +639,20 @@ class LookupModule(DiscoverableModule, EngineModule):
     def query_prefetch_status(
         self,
         request_id: str,
-    ) -> int | None:
+    ) -> PrefetchStatus:
         """Poll the status of a prefetch job by request_id.
 
-        Returns the hit token count when the prefetch is complete, or None
-        if it is still in progress.  The job entry is automatically
-        removed once a non-None result is returned (exactly-once
-        semantics).
+        The job entry is automatically removed once a finished status is
+        returned (exactly-once semantics).
 
         Args:
             request_id: The external request ID passed in the lookup key.
 
         Returns:
-            Hit tokens (int) when done, None if still in progress, 0 if the
-            request_id is unknown (already completed and consumed, or
-            invalid). The hit is a multiple of the chunk size unless it ends
-            with an unfull chunk.
+            The prefetch status. hit_tokens is None if the prefetch is
+            still in progress and 0 if the request_id is unknown (already
+            completed and consumed, or invalid). The hit is a multiple of the
+            chunk size unless it ends with an unfull chunk.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.get(request_id)
@@ -637,7 +661,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 "Prefetch job for request %s not found (already completed or invalid)",
                 request_id,
             )
-            return 0
+            return PrefetchStatus(hit_tokens=0)
 
         return self._consume_prefetch_result(job)
 
@@ -673,7 +697,7 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
             return None
-        return self.query_prefetch_status(request_id)
+        return self.query_prefetch_status(request_id).hit_tokens
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
@@ -963,7 +987,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
         )
 
-    def _consume_prefetch_result(self, job: _PrefetchJob) -> int | None:
+    def _consume_prefetch_result(self, job: _PrefetchJob) -> PrefetchStatus:
         """Hand a finished prefetch result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
@@ -974,14 +998,15 @@ class LookupModule(DiscoverableModule, EngineModule):
         about what a lookup locked.
 
         Returns:
-            The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens.
-            None while the prefetch is still running (the job is kept so a
-            later call can resolve it).
+            The prefetch status. hit_tokens is the boundary of the unfull
+            chunk read-locked after the hit prefix, else the hit prefix's
+            tokens; None while the prefetch is still running (the job is kept
+            so a later call can resolve it).
         """
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
-            return None
+            return PrefetchStatus(hit_tokens=None)
+        stateless_chunks = 0
         if job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
@@ -989,6 +1014,12 @@ class LookupModule(DiscoverableModule, EngineModule):
             l1_found_count, _l1_retain = fold_unfold_grouped(
                 result.l1_hit_cells, job.row_windows
             )
+            # hit_cells holds the hit prefix only, so it cannot show
+            # attention data past the hit.
+            if result.found_cells is not None:
+                stateless_chunks = _stateless_prefix_chunks(
+                    result.found_cells, job.row_windows
+                )
         else:
             # Nothing was submitted (early exit), so nothing can be hit.
             found_count = 0
@@ -1070,7 +1101,15 @@ class LookupModule(DiscoverableModule, EngineModule):
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(job.request_id, None)
 
-        return unfull_chunk_boundary or found_count * chunk_size
+        hit_boundary = unfull_chunk_boundary or found_count * chunk_size
+        attention_tokens = hit_boundary
+        if stateless_chunks:
+            attention_tokens = max(
+                hit_boundary, (job.start_chunk + stateless_chunks) * chunk_size
+            )
+        return PrefetchStatus(
+            hit_tokens=hit_boundary, attention_tokens=attention_tokens
+        )
 
     def _lock_unfull_chunk(
         self,

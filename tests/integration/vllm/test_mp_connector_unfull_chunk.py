@@ -966,6 +966,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = CHUNK
     scheduler_adapter.check_lookup_result.return_value = lookup_hit
+    scheduler_adapter.get_lookup_attention_tokens.return_value = lookup_hit
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector._request_snapshot_enabled = False
     connector.request_trackers = {}
@@ -975,6 +976,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector._reserve_last_token_for_lookup = True
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16
+    connector._boundary_state_groups = []
     connector._unfull_chunk_grid = GRID
     connector._connector_stats = MagicMock()
     connector.lazy_offload = False

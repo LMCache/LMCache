@@ -565,8 +565,10 @@ class LMCacheSDKContext:
             return self._finished_lookups[request_id]
 
         try:
-            result = self._req_client.query_prefetch_status(request_id).result(
-                timeout=self._mq_timeout
+            token_count = (
+                self._req_client.query_prefetch_status(request_id)
+                .result(timeout=self._mq_timeout)
+                .hit_tokens
             )
         except TimeoutError:
             logger.warning(
@@ -575,10 +577,9 @@ class LMCacheSDKContext:
             )
             return 0
 
-        if result is None:
+        if token_count is None:
             return None
 
-        token_count = int(result)
         self._finished_lookups[request_id] = token_count
         return token_count
 
