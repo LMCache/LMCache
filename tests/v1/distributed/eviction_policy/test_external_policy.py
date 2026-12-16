@@ -26,7 +26,11 @@ from lmcache.v1.distributed.eviction_policy.factory import (
 )
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 from lmcache.v1.mp_observability.config import ObservabilityConfig
-from lmcache.v1.mp_observability.event_bus import get_event_bus
+from lmcache.v1.mp_observability.event_bus import (
+    EventBusConfig,
+    get_event_bus,
+    init_event_bus,
+)
 from lmcache.v1.mp_observability.gc_monitor import GCMonitorConfig, shutdown_gc_monitor
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
@@ -149,6 +153,7 @@ def test_failed_start_releases_observers(plugin: str, host_memory: None) -> None
         assert gc.callbacks == before
     finally:
         get_event_bus().stop()
+        init_event_bus(EventBusConfig(enabled=False))
         shutdown_gc_monitor()
 
 

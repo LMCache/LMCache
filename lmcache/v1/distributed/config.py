@@ -1231,8 +1231,7 @@ def add_storage_manager_args(
         help="L1 eviction policy: LRU, ARC, IsolatedLRU, noop or a trusted "
         "package.module:Class with a no-argument constructor. "
         "'ARC' balances recent and frequently reused keys adaptively. "
-        "'IsolatedLRU' maintains one LRU list per cache_salt and requires "
-        "quotas keyed by cache_salt to be configured via the HTTP API.",
+        "L1 does not supply the cache_salt required by IsolatedLRU.",
     )
     eviction_group.add_argument(
         "--eviction-trigger-watermark",

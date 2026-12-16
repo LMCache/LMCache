@@ -62,7 +62,7 @@ Commonly used flags include:
    * - ``--l1-size-gb GB``
      - L1 (CPU/DRAM) cache capacity in GB.
    * - ``--eviction-policy POLICY``
-     - L1 eviction policy (``LRU``, ``ARC``, ``IsolatedLRU``, ``noop``, or a trusted
+     - L1 eviction policy (``LRU``, ``ARC``, ``noop``, or a trusted
        ``package.module:Class``). See :ref:`mp-l1-eviction-policy`.
    * - ``--eviction-trigger-watermark RATIO``
      - L1 fill ratio at which eviction begins.
