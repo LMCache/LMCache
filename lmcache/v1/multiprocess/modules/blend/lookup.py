@@ -313,13 +313,9 @@ class LookupMixin:
                     )
             else:
                 stale_hashes.append(r.hash)
-        session = self._ctx.session_manager.get_or_create(key.request_id)
-        # A long prefetch can outlive its session. Keep the original layout.
-        if session.lookup_layout is None:
-            session.begin_lookup(key, registration)
         if partial_release_keys:
-            assert session.lookup_layout is not None
-            shards = session.lookup_layout.shard_replication_desc
+            assert registration is not None
+            shards = registration.shard_replication_desc
             finish_lookup_read(self._ctx, key, partial_release_keys, l1_owners, shards)
         # Dropped chunks silently shrink coverage — log for diagnosis.
         if stale_hashes or partial_seen:
@@ -367,6 +363,10 @@ class LookupMixin:
                 for r in found_cb_match_result
                 if r.hash in per_hash_obj_keys
             }
+            session = self._ctx.session_manager.get_or_create(key.request_id)
+            # A long prefetch can outlive its session. Keep the original layout.
+            if session.lookup_layout is None:
+                session.begin_lookup(key, registration)
             session.extras[self.UNRETRIEVED_KEYS_EXTRA] = {
                 "key": key,
                 "per_hash": cache_entry,

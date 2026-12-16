@@ -985,8 +985,7 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
 
     eng = _classify_engine()
     # Eight ranks share each object, so the lookup took eight locks per key.
-    session = eng._ctx.session_manager.get_or_create.return_value
-    session.lookup_layout.shard_replication_desc = ShardReplicationDesc((8,))
+    registration = MagicMock(shard_replication_desc=ShardReplicationDesc((8,)))
     key = _classify_key()
     matches = [_classify_match(0, b"whole"), _classify_match(1, b"partial")]
     per_hash_obj_keys = {
@@ -1006,6 +1005,7 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
         per_hash_obj_keys,
         hash_to_col,
         l1_owners=l1_owners,
+        registration=registration,
     )
 
     assert [r.hash for r in found] == [b"whole"]
@@ -1074,6 +1074,7 @@ def test_sparse_classify_unstaged_but_found_chunk_takes_no_strike():
     )
 
     assert found == []
+    eng._ctx.session_manager.get_or_create.assert_not_called()
     # "unstaged" exists -> skipped without a strike or a release.
     eng._ctx.storage_manager.finish_read_prefetched.assert_not_called()
     # "gone" is absent from every tier -> the stale path, unchanged.
