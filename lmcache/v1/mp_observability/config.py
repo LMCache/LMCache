@@ -199,8 +199,11 @@ def add_observability_args(
         type=int,
         default=9090,
         help=(
-            "Port for the Prometheus /metrics endpoint. "
-            "Only used when --otlp-endpoint is not set. Default is 9090."
+            "Port for the standalone Prometheus /metrics server. "
+            "Only used when --otlp-endpoint is not set, and only by "
+            "entrypoints without an HTTP frontend. Ignored by "
+            "'lmcache server', which serves /metrics on --http-port. "
+            "Default is 9090."
         ),
     )
     group.add_argument(
