@@ -94,6 +94,23 @@ def test_native_keys_accept_mapping_items_as_lists() -> None:
     assert batch[0].tags == {"region": "west"}
 
 
+def test_native_keys_snapshot_reused_mapping_pairs() -> None:
+    class ReusedPairTags(UserDict[str, str]):
+        def items(self) -> Any:
+            pair = ["", ""]
+            for name, value in self.data.items():
+                pair[:] = [name, value]
+                yield pair
+
+    expected = {"region": "west", "tenant": "a"}
+    tags = ReusedPairTags(expected)
+    identity = native.ObjectKeyIdentity(b"chunk", 0, "model", tags=tags)
+    batch = native.ObjectKeyBatch([b"chunk"], [0], "model", tags=tags)
+
+    assert identity.tags == expected
+    assert batch[0].tags == expected
+
+
 def test_batch_indexing_and_slices_keep_sequence_order() -> None:
     batch = native.ObjectKeyBatch([b"", b"a", b"bc"], [3, 2], "model")
     expected = [(b"", 3), (b"", 2), (b"a", 3), (b"a", 2), (b"bc", 3), (b"bc", 2)]

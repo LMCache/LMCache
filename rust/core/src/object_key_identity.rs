@@ -280,9 +280,9 @@ impl ObjectKeyContext {
                     insert_tag(name, value)?;
                 }
             } else {
-                for item in tags.items()? {
+                for item in tags.call_method0("items")?.try_iter()? {
                     let (name, value) =
-                        unpack_pair(&item, "tag items must contain exactly two elements")?;
+                        unpack_pair(&item?, "tag items must contain exactly two elements")?;
                     insert_tag(name, value)?;
                 }
             }
