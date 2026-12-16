@@ -1227,6 +1227,11 @@ Supply exactly one of ``keys`` / ``token_ids``.
    * - ``instance_id``
      - string
      - Target MP server; must be registered.
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout matching the model and world
+       size. Without an ID, the server prefers the legacy registration, then
+       a single match or equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each key, in the wire form ``GET /directory/keys`` returns,

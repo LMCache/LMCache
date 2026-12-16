@@ -124,6 +124,7 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
             [encoded.to_object_key() for encoded in body.keys],
             body.source_tier,
             body.target_tier,
+            engine_id=body.engine_id,
         )
     return service.submit(
         body.model_name,
@@ -133,6 +134,7 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
         body.source_tier,
         body.target_tier,
         tags=body.tags,
+        engine_id=body.engine_id,
     )
 
 

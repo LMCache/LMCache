@@ -58,13 +58,12 @@ def _prefetch_body(
     }
 
 
-def _mock_mp_server(expected_tags: dict[str, str] | None = None) -> httpx.AsyncClient:
+def _mock_mp_server(expected_body: dict[str, object]) -> httpx.AsyncClient:
     """An outbound client that emulates the target MP server's prefetch API."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/cache/prefetches":
-            if expected_tags is not None:
-                assert json.loads(request.content)["tags"] == expected_tags
+            assert json.loads(request.content) == expected_body
             return httpx.Response(
                 202, json={"request_id": "abc", "chunks": 2, "status": "submitted"}
             )
@@ -86,7 +85,8 @@ def test_prefetch_unknown_instance_returns_404():
         assert prefetch.stats().requests_submitted["unknown_server"] == 1
 
 
-def test_prefetch_submit_then_status_proxy():
+@pytest.mark.parametrize("selector", [{}, {"engine_id": "replica-b"}])
+def test_prefetch_submit_then_status_proxy(selector: dict[str, str]) -> None:
     """A registered target: submit relays the server's request_id, and the
     status GET proxies the server's completion body."""
     with _client() as client:
@@ -95,10 +95,11 @@ def test_prefetch_submit_then_status_proxy():
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         # Replace the lifespan's real outbound client with a mock MP server.
-        tags = {"adapter": "A"}
-        client.app.state.outbound_client = _mock_mp_server(tags)
+        body = _prefetch_body("mp-1", tags={"adapter": "A"}) | selector
+        expected = {k: v for k, v in body.items() if k != "instance_id"}
+        client.app.state.outbound_client = _mock_mp_server(expected)
 
-        resp = client.post("/cache/prefetches", json=_prefetch_body("mp-1", tags=tags))
+        resp = client.post("/cache/prefetches", json=body)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
             "instance_id": "mp-1",
@@ -116,10 +117,10 @@ def test_prefetch_submit_then_status_proxy():
         }
 
 
-def test_prefetch_by_keys_forwards_only_the_keys():
-    """The keys form reaches the server as keys alone: forwarding the empty
-    token fields too would let a server without the keys form read the
-    request as a sub-chunk sequence and answer noop."""
+@pytest.mark.parametrize("selector", [{}, {"engine_id": "replica-b"}])
+def test_prefetch_by_keys_omits_token_fields(selector: dict[str, str]) -> None:
+    """Empty token fields would let a server without the keys form read
+    the request as a sub-chunk sequence and answer noop."""
     forwarded: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -139,7 +140,7 @@ def test_prefetch_by_keys_forwards_only_the_keys():
         key = _wire_key(_resolve(client.app.state.ctx)[1])
 
         resp = client.post(
-            "/cache/prefetches", json={"instance_id": "mp-1", "keys": [key]}
+            "/cache/prefetches", json={"instance_id": "mp-1", "keys": [key], **selector}
         )
 
         assert resp.status_code == 200, resp.text
@@ -149,7 +150,7 @@ def test_prefetch_by_keys_forwards_only_the_keys():
             "chunks": 1,
             "status": "submitted",
         }
-        assert forwarded == [{"keys": [key]}]
+        assert forwarded == [{"keys": [key], **selector}]
 
 
 @pytest.mark.parametrize(

@@ -142,9 +142,11 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     rejects a keys request rather than reading empty token fields as a
     sub-chunk sequence and answering noop.
     """
+    selector = {"engine_id": body.engine_id} if body.engine_id is not None else {}
     if body.keys:
-        return {"keys": [asdict(key) for key in body.keys]}
+        return {"keys": [asdict(key) for key in body.keys], **selector}
     forwarded: dict[str, Any] = {
+        **selector,
         "model_name": body.model_name,
         "world_size": body.world_size,
         "token_ids": body.token_ids,
