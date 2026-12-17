@@ -825,3 +825,12 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+
+def test_close_before_event_loop_starts(
+    delayed_loop_start: threading.Event,
+) -> None:
+    """Closing a new adapter must also stop the loop before its first poll."""
+    adapter = BigtableL2Adapter(create_test_config())
+    adapter.close()
+    assert delayed_loop_start.is_set()

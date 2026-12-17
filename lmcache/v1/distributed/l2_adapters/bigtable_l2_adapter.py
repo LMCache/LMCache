@@ -608,7 +608,8 @@ class BigtableL2Adapter(L2AdapterInterface):
             if self._client is not None:
                 await self._client.close()
 
-        if self._loop.is_running():
+        # The thread can be alive before its first event-loop poll.
+        if self._loop_thread.is_alive():
             try:
                 asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
                     timeout=5
