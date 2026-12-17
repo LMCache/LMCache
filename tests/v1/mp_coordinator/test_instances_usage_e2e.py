@@ -272,6 +272,27 @@ def test_shared_pool_counted_once_across_mounts_over_real_http(coordinator) -> N
         assert entry["modules"] == []
 
 
+def test_private_and_shared_devdax_capacity_over_real_http(coordinator) -> None:
+    private = {"tier": "l1", "backend": "devdax", "capacity_bytes": 8 * GIB}
+    pool = {**private, "capacity_bytes": 64 * GIB, "shared": True}
+    _register(coordinator, "mp-1", [private, pool])
+    _register(coordinator, "mp-2", [pool, private])
+    _publish(coordinator, "mp-1", Tier.L1, "devdax", 2 * GIB, index=1, seq=3)
+
+    fleet = requests.get(f"{coordinator}/instances/usage", timeout=2).json()
+    (shared,) = fleet["shared_modules"]
+    assert (shared["tier"], shared["backend"], shared["capacity_bytes"]) == (
+        "l1",
+        "devdax",
+        64 * GIB,
+    )
+    local = {e["instance_id"]: _module(e, "l1", "devdax") for e in fleet["instances"]}
+    assert set(local) == {"mp-1", "mp-2"}
+    assert {m["capacity_bytes"] for m in local.values()} == {8 * GIB}
+    assert local["mp-1"]["usage_ratio"] == pytest.approx(0.25)
+    assert local["mp-2"]["used_bytes"] == 0
+
+
 def test_restart_fences_l1_but_keeps_l2_over_real_http(coordinator) -> None:
     """An incarnation bump voids the reporter's L1; its L2 bytes outlive it."""
     _register(

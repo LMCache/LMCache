@@ -11,11 +11,26 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
+    MemoryLayoutDesc,
+    ObjectKey,
+    PrefetchTaskSpec,
+)
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
+from lmcache.v1.distributed.internal_api import (
+    L1ManagerInterface,
+    L1ManagerListener,
+)
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    BufferOnlyPrefetchPolicy,
+)
+from lmcache.v1.distributed.storage_controllers.utils import L1ManagerDescriptor
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -95,7 +110,7 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
         L1Error.KEY_NOT_WRITABLE
     )
 
-    error, view = l1.reserve_read([key(1)], read_locks=2)[key(1)]
+    error, view = l1.reserve_read([key(1)], read_locks=2, layout_desc=LAYOUT)[key(1)]
     assert error is L1Error.SUCCESS and view is not None and view.tensor is not None
     assert torch.all(view.tensor == 7.0)
     assert l1.unsafe_read([key(1)])[key(1)] == (L1Error.SUCCESS, view)
@@ -106,6 +121,11 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
 
 
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
+    assert_unregister_waits_for_active_read_callback(l1)
+
+
+def assert_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
+    """Exercise the listener lifetime contract with an open L1 manager."""
     obj_key = key(1)
     l1.reserve_write([obj_key], [False], LAYOUT)
     l1.finish_write_and_reserve_read([obj_key])
@@ -242,3 +262,75 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
     assert l1.reserve_read([key(5)])[key(5)][0] is L1Error.SUCCESS
     assert l1.get_prefetch_locked_bytes() == 0
     l1.finish_read([key(5)])
+
+
+def test_prefetch_batches_preserve_positions_and_row_lock_counts(
+    l1: L1ManagerInterface,
+) -> None:
+    keys = [key(i) for i in range(6)]
+    resident = [keys[i] for i in (0, 2, 3, 4, 5)]
+    l1.reserve_write(resident, [False] * len(resident), LAYOUT)
+    assert l1.finish_write(resident) == dict.fromkeys(resident, L1Error.SUCCESS)
+    listener = RecordingListener()
+    l1.register_listener(listener)
+
+    controller = PrefetchController(
+        l1_managers=[l1],
+        l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=l1.config)],
+        l2_adapters=[],
+        adapter_descriptors=[],
+        policy=BufferOnlyPrefetchPolicy(),
+    )
+    controller.start()
+    try:
+        result = controller.query_prefetch_result(
+            controller.submit_prefetch_request(
+                PrefetchTaskSpec(
+                    [
+                        GroupedObjectKeys(keys[:3], 0, LAYOUT, num_kv_readers=2),
+                        GroupedObjectKeys(keys[3:], 0, LAYOUT, num_kv_readers=1),
+                    ],
+                    fetching_policy="full",
+                )
+            )
+        )
+        assert result is not None
+        assert [row.test(i) for row in result.l1_hit_cells for i in range(3)] == [
+            True,
+            False,
+            True,
+            True,
+            True,
+            True,
+        ]
+        assert listener.read_reserved == resident
+        assert l1.get_prefetch_locked_bytes() == len(resident) * ALIGN
+        l1.finish_read(resident)
+        assert l1.get_prefetch_locked_bytes() == 2 * ALIGN
+        l1.finish_read(resident[:2])
+        assert l1.get_prefetch_locked_bytes() == 0
+    finally:
+        controller.stop()
+
+
+def test_reserve_read_releases_locks_when_notification_fails(
+    l1: L1ManagerInterface,
+) -> None:
+    already_read, fresh = key(1), key(2)
+    keys = [already_read, fresh]
+    l1.reserve_write(keys, [False, False], LAYOUT)
+    l1.finish_write(keys)
+    l1.reserve_read([already_read])
+
+    class FailingListener(RecordingListener):
+        def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
+            raise RuntimeError("read notification failed")
+
+    l1.register_listener(FailingListener())
+    with pytest.raises(RuntimeError, match="read notification failed"):
+        l1.reserve_read(keys, read_locks=2)
+
+    assert l1.is_key_evictable(fresh)
+    assert l1.get_prefetch_locked_bytes() == 0
+    assert l1.finish_read([already_read]) == {already_read: L1Error.SUCCESS}
+    assert l1.is_key_evictable(already_read)

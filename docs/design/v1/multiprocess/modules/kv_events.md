@@ -11,7 +11,9 @@ observed so far proves completeness.
 
 All projection and announcement changes run under the module's event lock.
 `L1_WRITE_FINISHED` and `L1_WRITE_FINISHED_AND_READ_RESERVED` add committed
-owners. `L1_KEYS_EVICTED` removes only the named L1 owner. Reservations, token
+owners. `L1_KEYS_EVICTED` removes only the named L1 owner. These transitions
+describe server-local copies. The module skips events marked `shared` because
+other servers can delete an object in that region. Reservations, token
 bindings, and GPU STORE submission do not establish residency. Missing or empty
 registered geometry cannot establish readiness. The registry returns the group IDs and their shard
 replication under one lock. Each chunk is evaluated with one registration

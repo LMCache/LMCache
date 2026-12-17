@@ -199,14 +199,13 @@ new type names).
 The `shared` flag is tier-agnostic, and L1 already contains the
 shared-capable medium: `DEVDAX` (e.g. CXL-attached memory exposed as a
 `/dev/dax` device) can be mapped by several instances, while `DRAM` and
-`GDS` are inherently instance-private. Today each instance uses its
-DevDAX region privately (its own allocator, its own lifetime), so L1
-events emit `shared=False`. When pooled DevDAX lands (allocation
-governed by the pool's own controller, reporting still per instance),
-only the producer side changes: the subscriber already splits L1
-records per medium, so it stamps `shared` on the pooled
-backend's runs — the vocabulary, batching identity, and directory
-semantics need no change.
+`GDS` are inherently instance-private. A server declares its private
+Device-DAX capacity and the capacity of its orchestrator-owned region as
+separate compartments. The latter uses `shared=True`. The fleet view counts
+agreeing declarations from servers mounting the same pool once. Private placement
+events carry the reporting server's identity. Shared-region object lifetimes
+belong to the orchestrator, so MP servers omit those key placements from
+their coordinator streams.
 
 ## Wiring and configuration
 
