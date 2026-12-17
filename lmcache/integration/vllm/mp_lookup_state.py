@@ -65,6 +65,9 @@ class _Server:
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
+    full_hit_tokens: int = 0
+    """FULL coverage, at least the hit; set in RESOLVED."""
+
 
 class LookupState:
     """One request's lookup on every LMCache server, from LOOKUP to the
@@ -131,6 +134,9 @@ class LookupState:
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
+
+        # FULL coverage common to all servers; 0 until every server resolved.
+        self._full_hit_tokens = 0
 
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
@@ -293,6 +299,18 @@ class LookupState:
         with self._lock:
             return self._result
 
+    def get_full_hit_tokens(self) -> int:
+        """Return the attention prefix every server holds, in whole chunks.
+
+        It can be past get_result() where a recurrent state is missing. It is
+        advisory: nothing past get_result() is locked or loadable.
+
+        Returns:
+            The token count; 0 unless every server resolved.
+        """
+        with self._lock:
+            return self._full_hit_tokens
+
     def _handle_completed_rpcs(self) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Handle every in-flight RPC that has completed; caller holds the lock."""
         sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]] = []
@@ -344,6 +362,7 @@ class LookupState:
                 server.phase = _Phase.RESOLVED
                 server.future = None
                 server.hit_tokens = reply.restorable_hit_tokens
+                server.full_hit_tokens = reply.full_hit_tokens or server.hit_tokens
                 self._maybe_resolve_lookup_result()
                 return []
 
@@ -400,6 +419,8 @@ class LookupState:
                 )
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
+        full_tokens = min(s.full_hit_tokens for s in self._servers.values())
+        self._full_hit_tokens = full_tokens - full_tokens % self._tokens_per_chunk
         self._result = common_tokens
 
     def _get_expired_servers(self, now: float) -> list[str]:
