@@ -44,7 +44,6 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
     get_layout_desc,
 )
-from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.object_group_transfer import (
     build_dma_contexts,
@@ -1105,50 +1104,32 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
         The lookup read-locked the range's objects; a retrieve that reads them
         releases the locks once its copies are done, so a rejected one must
-        release them itself. The session's snapshot also covers a retired ring.
+        release them itself. If the ring is gone, use the model and world size.
+        Missing or ambiguous registrations leave the locks to expire by TTL.
 
         Args:
             key: The rejected retrieve's key.
             instance_id: The worker instance whose ring was requested.
             object_group_ids: The object groups it asked for.
         """
-        if key.worker_id is None or not object_group_ids:
-            return
-        session = self._ctx.session_manager.get(key.request_id)
-        if session is not None and session.lookup_layout is not None:
-            hits = session.prefetch_hit_chunks
-            if hits < 0:
-                return
-            layout = session.lookup_layout
-            keys = resolve_prefetched_obj_keys(
-                self._ctx, key, hits, tuple(object_group_ids), session.hasher, layout
-            )
-            self._finish_rejected_read(key, keys)
-            return
-
-        # Without a snapshot, only the requested ring identifies the engine.
         ring = self.get_and_touch_context_entry(instance_id)
-        kv = self._layout_entry(key, ring.engine_id) if ring else None
-        if kv is None:
+        engine_id = ring.engine_id if ring is not None else None
+        layout = self._ctx.layout_desc_registry.get_registration(
+            key.model_name, key.world_size, engine_id
+        )
+        if layout is None:
             return
-        num_object_groups = kv.cache_context.kv_layer_groups_manager.num_object_groups
+        num_object_groups = layout.attn_desc.num_object_groups
         groups = sorted(g for g in set(object_group_ids) if 0 <= g < num_object_groups)
         if not groups:
             return
         keys = [
             obj_key
             for group_keys in self._ctx.resolve_obj_keys(
-                key, groups, kv.token_hasher, kv.engine_id
+                key, groups, layout.token_hasher, engine_id
             )
             for obj_key in group_keys
         ]
-        self._finish_rejected_read(key, keys)
-
-    def _finish_rejected_read(
-        self, key: IPCCacheServerKey, keys: list[ObjectKey]
-    ) -> None:
-        if not keys:
-            return
         storage_manager = self._ctx.storage_manager
         storage_manager.finish_read_by_owner(
             storage_manager.prepare_read_completion(

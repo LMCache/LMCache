@@ -19,7 +19,7 @@ import pytest
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY, IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -33,7 +33,6 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.plugin_modules import qstore as qstore_mod
 from lmcache.v1.multiprocess.plugin_modules.qstore import QStoreModule
-from lmcache.v1.multiprocess.session import Session
 
 REGISTER_ARGS = ("model##query", 2)
 QSTORE_SPEC = ExtServerModuleSpec("lmcache.v1.multiprocess.plugin_modules.qstore")
@@ -580,7 +579,6 @@ def _sdk_module(stub_device, monkeypatch):
 
     ctx = _ctx()
     ctx.default_chunk_size = 4
-    ctx.session_manager.get.return_value = None
     keys = {0: ["a0", "a1", "a2"]}
     ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher, engine_id: [
         keys[g] for g in groups
@@ -719,6 +717,7 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     stub_device, monkeypatch, pieces
 ) -> None:
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
+    ctx.layout_desc_registry.register("m", 1, MemoryLayoutDesc([], []), 4, "blake3")
     module._q_rings[1].used_blocks = {3}
     storage = ctx.storage_manager
 
@@ -730,33 +729,26 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage.unsafe_read.assert_not_called()
 
 
-def test_sdk_retrieve_releases_snapshot_after_ring_unregister(monkeypatch):
-    """Query and KV retire independently. The lookup outlives both."""
-    _stub_registration(monkeypatch)
-    ctx = _ctx()
-    module = _module(ctx)
+def test_rejected_retrieve_falls_back_after_ring_exit(stub_device, monkeypatch) -> None:
+    """A missing ring can still use an unambiguous registered layout."""
+    module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
     registry = ctx.layout_desc_registry
-    registry.register("model", 2, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a")
-    kv = registry.require_registration("model", 2, "a")
-    _register(module, chunk_size=4, engine_id="a")
-    assert registry.require_registration(*REGISTER_ARGS, "a") is not kv
+    registry.register("m", 1, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a")
 
-    key = IPCCacheServerKey.from_token_ids(
-        "model", 2, 0, range(12), end=12, request_id="req"
-    )
-    session = Session(key.request_id, kv.token_hasher)
-    session.begin_lookup(key.no_worker_id_version(), kv)
-    session.record_prefetch_result(3, (0,))
-    ctx.session_manager.get.return_value = session
-    module.unregister_q_cache(1)
-    assert registry.get_registration(*REGISTER_ARGS, "a") is None
-    assert registry.get_by_engine_id("a") is kv
-    registry.unregister("model", 2, "a")
+    assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
+    storage = ctx.storage_manager
+    assert storage.prepare_read_completion.call_args.args[0] == ["a0", "a1", "a2"]
+    storage.finish_read_by_owner.assert_called_once()
 
-    assert module.sdk_retrieve(key, 1, [0], [], b"h") == (b"", False)
-    keys = ctx.storage_manager.prepare_read_completion.call_args.args[0]
-    assert len(keys) == 3 and all(isinstance(key, ObjectKey) for key in keys)
-    ctx.resolve_obj_keys.assert_not_called()
+    registry.register("m", 1, MemoryLayoutDesc([], []), 8, "blake3", engine_id="b")
+    storage.finish_read_by_owner.reset_mock()
+    assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
+    storage.finish_read_by_owner.assert_not_called()
+
+    module._q_contexts[1].engine_id = "a"
+    assert module.sdk_retrieve(_sdk_key(), 1, [0], [], b"h") == (b"", False)
+    assert ctx.resolve_obj_keys.call_args.args[-1] == "a"
+    storage.finish_read_by_owner.assert_called_once()
 
 
 def test_sdk_retrieve_without_the_kv_registration_is_rejected(
