@@ -745,7 +745,32 @@ class StorageManager:
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> tuple[list[ObjectKey], list[MemoryObj]]:
-        """Read already read-locked objects without acquiring new read locks."""
+        """Read already read-locked objects without acquiring new read locks.
+
+        Takes no lock and releases none: the caller must already hold read
+        locks on the keys from a prefetch.
+
+        Args:
+            keys: Object keys to read.
+            l1_owners: The prefetch result's map from key to the id of the
+                L1 manager holding it. ``None`` lets the storage manager
+                find the L1 manager of each key.
+
+        Returns:
+            ``(good_keys, good_objs)``: the readable subset of ``keys`` and
+            their objects, both in the order of ``keys``. A key that is
+            missing from L1 is left out, never raised for.
+
+        Raises:
+            ValueError: ``l1_owners`` is given and names no L1 manager of
+                this storage manager for one of ``keys``.
+
+        Note:
+            A key absent from ``good_keys`` is one the caller holds no
+            usable read lock on, and the caller must not release it. The
+            caller later releases exactly ``good_keys``, with
+            ``finish_read_prefetched``.
+        """
         read_results = self._read_objects(keys, l1_owners)
         good_keys: list[ObjectKey] = []
         good_objs: list[MemoryObj] = []
@@ -922,6 +947,9 @@ class StorageManager:
     def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus]:
         """Return runtime status for every arena of the Device-DAX L1.
 
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
+
         Returns:
             One status per mapped arena, in pool order.
 
@@ -937,6 +965,9 @@ class StorageManager:
         offset_in_bytes: int = 0,
     ) -> DevDaxArenaStatus:
         """Add a Device-DAX range to the Device-DAX L1's arena pool.
+
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
 
         A successful addition publishes the current whole capacity topology.
 
@@ -993,6 +1024,9 @@ class StorageManager:
         offset_in_bytes: int = 0,
     ) -> DevDaxArenaStatus:
         """Remove a Device-DAX arena from the Device-DAX L1's arena pool.
+
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
 
         Whenever the call changes usable capacity, it publishes the current
         whole topology. This includes a drain transition whose later device
@@ -1086,6 +1120,9 @@ class StorageManager:
     def get_l2_adapter_reconfigure_status(self) -> dict:
         """Return status for all runtime-reconfigurable L2 adapters.
 
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
+
         Returns:
             JSON-serializable status. If no reconfigurable adapter is configured,
             ``enabled`` is ``False`` and the adapter list is empty.
@@ -1115,6 +1152,9 @@ class StorageManager:
     def reconfigurable_l2_backends(self) -> set[str]:
         """Return the ``type_name`` of every L2 adapter that supports runtime
         reconfiguration.
+
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
 
         Returns:
             The set of reconfigurable adapter ``type_name`` strings (empty when
@@ -1155,6 +1195,9 @@ class StorageManager:
         payload: dict[str, object],
     ) -> dict:
         """Route a runtime reconfiguration request to one L2 adapter.
+
+        Deprecated: frozen as is; no changes are accepted. To be replaced by
+        a general reconfigure interface.
 
         Publish capacity after success or a cleanup error, since failed
         unmapping can still make a device unavailable for new allocations.

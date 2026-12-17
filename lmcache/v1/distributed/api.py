@@ -703,7 +703,8 @@ class PrefetchTaskSpec:
         priority: See :class:`PrefetchPriority`.
         held_bytes: L1 bytes the caller's lookup already holds read-locked
             from an earlier leg. They are not counted against this request,
-            since they stay locked until it has run.
+            since they stay locked until it has run. Deprecated: frozen as
+            is; no changes are accepted.
 
     Note:
         Every key group holds the same number of keys (``group_size``). The
@@ -773,7 +774,9 @@ class PrefetchHandle:
 
     sliding_windows: tuple[int, ...] = ()
     """Sliding-window size of every key group of the request, in group
-    order; ``FULL_ATTENTION_WINDOW_CHUNKS`` for a full-attention group."""
+    order; ``FULL_ATTENTION_WINDOW_CHUNKS`` for a full-attention group.
+
+    Deprecated: frozen as is; no changes are accepted."""
 
 
 @frozen_interface

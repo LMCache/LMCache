@@ -9,7 +9,10 @@ from typing import Callable, Optional, Protocol, TypedDict, runtime_checkable
 
 
 class L2ReconfigureError(RuntimeError):
-    """HTTP-mappable runtime L2 reconfiguration error."""
+    """HTTP-mappable runtime L2 reconfiguration error.
+
+    Deprecated: frozen as is; no changes are accepted.
+    """
 
     def __init__(
         self,
