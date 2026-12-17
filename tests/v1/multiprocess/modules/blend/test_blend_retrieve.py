@@ -6,20 +6,28 @@ wave slotting, and the fallback gates (non-lazy objects, compressed groups).
 Moved from test_blend_load_store_opts.py in the blend package split."""
 
 # Standard
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache import device_ops  # noqa: F401
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed import config as cfg
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ShardReplicationDesc,
+    ipc_key_to_object_keys,
 )
+from lmcache.v1.distributed.storage_manager import l1_owners_of
+from lmcache.v1.multiprocess import engine_context
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
@@ -628,6 +636,48 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
         assert cb.call_args.args[2] == ["k0", "k1"]
         assert release(MagicMock(), [a, b, c], [a, b], keys, 1, None) == 1
         assert cb.call_args.args[2] == ["k1"]
+
+
+@pytest.mark.parametrize("unregister", [False, True])
+def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
+    """Unregistering A after selection must not lose its cached prefix."""
+    memory = cfg.L1MemoryManagerConfig(16 << 20, use_lazy=False, shm_name="")
+    l1 = cfg.L1ManagerConfig(memory)
+    config = cfg.StorageManagerConfig(l1, cfg.EvictionConfig("LRU"))
+    with (
+        closing(engine_context.MPCacheServerContext(config, chunk_size=4)) as ctx,
+        closing(BlendModule(ctx, MagicMock())) as blend,
+    ):
+        registry = ctx.layout_desc_registry
+        layout = MemoryLayoutDesc([torch.Size([2, 4, 8, 16])], [torch.bfloat16])
+        other = MemoryLayoutDesc([torch.Size([2, 4, 4, 16])], [torch.bfloat16])
+        registry.register("m", 1, layout, 4, "blake3", engine_id="a")
+        registry.register("m", 1, other, 4, "blake3", engine_id="b")
+
+        key = IPCCacheServerKey.from_token_ids("m", 1, None, range(8), 0, 8, "req")
+        hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(key.token_bytes)
+        keys = ipc_key_to_object_keys(key, hashes, [0], ShardReplicationDesc())[0]
+        reserved = ctx.storage_manager.reserve_write(keys, layout)
+        assert len(reserved) == 2
+        ctx.storage_manager.finish_write(keys, l1_owners_of(reserved))
+
+        resolve = registry.get_registration
+
+        def capture(
+            model_name: str, world_size: int, engine_id: str | None = None
+        ) -> engine_context.LayoutDescEntry | None:
+            entry = resolve(model_name, world_size, engine_id)
+            if unregister and engine_id == "a":
+                registry.unregister("m", 1, "a")
+            return entry
+
+        with patch.object(registry, "get_registration", capture):
+            deadline = time.monotonic() + 5
+            while (result := blend.cb_unified_lookup(key, 1, engine_id="a")) is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        assert result.prefix_coverage_tokens == 8
+        assert (registry.get_by_engine_id("a") is None) == unregister
 
 
 # ---------------------------------------------------------------------------
