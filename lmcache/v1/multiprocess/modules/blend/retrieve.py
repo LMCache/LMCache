@@ -39,6 +39,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
+    _VIEW_SCALAR_ITEMSIZE,
     _cb_group_rope_geometry,
     _CBRopeState,
 )
@@ -266,14 +267,16 @@ class RetrieveMixin:
                     )
                 )
                 continue
-            # uint8 K planes are rope-able only with a declared fp8 flavor;
-            # the kernel then dequant-rotates-requants, scale-free (rotation
-            # commutes with the per-tensor scale).
-            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
-                _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
-                if buf0.dtype == torch.uint8
-                else None
-            )
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
+            rope_itemsize = buf0.element_size()
+            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            if buf0.dtype == torch.uint8:
+                at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
+                if at_scalar is not None:
+                    rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                else:
+                    at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
             if at_scalar is None:
                 return None
             try:
@@ -282,7 +285,7 @@ class RetrieveMixin:
                 _fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
                     group,
                     int(buf0.shape[0]),
-                    hidden_dim,
+                    hidden_dim * buf0.element_size() // rope_itemsize,
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
@@ -314,7 +317,7 @@ class RetrieveMixin:
                     rope_head_stride=per_head,
                     key_scalar_type=at_scalar,
                     cache_scalar_type=cache_at_scalar,
-                    rope_base_offset=rot_offset * buf0.element_size(),
+                    rope_base_offset=rot_offset * rope_itemsize,
                     **spec_common,
                 )
             )
