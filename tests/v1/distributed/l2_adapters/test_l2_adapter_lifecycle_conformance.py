@@ -172,6 +172,7 @@ class _CopySerde(SerdeProcessor):
         keys: list[ObjectKey],
     ) -> SerdeTaskId:
         for src, dst in zip(src_objs, dst_objs, strict=True):
+            assert src.tensor is not None and dst.tensor is not None
             n = min(src.get_size(), dst.get_size())
             dst.tensor.view(torch.uint8).reshape(-1)[:n].copy_(
                 src.tensor.view(torch.uint8).reshape(-1)[:n]
@@ -194,6 +195,7 @@ class _CopySerde(SerdeProcessor):
         keys: list[ObjectKey],
     ) -> SerdeTaskId:
         for src, dst in zip(src_objs, dst_objs, strict=True):
+            assert src.tensor is not None and dst.tensor is not None
             n = min(src.get_size(), dst.get_size())
             dst.tensor.view(torch.uint8).reshape(-1)[:n].copy_(
                 src.tensor.view(torch.uint8).reshape(-1)[:n]
@@ -312,6 +314,7 @@ def test_c1_delete_skips_read_locked_keys(adapter_bundle) -> None:
     load_bm = _load(adp, [k_locked], [dst])
     if _SUPPORTS_READ_LOCKS[kind]:
         assert load_bm.test(0)
+        assert dst.tensor is not None and obj1.tensor is not None
         assert torch.allclose(dst.tensor, obj1.tensor)
 
         # After unlocking, delete removes k_locked.
