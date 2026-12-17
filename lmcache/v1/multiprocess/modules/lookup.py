@@ -2,7 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import threading
 import time
@@ -274,6 +274,9 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    # Set once the prefetch result can be queried. ``wait_prefetch_status``
+    # waits on it.
+    finished: threading.Event = field(default_factory=threading.Event)
 
     @property
     def chunk_size(self) -> int:
@@ -573,6 +576,9 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
             )
 
+        # Only sets an event: the callback runs on the prefetch controller's
+        # thread, or on this one when the request is served from L1 alone.
+        finished = threading.Event()
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -582,6 +588,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 attn_desc,
                 shard_replication_desc,
             ),
+            on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
@@ -607,6 +614,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                finished=finished,
             )
         )
 
@@ -663,7 +671,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return 0
 
-        if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
+        if not job.finished.wait(timeout):
             return None
         return self.query_prefetch_status(request_id).restorable_hit_tokens
 
@@ -947,6 +955,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 set when every full chunk is engine-covered or the prompt has
                 no full chunk.
         """
+        finished = threading.Event()
+        finished.set()
         self._register_prefetch_job(
             _PrefetchJob(
                 handle=PrefetchHandle(
@@ -973,6 +983,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 cache_salt=key.cache_salt,
                 early_exit_reason=early_exit_reason,
                 unfull_chunk_lookup_key=key if probe_unfull_chunk else None,
+                finished=finished,
             )
         )
 

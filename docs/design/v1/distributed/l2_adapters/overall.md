@@ -367,9 +367,8 @@ detached once no in-flight request references it.
 # Called from the serving thread
 request_id = controller.submit_prefetch_request(spec)
 
-# Polled (or waited on) by the serving thread
+# Polled by the serving thread
 result = controller.query_prefetch_result(request_id)  # PrefetchResult | None
-controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 ```
 
 - `submit_prefetch_request` enqueues the request and signals the background
@@ -378,6 +377,9 @@ controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 - `query_prefetch_result` returns `None` while in progress, then the result
   exactly once (pop semantics): one hit bitmap per key group, split into the
   cells L1 already held and the cells loaded from L2.
+- To be notified instead of polling, set the spec's `on_lookup_finished` and
+  `on_prefetch_finished` callbacks (see
+  [`prefetch_controller.md`](../storage_controllers/prefetch_controller.md)).
 
 ### Event-Driven Loop
 
@@ -475,14 +477,16 @@ everything together.
 ```python
 # 1. Submit: one key row per (object group, kv rank). L1 hits and every
 #    adapter's hits are planned together. See ../storage_manager.md.
+finished = threading.Event()
 handle = sm.submit_prefetch_task(
     PrefetchTaskSpec(
-        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)]
+        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)],
+        on_prefetch_finished=lambda hits, l1_owners: finished.set(),
     )
 )
 
 # 2. Wait, then fetch the result (one hit bitmap per key row)
-sm.wait_prefetch_status(handle, timeout=1.0)
+finished.wait(timeout=1.0)
 result = sm.query_prefetch_status(handle)
 hit_chunks, retain = fold_unfold_grouped(result.hit_cells, windows=[-1])
 
