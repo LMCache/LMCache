@@ -832,6 +832,22 @@ class TestClose:
 
         adp.close()
 
+    def test_close_is_idempotent(self):
+        mock_client = MockNativeConnector()
+        close_calls = 0
+        orig_close = mock_client.close
+
+        def _counting_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            orig_close()
+
+        mock_client.close = _counting_close  # type: ignore[method-assign]
+        adp = NativeConnectorL2Adapter(mock_client, _MEMORY_TAGS)
+        adp.close()
+        adp.close()
+        assert close_calls == 1
+
 
 # =============================================================================
 # Config Tests
@@ -1390,6 +1406,26 @@ class TestDeleteInterface:
 
     def test_delete_empty_keys(self, adapter):
         adapter.delete([])  # should not raise
+
+    def test_delete_after_close_is_fast_noop(self):
+        mock_client = MockNativeConnector()
+        delete_calls = 0
+        orig_delete = mock_client.submit_batch_delete
+
+        def _counting_delete(keys: list[str]) -> int:
+            nonlocal delete_calls
+            delete_calls += 1
+            return orig_delete(keys)
+
+        mock_client.submit_batch_delete = _counting_delete  # type: ignore[method-assign]
+        adp = NativeConnectorL2Adapter(mock_client, _MEMORY_TAGS)
+        adp.close()
+
+        t0 = time.monotonic()
+        adp.delete([create_object_key(1)])
+        elapsed = time.monotonic() - t0
+        assert delete_calls == 0
+        assert elapsed < 1.0
 
     def test_delete_batch(self, adapter):
         keys = [create_object_key(i) for i in range(5)]
