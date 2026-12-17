@@ -197,16 +197,29 @@ def _run_pp_cache_progress(rank: int, rendezvous: str, axis: str) -> None:
                 dist.send(marker, dst=peer)
             else:
                 dist.recv(marker, src=peer)
-            resident = torch.tensor([8])
-            connector.parallel_all_reduce(resident, dist.ReduceOp.MIN)
-            assert resident.item() == 8
-            transfer.submit_store.return_value.result.return_value = (
-                rank != dist.get_world_size() - 1
-            )
-            store = _submit_store(connector, 8)
-            assert connector.ready_prefix_count([store]) == 0
+            # Only the last rank has a short prefix. PP0 cannot wait for it
+            # here because that rank has yet to receive the scheduler marker.
+            short = rank == dist.get_world_size() - 1
+            resident = connector.defer_pp_min(11 if short else 16)
+            empty = connector.defer_pp_min(0 if short else 16)
+            assert connector.ready_prefix_count([]) == 0
+            assert not resident.done()
             if connector.pp_rank == 0:
                 dist.send(marker, dst=peer)
+            for _ in range(10):
+                connector.ready_prefix_count([])
+                if resident.done():
+                    break
+            assert resident.result(timeout=0) == 11
+            assert empty.result(timeout=0) == 0
+            end = (resident.result() // connector.chunk_size) * connector.chunk_size
+            assert end == 8
+            store = (
+                connector.failed_pp_store("request", 0, end)
+                if short
+                else _submit_store(connector, end)
+            )
+            assert connector.get_store_start("request", 16) == end
             for _ in range(20):
                 if connector.ready_prefix_count([store]):
                     break
@@ -282,13 +295,6 @@ def _run_pp_pending_transfers(rank: int, rendezvous: str) -> None:
                 raise AssertionError("replacement never completed")
             assert connector.complete_store(replacement)
 
-            # A follower must reject a prefix it cannot back with local KV.
-            prefix = torch.tensor([8 if rank == 0 else 4])
-            if rank:
-                with pytest.raises(RuntimeError, match="cannot satisfy"):
-                    connector.parallel_all_reduce(prefix, dist.ReduceOp.MIN)
-            else:
-                connector.parallel_all_reduce(prefix, dist.ReduceOp.MIN)
             dist.barrier()
     finally:
         dist.destroy_process_group()

@@ -614,26 +614,8 @@ class UnifiedLMCacheMPConnector:
         )
 
     def parallel_all_reduce(self, tensor: torch.Tensor, op: dist.ReduceOp) -> None:
-        """Agree on a cache boundary across scheduler ranks.
-
-        In pipelined mode PP0 proposes the TP minimum. SGLang maintains the
-        same radix layout across stages. A shorter prefix or missing slot on
-        a follower cannot be repaired synchronously after PP0 has advanced.
-        Reject the inconsistent layout before using any unbacked KV.
-        """
-        if self._pp_progress is not None and op == dist.ReduceOp.MIN:
-            self._forward_boundary(tensor)
-        else:
-            self._parallel_all_reduce(tensor, op)
-
-    def _forward_boundary(self, tensor: torch.Tensor) -> None:
-        assert self._pp_progress is not None
-        if self.tp_size > 1:
-            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.tp_group)
-        local = tensor.clone()
-        self._pp_progress.forward(tensor)
-        if torch.any(tensor > local):
-            raise RuntimeError("LMCache PP follower cannot satisfy PP0 cache boundary")
+        """Reduce synchronously for adapters without deferred PP admission."""
+        self._parallel_all_reduce(tensor, op)
 
     def _pipeline_ready_counts(
         self, groups: Sequence[Sequence[_Transfer]]
@@ -1565,6 +1547,14 @@ class UnifiedLMCacheMPConnector:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
         return LMCacheStoreOperation(request_id, start, aligned_end, future)
+
+    def failed_pp_store(
+        self, request_id: str, start: int, end: int
+    ) -> LMCacheStoreOperation:
+        """Match peers that submitted a STORE when local preparation raised."""
+        self._active_sessions.add(request_id)
+        self._store_submitted_tokens[request_id] = end
+        return LMCacheStoreOperation(request_id, start, end, _ImmediateFuture(False))
 
     def complete_store(
         self, operation: LMCacheStoreOperation, *, synchronize: bool = True
