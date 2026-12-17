@@ -72,3 +72,15 @@ def test_kafka_source_config_defaults() -> None:
     config = KafkaCacheEventSourceConfig(bootstrap_servers="broker:9092")
     assert config.topic == "lmcache-cache-events"
     assert config.group_id == "lmcache-coordinator"
+
+
+def test_allowed_peer_hosts_defaults_empty_and_validates_entries() -> None:
+    assert MPCoordinatorConfig().allowed_peer_hosts == ()
+    valid = MPCoordinatorConfig(
+        allowed_peer_hosts=("10.0.0.1", "peer-0.internal", "::1")
+    )
+    assert valid.allowed_peer_hosts == ("10.0.0.1", "peer-0.internal", "::1")
+
+    for bad in ("", "   ", "http://10.0.0.1", "10.0.0.1:7600", "10.0.0.1/path"):
+        with pytest.raises(ValueError, match="allowed_peer_hosts"):
+            MPCoordinatorConfig(allowed_peer_hosts=(bad,))

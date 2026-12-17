@@ -236,3 +236,77 @@ def test_p2p_advertised_url_defaults_to_empty():
 def test_healthz():
     with _client() as client:
         assert client.get("/healthz").json() == {"status": "healthy"}
+
+
+def test_register_enforces_allowed_peer_hosts() -> None:
+    config = MPCoordinatorConfig(
+        health_check_interval=0.0,
+        allowed_peer_hosts=("10.0.0.1", "peer-1.internal", "2001:db8::1"),
+    )
+    with TestClient(create_app(config)) as client:
+        # Allowed IP with matching advertised URL (both scheme-prefixed and host:port).
+        ok1 = client.post(
+            "/instances",
+            json={
+                "instance_id": "ok-1",
+                "ip": "10.0.0.1",
+                "http_port": 8080,
+                "p2p_advertised_url": "http://10.0.0.1:9100",
+            },
+        )
+        assert ok1.status_code == 200
+
+        ok2 = client.post(
+            "/instances",
+            json={
+                "instance_id": "ok-2",
+                "ip": "PEER-1.INTERNAL",
+                "http_port": 8081,
+                "p2p_advertised_url": "10.0.0.1:7600",
+            },
+        )
+        assert ok2.status_code == 200
+
+        ok3 = client.post(
+            "/instances",
+            json={
+                "instance_id": "ok-3",
+                "ip": "2001:0db8::1",
+                "http_port": 8082,
+                "p2p_advertised_url": "grpc://[2001:db8::1]:7600",
+            },
+        )
+        assert ok3.status_code == 200
+
+        # Disallowed primary ip.
+        bad_ip = client.post(
+            "/instances",
+            json={
+                "instance_id": "bad-ip",
+                "ip": "10.0.0.99",
+                "http_port": 8080,
+            },
+        )
+        assert bad_ip.status_code == 403
+        assert "allowlist" in bad_ip.json()["detail"]
+
+        # Allowed primary ip advertising a disallowed or malformed P2P URL host.
+        for bad_url in (
+            "http://169.254.169.254:9100",
+            "10.0.0.99:7600",
+            "http:///no-host",
+            "://[::invalid",
+        ):
+            bad_p2p = client.post(
+                "/instances",
+                json={
+                    "instance_id": "bad-p2p",
+                    "ip": "10.0.0.1",
+                    "http_port": 8080,
+                    "p2p_advertised_url": bad_url,
+                },
+            )
+            assert bad_p2p.status_code == 403
+
+        listed = client.get("/instances").json()["instances"]
+        assert [i["instance_id"] for i in listed] == ["ok-1", "ok-2", "ok-3"]

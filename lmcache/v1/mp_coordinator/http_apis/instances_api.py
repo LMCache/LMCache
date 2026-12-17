@@ -9,6 +9,8 @@ no service layer.
 
 # Standard
 from typing import Any
+from urllib.parse import urlparse
+import ipaddress
 import time
 import uuid
 
@@ -18,6 +20,7 @@ from fastapi.responses import JSONResponse
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.mp_coordinator.config import normalize_peer_host
 from lmcache.v1.mp_coordinator.http_apis.dependencies import get_context
 from lmcache.v1.mp_coordinator.schemas import (
     HeartbeatResponse,
@@ -37,6 +40,48 @@ logger = init_logger(__name__)
 router = APIRouter()
 
 
+def _extract_url_host(url: str) -> str:
+    """Extract and normalize the hostname from a URL or ``host[:port]`` string."""
+    stripped = url.strip()
+    try:
+        return ipaddress.ip_address(stripped).compressed.lower()
+    except ValueError:
+        pass
+    candidate = stripped if "://" in stripped else f"//{stripped}"
+    try:
+        hostname = urlparse(candidate).hostname
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    return normalize_peer_host(hostname)
+
+
+def _peer_hosts_allowed(
+    ip: str, p2p_url: str, allowed: set[str] | frozenset[str]
+) -> None:
+    """Enforce an optional peer-host allowlist against ``ip`` and ``p2p_url``.
+
+    Args:
+        ip: Normalized or raw instance IP / hostname from ``RegisterRequest.ip``.
+        p2p_url: Advertised peer transfer URL (may be empty).
+        allowed: Normalized allowlisted hosts; empty disables the check.
+
+    Raises:
+        HTTPException: 403 when any declared host is outside ``allowed``.
+    """
+    if not allowed:
+        return
+    hosts = {normalize_peer_host(ip)}
+    if p2p_url:
+        hosts.add(_extract_url_host(p2p_url))
+    if not hosts <= allowed:
+        raise HTTPException(
+            status_code=403,
+            detail="peer host is outside the coordinator peer-host allowlist",
+        )
+
+
 @router.post("/instances")
 async def register_instance(
     body: RegisterRequest, request: Request
@@ -52,6 +97,13 @@ async def register_instance(
     """
     instance_id = body.instance_id or f"mp-{uuid.uuid4().hex}"
     ctx = get_context(request)
+    config = getattr(request.app.state, "config", None)
+    allowed_hosts = (
+        frozenset(normalize_peer_host(host) for host in config.allowed_peer_hosts)
+        if config is not None and config.allowed_peer_hosts
+        else frozenset()
+    )
+    _peer_hosts_allowed(body.ip, body.p2p_advertised_url, allowed_hosts)
     if body.chunk_size is not None:
         try:
             ctx.validate_chunk_size(body.chunk_size)
