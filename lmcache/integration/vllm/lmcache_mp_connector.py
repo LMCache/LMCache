@@ -1682,6 +1682,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 request.shared_prefix_boundary = boundary
 
         if ret == 0:
+            if not self.scheduler_adapter.is_healthy:
+                # No complete KV can be stored while a shard is offline.
+                tracker.max_offload_tokens = 0
             return 0, False
 
         # A hit ending with an unfull chunk loads it even when vLLM's prefix
