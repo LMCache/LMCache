@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
 
 # First Party
-from lmcache.v1.common.frozen_interface import frozen_interface
+from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
 from lmcache.v1.distributed.api import (
     L1BackendType,
     L1ManagerId,
@@ -275,6 +275,7 @@ class L1ManagerInterface(Protocol):
         ...
 
     @property
+    @deprecated_interface("get_memory_tags()")
     def backend_type(self) -> L1BackendType:
         """The medium backing this L1.
 

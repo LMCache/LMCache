@@ -8,9 +8,10 @@ Definition of errors for class APIs.
 import enum
 
 # First Party
-from lmcache.v1.common.frozen_interface import frozen_interface
+from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
 
 
+@deprecated_interface()
 class L1ReconfigureError(RuntimeError):
     """HTTP-mappable runtime L1 reconfiguration error.
 

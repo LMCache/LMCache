@@ -944,6 +944,7 @@ class StorageManager:
         return sum(u for u, _ in usages), sum(t for _, t in usages)
 
     # L1 reconfiguration APIs
+    @deprecated_interface()
     def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus]:
         """Return runtime status for every arena of the Device-DAX L1.
 
@@ -958,6 +959,7 @@ class StorageManager:
         """
         return self._devdax_l1().get_devdax_arena_statuses()
 
+    @deprecated_interface()
     def add_l1_devdax_device(
         self,
         device_path: str,
@@ -1017,6 +1019,7 @@ class StorageManager:
         self._publish_capacity_changed()
         return status
 
+    @deprecated_interface()
     def remove_l1_devdax_device(
         self,
         device_path: str,
@@ -1117,6 +1120,7 @@ class StorageManager:
         return totals
 
     # L2 APIs
+    @deprecated_interface()
     def get_l2_adapter_reconfigure_status(self) -> dict:
         """Return status for all runtime-reconfigurable L2 adapters.
 
@@ -1149,6 +1153,7 @@ class StorageManager:
             "adapters": adapters,
         }
 
+    @deprecated_interface()
     def reconfigurable_l2_backends(self) -> set[str]:
         """Return the ``type_name`` of every L2 adapter that supports runtime
         reconfiguration.
@@ -1188,6 +1193,7 @@ class StorageManager:
                 )
             )
 
+    @deprecated_interface()
     def reconfigure_l2_adapter(
         self,
         adapter_index: int,
