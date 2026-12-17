@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct L1 manager loading through the MP configuration and factory."""
+"""Config class selection for tagged L1 managers."""
 
 # Standard
 import json
@@ -13,45 +13,79 @@ from lmcache.v1.distributed.l1_manager import create_l1_manager
 
 
 def _parse(**fields: object) -> L1ManagerConfig:
-    """Parse one manager with a global eviction policy."""
-    spec = {"tag": "hot", "size_gb": 1, **fields}
+    """Put an owner first so the same helper also accepts a shadow."""
     return parse_args(
-        ["--eviction-policy", "LRU", "--l1-manager", json.dumps(spec)]
-    ).l1_manager_config
+        [
+            "--eviction-policy",
+            "LRU",
+            "--l1-manager",
+            '{"type":"DRAM","tag":"first","size_gb":1}',
+            "--l1-manager",
+            json.dumps(fields),
+        ]
+    ).l1_manager_configs[1]
+
+
+@pytest.mark.parametrize(
+    "name, config_class, fields",
+    [
+        (
+            "DRAM",
+            "DRAML1ManagerConfig",
+            {"tag": "_default", "size_gb": 1, "use_lazy": False},
+        ),
+        (
+            "DEVDAX",
+            "DevDaxL1ManagerConfig",
+            {"tag": "dax", "size_gb": 1, "path": "/dev/dax0.0", "offset_gb": 2},
+        ),
+        (
+            "GDS",
+            "GDSL1ManagerConfig",
+            {"tag": "ssd", "size_gb": 1, "path": "/tmp", "backend": "cufile"},
+        ),
+        ("SHADOW", "ShadowL1ManagerConfig", {"tag": "peer", "segment": "dram"}),
+    ],
+)
+def test_builtin_config_by_path(
+    name: str, config_class: str, fields: dict[str, object]
+) -> None:
+    """Both selectors produce the same typed config, including backend fields."""
+    assert _parse(
+        module_path="lmcache.v1.distributed.config", class_name=config_class, **fields
+    ) == _parse(type=name, **fields)
 
 
 @pytest.mark.parametrize(
     "fields, error",
     [
         ({"module_path": "vendor.l1"}, "class_name"),
-        ({"class_name": "CustomManager"}, "module_path"),
-        ({"module_path": " ", "class_name": "CustomManager"}, "module_path"),
+        ({"class_name": "CustomConfig"}, "module_path"),
+        ({"module_path": " ", "class_name": "CustomConfig"}, "module_path"),
         ({"module_path": "vendor.l1", "class_name": 1}, "class_name"),
         (
-            {"module_path": "vendor.l1", "class_name": "CustomManager", "type": "DRAM"},
+            {"module_path": "vendor.l1", "class_name": "CustomConfig", "type": "DRAM"},
             "type",
-        ),
-        (
-            {"module_path": "vendor.l1", "class_name": "CustomManager", "params": []},
-            "params",
         ),
     ],
 )
-def test_invalid_manager_reference(fields: dict[str, object], error: str) -> None:
-    """Reject incomplete or ambiguous references during parsing."""
+def test_invalid_config_reference(fields: dict[str, object], error: str) -> None:
+    """Reject incomplete or ambiguous references before importing."""
     with pytest.raises(ValueError, match=error):
         _parse(**fields)
 
 
-def test_import_is_deferred_until_construction() -> None:
-    """A missing dependency only fails when the factory opens the manager."""
-    config = _parse(module_path="missing_l1_package", class_name="CustomManager")
-    with pytest.raises(ImportError, match="missing_l1_package"):
-        create_l1_manager(config)
+def test_manager_class_is_not_a_config() -> None:
+    """Catch the common mistake of naming a manager instead of its config."""
+    with pytest.raises(TypeError, match="L1ManagerConfig"):
+        _parse(
+            module_path="lmcache.v1.distributed.l1_manager", class_name="DramL1Manager"
+        )
 
 
-def test_wrong_manager_interface() -> None:
-    """An importable class accepting a config still needs the L1 contract."""
-    config = _parse(module_path="builtins", class_name="str")
+def test_wrong_manager_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom factory still has to return an L1 manager."""
+    config = _parse(type="DRAM", tag="hot", size_gb=1)
+    monkeypatch.setattr(config, "create_manager", object)
     with pytest.raises(TypeError, match="L1ManagerInterface"):
         create_l1_manager(config)

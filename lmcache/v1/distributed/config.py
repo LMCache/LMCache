@@ -8,14 +8,19 @@ Configuration for distributed storage manager
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar, cast
 import argparse
+import importlib
 import json
 import math
 import mmap
 import os
 
+# Third Party
+from typing_extensions import Self
+
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     L2AdaptersConfig,
@@ -118,7 +123,7 @@ def _parse_l1_common(
     tag = values.get("tag")
     if not isinstance(tag, str) or not tag.strip():
         raise ValueError("tag must be a non-empty string")
-    if tag == "_default" and cls is not DRAML1ManagerConfig:
+    if tag == "_default" and not issubclass(cls, DRAML1ManagerConfig):
         raise ValueError("Only DRAM can use the _default tag")
     ints = []
     for name, default in (
@@ -527,6 +532,58 @@ class L1ManagerConfig:
     eviction: "EvictionConfig | None" = None
     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
 
+    @classmethod
+    def from_dict(
+        cls,
+        values: dict[str, object],
+        defaults: "EvictionConfig | None",
+        read_ttl: int = 300,
+        write_ttl: int = 600,
+    ) -> Self:
+        """Parse common L1 fields without allocating storage.
+
+        Args:
+            values: L1 settings after removing the class selector.
+            defaults: Global eviction settings, if supplied.
+            read_ttl: Default read lock lifetime in seconds.
+            write_ttl: Default write lock lifetime in seconds.
+
+        Returns:
+            An instance of the selected config class.
+
+        Raises:
+            ValueError: A field is unknown or invalid.
+        """
+        return _parse_l1_common(cls, values, defaults, read_ttl, write_ttl, set())
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open this L1 after storage validation.
+
+        Returns:
+            The manager that owns this configuration.
+
+        Raises:
+            ValueError: The memory settings are incompatible.
+        """
+        # The managers import this module for their config types and helpers.
+        # First Party
+        from lmcache.v1.distributed.l1_manager import (
+            DevDaxL1Manager,
+            DramL1Manager,
+            GdsL1Manager,
+            ShadowL1Manager,
+        )
+
+        if isinstance(self, ShadowL1ManagerConfig):
+            return ShadowL1Manager(self)
+        if self.gds_l1_config is not None:
+            if self.memory_config.devdax_path:
+                raise ValueError("GDS and Device-DAX require separate L1 managers")
+            return GdsL1Manager(self)
+        if self.memory_config.devdax_path:
+            return DevDaxL1Manager(self)
+        return DramL1Manager(self)
+
 
 def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
     """Return the boot-configured capacity of an L1 in bytes.
@@ -590,72 +647,6 @@ class EvictionConfig:
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
 
 
-@dataclass(kw_only=True)
-class L1ManagerPluginConfig(L1ManagerConfig):
-    """Settings passed directly to a custom L1 manager's constructor."""
-
-    module_path: str
-    """Dotted Python module importable by the MP server."""
-
-    class_name: str
-    """Manager class exported by the module."""
-
-    params: dict[str, object] = field(default_factory=dict)
-    """Manager-specific JSON settings validated by the implementation."""
-
-    @classmethod
-    def from_dict(
-        cls,
-        values: dict[str, object],
-        defaults: EvictionConfig | None,
-        read_ttl: int = 300,
-        write_ttl: int = 600,
-    ) -> "L1ManagerPluginConfig":
-        """Parse a manager reference without importing or constructing it.
-
-        Args:
-            values: Common L1 fields, module_path, class_name and optional params.
-            defaults: Global eviction settings, or None for a local policy.
-            read_ttl: Default read lock lifetime in seconds.
-            write_ttl: Default write lock lifetime in seconds.
-
-        Returns:
-            The manager reference and its validated common settings.
-
-        Raises:
-            ValueError: Invalid fields or a reference combined with type.
-        """
-        if "type" in values:
-            raise ValueError("Use either type or module_path and class_name")
-        module_path = values.get("module_path")
-        class_name = values.get("class_name")
-        if not isinstance(module_path, str) or not module_path.strip():
-            raise ValueError("module_path must be a non-empty string")
-        if not isinstance(class_name, str) or not class_name.strip():
-            raise ValueError("class_name must be a non-empty string")
-        params = values.get("params", {})
-        if not isinstance(params, dict):
-            raise ValueError("params must be a JSON object")
-        common = _parse_l1_common(
-            L1ManagerConfig,
-            values,
-            defaults,
-            read_ttl,
-            write_ttl,
-            {"module_path", "class_name", "params"},
-        )
-        return cls(
-            module_path=module_path,
-            class_name=class_name,
-            params=params,
-            memory_config=common.memory_config,
-            tag=common.tag,
-            eviction=common.eviction,
-            read_ttl_seconds=common.read_ttl_seconds,
-            write_ttl_seconds=common.write_ttl_seconds,
-        )
-
-
 @dataclass
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
@@ -667,7 +658,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "DRAML1ManagerConfig":
+    ) -> Self:
         """Parse a DRAM pool without allocating its memory.
 
         Args:
@@ -726,7 +717,7 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "DevDaxL1ManagerConfig":
+    ) -> Self:
         """Parse a Device-DAX pool without opening its required backing path.
 
         Args:
@@ -784,7 +775,7 @@ class GDSL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "GDSL1ManagerConfig":
+    ) -> Self:
         """Parse a GDS slab and backend selection without loading its driver.
 
         Args:
@@ -848,7 +839,7 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "ShadowL1ManagerConfig":
+    ) -> Self:
         """Parse a shadow L1: its tag, borrowed segment and lock TTLs.
 
         Args:
@@ -896,6 +887,39 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
             write_ttl_seconds=ttls[1],
             eviction=defaults,
         )
+
+
+_L1_CONFIG_CLASSES: dict[str, type[L1ManagerConfig]] = {
+    "DRAM": DRAML1ManagerConfig,
+    "DEVDAX": DevDaxL1ManagerConfig,
+    "GDS": GDSL1ManagerConfig,
+    "SHADOW": ShadowL1ManagerConfig,
+}
+
+
+def _pop_l1_config_class(values: dict[str, object]) -> type[L1ManagerConfig]:
+    """Remove the selector and leave only the fields for from_dict()."""
+    if "module_path" not in values and "class_name" not in values:
+        name = values.pop("type", None)
+        if isinstance(name, str) and name in _L1_CONFIG_CLASSES:
+            return _L1_CONFIG_CLASSES[name]
+        raise ValueError(
+            "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW, "
+            "or both module_path and class_name"
+        )
+
+    if "type" in values:
+        raise ValueError("Use either type or module_path and class_name")
+    module_path = values.pop("module_path", None)
+    class_name = values.pop("class_name", None)
+    if not isinstance(module_path, str) or not module_path.strip():
+        raise ValueError("module_path must be a non-empty string")
+    if not isinstance(class_name, str) or not class_name.strip():
+        raise ValueError("class_name must be a non-empty string")
+    config_cls = getattr(importlib.import_module(module_path), class_name)
+    if not isinstance(config_cls, type) or not issubclass(config_cls, L1ManagerConfig):
+        raise TypeError(f"{module_path}.{class_name} must extend L1ManagerConfig")
+    return config_cls
 
 
 UNFULL_CHUNK_L1_TAG = "_unfull_chunks"
@@ -1134,8 +1158,8 @@ def add_storage_manager_args(
         metavar="JSON",
         help=(
             "Tagged L1 JSON: provide a tag and either a built-in type (DRAM, "
-            "DEVDAX, GDS, SHADOW) or module_path and class_name for a custom "
-            "manager. Owned L1s require size_gb; SHADOW requires segment and "
+            "DEVDAX, GDS, SHADOW) or module_path and class_name for an "
+            "L1 config class. Owned L1s require size_gb; SHADOW takes segment and "
             "must follow an owned L1. Repeat for multiple L1s."
         ),
     )
@@ -1425,34 +1449,20 @@ def parse_args_to_config(
             or args.l1_devdax_path is not None
         ):
             raise ValueError("Use either --l1-manager or legacy L1 flags")
-        parsers = {
-            "DRAM": DRAML1ManagerConfig.from_dict,
-            "DEVDAX": DevDaxL1ManagerConfig.from_dict,
-            "GDS": GDSL1ManagerConfig.from_dict,
-            "SHADOW": ShadowL1ManagerConfig.from_dict,
-        }
         l1_configs: list[L1ManagerConfig] = []
         for raw in raw_configs:
             values = json.loads(raw)
             if not isinstance(values, dict):
                 raise ValueError("--l1-manager requires a JSON object")
-            name = values.get("type")
-            parse_l1 = parsers.get(name) if isinstance(name, str) else None
-            if "module_path" in values or "class_name" in values:
-                parse_l1 = L1ManagerPluginConfig.from_dict
-            if parse_l1 is None:
-                raise ValueError(
-                    "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW, "
-                    "or both module_path and class_name"
-                )
-            l1_configs.append(
-                parse_l1(
-                    values,
-                    defaults,
-                    args.l1_read_ttl_seconds,
-                    args.l1_write_ttl_seconds,
-                )
+            config_cls = _pop_l1_config_class(values)
+            l1_config = config_cls.from_dict(
+                values, defaults, args.l1_read_ttl_seconds, args.l1_write_ttl_seconds
             )
+            if not isinstance(l1_config, config_cls):
+                raise TypeError(
+                    f"{config_cls.__name__}.from_dict() returned the wrong config type"
+                )
+            l1_configs.append(l1_config)
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")

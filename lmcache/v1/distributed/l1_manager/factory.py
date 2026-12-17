@@ -3,60 +3,33 @@
 
 # Standard
 from collections.abc import Sequence
-import importlib
 
 # First Party
-from lmcache.v1.distributed.config import (
-    L1ManagerConfig,
-    L1ManagerPluginConfig,
-    ShadowL1ManagerConfig,
-)
+from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
-from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
-from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
-from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
 
 
 def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
-    """Create the L1 manager for the medium ``config`` describes.
+    """Ask the validated configuration to open its manager.
 
     Args:
-        config: L1 settings. A plugin config names an importable manager class.
-            A :class:`ShadowL1ManagerConfig` selects a
-            shadow, ``gds_l1_config`` the GDS slab, ``memory_config.devdax_path``
-            Device-DAX, otherwise the pinned-DRAM pool is used.
+        config: Settings for one L1.
 
     Returns:
         A new, open L1 manager.
 
     Raises:
-        ValueError: If both the GDS slab and a Device-DAX path are configured,
-            no L1 medium backs a shadow's segment, or the medium's memory
-            configuration is invalid.
-        ImportError: The selected module cannot be imported.
-        AttributeError: The module does not export the requested name.
-        TypeError: The selected object is not an L1 manager class.
+        ValueError: The memory configuration is invalid.
+        TypeError: The config returned an incompatible manager.
     """
-    if isinstance(config, L1ManagerPluginConfig):
-        module = importlib.import_module(config.module_path)
-        manager_cls = getattr(module, config.class_name)
-        name = f"{config.module_path}.{config.class_name}"
-        if not isinstance(manager_cls, type):
-            raise TypeError(f"{name} must be an L1 manager class")
-        manager = manager_cls(config)
-        if not isinstance(manager, L1ManagerInterface):
-            raise TypeError(f"{name} must implement L1ManagerInterface")
-        return manager
-    if isinstance(config, ShadowL1ManagerConfig):
-        return ShadowL1Manager(config)
-    if config.gds_l1_config is not None:
-        if config.memory_config.devdax_path:
-            raise ValueError("GDS and Device-DAX require separate L1 managers")
-        return GdsL1Manager(config)
-    if config.memory_config.devdax_path:
-        return DevDaxL1Manager(config)
-    return DramL1Manager(config)
+    manager = config.create_manager()
+    if not isinstance(manager, L1ManagerInterface):
+        raise TypeError(
+            f"{type(config).__name__}.create_manager() must return an "
+            "L1ManagerInterface"
+        )
+    return manager
 
 
 def create_l1_managers(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInterface]:

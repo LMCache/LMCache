@@ -64,37 +64,32 @@ value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
 
 ## Factory
 
-`create_l1_manager(config)` selects GDS when `config.gds_l1_config` is set,
-Device-DAX when `memory_config.devdax_path` is set, otherwise DRAM, and
-rejects a config that sets both. `create_l1_managers(configs)` builds the
-list in placement order, refuses a Device-DAX config whose range an earlier
-`DevDaxL1Manager.owns_range` already maps (checked against the live mapping
-so device aliases resolve the way the allocator sees them), and closes the
-already-created managers on any failure. `StorageManager.__init__` is the
-only production caller; tests build single managers with
-`create_l1_manager(config)`. A `ShadowL1ManagerConfig` selects a shadow L1
-(see below).
+`create_l1_manager(config)` calls `config.create_manager()` and checks the
+result against `L1ManagerInterface`. The default implementation keeps the
+existing selection for callers that construct `L1ManagerConfig` directly.
+A shadow config selects a shadow. Otherwise a GDS slab selects GDS, a
+Device-DAX path selects Device-DAX, and neither selects DRAM. Setting both
+is invalid.
+
+`create_l1_managers(configs)` preserves placement order, checks Device-DAX
+ranges against live mappings, and closes earlier managers in reverse order
+on failure. Each config is responsible for any partial allocations if its
+own construction fails.
 
 ## Custom manager implementations
 
-To add a manager, make its class importable by the server and specify
-`module_path` and `class_name` together in place of `type`. For example,
-`{"module_path":"vendor.l1","class_name":"MyL1","tag":"hot","size_gb":1}`
-works for an in-tree module or a package outside LMCache. There is no
-registry, entry point or per-manager config class to maintain.
+Each `--l1-manager` selects an `L1ManagerConfig` subclass. The built-in
+`type` names are shortcuts. For example, `"type":"DRAM"` selects the same
+class as `"module_path":"lmcache.v1.distributed.config"` with
+`"class_name":"DRAML1ManagerConfig"`. Use only one form per entry.
 
-The CLI validates common fields and an optional `params` object without
-importing plugin code. After storage validation, the factory imports the
-module and calls `MyL1(config)` with an `L1ManagerPluginConfig`. The instance
-must implement `L1ManagerInterface`. It may reuse a built-in manager or
-own its index, locks and lifecycle. Use `next_l1_manager_id()` for a unique
-owner ID. The constructor owns partial allocations on failure. The factory
-closes earlier managers in reverse order.
-
-This selects an implementation within the existing host-memory contract.
-The CLI config describes a DRAM pool with a single registerable region.
-New storage media, capacity reporting rules and transfer protocols need
-separate support.
+The server imports the config class while parsing, so use trusted modules.
+Its `from_dict()` receives the remaining fields, eviction defaults and lock
+TTLs. It should validate settings without opening resources. Once storage
+validation succeeds, `create_manager()` can reuse a built-in implementation
+or construct a manager with its own index, locks and lifecycle. Use
+`next_l1_manager_id()` for a unique owner ID. Existing capacity, memory
+registration and transfer contracts still apply.
 
 ## Write placement
 

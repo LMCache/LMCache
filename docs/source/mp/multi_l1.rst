@@ -12,7 +12,7 @@ Configuration
 Repeat ``--l1-manager`` in write-placement order. Give each manager a unique
 non-empty ``tag`` and a ``size_gb`` (GiB), except for ``SHADOW``, which takes
 no size. Specify either a built-in ``type`` (``DRAM``, ``DEVDAX``, ``GDS``,
-``SHADOW``) or both ``module_path`` and ``class_name`` for a custom manager.
+``SHADOW``) or both ``module_path`` and ``class_name`` for a config class.
 The ``_default`` tag is reserved for DRAM in this interface.
 
 For example, use a dedicated Device-DAX device and a GDS-capable directory:
@@ -117,17 +117,35 @@ methods implement the JSON schema.
 Custom L1 managers
 ------------------
 
-To add a manager, put its class in any Python module the MP server can
-import. For example, save this as ``custom_l1.py`` in an empty directory.
+Use ``module_path`` and ``class_name`` to select an ``L1ManagerConfig``
+subclass. Only use trusted modules. The server imports the class while
+parsing its arguments. For example, the following entries are equivalent.
+
+.. code-block:: json
+
+   {"type":"DRAM","tag":"hot","size_gb":1}
+
+.. code-block:: json
+
+   {"module_path":"lmcache.v1.distributed.config","class_name":"DRAML1ManagerConfig","tag":"hot","size_gb":1}
+
+To add a manager, put its config in any module the server can import.
+For example, save this as ``custom_l1.py`` in an empty directory.
 
 .. code-block:: python
 
+   from lmcache.v1.distributed.config import DRAML1ManagerConfig
    from lmcache.v1.distributed.l1_manager import DramL1Manager
 
 
    class CustomManager(DramL1Manager):
        def report_status(self) -> dict[str, object]:
            return {**super().report_status(), "implementation": "custom"}
+
+
+   class CustomConfig(DRAML1ManagerConfig):
+       def create_manager(self) -> CustomManager:
+           return CustomManager(self)
 
 Run the following command from that directory. The server can also import
 the class from an installed package, such as ``vendor.l1``, without setting
@@ -136,18 +154,15 @@ the class from an installed package, such as ``vendor.l1``, without setting
 .. code-block:: bash
 
    PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" lmcache server --eviction-policy LRU \
-       --l1-manager '{"module_path":"custom_l1","class_name":"CustomManager","tag":"hot","size_gb":1}'
+       --l1-manager '{"module_path":"custom_l1","class_name":"CustomConfig","tag":"hot","size_gb":1}'
 
 Check ``storage_manager.l1_managers.hot.implementation`` in ``GET /status``.
-The server calls ``CustomManager(config)`` at startup. The shared
-``L1ManagerPluginConfig`` carries the usual size, tag, alignment, lock TTLs
-and eviction settings. Pass implementation-specific options as a JSON
-object in ``params``. The manager validates ``config.params``, which defaults
-to an empty dictionary.
-
-Only use trusted modules. A manager can implement ``L1ManagerInterface``
-directly or extend an existing manager. It must honor the configured DRAM
-capacity and single-region registration contract.
+Both forms call ``from_dict()`` with the fields left after selecting the
+class, the eviction defaults and the read and write TTLs. To add options,
+override ``from_dict()`` and handle your fields before passing the rest to
+``super().from_dict()``. The server calls ``create_manager()`` after storage
+validation. The returned manager must implement ``L1ManagerInterface`` and
+honor the capacity and memory registration rules of the selected config.
 
 Placement, affinity, and reads
 ------------------------------
