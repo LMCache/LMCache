@@ -469,7 +469,7 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
             1,
             [[1, 2]],
             b"producer",
-        )
+        ).result()
     assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
 
 
