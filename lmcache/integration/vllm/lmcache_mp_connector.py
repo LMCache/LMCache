@@ -1675,12 +1675,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # LMCache holds attention data past the reusable prefix but no recurrent
         # state there. Have vLLM save one, so later prompts can reuse it. vLLM
         # resets the field on every poll, so set it on every poll.
-        engine_junction = getattr(request, "shared_prefix_boundary", 0)
+        boundary = getattr(hit, "missing_state_boundary", 0)
+        engine_boundary = getattr(request, "shared_prefix_boundary", 0)
         if (
-            hit.missing_state_boundary > max(ret, num_computed_tokens, engine_junction)
+            boundary > max(ret, num_computed_tokens, engine_boundary)
             and self._boundary_state_groups
         ):
-            request.shared_prefix_boundary = hit.missing_state_boundary
+            request.shared_prefix_boundary = boundary
 
         if ret == 0:
             return 0, False

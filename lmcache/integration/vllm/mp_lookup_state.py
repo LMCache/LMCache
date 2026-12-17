@@ -133,7 +133,7 @@ class LookupState:
         self._servers = {url: _Server(client) for url, client in clients.items()}
 
         # Matched token count; None until final, then never changes.
-        self._result: PrefetchHit | None = None
+        self._result: int | None = None
 
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
@@ -156,7 +156,7 @@ class LookupState:
         """Stop sending RPCs; an unresolved result becomes 0."""
         with self._lock:
             if self._result is None:
-                self._result = PrefetchHit(0)
+                self._result = 0
 
     def drain(self) -> str | None:
         """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
@@ -281,19 +281,18 @@ class LookupState:
                 self._servers[url].phase = _Phase.TIMED_OUT
                 self._servers[url].future = None
             if expired_urls:
-                self._result = PrefetchHit(0)
+                self._result = 0
 
         self._add_query_prefetch_status_callbacks(sent_queries)
         return expired_urls
 
-    def get_result(self) -> PrefetchHit | None:
+    def get_result(self) -> int | None:
         """Return the matched token count.
 
         Returns:
             None while the lookup is unresolved and open; otherwise the
-            matched token count, which is 0 after a timeout or ``close``. Its
-            missing_state_boundary is where every server holds the attention
-            data but at least one lacks the state, in whole chunks.
+            matched token count, which is 0 after a timeout or ``close`` and
+            a PrefetchHit once every server resolved.
         """
         with self._lock:
             return self._result

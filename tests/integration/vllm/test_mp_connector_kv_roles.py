@@ -152,7 +152,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         KVConnectorBase_V1, "on_kv_cache_ready", MagicMock(), raising=False
     )
     scheduler = MagicMock(lmcache_tokens_per_chunk=4)
-    scheduler.check_lookup_result.return_value = PrefetchHit(0)
+    scheduler.check_lookup_result.return_value = 0
     scheduler.report_request_snapshot.return_value = True
     transfer = MagicMock()
     transfer.create_recorded_event.return_value = None
@@ -871,7 +871,7 @@ def test_load_only_request_is_never_reported_as_sending(
     """
     scheduler, worker = connectors
     request = _request()
-    mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(8)
+    mock_io.scheduler.check_lookup_result.return_value = 8
     assert scheduler.get_num_new_matched_tokens(request, 4) == (4, True)
     scheduler.update_state_after_alloc(
         request, MagicMock(get_block_ids=lambda: ([1, 2],)), 4
@@ -927,7 +927,7 @@ def test_reload_after_preemption_is_not_reported_as_sending(
 
     # Preempted; the next lookup hits the stored chunk and loads it again.
     request.status = RequestStatus.PREEMPTED
-    mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(4)
+    mock_io.scheduler.check_lookup_result.return_value = 4
     assert scheduler.get_num_new_matched_tokens(request, 0) == (4, True)
     scheduler.update_state_after_alloc(
         request, MagicMock(get_block_ids=lambda: ([2],)), 4
@@ -1230,7 +1230,7 @@ def test_full_prompt_hit_retrieves_only_into_the_blocks_vllm_allocates(
     try:
         scheduler._prefix_replay_tokens = replay
         request = _request()  # 12 prompt tokens, chunk 4
-        mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(12)
+        mock_io.scheduler.check_lookup_result.return_value = 12
         need, async_load = scheduler.get_num_new_matched_tokens(request, 0)
         assert need is not None  # the lookup result is ready
         tracker = scheduler.request_trackers[request.request_id]
@@ -1299,7 +1299,7 @@ def test_full_prompt_hit_with_a_sliding_window_group_holds_back_the_last_token(
     scheduler.bind_gpu_block_pool(mock_io.pool)
     try:
         request = _request()  # 12 prompt tokens, chunk 4
-        mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(12)
+        mock_io.scheduler.check_lookup_result.return_value = 12
         assert scheduler.get_num_new_matched_tokens(request, 0) == (11, True)
         scheduler.update_state_after_alloc(
             request, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 11
@@ -1326,7 +1326,7 @@ def test_full_prompt_hit_one_past_vllms_hit_loads_nothing_and_frees_locks(
     scheduler.bind_gpu_block_pool(mock_io.pool)
     try:
         request = _request()  # 12 prompt tokens, chunk 4
-        mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(12)
+        mock_io.scheduler.check_lookup_result.return_value = 12
         assert scheduler.get_num_new_matched_tokens(request, 11) == (0, False)
         scheduler.update_state_after_alloc(
             request, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
@@ -1489,7 +1489,7 @@ def _retrieve_metadata(
 ) -> LMCacheMPConnectorMetadata:
     """Build a step's metadata that holds one retrieve, through the scheduler."""
     request = _request(request_id)
-    mock_io.scheduler.check_lookup_result.return_value = PrefetchHit(8)
+    mock_io.scheduler.check_lookup_result.return_value = 8
     assert scheduler.get_num_new_matched_tokens(request, 4) == (4, True)
     scheduler.update_state_after_alloc(
         request, MagicMock(get_block_ids=lambda: ([1, 2],)), 4

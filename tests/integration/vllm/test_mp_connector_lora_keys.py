@@ -41,7 +41,6 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestTracker,
 )
 from lmcache.integration.vllm.utils import LORA_TAG_KEY  # noqa: E402
-from lmcache.v1.common.custom_types import PrefetchHit  # noqa: E402
 
 ADAPTER_A = LoRARequest("adapter-a", 1, "/adapters/a")
 ADAPTER_B = LoRARequest("adapter-b", 2, "/adapters/b")
@@ -209,7 +208,7 @@ def test_lock_release_carries_the_lora_tag():
         list(range(128)), cache_salt="user-a", lora_request=ADAPTER_A
     )
     scheduler_adapter = MagicMock()
-    scheduler_adapter.check_lookup_result.return_value = PrefetchHit(64)
+    scheduler_adapter.check_lookup_result.return_value = 64
     connector = _scheduler_connector(scheduler_adapter)
     assert connector.get_num_new_matched_tokens(request, 0) == (64, True)
 

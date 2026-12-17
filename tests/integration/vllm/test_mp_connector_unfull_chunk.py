@@ -93,7 +93,6 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPWorkerMetadata,
     StorePins,
 )
-from lmcache.v1.common.custom_types import PrefetchHit  # noqa: E402
 from tests.integration.vllm.test_mp_store_pins import (  # noqa: E402
     aggregate_worker_reports,
 )
@@ -686,7 +685,7 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption(
         (RequestStatus.PREEMPTED, TAIL_BOUNDARY),
     ):
         request.status = status
-        scheduler_adapter.check_lookup_result.return_value = PrefetchHit(hit)
+        scheduler_adapter.check_lookup_result.return_value = hit
         connector.get_num_new_matched_tokens(request, 0)
         tracker = connector.request_trackers["req-0"]
         tracker.append_block_ids((list(range(-(-PROMPT // 16))), MAMBA_BLOCKS))
@@ -966,7 +965,7 @@ def _construct_scheduler(
 def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = CHUNK
-    scheduler_adapter.check_lookup_result.return_value = PrefetchHit(lookup_hit)
+    scheduler_adapter.check_lookup_result.return_value = lookup_hit
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector._request_snapshot_enabled = False
     connector.request_trackers = {}

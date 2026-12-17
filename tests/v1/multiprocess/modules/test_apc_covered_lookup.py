@@ -23,7 +23,7 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
 from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
@@ -206,7 +206,7 @@ def _shrink_connector(covered_chunks: int = 4):
     adapter = MagicMock()
     adapter.lmcache_tokens_per_chunk = CHUNK_SIZE
     adapter.maybe_submit_lookup_request.return_value = False
-    adapter.check_lookup_result.return_value = PrefetchHit(6 * CHUNK_SIZE)
+    adapter.check_lookup_result.return_value = 6 * CHUNK_SIZE
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector.request_trackers = {}
     connector.scheduler_adapter = adapter

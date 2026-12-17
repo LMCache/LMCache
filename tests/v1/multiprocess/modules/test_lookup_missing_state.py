@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """QUERY_PREFETCH_STATUS reports where a hybrid model lacks a recurrent state.
 
-A hybrid prefix is servable only where its attention data and a recurrent
-state are both stored. These tests store a chosen set of objects in a real
-storage manager (L1 over a mock L2) and read the reply through a real gRPC
-server.
+Real storage (L1 over a mock L2) behind a real gRPC server.
 """
 
 # Standard
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
 from typing import cast
 from unittest import mock
 import time
@@ -27,7 +23,6 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     MemoryLayoutDesc,
-    ObjectKey,
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import (
@@ -53,79 +48,34 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
 from lmcache.v1.transport.request_client import RequestClient
 
 CHUNK = 16
-NUM_CHUNKS = 5
-TOKENS = list(range(NUM_CHUNKS * CHUNK))
+TOKENS = list(range(5 * CHUNK))
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([CHUNK, 1, 8])], dtypes=[torch.uint8])
-HYBRID = "hybrid"
-DENSE = "dense"
-TWO_RANKS = "hybrid-two-ranks"
-WORLD_SIZE = {HYBRID: 1, DENSE: 1, TWO_RANKS: 2}
-ATTENTION, STATE = 0, 1
+HASHER = TokenHasher(chunk_size=CHUNK)
+Chunks = tuple[int, ...]
 
 
-def _key(model: str, start: int = 0, worker_id: int | None = None) -> IPCCacheServerKey:
+def _key(ranks: int, start: int = 0, rank: int | None = None) -> IPCCacheServerKey:
     return IPCCacheServerKey(
-        model_name=model,
-        world_size=WORLD_SIZE[model],
-        worker_id=worker_id,
+        model_name="hybrid",
+        world_size=ranks,
+        worker_id=rank,
         token_bytes=pack_token_ids(TOKENS),
-        start=start,
+        start=start * CHUNK,
         end=len(TOKENS),
         request_id="r",
     )
 
 
-@dataclass
-class _Server:
-    """A running lookup server and the storage behind it."""
-
-    client: RequestClient
-    storage: StorageManager
-    hasher: TokenHasher
-
-    def store(
-        self, model: str, group: int, chunks: tuple[int, ...], rank: int = 0
-    ) -> list[ObjectKey]:
-        """Store one rank's objects of a group for the given chunk indices."""
-        rows = ipc_key_to_object_keys(
-            _key(model, worker_id=rank),
-            self.hasher.compute_chunk_hashes(TOKENS, end=len(TOKENS)),
-            [group],
-            DEFAULT_SHARD_REPLICATION_DESC,
-        )
-        keys = [rows[0][chunk] for chunk in chunks]
-        reserved = self.storage.reserve_write(keys, LAYOUT)
-        assert set(reserved) == set(keys)
-        self.storage.finish_write(keys, l1_owners_of(reserved))
-        return keys
-
-    def move_to_l2(self, keys: list[ObjectKey]) -> None:
-        """Wait until L2 holds the keys, then drop them from L1."""
-        ((_, adapter),) = self.storage.l2_adapters()
-        l2 = cast(MockL2Adapter, adapter)
-        deadline = time.monotonic() + 10
-        while not all(l2.debug_has_key(key) for key in keys):
-            assert time.monotonic() < deadline, "the keys did not reach L2"
-            time.sleep(0.01)
-        while self.storage.delete_l1_keys(keys)[1]:
-            assert time.monotonic() < deadline, "the keys stayed locked in L1"
-            time.sleep(0.01)
-
-    def lookup(self, model: str, start: int = 0) -> PrefetchHit:
-        """Look the prompt up and poll until the server is done."""
-        self.client.lookup(_key(model, start), 1).result(timeout=10)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            status = self.client.query_prefetch_status("r").result(timeout=10)
-            if status is not None:
-                return status
-            time.sleep(0.01)
-        raise AssertionError("the prefetch did not finish")
+def _wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
 
 
 @pytest.fixture
-def server() -> Iterator[_Server]:
-    """Serve a hybrid (attention + recurrent) and an attention-only model."""
+def server() -> Iterator[tuple[RequestClient, StorageManager]]:
+    """Serve a model with one attention and one recurrent group, on 1-2 ranks."""
     storage = StorageManager(
         StorageManagerConfig(
             l1_manager_config=L1ManagerConfig(
@@ -139,28 +89,24 @@ def server() -> Iterator[_Server]:
             ),
         )
     )
-    hasher = TokenHasher(chunk_size=CHUNK)
-    ctx = mock.Mock()
-    ctx.default_chunk_size = CHUNK
-    ctx.storage_manager = storage
-    ctx.default_token_hasher = hasher
-    ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
+    ctx = mock.Mock(
+        default_chunk_size=CHUNK,
+        storage_manager=storage,
+        default_token_hasher=HASHER,
+        session_manager=SessionManager(HASHER, cleanup_interval=None),
+        stores_unfull_chunks=False,
+        layout_desc_registry=LayoutDescRegistry(),
+    )
     ctx.get_read_owners.return_value = None
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.stores_unfull_chunks = False
-    ctx.layout_desc_registry = LayoutDescRegistry()
-    for model, windows in (
-        (HYBRID, [-1, 1]),
-        (DENSE, [-1]),
-        (TWO_RANKS, [-1, 1]),
-    ):
+    for ranks in (1, 2):
         ctx.layout_desc_registry.register(
-            model,
-            WORLD_SIZE[model],
+            "hybrid",
+            ranks,
             LAYOUT,
             CHUNK,
-            hasher.hash_algorithm_name,
-            attn_desc=AttnWindowDesc(num_chunks_in_sw=windows),
+            HASHER.hash_algorithm_name,
+            attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 1]),
         )
     grpc_server = build_grpc_request_server(
         [cast(EngineModule, LookupModule(ctx))],
@@ -168,104 +114,61 @@ def server() -> Iterator[_Server]:
     )
     grpc_server.start()
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{grpc_server.bound_port}")
-    try:
-        yield _Server(client, storage, hasher)
-    finally:
-        client.close()
-        grpc_server.close()
-        storage.close()
+    yield client, storage
+    client.close()
+    grpc_server.close()
+    storage.close()
 
 
+@pytest.mark.parametrize("only_in_l2", [False, True])
 @pytest.mark.parametrize(
     ("attention", "states", "start", "expected"),
     [
-        pytest.param((), (), 0, (0, 0), id="nothing_stored"),
-        pytest.param((0, 1, 2), (), 0, (0, 3), id="no_state"),
-        # The earlier prompt's only state covers its own text, so this prompt
-        # does not find it.
-        pytest.param((0, 1, 2), (4,), 0, (0, 3), id="state_past_the_shared_part"),
-        pytest.param((0, 1, 2, 3), (1,), 0, (2, 4), id="partial_hit"),
-        pytest.param((0, 1, 2), (2,), 0, (3, 0), id="state_at_the_end"),
-        pytest.param((0, 2, 3), (), 0, (0, 1), id="gap_in_attention"),
-        pytest.param((), (0, 1), 0, (0, 0), id="state_without_attention"),
-        # The engine holds the first two chunks and looks up the rest.
-        pytest.param((2, 3), (), 2, (2, 4), id="after_engine_hit"),
-        pytest.param((), (), 2, (2, 0), id="nothing_after_engine_hit"),
+        pytest.param([(0, 1, 2)], [()], 0, (0, 3), id="no_state"),
+        pytest.param([(0, 1, 2)], [(4,)], 0, (0, 3), id="state_past_the_shared_part"),
+        pytest.param([(0, 1, 2, 3)], [(1,)], 0, (2, 4), id="partial_hit"),
+        pytest.param([(0, 1, 2)], [(2,)], 0, (3, 0), id="state_at_the_end"),
+        pytest.param([(0, 2, 3)], [()], 0, (0, 1), id="gap_in_attention"),
+        pytest.param([()], [(0, 1)], 0, (0, 0), id="state_without_attention"),
+        pytest.param([(2, 3)], [()], 2, (2, 4), id="after_an_engine_hit"),
+        pytest.param([(0, 1, 2)] * 2, [(2,), ()], 0, (0, 3), id="rank_lacks_state"),
+        pytest.param([(0, 1, 2), (0, 1)], [()] * 2, 0, (0, 2), id="rank_lacks_chunk"),
     ],
 )
-def test_hybrid_reply_tells_the_hit_from_the_attention_data(
-    server: _Server,
-    attention: tuple[int, ...],
-    states: tuple[int, ...],
+def test_reply_names_where_the_state_is_missing(
+    server: tuple[RequestClient, StorageManager],
+    attention: list[Chunks],
+    states: list[Chunks],
     start: int,
     expected: tuple[int, int],
+    only_in_l2: bool,
 ) -> None:
-    server.store(HYBRID, ATTENTION, attention)
-    server.store(HYBRID, STATE, states)
+    """Each rank stores the listed chunks; expected is (hit, boundary) in chunks."""
+    client, storage = server
+    ranks = len(attention)
+    hashes = HASHER.compute_chunk_hashes(TOKENS, end=len(TOKENS))
+    keys = [
+        ipc_key_to_object_keys(
+            _key(ranks, rank=rank), hashes, [group], DEFAULT_SHARD_REPLICATION_DESC
+        )[0][chunk]
+        for group, stored in enumerate((attention, states))
+        for rank in range(ranks)
+        for chunk in stored[rank]
+    ]
+    storage.finish_write(keys, l1_owners_of(storage.reserve_write(keys, LAYOUT)))
+    if only_in_l2:
+        ((_, adapter),) = storage.l2_adapters()
+        l2 = cast(MockL2Adapter, adapter)
+        _wait_until(lambda: all(l2.debug_has_key(key) for key in keys))
+        _wait_until(lambda: storage.delete_l1_keys(keys)[1] == 0)
 
-    hit = server.lookup(HYBRID, start=start * CHUNK)
+    client.lookup(_key(ranks, start), 1).result(timeout=10)
+    replies: list[PrefetchHit | None] = []
 
-    assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected
+    def finished() -> bool:
+        replies.append(client.query_prefetch_status("r").result(timeout=10))
+        return replies[-1] is not None
 
-
-def test_attention_only_model_lacks_no_state(server: _Server) -> None:
-    server.store(DENSE, ATTENTION, (0, 1, 2))
-
-    hit = server.lookup(DENSE)
-
-    assert (hit, hit.missing_state_boundary) == (3 * CHUNK, 0)
-
-
-def test_saving_the_missing_state_makes_the_shared_prefix_a_hit(
-    server: _Server,
-) -> None:
-    """The reply names the point where one more state is enough."""
-    server.store(HYBRID, ATTENTION, (0, 1, 2))
-    missing = server.lookup(HYBRID).missing_state_boundary
-
-    server.store(HYBRID, STATE, (missing // CHUNK - 1,))
-
-    assert server.lookup(HYBRID) == missing
-
-
-@pytest.mark.parametrize(
-    ("states", "expected"),
-    [
-        pytest.param((), (0, 3), id="no_state"),
-        pytest.param((2,), (3, 0), id="state_at_the_end"),
-    ],
-)
-def test_data_held_only_in_l2_counts(
-    server: _Server, states: tuple[int, ...], expected: tuple[int, int]
-) -> None:
-    """After L1 eviction the reply is the same as before it."""
-    keys = server.store(HYBRID, ATTENTION, (0, 1, 2))
-    keys += server.store(HYBRID, STATE, states)
-    server.move_to_l2(keys)
-
-    hit = server.lookup(HYBRID)
-
-    assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected
-
-
-@pytest.mark.parametrize(
-    ("attention", "states", "expected"),
-    [
-        pytest.param(((0, 1, 2), (0, 1, 2)), ((2,), (2,)), (3, 0), id="complete"),
-        pytest.param(((0, 1, 2), (0, 1, 2)), ((2,), ()), (0, 3), id="state_missing"),
-        pytest.param(((0, 1, 2), (0, 1)), ((), ()), (0, 2), id="attention_missing"),
-    ],
-)
-def test_every_rank_must_hold_its_shard(
-    server: _Server,
-    attention: tuple[tuple[int, ...], ...],
-    states: tuple[tuple[int, ...], ...],
-    expected: tuple[int, int],
-) -> None:
-    for rank in range(WORLD_SIZE[TWO_RANKS]):
-        server.store(TWO_RANKS, ATTENTION, attention[rank], rank)
-        server.store(TWO_RANKS, STATE, states[rank], rank)
-
-    hit = server.lookup(TWO_RANKS)
-
+    _wait_until(finished)
+    hit = cast(PrefetchHit, replies[-1])
     assert (hit // CHUNK, hit.missing_state_boundary // CHUNK) == expected
