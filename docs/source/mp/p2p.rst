@@ -44,6 +44,8 @@ On a cache miss, a node asks the peer that owns the prefix to *lock and locate*
 it, receives the remote addresses, RDMA-reads the KV into its own L1, and serves
 the request from there. Peers are discovered and connected automatically as
 they join, and disconnected automatically as they leave — no static peer lists.
+When several peers hold all of a prefix, each request reads it from one of
+them, picked by a hash of the request, so reads spread over the holders.
 
 Requirements
 ------------

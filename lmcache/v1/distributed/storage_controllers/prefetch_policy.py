@@ -16,6 +16,9 @@ after the reader that requested them has finished.
 # Standard
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import hashlib
+import itertools
+import os
 
 # First Party
 from lmcache.v1.common.frozen_interface import frozen_interface
@@ -93,6 +96,65 @@ def _plan_tier(
         plan[index] = local
         remaining = remaining - local
     return plan, remaining
+
+
+def _spread_rank(salt: bytes, request_key: ObjectKey, index: int) -> bytes:
+    """Rendezvous-hash rank of L2 adapter ``index`` for one request."""
+    return hashlib.blake2b(
+        salt + request_key.chunk_hash + index.to_bytes(8, "little", signed=True),
+        digest_size=8,
+    ).digest()
+
+
+def _plan_l2_tier(
+    needed: Bitmap2D,
+    locked_keys: MapState,
+    l2_adapter_descs: dict[int, L2AdapterDescriptor],
+    request_key: ObjectKey,
+    salt: bytes,
+) -> MapState:
+    """Assign still-needed cells to L2 adapters, lowest index first, except
+    within a run of adjacent ``interchangeable`` adapters in priority order.
+
+    Within a run, if some adapters hold every cell still needed, the one
+    ranked first by a rendezvous hash of ``salt``, ``request_key`` and the
+    adapter index serves them all. Otherwise the run keeps index order, so
+    a read is not split over more adapters than before.
+
+    Args:
+        needed: The cells not yet planned.
+        locked_keys: Index -> grid of the cells locked there.
+        l2_adapter_descs: Descriptor of every L2 adapter.
+        request_key: The key that identifies the request.
+        salt: Per-policy bytes mixed into the hash.
+
+    Returns:
+        The per-index plan.
+    """
+    plan = MapState()
+    remaining = needed
+    for marked, run in itertools.groupby(
+        sorted(l2_adapter_descs),
+        key=lambda index: l2_adapter_descs[index].config.interchangeable,
+    ):
+        if remaining.popcount() == 0:
+            break
+        holders = [index for index in run if index in locked_keys]
+        if marked and len(holders) > 1:
+            # A copy with fewer locked cells than still needed cannot be full.
+            need = remaining.popcount()
+            full = [
+                index
+                for index in holders
+                if locked_keys[index].popcount() >= need
+                and (remaining - locked_keys[index]).popcount() == 0
+            ]
+            if full:
+                holders = [min(full, key=lambda i: _spread_rank(salt, request_key, i))]
+        run_plan, remaining = _plan_tier(remaining, locked_keys, holders)
+        for index, grid in run_plan.items():
+            plan[index] = grid
+    return plan
 
 
 @dataclass(frozen=True)
@@ -200,9 +262,21 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
     """Serve every needed cell from the lowest-indexed tier that holds it.
 
     L1 managers are considered before L2 adapters, and within a tier lower
-    indices win. Everything loaded from L2 is retained in L1, like keys kept
-    by the default store policy.
+    indices win, except that one complete copy held by several adjacent
+    ``interchangeable`` L2 adapters (discovered P2P peers) is read from the
+    holder picked by a per-request hash. Everything loaded from L2 is
+    retained in L1, like keys kept by the default store policy.
     """
+
+    def __init__(self, *, spread_salt: bytes | None = None) -> None:
+        """Create the policy.
+
+        Args:
+            spread_salt: Bytes mixed into the ranking of interchangeable L2
+                adapters, for tests. ``None`` draws random bytes, so each
+                server ranks independently.
+        """
+        self._spread_salt = os.urandom(16) if spread_salt is None else spread_salt
 
     def plan_load(
         self,
@@ -213,7 +287,8 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
         l2_adapter_descs: dict[int, L2AdapterDescriptor],
         fetching_policy: FetchingPolicy,
     ) -> PrefetchPlan:
-        """Plan the needed cells, L1 first, then L2, lowest index first.
+        """Plan the needed cells, L1 first, then L2, lowest index first
+        (see the class docstring for interchangeable L2 adapters).
 
         For ``prefix``, it will consider the sliding window. For ``full``
         and ``whole_chunk``, it will require all sliding windows being negative
@@ -280,7 +355,19 @@ class DefaultPrefetchPolicy(PrefetchPolicy):
             needed = Bitmap2D(retain) & found
 
         l1_plan, needed = _plan_tier(needed, l1_locked_keys, sorted(l1_manager_descs))
-        l2_plan, _needed = _plan_tier(needed, l2_locked_keys, sorted(l2_adapter_descs))
+        marked = sum(d.config.interchangeable for d in l2_adapter_descs.values())
+        if marked < 2 or needed.popcount() == 0:
+            l2_plan, _needed = _plan_tier(
+                needed, l2_locked_keys, sorted(l2_adapter_descs)
+            )
+        else:
+            l2_plan = _plan_l2_tier(
+                needed,
+                l2_locked_keys,
+                l2_adapter_descs,
+                key_groups[0].keys[-1],
+                self._spread_salt,
+            )
         return PrefetchPlan(l1_planned_keys=l1_plan, l2_planned_keys=l2_plan)
 
     def plan_l1_retention(

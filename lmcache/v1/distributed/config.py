@@ -1270,9 +1270,11 @@ def add_storage_manager_args(
         default="default",
         help="L2 prefetch policy. Determines which adapter loads each key "
         "when multiple adapters have it, and whether loaded keys stay in L1. "
-        "Default is 'default' (pick the first adapter by index, keep loaded "
-        "keys in L1). 'skip_l1' deletes them after the read. 'retain' is a "
-        "deprecated alias of 'default'.",
+        "Default is 'default' (pick the first adapter by index, except that "
+        "a complete copy held by several discovered P2P peers is read from "
+        "one picked per request; keep loaded keys in L1). 'skip_l1' plans the "
+        "same way and deletes them after the read. 'retain' is a deprecated "
+        "alias of 'default'.",
     )
     policy_group.add_argument(
         "--l2-prefetch-inflight-watermark",
