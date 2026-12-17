@@ -32,6 +32,11 @@ The snapshot has one section per module that defines a frozen class:
   ``--update``, which makes it visible in the snapshot diff. Only the name is
   recorded, so a non-frozen class can change freely.
 
+Inside a frozen class, deprecation is written ``@deprecated_interface(...)``,
+which emits the ``lmcache_deprecate`` warning itself; the check fails on
+``@lmcache_deprecate`` there, and on ``@deprecated_interface`` without
+parentheses anywhere.
+
 Public means: the name does not start with an underscore. Methods with a dunder
 name (``__init__``, ``__call__``) are public as well. Not covered: attributes
 assigned on ``self``, members defined inside ``if`` or ``try`` blocks, inherited
@@ -52,6 +57,7 @@ DOC = "docs/design/FROZEN_INTERFACES.md"
 LABEL = "allow-interface-change"
 _FROZEN = "frozen_interface"
 _DEPRECATED = "deprecated_interface"
+_LEGACY = "lmcache_deprecate"
 _HEADER = (
     "# Public surface of every frozen interface. Generated; do not edit by hand.\n"
     "# Update: python tools/check_frozen_interfaces.py --update\n"
@@ -169,6 +175,27 @@ def _bare_deprecations(tree: ast.Module, path: str) -> list[str]:
     ]
 
 
+def _lmcache_deprecations(tree: ast.Module, path: str) -> list[str]:
+    def inside(node: ast.ClassDef) -> list[ast.expr]:
+        found = [d for d in node.decorator_list if _decorator_name(d) == _LEGACY]
+        for stmt in node.body:
+            if isinstance(stmt, _FunctionDef):
+                found += [
+                    d for d in stmt.decorator_list if _decorator_name(d) == _LEGACY
+                ]
+            elif isinstance(stmt, ast.ClassDef):
+                found += inside(stmt)
+        return found
+
+    return [
+        f"{path}:{decorator.lineno}: use @{_DEPRECATED}(...) instead of "
+        f"@{_LEGACY} in a frozen class; it emits the same warning"
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and _is_frozen(node)
+        for decorator in inside(node)
+    ]
+
+
 def scan(root: Path) -> tuple[dict[str, list[str]], list[str]]:
     """Render the snapshot section of every module that has a frozen class.
 
@@ -192,6 +219,7 @@ def scan(root: Path) -> tuple[dict[str, list[str]], list[str]]:
         name = path.relative_to(root).as_posix()
         tree = ast.parse(source, filename=name)
         problems += _bare_deprecations(tree, name)
+        problems += _lmcache_deprecations(tree, name)
         lines = _module_lines(tree)
         if lines:
             sections[name] = lines

@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 from dataclasses import FrozenInstanceError, dataclass
 from typing import Protocol, runtime_checkable
 import enum
+import inspect
+import warnings
 
 # Third Party
 import pytest
@@ -87,29 +89,73 @@ def test_frozen_protocol_keeps_structural_checks() -> None:
     assert not isinstance(Other(), Runner)
 
 
-def test_deprecated_interface_marks_a_member() -> None:
+def test_deprecated_member_warns_once_and_names_the_replacement() -> None:
     class Plain:
         @deprecated_interface("run")
+        def run_old(self, n: int = 1) -> int:
+            """Old spelling of run."""
+            return n
+
+    with pytest.warns(
+        DeprecationWarning, match=r"Plain.run_old is deprecated: use run"
+    ):
+        assert Plain().run_old(2) == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert Plain().run_old() == 1
+    assert vars(Plain.run_old)["__deprecated_interface__"] == "run"
+    assert Plain.run_old.__name__ == "run_old"
+    assert Plain.run_old.__doc__ == "Old spelling of run."
+    assert str(inspect.signature(Plain.run_old)) == "(self, n: int = 1) -> int"
+
+
+def test_deprecated_member_without_replacement_still_warns() -> None:
+    @deprecated_interface()
+    def gone() -> int:
+        return 2
+
+    with pytest.warns(DeprecationWarning, match="gone is deprecated: .*no replacement"):
+        assert gone() == 2
+    assert vars(gone)["__deprecated_interface__"] == ""
+
+
+def test_deprecated_member_keeps_property_and_abstractmethod() -> None:
+    class Base(ABC):
+        @property
+        @deprecated_interface("size")
+        def length(self) -> int:
+            return 3
+
+        @abstractmethod
+        @deprecated_interface("run")
+        def run_old(self) -> int: ...
+
+    class Impl(Base):
         def run_old(self) -> int:
             return 1
 
-        @deprecated_interface()
-        def gone(self) -> int:
-            return 2
+    class Missing(Base):
+        pass
 
-    assert Plain().run_old() == 1
-    assert vars(Plain.run_old)["__deprecated_interface__"] == "run"
-    assert Plain().gone() == 2
-    assert vars(Plain.gone)["__deprecated_interface__"] == ""
+    with pytest.raises(TypeError):
+        Missing()  # type: ignore[abstract]
+    with pytest.warns(DeprecationWarning, match="length is deprecated"):
+        assert Impl().length == 3
+    assert Impl().run_old() == 1
 
 
-def test_deprecated_interface_marks_a_class() -> None:
-    @deprecated_interface("Newer")
+def test_deprecated_class_is_marked_not_wrapped() -> None:
     class Older:
         pass
+
+    marked = deprecated_interface("Newer")(Older)
 
     class Child(Older):
         pass
 
+    assert marked is Older
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert isinstance(Child(), Older)
     assert vars(Older)["__deprecated_interface__"] == "Newer"
     assert "__deprecated_interface__" not in vars(Child)

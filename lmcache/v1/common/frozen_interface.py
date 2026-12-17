@@ -4,14 +4,18 @@
 The rule: a frozen interface may not gain, lose or change a public member, a
 signature or its documented semantics without an approved design change.
 
-The decorators change no behaviour. ``tools/check_frozen_interfaces.py`` reads
-them from the source and compares the public surface of every frozen class with
-the committed snapshot ``tools/frozen_interfaces.lock``; see
-``docs/design/FROZEN_INTERFACES.md``.
+``frozen_interface`` changes no behaviour; ``deprecated_interface`` adds the
+``lmcache_deprecate`` warning to a function or method.
+``tools/check_frozen_interfaces.py`` reads them from the source and compares
+the public surface of every frozen class with the committed snapshot
+``tools/frozen_interfaces.lock``; see ``docs/design/FROZEN_INTERFACES.md``.
 """
 
 # Standard
 from typing import Any, Callable, Protocol, TypeVar
+
+# First Party
+from lmcache.v1.common.logging import lmcache_deprecate
 
 _ClassT = TypeVar("_ClassT", bound=type)
 _TargetT = TypeVar("_TargetT", bound=Callable[..., Any])
@@ -60,7 +64,8 @@ def deprecated_interface(
 
     A deprecated interface is kept exactly as it is. It follows the rule for a
     frozen interface, and no updates to it are accepted: callers should move to
-    the replacement.
+    the replacement. Inside a frozen class, use this decorator instead of
+    ``lmcache_deprecate``; the check rejects ``lmcache_deprecate`` there.
 
     Example::
 
@@ -74,13 +79,25 @@ def deprecated_interface(
             when there is no replacement.
 
     Returns:
-        A decorator that returns its target unchanged apart from the attribute
-        ``__deprecated_interface__``, which holds ``replacement`` (an empty
-        string for None). A ``Protocol`` class gets no attribute, as with
-        ``frozen_interface``.
+        A decorator. A function or method is wrapped with ``lmcache_deprecate``:
+        its first call emits a ``DeprecationWarning`` and a log warning, "<name>
+        is deprecated: use <replacement> instead", and name, docstring and
+        signature are kept. A class is returned unchanged, so subclassing and
+        ``isinstance`` are not affected, and constructing it does not warn.
+        Either target gets the attribute ``__deprecated_interface__``, which
+        holds ``replacement`` (an empty string for None). A ``Protocol`` class
+        gets no attribute, as with ``frozen_interface``. Put the decorator
+        below ``@property`` and ``@abstractmethod``.
     """
+    reason = (
+        f"use {replacement} instead"
+        if replacement
+        else "it is no longer maintained and has no replacement"
+    )
 
     def mark(target: _TargetT) -> _TargetT:
+        if not isinstance(target, type):
+            target = lmcache_deprecate(reason)(target)
         _mark(target, "__deprecated_interface__", replacement or "")
         return target
 

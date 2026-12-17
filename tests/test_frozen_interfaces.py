@@ -246,3 +246,26 @@ def test_bare_deprecated_interface_is_rejected(
     )
     assert _run(tree, "--update") == 1
     assert "@deprecated_interface()" in capsys.readouterr().out
+
+
+def test_lmcache_deprecate_in_frozen_class_is_rejected(
+    tree: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _SOURCE.replace(
+        '    @deprecated_interface("put")\n',
+        '    @lmcache_deprecate("use put")\n',
+    )
+    _write(tree, source)
+    assert _run(tree, "--update") == 1
+    out = capsys.readouterr().out
+    assert f"{_MODULE}:" in out and "@deprecated_interface" in out
+
+    _write(
+        tree,
+        _SOURCE
+        + "\n\nclass Loose:\n"
+        + '    @lmcache_deprecate("x")\n'
+        + "    def f(self) -> None:\n"
+        + "        pass\n",
+    )
+    assert _run(tree, "--update") == 0
