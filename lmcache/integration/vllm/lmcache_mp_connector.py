@@ -8,7 +8,6 @@ import sys
 import time
 
 # Third Party
-from vllm import envs as vllm_envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
     BlockRemoved,
@@ -50,6 +49,7 @@ except ImportError:
 
 
 # Third Party
+from vllm.distributed.utils import get_pp_indices
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -205,19 +205,17 @@ def _pp_layout_tag(vllm_config: "VllmConfig") -> str:
         vllm_config: The active vLLM configuration.
 
     Returns:
-        ``p<stages>``, or ``p<stages>-layers<a>_<b>...`` when
-        ``VLLM_PP_LAYER_PARTITION`` moves layers between stages. Empty without
+        The layer count of each stage, such as ``14_14``. Empty without
         pipeline parallelism, so those engines keep their existing cache keys.
     """
     pp_size = vllm_config.parallel_config.pipeline_parallel_size
     if pp_size <= 1:
         return ""
-    partition = vllm_envs.VLLM_PP_LAYER_PARTITION
-    if not partition:
-        return f"p{pp_size}"
-    # Tags become part of L2 file names, so keep commas and spaces out.
-    layers = partition.replace(" ", "").replace(",", "_")
-    return f"p{pp_size}-layers{layers}"
+    num_layers = vllm_config.model_config.get_total_num_hidden_layers()
+    # Ask vLLM for the split: it applies VLLM_PP_LAYER_PARTITION, and its
+    # default for uneven layer counts can change between versions.
+    stages = [get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)]
+    return "_".join(str(end - start) for start, end in stages)
 
 
 _MAX_LCM_EXPANSION_FACTOR = 4

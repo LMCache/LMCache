@@ -31,8 +31,8 @@ _TAG_KEY = "lmcache.tag.pp_layout"
 _PARTITION_ENV = "VLLM_PP_LAYER_PARTITION"
 
 
-def _layout_tag(tp: int, pp: int) -> str:
-    """Resolve the layout tag of an engine with the given parallel sizes."""
+def _layout_tag(tp: int, pp: int, num_layers: int = 28) -> str:
+    """Resolve the layout tag of an engine serving a ``num_layers`` model."""
     # Third Party
     from vllm.config import ParallelConfig
 
@@ -40,7 +40,9 @@ def _layout_tag(tp: int, pp: int) -> str:
     from lmcache.integration.vllm.lmcache_mp_connector import _pp_layout_tag
 
     parallel_config = ParallelConfig(tensor_parallel_size=tp, pipeline_parallel_size=pp)
-    return _pp_layout_tag(SimpleNamespace(parallel_config=parallel_config))  # type: ignore[arg-type]
+    model_config = SimpleNamespace(get_total_num_hidden_layers=lambda: num_layers)
+    config = SimpleNamespace(parallel_config=parallel_config, model_config=model_config)
+    return _pp_layout_tag(config)  # type: ignore[arg-type]
 
 
 def _apply(tag: str, configs: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -100,17 +102,30 @@ def test_same_split_gets_the_same_identity():
 
 
 @requires_vllm
-def test_layer_partition_participates_in_the_tag(monkeypatch: pytest.MonkeyPatch):
-    """The partition moves layers between stages of the same stage count."""
-    even = _layout_tag(1, 2)
-    monkeypatch.setenv(_PARTITION_ENV, "10,18")
-    front_light = _layout_tag(1, 2)
-    monkeypatch.setenv(_PARTITION_ENV, "18,10")
-    front_heavy = _layout_tag(1, 2)
+def test_the_tag_lists_the_layers_of_each_stage(monkeypatch: pytest.MonkeyPatch):
+    """It follows vLLM's split, so a new default split gets a new tag."""
+    # Third Party
+    from vllm.distributed.utils import get_pp_indices
 
-    assert len({even, front_light, front_heavy}) == 3
-    # A partition does not make a pipeline of an engine without one.
-    assert _layout_tag(2, 1) == ""
+    stages = [get_pp_indices(30, rank, 4) for rank in range(4)]
+    assert _layout_tag(1, 4, num_layers=30) == "_".join(
+        str(end - start) for start, end in stages
+    )
+
+    monkeypatch.setenv(_PARTITION_ENV, "10, 18")
+    assert _layout_tag(1, 2) == "10_18"
+    monkeypatch.setenv(_PARTITION_ENV, "18,10")
+    assert _layout_tag(1, 2) == "18_10"
+
+
+@requires_vllm
+def test_an_explicit_default_partition_shares_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Spelling out the default split does not change what a rank holds."""
+    default = _layout_tag(1, 2)
+    monkeypatch.setenv(_PARTITION_ENV, "14,14")
+    assert _layout_tag(1, 2) == default == "14_14"
 
 
 @requires_vllm
@@ -127,5 +142,5 @@ def test_a_client_cannot_choose_the_layout():
     """A request may only reach objects laid out the way its engine does."""
     engine_tag = _layout_tag(1, 2)
 
-    assert _apply(engine_tag, {_TAG_KEY: "p4"}) == {_TAG_KEY: engine_tag}
-    assert _apply("", {_TAG_KEY: "p2"}) is None
+    assert _apply(engine_tag, {_TAG_KEY: "7_7_7_7"}) == {_TAG_KEY: engine_tag}
+    assert _apply("", {_TAG_KEY: "14_14"}) is None
