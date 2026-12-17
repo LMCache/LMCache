@@ -12,6 +12,12 @@ use pyo3::types::{PyBytes, PyIterator, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(super) enum BatchBuildError {
+    TooManyKeys,
+    Allocation,
+}
+
 enum ObjectKeyBatchData {
     Grid {
         hashes: HashBytes,
@@ -65,23 +71,40 @@ pub(super) struct ObjectKeyBatch {
 
 impl ObjectKeyBatch {
     pub(super) fn from_parts<'a>(
-        chunk_hashes: impl ExactSizeIterator<Item = &'a [u8]>,
+        chunk_hashes: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
         kv_ranks: Vec<BigInt>,
         context: Arc<ObjectKeyContext>,
-    ) -> Option<Self> {
-        let len = chunk_hashes.len().checked_mul(kv_ranks.len())?;
+    ) -> Result<Self, BatchBuildError> {
+        let len = chunk_hashes
+            .len()
+            .checked_mul(kv_ranks.len())
+            .and_then(|len| isize::try_from(len).ok())
+            .ok_or(BatchBuildError::TooManyKeys)?;
         if len == 0 {
-            return Some(Self::from_data(ObjectKeyBatchData::Keys(Vec::new()), 0));
+            return Ok(Self::from_data(ObjectKeyBatchData::Keys(Vec::new()), 0));
         }
-        let len = isize::try_from(len).ok()?;
+        let hash_bytes = chunk_hashes
+            .clone()
+            .try_fold(0usize, |total, hash| total.checked_add(hash.len()))
+            .ok_or(BatchBuildError::Allocation)?;
+        let offset_count = chunk_hashes
+            .len()
+            .checked_add(1)
+            .ok_or(BatchBuildError::Allocation)?;
         let mut hashes = Vec::new();
-        let mut hash_offsets = Vec::with_capacity(chunk_hashes.len() + 1);
+        hashes
+            .try_reserve(hash_bytes)
+            .map_err(|_| BatchBuildError::Allocation)?;
+        let mut hash_offsets = Vec::new();
+        hash_offsets
+            .try_reserve(offset_count)
+            .map_err(|_| BatchBuildError::Allocation)?;
         hash_offsets.push(0);
         for hash in chunk_hashes {
             hashes.extend_from_slice(hash);
             hash_offsets.push(hashes.len());
         }
-        Some(Self::from_data(
+        Ok(Self::from_data(
             ObjectKeyBatchData::Grid {
                 hashes: HashBytes::Owned(hashes),
                 hash_ranges: HashRanges::Offsets(hash_offsets),
@@ -237,7 +260,10 @@ impl ObjectKeyBatch {
             kv_ranks,
             context.shared(),
         )
-        .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
+        .map_err(|error| match error {
+            BatchBuildError::TooManyKeys => PyOverflowError::new_err("too many keys in batch"),
+            BatchBuildError::Allocation => PyMemoryError::new_err("cannot allocate batch hashes"),
+        })
     }
 
     /// Build a batch from fixed-width hashes in the chunk range [start, end).
