@@ -59,6 +59,13 @@ UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
 partial chunk of a prompt); see :func:`is_unfull_chunk` and
 :func:`is_l1_only`."""
 
+REPLACES_UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.replaces_unfull_chunk"
+"""``extra_attributes`` entry on an unfull chunk's key: the ``chunk_hash``
+(bytes) of the older unfull chunk it replaces, one its own request read and
+no lookup asks for again. The unfull-chunk L1's eviction policy evicts that
+key first once this one is written. The old key has the same identity but
+for the hash."""
+
 
 def _lookup_kv_ranks(
     ipc_key: "IPCCacheServerKey", tp_replicas: int, dcp_shards: int

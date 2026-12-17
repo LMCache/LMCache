@@ -102,6 +102,8 @@ def _get_prefetch_write_tag(request_id: PrefetchRequestId) -> str:
 def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
     """Return the L1 staging bytes a request needs if every cell is loaded
     from L2.
+    Counts at most ``sliding_window_size`` cells of a windowed row in separate
+    object groups case.
 
     Args:
         key_groups: The request's rows.
@@ -110,7 +112,11 @@ def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
         The summed object size of every key in every row.
     """
     return sum(
-        len(group.keys)
+        (
+            min(len(group.keys), group.sliding_window_size)
+            if group.sliding_window_size > 0
+            else len(group.keys)
+        )
         * get_size_bytes(group.layout_desc.shapes, group.layout_desc.dtypes)
         for group in key_groups
     )
@@ -1221,12 +1227,19 @@ class PrefetchController(StorageControllerInterface):
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
+        waits. Account for outstanding lookups once per non-empty pass.
         """
-        while self._high_priority_queue or self._pending_queue:
-            queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
-                return
+        queue = self._high_priority_queue or self._pending_queue
+        if not queue:
+            return
+
+        # Only the loop thread advances existing requests, between passes.
+        lookup_bytes = sum(
+            request.get_max_load_bytes()
+            for request in self._in_flight_requests.values()
+            if request.phase == PrefetchPhase.LOOKUP
+        )
+        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
             request_id, spec = queue.popleft()
             try:
                 self._start_lookup_phase(request_id, spec)
@@ -1236,7 +1249,16 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-    def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
+            queue = self._high_priority_queue or self._pending_queue
+            if not queue:
+                return
+            request = self._in_flight_requests.get(request_id)
+            if request is not None and request.phase == PrefetchPhase.LOOKUP:
+                lookup_bytes += request.get_max_load_bytes()
+
+    def _can_admit_new_prefetch(
+        self, spec: PrefetchTaskSpec, lookup_bytes: int
+    ) -> bool:
         """Return whether the pending request ``spec`` may start now.
 
         The request can be admitted when both of the following conditions
@@ -1252,16 +1274,12 @@ class PrefetchController(StorageControllerInterface):
 
         Args:
             spec: The request at the head of the pending queue.
+            lookup_bytes: Worst-case load bytes for all outstanding lookups.
 
         Returns:
             True if ``spec`` may start.
         """
         request_bytes = _get_max_load_bytes(spec.key_groups)
-        lookup_bytes = sum(
-            request.get_max_load_bytes()
-            for request in self._in_flight_requests.values()
-            if request.phase == PrefetchPhase.LOOKUP
-        )
         target_l1_indices = {
             self._l2_affinity[adapter_idx]
             for adapter_idx in self._l2_adapters

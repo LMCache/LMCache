@@ -421,10 +421,20 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
-        leader_id = self._sync_leader_int(
-            self.instance_id if self.is_lookup_leader else 0
+        # A pipeline stage can have no recurrent layers. Agree on the lookup
+        # status tensor shape across the mesh when sharing the leader ID.
+        lookup_config = torch.tensor(
+            [
+                self.instance_id if self.is_lookup_leader else 0,
+                int(any(group.recurrent_state for group in self._kv_groups)),
+            ],
+            dtype=torch.int64,
+            device="cpu",
         )
+        self._parallel_all_reduce(lookup_config, dist.ReduceOp.MAX)
+        leader_id, has_recurrent_groups = lookup_config.tolist()
         self._engine_id = f"sglang-{leader_id}"
+        self._report_full_prefetch_hits = bool(has_recurrent_groups)
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
@@ -1011,10 +1021,14 @@ class UnifiedLMCacheMPConnector:
         return operation
 
     def poll_lookup(self, operation: LMCacheLookupOperation) -> Optional[int]:
-        """Return total hit tokens, or ``None`` while lookup+prefetch runs."""
+        """Return total hit tokens, or ``None`` while lookup+prefetch runs.
+
+        With recurrent state on any stage, also record advisory FULL coverage
+        on the completed operation on every rank.
+        """
         if operation.total_hit_tokens is not None:
             return operation.total_hit_tokens
-        result = -1
+        result = full_result = -1
         # LOOKUP is leader-owned, so its status reduction also carries health.
         if self.is_lookup_leader and not self.is_healthy:
             result = 0
@@ -1033,26 +1047,33 @@ class UnifiedLMCacheMPConnector:
                 elif not operation.completion_future.query():
                     result = -1
                 else:
-                    matched_tokens = operation.completion_future.result(timeout=0)
-                    # QUERY_PREFETCH_STATUS returns None while the server-side
-                    # prefetch is still running. Retire this short-lived query
-                    # future so a later scheduler pass submits another poll;
-                    # unlike WAIT_PREFETCH_STATUS, no server worker remains
-                    # blocked for the lifetime of the prefetch operation.
+                    status = operation.completion_future.result(timeout=0)
+                    # A later scheduler pass polls again while the server
+                    # reports no restorable boundary.
                     operation.completion_future = None
-                    result = -1 if matched_tokens is None else int(matched_tokens)
+                    if status.restorable_hit_tokens is not None:
+                        result = status.restorable_hit_tokens
+                    if status.full_hit_tokens is not None:
+                        full_result = status.full_hit_tokens
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
                 )
                 result = 0
 
-        if self._pp_progress is not None:
-            vote = torch.tensor([result], dtype=torch.int64, device="cpu")
-            if self.tp_size > 1:
-                dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=self.tp_group)
-            self._pp_progress.forward(vote)
-            result = int(vote.item())
+        if self._pp_progress is not None or self._report_full_prefetch_hits:
+            hit_counts = torch.tensor(
+                [result, full_result], dtype=torch.int64, device="cpu"
+            )
+            if self._pp_progress is None:
+                self._parallel_all_reduce(hit_counts, dist.ReduceOp.MAX)
+            else:
+                if self.tp_size > 1:
+                    dist.all_reduce(
+                        hit_counts, op=dist.ReduceOp.MAX, group=self.tp_group
+                    )
+                self._pp_progress.forward(hit_counts)
+            result, full_result = hit_counts.tolist()
         else:
             result = self._sync_leader_int(result)
         if result < 0:
@@ -1061,6 +1082,8 @@ class UnifiedLMCacheMPConnector:
             _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
         )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
+        if self._report_full_prefetch_hits:
+            operation.full_hit_tokens = min(max(result, full_result), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
         if operation.total_hit_tokens > previous_store_end:
@@ -1617,8 +1640,14 @@ class UnifiedLMCacheMPConnector:
         if start >= end:
             return
 
-        if self.is_lookup_leader:
-            key = self._create_key(operation, start=start, end=end, worker_id=None)
+        # The server releases an unfull chunk at any unaligned end, and this
+        # lookup's chunk-aligned hit locked none: send whole chunks only. The
+        # chunk holding ``end`` stays locked for the retrieve.
+        release_end = end // self.chunk_size * self.chunk_size
+        if self.is_lookup_leader and start < release_end:
+            key = self._create_key(
+                operation, start=start, end=release_end, worker_id=None
+            )
             self._track_control_future(
                 self._req_client.free_lookup_locks(key, self.kv_world_size)
             )

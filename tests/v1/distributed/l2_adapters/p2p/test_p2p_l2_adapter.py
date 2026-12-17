@@ -142,6 +142,24 @@ def _poll_store_result(adapter: P2PL2Adapter, task_id: int):
     raise AssertionError("the store task did not complete")
 
 
+def _lock_on_peer(
+    adapter: P2PL2Adapter,
+    req_client: MagicMock,
+    keys: list[ObjectKey],
+    sizes: list[int],
+) -> None:
+    """Look up and lock ``keys`` on the mocked peer, which holds each of them."""
+    addresses = [
+        TransferChannelAddress(offset=100 * (i + 1), size=size)
+        for i, size in enumerate(sizes)
+    ]
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=1)
+    req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+    task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+    bitmap = adapter.query_lookup_and_lock_result(task_id)
+    assert bitmap is not None and bitmap.popcount() == len(keys)
+
+
 @contextmanager
 def _adapter(
     lookup_timeout_s: float = 10.0,
@@ -763,6 +781,57 @@ def test_load_reads_into_local_objects():
         assert bitmap is not None
         assert bitmap.test(0) is True
         assert bitmap.test(1) is False
+
+
+def test_status_counts_only_the_objects_read() -> None:
+    keys = [_key(0), _key(1)]
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+        _lock_on_peer(adapter, req_client, keys, [10, 20])
+        objects = [
+            MagicMock(shm_offset=1000, shm_byte_length=10),
+            MagicMock(shm_offset=2000, shm_byte_length=20),
+        ]
+        task_id = adapter.submit_load_task(keys, objects)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False, succeeded_mask=[False, False]
+        )
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 0
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False, True]
+        )
+        adapter.query_load_result(task_id)
+        assert adapter.report_status()["loaded_bytes"] == 20
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True, True]
+        )
+        adapter.query_load_result(adapter.submit_load_task(keys, objects))
+
+        status = adapter.report_status()
+        assert status["loaded_objects"] == 3
+        assert status["loaded_bytes"] == 50
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 3
+        assert adapter.report_status()["loaded_bytes"] == 50
+
+
+def test_status_does_not_count_a_timed_out_load() -> None:
+    keys = [_key(0)]
+    with _adapter(load_timeout_s=0.0) as (adapter, req_client, _tc_ctx, tc_client, _n):
+        _lock_on_peer(adapter, req_client, keys, [10])
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        objects = [MagicMock(shm_offset=1000, shm_byte_length=10)]
+        task_id = adapter.submit_load_task(keys, objects)
+        time.sleep(0.01)
+
+        assert adapter.query_load_result(task_id).test(0) is False
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
 
 
 def test_load_not_finished_returns_none():
