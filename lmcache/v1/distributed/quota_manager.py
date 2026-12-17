@@ -31,10 +31,13 @@ import threading
 
 # First Party
 from lmcache.v1.distributed.internal_api import QuotaEntry
-from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    DurableComponent,
+    PersistenceType,
+)
 
 
-class QuotaManager:
+class QuotaManager(DurableComponent):
     """Thread-safe registry of byte quotas keyed by ``cache_salt``.
 
     Quotas are dynamic — CRUD operations (``set_quota``, ``delete_quota``)
