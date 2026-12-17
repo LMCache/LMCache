@@ -19,6 +19,7 @@ import time
 import weakref
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_l1_only
 from lmcache.v1.distributed.config import EvictionConfig
@@ -206,6 +207,7 @@ class InFlightStoreTask:
 # Main class
 
 
+@frozen_interface
 class StoreController(StorageControllerInterface):
     """
     Asynchronously stores L1 data to L2 adapters after write completion.

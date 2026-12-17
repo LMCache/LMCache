@@ -9,7 +9,11 @@ and can operate on it.
 # Standard
 from abc import ABC, abstractmethod
 
+# First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 
+
+@frozen_interface
 class StorageControllerInterface(ABC):
     @abstractmethod
     def start(self):

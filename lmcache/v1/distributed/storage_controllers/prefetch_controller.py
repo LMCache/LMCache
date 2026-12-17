@@ -28,6 +28,7 @@ import threading
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
@@ -571,6 +572,7 @@ class _AdmissionWakeListener(L1ManagerListener):
         pass
 
 
+@frozen_interface
 class PrefetchController(StorageControllerInterface):
     """
     Asynchronously prefetches data from L2 adapters into L1 memory.

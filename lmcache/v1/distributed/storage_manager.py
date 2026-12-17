@@ -14,6 +14,7 @@ import time
 # First Party
 from lmcache.lmcache_native import PeriodicEventNotifier
 from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger, lmcache_deprecate
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
@@ -124,6 +125,7 @@ def _validate_write_targets(
         raise ValueError("The write policy must place every key exactly once")
 
 
+@frozen_interface
 class StorageManager:
     def __init__(self, config: StorageManagerConfig) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.

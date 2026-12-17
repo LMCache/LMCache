@@ -16,6 +16,7 @@ import enum
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
 from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
@@ -181,6 +182,7 @@ class MemoryResidency(str, enum.Enum):
     read the bytes into a device region of their own."""
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class MemoryTags:
     """The intrinsic memory properties of an L1 manager or an L2 adapter.
@@ -336,6 +338,7 @@ class CapacitySnapshot:
     modules: tuple["ModuleMemoryCapacity", ...]
 
 
+@frozen_interface
 @dataclass(frozen=True, init=False)
 class ObjectKey:
     """
@@ -638,6 +641,7 @@ class KeyListPage:
     verbatim to the next call to fetch the next page."""
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class GroupedObjectKeys:
     """The object keys of one ``(object group, kv rank)`` row of a prefetch.
@@ -679,6 +683,7 @@ class GroupedObjectKeys:
             )
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchTaskSpec:
     """A prefetch request: which objects to make resident in L1, and how.
@@ -743,6 +748,7 @@ class PrefetchTaskSpec:
         return {row.object_group_id: row.layout_desc for row in self.key_groups}
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchHandle:
     """Opaque handle returned by ``StorageManager.submit_prefetch_task``.
@@ -769,6 +775,7 @@ class PrefetchHandle:
     order; ``FULL_ATTENTION_WINDOW_CHUNKS`` for a full-attention group."""
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchResult:
     """The outcome of a prefetch task, one bitmap per key group of the task.
