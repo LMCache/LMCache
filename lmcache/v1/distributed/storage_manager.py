@@ -715,14 +715,14 @@ class StorageManager:
 
         Args:
             keys (list[ObjectKey]): List of object keys to delete.
-            force (bool): When True, delete even read/write-locked keys; else
-                skip them.
+            force (bool): When True, delete even read/write-locked or pinned
+                keys; else skip them.
             l1_manager_id: Only delete the keys in this L1 manager.
 
         Returns:
             tuple[int, int]: ``(deleted, skipped)`` -- the number of keys removed
-                and the number refused because they were locked (non-force only).
-                A key is skipped if any L1 copy remains locked.
+                and the number refused because they were locked or pinned
+                (non-force only). A key is skipped if any L1 copy remains locked.
                 Missing keys are a no-op, so the operation is idempotent.
         """
         results: dict[ObjectKey, L1Error] = {}

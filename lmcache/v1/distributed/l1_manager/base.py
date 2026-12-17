@@ -6,7 +6,9 @@ from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
+import math
 import threading
+import time
 import weakref
 
 # First Party
@@ -101,6 +103,13 @@ class L1ObjectState:
     ``_pop_staging``, so a buffer whose logical size is narrowed in
     between (``MemoryObj.set_used_size`` after serialization) does not
     leave phantom staging bytes behind. """
+
+    pinned_until: float = 0.0
+    """ ``time.monotonic()`` at which the cache pin ends; 0 means no pin. """
+
+    def is_pinned(self) -> bool:
+        """Whether a cache pin still holds the object."""
+        return self.pinned_until > time.monotonic()
 
 
 def l1_mgr_synchronized(func):
@@ -807,8 +816,8 @@ class BaseL1Manager(L1ManagerInterface):
 
         Errors:
             KEY_NOT_EXIST: The key does not exist.
-            KEY_IS_LOCKED: The key is read-locked, or a live staging object
-                exists for it, so it cannot be deleted. Never returned when
+            KEY_IS_LOCKED: The key is read-locked or pinned, or a live staging
+                object exists for it, so it cannot be deleted. Never returned when
                 ``force`` is True.
         """
         need_to_free: list[MemoryObj] = []
@@ -834,7 +843,7 @@ class BaseL1Manager(L1ManagerInterface):
                 continue
 
             locked = entry.read_lock.is_locked()
-            if locked and not force:
+            if not force and (locked or entry.is_pinned()):
                 ret[key] = L1Error.KEY_IS_LOCKED
                 continue
             if locked:
@@ -917,8 +926,8 @@ class BaseL1Manager(L1ManagerInterface):
                 every staging object. This may corrupt in-flight
                 store/prefetch operations. If False (default), only clear
                 unlocked resident objects and staging objects whose write
-                lock expired, keeping read-locked objects and live staging
-                objects intact.
+                lock expired, keeping read-locked or pinned objects and live
+                staging objects intact.
         """
         if force:
             staging_count = sum(len(per_tag) for per_tag in self._staging.values())
@@ -964,7 +973,7 @@ class BaseL1Manager(L1ManagerInterface):
         locked_count = 0
 
         for key, entry in list(self._objects.items()):
-            if entry.read_lock.is_locked():
+            if entry.read_lock.is_locked() or entry.is_pinned():
                 locked_count += 1
                 continue
             keys_to_clear.append(key)
@@ -989,15 +998,38 @@ class BaseL1Manager(L1ManagerInterface):
 
         logger.info(
             "L1Manager: cleared %d objects and %d expired staging objects, "
-            "%d locked objects and %d staging objects remaining.",
+            "%d locked or pinned objects and %d staging objects remaining.",
             len(keys_to_clear),
             reclaimed_count,
             locked_count,
             staging_count,
         )
 
+    @l1_mgr_synchronized
+    def set_cache_pins(
+        self, keys: list[ObjectKey], pinned: bool, ttl_s: float | None
+    ) -> None:
+        """Pin or unpin the ``keys``.
+
+        Eviction and non-forced deletes and clears keep a pinned object. The
+        pin belongs to the object: a key that is not resident is ignored, and
+        a temporary object is still deleted after its last read.
+
+        Args:
+            keys: The keys to pin or unpin.
+            pinned: True pins; False unpins.
+            ttl_s: Seconds until the pin ends. None keeps it until unpinned.
+        """
+        until = 0.0
+        if pinned:
+            until = math.inf if ttl_s is None else time.monotonic() + ttl_s
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is not None:
+                entry.pinned_until = until
+
     def is_key_evictable(self, key: ObjectKey) -> bool:
-        """Check if a key is eligible for eviction (not locked).
+        """Check if a key is eligible for eviction (not locked or pinned).
 
         This method does NOT acquire the global L1Manager lock.
         ``delete()`` will check again and safely reject a key
@@ -1007,11 +1039,16 @@ class BaseL1Manager(L1ManagerInterface):
             key: The object key to check.
 
         Returns:
-            True if the key has a resident object that is not read-locked,
-            or a staging object whose write lock expired; False otherwise.
+            True if the key has a resident object that is neither read-locked
+            nor pinned, or a staging object whose write lock expired; False
+            otherwise.
         """
         entry = self._objects.get(key, None)
-        if entry is not None and not entry.read_lock.is_locked():
+        if (
+            entry is not None
+            and not entry.read_lock.is_locked()
+            and not entry.is_pinned()
+        ):
             return True
         per_tag = self._staging.get(key, None)
         if per_tag is None:

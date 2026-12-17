@@ -102,7 +102,7 @@ class MoveActionEntry:
 @dataclass(frozen=True)
 class DeleteActionEntry:
     """``delete`` entry of ``POST /cache/actions``: remove keys from one L1
-    manager or L2 adapter; L2 pins hold.
+    manager or L2 adapter; pinned keys stay.
 
     Raises:
         ValueError: no keys, a key that cannot convert into an ``ObjectKey``, or
@@ -123,8 +123,9 @@ class DeleteActionEntry:
 
 @dataclass(frozen=True)
 class PinActionEntry:
-    """``pin`` entry of ``POST /cache/actions``: set (``pinned``) or clear an L2
-    adapter's eviction protection for keys, for ``ttl_s`` seconds if given.
+    """``pin`` entry of ``POST /cache/actions``: set (``pinned``) or clear
+    eviction protection for keys in one L1 manager or L2 adapter, for ``ttl_s``
+    seconds if given. In L1 only resident keys can be pinned.
 
     Raises:
         ValueError: no keys, a key that cannot convert into an ``ObjectKey``, a

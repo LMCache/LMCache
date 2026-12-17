@@ -347,6 +347,12 @@ class L1ManagerInterface(Protocol):
         """Drop every object this L1 is allowed to drop."""
         ...
 
+    def set_cache_pins(
+        self, keys: list[ObjectKey], pinned: bool, ttl_s: float | None
+    ) -> None:
+        """Pin resident keys, for ``ttl_s`` seconds if given, or unpin them."""
+        ...
+
     def is_key_evictable(self, key: ObjectKey) -> bool:
         """Whether eviction may delete the key now."""
         ...

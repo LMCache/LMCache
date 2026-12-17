@@ -123,7 +123,6 @@ def test_pin_unpin_and_delete_target_the_l2_adapter_id(logger):
     actions = [
         Pin([key], location, True, 10),
         Pin([key], location, False),
-        Pin([key], Location(Tier.L1, 0, "mp")),
         Delete([pinned, key], location),
         Delete([key], Location(Tier.L2, 5, "mp")),
     ]
@@ -138,7 +137,29 @@ def test_pin_unpin_and_delete_target_the_l2_adapter_id(logger):
     ]
     assert not other.mock_calls
     assert _skips(logger) == [
-        f"Cache action {actions[4].id} skipped: no L2 index 5 on this server"
+        f"Cache action {actions[3].id} skipped: no L2 index 5 on this server"
+    ]
+
+
+def test_pin_and_unpin_target_the_l1_manager_id(logger):
+    key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
+    other = Mock(l1_manager_id=0)
+    manager = Mock(l1_manager_id=1)
+    actions = [
+        Pin([key], Location(Tier.L1, 1, "mp"), True, 10),
+        Pin([key], Location(Tier.L1, 1, "mp"), False),
+        Pin([key], Location(Tier.L1, 7, "mp")),
+    ]
+
+    JobExecutor(SimpleNamespace(l1_managers=lambda: [other, manager])).execute(actions)
+
+    assert manager.mock_calls == [
+        call.set_cache_pins([key], True, 10),
+        call.set_cache_pins([key], False, None),
+    ]
+    assert not other.mock_calls
+    assert _skips(logger) == [
+        f"Cache action {actions[2].id} skipped: no L1 index 7 on this server"
     ]
 
 

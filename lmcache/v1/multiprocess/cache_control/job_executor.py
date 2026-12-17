@@ -112,16 +112,20 @@ class JobExecutor:
 
     def _pin(self, action: Pin, keys: list[ObjectKey]) -> None:
         loc = action.location
-        if loc.tier is not Tier.L2:
-            logger.debug("Cache action %d skipped", action.id)
-            return
-        for descriptor, adapter in self._storage.l2_adapters():
-            if descriptor.index == loc.index:
-                adapter.set_cache_pins(keys, action.pinned, action.ttl_s)
-                return
+        if loc.tier is Tier.L1:
+            for manager in self._storage.l1_managers():
+                if manager.l1_manager_id == loc.index:
+                    manager.set_cache_pins(keys, action.pinned, action.ttl_s)
+                    return
+        elif loc.tier is Tier.L2:
+            for descriptor, adapter in self._storage.l2_adapters():
+                if descriptor.index == loc.index:
+                    adapter.set_cache_pins(keys, action.pinned, action.ttl_s)
+                    return
         logger.debug(
-            "Cache action %d skipped: no L2 index %d on this server",
+            "Cache action %d skipped: no %s index %d on this server",
             action.id,
+            loc.tier.name,
             loc.index,
         )
 

@@ -87,7 +87,7 @@ async def delete_cache_objects(
     """Delete a caller-supplied list of object keys from L1, L2, or both.
 
     ``tier`` selects the tier(s) (``l1`` / ``l2`` / ``all``); ``force`` deletes
-    L1 keys even if locked.
+    L1 keys even if locked or pinned.
 
     Responses:
         200: ``{"deleted", "skipped", "ok"[, "error"]}``.
