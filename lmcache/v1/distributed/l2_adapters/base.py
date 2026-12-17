@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -38,6 +39,7 @@ L2TaskId = int
 _EMPTY_BY_CACHE_SALT: Mapping[str, int] = MappingProxyType({})
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class AdapterUsage:
     """Unified usage report for an L2 adapter.
@@ -82,6 +84,7 @@ class AdapterUsage:
         return self.total_bytes_used / self.total_capacity_bytes
 
 
+@frozen_interface
 class L2AdapterInterface(ABC):
     """
     The abstracted interface for L2 I/O adapters.

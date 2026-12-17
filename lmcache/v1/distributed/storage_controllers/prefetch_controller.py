@@ -28,11 +28,13 @@ import threading
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FetchingPolicy,
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryResidency,
     MemoryTags,
     ObjectKey,
@@ -102,6 +104,8 @@ def _get_prefetch_write_tag(request_id: PrefetchRequestId) -> str:
 def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
     """Return the L1 staging bytes a request needs if every cell is loaded
     from L2.
+    Counts at most ``sliding_window_size`` cells of a windowed row in separate
+    object groups case.
 
     Args:
         key_groups: The request's rows.
@@ -110,7 +114,11 @@ def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
         The summed object size of every key in every row.
     """
     return sum(
-        len(group.keys)
+        (
+            min(len(group.keys), group.sliding_window_size)
+            if group.sliding_window_size > 0
+            else len(group.keys)
+        )
         * get_size_bytes(group.layout_desc.shapes, group.layout_desc.dtypes)
         for group in key_groups
     )
@@ -565,6 +573,7 @@ class _AdmissionWakeListener(L1ManagerListener):
         pass
 
 
+@frozen_interface
 class PrefetchController(StorageControllerInterface):
     """
     Asynchronously prefetches data from L2 adapters into L1 memory.
@@ -694,7 +703,7 @@ class PrefetchController(StorageControllerInterface):
                 "lmcache_mp.num_inflight_l2_loads",
                 "L2 -> L1 prefetch load tasks currently executing, per adapter",
                 lambda: (
-                    PrefetchController._gauge_target.get_inflight_loads_observations()
+                    PrefetchController._gauge_target._get_inflight_loads_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -704,7 +713,7 @@ class PrefetchController(StorageControllerInterface):
                 "lmcache_mp.inflight_load_memory_usage_bytes",
                 "L1 bytes reserved by in-flight L2 -> L1 prefetch loads, per adapter",
                 lambda: (
-                    PrefetchController._gauge_target.get_inflight_load_bytes_observations()
+                    PrefetchController._gauge_target._get_inflight_load_bytes_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -717,7 +726,7 @@ class PrefetchController(StorageControllerInterface):
                     "tagged by ``state`` (active or draining)."
                 ),
                 lambda: (
-                    PrefetchController._gauge_target.get_adapter_state_observations()
+                    PrefetchController._gauge_target._get_adapter_state_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -820,7 +829,7 @@ class PrefetchController(StorageControllerInterface):
 
     def abandon_prefetch_request(
         self, request_id: PrefetchRequestId
-    ) -> dict[ObjectKey, int]:
+    ) -> dict[ObjectKey, L1ManagerId]:
         """
         Give up a prefetch request whose result nobody will retrieve.
 
@@ -868,7 +877,7 @@ class PrefetchController(StorageControllerInterface):
             "num_draining_adapters": len(self._draining),
         }
 
-    def get_adapter_state_observations(
+    def _get_adapter_state_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return ``(count, {"state": ...})`` pairs for active and draining
@@ -900,7 +909,7 @@ class PrefetchController(StorageControllerInterface):
                 bytes_by_adapter[idx] += reserved
         return {idx: (counts[idx], bytes_by_adapter[idx]) for idx in counts}
 
-    def get_inflight_loads_observations(
+    def _get_inflight_loads_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return per-adapter ``(task_count, attributes)`` pairs for the
@@ -915,7 +924,7 @@ class PrefetchController(StorageControllerInterface):
             )
         return observations
 
-    def get_inflight_load_bytes_observations(
+    def _get_inflight_load_bytes_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return per-adapter ``(reserved_bytes, attributes)`` pairs for the
@@ -1221,12 +1230,19 @@ class PrefetchController(StorageControllerInterface):
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits.
+        waits. Account for outstanding lookups once per non-empty pass.
         """
-        while self._high_priority_queue or self._pending_queue:
-            queue = self._high_priority_queue or self._pending_queue
-            if not self._can_admit_new_prefetch(queue[0][1]):
-                return
+        queue = self._high_priority_queue or self._pending_queue
+        if not queue:
+            return
+
+        # Only the loop thread advances existing requests, between passes.
+        lookup_bytes = sum(
+            request.get_max_load_bytes()
+            for request in self._in_flight_requests.values()
+            if request.phase == PrefetchPhase.LOOKUP
+        )
+        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
             request_id, spec = queue.popleft()
             try:
                 self._start_lookup_phase(request_id, spec)
@@ -1236,7 +1252,16 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-    def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
+            queue = self._high_priority_queue or self._pending_queue
+            if not queue:
+                return
+            request = self._in_flight_requests.get(request_id)
+            if request is not None and request.phase == PrefetchPhase.LOOKUP:
+                lookup_bytes += request.get_max_load_bytes()
+
+    def _can_admit_new_prefetch(
+        self, spec: PrefetchTaskSpec, lookup_bytes: int
+    ) -> bool:
         """Return whether the pending request ``spec`` may start now.
 
         The request can be admitted when both of the following conditions
@@ -1252,16 +1277,12 @@ class PrefetchController(StorageControllerInterface):
 
         Args:
             spec: The request at the head of the pending queue.
+            lookup_bytes: Worst-case load bytes for all outstanding lookups.
 
         Returns:
             True if ``spec`` may start.
         """
         request_bytes = _get_max_load_bytes(spec.key_groups)
-        lookup_bytes = sum(
-            request.get_max_load_bytes()
-            for request in self._in_flight_requests.values()
-            if request.phase == PrefetchPhase.LOOKUP
-        )
         target_l1_indices = {
             self._l2_affinity[adapter_idx]
             for adapter_idx in self._l2_adapters

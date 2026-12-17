@@ -36,7 +36,12 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -559,7 +564,7 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     the request's L1 owners."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
-    owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    owners = {_obj_key(1, 0): L1ManagerId(0), _obj_key(1, 1): L1ManagerId(1)}
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,
@@ -752,6 +757,14 @@ def test_single_compressed_group_worker_server_roundtrip(
     key = IPCCacheServerKey.from_token_ids(
         "compressed", 1, 0, [1] * 1536, start=0, end=1536, request_id="compressed"
     )
+    engine.layout_desc_registry.register(
+        "compressed",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_tokens * 2,
+        "blake3",
+        engine_id="other",
+    )
     try:
         worker.register(
             source,
@@ -768,13 +781,14 @@ def test_single_compressed_group_worker_server_roundtrip(
                 )
             ],
             lmcache_chunk_tokens=chunk_tokens,
+            engine_id="replica",
         )
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
+        client.lookup(key, 1, "replica").result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == 3 * chunk_tokens

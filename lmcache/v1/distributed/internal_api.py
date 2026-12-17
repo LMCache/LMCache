@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import (
     L1BackendType,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryTags,
     ObjectKey,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class L1MemoryDesc:
     """Describe the contiguous L1 memory arena exposed to external backends.
@@ -38,12 +41,14 @@ class L1MemoryDesc:
             allocator, this is a snapshot of the currently pinned prefix and
             does not change as the allocator grows. ``None`` means that no
             stable size is exposed.
+        use_hugepages: Whether the L1 allocator was configured to use hugepages.
     """
 
     ptr: int
     size: int
     align_bytes: int
     stable_registration_size: int | None = None
+    use_hugepages: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,7 @@ class EventListener(ABC):  # noqa: B024
 
 
 # For L1 manager event notifications
+@frozen_interface
 class L1ManagerListener(EventListener):
     """
     Listener for L1 manager events
@@ -147,6 +153,7 @@ class L1ManagerListener(EventListener):
         pass
 
 
+@frozen_interface
 class L2AdapterListener(EventListener):
     """Listener for L2 adapter events, analogous to L1ManagerListener."""
 
@@ -246,6 +253,7 @@ class QuotaEntry:
     limit_bytes: int
 
 
+@frozen_interface
 @runtime_checkable
 class L1ManagerInterface(Protocol):
     """The L1 surface ``StorageManager`` and the storage controllers call.
@@ -257,7 +265,7 @@ class L1ManagerInterface(Protocol):
     """
 
     @property
-    def l1_manager_id(self) -> int:
+    def l1_manager_id(self) -> L1ManagerId:
         """Process-local identity, also the owner tag on memory objects."""
         ...
 

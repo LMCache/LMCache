@@ -1007,7 +1007,7 @@ class TestStorageManagerL2Prefetch:
 
 
 # =============================================================================
-# Tests for LM-291 failure event production
+# Tests for L1/L2 health-monitoring failure event production
 # =============================================================================
 
 
@@ -1045,7 +1045,7 @@ def _events_of_type(events: list, event_type: EventType) -> list:
 
 
 class TestFailureEventProduction:
-    """Verifies LM-291 health-monitoring events are published at the
+    """Verifies L1/L2 health-monitoring events are published at the
     right producer call sites with the expected metadata."""
 
     def test_reserve_write_oom_emits_l1_allocation_failed(

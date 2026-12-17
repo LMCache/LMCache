@@ -14,7 +14,12 @@ import enum
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -24,6 +29,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    DMAFlushResult,
     current_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
@@ -65,10 +71,10 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 }
 
 
-class _L1TagLookup:
+class _L1TagLookup(AttachedDMA):
     """The storage manager's L1 tag lookup, held with the DMA contexts."""
 
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
+    def __init__(self, get_l1_memory_tags: Callable[[L1ManagerId], MemoryTags]) -> None:
         self.get_l1_memory_tags = get_l1_memory_tags
 
     def close(self) -> None:
@@ -143,7 +149,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
+    get_l1_memory_tags: Callable[[L1ManagerId], MemoryTags],
 ) -> None:
     """Build and attach one context per engine.
 
@@ -195,7 +201,12 @@ def maybe_execute_bulky_transfer(
     Returns:
         False if nothing was done: the run is then staged per batch.
     """
-    return get_dma_context(cache_context, engine).maybe_execute_bulky_transfer(transfer)
+    context = get_dma_context(cache_context, engine)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        # Noted before the call, so the request's flush reaches the context.
+        context = contexts.get(engine, lambda: context)
+    return context.maybe_execute_bulky_transfer(transfer)
 
 
 def maybe_execute_unfull_chunk_transfer(
@@ -241,9 +252,9 @@ def run_step(
         contexts.get(engine, lambda: context).run_step(step)
         return
     context.run_step(step)
-    queued: list[bool] = []
+    queued: list[DMAFlushResult] = []
     context.flush(queued.append)
-    if queued != [True]:
+    if queued != [DMAFlushResult.OK]:
         raise RuntimeError(
             "This step's kernels are not queued when its transfer returns: "
             "call the transfer inside retrieve_dma_contexts()"

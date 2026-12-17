@@ -70,6 +70,8 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_per_request_state_group,
     is_scratch_group,
     is_windowed_group,
+    model_has_mamba_layers,
+    model_kv_cache_groups,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
@@ -268,9 +270,7 @@ def _has_preemption_reqs(scheduler_output: SchedulerOutput) -> bool:
 
 def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[Any]:
     """Yield leaf KV cache specs without depending on a vLLM helper API."""
-    if kv_cache_config is None:
-        return
-    for group in kv_cache_config.kv_cache_groups:
+    for group in model_kv_cache_groups(kv_cache_config):
         yield from group_specs(group)
 
 
@@ -449,10 +449,9 @@ def get_resolved_attention_block_sizes(
         The resolved attention block sizes. Falls back to vLLM's cache block
         size when group metadata is unavailable.
     """
-    groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else ()
     block_sizes = {
         spec.block_size
-        for group in groups
+        for group in model_kv_cache_groups(kv_cache_config)
         if not is_scratch_group(group)
         for spec in group_specs(group)
         if any(cls.__name__ == "AttentionSpec" for cls in type(spec).__mro__)
@@ -698,8 +697,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._defer_kv_registration = hasattr(KVConnectorBase_V1, "on_kv_cache_ready")
         if role == KVConnectorRole.WORKER and not self._defer_kv_registration:
             logger.warning(
-                "vLLM lacks on_kv_cache_ready; keeping legacy KV registration "
-                "and lazy heartbeat startup. Upgrade vLLM to a version with "
+                "vLLM lacks on_kv_cache_ready; registering KV caches before "
+                "engine warmup. Upgrade vLLM to a version with "
                 "vllm-project/vllm#66574 to enable startup-ready registration."
             )
         self._connector_stats = LMCacheMPConnectorStats()
@@ -708,6 +707,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Fail fast, before the server handshake below.
         kv_cache_config = getattr(self, "_kv_cache_config", None)
+        model_groups = model_kv_cache_groups(kv_cache_config)
         validate_mamba_step_alignment(vllm_config, kv_cache_config)
         validate_kv_cache_groups(kv_cache_config)
         # Flat block errors cannot describe multi-group failures on new vLLM.
@@ -723,8 +723,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self._prefix_replay_tokens = get_prefix_replay_tokens(kv_cache_config)
         # Windowed groups need a full-prompt hit reported as P - 1.
-        self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
-            is_windowed_group(group) for group in kv_cache_config.kv_cache_groups
+        self._full_hit_holds_back_last_token = any(
+            is_windowed_group(group) for group in model_groups
         )
         mamba_cache_mode = vllm_mamba_cache_mode(vllm_config, kv_cache_config)
         self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
@@ -756,9 +756,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             self._save_unfull_chunk
             and self._num_speculative_tokens > 0
-            and kv_cache_config is not None
-            and kv_cache_config.has_mamba_layers
-            and vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align"
+            and mamba_cache_mode != "align"
+            and model_has_mamba_layers(kv_cache_config)
         ):
             # Draft tokens are written past the prompt end, so attention rows
             # and align-mode boundary-state snapshots of an unfull chunk stay
@@ -768,13 +767,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "lmcache.mp.save_unfull_chunk supports speculative decoding "
                 "only for attention models and align-mode Mamba hybrids"
             )
-        if (
-            self._save_unfull_chunk
-            and kv_cache_config is not None
-            and any(
-                is_per_request_state_group(group)
-                for group in kv_cache_config.kv_cache_groups
-            )
+        if self._save_unfull_chunk and any(
+            is_per_request_state_group(group) for group in model_groups
         ):
             # Resuming mid-chunk needs the ring's open compression group,
             # which LMCache does not store yet: the hit would load garbage.
@@ -926,6 +920,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "(enable_prefix_caching=True)"
             )
 
+        engine_id = None
+        if not self.transfer_intermediate_tensors:
+            engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
+
         if self.role == KVConnectorRole.SCHEDULER:
             # Banner from the scheduler role only, so tensor-parallel
             # deployments print it once rather than once per worker.
@@ -939,6 +937,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
+                engine_id=engine_id,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             # Scheduler-thread-only references, removed on finish or shutdown.
@@ -976,6 +975,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
+                engine_id=engine_id,
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
@@ -1020,17 +1020,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._hit_alignment_tokens = math.lcm(*cached_spans)
         # Align-mode Mamba groups: their state at an unfull chunk's boundary
         # comes from vLLM's boundary-state offloads, not the block table.
-        self._boundary_state_groups = (
-            [
-                engine_group_idx
-                for engine_group_idx, group in enumerate(
-                    kv_cache_config.kv_cache_groups
-                )
-                if is_align_mode_mamba_group(group)
-            ]
-            if kv_cache_config is not None
-            else []
-        )
+        self._boundary_state_groups = [
+            engine_group_idx
+            for engine_group_idx, group in enumerate(model_groups)
+            if is_align_mode_mamba_group(group)
+        ]
         # Grid of unfull-chunk boundaries: boundary-state offloads lie on vLLM's
         # prefix-cache hash grid; otherwise prefix-cache hits land on the
         # scheduler block.
@@ -1158,6 +1152,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._defer_kv_registration:
             self._register_kv_caches(kv_caches)
+            # Ping now so the server soon frees a worker that dies in warmup.
+            self.worker_adapter.start_heartbeat(warming_up=True)
             return
         if self._kv_cache_ready:
             raise RuntimeError(
@@ -1391,6 +1387,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             val = (finished_sending, finished_receiving)
         # logger.error("Finished req ids: %s, %s", val[0], val[1])
         return val
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        """Let vLLM poll for finished loads and stores between steps."""
+        return True
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
@@ -1671,6 +1672,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 tracker.lookup_started_at = time.monotonic()
             return None, True
 
+        if self._boundary_state_groups:
+            # LMCache holds attention data past the reusable prefix but no
+            # recurrent state there. Have vLLM save one, so later prompts can
+            # reuse it. vLLM resets the field on every poll, so set it on each.
+            boundary = self.scheduler_adapter.get_full_hit_tokens(request.request_id)
+            engine_boundary = getattr(request, "shared_prefix_boundary", 0)
+            if boundary > max(ret, num_computed_tokens, engine_boundary):
+                request.shared_prefix_boundary = boundary
+
         if ret == 0:
             return 0, False
 
@@ -1819,13 +1829,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     # No retrieve needed — free ALL locked chunks
                     free_end = tracker.num_lmcache_hit_tokens
                 else:
-                    # Note(Roy): Boundary misalignment between vLLM blocks and LMCache
-                    # blocks is handled in free_lookup_locks. It makes sure that if
-                    # the last vLLM computed block ends in the middle of a LMCache
-                    # block, the end LMCache block is not freed (i.e., floor division)
-                    # since it will still be needed by vLLM and such block's lock will
-                    # be freed by vLLM's retrieve.
-                    free_end = tracker.num_vllm_hit_tokens
+                    # Note(Roy): if the last vLLM computed block ends in the middle
+                    # of a LMCache chunk, that chunk is not freed here (floor
+                    # division): vLLM still needs it, and its lock is freed by the
+                    # retrieve. The server releases an unfull chunk at any unaligned
+                    # end, so only a lookup's hit boundary may be sent unaligned.
+                    chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+                    free_end = tracker.num_vllm_hit_tokens // chunk * chunk
 
             if free_end > 0 or tracker.pending_free_ranges:
                 self.scheduler_adapter.free_lookup_locks(

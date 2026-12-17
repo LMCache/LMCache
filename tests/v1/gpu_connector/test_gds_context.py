@@ -5,8 +5,9 @@ Most tests are pure (no GPU storage library): they exercise the public interface
 (singleton/no-op semantics, the <=16 MiB region split through the backend object,
 and the registered-region mapping driven through
 :meth:`GDSContext.transfer_async`). Round-trip tests cover cuFile on NVIDIA,
-hipFile on AMD ROCm, NDS on Ascend, or an explicitly configured uGDS device,
-and are skipped unless the corresponding stack is available.
+the xFile cuFile shim on Intel XPU, hipFile on AMD ROCm, NDS on Ascend, or an
+explicitly configured uGDS device, and are skipped unless the corresponding
+stack is available.
 """
 
 # Standard
@@ -67,6 +68,9 @@ def _gds_available() -> bool:
     the GDS-capable driver/filesystem is absent hipFile still round-trips
     correctly via its host-bounce fallback, so library loadability is a
     sufficient gate for the correctness checks below.
+    Intel XPU: the ``cufile`` Python bindings plus a loadable ``libcufile.so``
+    that is the xFile shim. The shim exports ``xfile_driver_get_properties``,
+    which tells it apart from NVIDIA's libcufile.
     Ascend NPU: ``/dev/p2p_device`` plus a loadable ``libnds.so``
     (``NDS_LIBRARY_PATH``, else ``/usr/local/lib/libnds.so``, else the loader).
     """
@@ -87,6 +91,18 @@ def _gds_available() -> bool:
         except OSError:
             return False
         return True
+    if torch_device_type == "xpu":
+        # Standard
+        import ctypes
+        import importlib.util
+
+        if importlib.util.find_spec("cufile") is None:
+            return False
+        try:
+            libcufile = ctypes.CDLL("libcufile.so")
+        except OSError:
+            return False
+        return hasattr(libcufile, "xfile_driver_get_properties")
     if torch_device_type != "cuda":
         return False
     if torch.version.hip is not None:
@@ -128,6 +144,7 @@ requires_gds = pytest.mark.skipif(
     not _gds_available(),
     reason=(
         "needs CUDA + nvidia-fs, ROCm + libhipfile.so, "
+        "XPU + the xFile libcufile.so shim, "
         "or Ascend NPU + /dev/p2p_device + libnds.so"
     ),
 )

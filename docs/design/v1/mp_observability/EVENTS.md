@@ -27,7 +27,7 @@ reclaimed without becoming resident publishes **no** event (it is logged at
 debug level): `L1_KEYS_EVICTED` is reserved for admitted objects, which is
 what the coordinator cache-event reporter and the L1 byte metrics assume.
 
-`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController.eviction_loop`
+`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController._eviction_loop`
 iteration (default ~1Hz).  `triggered` is `True` when `usage >= watermark`
 and the policy ran this cycle, `False` otherwise.
 
@@ -37,7 +37,8 @@ and the policy ran this cycle, `False` otherwise.
 
 Published at the caller of the L1 API — **not** inside `BaseL1Manager` — so the
 caller context (`during`) can be attached without leaking caller identity
-into the manager. See LM-291 for the health-monitoring rationale.
+into the manager. These events feed the L1 health-monitoring counters in
+[METRICS.md](METRICS.md#l1-failure-metrics-health-monitoring).
 
 Producers split keys by `(during[, reason])` and publish one event per
 non-empty bucket; `keys` is the list of ObjectKeys that failed for that
@@ -129,7 +130,8 @@ evicted. `key_count_per_salt` enables per-tenant eviction dashboards.
 
 ## L2 Failure Events
 
-Health-monitoring event for the L2 prefetch path. See LM-291.
+Health-monitoring event for the L2 prefetch path. It feeds the L2 failure
+counters in [METRICS.md](METRICS.md#l2-failure-metrics-health-monitoring).
 
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
