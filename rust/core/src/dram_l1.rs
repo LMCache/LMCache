@@ -59,7 +59,9 @@ impl Entry {
             Op::Delete(_) => return Ok(true),
             _ if self.writer.is_some() => return Err("KEY_NOT_EXIST"),
             Op::Read(0) if self.readers == 0 => return Err("KEY_NOT_READABLE"),
-            Op::Read(count) => self.readers += count,
+            Op::Read(count) => {
+                self.readers = self.readers.checked_add(count).ok_or("KEY_NOT_READABLE")?;
+            }
             Op::Release(_) if self.readers == 0 => return Err("KEY_IN_WRONG_STATE"),
             Op::Release(count) => {
                 self.readers = self.readers.saturating_sub(count);
@@ -130,7 +132,9 @@ impl RustDramL1Manager {
             for listener in listeners.to_tuple().iter() {
                 // An earlier callback may have unregistered this listener.
                 if listeners.iter().any(|current| current.is(&listener)) {
-                    listener.call_method1(method, (&keys,))?;
+                    if let Err(err) = listener.call_method1(method, (&keys,)) {
+                        err.write_unraisable(py, Some(&listener));
+                    }
                 }
             }
             Ok(())
