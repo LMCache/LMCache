@@ -31,6 +31,24 @@ steps:
       - "*.log"
       - "amd-vllm-bench-results/**/*"
 
+  # EVICTION_AWARE lazy offload over a pinned 512-block KV pool: an idle engine
+  # must hold every store and pool turnover must drain them. One GPU, no baseline.
+  - label: "Eviction-aware lazy offload (AMD, {{matrix.mode}}, {{matrix.request_transport}})"
+    timeout_in_minutes: 90
+    command: bash .buildkite/scripts/amd-vllm-bench.sh {{matrix.mode}} eviction_aware_lazy_offload
+    matrix:
+      setup:
+        mode:
+          - "serialized"
+          - "unserialized"
+        request_transport:
+          - "grpc"
+    env: { LMCACHE_REQUEST_TRANSPORT: "{{matrix.request_transport}}" }
+
+    artifact_paths:
+      - "*.log"
+      - "amd-vllm-bench-results/**/*"
+
   - label: "IPC event lifetime probe (ROCm 10 image)"
     key: "amd_ipc_event_probe"
     timeout_in_minutes: 30
