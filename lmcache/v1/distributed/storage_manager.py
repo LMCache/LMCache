@@ -770,7 +770,7 @@ class StorageManager:
             usable read lock on, and the caller must not release it.
 
             The caller should later release exactly ``good_keys``, with
-            ``finish_read_prefetched``.
+            ``finish_read``.
         """
         read_results = self._read_objects(keys, l1_owners)
         good_keys: list[ObjectKey] = []
