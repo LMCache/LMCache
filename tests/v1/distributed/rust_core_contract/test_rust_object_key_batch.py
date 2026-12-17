@@ -7,6 +7,8 @@ from operator import attrgetter
 from typing import Any
 import ctypes
 import gc
+import sys
+import threading
 import weakref
 
 # Third Party
@@ -70,6 +72,35 @@ def test_mapping_items_are_snapshotted_as_yielded() -> None:
     expected = {"region": "west", "tenant": "a"}
     assert native.ObjectKeyIdentity(b"x", 0, "m", tags=tags).tags == expected
     assert Batch([b"x"], [0], "m", tags=tags)[0].tags == expected
+
+
+@pytest.mark.skipif(
+    getattr(sys, "_is_gil_enabled", lambda: True)(),
+    reason="requires free-threaded Python with the GIL disabled",
+)
+def test_batch_snapshots_concurrently_mutated_tags() -> None:
+    stable = {str(i): "value" for i in range(64)}
+    expanded = {**stable, "region": "west"}
+    tags = stable.copy()
+    started = threading.Event()
+    stop = threading.Event()
+
+    def mutate() -> None:
+        while not stop.is_set():
+            tags["region"] = "west"
+            started.set()
+            del tags["region"]
+
+    worker = threading.Thread(target=mutate)
+    worker.start()
+    try:
+        assert started.wait(timeout=5)
+        for _ in range(200):
+            batch = Batch([b"x"], [0], "m", tags=tags)
+            assert batch[0].tags in (stable, expanded)
+    finally:
+        stop.set()
+        worker.join()
 
 
 def test_batch_sequence() -> None:

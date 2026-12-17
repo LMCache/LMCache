@@ -275,7 +275,8 @@ impl ObjectKeyContext {
             };
 
             if let Ok(dict) = tags.as_any().cast_exact::<PyDict>() {
-                for (name, value) in dict {
+                // Snapshot under the dictionary lock before encoding on free-threaded Python.
+                for (name, value) in dict.copy()? {
                     insert_tag(name, value)?;
                 }
             } else {
