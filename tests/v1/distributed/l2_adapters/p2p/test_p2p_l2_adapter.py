@@ -860,6 +860,9 @@ def test_load_deadline_expired_yields_failure():
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
         assert bitmap.popcount() == 0
+        # The channel takes the read over, to release it once it ends.
+        tc_client.abandon.assert_called_once_with(1)
+        tc_client.query_status.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1078,8 +1081,12 @@ def test_store_past_its_deadline_fails(stuck_step: str):
         if stuck_step == "reservation":
             req_client.p2p_finish_write.assert_not_called()
         elif stuck_step == "transfer":
-            # The peer is told to drop the buffers of the abandoned transfer.
+            # The peer is told to drop the buffers of the abandoned transfer,
+            # and the channel takes the transfer over.
             req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
+            tc_client.abandon.assert_called_once_with(
+                tc_client.submit_write.return_value
+            )
         else:
             req_client.p2p_finish_write.assert_called_once_with(keys, [True, True])
 

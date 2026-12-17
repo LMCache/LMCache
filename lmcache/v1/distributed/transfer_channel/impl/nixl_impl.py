@@ -32,7 +32,12 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from nixl._api import nixl_agent, nixl_agent_config, nixl_prepped_dlist_handle
+    from nixl._api import (
+        nixl_agent,
+        nixl_agent_config,
+        nixl_prepped_dlist_handle,
+        nixl_xfer_handle,
+    )
     from nixl._bindings import nixlRegDList
 
 logger = init_logger(__name__)
@@ -116,6 +121,8 @@ class NixlTransferChannelClient(TransferChannelClient):
         self._task_counter = 0
         # task_id -> (xfer_handle, remote_addresses)
         self._tasks: dict[int, tuple] = {}
+        # Handles of tasks given up on, released once their transfer ends.
+        self._abandoned: list["nixl_xfer_handle"] = []
         self._lock = threading.Lock()
 
     def submit_read(
@@ -219,6 +226,19 @@ class NixlTransferChannelClient(TransferChannelClient):
             self._tasks.pop(task_id, None)
         return True
 
+    def abandon(self, task_id: int) -> None:
+        """Give up on a task; see the base class. Its handle is released by
+        a later submit once the transfer has ended, or by ``close``.
+
+        Args:
+            task_id: The ID of the transfer task to give up on.
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+        """
+        with self._lock:
+            self._abandoned.append(self._tasks.pop(task_id)[0])
+
     def close(self) -> None:
         """
         Close the transfer channel, releasing any pending tasks and the remote handle.
@@ -226,11 +246,14 @@ class NixlTransferChannelClient(TransferChannelClient):
         Note:
             This function does not send any notifications to the server side. The
             server-side teardown needs to be done by other ways (if needed).
+            Callers must not submit concurrently with ``close``.
         """
         with self._lock:
-            tasks = list(self._tasks.values())
+            handles = [handle for handle, _ in self._tasks.values()]
+            handles += self._abandoned
             self._tasks.clear()
-        for handle, _ in tasks:
+            self._abandoned = []
+        for handle in handles:
             try:
                 self._ctx.agent.release_xfer_handle(handle)
             except Exception:  # noqa: BLE001 - best-effort cleanup
@@ -272,6 +295,7 @@ class NixlTransferChannelClient(TransferChannelClient):
         local_idx = self._ctx.addresses_to_indices(local_addresses)
         remote_idx = self._ctx.addresses_to_indices(remote_addresses)
 
+        self._reap_abandoned()
         agent = self._ctx.agent
         handle = agent.make_prepped_xfer(
             operation,
@@ -287,6 +311,30 @@ class NixlTransferChannelClient(TransferChannelClient):
             self._task_counter += 1
             self._tasks[task_id] = (handle, list(remote_addresses))
         return task_id
+
+    def _reap_abandoned(self) -> None:
+        """Release the abandoned transfers that have ended. Errors are
+        logged, not raised into the submit that triggered this."""
+        # Unlocked peek, so the usual case (nothing abandoned) takes no lock.
+        if not self._abandoned:
+            return
+        with self._lock:
+            abandoned, self._abandoned = self._abandoned, []
+        running = []
+        for handle in abandoned:
+            try:
+                if self._ctx.agent.check_xfer_state(handle) == "PROC":
+                    running.append(handle)
+                    continue
+            except Exception:  # noqa: BLE001 - nixl raises a failed transfer's error
+                pass
+            try:
+                self._ctx.agent.release_xfer_handle(handle)
+            except Exception:  # noqa: BLE001 - nobody waits on this transfer
+                logger.exception("Could not release an abandoned nixl transfer")
+        if running:
+            with self._lock:
+                self._abandoned += running
 
 
 ############################################################
