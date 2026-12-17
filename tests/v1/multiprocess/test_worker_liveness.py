@@ -987,6 +987,40 @@ def test_bus_loss_ends_when_only_unsubscribed_events_remain_queued() -> None:
     ] == ["stored"]
 
 
+def test_repeat_loss_notification_keeps_a_post_recovery_commit() -> None:
+    """A second notification for a recorded drop must not discard live events.
+
+    The bus dispatches its queue before notifying, so recovery can reach the
+    empty boundary inside that drain.  The notification that follows belongs
+    to the overflow already recorded, and re-entering recovery there would
+    discard an event published after the reset, with no marker reporting it.
+    """
+    bus = EventBus(EventBusConfig(max_queue_size=1))
+    key = _event_key(1)
+    write = Event(
+        EventType.L1_WRITE_FINISHED, metadata={"keys": [key], "l1_tag": "_default"}
+    )
+    published = False
+
+    def publish_during_notification() -> None:
+        nonlocal published
+        if not published:
+            published = True
+            bus.publish(write)  # The queue is empty, so this one is not dropped.
+
+    bus.subscribe_drops(publish_during_notification)
+    module, _ = _event_module(bus=bus)
+    _bind_kv(bus, [key])
+    bus.publish(write)
+    bus.publish(write)  # Overflows; the queued copy ends recovery in the drain.
+    bus.stop()  # Recovers inside the drain, then notifies the drop callbacks.
+    bus.stop()  # Drains the commit published after the reset.
+
+    recorded = module.read_kv_events("model", 0, 8)
+    assert recorded.lost  # The gap itself is still reported.
+    assert [r.kind for r in recorded.events] == ["stored"]
+
+
 @pytest.mark.parametrize("other", ["model", "salt", "world", "tags"])
 def test_cpu_events_do_not_combine_objects_from_other_namespaces(other: str) -> None:
     """Equal chunk hashes in another namespace cannot complete the missing rank."""

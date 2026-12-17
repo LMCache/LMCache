@@ -382,6 +382,11 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 self._residency.clear()
                 self._announced.clear()
                 self._append_kv_event(_KIND_LOST, "", [])
+            elif not self._discard_until_empty:
+                # A repeat notification for a drop already recorded: the gap it
+                # reports is closed, so re-entering recovery here would discard
+                # events published after the reset, with no marker for them.
+                return
             # Read the drop count before the queue: later overflow stays detectable.
             # Only subscribed types count: an unsubscribed event is never
             # delivered here, so it could never establish the empty boundary
