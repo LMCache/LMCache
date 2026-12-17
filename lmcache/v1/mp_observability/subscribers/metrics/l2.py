@@ -74,6 +74,11 @@ class L2MetricsSubscriber(EventSubscriber):
             description="Total chunks successfully stored to L2",
             unit="chunks",
         )
+        self._store_completed_bytes = meter.create_counter(
+            "lmcache_mp.l2_store_completed_bytes",
+            description="Total bytes written to L2 by completed store tasks",
+            unit="By",
+        )
 
         # Per-adapter load task counter (for IOPS via rate()).
         # Labeled by ``l2_name`` so dashboards can slice per backend.
@@ -144,6 +149,9 @@ class L2MetricsSubscriber(EventSubscriber):
             self._store_completed_objects,
             event.metadata.get("key_count_per_salt", {}),
         )
+        written = int(event.metadata.get("bytes_transferred") or 0)
+        if written > 0:
+            self._store_completed_bytes.add(written, attributes=attrs)
 
     def _on_load_task_completed(self, event: Event) -> None:
         self._load_completed.add(1, attributes=_l2_name_attrs(event))
