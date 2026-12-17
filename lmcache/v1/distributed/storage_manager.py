@@ -40,7 +40,6 @@ from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
     L1OperationResult,
-    L2AdapterListener,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
@@ -175,7 +174,6 @@ class StorageManager:
 
             # L2 adapters:
             self._next_adapter_id = 0
-            self._registered_l2_listeners: list[L2AdapterListener] = []
             self._l2_adapters: dict[int, L2AdapterInterface] = {}
             self._adapter_descriptors: dict[int, L2AdapterDescriptor] = {}
             # Adapters detached from the controllers whose close() failed:
@@ -278,7 +276,7 @@ class StorageManager:
                     "Bytes currently held in each L2 adapter, tagged by "
                     "``l2_name`` (one observation per adapter)."
                 ),
-                self.get_l2_usages,
+                self._get_l2_usages,
             )
             cleanup.pop_all()
 
@@ -808,7 +806,7 @@ class StorageManager:
             )
         return matches[0]
 
-    def get_l2_usages(
+    def _get_l2_usages(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Per-adapter L2 usage in OTel-observation shape.
@@ -832,7 +830,7 @@ class StorageManager:
         """Per-adapter usage snapshots grouped by adapter type name.
 
         Backing data for usage telemetry's per-connector presence and
-        occupancy reporting and for the :meth:`get_l2_usages` gauge.
+        occupancy reporting and for the ``lmcache_mp.l2_usage_bytes`` gauge.
         Adapters whose ``get_usage()`` raises are skipped.
 
         Returns:
@@ -1218,8 +1216,6 @@ class StorageManager:
                 )
             self._check_l2_device_ranges_unowned(config)
             adapter_id, adapter, descriptor = self._build_l2_adapter(config)
-            for listener in self._registered_l2_listeners:
-                adapter.register_listener(listener)
             with self._adapters_lock:
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
@@ -1320,7 +1316,7 @@ class StorageManager:
         ]
 
     # Management APIs
-    def clear(self, force: bool = False):
+    def clear(self, force: bool = False) -> None:
         """
         Clear data in the storage manager.
 
@@ -1333,7 +1329,7 @@ class StorageManager:
         for manager in self._l1_managers:
             manager.clear(force=force)
 
-    def close(self):
+    def close(self) -> None:
         """
         Close the storage manager and release all resources.
 
@@ -1345,8 +1341,8 @@ class StorageManager:
         self._prefetch_controller.stop()
         for controller in self._store_controllers.values():
             controller.stop()
-        for controller in self._eviction_controllers:
-            controller.stop()
+        for eviction_controller in self._eviction_controllers:
+            eviction_controller.stop()
         self._l2_eviction_controller.stop()
 
         with self._adapters_lock:
@@ -1427,20 +1423,6 @@ class StorageManager:
                 l1_eviction_controller=evictions[tags[0]],
             )
         return result
-
-    def register_l2_listener(self, listener: L2AdapterListener) -> None:
-        """Register a listener on all current and future L2 adapters.
-
-        The listener is recorded so that adapters added later via
-        :meth:`add_l2_adapter` receive it too.
-
-        Args:
-            listener: The listener to register.
-        """
-        with self._lifecycle_lock:
-            self._registered_l2_listeners.append(listener)
-            for _adapter_id, _desc, adapter in self._snapshot_adapters():
-                adapter.register_listener(listener)
 
     # Functions for debugging and testing
     def memcheck(self) -> bool:
