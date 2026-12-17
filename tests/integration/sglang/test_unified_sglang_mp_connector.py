@@ -2055,7 +2055,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector.chunk_size = 4
         connector._req_client = Mock()
         connector._track_control_future = Mock()
-        connector._create_key = Mock(return_value="prefix-key")
+        connector._create_key = Mock(return_value=_KEY)
         lookup = LMCacheLookupOperation(
             request_id="request",
             token_ids=list(range(8)),
