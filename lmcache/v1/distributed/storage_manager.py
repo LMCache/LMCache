@@ -1454,7 +1454,7 @@ class StorageManager:
         return all(checks)
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface()
+    @deprecated_interface("finish_read_prefetched with l1_owners")
     def prepare_read_completion(
         self,
         keys: list[ObjectKey],
@@ -1477,7 +1477,7 @@ class StorageManager:
         return list(self._read_groups(keys, l1_owners).items())
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface()
+    @deprecated_interface("finish_read_prefetched with l1_owners")
     def finish_read_by_owner(self, completion: L1WriteCompletion) -> None:
         """Release one read lock per key on its captured owner after device use.
 

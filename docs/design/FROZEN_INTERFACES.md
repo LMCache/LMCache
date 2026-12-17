@@ -37,15 +37,13 @@ class Store(ABC):
   parentheses, `@deprecated_interface()` when there is no replacement.
 
 `@frozen_interface` returns the class unchanged. `@deprecated_interface` on a
-function or method also does what `@lmcache_deprecate` does: the first call
-emits a `DeprecationWarning` and a log warning, such as
-`Store.put_legacy is deprecated: use put instead`. On a class it only marks it,
-so subclassing, `isinstance` and construction are unaffected.
+function or method makes its first call emit a `DeprecationWarning` and a log
+warning, such as `Store.put_legacy is deprecated: use put instead`. On a class
+it only marks it, so subclassing, `isinstance` and construction are unaffected.
 
-Inside a frozen class, write deprecation only as `@deprecated_interface(...)`:
-the check fails on `@lmcache_deprecate` there, so the deprecation is visible in
-the snapshot and is not written twice. `@lmcache_deprecate` stays the decorator
-for code that is not frozen.
+`@deprecated_interface(...)` is the only deprecation decorator in LMCache, for
+frozen and non-frozen code alike. Inside a frozen class the deprecation is
+therefore part of the snapshot.
 
 Put the class decorators above `@dataclass` and `@runtime_checkable`, and
 `@deprecated_interface` below `@property` and `@abstractmethod`.
