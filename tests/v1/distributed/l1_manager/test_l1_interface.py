@@ -195,6 +195,23 @@ def test_aborted_write_returns_its_memory_to_the_allocator(
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_excessive_release_preserves_read_lock(l1: L1ManagerInterface) -> None:
+    obj_key = key(1)
+    assert l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+    error, view = l1.finish_write_and_reserve_read([obj_key])[obj_key]
+    assert error is L1Error.SUCCESS and view is not None
+
+    assert l1.finish_read([obj_key], read_locks=2) == {
+        obj_key: L1Error.KEY_IN_WRONG_STATE
+    }
+    assert l1.is_key_evictable(obj_key) is False
+    assert l1.unsafe_read([obj_key])[obj_key] == (L1Error.SUCCESS, view)
+    del view
+    assert l1.finish_read([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert l1.reserve_read([obj_key])[obj_key] == (L1Error.KEY_NOT_EXIST, None)
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
 def test_duplicate_delete_preserves_success(l1: L1ManagerInterface) -> None:
     assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)][0] is L1Error.SUCCESS
     assert l1.finish_write([key(2)]) == {key(2): L1Error.SUCCESS}

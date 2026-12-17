@@ -64,7 +64,7 @@ impl Entry {
             }
             Op::Release(_) if self.readers == 0 => return Err("KEY_IN_WRONG_STATE"),
             Op::Release(count) => {
-                self.readers = self.readers.saturating_sub(count);
+                self.readers = self.readers.checked_sub(count).ok_or("KEY_IN_WRONG_STATE")?;
                 if self.readers == 0 {
                     self.prefetched = false;
                     return Ok(self.temporary);
