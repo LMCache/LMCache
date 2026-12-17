@@ -54,6 +54,7 @@
         " / sleep_mode / ",
         " / http_api / ",
         " / gds_smoke / ",
+        " / abort_lookup_locks / ",
         "cpu_e2e_validation "
       ],
       "not_run_allowed": [

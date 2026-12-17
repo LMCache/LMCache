@@ -107,17 +107,39 @@ The scheduler thread calls everything else.
 - `drain()` waits on the raw futures. A completed future means the server has
   handled that RPC, which is the ordering END_SESSION needs.
 
+## Releasing a hit when a waiting request is aborted
+
+vLLM can abort a waiting request before `update_state_after_alloc` schedules
+a load. If the tracker is still `PREFETCHING` and the hit has reached the
+client, `request_finished` sends `FREE_LOOKUP_LOCKS` for `[0, hit)` and any
+pending free ranges from earlier lookups. `peek_lookup_result` reads the
+already-delivered result without sending a status query.
+
+The scheduler does not wait for the FREE. Each server's FREE completion
+callback sends `END_SESSION` to that server, so the session needed to resolve
+the lock keys is still present when the FREE runs. If a load was already
+scheduled, each TP rank releases its locks through RETRIEVE after copying.
+Read locks are per-object counts, so a second release can take another
+request's lock.
+
+When no result has reached the client, it sends no FREE. The server settles
+an unqueried lookup when it destroys the session at `END_SESSION` or session
+TTL. `StorageManager.abandon_prefetch_task` returns the locks of a completed
+prefetch or arranges cleanup when an in-flight prefetch finishes. A late
+LOOKUP that arrives after `END_SESSION` is covered by session TTL.
+
 ## Known gaps
 
-- `request_finished` calls `cleanup_lookup_result` before `end_session`, and
-  cleanup forgets the state, so `end_session` has nothing to drain for an
-  aborted mid-lookup request.
-  The server settles that lookup when the session is destroyed (END_SESSION
-  or session TTL): a lookup whose result was never queried is abandoned
-  (`StorageManager.abandon_prefetch_task`) and its read locks are released,
-  unless they are older than the read-lock TTL. A lookup whose result was
-  queried is not covered: if the request is aborted before its retrieve or
-  FREE_LOOKUP_LOCKS, its locks still expire with the TTL.
+- If the server consumed the lookup and the reply was still in flight at the
+  abort, the client has no hit to free. This also applies to servers that
+  already replied while another server is still pending and the combined
+  result has not reached the client. The affected locks expire at the read-lock
+  TTL. Pending free ranges from an APC-shrink lookup that is still running
+  also remain until the read-lock TTL.
+- A server that never answers a FREE does not get the matching `END_SESSION`.
+  A late FREE reply may end a newly created session with the same request ID.
+  vLLM adds a random suffix unless `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`
+  is set.
 - A request id reused while the old state still has a QUERY_PREFETCH_STATUS
   in flight can let that query consume the new lookup's job. Connector paths
   reuse an id only after the old lookup resolved, so this does not occur
