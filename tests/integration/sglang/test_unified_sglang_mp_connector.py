@@ -53,6 +53,7 @@ def _store_connector(
     rank: int = 0,
     parallel_axis: str = "single",
     *,
+    pp_window: int = 0,
     revision: str | None = None,
     client: Mock | None = None,
     hybrid: bool = False,
@@ -154,6 +155,8 @@ def _store_connector(
             mamba_component=None,
             sliding_window_size=None,
         )
+        if pp_window:
+            connector.enable_pp_progress(pp_window)
         try:
             yield connector, transfer, heartbeat
         finally:
@@ -174,6 +177,205 @@ def _submit_store(
     )
     assert operation is not None
     return operation
+
+
+def _run_pp_cache_progress(rank: int, rendezvous: str, axis: str) -> None:
+    """Hold the follower until PP0 has forwarded the next scheduler message."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4 if axis == "tp_pp" else 2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        with _store_connector(rank, axis, pp_window=3) as (
+            connector,
+            transfer,
+            heartbeat,
+        ):
+            peer = (
+                rank + connector.tp_size
+                if connector.pp_rank == 0
+                else rank - connector.tp_size
+            )
+            marker = torch.tensor([1])
+            if connector.pp_rank:
+                dist.recv(marker, src=peer)
+            # The next stage cannot reach the same readiness poll until PP0
+            # issues the next request send. The same dependency holds at STORE.
+            assert connector.ready_prefix_count([]) == 0
+            if connector.pp_rank == 0:
+                dist.send(marker, dst=peer)
+            else:
+                dist.recv(marker, src=peer)
+            # Only the last rank has a short prefix. PP0 cannot wait for it
+            # here because that rank has yet to receive the scheduler marker.
+            short = rank == dist.get_world_size() - 1
+            resident = connector.defer_pp_min(11 if short else 16)
+            empty = connector.defer_pp_min(0 if short else 16)
+            assert connector.ready_prefix_count([]) == 0
+            assert not resident.done()
+            if connector.pp_rank == 0:
+                dist.send(marker, dst=peer)
+            for _ in range(10):
+                connector.ready_prefix_count([])
+                if resident.done():
+                    break
+            assert resident.result(timeout=0) == 11
+            assert empty.result(timeout=0) == 0
+            end = (resident.result() // connector.chunk_size) * connector.chunk_size
+            assert end == 8
+            store = (
+                connector.failed_pp_store("request", 0, end)
+                if short
+                else _submit_store(connector, end)
+            )
+            assert connector.get_store_start("request", 16) == end
+            for _ in range(20):
+                if connector.ready_prefix_count([store]):
+                    break
+            else:
+                raise AssertionError("STORE did not retire")
+            assert not connector.complete_store(store)
+            assert connector.get_store_start("request", 8) == 0
+            transfer.submit_store.return_value.result.return_value = True
+            retry = _submit_store(connector, 8)
+            for _ in range(20):
+                if connector.ready_prefix_count([retry]):
+                    break
+            else:
+                raise AssertionError("retry did not retire")
+            assert connector.complete_store(retry)
+            assert connector.get_store_start("request", 8) == 8
+            if rank == dist.get_world_size() - 1:
+                assert heartbeat.register_recover_callback.call_args.args[0]()
+            for _ in range(20):
+                assert connector.ready_prefix_count([]) == 0
+            assert connector.get_store_start("request", 8) == 0
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize("axis", ["pp", "tp_pp"])
+def test_pp_cache_progress(tmp_path: Path, axis: str) -> None:
+    """Preserve scheduler progress, cross-stage failure and recovery."""
+    mp.spawn(
+        _run_pp_cache_progress,
+        args=((tmp_path / "pp-progress").as_uri(), axis),
+        nprocs=4 if axis == "tp_pp" else 2,
+    )
+
+
+def _run_pp_pending_transfers(rank: int, rendezvous: str) -> None:
+    """Outstanding votes must refer to the original transfers, not queue positions."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        with _store_connector(rank, "pp", pp_window=2) as (connector, transfer, _):
+            slow = _ResultFuture(rank == 0, True)
+            transfer.submit_store.return_value = slow
+            first = _submit_store(connector, 8, "first")
+            transfer.submit_store.return_value = _ResultFuture(True, rank == 0)
+            second = _submit_store(connector, 8, "second")
+            for _ in range(7):
+                assert connector.ready_prefix_count([first, second]) == 0
+            slow.ready = True
+            for _ in range(10):
+                if connector.ready_prefix_count([first, second]) == 2:
+                    break
+            else:
+                raise AssertionError("late follower never released the ready prefix")
+            assert connector.complete_store(first)
+            assert not connector.complete_store(second)
+            transfer.submit_store.return_value = _ResultFuture(False, True)
+            replacement = _submit_store(connector, 8, "replacement")
+            for _ in range(10):
+                assert connector.ready_prefix_count([replacement]) == 0
+            transfer.submit_store.return_value.ready = True
+            for _ in range(10):
+                if connector.ready_prefix_count([replacement]) == 1:
+                    break
+            else:
+                raise AssertionError("replacement never completed")
+            assert connector.complete_store(replacement)
+            connector.end_all_sessions()
+            assert connector.get_store_start("replacement", 8) == 0
+
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_pp_deferred_completion_uses_operation_identity(tmp_path: Path) -> None:
+    """A later transfer cannot reuse the previous queue head's vote."""
+    mp.spawn(
+        _run_pp_pending_transfers, args=((tmp_path / "pending").as_uri(),), nprocs=2
+    )
+
+
+def _run_pp_load_admission(rank: int, rendezvous: str) -> None:
+    """Collect rank-local load and admission failures before publishing KV."""
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(8)
+        )
+        with _store_connector(rank, "pp", pp_window=2, client=client) as (
+            connector,
+            transfer,
+            _,
+        ):
+            for failed_stage in (None, 0, 1):
+                rid = f"load-{failed_stage}"
+                lookup = connector.submit_lookup(
+                    rid, list(range(8)), local_hit_tokens=0, cache_salt=""
+                )
+                assert connector.poll_lookup(lookup) is None
+                assert connector.poll_lookup(lookup) == 8
+                transfer.submit_retrieve.return_value = _ResultFuture(
+                    True, rank != failed_stage
+                )
+                load = connector.submit_load(
+                    lookup, torch.arange(4, 12), local_hit_tokens=0
+                )
+                prefix = connector.defer_pp_min(8 if rank == 0 else 4)
+                allocation = connector.defer_pp_min(int(rank != failed_stage))
+                assert not prefix.done() and not allocation.done()
+                for _ in range(10):
+                    if connector.ready_prefix_count([load]):
+                        break
+                else:
+                    raise AssertionError("LOAD did not retire")
+                assert prefix.result(timeout=0) == 4
+                assert allocation.result(timeout=0) == int(failed_stage is None)
+                assert connector.complete_load(load) == (failed_stage is None)
+                connector.finish_request(rid)
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_pp_load_admission(tmp_path: Path) -> None:
+    """A follower cannot silently continue a failed retrieve with stale KV."""
+    mp.spawn(_run_pp_load_admission, args=((tmp_path / "load").as_uri(),), nprocs=2)
 
 
 def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None:
@@ -213,13 +415,18 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 ("mixed", 16 - 4 * rank),
                 ("cold", 0),
             ):
-                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
-                    lookup = connector.submit_lookup(
-                        request_id,
-                        list(range(20)),
-                        local_hit_tokens=local_hit_tokens,
-                        cache_salt="",
-                    )
+                # SGLang forwards each request only after local ingestion returns.
+                tokens = torch.arange(20)
+                if connector.pp_rank == 1:
+                    dist.recv(tokens, src=rank - connector.tp_size)
+                lookup = connector.submit_lookup(
+                    request_id,
+                    tokens.tolist(),
+                    local_hit_tokens=local_hit_tokens,
+                    cache_salt="",
+                )
+                if connector.pp_size > 1 and connector.pp_rank == 0:
+                    dist.send(tokens, dst=rank + connector.tp_size)
 
                 assert connector.poll_lookup(lookup) is None
                 assert connector.poll_lookup(lookup) == 16
@@ -227,10 +434,24 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                     client.lookup.assert_called_once_with(ANY, world_size, engine_id)
                 else:
                     client.lookup.assert_not_called()
-                # Submission only shares the leader's status once per axis.
-                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
+
+            client.end_session.reset_mock()
+            connector.submit_lookup(
+                "cancel", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            connector.finish_request("cancel")
+            assert client.end_session.call_count == int(rank == 0)
+
+            client.end_session.reset_mock()
+            client.lookup.side_effect = RuntimeError("submission failed")
+            lookup = connector.submit_lookup(
+                "failed", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+            connector.finish_request("failed")
+            client.end_session.assert_not_called()
     finally:
         dist.destroy_process_group()
 
@@ -254,12 +475,16 @@ def _run_mixed_pipeline_lookup(rank: int, rendezvous: str, recurrent_rank: int) 
         with _store_connector(
             rank, "pp", client=client, recurrent=rank == recurrent_rank
         ) as (connector, _, _):
-            lookup = connector.submit_lookup(
-                "mixed-pipeline", list(range(16)), local_hit_tokens=0, cache_salt=""
-            )
-            assert connector.poll_lookup(lookup) is None
-            assert connector.poll_lookup(lookup) == 8
-            assert lookup.full_hit_tokens == 16
+            for name in ("synchronous", "deferred"):
+                if name == "deferred":
+                    connector.enable_pp_progress(2)
+                lookup = connector.submit_lookup(
+                    name, list(range(16)), local_hit_tokens=0, cache_salt=""
+                )
+                assert connector.poll_lookup(lookup) is None
+                assert connector.poll_lookup(lookup) == 8
+                assert lookup.full_hit_tokens == 16
+                connector.finish_request(name)
     finally:
         dist.destroy_process_group()
 
@@ -607,7 +832,7 @@ class _Future:
         return self.ready
 
     def retain_reference(self, value):
-        self.value = value
+        self.reference = value
 
 
 class _ResultFuture(_Future):
@@ -660,6 +885,8 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._engine_id = "sglang-17"
     connector._report_full_prefetch_hits = False
     connector._model_revision = None
+    connector._lookups = {}
+    connector._store_submitted_tokens = {}
     connector._kv_groups = ()
     connector._active_sessions = set()
     connector._control_futures = []

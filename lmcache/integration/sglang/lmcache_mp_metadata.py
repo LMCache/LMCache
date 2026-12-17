@@ -2,6 +2,7 @@
 """Metadata shared by the SGLang unified LMCache integration."""
 
 # Standard
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -56,6 +57,7 @@ class LMCacheLoadOperation:
     future: Any
     lookup: LMCacheLookupOperation
     result: Optional[bool] = None
+    pp_success: Optional[bool] = None
 
     def query(self) -> bool:
         return self.result is not None or bool(self.future.query())
@@ -68,6 +70,7 @@ class LMCacheStoreOperation:
     end: int
     future: Any
     result: Optional[bool] = None
+    pp_success: Optional[bool] = None
 
     def query(self) -> bool:
         return self.result is not None or bool(self.future.query())
@@ -93,6 +96,8 @@ class LMCacheExternalFlow:
     load_completed: bool = False
     retire_requested: bool = False
     cancelled: bool = False
+    pp_vote: Optional[Future[int]] = None
+    pending_indices: Optional[torch.Tensor] = None
 
 
 @dataclass

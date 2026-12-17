@@ -11,6 +11,8 @@ by SGLang; the selected transfer context moves their KV data.
 from __future__ import annotations
 
 # Standard
+from collections import deque
+from concurrent.futures import Future
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
@@ -86,6 +88,68 @@ def _token_count(token_ids: Sequence[int] | bytes) -> int:
     return len(token_ids)
 
 
+_Transfer = LMCacheLoadOperation | LMCacheStoreOperation
+
+
+class _PPProgress:
+    """Keep synchronous PP rendezvous off SGLang's output relay path.
+
+    The scheduler calls two completion polls per turn (load, store). Keep
+    their votes in order and only consume votes older than the pipeline.
+    PP0 sends admission decisions downstream without waiting for a reply.
+    """
+
+    def __init__(self, group: dist.ProcessGroup, rank: int, window: int):
+        self.rank = rank
+        self.window = window
+        self.ranks = dist.get_process_group_ranks(group)
+        if window < len(self.ranks) or self.ranks[rank] != dist.get_rank():
+            raise ValueError("Invalid LMCache pipeline window or PP rank order")
+        self.group = dist.new_group(
+            ranks=self.ranks, backend="gloo", use_local_synchronization=True
+        )
+        self.sends: deque[list[tuple[Any, torch.Tensor]]] = deque([[]])
+        self.pending: list[tuple[int, Future[int]]] = []
+        self.votes: deque[
+            tuple[Any, torch.Tensor, list[_Transfer], list[tuple[int, Future[int]]]]
+        ] = deque()
+
+    def forward(self, tensor: torch.Tensor) -> None:
+        """Relay one decision on a separate Gloo group, keeping send buffers alive."""
+        if self.rank:
+            dist.recv(tensor, src=self.ranks[self.rank - 1], group=self.group)
+        if self.rank + 1 < len(self.ranks):
+            data = tensor.clone()
+            work = dist.isend(data, dst=self.ranks[self.rank + 1], group=self.group)
+            self.sends[-1].append((work, data))
+
+    def poll(self, values: torch.Tensor, operations: list[_Transfer]) -> bool:
+        """Publish local votes. Return whether an earlier poll saw a reconnect."""
+        while len(self.sends) > 2 * self.window:
+            for send, _ in self.sends.popleft():
+                send.wait()
+        self.sends.append([])
+        reset = False
+        if len(self.votes) >= 2 * self.window:
+            work, previous, snapshot, decisions = self.votes.popleft()
+            work.wait()
+            keep, *states = previous.tolist()
+            reset = not keep
+            for (_, decision), value in zip(
+                decisions, states[len(snapshot) :], strict=True
+            ):
+                decision.set_result(value)
+            for operation, state in zip(snapshot, states[: len(snapshot)], strict=True):
+                if state and operation.pp_success is None:
+                    operation.pp_success = state == 2
+        work = dist.all_reduce(
+            values, op=dist.ReduceOp.MIN, group=self.group, async_op=True
+        )
+        self.votes.append((work, values, operations, self.pending))
+        self.pending = []
+        return reset
+
+
 class _ImmediateFuture:
     """Minimal future used to preserve TP operation order on local failure."""
 
@@ -132,6 +196,8 @@ def _groups_kv_dtype_tag(groups: Sequence[Any]) -> str:
 
 class UnifiedLMCacheMPConnector:
     """Asynchronous device-IPC connector to a standalone LMCache server."""
+
+    _pp_progress: _PPProgress | None = None
 
     def __init__(
         self,
@@ -400,6 +466,19 @@ class UnifiedLMCacheMPConnector:
         self.register_kv_cache()
         logger.info("UnifiedLMCacheMPConnector initialized succeed.")
 
+    def enable_pp_progress(self, window: int) -> None:
+        """Only enable when the cache adapter supports deferred load admission."""
+        if self.pp_size > 1 and self._pp_progress is None:
+            assert self.pp_group is not None
+            self._pp_progress = _PPProgress(self.pp_group, self.pp_rank, window)
+
+    def defer_pp_min(self, value: int) -> Future[int]:
+        """Reduce a decision in the next poll without blocking the PP relay."""
+        assert self._pp_progress is not None
+        decision: Future[int] = Future()
+        self._pp_progress.pending.append((value, decision))
+        return decision
+
     @staticmethod
     def _resolve_parallel_geometry(
         tp_size: int, tp_rank: int, pp_size: int, pp_rank: int
@@ -545,8 +624,46 @@ class UnifiedLMCacheMPConnector:
         )
 
     def parallel_all_reduce(self, tensor: torch.Tensor, op: dist.ReduceOp) -> None:
-        """Synchronize a tensor across the connector's TP and PP ranks."""
+        """Reduce synchronously for adapters without deferred PP admission."""
         self._parallel_all_reduce(tensor, op)
+
+    def _pipeline_ready_counts(
+        self, groups: Sequence[Sequence[_Transfer]]
+    ) -> tuple[int, ...]:
+        assert self._pp_progress is not None
+        operations = [op for group in groups for op in group]
+        with self._heartbeat_lock:
+            keep = not self._needs_store_progress_reset
+            self._needs_store_progress_reset = False
+        # MIN encodes pending (0), failed (1), succeeded (2). A failure
+        # cannot release a source lock while a peer is still writing.
+        states = [int(keep)]
+        for op in operations:
+            try:
+                if op.result is not None:
+                    states.append(1 + int(op.result))
+                elif op.query():
+                    states.append(1 + int(bool(op.future.result(timeout=0))))
+                else:
+                    states.append(0)
+            except Exception:
+                logger.exception("Failed PP cache transfer for %s", op.request_id)
+                states.append(1)
+        states.extend(value for value, _ in self._pp_progress.pending)
+        values = torch.tensor(states, dtype=torch.int64, device="cpu")
+        if self.tp_size > 1:
+            dist.all_reduce(values, op=dist.ReduceOp.MIN, group=self.tp_group)
+        if self._pp_progress.poll(values, operations):
+            self._store_submitted_tokens.clear()
+        counts = []
+        for group in groups:
+            count = 0
+            for op in group:
+                if op.pp_success is None:
+                    break
+                count += 1
+            counts.append(count)
+        return tuple(counts)
 
     def ready_prefix_count(
         self, operations: Sequence[LMCacheLoadOperation | LMCacheStoreOperation]
@@ -563,6 +680,8 @@ class UnifiedLMCacheMPConnector:
         first unready operation in its group. Communicate a store progress
         reset in the same reduction, even when all groups are empty.
         """
+        if self._pp_progress is not None:
+            return self._pipeline_ready_counts(operation_groups)
         counts = []
         for operations in operation_groups:
             count = 0
@@ -834,6 +953,10 @@ class UnifiedLMCacheMPConnector:
     ) -> LMCacheLookupOperation:
         """Submit a lookup and retain the prefix for retrieve and lock release.
 
+        With pipeline parallelism, submission must return before SGLang
+        forwards the request. Polling shares the leader's result, including
+        a miss if submission failed.
+
         Args:
             request_id: Request that owns the lookup.
             token_ids: Full prefix as token IDs or big-endian uint32 bytes.
@@ -864,8 +987,6 @@ class UnifiedLMCacheMPConnector:
 
         self._lookups[request_id] = operation
         submitted = True
-        # The existing submission consensus propagates leader health without
-        # adding a second collective to every lookup.
         if self.is_lookup_leader and not self.is_healthy:
             submitted = False
         elif self.is_lookup_leader:
@@ -888,9 +1009,12 @@ class UnifiedLMCacheMPConnector:
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
                 submitted = False
-        if self._sync_success(submitted):
-            # This lookup has reached the server and will create/update its
-            # Session. STORE tracks its own actual submissions separately.
+        if self.pp_size > 1:
+            # Downstream stages are waiting for this request. Only the leader
+            # needs to send END_SESSION if it is cancelled before the first poll.
+            if self.is_lookup_leader and submitted:
+                self._active_sessions.add(request_id)
+        elif self._sync_success(submitted):
             self._active_sessions.add(request_id)
         else:
             operation.total_hit_tokens = 0
@@ -937,11 +1061,18 @@ class UnifiedLMCacheMPConnector:
                 )
                 result = 0
 
-        if self._report_full_prefetch_hits:
+        if self._pp_progress is not None or self._report_full_prefetch_hits:
             hit_counts = torch.tensor(
                 [result, full_result], dtype=torch.int64, device="cpu"
             )
-            self._parallel_all_reduce(hit_counts, dist.ReduceOp.MAX)
+            if self._pp_progress is None:
+                self._parallel_all_reduce(hit_counts, dist.ReduceOp.MAX)
+            else:
+                if self.tp_size > 1:
+                    dist.all_reduce(
+                        hit_counts, op=dist.ReduceOp.MAX, group=self.tp_group
+                    )
+                self._pp_progress.forward(hit_counts)
             result, full_result = hit_counts.tolist()
         else:
             result = self._sync_leader_int(result)
@@ -1051,6 +1182,21 @@ class UnifiedLMCacheMPConnector:
                     "LMCache control RPC failed during shutdown", exc_info=True
                 )
         self._control_futures.clear()
+
+    def failed_pp_load(
+        self, lookup: LMCacheLookupOperation, indices: torch.Tensor
+    ) -> LMCacheLoadOperation:
+        """Keep a failed submission in the same completion round as its peers."""
+        return LMCacheLoadOperation(
+            request_id=lookup.request_id,
+            token_ids=lookup.token_ids,
+            start=lookup.lock_start,
+            end=lookup.total_hit_tokens or 0,
+            local_hit_tokens=lookup.local_hit_tokens,
+            device_indices=indices,
+            future=_ImmediateFuture(False),
+            lookup=lookup,
+        )
 
     def submit_load(
         self,
@@ -1240,7 +1386,11 @@ class UnifiedLMCacheMPConnector:
         except Exception:
             logger.exception("LMCache retrieve failed for %s", operation.request_id)
         if synchronize:
-            success = self._sync_success(success)
+            success = (
+                operation.pp_success
+                if operation.pp_success is not None
+                else self._sync_success(success)
+            )
         operation.lookup.locks_held = False
         operation.result = success
         self._cleanup_lookup_result(operation.lookup)
@@ -1370,7 +1520,7 @@ class UnifiedLMCacheMPConnector:
             self._store_group_blocks_are_valid(group, blocks)
             for group, blocks in zip(self._kv_groups, engine_group_blocks, strict=True)
         )
-        if not self._sync_success(can_submit):
+        if self._pp_progress is None and not self._sync_success(can_submit):
             if locally_healthy and not can_submit:
                 logger.debug(
                     "LMCache store deferred for %s: transfer range contains an "
@@ -1381,7 +1531,9 @@ class UnifiedLMCacheMPConnector:
         submitted = False
         event = None
         future: MessagingFuture[Any] | _ImmediateFuture
-        if self.is_kv_writer:
+        if not can_submit:
+            future = _ImmediateFuture(False)
+        elif self.is_kv_writer:
             try:
                 transfer_ctx = self._transfer_ctx
                 if transfer_ctx is None:
@@ -1410,15 +1562,22 @@ class UnifiedLMCacheMPConnector:
             # lets ranks whose groups another rank writes join the completion
             # collectives without a duplicate STORE.
             future = _ImmediateFuture(True)
-        # STORE also creates a server-side Session via resolve_obj_keys().
-        # Track it only after an RPC was actually submitted. MAX is required:
-        # one successful TP/PP worker is enough for the shared Session to exist.
-        if self._sync_leader_int(int(submitted)) > 0:
+        # Any writer can create a session. In windowed mode leave cleanup
+        # armed until all stages report completion, including local failures.
+        if self._pp_progress is not None or self._sync_leader_int(int(submitted)) > 0:
             self._active_sessions.add(request_id)
         if event is not None:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
         return LMCacheStoreOperation(request_id, start, aligned_end, future)
+
+    def failed_pp_store(
+        self, request_id: str, start: int, end: int
+    ) -> LMCacheStoreOperation:
+        """Match peers that submitted a STORE when local preparation raised."""
+        self._active_sessions.add(request_id)
+        self._store_submitted_tokens[request_id] = end
+        return LMCacheStoreOperation(request_id, start, end, _ImmediateFuture(False))
 
     def complete_store(
         self, operation: LMCacheStoreOperation, *, synchronize: bool = True
@@ -1441,7 +1600,10 @@ class UnifiedLMCacheMPConnector:
             success = bool(operation.future.result(timeout=0))
         except Exception:
             logger.exception("LMCache store failed for %s", operation.request_id)
-        operation.result = self._sync_success(success) if synchronize else success
+        if synchronize and operation.pp_success is not None:
+            operation.result = operation.pp_success
+        else:
+            operation.result = self._sync_success(success) if synchronize else success
         if (
             not operation.result
             and self._store_submitted_tokens.get(operation.request_id, 0)
@@ -1509,8 +1671,12 @@ class UnifiedLMCacheMPConnector:
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
+        """End active sessions and discard local lookups on every rank."""
         for request_id in list(self._active_sessions):
             self.end_session(request_id)
+        # PP followers can hold lookups without owning a server session.
+        self._lookups.clear()
+        self._store_submitted_tokens.clear()
 
     def clear(self) -> bool:
         self._ensure_heartbeat_started()
