@@ -1370,7 +1370,7 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         assert adapter.report_status()["locked_key_count"] == 0
         assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_IS_LOCKED
 
-        sm.finish_read_prefetched([key])
+        sm.finish_read([key])
         assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_NOT_EXIST
     finally:
         sm.close()

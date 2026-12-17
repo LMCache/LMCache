@@ -456,7 +456,7 @@ def test_abandoned_lookup_is_dropped_after_lookup_timeout(
     controller.p2p_lookup_and_lock([_make_key(2)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
     ctx.storage_manager.query_prefetch_status.assert_called_once()
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
     assert controller.p2p_query_lookup_results(abandoned) is None
 
 
@@ -493,19 +493,19 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
     ctx.storage_manager.query_prefetch_status.assert_called_once()
 
 
-def test_unlock_objects_calls_finish_read_prefetched():
-    """p2p_unlock_objects forwards the keys to finish_read_prefetched."""
+def test_unlock_objects_calls_finish_read():
+    """p2p_unlock_objects forwards the keys to finish_read."""
     controller, ctx = _make_controller()
     keys = [_make_key(0), _make_key(1)]
     controller.p2p_unlock_objects(keys)
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(keys)
+    ctx.storage_manager.finish_read.assert_called_once_with(keys)
 
 
 def test_unlock_objects_empty_is_noop():
     """Unlocking an empty key list does nothing."""
     controller, ctx = _make_controller()
     controller.p2p_unlock_objects([])
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def _make_write_controller() -> tuple[P2PController, MagicMock, MagicMock]:

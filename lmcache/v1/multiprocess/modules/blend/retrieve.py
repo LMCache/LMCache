@@ -578,9 +578,7 @@ class RetrieveMixin:
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                submit_callback_to_stream(
-                    stream, "finish_read_prefetched", release_keys
-                )
+                submit_callback_to_stream(stream, "finish_read", release_keys)
             else:
                 groups: dict[L1ManagerId, list[ObjectKey]] = {}
                 for key in release_keys:
