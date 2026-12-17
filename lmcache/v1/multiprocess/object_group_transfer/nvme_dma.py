@@ -5,14 +5,15 @@ With the slab's io_concurrency set, the context overlaps the chunks of a
 run, each on its own slot stream in whole aligned pages. The overlap design
 is Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
 
-Borrowed files (a STORAGE shadow L1, for hosts without GDS) are read by
-their borrower into pinned host slots, then copied by the step's kernels.
+The staging area decides the route. With a GDS slab it is GPU memory;
+without one it is pinned host memory, which objects read themselves into and
+the kernels read directly.
 """
 
 # Standard
 from collections import deque
 from collections.abc import Sequence
-from typing import Any, Callable, cast
+from typing import Any, Callable, Protocol, cast
 import time
 
 # Third Party
@@ -20,6 +21,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemorySegment, MemoryTags
 from lmcache.v1.gpu_connector.gds_context import (
     GDSContext,
     GdsIOError,
@@ -30,9 +32,9 @@ from lmcache.v1.gpu_connector.gds_context import (
     register_gds_gpu_buffer,
 )
 from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
     GDSMemoryObject,
     MemoryObj,
+    PendingRead,
 )
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -45,6 +47,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
+from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform import torch_dev
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -59,7 +62,7 @@ STAGING_ALIGNMENT = 64 * 1024
 # Slots a DMA may still use: kept, never freed.
 _abandoned_slots: list[SlotStaging] = []
 
-# Borrowed reads, and the kernels after them, must finish within this.
+# Reads into host staging, and the kernels after them, must finish within this.
 READ_TIMEOUT_S = 60.0
 
 
@@ -70,9 +73,19 @@ def _wait(uses: Sequence[Callable[[], bool]]) -> None:
     pause = 20e-6
     while not all(over() for over in uses):
         if time.monotonic() > deadline:
-            raise RuntimeError("Borrowed NVMe staging is still in use")
+            raise RuntimeError("NVMe host staging is still in use")
         time.sleep(pause)
         pause = min(2 * pause, 500e-6)
+
+
+class _HostReadable(Protocol):
+    """An object that can read itself into host memory."""
+
+    def get_size(self) -> int: ...
+
+    def read_many(
+        self, region_id: int, targets: Sequence[tuple[Any, int]]
+    ) -> PendingRead: ...
 
 
 class NvmeDmaEngine(DMAEngine):
@@ -144,7 +157,7 @@ class NvmeDmaContext(DMAContext):
             cache_context: The cache context the steps fill or read.
         """
         super().__init__(engine, cache_context)
-        # Two sets of host slots, used in turn so a borrowed step's reads
+        # Two sets of host slots, used in turn so a step's reads
         # overlap the last step's kernels. Each comes with a check per read
         # or kernel that may still use it: True once that is over.
         self._host_halves: list[tuple[SlotStaging, list[Callable[[], bool]]]] = []
@@ -169,6 +182,19 @@ class NvmeDmaContext(DMAContext):
             except BaseException:
                 self.close()
                 raise
+
+    @classmethod
+    def check_l1_support(cls, tags: set[MemoryTags], device: torch.device) -> None:
+        """Refuse L1s the one staging area cannot serve."""
+        in_gpu = {tag.segment is MemorySegment.GDS for tag in tags}
+        if len(in_gpu) > 1:
+            raise ValueError("NVMe L1s of one server must share a staging area")
+        spec = get_device_spec(device.type)
+        if False in in_gpu and not (spec and spec.has_unified_memory(device)):
+            raise ValueError(
+                "NVMe L1s without GDS stage in host memory, which needs unified "
+                f"memory; {device} has none. Use a DRAM or GDS L1"
+            )
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
         """Overlap a run on the slot streams if every chunk can be aligned I/O.
@@ -207,11 +233,11 @@ class NvmeDmaContext(DMAContext):
         """Run one step in order, in the context's slots.
 
         Raises:
-            RuntimeError: If a DMA may still use the slots, or a borrowed
-                read failed or timed out.
+            RuntimeError: If a DMA may still use the slots, or a read
+                failed or timed out.
         """
-        if isinstance(step.memory_objs[0], BorrowedMemoryObj):
-            self._run_borrowed_step(step)
+        if self._slots is None:
+            self._run_host_step(step)
             return
         if self._abandoned:
             raise RuntimeError("The NVMe staging slots may still be in use")
@@ -247,15 +273,14 @@ class NvmeDmaContext(DMAContext):
             _abandoned_slots.append(slots)
             logger.error("NVMe staging slots kept: a DMA may still use them")
 
-    def _run_borrowed_step(self, step: StepTransfer) -> None:
-        """Read borrowed files into free host slots, then queue the step's
-        kernels.
+    def _run_host_step(self, step: StepTransfer) -> None:
+        """Read the objects into free host slots, then queue the kernels.
 
         Args:
-            step: A retrieve step of borrowed views.
+            step: A retrieve step.
 
         Raises:
-            ValueError: If a view and its region differ in size.
+            ValueError: If an object and its region differ in size.
             RuntimeError: If a read failed, or the slots stayed in use.
         """
         context = self._cache_context
@@ -269,15 +294,15 @@ class NvmeDmaContext(DMAContext):
         _wait(uses)
         uses.clear()
         reads = []
-        views = cast(Sequence[BorrowedMemoryObj], step.memory_objs)
-        for view, region in zip(views, step.staging_regions(slots), strict=True):
-            if view.get_size() != region.numel():
-                raise ValueError("A borrowed view and its region differ in size")
-            reads.append(view.read_many(region.data_ptr(), [(view, 0)]))
+        objs = cast(Sequence[_HostReadable], step.memory_objs)
+        for obj, region in zip(objs, step.staging_regions(slots), strict=True):
+            if obj.get_size() != region.numel():
+                raise ValueError("An object and its region differ in size")
+            reads.append(obj.read_many(region.data_ptr(), [(obj, 0)]))
             uses.append(reads[-1].is_finished)
         _wait(uses)
         if not all(read.succeeded() for read in reads):
-            raise RuntimeError("A borrowed NVMe read failed")
+            raise RuntimeError("An NVMe read into host staging failed")
         step.launch_kernels(slots, step.block_ids)
         done = platform_stream.record_completion_event(
             context.device, platform_stream.current_stream(context.device)

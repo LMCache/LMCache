@@ -38,7 +38,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
     NvmeDmaEngine,
 )
-from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -63,7 +62,6 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
-    # A borrowed file is read into host staging, for hosts without GDS.
     MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.NVME_DMA,
 }
 
@@ -159,21 +157,15 @@ def build_dma_contexts(
             storage manager; select_engine looks objects' L1s up in it.
 
     Raises:
-        ValueError: If an L1 borrows files and the device has no unified
-            memory: they have no GPU staging route (GDS or a copy) yet.
+        ValueError: If an engine cannot serve its L1s on the device.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    borrowed_files = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
-    if borrowed_files in l1_memory_tags.values():
-        device = cache_context.device
-        spec = get_device_spec(device.type)
-        if spec is None or not spec.has_unified_memory(device):
-            raise ValueError(
-                "A 'storage' SHADOW L1 (fs_native load_mode 'borrow') reads into "
-                f"host staging, which needs unified memory; {device} has none. "
-                "Use load_mode 'copy' with a DRAM L1, or a GDS L1"
-            )
+    l1_tags = set(l1_memory_tags.values())
+    for engine, context_type in DMA_CONTEXT_TYPES.items():
+        tags = {tag for tag in l1_tags if ENGINE_BY_MEMORY_TAGS.get(tag) is engine}
+        if tags:
+            context_type.check_l1_support(tags, cache_context.device)
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }

@@ -21,8 +21,8 @@ from lmcache.v1.memory_management import (
 from lmcache.v1.multiprocess.object_group_transfer import (
     build_dma_contexts,
     dispatch,
-    engines,
     gpu_dma,
+    nvme_dma,
     transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
@@ -110,26 +110,27 @@ def test_an_l1_with_unmapped_tags_selects_no_engine():
         select_engine(_cache_context(), _owned_by(6))
 
 
+_GDS = _TAGS_BY_L1[2]
+_FILES = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
+
+
 @pytest.mark.parametrize(
-    "segment, residency, unified, outcome",
+    "tags, unified, outcome",
     [
-        (MemorySegment.STORAGE, MemoryResidency.SHADOW, True, nullcontext()),
-        (
-            MemorySegment.STORAGE,
-            MemoryResidency.SHADOW,
-            False,
-            pytest.raises(ValueError),
-        ),
-        (MemorySegment.GDS, MemoryResidency.LOCAL, False, nullcontext()),
+        ([_FILES], True, nullcontext()),
+        ([_FILES], False, pytest.raises(ValueError, match="unified memory")),
+        ([_GDS], False, nullcontext()),
+        ([_GDS, _FILES], True, pytest.raises(ValueError, match="staging area")),
+        ([_TAGS_BY_L1[1]], False, nullcontext()),
     ],
 )
-def test_borrowed_files_need_unified_memory(
-    monkeypatch, segment, residency, unified, outcome
+def test_nvme_l1s_need_a_staging_area_the_kernels_can_read(
+    monkeypatch, tags, unified, outcome
 ):
     spec = MagicMock(has_unified_memory=lambda device: unified)
-    monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
+    monkeypatch.setattr(nvme_dma, "get_device_spec", lambda device_type: spec)
     with outcome:
-        build_dma_contexts(MagicMock(), {1: MemoryTags(segment, residency)})
+        build_dma_contexts(MagicMock(), dict(enumerate(tags)))
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):

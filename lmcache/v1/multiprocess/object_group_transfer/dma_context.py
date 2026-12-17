@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Callable
 import functools
 import threading
 
+# Third Party
+import torch
+
 # First Party
+from lmcache.v1.distributed.api import MemoryTags
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
@@ -63,6 +67,18 @@ class DMAContext(ABC, AttachedDMA):
         self._engine = engine
         self._cache_context = cache_context
         self._staging: StagingBuffer = cache_context
+
+    @classmethod
+    def check_l1_support(cls, tags: set[MemoryTags], device: torch.device) -> None:
+        """Check that the engine can serve its L1s on a device; by default it can.
+
+        Args:
+            tags: The memory tags of the L1s that select this engine.
+            device: The device of the KV cache.
+
+        Raises:
+            ValueError: If it cannot.
+        """
 
     @abstractmethod
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
