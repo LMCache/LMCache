@@ -8,6 +8,7 @@ persist, secondary lookup, and capacity management.
 
 # Standard
 from pathlib import Path
+import errno
 import inspect
 import os
 import select
@@ -1354,6 +1355,288 @@ class TestPersistAndSecondaryLookup:
             create_adapter_for_path(
                 tmp_path, buffer, persist_enabled=False, shared=True
             )
+
+
+def _lookup_hit(adpt: DynamicNixlStoreL2Adapter, key: ObjectKey) -> bool:
+    """Look up one key; unlock it again on a hit."""
+    task_id = adpt.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+    assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd())
+    bitmap = adpt.query_lookup_and_lock_result(task_id)
+    assert bitmap is not None
+    if bitmap.test(0):
+        adpt.submit_unlock([key])
+        return True
+    return False
+
+
+def _load_ok(
+    adpt: DynamicNixlStoreL2Adapter, buffer: torch.Tensor, key: ObjectKey
+) -> bool:
+    """Load one key into a scratch page and return whether it succeeded."""
+    task_id = adpt.submit_load_task(
+        [key], [create_memory_obj(buffer, page_index=NUM_BUFFER_PAGES - 1)]
+    )
+    assert wait_for_event_fd(adpt.get_load_event_fd())
+    bitmap = adpt.query_load_result(task_id)
+    assert bitmap is not None
+    return bitmap.test(0)
+
+
+def _hold_delete(
+    adpt: DynamicNixlStoreL2Adapter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[threading.Event, threading.Event]:
+    """Hold ``delete()`` after the index update, before the file unlink."""
+    reached = threading.Event()
+    release = threading.Event()
+    real_delete = adpt.nixl_agent.dynamic_delete
+
+    def held_delete(key: ObjectKey) -> None:
+        reached.set()
+        assert release.wait(timeout=5.0)
+        real_delete(key)
+
+    monkeypatch.setattr(adpt.nixl_agent, "dynamic_delete", held_delete)
+    return reached, release
+
+
+class TestIndexConsistency:
+    """The in-memory index never keeps an entry whose file is gone."""
+
+    def test_lookup_during_delete_does_not_adopt_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A lookup between the index update and the unlink must miss.
+
+        The file is still on disk in that window; adopting it would leave an
+        entry whose file the delete then removes.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        key = create_object_key(1)
+        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=0)])
+        reached, release = _hold_delete(adpt, monkeypatch)
+        deleter = threading.Thread(target=adpt.delete, args=([key],))
+        deleter.start()
+        try:
+            assert reached.wait(timeout=5.0)
+            assert list_data_files(tmp_path) == [_object_key_to_filename(key)]
+            assert not _lookup_hit(adpt, key)
+        finally:
+            release.set()
+            deleter.join(timeout=5.0)
+
+        assert list_data_files(tmp_path) == []
+        assert not _lookup_hit(adpt, key)
+        assert adpt.get_usage().total_bytes_used == 0
+        adpt.close()
+
+    def test_store_during_delete_is_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A store of a key being deleted must not publish a file.
+
+        The pending unlink would remove it and leave an index entry with no
+        file behind.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        key = create_object_key(1)
+        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=0)])
+        reached, release = _hold_delete(adpt, monkeypatch)
+        deleter = threading.Thread(target=adpt.delete, args=([key],))
+        deleter.start()
+        try:
+            assert reached.wait(timeout=5.0)
+            store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=1)])
+        finally:
+            release.set()
+            deleter.join(timeout=5.0)
+
+        assert not _lookup_hit(adpt, key)
+        assert list_data_files(tmp_path) == []
+        # The key can be stored again once the delete is done.
+        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=1)])
+        assert _lookup_hit(adpt, key)
+        assert _load_ok(adpt, buffer, key)
+        adpt.close()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            FileNotFoundError(errno.ENOENT, "No such file or directory"),
+            OSError(errno.ESTALE, "Stale file handle"),
+        ],
+        ids=["enoent", "estale"],
+    )
+    def test_load_of_missing_file_drops_the_entry(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error: OSError,
+    ):
+        """A load whose file is gone drops the entry and its bytes.
+
+        Without it every later lookup hits and every load fails.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        listener = _RecordingListener()
+        adpt.register_listener(listener)
+        key, other = create_object_key(1), create_object_key(2)
+        store_and_wait(
+            adpt,
+            [key, other],
+            [
+                create_memory_obj(buffer, page_index=0),
+                create_memory_obj(buffer, page_index=1),
+            ],
+        )
+        real_load = adpt.nixl_agent.dynamic_load
+
+        async def failing_load(mem_indices: list[int], k: ObjectKey) -> None:
+            if k == key:
+                raise error
+            await real_load(mem_indices, k)
+
+        monkeypatch.setattr(adpt.nixl_agent, "dynamic_load", failing_load)
+
+        assert _lookup_hit(adpt, key)
+        # The file goes away behind the adapter's back (e.g. another server
+        # evicted it); the load reports it with ``error``.
+        os.remove(tmp_path / _object_key_to_filename(key))
+        assert not _load_ok(adpt, buffer, key)
+        assert not _lookup_hit(adpt, key)
+        assert listener.deleted == [[key]]
+        assert adpt.get_usage().total_bytes_used == PAGE_SIZE
+        assert _lookup_hit(adpt, other)
+        assert _load_ok(adpt, buffer, other)
+        adpt.close()
+
+    def test_other_load_errors_keep_the_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Only a missing file drops the entry; other errors may be transient."""
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        key = create_object_key(1)
+        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=0)])
+
+        async def failing_load(mem_indices: list[int], k: ObjectKey) -> None:
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(adpt.nixl_agent, "dynamic_load", failing_load)
+
+        assert _lookup_hit(adpt, key)
+        assert not _load_ok(adpt, buffer, key)
+        assert _lookup_hit(adpt, key)
+        adpt.close()
+
+    def test_shared_peer_eviction_drops_the_adopted_entry(self, tmp_path: Path):
+        """A chunk adopted from a shared directory and evicted by the peer.
+
+        The first load fails and drops the entry; later lookups miss.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        peer_buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(
+            tmp_path, buffer, persist_enabled=True, shared=True
+        )
+        peer, _, _ = create_adapter_for_path(
+            tmp_path, peer_buffer, persist_enabled=True, shared=True
+        )
+        key = create_object_key(1)
+        store_and_wait(peer, [key], [create_memory_obj(peer_buffer, page_index=0)])
+        assert _lookup_hit(adpt, key)
+        assert _load_ok(adpt, buffer, key)
+
+        peer.delete([key])
+
+        assert _lookup_hit(adpt, key)  # still indexed until a load fails
+        assert not _load_ok(adpt, buffer, key)
+        assert not _lookup_hit(adpt, key)
+        assert adpt.get_usage().total_bytes_used == 0
+        peer.close()
+        adpt.close()
+
+    def test_lookup_stat_error_is_a_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An OSError while checking the disk completes the lookup as a miss.
+
+        Raising would lose the task's result and leave the caller waiting.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+
+        def stale(key: ObjectKey) -> int | None:
+            raise OSError(errno.ESTALE, "Stale file handle")
+
+        monkeypatch.setattr(adpt.nixl_agent, "get_stored_size", stale)
+
+        assert not _lookup_hit(adpt, create_object_key(1))
+        adpt.close()
+
+    def test_delete_survives_unlink_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An unlink error must not escape delete() or stop other deletes.
+
+        delete() runs on the eviction thread; raising would end it, and L2
+        would stop evicting.
+        """
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        listener = _RecordingListener()
+        adpt.register_listener(listener)
+        keys = [create_object_key(1), create_object_key(2)]
+        store_and_wait(
+            adpt,
+            keys,
+            [
+                create_memory_obj(buffer, page_index=0),
+                create_memory_obj(buffer, page_index=1),
+            ],
+        )
+        real_delete = adpt.nixl_agent.dynamic_delete
+
+        def failing_delete(key: ObjectKey) -> None:
+            if key == keys[0]:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            real_delete(key)
+
+        monkeypatch.setattr(adpt.nixl_agent, "dynamic_delete", failing_delete)
+
+        adpt.delete(keys)
+
+        assert list_data_files(tmp_path) == [_object_key_to_filename(keys[0])]
+        assert listener.deleted == [keys]
+        assert adpt.get_usage().total_bytes_used == 0
+        adpt.close()
+
+    @pytest.mark.parametrize("shard_dirs", [False, True], ids=["flat", "sharded"])
+    def test_store_recreates_removed_directory(self, tmp_path: Path, shard_dirs: bool):
+        """Stores work again after the L2 directory is removed."""
+        file_path = tmp_path / "l2"
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(file_path, buffer, shard_dirs=shard_dirs)
+        store_and_wait(
+            adpt, [create_object_key(1)], [create_memory_obj(buffer, page_index=0)]
+        )
+        shutil.rmtree(file_path)
+
+        # Key 2 lands in the same flat dir; key 1 in the same (cached) shard dir.
+        adpt.delete([create_object_key(1)])
+        store_and_wait(
+            adpt,
+            [create_object_key(1), create_object_key(2)],
+            [
+                create_memory_obj(buffer, page_index=1),
+                create_memory_obj(buffer, page_index=2),
+            ],
+        )
+
+        assert len(list_data_files(file_path)) == 2
+        adpt.close()
 
 
 # ---- 2-level hex hash-prefix subdir layout (shard_dirs) ----

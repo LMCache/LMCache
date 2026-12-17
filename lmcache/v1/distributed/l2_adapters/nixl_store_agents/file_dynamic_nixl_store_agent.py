@@ -88,7 +88,15 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
             if subdir not in self._created_subdirs:
                 os.makedirs(subdir, exist_ok=True)
                 self._created_subdirs.add(subdir)
-        fd = os.open(tmp_path, self._open_flags(create=True))
+        flags = self._open_flags(create=True)
+        try:
+            fd = os.open(tmp_path, flags)
+        except FileNotFoundError:
+            # The directory was removed after it was created (e.g. the L2
+            # path was cleared): recreate it once, or every later store
+            # into it fails.
+            os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
+            fd = os.open(tmp_path, flags)
         try:
             reg_descs, xfer_handler = self._register_single_file(
                 fd, file_size, page_size
