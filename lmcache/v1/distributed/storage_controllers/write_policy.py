@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 # First Party
 from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey, is_unfull_chunk
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 
@@ -34,7 +34,7 @@ class WritePolicy(ABC):
         self,
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """
         Decide which L1 manager reserves each key.
 
@@ -113,7 +113,7 @@ class DefaultWritePolicy(WritePolicy):
         self,
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
         first L1.
 

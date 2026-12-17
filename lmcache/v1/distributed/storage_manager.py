@@ -19,6 +19,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
     L1BackendType,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -98,15 +99,15 @@ _L1_WRITE_TAG = "storage_manager"
 
 # Owner/key groups of the deprecated read-completion API (see
 # ``prepare_read_completion``). No MemoryObj or device pointer crosses msgpack.
-L1WriteCompletion = list[tuple[int, list[ObjectKey]]]
+L1WriteCompletion = list[tuple[L1ManagerId, list[ObjectKey]]]
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
 
 def _validate_write_targets(
     keys: list[ObjectKey],
-    targets: dict[int, list[ObjectKey]],
-    registered: Mapping[int, L1ManagerInterface],
+    targets: dict[L1ManagerId, list[ObjectKey]],
+    registered: Mapping[L1ManagerId, L1ManagerInterface],
 ) -> None:
     """Check a write policy answer before any L1 is touched.
 
@@ -234,7 +235,7 @@ class StorageManager:
             # Controllers receive the initial set as ordered lists; they key
             # their own copies by ``descriptor.index`` (== adapter_id) and learn
             # of later changes via add_adapter/request_remove_adapter.
-            self._store_controllers: dict[int, StoreController] = {}
+            self._store_controllers: dict[L1ManagerId, StoreController] = {}
             for manager in self._l1_managers:
                 descriptors = [
                     d
@@ -349,7 +350,7 @@ class StorageManager:
     def finish_write(
         self,
         keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, int],
+        l1_owners: dict[ObjectKey, L1ManagerId],
     ) -> None:
         """
         Finish writing the objects into the storage manager.
@@ -387,7 +388,7 @@ class StorageManager:
         # TODO: global key states update
 
     def abort_write(
-        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]
+        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]
     ) -> None:
         """Discard reserved objects whose store failed, once their copies drained.
 
@@ -414,7 +415,7 @@ class StorageManager:
     def read_prefetched_results(
         self,
         keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> Iterator[list[MemoryObj] | None]:
         """
         Read the memory objects from L1 storage that has been prefetched beforehand.
@@ -535,7 +536,7 @@ class StorageManager:
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
         """Finish reading prefetched objects.
 
@@ -636,7 +637,9 @@ class StorageManager:
             )
         return result
 
-    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, int]:
+    def abandon_prefetch_task(
+        self, handle: PrefetchHandle
+    ) -> dict[ObjectKey, L1ManagerId]:
         """
         Give up a prefetch task whose status nobody will query.
 
@@ -734,7 +737,7 @@ class StorageManager:
     def unsafe_read(
         self,
         keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> tuple[list[ObjectKey], list[MemoryObj]]:
         """Read already read-locked objects without acquiring new read locks."""
         read_results = self._read_objects(keys, l1_owners)
@@ -769,7 +772,7 @@ class StorageManager:
         """
         return list(self._l1_managers)
 
-    def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags:
+    def get_l1_memory_tags(self, l1_manager_id: L1ManagerId) -> MemoryTags:
         """Return the memory tags of the L1 manager with the given id.
 
         Args:
@@ -1440,7 +1443,7 @@ class StorageManager:
     def prepare_read_completion(
         self,
         keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> L1WriteCompletion:
         """Capture exact read owners for stream-ordered completion.
 
@@ -1479,14 +1482,14 @@ class StorageManager:
             self.finish_read_prefetched(keys, l1_owners=dict.fromkeys(keys, owner))
 
     def _group_by_owner(
-        self, keys: list[ObjectKey], owners: Mapping[ObjectKey, int]
-    ) -> dict[int, list[ObjectKey]]:
+        self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Group ``keys`` by the L1 manager id ``owners`` assigns them.
 
         Raises:
             ValueError: A key has no owner, or its owner is not registered.
         """
-        groups: dict[int, list[ObjectKey]] = defaultdict(list)
+        groups: dict[L1ManagerId, list[ObjectKey]] = defaultdict(list)
         for key in keys:
             owner = owners.get(key)
             if owner is None or owner not in self._l1_managers_by_id:
@@ -1506,8 +1509,8 @@ class StorageManager:
         )
 
     def _read_groups(
-        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
-    ) -> dict[int, list[ObjectKey]]:
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, L1ManagerId] | None
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Resolve which L1 manager holds each key.
 
         With ``owners`` the groups are exactly the owners' choice. Without
@@ -1520,7 +1523,7 @@ class StorageManager:
         if len(self._l1_managers) == 1:
             return {self._l1_managers[0].l1_manager_id: list(keys)}
         self._warn_fanout()
-        groups: dict[int, list[ObjectKey]] = defaultdict(list)
+        groups: dict[L1ManagerId, list[ObjectKey]] = defaultdict(list)
         pending = list(keys)
         for manager in self._l1_managers:
             if not pending:
@@ -1534,7 +1537,7 @@ class StorageManager:
         return groups
 
     def _read_objects(
-        self, keys: list[ObjectKey], owners: dict[ObjectKey, int] | None
+        self, keys: list[ObjectKey], owners: dict[ObjectKey, L1ManagerId] | None
     ) -> dict[ObjectKey, L1OperationResult]:
         """Read already read-locked objects, by owner or by probing the L1s.
 
@@ -1569,7 +1572,10 @@ class StorageManager:
         return results
 
     def _finish_read_objects(
-        self, keys: list[ObjectKey], count: int, owners: dict[ObjectKey, int] | None
+        self,
+        keys: list[ObjectKey],
+        count: int,
+        owners: dict[ObjectKey, L1ManagerId] | None,
     ) -> dict[ObjectKey, L1Error]:
         """Release ``count`` read locks per key on the L1 that holds it."""
         results: dict[ObjectKey, L1Error] = {key: L1Error.KEY_NOT_EXIST for key in keys}
@@ -1806,7 +1812,9 @@ class StorageManager:
         return adapters[adapter_index][1]
 
 
-def l1_owners_of(objects: Mapping[ObjectKey, MemoryObj]) -> dict[ObjectKey, int]:
+def l1_owners_of(
+    objects: Mapping[ObjectKey, MemoryObj],
+) -> dict[ObjectKey, L1ManagerId]:
     """Return the L1 manager that reserved each object.
 
     Args:
@@ -1819,7 +1827,7 @@ def l1_owners_of(objects: Mapping[ObjectKey, MemoryObj]) -> dict[ObjectKey, int]
     Raises:
         ValueError: An object was not reserved through an L1 manager.
     """
-    owners: dict[ObjectKey, int] = {}
+    owners: dict[ObjectKey, L1ManagerId] = {}
     for key, obj in objects.items():
         owner = obj.get_l1_manager()
         if owner is None:

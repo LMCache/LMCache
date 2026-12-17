@@ -10,7 +10,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import DramL1Manager
@@ -92,7 +92,7 @@ def test_owner_is_not_serialized_metadata(obj_type: type[MemoryObj]) -> None:
     obj = create(metadata)
     before = obj.metadata.to_dict()
     assert obj.get_l1_manager() is None
-    obj.set_l1_manager(123)
+    obj.set_l1_manager(L1ManagerId(123))
     assert obj.metadata.to_dict() == before
     reconstructed = create(MemoryObjMetadata.from_dict(obj.metadata.to_dict()))
     assert reconstructed.get_l1_manager() is None
@@ -107,7 +107,7 @@ def test_recycled_page_starts_without_previous_owner(batched: bool) -> None:
     )
     obj = allocator.allocate(shapes, dtypes)
     assert obj is not None
-    obj.set_l1_manager(123)
+    obj.set_l1_manager(L1ManagerId(123))
     allocator.free(obj)
 
     if batched:
@@ -118,7 +118,7 @@ def test_recycled_page_starts_without_previous_owner(batched: bool) -> None:
         recycled = allocator.allocate(shapes, dtypes)
     assert recycled is obj
     assert recycled.get_l1_manager() is None
-    recycled.set_l1_manager(456)
+    recycled.set_l1_manager(L1ManagerId(456))
     allocator.free(recycled)
     assert allocator.memcheck()
     recycled.invalidate()

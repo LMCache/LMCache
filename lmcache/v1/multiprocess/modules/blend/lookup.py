@@ -32,6 +32,7 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchPriority,
@@ -89,7 +90,7 @@ class _CBUnifiedJob:
     non_prefix: list[CBMatchResult] | None = None
     per_hash_obj_keys: dict | None = None
     hash_to_col: dict[bytes, int] | None = None  # sparse: chunk hash -> row column
-    l1_owners: dict[ObjectKey, int] = field(default_factory=dict)
+    l1_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
     found_rows: list[Bitmap] | None = None  # stashed when the sparse poll completes
     avail_rows: list[Bitmap] | None = None  # cells found in L1/L2, loaded or not
     l2_keys: int = 0  # sparse keys needing an L2 load (0 => no L2 read, span skipped)
@@ -275,7 +276,7 @@ class LookupMixin:
         per_hash_obj_keys: dict[bytes, list],
         hash_to_col: dict[bytes, int],
         avail_rows: list[Bitmap] | None = None,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
         registration: "LayoutDescEntry | None" = None,
     ) -> list[CBMatchResult]:
         """Classify each prefetched chunk: found (every key loaded),
@@ -490,7 +491,7 @@ class LookupMixin:
             while still loading. ``retained`` is the full gapped chunk set
             under SEGMENTED_PREFIX, else None.
         """
-        owners: dict[ObjectKey, int] = {}
+        owners: dict[ObjectKey, L1ManagerId] = {}
         if job.prefix_handle is not None:
             result = self._ctx.storage_manager.query_prefetch_status(job.prefix_handle)
             if result is None:

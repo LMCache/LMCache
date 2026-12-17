@@ -20,6 +20,7 @@ from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
 from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import L1ManagerId as L1ManagerId
 
 if TYPE_CHECKING:
     # First Party
@@ -799,7 +800,7 @@ class PrefetchResult:
     l1_hit_cells: list["Bitmap"]
     l2_hit_cells: list["Bitmap"]
     found_cells: "list[Bitmap] | None" = None
-    l1_owners: dict[ObjectKey, int] = field(default_factory=dict)
+    l1_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
     """Runtime manager IDs holding this request's retained read locks.
 
     These process-local IDs match MemoryObj ownership and read/write completion;

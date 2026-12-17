@@ -15,6 +15,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
@@ -30,7 +31,9 @@ REQUEST_ID = "req-abandoned"
 CHUNK_SIZE = 256
 NUM_CHUNKS = 3
 OWNERS = {
-    ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0): 11
+    ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0
+    ): L1ManagerId(11)
     for i in range(2)
 }
 

@@ -10,6 +10,7 @@ import time
 # First Party
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchTaskSpec,
@@ -27,7 +28,7 @@ ROUND_ROBIN_WRITE_POLICY = "test-round-robin"
 SCRIPTED_WRITE_POLICY = "test-scripted"
 
 WriteAnswer = Callable[
-    [list[ObjectKey], list[L1ManagerInterface]], dict[int, list[ObjectKey]]
+    [list[ObjectKey], list[L1ManagerInterface]], dict[L1ManagerId, list[ObjectKey]]
 ]
 
 
@@ -43,8 +44,8 @@ class RoundRobinWritePolicy(WritePolicy):
 
     def select_write_targets(
         self, keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
-        targets: dict[int, list[ObjectKey]] = {}
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
+        targets: dict[L1ManagerId, list[ObjectKey]] = {}
         for key in keys:
             owner = l1_managers[self._next % len(l1_managers)].l1_manager_id
             self._next += 1
@@ -59,7 +60,7 @@ class ScriptedWritePolicy(WritePolicy):
 
     def select_write_targets(
         self, keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         assert ScriptedWritePolicy.answer is not None, "test did not script an answer"
         return ScriptedWritePolicy.answer(keys, l1_managers)
 

@@ -15,6 +15,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -98,7 +99,7 @@ def finish_lookup_read(
     ctx: "MPCacheServerContext",
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
-    l1_owners: dict[ObjectKey, int] | None = None,
+    l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     desc: ShardReplicationDesc | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
@@ -629,7 +630,7 @@ class MPCacheServerContext:
         """The storage manager instance."""
         return self._storage_manager
 
-    def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
+    def get_read_owners(self, request_id: str) -> dict[ObjectKey, L1ManagerId] | None:
         """Get the exact prefetch owners for a request, or None for legacy single L1.
 
         Args:

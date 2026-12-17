@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
@@ -1108,7 +1109,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         key: IPCCacheServerKey,
         hit_chunks: int,
         registration: LayoutDescEntry,
-    ) -> tuple[int, int, dict[ObjectKey, int]]:
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
