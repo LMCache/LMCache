@@ -12,12 +12,10 @@ import sys
 import pytest
 
 # First Party
+from tests.import_utils import lmcache_path
 from tests.integration.vllm.experimental.pia_fixture import pia_example
 
-_READER = (
-    Path(__file__).resolve().parents[4]
-    / "lmcache/integration/vllm/experimental/prefix_integrity.py"
-)
+_READER = lmcache_path("integration", "vllm", "experimental", "prefix_integrity.py")
 
 
 def _run(report: Path, *options: str) -> subprocess.CompletedProcess[str]:
