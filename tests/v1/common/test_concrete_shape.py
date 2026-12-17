@@ -59,3 +59,19 @@ def test_concrete_shape_is_group_accurate():
     assert get_concrete_engine_kv_shape_from_shape_desc(g1, fmt) == (
         "2 x [2, 128, 16, 16, 64]"
     )
+
+
+def test_concrete_shape_nhd_fused_kv():
+    sd = _make_shape_desc(kv_size=2, nl=32, nb=2048, bs=16, nh=8, hs=256)
+    out = get_concrete_engine_kv_shape_from_shape_desc(
+        sd, lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS
+    )
+    assert out == "32 x [2048, 16, 8, 256]"
+
+
+def test_concrete_shape_hnd_fused_kv():
+    sd = _make_shape_desc(kv_size=2, nl=32, nb=2048, bs=16, nh=8, hs=256)
+    out = get_concrete_engine_kv_shape_from_shape_desc(
+        sd, lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS
+    )
+    assert out == "32 x [2048, 8, 16, 256]"
