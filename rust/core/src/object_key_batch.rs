@@ -91,19 +91,25 @@ impl ObjectKeyBatch {
             Grid(hashes, ranks, _) => Self::checked_len(hashes.len(), ranks.len())?,
             Keys(keys) => isize::try_from(keys.len()).ok()?,
         };
-        let data = if len == 0 {
-            static EMPTY: LazyLock<Arc<BatchData>> = LazyLock::new(|| Arc::new(Keys(Vec::new())));
-            Arc::clone(&EMPTY)
-        } else {
-            Arc::new(data)
-        };
-        Some(Self {
+        if len == 0 {
+            return Some(Self::empty());
+        }
+        Some(Self::root(Arc::new(data), len))
+    }
+
+    fn empty() -> Self {
+        static EMPTY: LazyLock<Arc<BatchData>> = LazyLock::new(|| Arc::new(Keys(Vec::new())));
+        Self::root(Arc::clone(&EMPTY), 0)
+    }
+
+    fn root(data: Arc<BatchData>, len: isize) -> Self {
+        Self {
             data,
             selection: None,
             start: 0,
             step: 1,
             len,
-        })
+        }
     }
 
     fn build(data: BatchData) -> PyResult<Self> {
@@ -140,18 +146,18 @@ impl ObjectKeyBatch {
             .map_or(position, |indices| indices[position])
     }
 
-    fn slice(&self, start: isize, step: isize, len: isize) -> PyResult<Self> {
+    fn slice(&self, start: isize, step: isize, len: isize) -> Self {
         if len == 0 {
-            return Self::build(Keys(vec![]));
+            return Self::empty();
         }
-        Ok(Self {
+        Self {
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
             start: self.start + start * self.step,
             // A singleton has no stride. Multiplying large slice steps can overflow.
             step: if len == 1 { 1 } else { self.step * step },
             len,
-        })
+        }
     }
 }
 
@@ -160,6 +166,9 @@ impl ObjectKeyBatch {
     /// Snapshot mixed Python and native identities, preserving order and duplicates.
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
+        if identities.is_empty() {
+            return Ok(Self::empty());
+        }
         let keys = identities.iter().map(ObjectKeyIdentity::snapshot);
         Self::build(Keys(keys.collect::<PyResult<_>>()?))
     }
@@ -207,7 +216,7 @@ impl ObjectKeyBatch {
     ) -> PyResult<Self> {
         let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
         if chunk_hashes.is_empty() || kv_ranks.is_empty() {
-            return Self::build(Keys(vec![]));
+            return Ok(Self::empty());
         }
         let allocation = || PyMemoryError::new_err("cannot allocate batch hashes");
         let size = chunk_hashes
@@ -254,7 +263,7 @@ impl ObjectKeyBatch {
         let (salt, tags) = (Some(cache_salt), Some(tags));
         let context = ObjectKeyContext::from_python(model_name, object_group_id, salt, tags)?;
         if start == end || kv_ranks.is_empty() {
-            return Self::build(Keys(vec![]));
+            return Ok(Self::empty());
         }
         // Only retain an entire immutable buffer. Copy subranges to avoid
         // pinning unused chunks, and subclasses to avoid cycles via attributes.
@@ -272,7 +281,7 @@ impl ObjectKeyBatch {
     /// A position beyond the last key raises IndexError.
     fn select(&self, positions: Vec<BatchIndex>) -> PyResult<Self> {
         if positions.is_empty() {
-            return Self::build(Keys(vec![]));
+            return Ok(Self::empty());
         }
         let mut selection = Vec::with_capacity(positions.len());
         // Flatten nested selections so lookup never walks a chain of views.
@@ -299,7 +308,7 @@ impl ObjectKeyBatch {
     }
 
     fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
-        let view = self.slice(self.len - 1, -1, self.len)?;
+        let view = self.slice(self.len - 1, -1, self.len);
         Py::new(py, view)?.bind(py).as_any().try_iter()
     }
 
@@ -307,7 +316,7 @@ impl ObjectKeyBatch {
         let py = item.py();
         if let Ok(slice) = item.cast::<PySlice>() {
             let s = slice.indices(self.len)?;
-            let view = self.slice(s.start, s.step, s.slicelength as isize)?;
+            let view = self.slice(s.start, s.step, s.slicelength as isize);
             return Ok(Py::new(py, view)?.into_any());
         }
 

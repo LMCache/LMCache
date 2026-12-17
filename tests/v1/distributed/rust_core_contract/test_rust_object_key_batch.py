@@ -167,6 +167,7 @@ def test_empty_views_release_packed_bytes() -> None:
     data = bytes(64)
     refs = sys.getrefcount(data)
     batch = Batch.from_packed(data, 8, 0, 8, [0], "m", 0, "", {})
+    assert sys.getrefcount(data) > refs
     empty_slice = batch.select([2, 1])[:0]
     empty_selection = batch.select([])
     del batch
