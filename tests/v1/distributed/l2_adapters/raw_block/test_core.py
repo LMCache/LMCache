@@ -1417,18 +1417,22 @@ def test_raw_block_core_recovers_checkpoint_from_temp_file(tmp_path):
         recovered.close()
 
 
-@requires_rust_raw_block_io
 @pytest.mark.parametrize(
-    "second_run_overrides",
+    ("second_run_path", "second_run_overrides"),
     [
-        {"load_checkpoint_on_init": False},
-        {"slot_bytes": 2 * RAW_BLOCK_CI_SLOT_BYTES},
+        ("raw-block", {"load_checkpoint_on_init": False}),
+        ("raw-block", {"slot_bytes": 2 * RAW_BLOCK_CI_SLOT_BYTES}),
+        ("raw-block-renamed", {}),
     ],
-    ids=["checkpoint_load_skipped", "checkpoint_rejected_for_layout"],
+    ids=[
+        "checkpoint_load_skipped",
+        "checkpoint_rejected_for_layout",
+        "checkpoint_rejected_for_device_path",
+    ],
 )
 def test_raw_block_core_recovers_checkpoint_of_run_that_adopted_none(
-    tmp_path, second_run_overrides
-):
+    tmp_path: Path, second_run_path: str, second_run_overrides: dict[str, Any]
+) -> None:
     """A run that adopts no checkpoint must still leave the newest one behind.
 
     The first run leaves its newest checkpoint in the second metadata copy.
@@ -1436,12 +1440,13 @@ def test_raw_block_core_recovers_checkpoint_of_run_that_adopted_none(
     writes one checkpoint. The third start must recover that checkpoint, not
     the first run's.
     """
-    path = make_raw_block_file(tmp_path)
-    first_config = make_raw_block_core_config(path)
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
     old_specs = [encode_object_key(make_object_key(i)) for i in (1, 2)]
     new_spec = encode_object_key(make_object_key(3))
 
-    core = RawBlockCore(first_config)
+    core = _make_core_with_fake(
+        tmp_path / "raw-block", fake, "posix", load_checkpoint_on_init=True
+    )
     try:
         for spec in old_specs:
             assert core.put_many([spec], [make_memory_obj(b"old")]).results == [True]
@@ -1449,14 +1454,23 @@ def test_raw_block_core_recovers_checkpoint_of_run_that_adopted_none(
     finally:
         core.close()
 
-    second_config = replace(first_config, **second_run_overrides)
-    core = RawBlockCore(second_config)
+    second_run_config: dict[str, Any] = {
+        "load_checkpoint_on_init": True,
+        **second_run_overrides,
+    }
+    core = _make_core_with_fake(
+        tmp_path / second_run_path, fake, "posix", **second_run_config
+    )
     try:
+        assert core.contains_key(old_specs[1].encoded) is False
         assert core.put_many([new_spec], [make_memory_obj(b"new")]).results == [True]
     finally:
         core.close()
 
-    recovered = RawBlockCore(replace(second_config, load_checkpoint_on_init=True))
+    third_run_config = {**second_run_config, "load_checkpoint_on_init": True}
+    recovered = _make_core_with_fake(
+        tmp_path / second_run_path, fake, "posix", **third_run_config
+    )
     try:
         assert recovered.contains_key(new_spec.encoded) is True
         assert recovered.contains_key(old_specs[1].encoded) is False
