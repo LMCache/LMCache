@@ -25,7 +25,11 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
+from lmcache.v1.client.heartbeat import (
+    HeartbeatThread,
+    probe_worker_registration,
+    send_ping,
+)
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
@@ -615,6 +619,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        engine_id: str | None = None,
     ):
         """
         Args:
@@ -679,6 +684,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -913,6 +919,7 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            engine_id=self.engine_id,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1350,6 +1357,7 @@ class LMCacheMPWorkerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
+        engine_id: str | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
 
@@ -1526,6 +1534,7 @@ class LMCacheMPWorkerAdapter:
                 f"decode_context_parallel_size). Set --chunk-size to a multiple "
                 f"of {vllm_block_size}."
             )
+        self.vllm_block_size = vllm_block_size
         self.blocks_in_chunk = lmcache_tokens_per_chunk // vllm_block_size
         self.lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
 
@@ -1533,6 +1542,7 @@ class LMCacheMPWorkerAdapter:
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
         )
+        self.engine_id = engine_id
         self.dispatcher: "Dispatcher | None" = None
 
         # Health state (shared with heartbeat thread)
@@ -1722,6 +1732,12 @@ class LMCacheMPWorkerAdapter:
     def _block_ids_per_group(self, op: LoadStoreOp) -> list[list[int]]:
         return expand_engine_block_ids(self.engine_group_infos, op.block_ids)
 
+    def _load_error_block_ids(self, op: LoadStoreOp) -> list[int]:
+        block_ids = op.flat_block_ids
+        if len(op.block_ids) > 1 and not isinstance(op.block_ids[0], int):
+            return block_ids
+        return block_ids[op.skip_first_n_tokens // self.vllm_block_size :]
+
     def _create_transfer_context(self, kv_caches: dict) -> TransferContext:
         """Build the worker-side transfer context; subclasses swap transports."""
         return create_transfer_context(
@@ -1772,6 +1788,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                engine_id=self.engine_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
@@ -1857,33 +1874,12 @@ class LMCacheMPWorkerAdapter:
             if isinstance(context, EngineDrivenTransferContext)
             else "register_kv_cache"
         )
-        deadline = time.monotonic() + self._heartbeat_interval
-        try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            return probe.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker registration probe failed", exc_info=True)
-
-        if time.monotonic() >= deadline:
-            return None
-        try:
-            capabilities = self.req_client.get_experimental()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            features = capabilities.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker heartbeat capability check failed", exc_info=True)
-            return None
-        if "ping_registered" in features:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
-            return True
-        return None
+        return probe_worker_registration(
+            self.req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
@@ -2111,7 +2107,7 @@ class LMCacheMPWorkerAdapter:
         self._ensure_heartbeat_started()
 
         if not self.is_healthy:
-            self.error_block_ids.update(op.flat_block_ids)
+            self.error_block_ids.update(self._load_error_block_ids(op))
             self._failed_request_ids.add(request_id)
             self._dropped_retrieves.add(request_id)
             return
@@ -2134,7 +2130,7 @@ class LMCacheMPWorkerAdapter:
             self.blocks_in_chunk,
             skip_first_n_tokens=op.skip_first_n_tokens,
         )
-        self.retrieve_futures[request_id] = (future, op.flat_block_ids)
+        self.retrieve_futures[request_id] = (future, self._load_error_block_ids(op))
         if event is not None:
             self.retrieve_events[request_id] = event
 

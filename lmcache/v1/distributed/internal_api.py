@@ -38,12 +38,14 @@ class L1MemoryDesc:
             allocator, this is a snapshot of the currently pinned prefix and
             does not change as the allocator grows. ``None`` means that no
             stable size is exposed.
+        use_hugepages: Whether the L1 allocator was configured to use hugepages.
     """
 
     ptr: int
     size: int
     align_bytes: int
     stable_registration_size: int | None = None
+    use_hugepages: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,18 +246,6 @@ class QuotaEntry:
 
     cache_salt: str
     limit_bytes: int
-
-
-@runtime_checkable
-class L1PrefetchProbe(Protocol):
-    """Optional batch operation for callers that only need prefetch hits."""
-
-    @abstractmethod
-    def reserve_prefetch_hits(
-        self, keys: list[ObjectKey], read_locks: int
-    ) -> list[int]:
-        """Acquire and track read locks, returning hit positions in input order."""
-        ...
 
 
 @runtime_checkable
