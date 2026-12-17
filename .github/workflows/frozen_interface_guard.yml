@@ -50,10 +50,12 @@ jobs:
                 '[.[][] | select(.filename == $path or .previous_filename == $path)]
                  | length'
           )
+          # Read the labels live, not from the event payload: a re-run replays
+          # the original event, so a run that failed before the label was
+          # added would otherwise keep failing.
           labeled=$(
-            jq --arg label "${LABEL}" \
-              '[.pull_request.labels[].name] | index($label) != null' \
-              "${GITHUB_EVENT_PATH}"
+            gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" \
+              | jq --arg label "${LABEL}" '[.labels[].name] | index($label) != null'
           )
           if [[ "${changed}" == "0" ]]; then
             echo "${SNAPSHOT} is unchanged."

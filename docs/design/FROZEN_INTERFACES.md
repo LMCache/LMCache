@@ -87,7 +87,9 @@ members, private classes, and anything in a `non-frozen` class.
 3. A maintainer who approves the interface change applies the
    `allow-interface-change` label to the pull request. Without the label, the
    workflow `.github/workflows/frozen_interface_guard.yml` fails every pull
-   request that changes the snapshot.
+   request that changes the snapshot. Adding the label runs the check again,
+   and the check reads the labels when it runs, so re-running an older failed
+   run after the label is on also passes.
 
 Applying a label needs triage rights on the repository, so a contributor
 cannot apply it to their own pull request. The annotation, the
