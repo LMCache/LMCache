@@ -266,6 +266,41 @@ def test_p2p_write_picks_the_store_and_prefetch_policies(
     assert (started_with.store_policy, started_with.prefetch_policy) == expected
 
 
+@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
+def test_p2p_through_a_transfer_channel_needs_a_single_l1_region(
+    monkeypatch: pytest.MonkeyPatch, load_mode: str
+) -> None:
+    """Load modes that register the L1 with a transfer channel refuse a
+    Device-DAX L1, which is not one region."""
+    size = 1 << 20
+    devdax = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=size,
+                use_lazy=False,
+                devdax_path="/dev/dax0.0",
+                shm_name="",
+            ),
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+    )
+    monkeypatch.setattr(http_server_module, "_configs", {})
+    monkeypatch.setattr(http_server_module.uvicorn, "Server", MagicMock())
+    p2p_config = P2PConfig(
+        advertise_url="10.0.0.1:8700",
+        load_mode=load_mode,  # type: ignore[arg-type]
+        transfer_engine="nixl",
+    )
+    with pytest.raises(ValueError, match="single L1 memory region"):
+        http_server_module.run_http_server(
+            HTTPFrontendConfig(),
+            MPServerConfig(p2p_config=p2p_config),
+            devdax,
+            ObservabilityConfig(),
+            CoordinatorConfig(url="http://coordinator:9000"),
+        )
+
+
 def test_p2p_write_without_p2p_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="--p2p-advertise-url"):
         _start_server_with_p2p(monkeypatch, P2PConfig(enable_write=True))
