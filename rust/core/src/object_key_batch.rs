@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyIterator, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 struct BatchIndex(isize);
 
@@ -43,6 +43,17 @@ pub(super) enum Hashes {
 }
 
 impl Hashes {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Fixed(bytes, width) => *width != 0 && bytes.len() % width == 0,
+            Self::Variable(bytes, offsets) => {
+                offsets.first() == Some(&0)
+                    && offsets.last() == Some(&bytes.len())
+                    && offsets.is_sorted()
+            }
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Variable(_, offsets) => offsets.len() - 1,
@@ -76,11 +87,18 @@ impl ObjectKeyBatch {
 
     pub(super) fn from_data(data: BatchData) -> Option<Self> {
         let len = match &data {
+            Grid(hashes, _, _) if !hashes.is_valid() => return None,
             Grid(hashes, ranks, _) => Self::checked_len(hashes.len(), ranks.len())?,
             Keys(keys) => isize::try_from(keys.len()).ok()?,
         };
+        let data = if len == 0 {
+            static EMPTY: LazyLock<Arc<BatchData>> = LazyLock::new(|| Arc::new(Keys(Vec::new())));
+            Arc::clone(&EMPTY)
+        } else {
+            Arc::new(data)
+        };
         Some(Self {
-            data: Arc::new(data),
+            data,
             selection: None,
             start: 0,
             step: 1,
@@ -122,16 +140,18 @@ impl ObjectKeyBatch {
             .map_or(position, |indices| indices[position])
     }
 
-    fn slice(&self, start: isize, step: isize, len: isize) -> Self {
-        // A stride is only meaningful when at least two elements survive.
-        let offset = if len == 0 { 0 } else { start * self.step };
-        Self {
+    fn slice(&self, start: isize, step: isize, len: isize) -> PyResult<Self> {
+        if len == 0 {
+            return Self::build(Keys(vec![]));
+        }
+        Ok(Self {
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
-            start: self.start + offset,
-            step: if len < 2 { 1 } else { self.step * step },
+            start: self.start + start * self.step,
+            // A singleton has no stride. Multiplying large slice steps can overflow.
+            step: if len == 1 { 1 } else { self.step * step },
             len,
-        }
+        })
     }
 }
 
@@ -251,6 +271,9 @@ impl ObjectKeyBatch {
     /// Gather nonnegative positions in this view, preserving order and duplicates.
     /// A position beyond the last key raises IndexError.
     fn select(&self, positions: Vec<BatchIndex>) -> PyResult<Self> {
+        if positions.is_empty() {
+            return Self::build(Keys(vec![]));
+        }
         let mut selection = Vec::with_capacity(positions.len());
         // Flatten nested selections so lookup never walks a chain of views.
         for BatchIndex(pos) in positions {
@@ -276,7 +299,7 @@ impl ObjectKeyBatch {
     }
 
     fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
-        let view = self.slice(self.len - 1, -1, self.len);
+        let view = self.slice(self.len - 1, -1, self.len)?;
         Py::new(py, view)?.bind(py).as_any().try_iter()
     }
 
@@ -284,7 +307,7 @@ impl ObjectKeyBatch {
         let py = item.py();
         if let Ok(slice) = item.cast::<PySlice>() {
             let s = slice.indices(self.len)?;
-            let view = self.slice(s.start, s.step, s.slicelength as isize);
+            let view = self.slice(s.start, s.step, s.slicelength as isize)?;
             return Ok(Py::new(py, view)?.into_any());
         }
 

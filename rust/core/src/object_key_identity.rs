@@ -386,6 +386,22 @@ mod tests {
     use crate::object_key_batch::{BatchData, Hashes, ObjectKeyBatch};
 
     #[test]
+    fn batch_rejects_invalid_hash_layouts() {
+        let context = Arc::new(ObjectKeyContext::from(ContextFields::default()));
+        for hashes in [
+            Hashes::Fixed(Box::new(vec![1]), 0),
+            Hashes::Fixed(Box::new(vec![1; 3]), 2),
+            Hashes::Variable(vec![], vec![]),
+            Hashes::Variable(vec![1], vec![1, 1]),
+            Hashes::Variable(vec![1], vec![0, 2]),
+            Hashes::Variable(vec![1; 2], vec![0, 2, 1, 2]),
+        ] {
+            let grid = BatchData::Grid(hashes, vec![KvRank::Small(0)], context.clone());
+            assert!(ObjectKeyBatch::from_data(grid).is_none());
+        }
+    }
+
+    #[test]
     fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
         let context = || Arc::new(ContextFields::default().into());
         let hashes = Hashes::Variable(vec![1; 65], vec![0, 0, 32, 65]);

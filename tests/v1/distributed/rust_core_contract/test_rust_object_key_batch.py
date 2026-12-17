@@ -163,6 +163,17 @@ def test_packed_rejects_invalid_ranges(width: int, start: int, end: int) -> None
         Batch.from_packed(b"aabb", width, start, end, [0], "m", 0, "", {})
 
 
+def test_empty_views_release_packed_bytes() -> None:
+    data = bytes(64)
+    refs = sys.getrefcount(data)
+    batch = Batch.from_packed(data, 8, 0, 8, [0], "m", 0, "", {})
+    empty_slice = batch.select([2, 1])[:0]
+    empty_selection = batch.select([])
+    del batch
+    assert len(empty_slice) == len(empty_selection) == 0
+    assert sys.getrefcount(data) == refs
+
+
 def test_empty_batches() -> None:
     for hashes, ranks in (([], [0]), ([b"x"], [])):
         batch = Batch(hashes, ranks, "m")
