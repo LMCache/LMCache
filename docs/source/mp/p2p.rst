@@ -111,6 +111,16 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
        (default ``30``). Only used with ``--enable-p2p-write``.
+   * - ``--p2p-transfer-lanes N``
+     - Use ``N`` UCX workers for concurrent transfers to a peer; each
+       transfer goes to the worker with the fewest bytes in flight. This
+       can cut small-read tail latency when short and long reads from one
+       peer overlap, at the cost of higher latency for some long reads, a
+       posting thread per worker, and a UCX worker with its own connections
+       to every peer. Throughput rises mainly on links limited per
+       connection (one rail); with several rails one worker already fills
+       the link. Requires the ``nixl`` transfer engine with UCX. The
+       default (``0``) and ``1`` use a single worker.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the

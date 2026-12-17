@@ -249,11 +249,15 @@ class P2PController(DiscoverableModule, EngineModule):
                 f"P2P requires a registerable L1 buffer; L1 "
                 f"{l1_manager.config.tag!r} exposes none"
             )
+        # Passed only when set, so a factory written before lanes existed
+        # still accepts the default call.
+        lanes = self._p2p_config.transfer_lanes
         initialize_transfer_channel_context(
             self._p2p_config.transfer_engine,
             l1_memory_desc,
             listen_url=self._p2p_config.effective_listen_url,
             advertise_url=self._p2p_config.advertise_url,
+            **({"transfer_lanes": lanes} if lanes > 1 else {}),
         )
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)

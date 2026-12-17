@@ -20,8 +20,11 @@ an existing context's connected clients short of closing it.
 """
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
+import importlib
 import itertools
+import logging
 import time
 
 # Third Party
@@ -33,6 +36,7 @@ nixl = pytest.importorskip("nixl")
 # First Party
 from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
+from lmcache.v1.distributed.transfer_channel.impl import nixl_impl  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
 )
@@ -49,11 +53,12 @@ def _next_url() -> str:
     return f"127.0.0.1:{next(_port_counter)}"
 
 
-def _make_context_pair():
+def _make_context_pair(transfer_lanes: int = 0):
     """Create two contexts backed by two distinct CPU buffers.
 
     ``buf_b`` holds a known byte pattern so transfers can be content-verified;
-    ``buf_a`` starts zeroed. Returns ``(ctx_a, buf_a, ctx_b, buf_b)``.
+    ``buf_a`` starts zeroed. ``ctx_a`` posts on ``transfer_lanes`` lanes.
+    Returns ``(ctx_a, buf_a, ctx_b, buf_b)``.
     """
     buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
     buf_b = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
@@ -61,7 +66,9 @@ def _make_context_pair():
     desc_b = L1MemoryDesc(ptr=buf_b.data_ptr(), size=buf_b.numel(), align_bytes=_ALIGN)
 
     url_a, url_b = _next_url(), _next_url()
-    ctx_a = NixlTransferChannelContext(desc_a, listen_url=url_a, advertise_url=url_a)
+    ctx_a = NixlTransferChannelContext(
+        desc_a, listen_url=url_a, advertise_url=url_a, transfer_lanes=transfer_lanes
+    )
     ctx_b = NixlTransferChannelContext(desc_b, listen_url=url_b, advertise_url=url_b)
     return ctx_a, buf_a, ctx_b, buf_b
 
@@ -70,6 +77,17 @@ def _make_context_pair():
 def shared_contexts():
     """A single context-pair reused across connection-state-insensitive tests."""
     ctx_a, buf_a, ctx_b, buf_b = _make_context_pair()
+    try:
+        yield ctx_a, buf_a, ctx_b, buf_b
+    finally:
+        ctx_a.close()
+        ctx_b.close()
+
+
+@pytest.fixture(scope="module")
+def lane_contexts():
+    """A context-pair whose reading side posts on two transfer lanes."""
+    ctx_a, buf_a, ctx_b, buf_b = _make_context_pair(transfer_lanes=2)
     try:
         yield ctx_a, buf_a, ctx_b, buf_b
     finally:
@@ -120,8 +138,9 @@ def test_get_address_out_of_region_raises_value_error(shared_contexts):
 # =========================================================
 # End-to-end read (submit_read / query_status)
 # =========================================================
-def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
-    ctx_a, _, ctx_b, _ = shared_contexts
+@pytest.mark.parametrize("pair", ["shared_contexts", "lane_contexts"])
+def test_cancel_stops_a_task_and_forgets_it(pair, request):
+    ctx_a, _, ctx_b, _ = request.getfixturevalue(pair)
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
     task_id = client.submit_read(
         ctx_a.get_transfer_channel_address([(0, 512)]),
@@ -138,6 +157,132 @@ def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
         client.query_status(task_id)
     with pytest.raises(KeyError):
         client.cancel(task_id)
+    if ctx_a.transfer_lanes is not None:
+        assert ctx_a.transfer_lanes.bytes_in_flight() == [0, 0]
+
+
+@pytest.fixture
+def recorded_client(fresh_contexts, monkeypatch):
+    """A client whose agent calls are recorded.
+
+    Returns ``(ctx_a, ctx_b, client, rec)``. ``rec["made"]`` lists the
+    transfer handles in posting order and ``rec["released"]`` every release
+    (``"dlist"`` for a descriptor list). While ``rec["hold"]`` is set, every
+    transfer reports ``PROC``; checking a handle in ``rec["check_fails"]`` or
+    releasing one in ``rec["fail"]`` raises.
+    """
+    ctx_a, _, ctx_b, _ = fresh_contexts
+    agent = ctx_a.agent
+    rec = {"made": [], "released": [], "hold": False, "fail": [], "check_fails": []}
+    make, check = agent.make_prepped_xfer, agent.check_xfer_state
+    release, release_dlist = agent.release_xfer_handle, agent.release_dlist_handle
+
+    def make_prepped_xfer(*args):
+        rec["made"].append(make(*args))
+        return rec["made"][-1]
+
+    def check_xfer_state(handle):
+        if any(handle is h for h in rec["check_fails"]):
+            raise RuntimeError("transfer failed")
+        return "PROC" if rec["hold"] else check(handle)
+
+    def release_xfer_handle(handle):
+        rec["released"].append(handle)
+        if any(handle is h for h in rec["fail"]):
+            raise RuntimeError("release failed")
+        release(handle)
+
+    def release_dlist_handle(handle):
+        rec["released"].append("dlist")
+        release_dlist(handle)
+
+    monkeypatch.setattr(agent, "make_prepped_xfer", make_prepped_xfer)
+    monkeypatch.setattr(agent, "check_xfer_state", check_xfer_state)
+    monkeypatch.setattr(agent, "release_xfer_handle", release_xfer_handle)
+    monkeypatch.setattr(agent, "release_dlist_handle", release_dlist_handle)
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    return ctx_a, ctx_b, client, rec
+
+
+def _submit_until_released(ctx_a, ctx_b, client, rec, handle) -> None:
+    """Submit reads until ``handle`` is released, then one more."""
+    deadline = time.monotonic() + 5.0
+    while not any(h is handle for h in rec["released"]):
+        assert time.monotonic() < deadline, "abandoned transfer never released"
+        _wait_finished(client, _read(ctx_a, ctx_b, client))
+    _wait_finished(client, _read(ctx_a, ctx_b, client))
+
+
+def _read(ctx_a, ctx_b, client) -> int:
+    spans = [(0, 512)]
+    return client.submit_read(
+        ctx_a.get_transfer_channel_address(spans),
+        ctx_b.get_transfer_channel_address(spans),
+    )
+
+
+def test_abandoned_transfer_is_released_once_after_it_ends(recorded_client):
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["hold"] = True
+    client.abandon(task_id)
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+    with pytest.raises(KeyError):
+        client.abandon(task_id)
+
+    # Still running: a later submit leaves it alone.
+    second = _read(ctx_a, ctx_b, client)
+    assert rec["released"] == []
+
+    rec["hold"] = False
+    assert _wait_finished(client, second).is_finished() is True
+    # Released once after it ends; the submits after that leave it alone.
+    _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+
+
+def test_an_abandoned_transfer_that_failed_is_released(recorded_client):
+    """A status check that raises means the transfer failed: it is released
+    once, and the error does not reach the submit."""
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["check_fails"].append(rec["made"][0])
+    client.abandon(task_id)
+    _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+
+
+def test_a_failed_abandoned_release_is_logged_not_raised(recorded_client, caplog):
+    ctx_a, ctx_b, client, rec = recorded_client
+    task_id = _read(ctx_a, ctx_b, client)
+    rec["fail"].append(rec["made"][0])
+    client.abandon(task_id)
+    # The module logger does not propagate, so attach caplog's handler.
+    module_logger = logging.getLogger(nixl_impl.__name__)
+    module_logger.addHandler(caplog.handler)
+    try:
+        _submit_until_released(ctx_a, ctx_b, client, rec, rec["made"][0])
+    finally:
+        module_logger.removeHandler(caplog.handler)
+    # Dropped after the failure, not retried.
+    assert sum(h is rec["made"][0] for h in rec["released"]) == 1
+    assert any(
+        "abandoned nixl transfer" in r.getMessage() and r.exc_info
+        for r in caplog.records
+    )
+
+
+def test_close_releases_abandoned_transfers_before_the_remote_handle(
+    recorded_client,
+):
+    """``close`` releases an abandoned transfer even while it still runs,
+    before the remote handle."""
+    ctx_a, ctx_b, client, rec = recorded_client
+    rec["hold"] = True
+    client.abandon(_read(ctx_a, ctx_b, client))
+    ctx_a.remove_transfer_channel_client(ctx_b.advertise_url)
+    assert rec["released"] == [rec["made"][0], "dlist"]
 
 
 def test_read_copies_remote_data_into_local_buffer(shared_contexts):
@@ -427,3 +572,206 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+# =========================================================
+# Transfer lanes
+# =========================================================
+def test_transfer_lanes_move_correct_data(lane_contexts):
+    """Reads of several sizes and a write complete with correct data."""
+    ctx_a, buf_a, ctx_b, buf_b = lane_contexts
+    # 251 is prime, so no two aligned pages hold the same bytes.
+    buf_b.copy_((torch.arange(_BUF_SIZE) % 251).to(torch.uint8))
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    reads = ([(_ALIGN, 4 * _ALIGN), (5 * _ALIGN, 2 * _ALIGN)], [(0, _ALIGN)])
+    tasks = [
+        client.submit_read(
+            ctx_a.get_transfer_channel_address(spans),
+            ctx_b.get_transfer_channel_address(spans),
+        )
+        for spans in reads
+    ]
+    for task_id, spans in zip(tasks, reads, strict=True):
+        assert _wait_finished(client, task_id).succeeded_mask == [True] * len(spans)
+    assert torch.equal(buf_a[: 7 * _ALIGN], buf_b[: 7 * _ALIGN])
+
+    small = [(0, _ALIGN)]
+    buf_a[:_ALIGN] = 7
+    write_id = client.submit_write(
+        ctx_a.get_transfer_channel_address(small),
+        ctx_b.get_transfer_channel_address(small),
+    )
+    assert _wait_finished(client, write_id).succeeded_mask == [True]
+    assert torch.equal(buf_b[:_ALIGN], buf_a[:_ALIGN])
+    assert ctx_a.transfer_lanes.bytes_in_flight() == [0, 0]
+
+
+def test_an_abandoned_transfer_stops_counting_once_it_ends(lane_contexts):
+    """A transfer given up on stops counting on its lane once it ends, while
+    several threads post at once."""
+    ctx_a, _, ctx_b, _ = lane_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    big = [(0, 8 * _ALIGN)]
+    client.abandon(
+        client.submit_read(
+            ctx_a.get_transfer_channel_address(big),
+            ctx_b.get_transfer_channel_address(big),
+        )
+    )
+
+    def small_reads(i: int) -> None:
+        spans = [((8 + i) * _ALIGN, _ALIGN)]
+        for _ in range(20):
+            task_id = client.submit_read(
+                ctx_a.get_transfer_channel_address(spans),
+                ctx_b.get_transfer_channel_address(spans),
+            )
+            assert _wait_finished(client, task_id).succeeded_mask == [True]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for future in [pool.submit(small_reads, i) for i in range(3)]:
+            future.result(timeout=10)
+
+    # The client's next submit after the abandoned read ends uncounts it.
+    deadline = time.monotonic() + 5.0
+    while ctx_a.transfer_lanes.bytes_in_flight() != [0, 0]:
+        assert time.monotonic() < deadline, "abandoned bytes never uncounted"
+        spans = [(8 * _ALIGN, _ALIGN)]
+        _wait_finished(
+            client,
+            client.submit_read(
+                ctx_a.get_transfer_channel_address(spans),
+                ctx_b.get_transfer_channel_address(spans),
+            ),
+        )
+
+
+def test_a_submit_to_another_peer_uncounts_an_abandoned_transfer(lane_contexts):
+    """Lanes are shared by all peers, so an ended transfer abandoned on one
+    peer's client stops counting on the next submit to any peer."""
+    ctx_a, _, ctx_b, _ = lane_contexts
+    buf_c = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    desc_c = L1MemoryDesc(ptr=buf_c.data_ptr(), size=buf_c.numel(), align_bytes=_ALIGN)
+    url_c = _next_url()
+    ctx_c = NixlTransferChannelContext(desc_c, listen_url=url_c, advertise_url=url_c)
+    try:
+        to_b = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+        to_c = ctx_a.get_transfer_channel_client(url_c)
+        spans = [(0, _ALIGN)]
+        to_b.abandon(
+            to_b.submit_read(
+                ctx_a.get_transfer_channel_address(spans),
+                ctx_b.get_transfer_channel_address(spans),
+            )
+        )
+        deadline = time.monotonic() + 5.0
+        while ctx_a.transfer_lanes.bytes_in_flight() != [0, 0]:
+            assert time.monotonic() < deadline, "abandoned bytes never uncounted"
+            task_id = to_c.submit_read(
+                ctx_a.get_transfer_channel_address(spans),
+                ctx_c.get_transfer_channel_address(spans),
+            )
+            assert _wait_finished(to_c, task_id).succeeded_mask == [True]
+    finally:
+        ctx_a.remove_transfer_channel_client(url_c)
+        ctx_c.close()
+
+
+def test_closing_a_client_uncounts_its_transfers(lane_contexts):
+    """Bytes of transfers still in flight, abandoned or not, stop counting
+    once when their client closes."""
+    ctx_a, _, ctx_b, _ = lane_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    spans = [(0, 8 * _ALIGN)]
+    task_ids = [
+        client.submit_read(
+            ctx_a.get_transfer_channel_address(spans),
+            ctx_b.get_transfer_channel_address(spans),
+        )
+        for _ in range(2)
+    ]
+    client.abandon(task_ids[0])
+    ctx_a.remove_transfer_channel_client(ctx_b.advertise_url)
+    assert ctx_a.transfer_lanes.bytes_in_flight() == [0, 0]
+
+
+def test_a_failed_status_check_uncounts_the_transfer(lane_contexts, monkeypatch):
+    """When nixl raises a transfer's error from the status check, the query
+    raises it and the task's lane bytes stop counting."""
+    ctx_a, _, ctx_b, _ = lane_contexts
+    real_check = ctx_a.agent.check_xfer_state
+
+    def check(handle):
+        if real_check(handle) == "PROC":
+            return "PROC"
+        raise RuntimeError("transfer failed")
+
+    monkeypatch.setattr(ctx_a.agent, "check_xfer_state", check)
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    spans = [(0, _ALIGN)]
+    task_id = client.submit_read(
+        ctx_a.get_transfer_channel_address(spans),
+        ctx_b.get_transfer_channel_address(spans),
+    )
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        _wait_finished(client, task_id)
+    assert ctx_a.transfer_lanes.bytes_in_flight() == [0, 0]
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+
+
+@pytest.mark.parametrize("lanes", [0, 1, 3])
+def test_transfer_lanes_set_up_the_ucx_backend(monkeypatch, lanes):
+    """Above 1 lane the agent is multi-thread safe and the UCX backend has
+    one worker per lane; 0 and 1 keep the default agent and no lanes."""
+    # The same module the context loads: the first of these that imports.
+    for name in ("nixl._api", "nixl_cu12._api", "nixl_cu13._api"):
+        try:
+            api = importlib.import_module(name)
+            break
+        except ImportError:
+            continue
+    real_config = api.nixl_agent_config
+    sync_modes = []
+
+    def config(*args, **kwargs):
+        sync_modes.append(kwargs.get("sync_mode"))
+        return real_config(*args, **kwargs)
+
+    monkeypatch.setattr(api, "nixl_agent_config", config)
+    buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    desc = L1MemoryDesc(ptr=buf.data_ptr(), size=buf.numel(), align_bytes=_ALIGN)
+    url = _next_url()
+    ctx = NixlTransferChannelContext(
+        desc, listen_url=url, advertise_url=url, transfer_lanes=lanes
+    )
+    try:
+        params = ctx.agent.get_backend_params("UCX")
+        if lanes > 1:
+            assert sync_modes == [api.nixl_thread_sync_t.NIXL_THREAD_SYNC_RW]
+            assert params["num_workers"] == str(lanes)
+            assert ctx.transfer_lanes.bytes_in_flight() == [0] * lanes
+        else:
+            assert sync_modes == [None]
+            assert "num_workers" not in params
+            assert ctx.transfer_lanes is None
+    finally:
+        ctx.close()
+
+
+def test_transfer_lanes_reject_invalid_settings():
+    buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    desc = L1MemoryDesc(ptr=buf.data_ptr(), size=buf.numel(), align_bytes=_ALIGN)
+    url = _next_url()
+    with pytest.raises(ValueError, match="must be >= 0"):
+        NixlTransferChannelContext(
+            desc, listen_url=url, advertise_url=url, transfer_lanes=-1
+        )
+    with pytest.raises(ValueError, match="UCX backend alone"):
+        NixlTransferChannelContext(
+            desc,
+            listen_url=url,
+            advertise_url=url,
+            backends=["UCX", "POSIX"],
+            transfer_lanes=2,
+        )

@@ -454,6 +454,11 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-store-timeout``
      - ``30.0``
      - Seconds before a store into a peer counts as a failure.
+   * - ``--p2p-transfer-lanes``
+     - ``0``
+     - Number of UCX workers for concurrent peer transfers. ``0`` or ``1``
+       uses a single worker. Above ``1`` needs the ``nixl`` transfer engine.
+       See :doc:`p2p`.
 
 L1 Memory Manager
 ------------------

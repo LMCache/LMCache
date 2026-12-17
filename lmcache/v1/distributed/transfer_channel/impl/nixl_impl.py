@@ -2,11 +2,16 @@
 """Nixl-backed implementation of the transfer channel abstraction."""
 
 # Standard
-from typing import TYPE_CHECKING, Optional, Union
+from concurrent.futures import Future
+from dataclasses import dataclass
+from types import ModuleType
+from typing import TYPE_CHECKING, Callable, Optional, Union
+import collections
 import importlib
 import itertools
 import math
 import threading
+import time
 import uuid
 
 # Third Party
@@ -32,10 +37,13 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from nixl._api import nixl_agent, nixl_agent_config, nixl_prepped_dlist_handle
+    from nixl._api import nixl_prepped_dlist_handle, nixl_xfer_handle
     from nixl._bindings import nixlRegDList
 
 logger = init_logger(__name__)
+
+# How long a lane thread keeps checking for the next post before it sleeps.
+_LINGER_S = 0.001
 
 # Timeout for each blocking recv during the client handshake. Without it a
 # misconfigured/unreachable server url would block the connecting thread
@@ -46,13 +54,12 @@ _HANDSHAKE_TIMEOUT_MS = 60_000
 ############################################################
 # Helper functions
 ############################################################
-def _load_nixl() -> tuple["nixl_agent", "nixl_agent_config"]:
-    """Import the nixl Python bindings, tolerating the cuXX-suffixed packages."""
+def _load_nixl() -> ModuleType:
+    """Import the nixl Python API module, tolerating the cuXX-suffixed packages."""
     last_err: Optional[Exception] = None
     for modname in ("nixl._api", "nixl_cu12._api", "nixl_cu13._api"):
         try:
-            mod = importlib.import_module(modname)
-            return mod.nixl_agent, mod.nixl_agent_config
+            return importlib.import_module(modname)
         except ImportError as err:  # noqa: PERF203
             last_err = err
     raise RuntimeError(
@@ -100,8 +107,159 @@ HandshakeMsg = Union[InitReq, InitResp, MemRegReq, MemRegResp]
 
 
 ############################################################
+# Transfer lanes
+############################################################
+class _LaneThread:
+    """One posting thread that keeps checking for work briefly after each
+    job before it sleeps.
+
+    Waking a sleeping thread takes on the order of 100 us on an idle host,
+    which a caller that posts one small transfer at a time pays on every
+    post. Polling with ``time.sleep(0)`` for ``_LINGER_S`` after a job lets the
+    next post start without that wake-up, while an idle lane still sleeps.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._jobs: collections.deque[
+            tuple[Future, Callable[[], "nixl_xfer_handle"]]
+        ] = collections.deque()
+        self._cond = threading.Condition()
+        self._stopping = False
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, fn: Callable[[], "nixl_xfer_handle"]) -> Future:
+        """Queue ``fn`` and return a future for its result.
+
+        Raises:
+            RuntimeError: The thread was shut down.
+        """
+        future: Future = Future()
+        with self._cond:
+            if self._stopping:
+                raise RuntimeError("transfer lane is shut down")
+            self._jobs.append((future, fn))
+            self._cond.notify()
+        return future
+
+    def stop(self) -> None:
+        """Refuse new jobs; the thread runs the queued ones, then exits."""
+        with self._cond:
+            self._stopping = True
+            self._cond.notify()
+
+    def join(self) -> None:
+        """Wait for the thread to exit after :meth:`stop`."""
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            deadline = time.monotonic() + _LINGER_S
+            # Unlocked reads are only a hint to stop polling; both are checked
+            # again under the condition below, so a stale read costs one wait.
+            while not self._jobs and not self._stopping and time.monotonic() < deadline:
+                time.sleep(0)
+            with self._cond:
+                while not self._jobs and not self._stopping:
+                    self._cond.wait()
+                if not self._jobs:
+                    return
+                future, fn = self._jobs.popleft()
+            try:
+                future.set_result(fn())
+            except BaseException as e:  # noqa: BLE001 - handed to the caller
+                future.set_exception(e)
+
+
+class TransferLanes:
+    """Posting threads for the UCX backend, one per UCX worker.
+
+    The UCX backend binds each posting thread to one of its workers in
+    round-robin order, and each worker has its own endpoints and QPs. Only
+    these threads post, so lane ``i`` keeps using the same worker. A transfer
+    goes to the lane with the fewest bytes in flight: a short transfer then
+    does not queue behind a long one to the same peer while another lane has
+    less work, and long transfers proceed on several QPs at once.
+    """
+
+    def __init__(self, num_lanes: int) -> None:
+        """Start one posting thread per lane.
+
+        Args:
+            num_lanes: Number of lanes; equals the UCX backend's worker count.
+        """
+        self._executors = tuple(_LaneThread(f"nixl-lane-{i}") for i in range(num_lanes))
+        self._bytes_in_flight = [0] * num_lanes
+        self._lock = threading.Lock()
+
+    def post(
+        self, nbytes: int, post_fn: Callable[[], "nixl_xfer_handle"]
+    ) -> tuple[int, "nixl_xfer_handle"]:
+        """Run ``post_fn`` on the lane with the fewest bytes in flight.
+
+        The lane counts ``nbytes`` until :meth:`finish` is called for it.
+
+        Args:
+            nbytes: Size of the transfer.
+            post_fn: Creates and posts the transfer, returning its handle.
+
+        Returns:
+            The chosen lane and the handle ``post_fn`` returned.
+
+        Raises:
+            Exception: Whatever ``post_fn`` raises; ``nbytes`` is then not
+                counted.
+        """
+        with self._lock:
+            lane = min(
+                range(len(self._executors)), key=self._bytes_in_flight.__getitem__
+            )
+            # Queue under the lock so counted bytes always match queued posts.
+            future = self._executors[lane].submit(post_fn)
+            self._bytes_in_flight[lane] += nbytes
+        try:
+            return lane, future.result()
+        except BaseException:
+            self.finish(lane, nbytes)
+            raise
+
+    def finish(self, lane: int, nbytes: int) -> None:
+        """Stop counting a transfer that :meth:`post` put on ``lane``.
+
+        Args:
+            lane: The lane :meth:`post` returned.
+            nbytes: The size passed to :meth:`post`.
+        """
+        with self._lock:
+            self._bytes_in_flight[lane] -= nbytes
+
+    def bytes_in_flight(self) -> list[int]:
+        """Return the bytes counted on each lane."""
+        with self._lock:
+            return list(self._bytes_in_flight)
+
+    def shutdown(self) -> None:
+        """Run the posts already queued, then stop the threads."""
+        for executor in self._executors:
+            executor.stop()
+        for executor in self._executors:
+            executor.join()
+
+
+############################################################
 # Client
 ############################################################
+@dataclass(frozen=True)
+class NixlTransferTask:
+    """A posted transfer: its handle, its remote side, and the lane its
+    ``nbytes`` are counted on (None without lanes)."""
+
+    handle: "nixl_xfer_handle"
+    remote_addresses: list[TransferChannelAddress]
+    lane: Optional[int] = None
+    nbytes: int = 0
+
+
 class NixlTransferChannelClient(TransferChannelClient):
     def __init__(
         self,
@@ -114,8 +272,9 @@ class NixlTransferChannelClient(TransferChannelClient):
         self._remote_handle = remote_dlist_handle
 
         self._task_counter = 0
-        # task_id -> (xfer_handle, remote_addresses)
-        self._tasks: dict[int, tuple] = {}
+        self._tasks: dict[int, NixlTransferTask] = {}
+        # Tasks given up on, released once their transfer ends.
+        self._abandoned: list[NixlTransferTask] = []
         self._lock = threading.Lock()
 
     def submit_read(
@@ -170,16 +329,27 @@ class NixlTransferChannelClient(TransferChannelClient):
         with self._lock:
             if task_id not in self._tasks:
                 raise KeyError(f"Unknown transfer task id: {task_id}")
-            handle, remote_addresses = self._tasks[task_id]
+            task = self._tasks[task_id]
+        handle, remote_addresses = task.handle, task.remote_addresses
 
-        status = self._ctx.agent.check_xfer_state(handle)
+        try:
+            status = self._ctx.agent.check_xfer_state(handle)
+        except Exception:
+            # nixl raises a failed transfer's error. Drop the task so its
+            # lane bytes stop counting, then report the error as before.
+            if self._forget(task_id) is not None:
+                try:
+                    self._ctx.agent.release_xfer_handle(handle)
+                except Exception:  # noqa: BLE001 - keep the transfer's error
+                    logger.exception("Could not release a failed nixl transfer")
+            raise
         if status == "PROC":
             return TransferChannelTransferResult(finished=False, succeeded_mask=[])
 
-        # Terminal state (DONE or ERR): release the handle and report.
-        with self._lock:
-            self._tasks.pop(task_id, None)
-        self._ctx.agent.release_xfer_handle(handle)
+        # Terminal state (DONE or ERR): release the handle and report. Only
+        # the caller that drops the task releases it.
+        if self._forget(task_id) is not None:
+            self._ctx.agent.release_xfer_handle(handle)
 
         if status == "DONE":
             return TransferChannelTransferResult(
@@ -210,13 +380,61 @@ class NixlTransferChannelClient(TransferChannelClient):
         with self._lock:
             if task_id not in self._tasks:
                 raise KeyError(f"Unknown transfer task id: {task_id}")
-            handle = self._tasks[task_id][0]
+            handle = self._tasks[task_id].handle
         try:
             self._ctx.agent.release_xfer_handle(handle)
         except Exception:  # noqa: BLE001 - nixl raises while the transfer runs
             return False
+        self._forget(task_id)
+        return True
+
+    def abandon(self, task_id: int) -> None:
+        """Give up on a task; see the base class. A later submit (with
+        lanes, on any client of the context) releases it, and stops counting
+        it on its lane, once the transfer has ended; ``close`` releases it
+        otherwise.
+
+        Args:
+            task_id: The ID of the transfer task to give up on.
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+        """
         with self._lock:
-            self._tasks.pop(task_id, None)
+            self._abandoned.append(self._tasks.pop(task_id))
+        if self._ctx.transfer_lanes is not None:
+            self._ctx.track_abandoned_transfers(self)
+
+    def reap_abandoned(self) -> bool:
+        """Release the abandoned transfers that have ended and stop counting
+        them on their lanes. Errors are logged, not raised into the submit
+        that triggered this.
+
+        Returns:
+            Whether abandoned transfers are still running.
+        """
+        # Unlocked peek, so the usual case (nothing abandoned) takes no lock.
+        if not self._abandoned:
+            return False
+        with self._lock:
+            abandoned, self._abandoned = self._abandoned, []
+        running = []
+        for task in abandoned:
+            try:
+                if self._ctx.agent.check_xfer_state(task.handle) == "PROC":
+                    running.append(task)
+                    continue
+            except Exception:  # noqa: BLE001 - nixl raises a failed transfer's error
+                pass
+            self._ctx.finish_transfer(task)
+            try:
+                self._ctx.agent.release_xfer_handle(task.handle)
+            except Exception:  # noqa: BLE001 - nobody waits on this transfer
+                logger.exception("Could not release an abandoned nixl transfer")
+        if not running:
+            return False
+        with self._lock:
+            self._abandoned += running
         return True
 
     def close(self) -> None:
@@ -226,13 +444,16 @@ class NixlTransferChannelClient(TransferChannelClient):
         Note:
             This function does not send any notifications to the server side. The
             server-side teardown needs to be done by other ways (if needed).
+            Callers must not submit concurrently with ``close``.
         """
         with self._lock:
-            tasks = list(self._tasks.values())
+            tasks = list(self._tasks.values()) + self._abandoned
             self._tasks.clear()
-        for handle, _ in tasks:
+            self._abandoned = []
+        for task in tasks:
+            self._ctx.finish_transfer(task)
             try:
-                self._ctx.agent.release_xfer_handle(handle)
+                self._ctx.agent.release_xfer_handle(task.handle)
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
         if self._remote_handle is not None:
@@ -273,20 +494,48 @@ class NixlTransferChannelClient(TransferChannelClient):
         remote_idx = self._ctx.addresses_to_indices(remote_addresses)
 
         agent = self._ctx.agent
-        handle = agent.make_prepped_xfer(
-            operation,
-            self._ctx.local_handles[local_region],
-            local_idx,
-            self._remote_handle,
-            remote_idx,
-        )
-        agent.transfer(handle)
+
+        def post() -> "nixl_xfer_handle":
+            handle = agent.make_prepped_xfer(
+                operation,
+                self._ctx.local_handles[local_region],
+                local_idx,
+                self._remote_handle,
+                remote_idx,
+            )
+            agent.transfer(handle)
+            return handle
+
+        # Lanes are shared, so any submit reaps every client's ended transfers.
+        if self._ctx.transfer_lanes is None:
+            self.reap_abandoned()
+        else:
+            self._ctx.reap_abandoned_transfers()
+        lanes = self._ctx.transfer_lanes
+        if lanes is None:
+            task = NixlTransferTask(post(), list(remote_addresses))
+        else:
+            nbytes = sum(a.size for a in remote_addresses)
+            lane, handle = lanes.post(nbytes, post)
+            task = NixlTransferTask(handle, list(remote_addresses), lane, nbytes)
 
         with self._lock:
             task_id = self._task_counter
             self._task_counter += 1
-            self._tasks[task_id] = (handle, list(remote_addresses))
+            self._tasks[task_id] = task
         return task_id
+
+    def _forget(self, task_id: int) -> Optional[NixlTransferTask]:
+        """Drop a task and stop counting its bytes on its lane.
+
+        Returns:
+            The task, or None if another caller already dropped it.
+        """
+        with self._lock:
+            task = self._tasks.pop(task_id, None)
+        if task is not None:
+            self._ctx.finish_transfer(task)
+        return task
 
 
 ############################################################
@@ -392,6 +641,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         listen_url: str,
         advertise_url: str,
         backends: Optional[list[str]] = None,
+        transfer_lanes: int = 0,
     ) -> None:
         """
         Creates the transfer channel context using nixl.
@@ -401,8 +651,15 @@ class NixlTransferChannelContext(TransferChannelContext):
             listen_url: The URL to listen on for incoming connections.
             advertise_url: The URL to advertise to peers for them to connect to us.
             backends: Optional list of nixl backends to use (e.g., ["UCX"])
+            transfer_lanes: Number of UCX workers that post transfers, each
+                from its own thread (see :class:`TransferLanes`). 0 or 1 keeps
+                the single worker. Only the UCX backend supports more.
+
+        Raises:
+            ValueError: If ``transfer_lanes`` is negative, or above 1 without
+                the UCX backend alone.
         """
-        nixl_agent, nixl_agent_config = _load_nixl()
+        nixl_api = _load_nixl()
 
         self._l1_memory_desc = l1_memory_desc
         self._align = l1_memory_desc.align_bytes
@@ -410,8 +667,29 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.advertise_url = advertise_url
         backends = backends if backends else ["UCX"]
 
+        if transfer_lanes < 0:
+            raise ValueError(f"transfer_lanes must be >= 0, got {transfer_lanes}")
+        if transfer_lanes > 1 and backends != ["UCX"]:
+            raise ValueError(
+                f"transfer_lanes > 1 needs the UCX backend alone, got {backends}"
+            )
+
         self.agent_name = str(uuid.uuid4())
-        self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
+        if transfer_lanes > 1:
+            # Completions are polled from the caller's thread while the lanes
+            # post, so the agent and its UCX workers must be multi-thread safe.
+            self.agent = nixl_api.nixl_agent(
+                self.agent_name,
+                nixl_api.nixl_agent_config(
+                    backends=[],
+                    sync_mode=nixl_api.nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
+                ),
+            )
+            self.agent.create_backend("UCX", {"num_workers": str(transfer_lanes)})
+        else:
+            self.agent = nixl_api.nixl_agent(
+                self.agent_name, nixl_api.nixl_agent_config(backends=backends)
+            )
 
         # Local regions by id. L1 is registered first and is the only one
         # peers see.
@@ -428,6 +706,8 @@ class NixlTransferChannelContext(TransferChannelContext):
         # Clients keyed by the peer's advertised url. Populated either actively
         # (we dialed the peer) or reactively (the peer connected to our server).
         self._clients: dict[str, NixlTransferChannelClient] = {}
+        # With lanes: clients holding abandoned transfers, reaped on any submit.
+        self._clients_with_abandoned: set[NixlTransferChannelClient] = set()
         self._lock = threading.Lock()
 
         # Exactly one server per context, bound eagerly at construction.
@@ -436,6 +716,10 @@ class NixlTransferChannelContext(TransferChannelContext):
             advertise_url=advertise_url,
             l1_memory_desc=l1_memory_desc,
             context=self,
+        )
+        # Started last, so a failure above leaves no lane thread running.
+        self.transfer_lanes: Optional[TransferLanes] = (
+            TransferLanes(transfer_lanes) if transfer_lanes > 1 else None
         )
 
     ############################################################
@@ -613,6 +897,8 @@ class NixlTransferChannelContext(TransferChannelContext):
         """
         with self._lock:
             client = self._clients.pop(peer_advertise_url, None)
+            if client is not None:
+                self._clients_with_abandoned.discard(client)
         if client is None:
             return
         try:
@@ -622,14 +908,50 @@ class NixlTransferChannelContext(TransferChannelContext):
                 "Error closing transfer channel client for %s", peer_advertise_url
             )
 
+    def track_abandoned_transfers(self, client: NixlTransferChannelClient) -> None:
+        """Reap ``client``'s abandoned transfers on every submit, so ended
+        ones stop counting on the shared lanes even if ``client`` never
+        submits again.
+
+        Args:
+            client: A client that has abandoned a transfer.
+        """
+        with self._lock:
+            self._clients_with_abandoned.add(client)
+
+    def reap_abandoned_transfers(self) -> None:
+        """Reap the abandoned transfers of every tracked client; a client
+        stays tracked while some of its abandoned transfers still run."""
+        # Unlocked peek, so the usual case (nothing abandoned) takes no lock.
+        if not self._clients_with_abandoned:
+            return
+        with self._lock:
+            clients, self._clients_with_abandoned = self._clients_with_abandoned, set()
+        for client in clients:
+            if client.reap_abandoned():
+                self.track_abandoned_transfers(client)
+
+    def finish_transfer(self, task: NixlTransferTask) -> None:
+        """Stop counting a transfer's bytes on its lane, if it has one.
+
+        Args:
+            task: The transfer.
+        """
+        if task.lane is not None and self.transfer_lanes is not None:
+            self.transfer_lanes.finish(task.lane, task.nbytes)
+
     ############################################################
     # Cleanup
     ############################################################
     def close(self) -> None:
+        # Finish queued posts before their clients' remote handles go away.
+        if self.transfer_lanes is not None:
+            self.transfer_lanes.shutdown()
         with self._lock:
             server = self._server
             clients = list(self._clients.values())
             self._clients.clear()
+            self._clients_with_abandoned.clear()
 
         if server is not None:
             server.close()
@@ -739,7 +1061,8 @@ def create_nixl_transfer_channel_context(
         listen_url: ``host:port`` this peer's server binds to.
         advertise_url: ``host:port`` this peer advertises as its identity.
         **kwargs: Accepts ``backends`` (an optional list of nixl backends,
-            e.g. ``["UCX"]``).
+            e.g. ``["UCX"]``) and ``transfer_lanes`` (see
+            :class:`NixlTransferChannelContext`).
 
     Returns:
         A new ``NixlTransferChannelContext`` instance.
@@ -749,6 +1072,7 @@ def create_nixl_transfer_channel_context(
         listen_url=listen_url,
         advertise_url=advertise_url,
         backends=kwargs.get("backends"),
+        transfer_lanes=kwargs.get("transfer_lanes", 0),
     )
 
 
