@@ -319,3 +319,119 @@ def test_multi_layer_kernel_offset_past_int32():
         assert torch.equal(kv, src)
     # Nothing landed at the wrapped-around (low) addresses.
     assert not rows[:num_tokens].any()
+
+
+@pytest.mark.parametrize(
+    "hidden_size,padding_elems",
+    [
+        (64, 8),
+        (66, 7),
+    ],
+    ids=["aligned-64", "unaligned-66"],
+)
+@pytest.mark.parametrize(
+    "direction",
+    [
+        lmcache_native.TransferDirection.H2D,
+        lmcache_native.TransferDirection.D2H,
+    ],
+    ids=["h2d", "d2h"],
+)
+def test_multi_layer_mla_transfer_honors_padded_block_stride(
+    direction: lmcache_native.TransferDirection,
+    hidden_size: int,
+    padding_elems: int,
+) -> None:
+    """Verify padded MLA block strides in H2D and D2H multi-layer transfers."""
+    device = torch.device(torch_device_type)
+    layers, blocks, block_size = 2, 5, 4
+    block_stride_elems = block_size * hidden_size + padding_elems
+    tight_block_elems = block_size * hidden_size
+    slot_values = (9, -1, 4, 18)
+    num_tokens = len(slot_values)
+    page_buffer_size = blocks * block_size
+
+    if direction == lmcache_native.TransferDirection.H2D:
+        page_storage = torch.full(
+            (layers, blocks, block_stride_elems),
+            -1,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        transfer = (
+            torch.arange(
+                layers * num_tokens * hidden_size,
+                dtype=torch.int16,
+                device=device,
+            )
+            .view(torch.bfloat16)
+            .reshape(1, layers, num_tokens, hidden_size)
+        )
+        expected_pages = page_storage.clone()
+    else:
+        page_storage = (
+            torch.arange(
+                layers * blocks * block_stride_elems,
+                dtype=torch.int16,
+                device=device,
+            )
+            .view(torch.bfloat16)
+            .reshape(layers, blocks, block_stride_elems)
+        )
+        transfer = torch.full(
+            (1, layers, num_tokens, hidden_size),
+            -1,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        expected_transfer = transfer.clone()
+
+    padding_before = page_storage[:, :, tight_block_elems:].clone()
+    for token_id, slot_id in enumerate(slot_values):
+        if slot_id < 0:
+            continue
+        block_id, block_offset = divmod(slot_id, block_size)
+        start = block_offset * hidden_size
+        end = start + hidden_size
+        if direction == lmcache_native.TransferDirection.H2D:
+            expected_pages[:, block_id, start:end] = transfer[0, :, token_id]
+        else:
+            expected_transfer[0, :, token_id] = page_storage[:, block_id, start:end]
+
+    pages = [
+        page_storage[layer].as_strided(
+            (blocks, block_size, hidden_size),
+            (block_stride_elems, hidden_size, 1),
+        )
+        for layer in range(layers)
+    ]
+    paged_ptrs = torch.tensor(
+        [page.data_ptr() for page in pages],
+        dtype=torch.long,
+        device=device,
+    )
+    slot_mapping = torch.tensor(slot_values, dtype=torch.long, device=device)
+
+    cuda_ops.multi_layer_kv_transfer(
+        transfer,
+        paged_ptrs,
+        slot_mapping,
+        device,
+        page_buffer_size,
+        direction,
+        lmcache_native.EngineKVFormat.NL_X_NB_BS_HS,
+        block_size=block_size,
+        head_size=hidden_size,
+        block_stride_elems=block_stride_elems,
+    )
+    torch_dev.synchronize()
+
+    if direction == lmcache_native.TransferDirection.H2D:
+        assert torch.equal(
+            page_storage.view(torch.int16), expected_pages.view(torch.int16)
+        )
+    else:
+        assert torch.equal(
+            transfer.view(torch.int16), expected_transfer.view(torch.int16)
+        )
+    assert torch.equal(page_storage[:, :, tight_block_elems:], padding_before)
