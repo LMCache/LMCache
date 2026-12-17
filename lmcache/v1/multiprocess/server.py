@@ -79,6 +79,15 @@ from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -106,12 +115,24 @@ class _WorkerSets:
         """List registered sets without refreshing heartbeats."""
         if self._management is None:
             raise RuntimeError("No ManagementModule registered")
-        return self._management.list_worker_sets()
+        reply = self._management.list_worker_sets(management_pb.ListWorkerSetsRequest())
+        return list(reply.worker_set_ids)
 
     def unregister(self, worker_set_id: str) -> None:
         """Remove current registrations after all workers in the set stop."""
         for module in self._transfers:
-            module.unregister_kv_cache(worker_set_id=worker_set_id)
+            if isinstance(module, EngineDrivenTransferModule):
+                module.unregister_kv_cache_engine_driven_context(
+                    engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest(
+                        worker_set_id=worker_set_id
+                    )
+                )
+            else:
+                module.unregister_kv_cache(
+                    lmcache_driven_pb.UnregisterKvCacheRequest(
+                        worker_set_id=worker_set_id
+                    )
+                )
 
 
 class MPCacheServer:
@@ -206,7 +227,7 @@ class MPCacheServer:
         """Used by ``/cache/clear``; delegates to :class:`ManagementModule`."""
         for module in self._modules:
             if isinstance(module, ManagementModule):
-                module.clear(force=force)
+                module.clear_cache(force=force)
                 return
         raise RuntimeError("MPCacheServer.clear: no ManagementModule registered")
 
@@ -501,15 +522,17 @@ def _start_cache_server(
         p2p_server = None
         if mp_config.p2p_config.enabled:
             # First Party
-            from lmcache.v1.distributed.p2p import P2PClient
             from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
                 build_grpc_request_server,
+            )
+            from lmcache.v1.transport.grpc._proto_gen.cache_server import (
+                p2p as p2p_services,
             )
 
             p2p_server = build_grpc_request_server(
                 modules_for_service(components.modules, "p2p"),
                 replace(mp_config, port=mp_config.p2p_config.rpc_port),
-                rpc_client=P2PClient,
+                service_package=p2p_services,
             )
             engine.attach_p2p_server(p2p_server)
 
@@ -519,7 +542,7 @@ def _start_cache_server(
         InitializeL1Usage(event_bus, ctx.storage_manager)
 
         server: RequestServer = create_request_server(
-            modules_for_service(components.modules, "worker"),
+            modules_for_service(components.modules, "client"),
             mp_config,
         )
         startup_resources.callback(server.close)

@@ -54,7 +54,14 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
     _classify_cb_read_groups,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -531,12 +538,64 @@ class LookupMixin:
 
     @request_handler(HandlerType.BLOCKING)
     def cb_unified_lookup(
+        self, request: blend_pb.CbUnifiedLookupRequest
+    ) -> blend_pb.CbUnifiedLookupResponse:
+        """Non-blocking single-RPC blend lookup (submit-once, poll-on-recall).
+
+        First call submits the prefix lookup + fingerprint match; later calls
+        poll, leaving ``payload`` unset until both legs are L1-resident (so a worker
+        thread never blocks on the L2->L1 loads). The prefix job's L1 read
+        locks persist for the retrieve.
+
+        Args:
+            request: A ``CbUnifiedLookupRequest``.
+
+        Returns:
+            ``payload`` unset while either leg is still loading (the caller re-issues
+            to poll); on completion, the prefix coverage in tokens plus the
+            found non-prefix segments. A result with nothing to retrieve also
+            ends the request here (no retrieve will follow).
+        """
+        result = self._poll_blend_lookup(
+            cache_key_from_proto(request.key),
+            request.tp_size,
+            request.engine_id if request.HasField("engine_id") else None,
+        )
+        return blend_pb.CbUnifiedLookupResponse(
+            payload=blend_pb.CbUnifiedLookupPayload(
+                prefix_coverage_tokens=result.prefix_coverage_tokens,
+                non_prefix_segments=[
+                    blend_pb.CbMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in result.non_prefix_segments
+                ],
+                segmented_prefix_segments=[
+                    blend_pb.CbMatchResult(
+                        old_st=item.old_st,
+                        old_ed=item.old_ed,
+                        cur_st=item.cur_st,
+                        cur_ed=item.cur_ed,
+                        hash=item.hash,
+                    )
+                    for item in result.segmented_prefix_segments
+                ],
+            )
+            if result is not None
+            else None
+        )
+
+    def _poll_blend_lookup(
         self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> CBUnifiedLookupResult | None:
         """Non-blocking single-RPC blend lookup (submit-once, poll-on-recall).
 
         First call submits the prefix lookup + fingerprint match; later calls
-        poll, returning ``None`` until both legs are L1-resident (so a worker
+        poll, leaving ``payload`` unset until both legs are L1-resident (so a worker
         thread never blocks on the L2->L1 loads). The prefix job's L1 read
         locks persist for the retrieve.
 

@@ -58,7 +58,6 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (  # noqa: E402
     P2PL2Adapter,
     P2PL2AdapterConfig,
 )
-from lmcache.v1.distributed.p2p import P2PClient  # noqa: E402
 from lmcache.v1.distributed.storage_manager import (  # noqa: E402
     StorageManager,
 )
@@ -87,12 +86,17 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server import (  # noqa: E402
+    p2p as p2p_services,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient  # noqa: E402
 from tests.v1.distributed.utils import (  # noqa: E402
     l1_managers_of,
     record_l1_managers,
     single_row_spec,
     wait_for_prefetch_result,
 )
+from tests.v1.multiprocess.transport_test_utils import peer_reserve  # noqa: E402
 
 _PAGE = 4096
 
@@ -117,7 +121,9 @@ def _start_p2p_request_server(
     url = f"grpc://{_next_url()}"
     host, port = url.removeprefix("grpc://").rsplit(":", 1)
     server = build_grpc_request_server(
-        [controller], MPServerConfig(host=host, port=int(port)), rpc_client=P2PClient
+        [controller],
+        MPServerConfig(host=host, port=int(port)),
+        service_package=p2p_services,
     )
     server.start()
     return url, server
@@ -457,9 +463,11 @@ def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> 
     key = _key(0)
     with _p2p_pair(write_enabled=True, peer_write_ttl_seconds=1) as pair:
         # Another writer reserves the key on the peer and never finishes.
-        other_writer = P2PClient(pair.peer_mq_url)
+        other_writer = GrpcMultiprocessClient(
+            pair.peer_mq_url, service_package=p2p_services
+        )
         try:
-            (address,) = other_writer.p2p_reserve_write([key], _LAYOUT).result(5)
+            (address,) = peer_reserve(other_writer, [key], _LAYOUT)
         finally:
             other_writer.close()
         assert address.is_valid()
@@ -574,16 +582,13 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
     peer and takes no read lock, while a lookup of the same resident key
     does."""
     keys = [_key(0)]
-    with _peer_side() as peer:
-        reserved, owners = peer.sm.reserve_write(keys, _LAYOUT)
-        peer.sm.finish_write(list(reserved), owners)
-        client = P2PClient(peer.mq_url)
-        try:
-            assert client.probe().result(5) is None
-            assert peer.l1.report_status()["read_locked_count"] == 0
+    with _p2p_pair() as pair:
+        reserved, owners = pair.peer_sm.reserve_write(keys, _LAYOUT)
+        pair.peer_sm.finish_write(list(reserved), owners)
+        pair.adapter._send_probe().result(5)
+        assert pair.peer_l1.report_status()["read_locked_count"] == 0
 
-            task_id = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}).result(5)
-            assert _poll(lambda: client.p2p_query_lookup_results(task_id).result(5))
-            assert peer.l1.report_status()["read_locked_count"] == 1
-        finally:
-            client.close()
+        task_id = pair.adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        bitmap = _poll(lambda: pair.adapter.query_lookup_and_lock_result(task_id))
+        assert bitmap is not None and bitmap.test(0)
+        assert pair.peer_l1.report_status()["read_locked_count"] == 1

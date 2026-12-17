@@ -29,6 +29,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
 import lmcache.v1.multiprocess.modules.lmcache_driven_transfer as gpu_mod
 
 
@@ -86,7 +89,7 @@ def _register(
     if age_s:
         monkeypatch.setattr(gpu_mod.time, "monotonic", lambda: real_monotonic() - age_s)
     try:
-        module.register_kv_cache(
+        module.register_paged_cache(
             instance_id,
             kv_caches=MagicMock(name="kv_caches"),
             model_name=model,
@@ -111,7 +114,9 @@ def test_unregister_reclaims_ipc_memory(monkeypatch) -> None:
     module = _module(monkeypatch)
     ctx = _register(module, monkeypatch, 7)
 
-    module.unregister_kv_cache(7)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=7)
+    )
 
     ctx.close.assert_called_once()
     assert dev.calls == ["empty_cache", "ipc_collect"]
@@ -132,11 +137,17 @@ def test_unregister_worker_set_reclaims_only_matching_contexts(monkeypatch) -> N
         _register(module, monkeypatch, 1, worker_set_id="p2")
     for instance_id, set_id in ((3, "p1"), (None, ""), (None, None)):
         with pytest.raises(InvalidRequestError, match="Specify exactly one"):
-            module.unregister_kv_cache(instance_id=instance_id, worker_set_id=set_id)
+            module.unregister_kv_cache(
+                lmcache_driven_pb.UnregisterKvCacheRequest(
+                    instance_id=instance_id, worker_set_id=set_id
+                )
+            )
     assert module.list_worker_sets() == ["p1"]
     assert module.context_entries_snapshot()[3].worker_set_id is None
 
-    module.unregister_kv_cache(worker_set_id="p1")
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(worker_set_id="p1")
+    )
 
     first.close.assert_called_once()
     second.close.assert_called_once()
@@ -156,7 +167,9 @@ def test_unregister_unknown_instance_does_not_reclaim(monkeypatch) -> None:
     monkeypatch.setattr(gpu_mod, "torch_dev", dev)
     module = _module(monkeypatch)
 
-    module.unregister_kv_cache(404)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=404)
+    )
 
     assert dev.calls == []
 
@@ -176,7 +189,9 @@ def test_unregister_entry_refs_dead_before_ipc_collect(monkeypatch) -> None:
     )
     monkeypatch.setattr(gpu_mod, "torch_dev", dev)
 
-    module.unregister_kv_cache(1)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=1)
+    )
 
     assert seen == {"entry_alive": False}
 
@@ -242,7 +257,9 @@ def test_reclaim_degrades_without_ipc_collect(monkeypatch) -> None:
     module = _module(monkeypatch)
     _register(module, monkeypatch, 9)
 
-    module.unregister_kv_cache(9)
+    module.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=9)
+    )
 
     assert dev.calls == ["empty_cache"]
 

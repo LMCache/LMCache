@@ -131,7 +131,7 @@ and block-id flattening), then submits all three phases to a background
 `MessagingFuture`
 - **submit_retrieve**: `prepare_retrieve` → `scatter_cpu_to_paged_kv` → `commit_retrieve`
 
-During `register`, worker receives `RegisterEngineDrivenContextResponse(shm_name, pool_size)`
+During `register`, worker receives `RegisterKvCacheEngineDrivenContextResponse(shm_name, pool_size)`
 from server and then calls `create_engine_driven_context(...)` to construct
 `EngineDrivenContextInline` or `EngineDrivenContextShm`.
 
