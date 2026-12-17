@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyMapping, PyString, PyTuple, PyType};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::sync::{Arc, OnceLock, Weak};
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq, Hash)]
 struct ContextFields {
     model_name: Vec<u8>,
     object_group_id: BigInt,
@@ -18,8 +18,7 @@ struct ContextFields {
     tags: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-/// A fingerprint speeds up probes but never determines identity. Two workers
-/// can construct distinct contexts for the same key, or see a hash collision.
+/// Hash the fingerprint, but compare all fields on a collision.
 #[derive(PartialEq, Eq)]
 pub(super) struct ObjectKeyContext {
     fingerprint: u64,
@@ -34,17 +33,14 @@ impl Hash for ObjectKeyContext {
 
 impl From<ContextFields> for ObjectKeyContext {
     fn from(fields: ContextFields) -> Self {
-        let mut hasher = DefaultHasher::new();
-        fields.hash(&mut hasher);
         Self {
-            fingerprint: hasher.finish(),
+            fingerprint: BuildHasherDefault::<DefaultHasher>::default().hash_one(&fields),
             fields,
         }
     }
 }
 
-/// Store the usual rank inline. The Python contract also accepts arbitrary
-/// precision integers, so every constructor uses the same lossless conversion.
+/// Store common ranks inline while preserving arbitrary Python integers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum KvRank {
     Small(i64),
@@ -60,19 +56,9 @@ impl From<BigInt> for KvRank {
     }
 }
 
-impl KvRank {
-    fn to_bigint(&self) -> BigInt {
-        match self {
-            Self::Small(rank) => BigInt::from(*rank),
-            Self::Large(rank) => (**rank).clone(),
-        }
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ObjectKeyData {
-    // Keep common digests inline. Longer byte strings retain
-    // their full contents and the same slice hash as borrowed batch keys.
+    // Common digests stay inline and hash like borrowed byte slices.
     chunk_hash: SmallVec<[u8; 32]>,
     kv_rank: KvRank,
     context: Arc<ObjectKeyContext>,
@@ -133,9 +119,9 @@ impl PartialEq for ObjectKeyIdentity {
 impl ObjectKeyIdentity {
     pub(super) fn snapshot(identity: &Bound<'_, PyAny>) -> PyResult<ObjectKeyData> {
         if let Ok(native) = identity.cast::<Self>() {
-            return Ok(native.get().data.as_key().into_owned());
+            return Ok(native.get().data.clone());
         }
-        let context = ObjectKeyContext::new(
+        let context = ObjectKeyContext::from_python(
             identity.getattr("model_name")?.cast()?,
             identity.getattr("object_group_id")?.extract()?,
             Some(identity.getattr("cache_salt")?.cast()?),
@@ -143,19 +129,7 @@ impl ObjectKeyIdentity {
         )?;
         let hash = identity.getattr("chunk_hash")?.cast_into::<PyBytes>()?;
         let rank = identity.getattr("kv_rank")?;
-        ObjectKeyData::from_python(&hash, &rank, context.shared())
-    }
-
-    pub(super) fn from_parts(
-        chunk_hash: Vec<u8>,
-        kv_rank: BigInt,
-        context: Arc<ObjectKeyContext>,
-    ) -> Self {
-        Self::from_data(ObjectKeyData {
-            chunk_hash: SmallVec::from_vec(chunk_hash),
-            kv_rank: kv_rank.into(),
-            context,
-        })
+        ObjectKeyData::from_python(&hash, &rank, context)
     }
 
     pub(super) fn from_data(data: ObjectKeyData) -> Self {
@@ -193,29 +167,23 @@ fn unpack_pair<'py>(
     item: &Bound<'py, PyAny>,
     message: &'static str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let invalid = || PyValueError::new_err(message);
-    let mut pair = item.try_iter()?;
-    let first = pair.next().transpose()?.ok_or_else(invalid)?;
-    let second = pair.next().transpose()?.ok_or_else(invalid)?;
-    if pair.next().transpose()?.is_some() {
-        return Err(invalid());
+    let mut pair = item.try_iter()?.fuse();
+    let mut next = || pair.next().transpose();
+    match (next()?, next()?, next()?) {
+        (Some(a), Some(b), None) => Ok((a, b)),
+        _ => Err(PyValueError::new_err(message)),
     }
-    Ok((first, second))
 }
 
 impl ObjectKeyContext {
-    // Reuse a live context for consecutive batches without retaining tenant
-    // data or taking a process-wide lock. Arc equality still checks the fields
-    // when a request moves to another worker or switches context.
-    pub(super) fn shared(self) -> Arc<Self> {
+    // Reuse a live context on this thread without keeping tenant data alive.
+    fn shared(self) -> Arc<Self> {
         thread_local! {
             static LAST: RefCell<Weak<ObjectKeyContext>> = const { RefCell::new(Weak::new()) };
         }
         LAST.with_borrow_mut(|last| {
-            if let Some(previous) = last.upgrade() {
-                if *previous == self {
-                    return previous;
-                }
+            if let Some(previous) = last.upgrade().filter(|prev| **prev == self) {
+                return previous;
             }
             let context = Arc::new(self);
             *last = Arc::downgrade(&context);
@@ -223,78 +191,71 @@ impl ObjectKeyContext {
         })
     }
 
-    pub(super) fn new(
+    pub(super) fn from_python(
         model_name: &Bound<'_, PyString>,
         object_group_id: BigInt,
         cache_salt: Option<&Bound<'_, PyString>>,
         tags: Option<&Bound<'_, PyMapping>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Arc<Self>> {
         let model_name = encode_string(model_name)?;
         if model_name.contains(&b'@') {
             return Err(PyValueError::new_err("model_name must not contain '@'"));
         }
-        if object_group_id.sign() == Sign::Minus {
+        if object_group_id < BigInt::ZERO {
             return Err(PyValueError::new_err("object_group_id must be >= 0"));
         }
-        let cache_salt = cache_salt
-            .map(encode_string)
-            .transpose()?
-            .unwrap_or_default();
-        if cache_salt
-            .iter()
-            .any(|c| matches!(c, b'@' | b'/' | b'\\' | b'\0'))
-        {
+        let cache_salt = cache_salt.map_or_else(|| Ok(vec![]), encode_string)?;
+        if cache_salt.iter().any(|c| b"@/\\\0".contains(c)) {
             return Err(PyValueError::new_err(
                 "cache_salt must not contain '@', '/', '\\' or NUL",
             ));
         }
-        // UTF-8 with surrogatepass has one leading byte per Python character,
-        // including for lone surrogates.
-        if cache_salt
-            .iter()
-            .filter(|&&byte| byte & 0xc0 != 0x80)
-            .count()
-            > 128
-        {
+        // Count UTF-8 leading bytes, including surrogatepass encodings.
+        let chars = cache_salt.iter().filter(|&&b| b & 0xc0 != 0x80);
+        if chars.count() > 128 {
             return Err(PyValueError::new_err("cache_salt exceeds max length 128"));
         }
 
         let mut encoded_tags = BTreeMap::new();
         if let Some(tags) = tags {
-            let invalid =
-                || PyValueError::new_err("tags require non-empty string names and string values");
-            let mut insert_tag = |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| {
-                let name = encode_string(name.cast::<PyString>().map_err(|_| invalid())?)?;
-                let value = value.cast::<PyString>().map_err(|_| invalid())?;
+            let mut insert = |name: Bound<'_, PyAny>, value: Bound<'_, PyAny>| {
+                let (Ok(name), Ok(value)) = (name.cast::<PyString>(), value.cast::<PyString>())
+                else {
+                    return Err(PyValueError::new_err(
+                        "tags require non-empty string names and string values",
+                    ));
+                };
+                let name = encode_string(name)?;
                 if name.is_empty() {
-                    return Err(invalid());
+                    return Err(PyValueError::new_err(
+                        "tags require non-empty string names and string values",
+                    ));
                 }
                 if encoded_tags.insert(name, encode_string(value)?).is_some() {
                     return Err(PyValueError::new_err("duplicate encoded tag name"));
                 }
                 Ok(())
             };
-
             if let Ok(dict) = tags.as_any().cast_exact::<PyDict>() {
-                // Snapshot under the dictionary lock before encoding on free-threaded Python.
+                // Snapshot before iterating, even on free-threaded Python.
                 for (name, value) in dict.copy()? {
-                    insert_tag(name, value)?;
+                    insert(name, value)?;
                 }
             } else {
                 for item in tags.call_method0("items")?.try_iter()? {
                     let (name, value) =
                         unpack_pair(&item?, "tag items must contain exactly two elements")?;
-                    insert_tag(name, value)?;
+                    insert(name, value)?;
                 }
             }
         }
-        Ok(ContextFields {
+        let fields = ContextFields {
             model_name,
             object_group_id,
             cache_salt,
             tags: encoded_tags,
-        }
-        .into())
+        };
+        Ok(Self::from(fields).shared())
     }
 }
 
@@ -311,8 +272,12 @@ impl ObjectKeyIdentity {
         cache_salt: Option<&Bound<'_, PyString>>,
         tags: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Self> {
-        let context = ObjectKeyContext::new(model_name, object_group_id, cache_salt, tags)?;
-        Ok(Self::from_parts(chunk_hash, kv_rank, context.shared()))
+        let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
+        Ok(Self::from_data(ObjectKeyData {
+            chunk_hash: SmallVec::from_vec(chunk_hash),
+            kv_rank: kv_rank.into(),
+            context,
+        }))
     }
 
     /// Build a list of identities from (hash, rank) pairs sharing one context.
@@ -326,12 +291,10 @@ impl ObjectKeyIdentity {
         tags: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Vec<Self>> {
         let mut chunks = chunks.try_iter()?;
-        let Some(first) = chunks.next() else {
-            return Ok(Vec::new());
+        let Some(first) = chunks.next().transpose()? else {
+            return Ok(vec![]);
         };
-        let first = first?;
-        let context =
-            ObjectKeyContext::new(model_name, object_group_id, cache_salt, tags)?.shared();
+        let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
         let mut keys = Vec::new();
         for item in std::iter::once(Ok(first)).chain(chunks) {
             let (hash, rank) = unpack_pair(&item?, "expected a (chunk_hash, kv_rank) pair")?;
@@ -343,12 +306,10 @@ impl ObjectKeyIdentity {
 
     fn __hash__(&self) -> u64 {
         *self.cached_hash.get_or_init(|| {
-            let mut hasher = DefaultHasher::new();
             // Preserve the original Python hash, including all context fields.
-            self.data.chunk_hash.hash(&mut hasher);
-            self.data.kv_rank.to_bigint().hash(&mut hasher);
-            self.data.context.fields.hash(&mut hasher);
-            hasher.finish()
+            let key = &self.data;
+            let fields = (&key.chunk_hash, self.kv_rank(), &key.context.fields);
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(fields)
         })
     }
 
@@ -375,7 +336,10 @@ impl ObjectKeyIdentity {
 
     #[getter]
     fn kv_rank(&self) -> BigInt {
-        self.data.kv_rank.to_bigint()
+        match &self.data.kv_rank {
+            KvRank::Small(rank) => BigInt::from(*rank),
+            KvRank::Large(rank) => (**rank).clone(),
+        }
     }
 
     #[getter]
@@ -419,38 +383,22 @@ impl ObjectKeyIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_key_batch::ObjectKeyBatch;
-    use std::hash::BuildHasher;
-
-    fn fields() -> ContextFields {
-        ContextFields {
-            model_name: b"model".to_vec(),
-            object_group_id: 0.into(),
-            cache_salt: Vec::new(),
-            tags: BTreeMap::new(),
-        }
-    }
+    use crate::object_key_batch::{BatchData, Hashes, ObjectKeyBatch};
 
     #[test]
     fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
-        let hashes = [vec![], vec![1; 32], vec![2; 33]];
-        let batch = ObjectKeyBatch::from_parts(
-            hashes.iter().map(Vec::as_slice),
-            vec![3.into(), 5.into()],
-            Arc::new(fields().into()),
-        )
-        .unwrap();
-        let first = batch.get_key(2).unwrap();
-        assert!(std::ptr::eq(
-            first.chunk_hash,
-            batch.get_key(3).unwrap().chunk_hash
-        ));
+        let context = || Arc::new(ContextFields::default().into());
+        let hashes = Hashes::Variable(vec![1; 65], vec![0, 0, 32, 65]);
+        let ranks = vec![KvRank::Small(3), KvRank::Small(5)];
+        let batch = ObjectKeyBatch::from_data(BatchData::Grid(hashes, ranks, context()));
+        let hash = |i| batch.get_key(i).unwrap().chunk_hash;
+        assert!(std::ptr::eq(hash(2), hash(3)));
         let state = std::collections::hash_map::RandomState::new();
         for key in batch.keys() {
             let mut owned = key.into_owned();
             assert_eq!(owned.chunk_hash.spilled(), key.chunk_hash.len() > 32);
             // An equivalent request can come from a different worker.
-            owned.context = Arc::new(fields().into());
+            owned.context = context();
             assert!(key == owned.as_key());
             assert_eq!(state.hash_one(key), state.hash_one(&owned));
         }
@@ -459,12 +407,13 @@ mod tests {
     #[test]
     fn prefix_collisions_do_not_merge_tenants() {
         let context = |salt| {
+            let fields = ContextFields {
+                cache_salt: vec![salt],
+                ..Default::default()
+            };
             ObjectKeyContext {
                 fingerprint: 7,
-                fields: ContextFields {
-                    cache_salt: vec![salt],
-                    ..fields()
-                },
+                fields,
             }
             .shared()
         };

@@ -17,11 +17,7 @@ import pytest
 # First Party
 from lmcache.v1.common.custom_types import CHUNK_HASH_BYTES, IPCCacheServerKey
 from lmcache.v1.common.identity import ObjectKeyIdentity
-from lmcache.v1.distributed.api import (
-    DEFAULT_SHARD_REPLICATION_DESC,
-    ObjectKey,
-    ipc_key_to_object_keys,
-)
+from lmcache.v1.distributed import api
 
 native = pytest.importorskip("lmcache.v1.distributed._rust_core")
 Batch = native.ObjectKeyBatch
@@ -38,10 +34,10 @@ def test_batch_matches_ipc_expansion(worker_id: int | None) -> None:
         "m", 2, worker_id, hashes, end=64, cache_salt="s", request_configs=config
     )
     workers = range(2) if worker_id is None else [worker_id]
-    ranks = [ObjectKey.ComputeKVRank(2, w, 2, w) for w in workers]
+    ranks = [api.ObjectKey.ComputeKVRank(2, w, 2, w) for w in workers]
     groups = [0, 4]
-    expected = ipc_key_to_object_keys(
-        ipc, hashes[1:3], groups, DEFAULT_SHARD_REPLICATION_DESC, chunk_size=16
+    expected = api.ipc_key_to_object_keys(
+        ipc, hashes[1:3], groups, api.DEFAULT_SHARD_REPLICATION_DESC, chunk_size=16
     )
     for group, keys in zip(groups, expected, strict=True):
         args = (ranks, "m", group, "s", {"region": "west", "chunk_size": "16"})
@@ -144,9 +140,8 @@ def test_packed_views_outlive_inputs() -> None:
     ranks, tags = [-(2**90), 2**90], {"region": "west"}
     args = (ranks, "model\ud800", 1, "tenant", tags)
     expected = list(Batch(hashes, *args))
-    data = b"".join(hashes)
-    view = Batch.from_packed(data, 2, 0, 3, *args)[::-1].select([0, 3, 0, 1])
-    del data
+    order = [0, 3, 0, 1]
+    view = Batch.from_packed(b"".join(hashes), 2, 0, 3, *args)[::-1].select(order)
     ranks.clear()
     tags.clear()
     rows = [expected[5], expected[2], expected[5], expected[4]]

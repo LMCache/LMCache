@@ -19,10 +19,7 @@ impl MemoryHandle {
     /// Reject payloads outside the allocation and overflowing pool offsets.
     pub fn new(allocation: Arc<[u8]>, offset: usize, used_size: usize) -> Option<Self> {
         offset.checked_add(allocation.len())?;
-        if used_size > allocation.len() {
-            return None;
-        }
-        Some(Self {
+        (used_size <= allocation.len()).then_some(Self {
             allocation,
             offset,
             used_size,
@@ -73,9 +70,7 @@ mod tests {
         let block: Arc<[u8]> = Arc::from(&b"ab"[..]);
         assert!(MemoryHandle::new(block.clone(), 0, 3).is_none());
         assert!(MemoryHandle::new(block.clone(), usize::MAX - 1, 1).is_none());
-        assert!(MemoryHandle::new(block, 0, 0)
-            .unwrap()
-            .as_bytes()
-            .is_empty());
+        let empty = MemoryHandle::new(block, 0, 0).unwrap();
+        assert!(empty.as_bytes().is_empty());
     }
 }

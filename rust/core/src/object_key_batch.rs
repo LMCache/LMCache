@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use self::BatchData::{Grid, Keys};
 use super::object_key_identity::{
     KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
 };
@@ -11,12 +12,6 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyIterator, PyMapping, PySlice, PyString};
 use std::collections::HashSet;
 use std::sync::Arc;
-
-#[derive(Debug)]
-pub(super) enum BatchBuildError {
-    TooManyKeys,
-    Allocation,
-}
 
 struct BatchIndex(isize);
 
@@ -36,42 +31,29 @@ impl<'py> FromPyObject<'_, 'py> for BatchIndex {
     }
 }
 
-enum ObjectKeyBatchData {
-    Grid {
-        hashes: HashBytes,
-        hash_ranges: HashRanges,
-        kv_ranks: Vec<KvRank>,
-        context: Arc<ObjectKeyContext>,
-    },
+pub(super) enum BatchData {
+    Grid(Hashes, Vec<KvRank>, Arc<ObjectKeyContext>),
     Keys(Vec<ObjectKeyData>),
 }
 
-enum HashBytes {
-    Owned(Vec<u8>),
-    // Erase the Python owner so dropping an owned batch in a standalone
-    // Rust executable does not link the CPython reference-counting API.
-    Packed(Box<dyn AsRef<[u8]> + Send + Sync>),
+pub(super) enum Hashes {
+    Variable(Vec<u8>, Vec<usize>),
+    // Erase the Python owner so standalone Rust tests need no CPython linkage.
+    Fixed(Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>, usize),
 }
 
-impl AsRef<[u8]> for HashBytes {
-    fn as_ref(&self) -> &[u8] {
+impl Hashes {
+    fn len(&self) -> usize {
         match self {
-            Self::Owned(bytes) => bytes,
-            Self::Packed(bytes) => bytes.as_ref().as_ref(),
+            Self::Variable(_, offsets) => offsets.len() - 1,
+            Self::Fixed(bytes, width) => bytes.len() / width,
         }
     }
-}
 
-enum HashRanges {
-    Offsets(Vec<usize>),
-    Fixed(usize),
-}
-
-impl HashRanges {
-    fn range(&self, position: usize) -> std::ops::Range<usize> {
+    fn get(&self, i: usize) -> &[u8] {
         match self {
-            Self::Offsets(offsets) => offsets[position]..offsets[position + 1],
-            Self::Fixed(width) => position * width..(position + 1) * width,
+            Self::Variable(bytes, offsets) => &bytes[offsets[i]..offsets[i + 1]],
+            Self::Fixed(bytes, width) => &bytes[i * width..(i + 1) * width],
         }
     }
 }
@@ -80,7 +62,7 @@ impl HashRanges {
 // Keep the default slots so CPython leaves negative indexing to __getitem__.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyBatch {
-    data: Arc<ObjectKeyBatchData>,
+    data: Arc<BatchData>,
     selection: Option<Arc<Vec<usize>>>,
     start: isize,
     step: isize,
@@ -88,63 +70,25 @@ pub(super) struct ObjectKeyBatch {
 }
 
 impl ObjectKeyBatch {
-    pub(super) fn from_parts<'a>(
-        chunk_hashes: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
-        kv_ranks: Vec<BigInt>,
-        context: Arc<ObjectKeyContext>,
-    ) -> Result<Self, BatchBuildError> {
-        let len = chunk_hashes
-            .len()
-            .checked_mul(kv_ranks.len())
-            .and_then(|len| isize::try_from(len).ok())
-            .ok_or(BatchBuildError::TooManyKeys)?;
-        if len == 0 {
-            return Ok(Self::from_data(ObjectKeyBatchData::Keys(Vec::new()), 0));
-        }
-        let hash_bytes = chunk_hashes
-            .clone()
-            .try_fold(0usize, |total, hash| total.checked_add(hash.len()))
-            .ok_or(BatchBuildError::Allocation)?;
-        let offset_count = chunk_hashes
-            .len()
-            .checked_add(1)
-            .ok_or(BatchBuildError::Allocation)?;
-        let mut hashes = Vec::new();
-        hashes
-            .try_reserve(hash_bytes)
-            .map_err(|_| BatchBuildError::Allocation)?;
-        let mut hash_offsets = Vec::new();
-        hash_offsets
-            .try_reserve(offset_count)
-            .map_err(|_| BatchBuildError::Allocation)?;
-        hash_offsets.push(0);
-        for hash in chunk_hashes {
-            hashes.extend_from_slice(hash);
-            hash_offsets.push(hashes.len());
-        }
-        Ok(Self::from_data(
-            ObjectKeyBatchData::Grid {
-                hashes: HashBytes::Owned(hashes),
-                hash_ranges: HashRanges::Offsets(hash_offsets),
-                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
-                context,
-            },
-            len,
-        ))
+    fn grid_len(chunks: usize, ranks: usize) -> PyResult<isize> {
+        chunks
+            .checked_mul(ranks)
+            .and_then(|n| isize::try_from(n).ok())
+            .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
     }
 
-    fn from_data(data: ObjectKeyBatchData, len: isize) -> Self {
+    pub(super) fn from_data(data: BatchData) -> Self {
+        let len = match &data {
+            Grid(hashes, ranks, _) => hashes.len() * ranks.len(),
+            Keys(keys) => keys.len(),
+        };
         Self {
             data: Arc::new(data),
             selection: None,
             start: 0,
             step: 1,
-            len,
+            len: len as isize,
         }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.len as usize
     }
 
     pub(super) fn keys(
@@ -161,21 +105,12 @@ impl ObjectKeyBatch {
     fn key_at(&self, index: usize) -> ObjectKeyRef<'_> {
         let position = self.position(index);
         match self.data.as_ref() {
-            ObjectKeyBatchData::Grid {
-                hashes,
-                hash_ranges,
-                kv_ranks,
+            Grid(hashes, ranks, context) => ObjectKeyRef {
+                chunk_hash: hashes.get(position / ranks.len()),
+                kv_rank: &ranks[position % ranks.len()],
                 context,
-            } => {
-                let chunk = position / kv_ranks.len();
-                let rank = position % kv_ranks.len();
-                ObjectKeyRef {
-                    chunk_hash: &hashes.as_ref()[hash_ranges.range(chunk)],
-                    kv_rank: &kv_ranks[rank],
-                    context,
-                }
-            }
-            ObjectKeyBatchData::Keys(keys) => keys[position].as_key(),
+            },
+            Keys(keys) => keys[position].as_key(),
         }
     }
 
@@ -187,19 +122,13 @@ impl ObjectKeyBatch {
     }
 
     fn slice(&self, start: isize, step: isize, len: isize) -> Self {
-        // Empty views never dereference their start. The stride is immaterial
-        // for a singleton and need not multiply potentially huge slice steps.
-        let start = if len == 0 {
-            0
-        } else {
-            self.start + start * self.step
-        };
-        let step = if len < 2 { 1 } else { self.step * step };
+        // A stride is only meaningful when at least two elements survive.
+        let offset = if len == 0 { 0 } else { start * self.step };
         Self {
             data: Arc::clone(&self.data),
             selection: self.selection.clone(),
-            start,
-            step,
+            start: self.start + offset,
+            step: if len < 2 { 1 } else { self.step * step },
             len,
         }
     }
@@ -210,13 +139,8 @@ impl ObjectKeyBatch {
     /// Snapshot mixed Python and native identities, preserving order and duplicates.
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
-        let len = isize::try_from(identities.len())
-            .map_err(|_| PyOverflowError::new_err("too many keys in batch"))?;
-        let keys = identities
-            .iter()
-            .map(ObjectKeyIdentity::snapshot)
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self::from_data(ObjectKeyBatchData::Keys(keys), len))
+        let keys = identities.iter().map(ObjectKeyIdentity::snapshot);
+        Ok(Self::from_data(Keys(keys.collect::<PyResult<_>>()?)))
     }
 
     /// Compare the ordered identities of the two current views.
@@ -238,24 +162,11 @@ impl ObjectKeyBatch {
             Ok(false)
         }
 
-        if self.len() < 2 {
-            return Ok(false);
-        }
-        if let ObjectKeyBatchData::Grid {
-            hashes,
-            hash_ranges,
-            kv_ranks,
-            ..
-        } = self.data.as_ref()
-        {
-            let chunks = match hash_ranges {
-                HashRanges::Offsets(offsets) => offsets.len() - 1,
-                HashRanges::Fixed(width) => hashes.as_ref().len() / width,
-            };
+        if let Grid(hashes, ranks, _) = self.data.as_ref() {
             // A complete grid repeats a key exactly when either axis repeats.
-            if self.selection.is_none() && self.len() == chunks * kv_ranks.len() {
-                let chunk_hashes = (0..chunks).map(|i| &hashes.as_ref()[hash_ranges.range(i)]);
-                return Ok(repeated(kv_ranks.iter())? || repeated(chunk_hashes)?);
+            if self.selection.is_none() && self.len() == hashes.len() * ranks.len() {
+                let chunks = (0..hashes.len()).map(|i| hashes.get(i));
+                return Ok(repeated(ranks.iter())? || repeated(chunks)?);
             }
         }
         repeated(self.keys())
@@ -272,22 +183,33 @@ impl ObjectKeyBatch {
         cache_salt: Option<&Bound<'_, PyString>>,
         tags: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Self> {
-        let context = ObjectKeyContext::new(model_name, object_group_id, cache_salt, tags)?;
-        Self::from_parts(
-            chunk_hashes.iter().map(|hash| hash.as_bytes()),
-            kv_ranks,
-            context.shared(),
-        )
-        .map_err(|error| match error {
-            BatchBuildError::TooManyKeys => PyOverflowError::new_err("too many keys in batch"),
-            BatchBuildError::Allocation => PyMemoryError::new_err("cannot allocate batch hashes"),
-        })
+        let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
+        if Self::grid_len(chunk_hashes.len(), kv_ranks.len())? == 0 {
+            return Ok(Self::from_data(Keys(vec![])));
+        }
+        let allocation = || PyMemoryError::new_err("cannot allocate batch hashes");
+        let size = chunk_hashes
+            .iter()
+            .try_fold(0usize, |n, h| n.checked_add(h.as_bytes().len()))
+            .ok_or_else(allocation)?;
+        let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
+        bytes.try_reserve(size).map_err(|_| allocation())?;
+        offsets
+            .try_reserve(chunk_hashes.len() + 1)
+            .map_err(|_| allocation())?;
+        offsets.push(0);
+        for hash in chunk_hashes {
+            bytes.extend_from_slice(hash.as_bytes());
+            offsets.push(bytes.len());
+        }
+        let hashes = Hashes::Variable(bytes, offsets);
+        let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
+        Ok(Self::from_data(Grid(hashes, ranks, context)))
     }
 
     /// Build a batch from fixed-width hashes in the chunk range [start, end).
     /// Ranks expand inside each chunk. Invalid widths or ranges raise ValueError.
     #[staticmethod]
-    #[pyo3(signature = (hashes, width, start, end, kv_ranks, model_name, object_group_id, cache_salt, tags))]
     #[allow(clippy::too_many_arguments)]
     fn from_packed(
         hashes: &Bound<'_, PyBytes>,
@@ -302,48 +224,36 @@ impl ObjectKeyBatch {
     ) -> PyResult<Self> {
         let invalid = || PyValueError::new_err("invalid packed chunk hash range");
         let to_usize = |value: BigInt| usize::try_from(value).map_err(|_| invalid());
-        let width = to_usize(width)?;
-        let start = to_usize(start)?;
-        let end = to_usize(end)?;
+        let (width, start, end) = (to_usize(width)?, to_usize(start)?, to_usize(end)?);
         let bytes = hashes.as_bytes();
         if width == 0 || bytes.len() % width != 0 || start > end || end > bytes.len() / width {
             return Err(invalid());
         }
-        let len = (end - start)
-            .checked_mul(kv_ranks.len())
-            .and_then(|len| isize::try_from(len).ok())
-            .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))?;
-        let context =
-            ObjectKeyContext::new(model_name, object_group_id, Some(cache_salt), Some(tags))?;
-        let context = context.shared();
+        let len = Self::grid_len(end - start, kv_ranks.len())?;
+        let context = ObjectKeyContext::from_python(
+            model_name,
+            object_group_id,
+            Some(cache_salt),
+            Some(tags),
+        )?;
         if len == 0 {
-            return Ok(Self::from_data(ObjectKeyBatchData::Keys(Vec::new()), 0));
+            return Ok(Self::from_data(Keys(vec![])));
         }
         // Only retain an entire immutable buffer. Copy subranges to avoid
         // pinning unused chunks, and subclasses to avoid cycles via attributes.
-        let hashes =
-            if start == 0 && end * width == bytes.len() && hashes.is_exact_instance_of::<PyBytes>()
-            {
-                HashBytes::Packed(Box::new(PyBackedBytes::from(hashes.clone())))
-            } else {
-                HashBytes::Owned(bytes[start * width..end * width].to_vec())
-            };
-        Ok(Self::from_data(
-            ObjectKeyBatchData::Grid {
-                hashes,
-                hash_ranges: HashRanges::Fixed(width),
-                kv_ranks: kv_ranks.into_iter().map(KvRank::from).collect(),
-                context,
-            },
-            len,
-        ))
+        let range = start * width..end * width;
+        let packed = if range == (0..bytes.len()) && hashes.is_exact_instance_of::<PyBytes>() {
+            Hashes::Fixed(Box::new(PyBackedBytes::from(hashes.clone())), width)
+        } else {
+            Hashes::Fixed(Box::new(bytes[range].to_vec()), width)
+        };
+        let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
+        Ok(Self::from_data(Grid(packed, ranks, context)))
     }
 
     /// Gather nonnegative positions in this view, preserving order and duplicates.
     /// A position beyond the last key raises IndexError.
     fn select(&self, positions: Vec<BatchIndex>) -> PyResult<Self> {
-        let len = isize::try_from(positions.len())
-            .map_err(|_| PyOverflowError::new_err("too many keys in batch"))?;
         let mut selection = Vec::with_capacity(positions.len());
         // Flatten nested selections so lookup never walks a chain of views.
         for BatchIndex(pos) in positions {
@@ -356,15 +266,16 @@ impl ObjectKeyBatch {
         }
         Ok(Self {
             data: Arc::clone(&self.data),
+            len: selection.len() as isize,
             selection: Some(Arc::new(selection)),
             start: 0,
             step: 1,
-            len,
         })
     }
 
-    fn __len__(&self) -> usize {
-        self.len()
+    #[pyo3(name = "__len__")]
+    pub(super) fn len(&self) -> usize {
+        self.len as usize
     }
 
     fn __reversed__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
@@ -382,9 +293,8 @@ impl ObjectKeyBatch {
 
         let BatchIndex(index) = item.extract()?;
         let index = if index < 0 { index + self.len } else { index };
-        let key = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.get_key(index))
+        let key = self
+            .get_key(index as usize)
             .ok_or_else(|| PyIndexError::new_err("object key batch index out of range"))?;
         Ok(Py::new(py, ObjectKeyIdentity::from_data(key.into_owned()))?.into_any())
     }

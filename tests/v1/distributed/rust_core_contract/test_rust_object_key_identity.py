@@ -21,16 +21,20 @@ def identity_class(request: pytest.FixtureRequest) -> type[ObjectKeyIdentity]:
 
 
 def test_identity_equality_and_hash(identity_class: type[ObjectKeyIdentity]) -> None:
-    tags = {"tenant": "a", "region": "west"}
-    identity = identity_class(b"chunk", 7, "model", 2, "salt", tags)
-    same = identity_class(b"chunk", 7, "model", 2, "salt", dict(reversed(tags.items())))
+    identity = identity_class(
+        b"chunk", 7, "model", 2, "salt", {"tenant": "a", "region": "west"}
+    )
+    same = identity_class(
+        b"chunk", 7, "model", 2, "salt", {"region": "west", "tenant": "a"}
+    )
     assert {identity: "found"}[same] == "found"
     assert identity_class(b"chunk", 7, "model").object_group_id == 0
-    assert identity != identity_class(b"chunk", 7, "model", 3, "salt", tags)
-    assert identity != identity_class(b"chunk", 7, "model", 2, "other", tags)
     assert identity != identity_class(
-        b"chunk", 7, "model", 2, "salt", {**tags, "tenant": "b"}
+        b"chunk", 7, "model", 3, "salt", {"tenant": "a", "region": "west"}
     )
+    assert identity != identity_class(b"chunk", 7, "model", 2, "other", identity.tags)
+    changed = dict(identity.tags, tenant="b")
+    assert identity != identity_class(b"chunk", 7, "model", 2, "salt", changed)
 
 
 def test_identity_fields_are_preserved(identity_class: type[ObjectKeyIdentity]) -> None:
@@ -100,17 +104,13 @@ def test_rejects_duplicate_encoded_tag_names() -> None:
         native.ObjectKeyIdentity(b"chunk", 7, "model", tags=tags)
 
 
-def test_for_chunks_shares_validated_fields(
-    identity_class: type[ObjectKeyIdentity],
-) -> None:
+def test_for_chunks(identity_class: type[ObjectKeyIdentity]) -> None:
     pairs = [(b"", 0), (b"a" * 32, 2**90), (b"b" * 33, -(2**90))]
     tags = {"zone": "west"}
     keys = identity_class.for_chunks(iter(pairs), "model", 5, "tenant", tags)
     tags.clear()
-    assert keys == [
-        identity_class(chunk, rank, "model", 5, "tenant", {"zone": "west"})
-        for chunk, rank in pairs
-    ]
+    fields = ("model", 5, "tenant", {"zone": "west"})
+    assert keys == [identity_class(h, r, *fields) for h, r in pairs]
     assert identity_class.for_chunks([[b"x", 1]], "m") == [  # type: ignore[list-item]
         identity_class(b"x", 1, "m")
     ]
