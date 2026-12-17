@@ -554,3 +554,16 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+class RetrieveMode(Enum):
+    """What a RETRIEVE does for the reader that sent it.
+
+    ``LOCK_ONLY`` skips the host read and the H2D copy: the reader takes its
+    KV from another TP rank whose retrieve copied the replicated data, so the
+    server only returns the read locks that the lookup reserved for this
+    reader.
+    """
+
+    COPY = "copy"
+    LOCK_ONLY = "lock_only"

@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
 import enum
 import os
 import threading
@@ -24,6 +24,12 @@ from lmcache.integration.vllm.mp_server_launcher import (
     maybe_start_mp_server_from_url,
     wait_for_mp_server_from_url,
 )
+from lmcache.integration.vllm.tp_retrieve_broadcast import (
+    BroadcastGroup,
+    TPRetrieveBroadcast,
+    create_broadcast_group,
+    tp_broadcast_layout_issue,
+)
 from lmcache.integration.vllm.utils import vllm_layout_hints
 from lmcache.v1.client.heartbeat import (
     HeartbeatThread,
@@ -37,6 +43,7 @@ from lmcache.v1.client.kv_event_subscriber import (
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
     TransferContext,
     create_transfer_context,
 )
@@ -157,6 +164,13 @@ class ExtraConfigDefault(enum.Enum):
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
     rebuild_sliding_window = False
+    # Whether a retrieve for KV that every TP rank replicates (MLA) is
+    # copied from the LMCache server on the TP root only and broadcast to
+    # the other ranks over a communication group of their own; see
+    # lmcache.integration.vllm.tp_retrieve_broadcast. Other ranks still
+    # answer their lookup, so the read locks the lookup reserved for them
+    # are released.
+    tp_broadcast_retrieve = False
 
 
 # Backward-compatible aliases for callers that still pass these as
@@ -436,6 +450,10 @@ class ParallelStrategy:
     dcp_size: int = 1
     """Decode-context-parallel size: each chunk's KV is split into
     ``dcp_size`` token shards instead of one replicated copy."""
+
+    enable_dp_attention: bool = False
+    """Whether vLLM runs data-parallel attention, in which case the TP
+    group the workers see is not the group that replicates the KV."""
 
     @property
     def kv_world_size(self) -> int:
@@ -1593,6 +1611,16 @@ class LMCacheMPWorkerAdapter:
         # receipts so the scheduler can break their stored-prefix chains.
         self._failed_store_requests: set[str] = set()
 
+        # TP broadcast of replicated-KV retrieves (opt-in), built when the
+        # KV caches turn out to qualify for it at registration.
+        self._tp_broadcast_retrieve = resolve_extra_config_value(
+            extra_config, ExtraConfigDefault.tp_broadcast_retrieve
+        )
+        self._tp_broadcast: TPRetrieveBroadcast | None = None
+        # The broadcast's communication group, created once in
+        # ``register_kv_caches`` on every rank alike and never created again.
+        self._broadcast_group: BroadcastGroup | None = None
+
     @property
     def is_healthy(self) -> bool:
         """Whether the LMCache server is healthy.
@@ -1603,6 +1631,17 @@ class LMCacheMPWorkerAdapter:
         so this property only reads the shared event.
         """
         return self._health_event.is_set()
+
+    @property
+    def broadcasts_retrieves(self) -> bool:
+        """Whether this worker's retrieves may be broadcast over a dedicated group.
+
+        That group has the ranks of the TP group. True when
+        ``lmcache.mp.tp_broadcast_retrieve`` is enabled and the
+        parallel configuration does not rule the broadcast out. The KV caches,
+        which are known only at registration, can still rule it out.
+        """
+        return self._tp_broadcast_retrieve and self._tp_broadcast_config_issue() is None
 
     @property
     def world_size(self) -> int:
@@ -1641,6 +1680,8 @@ class LMCacheMPWorkerAdapter:
             ValueError: if the LMCache chunk size is not a multiple of an
                 engine group's ``tokens_per_block`` (chunk boundaries would
                 not align with that group's paged-chunk boundaries).
+            Exception: whatever creating the broadcast's communication group
+                raises, when ``lmcache.mp.tp_broadcast_retrieve`` is enabled.
         """
         logger.info("Registering kv caches")
         for info in engine_group_infos:
@@ -1659,6 +1700,13 @@ class LMCacheMPWorkerAdapter:
         self._layout_hints = (
             layout_hints if layout_hints is not None else vllm_layout_hints()
         )
+        if self.broadcasts_retrieves and self._broadcast_group is None:
+            # Creating the broadcast's communication group is a collective
+            # call over the whole engine, so it happens here, where every rank
+            # runs the same code at the same point of its start-up. A later
+            # registration, such as the one heartbeat recovery does, only
+            # reuses the group made here.
+            self._broadcast_group = create_broadcast_group()
         self._send_register_kv_caches_request(kv_caches)
 
     def start_heartbeat(self) -> None:
@@ -1686,6 +1734,9 @@ class LMCacheMPWorkerAdapter:
             if self._kv_caches_released or not self.kv_caches:
                 return
             self._wait_for_inflight_transfers()
+            # Retrieves still waiting for a broadcast are dropped the same
+            # way on every rank: each rank unregisters in the same step.
+            self._tp_broadcast = None
             with self._transfer_ctx_lock:
                 transfer_ctx = self.transfer_ctx
                 self.transfer_ctx = None
@@ -1749,6 +1800,110 @@ class LMCacheMPWorkerAdapter:
             worker_set_id=self._worker_set_id,
         )
 
+    def _build_tp_broadcast(self, transfer_ctx: TransferContext) -> None:
+        """Set up the TP retrieve broadcast, or log why this worker cannot
+        use it.
+
+        Keeps a coordinator that already exists: it may hold retrieves that
+        are waiting for a broadcast, which a heartbeat re-registration must
+        not drop.
+
+        Runs on the communication group that :meth:`register_kv_caches` made
+        and never creates one: a heartbeat re-registration runs at a different
+        time on each rank, and creating a group takes every rank at once.
+
+        Args:
+            transfer_ctx: The worker's transfer context.
+        """
+        if not self._tp_broadcast_retrieve or self._tp_broadcast is not None:
+            return
+        # The protocol addresses KV tensors by their position in this dict.
+        kv_caches = list(self.kv_caches.values())
+        group = self._broadcast_group
+        issue = self._tp_broadcast_issue(transfer_ctx, kv_caches, group)
+        if issue is not None:
+            logger.warning(
+                "lmcache.mp.tp_broadcast_retrieve is enabled but this worker does "
+                "not broadcast its retrieves: %s",
+                issue,
+            )
+        elif group is not None:
+            self._tp_broadcast = TPRetrieveBroadcast(
+                group,
+                kv_caches,
+                self.engine_group_infos,
+                is_root=self.parallel_strategy.kv_worker_id == 0,
+            )
+            logger.info(
+                "Retrieves are broadcast over a dedicated communication group; "
+                "this worker %s the KV",
+                "copies and broadcasts" if self._tp_broadcast.is_root else "receives",
+            )
+
+    def _tp_broadcast_config_issue(self) -> str | None:
+        """Return why the parallel configuration rules out the TP broadcast.
+
+        Returns:
+            The reason, or ``None`` when the configuration leaves the decision
+            to the KV caches, which are known only at registration.
+        """
+        strategy = self.parallel_strategy
+        if strategy.n_servers != 1 or strategy.pp_size != 1:
+            return "it needs a single LMCache server and no pipeline stages"
+        if strategy.dcp_size != 1 or strategy.enable_dp_attention:
+            return "the KV cache is not replicated across the whole TP group"
+        if strategy.kv_tp_size <= 1:
+            return "the TP group has a single rank"
+        return None
+
+    def _tp_broadcast_issue(
+        self,
+        transfer_ctx: TransferContext,
+        kv_caches: list[torch.Tensor],
+        group: BroadcastGroup | None,
+    ) -> str | None:
+        """Return why retrieves cannot be broadcast over the broadcast's group.
+
+        Args:
+            transfer_ctx: The worker's transfer context.
+            kv_caches: The registered KV tensors, in protocol order.
+            group: The broadcast's communication group, made when the KV caches
+                were registered. ``None`` when it could not be created.
+
+        Returns:
+            The reason, or ``None`` when the KV caches are the same on every
+            TP rank, the LMCache server copies them into one rank, and the
+            group spans the TP ranks.
+        """
+        issue = self._tp_broadcast_config_issue()
+        if issue is not None:
+            return issue
+        tp_size = self.parallel_strategy.kv_tp_size
+        if not self.engine_group_infos:
+            return "the engine reported no KV cache groups"
+        for info in self.engine_group_infos:
+            if (
+                info.tp_replicas != tp_size
+                or info.dcp_shards != 1
+                or info.sw_size_tokens >= 0
+                or info.extra_object_group_tag != 0
+                or info.recurrent_state
+            ):
+                return (
+                    f"KV cache group {info.engine_group_id} is not full-attention "
+                    "KV replicated by every TP rank"
+                )
+        if not isinstance(transfer_ctx, LMCacheDrivenTransferContext):
+            return "the worker, not the LMCache server, copies the KV"
+        issue = tp_broadcast_layout_issue(kv_caches, self.engine_group_infos)
+        if issue is not None:
+            return issue
+        if group is None:
+            return "the broadcast's communication group could not be created"
+        if group.world_size != tp_size:
+            return "the communication group does not match the KV caches' TP size"
+        return None
+
     def _send_register_kv_caches_request(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -1772,6 +1927,7 @@ class LMCacheMPWorkerAdapter:
         """
         self.kv_caches = kv_caches
         transfer_ctx = self._create_transfer_context(kv_caches)
+        self._build_tp_broadcast(transfer_ctx)
         layout_hints = self._layout_hints
         try:
             # Register before publishing: a context becomes visible to the
@@ -2089,7 +2245,9 @@ class LMCacheMPWorkerAdapter:
 
         When the server is unhealthy the request is not submitted: blocks
         and request IDs are flagged for vLLM recovery, and ``get_finished``
-        still reports the dropped receive exactly once.
+        still reports the dropped receive exactly once. Over the TP retrieve
+        broadcast, every rank instead reports the retrieve once the TP root's
+        retrieve has ended.
 
         Args:
             request_id: The ID of the request
@@ -2106,8 +2264,21 @@ class LMCacheMPWorkerAdapter:
         """
         self._ensure_heartbeat_started()
 
+        broadcast = self._tp_broadcast
+        error_block_ids = self._load_error_block_ids(op)
+        if broadcast is not None:
+            broadcast.add(
+                request_id,
+                self._block_ids_per_group(op),
+                op.skip_first_n_tokens,
+                error_block_ids,
+            )
+
         if not self.is_healthy:
-            self.error_block_ids.update(self._load_error_block_ids(op))
+            if broadcast is not None:
+                broadcast.attach_future(request_id, None)
+                return
+            self.error_block_ids.update(error_block_ids)
             self._failed_request_ids.add(request_id)
             self._dropped_retrieves.add(request_id)
             return
@@ -2121,6 +2292,18 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting retrieve requests")
+
+        if broadcast is not None and not broadcast.is_root:
+            # The TP root copies the KV; this rank only releases the read
+            # locks its lookup reserved.
+            broadcast.attach_future(
+                request_id,
+                cast(
+                    LMCacheDrivenTransferContext, transfer_ctx
+                ).submit_lock_only_retrieve(key),
+            )
+            return
+
         future = transfer_ctx.submit_retrieve(
             request_id,
             key,
@@ -2130,9 +2313,11 @@ class LMCacheMPWorkerAdapter:
             self.blocks_in_chunk,
             skip_first_n_tokens=op.skip_first_n_tokens,
         )
-        self.retrieve_futures[request_id] = (future, self._load_error_block_ids(op))
+        self.retrieve_futures[request_id] = (future, error_block_ids)
         if event is not None:
             self.retrieve_events[request_id] = event
+        if broadcast is not None:
+            broadcast.attach_future(request_id, future)
 
     @_lmcache_nvtx_annotate
     def batched_submit_store_requests(
@@ -2251,6 +2436,37 @@ class LMCacheMPWorkerAdapter:
         self._returned_finished.update(ret_stores)
         return ret_stores
 
+    def _drain_tp_broadcast(self, finished_retrieves: set[str]) -> None:
+        """Drain the TP retrieve broadcast and report the retrieves it resolved.
+
+        vLLM asks for finished transfers once per engine step on every TP rank,
+        including the steps that run no forward pass and so never call
+        ``wait_for_save``. Draining here makes every rank take part in the same
+        broadcasts, and a retrieve is reported in the step that resolved it.
+        The connector opts such a worker out of vLLM's polling between steps
+        (``supports_transfer_polling``), which would call into here at a
+        different time on each rank.
+
+        Args:
+            finished_retrieves: The finished retrieve ids, extended in place.
+        """
+        broadcast = self._tp_broadcast
+        if broadcast is None:
+            return
+        broadcast.drain(self.is_healthy)
+        for item in broadcast.take_finished():
+            finished_retrieves.add(item.request_id)
+            if not item.ok:
+                self.error_block_ids.update(item.error_block_ids)
+                self._failed_request_ids.add(item.request_id)
+                logger.error(
+                    "Something went wrong when processing the "
+                    "retrieve request for request_id=%s on the broadcast group",
+                    item.request_id,
+                )
+            self.retrieve_futures.pop(item.request_id, None)
+            self.retrieve_events.pop(item.request_id, None)
+
     @_lmcache_nvtx_annotate
     def get_finished(
         self, finished_req_ids_from_engine: set[str]
@@ -2276,6 +2492,12 @@ class LMCacheMPWorkerAdapter:
             multiple times in `finished_req_ids_from_engine`. The adapter should
             take care of deduplicating the request IDs and only return the request
             IDs that have not been returned before.
+
+            When ``lmcache.mp.tp_broadcast_retrieve`` is enabled, retrieves held
+            by the TP broadcast are resolved here on every rank in the same
+            engine step, because vLLM asks for finished transfers once per step
+            whether or not the step runs a forward pass. On such a worker the
+            connector disables vLLM's polling between steps.
         """
         if self.dispatcher is not None:
             dispatch(
@@ -2284,14 +2506,21 @@ class LMCacheMPWorkerAdapter:
                 finished_req_ids=finished_req_ids_from_engine,
             )
 
+        broadcast = self._tp_broadcast
+
         # If unhealthy, drain all pending futures immediately
         if not self.is_healthy:
             finished_stores = set(self.store_futures.keys())
-            finished_retrieves = set()
+            finished_retrieves: set[str] = set()
+            self._drain_tp_broadcast(finished_retrieves)
             for request_id, (
                 _r_future,
                 r_block_ids,
             ) in self.retrieve_futures.items():
+                # Retrieves still held by the TP broadcast are reported once
+                # the TP root's retrieve has ended, on every rank alike.
+                if broadcast is not None and broadcast.holds(request_id):
+                    continue
                 finished_retrieves.add(request_id)
                 self.error_block_ids.update(r_block_ids)
                 self._failed_request_ids.add(request_id)
@@ -2322,6 +2551,7 @@ class LMCacheMPWorkerAdapter:
 
         finished_stores = set()
         finished_retrieves = set()
+        self._drain_tp_broadcast(finished_retrieves)
         for request_id, s_future in self.store_futures.items():
             done, s_result = _poll_transfer(request_id, s_future)
             if not done:
@@ -2337,6 +2567,8 @@ class LMCacheMPWorkerAdapter:
                 )
 
         for request_id, (r_future, r_block_ids) in self.retrieve_futures.items():
+            if broadcast is not None and broadcast.holds(request_id):
+                continue
             done, r_result = _poll_transfer(request_id, r_future)
             if not done:
                 continue
@@ -2402,6 +2634,13 @@ class LMCacheMPWorkerAdapter:
             - The second set contains the finished retrieve request ids,
                 including retrieves dropped at submit time while unhealthy
                 (reported exactly once; blocks already in error_block_ids).
+
+        Notes:
+            When ``lmcache.mp.tp_broadcast_retrieve`` is enabled, retrieves held
+            by the TP broadcast are resolved here on every rank in the same
+            engine step, because vLLM asks for finished transfers once per step
+            whether or not the step runs a forward pass. On such a worker the
+            connector disables vLLM's polling between steps.
         """
         if not self.lazy_offload:
             raise ValueError(
@@ -2411,14 +2650,21 @@ class LMCacheMPWorkerAdapter:
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "reclaim")
 
+        broadcast = self._tp_broadcast
+
         # If unhealthy, drain all pending futures immediately
         if not self.is_healthy:
             finished_stores = set(self.store_futures.keys())
-            finished_retrieves = set()
+            finished_retrieves: set[str] = set()
+            self._drain_tp_broadcast(finished_retrieves)
             for request_id, (
                 _r_future,
                 r_block_ids,
             ) in self.retrieve_futures.items():
+                # Retrieves still held by the TP broadcast are reported once
+                # the TP root's retrieve has ended, on every rank alike.
+                if broadcast is not None and broadcast.holds(request_id):
+                    continue
                 finished_retrieves.add(request_id)
                 self.error_block_ids.update(r_block_ids)
                 self._failed_request_ids.add(request_id)
@@ -2445,6 +2691,7 @@ class LMCacheMPWorkerAdapter:
 
         finished_stores = set()
         finished_retrieves = set()
+        self._drain_tp_broadcast(finished_retrieves)
         for request_id, s_future in self.store_futures.items():
             done, s_result = _poll_transfer(request_id, s_future)
             if not done:
@@ -2461,6 +2708,8 @@ class LMCacheMPWorkerAdapter:
                 self._failed_store_requests.add(request_id)
 
         for request_id, (r_future, r_block_ids) in self.retrieve_futures.items():
+            if broadcast is not None and broadcast.holds(request_id):
+                continue
             done, r_result = _poll_transfer(request_id, r_future)
             if not done:
                 continue

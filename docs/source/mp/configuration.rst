@@ -1330,6 +1330,24 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        ``engine_driven`` (force the worker-side gather/scatter copy
        path). Overrides the ``LMCACHE_MP_TRANSFER_MODE`` env var when
        set.
+   * - ``lmcache.mp.tp_broadcast_retrieve``
+     - ``false``
+     - Broadcast a retrieve of tensor-parallel replicated KV instead of
+       copying it into every rank. TP rank 0, the root, sends the RETRIEVE
+       that copies the KV into its blocks; every other rank only releases
+       the read locks of its lookup and receives the KV from the root over
+       a communication group dedicated to the broadcast. That group has the
+       ranks of the TP group and a communicator of its own, so it shares
+       no collective with the model. The worker enables it only when every
+       KV cache group is full-attention KV replicated by the whole TP
+       group, the transfer mode is ``lmcache_driven``, one LMCache server
+       serves the worker, and there is no pipeline stage, no KV sharding
+       and no DP attention; otherwise it logs one warning and every rank
+       retrieves as before. A worker that may broadcast opts out of vLLM's
+       between-step transfer polling and reports finished transfers once
+       per engine step. The engine and the LMCache server must run the
+       same LMCache version. See
+       ``docs/design/integration/vllm/mp_retrieve_tp_broadcast.md``.
    * - ``lmcache.mp.isolated_ipc``
      - ``false``
      - Assume the vLLM workers and the LMCache server run in containers

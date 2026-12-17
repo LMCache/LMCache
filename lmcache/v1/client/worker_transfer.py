@@ -30,6 +30,7 @@ from lmcache.v1.common.custom_types import (
     GroupLayout,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
+    RetrieveMode,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
@@ -830,6 +831,40 @@ class LMCacheDrivenTransferContext(TransferContext):
             block_ids,
             event_ipc_handle,
             skip_first_n_tokens,
+        ).to_device_future(
+            device=self._device,
+            event_backend=self._event_backend,
+        )
+
+    def submit_lock_only_retrieve(self, key: Any) -> MessagingFuture:
+        """Submit a retrieve that only releases this reader's lookup read locks.
+
+        The KV this reader would receive is replicated across its tensor
+        parallel group and another rank's retrieve copies it, so the server
+        skips the host read and the H2D copy.
+
+        Args:
+            key: LMCache key for the retrieve range.
+
+        Returns:
+            A future for the server response. The server submits no device
+            work, so the future completes when the response arrives.
+
+        Raises:
+            RuntimeError: If the context is not registered.
+        """
+        if self._device is None or self._event_backend is None:
+            raise RuntimeError(
+                "LMCache-driven transfer context is not registered. "
+                "Call register() before submit_lock_only_retrieve()."
+            )
+        return self._req_client.retrieve(
+            key,
+            self._instance_id,
+            [],
+            b"",
+            0,
+            RetrieveMode.LOCK_ONLY,
         ).to_device_future(
             device=self._device,
             event_backend=self._event_backend,
