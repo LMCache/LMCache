@@ -714,7 +714,8 @@ class StorageManager:
         l2_memory_tags: frozenset[MemoryTags] | None,
         force: bool = False,
     ) -> None:
-        """Delete the given keys from the selected L1 managers and L2 adapters.
+        """Idempotent call to delete the given keys from the selected L1
+        managers and L2 adapters.
 
         Meant for external controllers (the MP coordinator, the HTTP
         cache-control service). Both tiers must be stated on every call.
@@ -722,8 +723,7 @@ class StorageManager:
         The call is thread-safe and synchronous. The L1 delete happens in the
         call. The L2 delete is only submitted to each selected adapter: the
         storage manager does no I/O itself, does not wait for the adapters and
-        does not track their completion. Missing keys are a no-op, so the call
-        is idempotent.
+        does not track their completion. Missing keys are a no-op.
 
         Nothing is returned. What was deleted is reported only through the
         key-deleted notifications the L1 managers and L2 adapters already

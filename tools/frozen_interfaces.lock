@@ -318,7 +318,7 @@ module lmcache/v1/distributed/storage_manager.py
     def add_l2_adapter(self, config: L2AdapterConfigBase) -> int doc=54e4876d6864
     def clear(self, force: bool=False) -> None doc=46d95d9e3f33
     def close(self) -> None doc=e38f075141f5
-    def delete_keys(self, keys: list[ObjectKey], *, l1_memory_tags: frozenset[MemoryTags] | None, l2_memory_tags: frozenset[MemoryTags] | None, force: bool=False) -> None doc=a5b01a475b03
+    def delete_keys(self, keys: list[ObjectKey], *, l1_memory_tags: frozenset[MemoryTags] | None, l2_memory_tags: frozenset[MemoryTags] | None, force: bool=False) -> None doc=46c7f88dff16
     def delete_l2_adapter(self, adapter_id: int, timeout: float=30.0) -> None doc=491d177ea3d5
     @deprecated_interface('finish_read_prefetched with l1_owners') def finish_read_by_owner(self, completion: L1WriteCompletion) -> None doc=81a185189d6c
     @enable_tracing(redact=('l1_owners',)) def finish_read_prefetched(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=53c09e90c6ee
