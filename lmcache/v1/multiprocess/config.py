@@ -217,7 +217,7 @@ class MPServerConfig:
                 "worker registration grace must be >= the worker reap timeout "
                 f"({reap}s); got {grace}"
             )
-        if self.p2p_config.borrows and self.grpc_server_mode == "sync":
+        if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
             # A pending GDR retrieve would hold a sync gRPC worker thread.
             raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
 
@@ -286,9 +286,9 @@ class P2PConfig:
                 threshold is outside (0, 1], or gdr is combined with a
                 transfer engine other than nixl or with writes.
         """
-        if self.borrows and self.transfer_engine != "nixl":
+        if self.is_borrowing and self.transfer_engine != "nixl":
             raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
-        if self.borrows and self.enable_write:
+        if self.is_borrowing and self.enable_write:
             raise ValueError("--p2p-load-mode gdr excludes --enable-p2p-write")
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
@@ -299,7 +299,7 @@ class P2PConfig:
             )
 
     @property
-    def borrows(self) -> bool:
+    def is_borrowing(self) -> bool:
         """Whether peer objects stay on the peer (gdr)."""
         return self.load_mode == "gdr"
 

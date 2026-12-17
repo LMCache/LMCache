@@ -450,7 +450,7 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         if not keys:
             return
-        self._ctx.storage_manager.finish_read_prefetched(
+        self._ctx.storage_manager.finish_read(
             keys, l1_owners=dict.fromkeys(keys, self._p2p_l1().l1_manager_id)
         )
 
@@ -845,7 +845,7 @@ class P2PController(DiscoverableModule, EngineModule):
         return cast(
             "type[P2PL2AdapterConfig]",
             get_l2_adapter_config_class(
-                "p2p_gdr" if self._p2p_config.borrows else "p2p"
+                "p2p_gdr" if self._p2p_config.is_borrowing else "p2p"
             ),
         )
 

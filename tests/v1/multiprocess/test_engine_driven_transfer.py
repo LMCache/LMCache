@@ -1985,7 +1985,7 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     strategy = server_transfer.InlineTransferStrategy(storage)
 
     def encode(_tensors: list[torch.Tensor]) -> bytes:
-        storage.finish_read_prefetched.assert_not_called()
+        storage.finish_read.assert_not_called()
         if fails:
             raise ValueError("encode failed")
         return b"data"
@@ -1996,7 +1996,7 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
                 _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
             )
 
-    storage.finish_read_prefetched.assert_called_once_with([obj_key], l1_owners=None)
+    storage.finish_read.assert_called_once_with([obj_key], l1_owners=None)
 
 
 @pytest.mark.parametrize("failure", ["miss", "raise"])
@@ -2037,7 +2037,7 @@ def test_server_failed_retrieve_page_releases_later_pages(
                 module.prepare_retrieve(key, 2, 1, 1)
         else:
             assert not module.prepare_retrieve(key, 2, 1, 1).success
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     assert released == [["obj0"], ["obj2"]]
     assert [event.event_type for event in events] == [
         EventType.MP_RETRIEVE_SUBMITTED,
@@ -2065,7 +2065,7 @@ def test_server_page_without_inline_data_releases_later_pages(
     shm_answer = PrepareRetrieveResponse(success=True, data=b"", context={})
     with patch.object(strategy, "prepare_retrieve", return_value=shm_answer):
         module.prepare_retrieve(_default_key(tokens=24), 2, 0, 1)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     assert released == [["obj1", "obj2"]]
 
 
@@ -2100,7 +2100,7 @@ def test_server_commit_after_failed_retrieve_records_failure(
         for page in range(pages_read):
             assert module.prepare_retrieve(key, 2, page, 1 if page < 2 else 0).success
         assert not module.commit_retrieve(key, 2, True)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     if pages_read == 1:
         assert released == [["obj0"], ["obj1", "obj2"]]
     else:
@@ -2243,7 +2243,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             )
             storage.finish_write.assert_not_called()
             if use_shm:
-                storage.finish_read_prefetched.assert_not_called()
+                storage.finish_read.assert_not_called()
 
             if operation == "store":
                 data = b"" if use_shm else encode_tensors([tensor])
@@ -2257,7 +2257,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
                         ["obj"], l1_owners={"obj": memory_obj.get_l1_manager()}
                     )
                 else:
-                    storage.finish_read_prefetched.assert_called_once_with(["obj"])
+                    storage.finish_read.assert_called_once_with(["obj"])
         finally:
             management.close()
             module.close()
@@ -2495,7 +2495,7 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
     module.unregister_kv_cache(4)
 
     mock_storage.finish_write.assert_called_once()
-    mock_storage.finish_read_prefetched.assert_called_once()
+    mock_storage.finish_read.assert_called_once()
 
 
 def test_gather_paged_kv_with_chunk_indices_subset() -> None:

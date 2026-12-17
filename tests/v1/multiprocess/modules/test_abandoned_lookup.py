@@ -101,7 +101,7 @@ def test_ended_request_releases_the_locks_of_its_unconsumed_lookup(
 
     destroy_session(module, ctx)
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    ctx.storage_manager.finish_read.assert_called_once_with(
         list(OWNERS), read_locks=1, l1_owners=OWNERS
     )
     assert active_before == 1
@@ -119,7 +119,7 @@ def test_ended_request_releases_nothing_the_storage_manager_keeps() -> None:
     ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(
         ctx.storage_manager.submit_prefetch_task.return_value
     )
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
     assert module.report_status()["active_prefetch_jobs"] == 0
 
 
@@ -140,7 +140,7 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
     module.end_session(REQUEST_ID)
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def test_unregister_during_lookup_keeps_original_readers() -> None:
@@ -174,6 +174,6 @@ def test_unregister_during_lookup_keeps_original_readers() -> None:
     ctx.storage_manager.abandon_prefetch_task.return_value = owners
     module.end_session(REQUEST_ID)
     assert registry.get_chunk_size("m", 2) == 512
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    ctx.storage_manager.finish_read.assert_called_once_with(
         list(owners), read_locks=2, l1_owners=owners
     )

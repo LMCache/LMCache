@@ -350,7 +350,7 @@ def _wait_for_fs_l2_store(
     return _wait_for_condition(store_completed, timeout=timeout)
 
 
-def _finish_read_prefetched_until_clean(
+def _finish_read_until_clean(
     sm: StorageManager,
     keys: list[ObjectKey],
     timeout: float = 30.0,
@@ -361,7 +361,7 @@ def _finish_read_prefetched_until_clean(
     on temporary prefetched objects. Release repeatedly until L1 is clean.
     """
     for _ in range(4):
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         ok = _wait_for_condition(
             lambda: (
                 sm.report_status()["l1_manager"]["memory_used_bytes"] == 0
@@ -511,7 +511,7 @@ def test_turboquant_storage_manager_roundtrip(
                     f"corr={corr}, mae={mae}, mse={mse}"
                 )
 
-        _finish_read_prefetched_until_clean(sm, keys)
+        _finish_read_until_clean(sm, keys)
     finally:
         sm.close()
 
@@ -746,7 +746,7 @@ def test_turboquant_fs_storage_manager_roundtrip(
                     f"corr={corr}, mae={mae}, mse={mse}"
                 )
 
-        _finish_read_prefetched_until_clean(sm, keys)
+        _finish_read_until_clean(sm, keys)
 
     finally:
         if sm is not None:

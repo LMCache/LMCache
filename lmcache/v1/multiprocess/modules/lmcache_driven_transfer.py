@@ -464,7 +464,7 @@ class LMCacheDrivenTransferModule(
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
 
-        # Route finish_write / finish_read_prefetched through a C++ host
+        # Route finish_write / finish_read through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
         self._device_host_func_dispatcher = DeviceHostFuncDispatcher()
         self._device_host_func_dispatcher.register(
@@ -478,8 +478,8 @@ class LMCacheDrivenTransferModule(
             payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
-            "finish_read_prefetched",
-            self._ctx.storage_manager.finish_read_prefetched,
+            "finish_read",
+            self._ctx.storage_manager.finish_read,
             payload_type=list[ObjectKey],
         )
         self._device_host_func_dispatcher.register(

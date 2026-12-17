@@ -58,7 +58,7 @@ class _Key:
 
 def _l1_read(keys: list) -> Event:
     return Event(
-        event_type=EventType.SM_READ_PREFETCHED_FINISHED,
+        event_type=EventType.SM_READ_FINISHED,
         metadata={"succeeded_keys": keys, "failed_keys": []},
     )
 

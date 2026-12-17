@@ -333,7 +333,7 @@ methods:
   until the prefetch result is published (or a timeout expires).
   L1-only prefetches return immediately. Used by the
   ``WAIT_PREFETCH_STATUS`` RPC to avoid busy-polling on the load path.
-- ``read_prefetched_results()`` / ``finish_read_prefetched()`` -- Read
+- ``read_prefetched_results()`` / ``finish_read()`` -- Read
   prefetched data from L1 with automatic lock management.
 
 See :doc:`multi_l1` for the internal write-placement and ownership foundations.

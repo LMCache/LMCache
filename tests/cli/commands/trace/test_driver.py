@@ -165,7 +165,7 @@ class TestRecordReplayRoundtrip:
             sm.submit_prefetch_task(single_row_spec(keys, layout))
             with sm.read_prefetched_results(keys):
                 pass
-            sm.finish_read_prefetched(keys)
+            sm.finish_read(keys)
 
         def interrupt(qualname: str, latency_s: float, failed: bool) -> None:
             """Interrupt after entering the replayed read context."""

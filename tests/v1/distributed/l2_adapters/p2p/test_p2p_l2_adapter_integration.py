@@ -557,7 +557,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
                     assert tensor is not None
                     assert torch.all(tensor == value)
             del objects
-            main_sm.finish_read_prefetched(spilled)
+            main_sm.finish_read(spilled)
         finally:
             # As the P2P controller does: the peer adapter goes away before
             # the storage manager closes.

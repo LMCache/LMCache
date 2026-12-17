@@ -437,7 +437,7 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    if mp_config.p2p_config.borrows:
+    if mp_config.p2p_config.is_borrowing:
         # Borrowed peer chunks are indexed by a DRAM shadow L1.
         storage_manager_config = with_shadow_l1(
             storage_manager_config, MemorySegment.DRAM
