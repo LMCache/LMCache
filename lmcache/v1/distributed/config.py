@@ -5,16 +5,23 @@ Configuration for distributed storage manager
 """
 
 # Standard
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Literal, TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar, cast
 import argparse
+import importlib.metadata
+import inspect
 import json
 import math
 import mmap
 import os
 
+# Third Party
+from typing_extensions import Self
+
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.subclass_discovery import discover_subclasses
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -25,9 +32,58 @@ from lmcache.v1.distributed.l2_adapters.config import (
 )
 from lmcache.v1.platform import current_device_spec
 
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.internal_api import L1ManagerInterface
+
 logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+
+
+def _resolve_l1_plugin(name: str) -> "type[L1ManagerPluginConfig]":
+    """Find the configuration class for a non-built-in L1 type.
+
+    Args:
+        name: Case-sensitive type from the server configuration.
+
+    Returns:
+        The unique concrete plugin config class matching the requested name.
+
+    Raises:
+        ValueError: The name is unknown, ambiguous or registered incorrectly.
+    """
+    local = [
+        cls
+        for cls in discover_subclasses(
+            "lmcache.v1.distributed.l1_manager",
+            L1ManagerPluginConfig,  # type: ignore[type-abstract]
+        )
+        if cls.type_name == name
+    ]
+    external = importlib.metadata.entry_points(group="lmcache.l1_managers", name=name)
+    if len(local) + len(external) > 1:
+        raise ValueError(f"Multiple L1 manager plugins named {name!r}")
+    if local:
+        return local[0]
+    if not external:
+        raise ValueError(f"Unknown --l1-manager type {name!r}")
+    (entry,) = external
+    try:
+        plugin = entry.load()
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"Cannot load L1 manager {name!r} from {entry.value}") from exc
+    if (
+        not isinstance(plugin, type)
+        or not issubclass(plugin, L1ManagerPluginConfig)
+        or inspect.isabstract(plugin)
+        or plugin.type_name != name
+    ):
+        raise ValueError(
+            f"L1 manager {name!r} requires a concrete L1ManagerPluginConfig "
+            "with a matching type_name"
+        )
+    return plugin
 
 
 def _l1_number(
@@ -590,6 +646,43 @@ class EvictionConfig:
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
 
 
+class L1ManagerPluginConfig(L1ManagerConfig, ABC):
+    """Configuration and factory for a discoverable L1 implementation."""
+
+    type_name: ClassVar[str] = ""
+    """Unique, case-sensitive --l1-manager type and Python entry-point name."""
+
+    @classmethod
+    def from_dict(
+        cls,
+        values: dict[str, object],
+        defaults: EvictionConfig | None,
+        read_ttl: int = 300,
+        write_ttl: int = 600,
+    ) -> Self:
+        """Parse common L1 settings without allocating memory.
+
+        Args:
+            values: JSON fields including type, tag and size_gb. Subclasses
+                should consume any custom fields before delegating here.
+            defaults: Global eviction settings, or None for a local policy.
+            read_ttl: Default read lock lifetime in seconds.
+            write_ttl: Default write lock lifetime in seconds.
+
+        Returns:
+            A config for an eager pool with no shared memory.
+
+        Raises:
+            ValueError: A shared field is invalid or an unknown field remains.
+        """
+        return _parse_l1_common(cls, values, defaults, read_ttl, write_ttl, set())
+
+    @abstractmethod
+    def create_manager(self) -> "L1ManagerInterface":
+        """Return an open manager for this config. Release resources on failure."""
+        raise NotImplementedError
+
+
 @dataclass
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
@@ -1067,7 +1160,8 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
+            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW or a registered "
+            "L1 manager plugin), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
             "must follow an owned L1. Repeat for multiple L1s."
         ),
@@ -1332,6 +1426,10 @@ def parse_args_to_config(
 
     Returns:
         StorageManagerConfig: The configuration object.
+
+    Raises:
+        ValueError: Invalid settings or an unknown or ambiguous L1 manager.
+        TypeError: A plugin parser returned the wrong configuration type.
     """
     if args.l2_prefetch_max_in_flight is not None:
         logger.warning(
@@ -1363,7 +1461,8 @@ def parse_args_to_config(
             type[DRAML1ManagerConfig]
             | type[DevDaxL1ManagerConfig]
             | type[GDSL1ManagerConfig]
-            | type[ShadowL1ManagerConfig],
+            | type[ShadowL1ManagerConfig]
+            | type[L1ManagerPluginConfig],
         ] = {
             "DRAM": DRAML1ManagerConfig,
             "DEVDAX": DevDaxL1ManagerConfig,
@@ -1373,22 +1472,23 @@ def parse_args_to_config(
         l1_configs: list[L1ManagerConfig] = []
         for raw in raw_configs:
             values = json.loads(raw)
-            if (
-                not isinstance(values, dict)
-                or not isinstance(values.get("type"), str)
-                or values["type"] not in classes
-            ):
+            name = values.get("type") if isinstance(values, dict) else None
+            if not isinstance(name, str) or not name.strip():
                 raise ValueError(
-                    "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW"
+                    "--l1-manager requires type DRAM, DEVDAX, GDS, SHADOW "
+                    "or an L1 manager plugin name"
                 )
-            l1_configs.append(
-                classes[values["type"]].from_dict(
-                    values,
-                    defaults,
-                    args.l1_read_ttl_seconds,
-                    args.l1_write_ttl_seconds,
-                )
+            if name not in classes:
+                classes[name] = _resolve_l1_plugin(name)
+            config_cls = classes[name]
+            l1_config = config_cls.from_dict(
+                values, defaults, args.l1_read_ttl_seconds, args.l1_write_ttl_seconds
             )
+            if not isinstance(l1_config, config_cls):
+                raise TypeError(
+                    f"{config_cls.__name__}.from_dict must return its own config type"
+                )
+            l1_configs.append(l1_config)
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")

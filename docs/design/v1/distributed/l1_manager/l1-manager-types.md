@@ -1,6 +1,6 @@
 # L1 manager types
 
-`lmcache/v1/distributed/l1_manager/` holds one object-lifecycle state machine
+`lmcache/v1/distributed/l1_manager/` holds the built-in object-lifecycle state machine
 (`BaseL1Manager`, package-private) and one subclass per memory medium. Every
 subclass implements `L1ManagerInterface`
 ([../l1_manager_interface.md](../l1_manager_interface.md)); the write path
@@ -74,6 +74,28 @@ already-created managers on any failure. `StorageManager.__init__` is the
 only production caller; tests build single managers with
 `create_l1_manager(config)`. A `ShadowL1ManagerConfig` selects a shadow L1
 (see below).
+
+## Additional manager implementations
+
+`--l1-manager '{"type":"CUSTOM","tag":"hot","size_gb":1}'` selects a
+manager by name. The four built-in names are reserved. For other names,
+look for a concrete `L1ManagerPluginConfig` subclass in a direct module of
+`lmcache.v1.distributed.l1_manager` or an installed `lmcache.l1_managers`
+entry point with that name. Reject ambiguous names before loading external
+code. An unrelated broken entry point cannot affect startup.
+
+The configuration is the link between parsing and construction. Its
+`from_dict` validates the usual size, tag, TTLs and eviction settings without
+allocating a pool and must return an instance of the selected config class.
+The factory calls `config.create_manager()` only after
+storage validation. It must return an open `L1ManagerInterface`, with a
+unique ID from `next_l1_manager_id()`. This also works for programmatic
+configs without discovery. Earlier managers close on construction failure.
+
+A new implementation still uses an existing memory medium. Keep its
+`memory_config`, GDS settings, memory tags, registration capabilities and
+`backend_type` consistent with that medium. A new wire-level medium or
+transfer path needs separate support.
 
 ## Write placement
 

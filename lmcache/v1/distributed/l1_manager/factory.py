@@ -5,7 +5,11 @@
 from collections.abc import Sequence
 
 # First Party
-from lmcache.v1.distributed.config import L1ManagerConfig, ShadowL1ManagerConfig
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1ManagerPluginConfig,
+    ShadowL1ManagerConfig,
+)
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
@@ -17,7 +21,8 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
     """Create the L1 manager for the medium ``config`` describes.
 
     Args:
-        config: L1 settings. A :class:`ShadowL1ManagerConfig` selects a
+        config: L1 settings. A plugin config supplies its own factory.
+            A :class:`ShadowL1ManagerConfig` selects a
             shadow, ``gds_l1_config`` the GDS slab, ``memory_config.devdax_path``
             Device-DAX, otherwise the pinned-DRAM pool is used.
 
@@ -28,7 +33,13 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
         ValueError: If both the GDS slab and a Device-DAX path are configured,
             no L1 medium backs a shadow's segment, or the medium's memory
             configuration is invalid.
+        TypeError: A plugin returned an invalid manager.
     """
+    if isinstance(config, L1ManagerPluginConfig):
+        manager = config.create_manager()
+        if not isinstance(manager, L1ManagerInterface):
+            raise TypeError(f"{config.type_name} must return an L1ManagerInterface")
+        return manager
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)
     if config.gds_l1_config is not None:

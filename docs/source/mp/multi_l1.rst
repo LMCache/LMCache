@@ -10,7 +10,7 @@ Configuration
 -------------
 
 Repeat ``--l1-manager`` in write-placement order. Each JSON object requires
-``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The types are
+``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The built-in types are
 ``DRAM``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
 The ``_default`` tag is reserved for DRAM in this interface.
 
@@ -112,6 +112,59 @@ combine ``--l1-manager`` with legacy capacity or backend-selection flags.
 Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
+
+L1 manager plugins
+------------------
+
+An installed package can supply its own L1 implementation. For example,
+put this in ``custom_l1.py`` to add a field to the DRAM manager's status.
+
+.. code-block:: python
+
+   from lmcache.v1.distributed.config import L1ManagerPluginConfig
+   from lmcache.v1.distributed.l1_manager import DramL1Manager
+
+
+   class CustomManager(DramL1Manager):
+       def report_status(self) -> dict[str, object]:
+           return {**super().report_status(), "implementation": "custom"}
+
+
+   class CustomConfig(L1ManagerPluginConfig):
+       type_name = "CUSTOM"
+
+       def create_manager(self) -> CustomManager:
+           return CustomManager(self)
+
+In the same directory, create ``pyproject.toml`` with a matching entry point.
+
+.. code-block:: toml
+
+   [build-system]
+   requires = ["setuptools>=77"]
+   build-backend = "setuptools.build_meta"
+
+   [project]
+   name = "custom-l1"
+   version = "0.1.0"
+
+   [project.entry-points."lmcache.l1_managers"]
+   CUSTOM = "custom_l1:CustomConfig"
+
+Install the package in the MP server's environment. Only install trusted
+plugins. Selecting a type imports its Python code during configuration.
+
+.. code-block:: bash
+
+   python -m pip install .
+   lmcache server --eviction-policy LRU \
+       --l1-manager '{"type":"CUSTOM","tag":"hot","size_gb":1}'
+
+Check ``storage_manager.l1_managers.hot.implementation`` in ``GET /status``.
+The built-in names take precedence. Duplicate plugin names fail at startup.
+The default parser accepts common L1 fields and allocates eagerly when the
+manager opens. To support additional fields, override ``from_dict``, validate
+those fields and pass the remaining settings to ``super().from_dict``.
 
 Placement, affinity, and reads
 ------------------------------
