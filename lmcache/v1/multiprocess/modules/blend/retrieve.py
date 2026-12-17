@@ -775,6 +775,11 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
+        # Resolve the worker before taking the stash so cleanup can still
+        # release the lookup's locks if this engine has unregistered.
+        shards = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            key.model_name, key.world_size, entry.engine_id
+        )
         # L2 opt: take the lookup's obj_keys stash (once; later calls
         # re-resolve). ``get``, not ``get_or_create``: a retrieve after
         # session end must not recreate ownership state.
@@ -798,9 +803,7 @@ class RetrieveMixin:
             key,
             [r.hash for r in cb_match_result],
             read_groups.blend_gids,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
-            ),
+            shards,
         )
 
         # The connector may have dropped matches after the lookup read-locked
@@ -814,7 +817,9 @@ class RetrieveMixin:
             if orphan_keys:
                 # Nothing will read these keys: release every lock the lookup
                 # took.
-                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners)
+                assert session is not None and session.lookup_layout is not None
+                desc = session.lookup_layout.shard_replication_desc
+                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners, desc)
                 logger.debug(
                     "CB released %d prefetched-but-unretrieved keys (req=%s)",
                     len(orphan_keys),
