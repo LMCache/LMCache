@@ -453,7 +453,7 @@ with sm.read_prefetched_results(retain[0].gather(keys)) as objs:
     pass
 
 # 4. Release: drop read locks
-sm.finish_read_prefetched(retain[0].gather(keys))
+sm.finish_read(retain[0].gather(keys))
 ```
 
 ### PrefetchHandle

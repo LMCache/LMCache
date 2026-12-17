@@ -344,7 +344,7 @@ def test_prefetch_finds_a_tail_only_in_the_unfull_chunk_l1(manager: StorageManag
     assert _prefetch_hits(manager, tail) == 1
     with manager.read_prefetched_results(tail) as objs:
         assert objs is not None and len(objs) == 1
-    manager.finish_read_prefetched(tail)
+    manager.finish_read(tail)
     # Every lock was released, so the tail can be deleted.
     assert manager.delete_l1_keys(tail) == (1, 0)
 
@@ -356,7 +356,7 @@ def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
     _write(manager, full + tail)
 
     assert _prefetch_hits(manager, full + tail) == 3
-    manager.finish_read_prefetched(full + tail)
+    manager.finish_read(full + tail)
     assert manager.delete_l1_keys(full + tail) == (3, 0)
 
 
@@ -391,5 +391,5 @@ def test_delete_l1_keys_skips_a_locked_tail(manager: StorageManager):
     assert _prefetch_hits(manager, tail) == 1
 
     assert manager.delete_l1_keys(tail) == (0, 1)
-    manager.finish_read_prefetched(tail)
+    manager.finish_read(tail)
     assert manager.delete_l1_keys(tail) == (1, 0)

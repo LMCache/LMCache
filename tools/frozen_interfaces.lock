@@ -312,7 +312,7 @@ module lmcache/v1/distributed/storage_controllers/write_policy.py
 module lmcache/v1/distributed/storage_manager.py
   frozen class StorageManager doc=-
     def __init__(self, config: StorageManagerConfig) -> None doc=78a41f18feda
-    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, L1ManagerId] doc=694707038d2b
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> dict[ObjectKey, L1ManagerId] doc=97c8c399f8a3
     def abort_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=9f86566e2857
     def add_l1_devdax_device(self, device_path: str, size_in_bytes: int, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=853b0ef7fb11
     def add_l2_adapter(self, config: L2AdapterConfigBase) -> int doc=54e4876d6864
@@ -320,8 +320,8 @@ module lmcache/v1/distributed/storage_manager.py
     def close(self) -> None doc=e38f075141f5
     def delete_l1_keys(self, keys: list[ObjectKey], force: bool=False) -> tuple[int, int] doc=0ab5be55fe33
     def delete_l2_adapter(self, adapter_id: int, timeout: float=30.0) -> None doc=491d177ea3d5
-    @deprecated_interface('finish_read_prefetched with l1_owners') def finish_read_by_owner(self, completion: L1WriteCompletion) -> None doc=81a185189d6c
-    @enable_tracing(redact=('l1_owners',)) def finish_read_prefetched(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=53c09e90c6ee
+    @enable_tracing(redact=('l1_owners',)) def finish_read(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=03b35689e25b
+    @deprecated_interface('finish_read with l1_owners') def finish_read_by_owner(self, completion: L1WriteCompletion) -> None doc=81a185189d6c
     @enable_tracing(redact=('l1_owners',)) def finish_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=e012e3fdc9ed
     def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus] doc=4befd5b53023
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface doc=7994445124c3
@@ -334,7 +334,7 @@ module lmcache/v1/distributed/storage_manager.py
     def l1_managers(self) -> list[L1ManagerInterface] doc=242b08d87695
     def l2_adapters(self) -> list[tuple[L2AdapterDescriptor, L2AdapterInterface]] doc=a238b313af3b
     def memcheck(self) -> bool doc=f9507fac4a08
-    @deprecated_interface('finish_read_prefetched with l1_owners') def prepare_read_completion(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> L1WriteCompletion doc=e0dd31ab432f
+    @deprecated_interface('finish_read with l1_owners') def prepare_read_completion(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> L1WriteCompletion doc=e0dd31ab432f
     def publish_capacity(self) -> None doc=75565922be04
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None doc=b154f178ad94
     @property def quota_manager(self) -> QuotaManager doc=0f8d082c5221
