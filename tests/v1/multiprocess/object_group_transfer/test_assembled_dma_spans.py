@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Assembled DMA engine on host memory, without a GPU: span checks and the
+copy of each span."""
+
+# Standard
+from typing import cast
+from unittest.mock import MagicMock
+
+# Third Party
+import pytest
+import torch
+
+# First Party
+from lmcache.v1.common.api import MemoryLayoutDesc, RowSpan
+from lmcache.v1.common.assembled_chunk import AssembledChunk
+from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer import assembled_dma
+import lmcache.lmcache_native as lmcache_native
+
+H2D = lmcache_native.TransferDirection.H2D
+ROWS = (2, 3, 4)  # kv_size, num_layers, num_tokens
+NUM_ROWS = 2 * 3 * 4
+
+
+def _source(
+    row: int,
+    dtype: torch.dtype = torch.bfloat16,
+    rows: tuple[int, ...] = ROWS,
+    seed: int = 0,
+) -> MemoryObj:
+    """A host object of one kernel group of ``rows`` rows of ``row`` elements,
+    holding distinct bytes."""
+    shape = torch.Size((*rows, row))
+    data = (torch.arange(shape.numel() * dtype.itemsize) + seed) % 251
+    obj = MagicMock(spec=MemoryObj)
+    obj.get_shapes.return_value = [shape]
+    obj.get_dtypes.return_value = [dtype]
+    obj.raw_tensor = data.to(torch.uint8)
+    obj.parent.return_value = None
+    return obj
+
+
+def _chunk(*parts: tuple[MemoryObj, RowSpan], row: int = 8) -> AssembledChunk:
+    layout = MemoryLayoutDesc([torch.Size((*ROWS, row))], [torch.bfloat16])
+    return AssembledChunk(tuple((obj, (span,)) for obj, span in parts), layout)
+
+
+def _stage(chunk: AssembledChunk) -> torch.Tensor:
+    """Stage ``chunk`` into a zeroed host region; return the region."""
+    buffer = torch.zeros(chunk.get_size(), dtype=torch.uint8)
+    assembled_dma.AssembledDmaEngine().stage([chunk], [buffer], H2D)
+    return buffer
+
+
+def _rows(obj: MemoryObj, row_bytes: int) -> torch.Tensor:
+    tensor = obj.raw_tensor
+    assert tensor is not None
+    return tensor.view(NUM_ROWS, row_bytes)
+
+
+def test_two_halves_fill_each_destination_row() -> None:
+    """Two TP-2 sources of 4 elements (8 B rows) build one 16 B row."""
+    low, high = _source(4, seed=0), _source(4, seed=7)
+
+    out = _stage(_chunk((low, RowSpan(0, 0, 8)), (high, RowSpan(0, 8, 8))))
+
+    expected = torch.cat([_rows(low, 8), _rows(high, 8)], dim=1)
+    assert torch.equal(out.view(NUM_ROWS, 16), expected)
+
+
+def test_a_span_inside_a_wider_source_row() -> None:
+    """A span taken from the middle of each source row lands at its offset."""
+    src = _source(16)
+
+    out = _stage(_chunk((src, RowSpan(8, 0, 16))))
+
+    assert torch.equal(out.view(NUM_ROWS, 16), _rows(src, 32)[:, 8:24])
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        # Span reads past the end of a source row.
+        ((_source(4), RowSpan(4, 0, 8)), (_source(4), RowSpan(0, 8, 8))),
+        # Span writes past the end of a destination row.
+        ((_source(8), RowSpan(0, 8, 16)),),
+        # Negative offset.
+        ((_source(4), RowSpan(-2, 0, 8)), (_source(4), RowSpan(0, 8, 8))),
+        # A gap: bytes 8..16 of each destination row are never written.
+        ((_source(4), RowSpan(0, 0, 8)),),
+        # An overlap: bytes 4..8 written twice, 12..16 never.
+        ((_source(4), RowSpan(0, 0, 8)), (_source(4), RowSpan(0, 4, 8))),
+        # A span inside another: bytes 4..8 written twice, none left out.
+        ((_source(8), RowSpan(0, 0, 16)), (_source(4), RowSpan(0, 4, 4))),
+        # Source rows of another dtype.
+        ((_source(8, torch.float16), RowSpan(0, 0, 16)),),
+        # A source with another number of token rows.
+        ((_source(8, rows=(2, 3, 5)), RowSpan(0, 0, 16)),),
+    ],
+    ids=[
+        "src-overrun",
+        "dst-overrun",
+        "negative",
+        "gap",
+        "overlap",
+        "nested",
+        "dtype",
+        "rows",
+    ],
+)
+def test_a_bad_plan_is_refused_before_any_copy(
+    parts: tuple[tuple[MemoryObj, RowSpan], ...],
+) -> None:
+    """A plan that would read or write out of bounds or leave bytes of the
+    chunk unwritten raises before any byte is copied, even when an earlier
+    chunk of the batch is valid."""
+    good = _chunk((_source(8), RowSpan(0, 0, 16)))
+    bad = _chunk(*parts)
+    buffers = [torch.zeros(c.get_size(), dtype=torch.uint8) for c in (good, bad)]
+
+    with pytest.raises(ValueError):
+        assembled_dma.AssembledDmaEngine().stage([good, bad], buffers, H2D)
+
+    assert not any(b.any() for b in buffers)
+
+
+def test_a_source_without_host_bytes_is_refused_before_any_copy() -> None:
+    """A source whose host tensor is gone (an invalidated object) raises
+    before any byte of the batch is copied."""
+    gone = _source(8)
+    cast(MagicMock, gone).raw_tensor = None
+    good = _chunk((_source(8), RowSpan(0, 0, 16)))
+    bad = _chunk((gone, RowSpan(0, 0, 16)))
+    buffers = [torch.zeros(c.get_size(), dtype=torch.uint8) for c in (good, bad)]
+
+    with pytest.raises(ValueError):
+        assembled_dma.AssembledDmaEngine().stage([good, bad], buffers, H2D)
+
+    assert not any(b.any() for b in buffers)
+
+
+def test_each_kernel_group_lands_at_its_own_offset() -> None:
+    """With two kernel groups of different row widths, each group's spans
+    read from that group's bytes of the source and write that group's bytes
+    of the chunk."""
+    dtype = torch.bfloat16
+    src_shapes = [torch.Size((*ROWS, 4)), torch.Size((*ROWS, 2))]
+    dst_shapes = [torch.Size((*ROWS, 8)), torch.Size((*ROWS, 4))]
+
+    def two_group_source(seed: int) -> MemoryObj:
+        size = sum(s.numel() for s in src_shapes) * dtype.itemsize
+        obj = MagicMock(spec=MemoryObj)
+        obj.get_shapes.return_value = src_shapes
+        obj.get_dtypes.return_value = [dtype, dtype]
+        obj.raw_tensor = ((torch.arange(size) + seed) % 251).to(torch.uint8)
+        obj.parent.return_value = None
+        return obj
+
+    low, high = two_group_source(0), two_group_source(101)
+    chunk = AssembledChunk(
+        (
+            (low, (RowSpan(0, 0, 8), RowSpan(0, 0, 4))),
+            (high, (RowSpan(0, 8, 8), RowSpan(0, 4, 4))),
+        ),
+        MemoryLayoutDesc(dst_shapes, [dtype, dtype]),
+    )
+
+    out = _stage(chunk)
+
+    def group(raw: torch.Tensor, offset: int, row: int) -> torch.Tensor:
+        return raw[offset : offset + NUM_ROWS * row].view(NUM_ROWS, row)
+
+    src0 = NUM_ROWS * 8  # bytes of a source's group 0
+    dst0 = NUM_ROWS * 16  # bytes of the chunk's group 0
+    lo, hi = cast(torch.Tensor, low.raw_tensor), cast(torch.Tensor, high.raw_tensor)
+    assert torch.equal(
+        group(out, 0, 16), torch.cat([group(lo, 0, 8), group(hi, 0, 8)], dim=1)
+    )
+    assert torch.equal(
+        group(out, dst0, 8),
+        torch.cat([group(lo, src0, 4), group(hi, src0, 4)], dim=1),
+    )
