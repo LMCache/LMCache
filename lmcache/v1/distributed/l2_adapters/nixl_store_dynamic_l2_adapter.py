@@ -613,6 +613,15 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
 
                 mem_addr = objects[i].meta.address
                 mem_size = objects[i].meta.phy_size
+                if mem_size != storage_obj.size:
+                    logger.warning(
+                        "Dynamic NIXL load size mismatch for key %s: "
+                        "destination is %d bytes, stored payload is %d bytes",
+                        key,
+                        mem_size,
+                        storage_obj.size,
+                    )
+                    continue
                 mem_indices = self.nixl_agent.get_memory_indices(mem_addr, mem_size)
                 coros.append(self.nixl_agent.dynamic_load(mem_indices, key))
                 found_positions.append(i)
