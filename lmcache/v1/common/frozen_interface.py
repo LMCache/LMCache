@@ -4,8 +4,8 @@
 The rule: a frozen interface may not gain, lose or change a public member, a
 signature or its documented semantics without an approved design change.
 
-``frozen_interface`` changes no behaviour; ``deprecated_interface`` adds the
-``lmcache_deprecate`` warning to a function or method.
+``frozen_interface`` changes no behaviour; ``deprecated_interface`` makes a
+function or method warn on its first call.
 ``tools/check_frozen_interfaces.py`` reads them from the source and compares
 the public surface of every frozen class with the committed snapshot
 ``tools/frozen_interfaces.lock``; see ``docs/design/FROZEN_INTERFACES.md``.
@@ -13,12 +13,34 @@ the public surface of every frozen class with the committed snapshot
 
 # Standard
 from typing import Any, Callable, Protocol, TypeVar
+import functools
+import warnings
 
 # First Party
-from lmcache.v1.common.logging import lmcache_deprecate
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
 
 _ClassT = TypeVar("_ClassT", bound=type)
 _TargetT = TypeVar("_TargetT", bound=Callable[..., Any])
+
+
+def _warn_on_first_call(func: _TargetT, reason: str) -> _TargetT:
+    # One warning per callable, not per call site: a deprecated member on a hot
+    # path must not flood the log.
+    warned = False
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        nonlocal warned
+        if not warned:
+            message = f"{func.__qualname__} is deprecated: {reason}"
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+            logger.warning(message)
+            warned = True
+        return func(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
 
 
 def _mark(target: Any, name: str, value: object) -> None:
@@ -64,8 +86,7 @@ def deprecated_interface(
 
     A deprecated interface is kept exactly as it is. It follows the rule for a
     frozen interface, and no updates to it are accepted: callers should move to
-    the replacement. Inside a frozen class, use this decorator instead of
-    ``lmcache_deprecate``; the check rejects ``lmcache_deprecate`` there.
+    the replacement.
 
     Example::
 
@@ -79,15 +100,15 @@ def deprecated_interface(
             when there is no replacement.
 
     Returns:
-        A decorator. A function or method is wrapped with ``lmcache_deprecate``:
-        its first call emits a ``DeprecationWarning`` and a log warning, "<name>
-        is deprecated: use <replacement> instead", and name, docstring and
-        signature are kept. A class is returned unchanged, so subclassing and
-        ``isinstance`` are not affected, and constructing it does not warn.
-        Either target gets the attribute ``__deprecated_interface__``, which
-        holds ``replacement`` (an empty string for None). A ``Protocol`` class
-        gets no attribute, as with ``frozen_interface``. Put the decorator
-        below ``@property`` and ``@abstractmethod``.
+        A decorator. A function or method is wrapped: its first call emits a
+        ``DeprecationWarning`` and a log warning, "<name> is deprecated: use
+        <replacement> instead", and name, docstring and signature are kept. A
+        class is returned unchanged, so subclassing and ``isinstance`` are not
+        affected, and constructing it does not warn. Either target gets the
+        attribute ``__deprecated_interface__``, which holds ``replacement`` (an
+        empty string for None). A ``Protocol`` class gets no attribute, as with
+        ``frozen_interface``. Put the decorator below ``@property`` and
+        ``@abstractmethod``.
     """
     reason = (
         f"use {replacement} instead"
@@ -97,7 +118,7 @@ def deprecated_interface(
 
     def mark(target: _TargetT) -> _TargetT:
         if not isinstance(target, type):
-            target = lmcache_deprecate(reason)(target)
+            target = _warn_on_first_call(target, reason)
         _mark(target, "__deprecated_interface__", replacement or "")
         return target
 
