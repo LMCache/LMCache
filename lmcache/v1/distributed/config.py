@@ -1261,7 +1261,9 @@ def add_storage_manager_args(
         default="default",
         help="L2 store policy. Determines which adapters receive each key "
         "and whether keys are deleted from L1 after L2 store. "
-        "Default is 'default' (store all keys to all adapters, keep L1).",
+        "Default is 'default' (store all keys to all adapters, keep L1). "
+        "'controller' stores nothing at write time. The cache controller  "
+        "can control everything through cache actions (POST /cache/actions).",
     )
     policy_group.add_argument(
         "--l2-prefetch-policy",

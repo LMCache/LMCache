@@ -609,7 +609,7 @@ Cache Management
 ~~~~~~~~~~~~~~~~~~~~~~
 
 Clears KV cache data currently held in a tier (today ``l1``). Set
-``force=true`` to clear locked objects too.
+``force=true`` to clear locked and pinned objects too.
 
 .. warning::
 
@@ -764,9 +764,10 @@ usage is reserved for ad-hoc operator actions and debugging.
 Delete a caller-supplied list of keys from L1, L2, or both (``tier``).
 Idempotent: absent keys are skipped silently. L2 deletes skip keys locked by
 in-flight store/load tasks so an active transfer is never corrupted; L1 deletes
-skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
-off the event loop. When the tier includes L2 the primary (or selected) L2
-adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
+skip read/write-locked and pinned keys unless ``force`` is set. Blocking adapter
+I/O is run off the event loop. When the tier includes L2 the primary (or
+selected) L2 adapter must be configured, else ``503``; a pure ``l1`` delete
+needs no adapter.
 
 Deletion is best effort. It does not wait for or cancel store or write-back
 tasks already in flight for these keys, so such a task can make a key resident
@@ -835,8 +836,8 @@ values must be strings.
 
 ``deleted`` is the total keys removed across the requested tiers (L1 removals
 plus the L2 batch size); ``skipped`` is the L1 keys refused because they were
-locked (non-force only). On an L2 adapter failure the response is still ``200``
-with ``ok=false`` and an ``error`` field carrying the reason.
+locked or pinned (non-force only). On an L2 adapter failure the response is
+still ``200`` with ``ok=false`` and an ``error`` field carrying the reason.
 
 **HTTP status codes:**
 

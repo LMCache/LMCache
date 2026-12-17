@@ -262,3 +262,19 @@ class TestP2PStorePolicyDeletions:
         result = policy.select_l1_deletions(keys, adapter)
 
         assert result == (keys if deleted else [])
+
+
+# =============================================================================
+# ControllerStorePolicy Tests
+# =============================================================================
+
+
+class TestControllerStorePolicy:
+    """The ``controller`` policy leaves L2 stores to cache actions."""
+
+    def test_stores_and_deletes_nothing_at_write_time(self):
+        policy = create_store_policy("controller", [])
+        keys = [make_object_key(i) for i in range(3)]
+
+        assert policy.select_store_targets(keys, [make_descriptor(0)]) == {}
+        assert policy.select_l1_deletions(keys, make_descriptor(0)) == []

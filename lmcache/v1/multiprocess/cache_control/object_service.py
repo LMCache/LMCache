@@ -146,7 +146,7 @@ class ObjectService:
     ) -> dict[str, object]:
         """Delete a caller-supplied list of keys from L1, L2, or both (``tier``).
 
-        Key-addressed. L1 deletion respects read/write locks unless ``force``;
+        Key-addressed. L1 deletion respects locks and pins unless ``force``;
         L2 deletion is idempotent at the adapter level (absent / locked keys are
         skipped). The L2 adapter is only resolved when the tier includes L2, so a
         pure ``l1`` delete works on an L1-only server.
@@ -155,8 +155,8 @@ class ObjectService:
             ``{"deleted", "skipped", "ok"[, "error"]}``: ``deleted`` is the total
             keys removed across the requested tiers (L1 removals plus the L2 batch
             size); ``skipped`` is the L1 keys refused because they were locked
-            (non-force only); ``ok`` is ``False`` with ``error`` set when the L2
-            adapter raised (a structured failure, not a crash).
+            or pinned (non-force only); ``ok`` is ``False`` with ``error`` set when
+            the L2 adapter raised (a structured failure, not a crash).
 
         Raises:
             InvalidRequest: batch too large, or an ``ObjectKey`` invariant
