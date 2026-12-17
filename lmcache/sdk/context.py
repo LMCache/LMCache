@@ -284,15 +284,16 @@ class LMCacheSDKContext:
         if self._engine_id is None and None not in by_engine:
             if len(by_engine) > 1:
                 raise LMCacheSDKError(
-                    f"Multiple engines for {self._model_name!r}; specify engine_id"
+                    f"Multiple engines for {self._model_name!r}; specify engine_id. "
+                    f"Available engine_ids: {list(by_engine)}"
                 )
             self._engine_id = next(iter(by_engine), None)
         entry = by_engine.get(self._engine_id)
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}; start the inference engine "
-                "with query transfer enabled first."
+                f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
+                f"Available engine_ids: {list(by_engine)}"
             )
         try:
             self._world_size = int(entry.get("world_size", 1))

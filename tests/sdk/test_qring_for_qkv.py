@@ -452,8 +452,18 @@ def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
 
         entries.clear()
         entries.update(a=dict(meta, engine_id="a"), b=dict(meta, engine_id="b"))
-        with pytest.raises(sdk.context.LMCacheSDKError, match="specify engine_id"):
+        entries["other"] = dict(meta, model_name="other", engine_id="c")
+        with pytest.raises(
+            sdk.context.LMCacheSDKError, match="specify engine_id"
+        ) as exc:
             sdk.kvcache.connect("test", "http://test", "m")
+        assert "Available engine_ids: ['a', 'b']" in str(exc.value)
+
+        with pytest.raises(
+            sdk.context.LMCacheSDKError, match="engine_id='missing'"
+        ) as exc:
+            sdk.kvcache.connect("test", "http://test", "m", engine_id="missing")
+        assert "Available engine_ids: ['a', 'b']" in str(exc.value)
 
 
 @pytest.mark.parametrize(
