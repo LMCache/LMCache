@@ -14,8 +14,8 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -256,7 +256,7 @@ def server_process_runner(
         chunk_size=chunk_size,
     )
     storage_manager_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=int(cpu_buffer_size * 1024**3),
                 use_lazy=True,

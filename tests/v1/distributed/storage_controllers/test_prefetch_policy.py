@@ -26,7 +26,7 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     BufferOnlyPrefetchPolicy,
@@ -92,7 +92,7 @@ def _rows(state: MapState, index: int) -> list[list[int]]:
 
 def _l1_descs(*indices: int) -> dict[int, L1ManagerDescriptor]:
     """Build L1 manager descriptors for ``indices``."""
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
     )
     return {i: L1ManagerDescriptor(index=i, config=config) for i in indices}

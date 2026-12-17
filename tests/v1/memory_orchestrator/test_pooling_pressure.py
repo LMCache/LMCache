@@ -24,8 +24,8 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, Tier
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -55,7 +55,7 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
     pooled.write_bytes(bytes(4 * SLOT_BYTES))
     manager = StorageManager(
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DevDaxL1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=2 * SLOT_BYTES,
                     devdax_path=str(primary),

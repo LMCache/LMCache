@@ -39,13 +39,15 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
     ShadowL1ManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
-from lmcache.v1.distributed.l1_manager import DramL1Manager, ShadowL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
+from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
@@ -172,7 +174,7 @@ def make_l1_config(
     A non-lazy pool enforces ``size_in_bytes`` exactly; the default follows
     the platform's preferred allocation mode.
     """
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=size_in_bytes,
             use_lazy=should_use_lazy_alloc() if use_lazy is None else use_lazy,

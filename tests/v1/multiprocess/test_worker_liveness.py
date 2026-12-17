@@ -33,8 +33,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
@@ -806,7 +806,7 @@ def test_cpu_events_follow_real_l1_commit_and_delete(
     monkeypatch.setattr(
         "lmcache.v1.distributed.l1_manager.base.get_event_bus", lambda: bus
     )
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=4096,
             use_lazy=False,

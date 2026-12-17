@@ -38,8 +38,8 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -115,7 +115,6 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
     # First Party
     from lmcache.v1.distributed.config import (
         EvictionConfig,
-        L1ManagerConfig,
         L1MemoryManagerConfig,
         StorageManagerConfig,
     )
@@ -126,7 +125,7 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
     )
 
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=8 * 1024 * 1024,
                 use_lazy=False,
@@ -722,7 +721,7 @@ def test_single_compressed_group_worker_server_roundtrip(
     # macOS shm_open caps names at 31 bytes incl. leading '/'.
     shm_name = f"lmcache_l1_pool_{uuid4().hex[:12]}" if use_shm else ""
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=8 * 1024 * 1024,
                 use_lazy=False,

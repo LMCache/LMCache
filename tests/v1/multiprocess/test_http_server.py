@@ -16,8 +16,8 @@ import uvicorn.config
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -194,7 +194,7 @@ def _start_server_with_p2p(
     manager configuration the server would start with."""
     size = 1 << 20
     storage_manager_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=size, use_lazy=False, init_size_in_bytes=size
             ),
@@ -663,7 +663,7 @@ def test_http_logging_settings_reach_uvicorn(
         http_config,
         MPServerConfig(),
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=size, use_lazy=False, init_size_in_bytes=size
                 ),

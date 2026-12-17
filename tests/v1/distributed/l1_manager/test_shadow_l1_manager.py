@@ -21,15 +21,13 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
-    L1ManagerConfig,
+    DRAML1ManagerConfig,
     L1MemoryManagerConfig,
     ShadowL1ManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.l1_manager import (
-    DramL1Manager,
-    ShadowL1Manager,
-)
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
+from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.memory_management import BorrowedMemoryObj, TensorMemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -425,7 +423,7 @@ def test_shadow_publishes_no_l1_events(fake_pinned_memory: None) -> None:
     try:
         manager = _shadow()
         local = DramL1Manager(
-            L1ManagerConfig(
+            DRAML1ManagerConfig(
                 L1MemoryManagerConfig(size_in_bytes=PAGE, use_lazy=False, shm_name="")
             )
         )

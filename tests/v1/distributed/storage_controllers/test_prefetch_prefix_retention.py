@@ -21,11 +21,11 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction import L1EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -60,7 +60,7 @@ def cache_context(num_l1: int = 1) -> Iterator[Cache]:
     """Create small CPU pools, with deterministic eviction controlled by tests."""
     with ExitStack() as stack:
         configs = [
-            L1ManagerConfig(
+            DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=1024 * 1024,
                     use_lazy=False,

@@ -10,6 +10,7 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.config import (
+    GDSL1ManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
 )
@@ -46,6 +47,7 @@ def test_cli_passes_backend_name_to_config(
         )
     )
 
+    assert isinstance(config.l1_manager_config, GDSL1ManagerConfig)
     gds_config = config.l1_manager_config.gds_l1_config
     assert gds_config is not None
     assert gds_config.backend == backend

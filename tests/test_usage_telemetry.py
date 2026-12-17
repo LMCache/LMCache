@@ -38,9 +38,10 @@ from lmcache.usage_telemetry.mp_continuous import (
 )
 from lmcache.usage_telemetry.transport import usage_server_url
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
     GdsL1Config,
-    L1ManagerConfig,
+    GDSL1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -120,7 +121,7 @@ def usage_sink(usage_env, monkeypatch):
 
 def make_storage_manager_config() -> StorageManagerConfig:
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1 << 30,
                 use_lazy=False,
@@ -654,7 +655,7 @@ class TestMPUsage:
 
     def test_mp_server_message_gds_l1(self, usage_env, tmp_path):
         storage_config = StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=GDSL1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=1 << 30,
                     use_lazy=False,

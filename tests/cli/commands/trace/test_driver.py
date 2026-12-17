@@ -34,8 +34,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -69,7 +69,7 @@ def _make_sm_config() -> StorageManagerConfig:
         init_size_in_bytes=32 * 1024 * 1024,
         align_bytes=0x1000,
     )
-    l1 = L1ManagerConfig(
+    l1 = DRAML1ManagerConfig(
         memory_config=memory,
         write_ttl_seconds=600,
         read_ttl_seconds=300,

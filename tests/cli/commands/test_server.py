@@ -122,7 +122,7 @@ def test_server_loads_custom_l1_manager(
     (tmp_path / "custom_l1.py").write_text(
         "from dataclasses import dataclass\n"
         "from lmcache.v1.distributed.config import DRAML1ManagerConfig\n"
-        "from lmcache.v1.distributed.l1_manager import DramL1Manager\n"
+        "from lmcache.v1.distributed.l1_manager.dram import DramL1Manager\n"
         "class CustomManager(DramL1Manager):\n"
         "    def report_status(self):\n"
         "        status = super().report_status()\n"

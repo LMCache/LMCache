@@ -59,7 +59,7 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
-    L1ManagerConfig,
+    DRAML1ManagerConfig,
     L1MemoryManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
@@ -69,7 +69,7 @@ from tests.v1.distributed.utils import should_use_lazy_alloc
 
 try:
     # First Party
-    from lmcache.v1.distributed.l1_manager import DramL1Manager
+    from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 except ImportError:
     # Skip tests if DramL1Manager cannot be imported
     pytest.skip(
@@ -113,7 +113,7 @@ def small_memory_config():
 @pytest.fixture
 def basic_l1_config(basic_memory_config):
     """Create a basic L1ManagerConfig for testing."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=basic_memory_config,
         write_ttl_seconds=600,
         read_ttl_seconds=300,
@@ -123,7 +123,7 @@ def basic_l1_config(basic_memory_config):
 @pytest.fixture
 def small_l1_config(small_memory_config):
     """Create a small L1ManagerConfig to test memory exhaustion."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=small_memory_config,
         write_ttl_seconds=600,
         read_ttl_seconds=300,
@@ -133,7 +133,7 @@ def small_l1_config(small_memory_config):
 @pytest.fixture
 def short_write_ttl_l1_config(basic_memory_config):
     """L1ManagerConfig whose write reservations expire after one second."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=basic_memory_config,
         write_ttl_seconds=1,
         read_ttl_seconds=300,

@@ -28,13 +28,13 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager
+from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
@@ -230,7 +230,7 @@ def test_http_reconfigure_lifecycle(devices: _DeviceProvider) -> None:
     primary = devices.acquire(SLOT_BYTES)
     storage_manager = StorageManager(
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DevDaxL1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=SLOT_BYTES,
                     use_lazy=False,
@@ -297,7 +297,7 @@ def test_kv_cache_drain_gates_device_removal(devices: _DeviceProvider) -> None:
     after the last one is deleted."""
     primary = devices.acquire(SLOT_BYTES)
     l1 = DevDaxL1Manager(
-        L1ManagerConfig(
+        DevDaxL1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=SLOT_BYTES,
                 use_lazy=False,

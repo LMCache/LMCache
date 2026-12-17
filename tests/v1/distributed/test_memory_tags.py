@@ -14,8 +14,9 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     parse_args,
 )
@@ -137,7 +138,7 @@ def test_l1_manager_tags(
     if use_devdax:
         devdax = {"devdax_path": _devdax_file(tmp_path)}
     manager = create_l1_manager(
-        L1ManagerConfig(
+        (DevDaxL1ManagerConfig if use_devdax else DRAML1ManagerConfig)(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1 << 20, use_lazy=False, shm_name="", **devdax
             ),

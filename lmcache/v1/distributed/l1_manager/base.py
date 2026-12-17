@@ -150,8 +150,7 @@ class BaseL1Manager(L1ManagerInterface):
     """
     Object lifecycle state machine for L1 cache
 
-    Subclasses bind one memory medium (``DramL1Manager``, ``DevDaxL1Manager``,
-    ``GdsL1Manager``): they build the memory manager that allocates the
+    Subclasses build the memory manager that allocates the
     buffers and declare the medium's memory tags and gauge label. Everything
     about keys, locks, staging and notifications is shared here.
 

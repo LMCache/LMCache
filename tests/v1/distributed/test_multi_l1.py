@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -70,8 +71,8 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
         sizes: tuple[int, ...] = (4096, 4096),
         write_policy: str = "default",
     ) -> tuple[StorageManager, tuple[BaseL1Manager, ...]]:
-        configs = [
-            L1ManagerConfig(
+        configs: list[L1ManagerConfig] = [
+            DRAML1ManagerConfig(
                 L1MemoryManagerConfig(size_in_bytes=size, use_lazy=False, shm_name=""),
                 tag="_default" if index == 0 else f"l1-{index}",
             )

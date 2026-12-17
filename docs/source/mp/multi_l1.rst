@@ -110,9 +110,10 @@ manager may free space before a later write would otherwise fail.
 
 Legacy single-L1 flags, including ``--l1-size-gb``, remain supported. Do not
 combine ``--l1-manager`` with legacy capacity or backend-selection flags.
-Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
-``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
-methods implement the JSON schema.
+In Python, replace direct calls to the now abstract ``L1ManagerConfig``
+with ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
+``GDSL1ManagerConfig`` or ``ShadowL1ManagerConfig``. Import concrete
+managers from their implementation modules, as shown below.
 
 Custom L1 managers
 ------------------
@@ -135,7 +136,7 @@ For example, save this as ``custom_l1.py`` in an empty directory.
 .. code-block:: python
 
    from lmcache.v1.distributed.config import DRAML1ManagerConfig
-   from lmcache.v1.distributed.l1_manager import DramL1Manager
+   from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 
 
    class CustomManager(DramL1Manager):
@@ -163,6 +164,8 @@ override ``from_dict()`` and handle your fields before passing the rest to
 ``super().from_dict()``. The server calls ``create_manager()`` after storage
 validation. The returned manager must implement ``L1ManagerInterface`` and
 honor the capacity and memory registration rules of the selected config.
+Managers inheriting the interface get a default ``device_control()`` that
+returns ``None``. Override it to expose device range and arena operations.
 
 To add a built-in, define an ``L1ManagerConfig`` subclass in
 ``lmcache/v1/distributed/config.py``. Give it a unique class constant such

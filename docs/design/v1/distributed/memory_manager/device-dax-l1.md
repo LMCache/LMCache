@@ -166,11 +166,11 @@ exist and expose the requested capacity; namespace provisioning remains the
 operator's responsibility.
 
 ```python
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager
+from lmcache.v1.distributed.config import DevDaxL1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 
 l1 = DevDaxL1Manager(
-    L1ManagerConfig(
+    DevDaxL1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=32 << 30,
             use_lazy=False,

@@ -15,8 +15,9 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -98,7 +99,7 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
         devdax_path=_device(tmp_path, "l1", 2) if dax_l1 else "",
     )
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=(DevDaxL1ManagerConfig if dax_l1 else DRAML1ManagerConfig)(
             memory_config=memory, write_ttl_seconds=60, read_ttl_seconds=60
         ),
         eviction_config=EvictionConfig(eviction_policy="noop"),

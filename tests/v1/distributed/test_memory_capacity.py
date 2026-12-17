@@ -25,8 +25,11 @@ from lmcache.v1.distributed.api import (
     Tier,
 )
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
+    DRAML1ManagerConfig,
     EvictionConfig,
     GdsL1Config,
+    GDSL1ManagerConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
@@ -192,7 +195,7 @@ def _capacities(
 
 def _dram_config(capacity_bytes: int) -> L1ManagerConfig:
     """Build a lazy DRAM config whose configured capacity is ``capacity_bytes``."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(size_in_bytes=capacity_bytes, use_lazy=True)
     )
 
@@ -208,7 +211,7 @@ class TestConfiguredL1Capacity:
             "use_lazy": True,
         }
         defaults.update(memory)
-        return L1ManagerConfig(
+        return DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(**defaults)  # type: ignore[arg-type]
         )
 
@@ -222,17 +225,16 @@ class TestConfiguredL1Capacity:
         assert get_configured_capacity_bytes(self._config()) == 0
 
     def test_devdax_reports_its_device_size(self) -> None:
-        config = self._config(
-            size_in_bytes=100 * GIB,
-            devdax_path="/dev/dax0.0",
-            use_lazy=False,
-            shm_name="",
+        config = DevDaxL1ManagerConfig(
+            L1MemoryManagerConfig(
+                100 * GIB, use_lazy=False, shm_name="", devdax_path="/dev/dax0.0"
+            )
         )
         assert get_configured_capacity_bytes(config) == 100 * GIB
         assert l1_medium_name(config) == "devdax"
 
     def test_gds_tier_wins_over_the_dram_config(self) -> None:
-        config = L1ManagerConfig(
+        config = GDSL1ManagerConfig(
             memory_config=L1MemoryManagerConfig(size_in_bytes=40 * GIB, use_lazy=True),
             gds_l1_config=GdsL1Config(
                 size_in_bytes=8 * GIB, file_location="/tmp/gds-slab"
@@ -509,7 +511,7 @@ class TestCapacityChangePublishing:
         path.write_bytes(bytes(4096))
         manager = StorageManager(
             StorageManagerConfig(
-                l1_manager_config=L1ManagerConfig(
+                l1_manager_config=DRAML1ManagerConfig(
                     memory_config=L1MemoryManagerConfig(
                         size_in_bytes=4096, use_lazy=False, shm_name=""
                     )

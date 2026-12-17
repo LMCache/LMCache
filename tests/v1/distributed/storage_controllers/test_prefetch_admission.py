@@ -10,8 +10,8 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -32,7 +32,7 @@ from tests.v1.distributed.utils import single_row_spec
 
 def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
     """A burst must account for outstanding lookups without quadratic reads."""
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=1 << 20, use_lazy=False, shm_name=""
         )

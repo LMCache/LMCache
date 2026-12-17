@@ -30,10 +30,10 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
@@ -354,7 +354,7 @@ def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[DramL1Manager]:
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
     manager = DramL1Manager(
-        L1ManagerConfig(
+        DRAML1ManagerConfig(
             L1MemoryManagerConfig(
                 size_in_bytes=L1_SLOTS * ALIGN, use_lazy=False, shm_name=""
             )

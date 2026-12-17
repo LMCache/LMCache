@@ -671,7 +671,7 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
 def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
     """Unregistering A after selection must not lose its cached prefix."""
     memory = cfg.L1MemoryManagerConfig(16 << 20, use_lazy=False, shm_name="")
-    l1 = cfg.L1ManagerConfig(memory)
+    l1 = cfg.DRAML1ManagerConfig(memory)
     config = cfg.StorageManagerConfig(l1, cfg.EvictionConfig("LRU"))
     with (
         closing(engine_context.MPCacheServerContext(config, chunk_size=4)) as ctx,

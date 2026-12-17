@@ -24,8 +24,7 @@ class DramL1Manager(BaseL1Manager):
         """Create the DRAM pool described by ``config.memory_config``.
 
         Args:
-            config: L1 settings; ``gds_l1_config`` and ``devdax_path`` must be
-                unset (the factory picks another medium for those).
+            config: Settings for the DRAM pool.
         """
         super().__init__(config, L1MemoryManager(config.memory_config))
 

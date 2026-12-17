@@ -13,7 +13,8 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 | `devdax.py` | `DevDaxL1Manager` | Device-DAX arenas (`DevDaxL1MemoryManager`) | `DEVDAX` | `(CXL, LOCAL)` |
 | `gds.py` | `GdsL1Manager` | NVMe slab via GPUDirect Storage (`GDSL1MemoryManager`) | `GDS` | `(GDS, LOCAL)` |
 | `shadow.py` | `ShadowL1Manager` | none: borrowed views of a peer's bytes (`ShadowL1MemoryManager`) | the borrowed segment's | the borrowed segment, `SHADOW` |
-| `factory.py` | `create_l1_manager`, `create_l1_managers` | picks the subclass from `L1ManagerConfig` | | |
+| `../config.py` | `create_l1_manager` | delegates to the selected config | | |
+| `factory.py` | `create_l1_managers` | placement order, range checks and rollback | | |
 
 ## One medium per manager
 
@@ -73,10 +74,14 @@ importing concrete managers or constructing config instances.
 After validation, `create_l1_manager(config)` in `config.py` calls the
 selected config's `create_manager()` and checks the result against
 `L1ManagerInterface`. Each built-in config loads only its implementation.
-The package still exports the original manager classes on demand.
-For callers that construct the base `L1ManagerConfig` directly, a GDS slab
-selects GDS, a Device-DAX path selects Device-DAX, and neither selects DRAM.
-Setting both is invalid.
+Import a concrete manager directly from its implementation module if needed.
+
+`L1ManagerConfig` is abstract. Python callers must construct a concrete
+config. The legacy flags select the config that declares the matching
+argument. With no explicit selector, the config declaring `DEFAULT = True`
+provides the pool. It also provides the optional unfull-chunk pool.
+Each config describes its capacity, placement constraints and memory
+registration requirements before allocating anything.
 
 `create_l1_managers(configs)` preserves placement order, checks Device-DAX
 ranges against live mappings, and closes earlier managers in reverse order

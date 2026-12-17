@@ -25,8 +25,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -1302,7 +1302,7 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         fout.truncate(slot_bytes * 4)
 
     storage_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1 << 20,
                 use_lazy=False,
@@ -1401,7 +1401,7 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
     )
 
     storage_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1 << 20,
                 use_lazy=False,

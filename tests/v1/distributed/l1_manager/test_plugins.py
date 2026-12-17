@@ -12,11 +12,15 @@ import pytest
 # First Party
 from lmcache.v1.distributed import config as config_module
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
     DRAML1ManagerConfig,
+    GDSL1ManagerConfig,
     L1ManagerConfig,
     parse_args,
 )
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager import create_l1_manager
+from lmcache.v1.multiprocess.config import add_mp_server_args
 
 
 def _parse(**fields: object) -> L1ManagerConfig:
@@ -31,6 +35,82 @@ def _parse(**fields: object) -> L1ManagerConfig:
             json.dumps(fields),
         ]
     ).l1_manager_configs[1]
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], DRAML1ManagerConfig),
+        (["--l1-devdax-path", "/dev/dax0.0"], DevDaxL1ManagerConfig),
+        (["--gds-l1-path", "/tmp/slab"], GDSL1ManagerConfig),
+    ],
+)
+def test_legacy_flags_select_concrete_configs(
+    flags: list[str], expected: type[L1ManagerConfig]
+) -> None:
+    """Both the main pool and the extra DRAM pool know how to open themselves."""
+    parser = argparse.ArgumentParser()
+    add_mp_server_args(parser)
+    config_module.add_storage_manager_args(parser)
+    args = parser.parse_args(
+        [
+            "--l1-size-gb",
+            "1",
+            "--eviction-policy",
+            "LRU",
+            "--no-l1-use-lazy",
+            "--shm-name",
+            "",
+            "--unfull-chunk-l1-size-gb",
+            "0.1",
+            *flags,
+        ]
+    )
+    main, tail = config_module.parse_args_to_config(args).l1_manager_configs
+    assert isinstance(main, expected)
+    assert isinstance(tail, DRAML1ManagerConfig)
+
+
+def test_incomplete_config_cannot_default_to_another_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting the constructor must fail before any resource is opened."""
+
+    class IncompleteConfig(L1ManagerConfig):
+        pass
+
+    monkeypatch.setattr(
+        config_module, "IncompleteConfig", IncompleteConfig, raising=False
+    )
+    with pytest.raises(TypeError, match="create_manager"):
+        _parse(
+            module_path=config_module.__name__,
+            class_name="IncompleteConfig",
+            tag="custom",
+            size_gb=1,
+        )
+
+
+def test_external_config_owns_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin can expose its own capacity and create a manager without a type."""
+
+    class CustomConfig(L1ManagerConfig):
+        def configured_capacity_bytes(self) -> int:
+            return 123
+
+        def create_manager(self) -> L1ManagerInterface:
+            raise RuntimeError("custom constructor")
+
+    monkeypatch.setattr(config_module, "CustomConfig", CustomConfig, raising=False)
+    parsed = _parse(
+        module_path=config_module.__name__,
+        class_name="CustomConfig",
+        tag="custom",
+        size_gb=1,
+    )
+    assert config_module.get_configured_capacity_bytes(parsed) == 123
+    with pytest.raises(RuntimeError, match="custom constructor"):
+        create_l1_manager(parsed)
 
 
 def test_discover_local_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,7 +197,8 @@ def test_manager_class_is_not_a_config() -> None:
     """Catch the common mistake of naming a manager instead of its config."""
     with pytest.raises(TypeError, match="L1ManagerConfig"):
         _parse(
-            module_path="lmcache.v1.distributed.l1_manager", class_name="DramL1Manager"
+            module_path="lmcache.v1.distributed.l1_manager.dram",
+            class_name="DramL1Manager",
         )
 
 

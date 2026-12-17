@@ -21,7 +21,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.l1_manager import create_l1_manager
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
@@ -83,7 +83,7 @@ def make_adapter(bandwidth_gb: float = 10.0) -> MockL2Adapter:
 
 def make_l1_descriptor() -> L1ManagerDescriptor:
     """Create an L1ManagerDescriptor for the single test L1 manager."""
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
     )
     return L1ManagerDescriptor(index=0, config=config)
@@ -183,7 +183,7 @@ def _value_for(metric: str, attrs: dict | None = None) -> float:
 
 @pytest.fixture
 def l1_manager():
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=128 * 1024 * 1024,
             use_lazy=True,
@@ -420,7 +420,9 @@ class TestNumInflightL2Loads:
 def test_peer_l1_gauges_are_separate_and_removed_on_close() -> None:
     managers = [
         create_l1_manager(
-            L1ManagerConfig(L1MemoryManagerConfig(8192, False, shm_name=""), tag=tag)
+            DRAML1ManagerConfig(
+                L1MemoryManagerConfig(8192, False, shm_name=""), tag=tag
+            )
         )
         for tag in ("metric-a", "metric-b")
     ]
