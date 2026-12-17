@@ -4,7 +4,7 @@
 
 # Standard
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 import time
 
 # First Party
@@ -21,6 +21,10 @@ from lmcache.v1.distributed.storage_controllers.write_policy import (
     register_write_policy,
 )
 from lmcache.v1.platform import current_device_spec
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.storage_manager import StorageManager
 
 ROUND_ROBIN_WRITE_POLICY = "test-round-robin"
 
@@ -138,3 +142,37 @@ def ranked_spec(
         ],
         **spec_kwargs,
     )
+
+
+def delete_l1_keys(
+    sm: "StorageManager", keys: list[ObjectKey], force: bool = False
+) -> tuple[int, int]:
+    """Delete ``keys`` from every L1 of ``sm`` and report what happened.
+
+    ``StorageManager.delete_keys`` returns nothing, so the outcome is read
+    from L1 residency before and after the call.
+
+    Returns:
+        ``(deleted, kept)``: how many keys were resident and are gone, and
+        how many are still resident (locked, when ``force`` is False).
+    """
+
+    def resident() -> set[ObjectKey]:
+        return {
+            key
+            for key in keys
+            if any(
+                manager.get_object_state(key) is not None  # type: ignore[attr-defined]
+                for manager in sm.l1_managers()
+            )
+        }
+
+    before = resident()
+    sm.delete_keys(
+        keys,
+        l1_memory_tags=frozenset(m.get_memory_tags() for m in sm.l1_managers()),
+        l2_memory_tags=None,
+        force=force,
+    )
+    after = resident()
+    return len(before - after), len(after)

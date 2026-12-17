@@ -306,17 +306,16 @@ class InlineTransferStrategy(TransferStrategy):
                     written_keys,
                     l1_owners=l1_owners_of({k: reserved_dict[k] for k in written_keys}),
                 )
-            # Release reservations that were never written so their write
-            # locks don't wedge later operations on the same keys, then drop
-            # the unwritten objects so they can never surface as cache hits.
+            # Abort reservations that were never written so their write
+            # locks don't wedge later operations on the same keys and the
+            # unwritten objects can never surface as cache hits.
             written = set(written_keys)
             leftover = [k for k in reserved_dict if k not in written]
             if leftover:
-                self._storage_manager.finish_write(
+                self._storage_manager.abort_write(
                     leftover,
-                    l1_owners=l1_owners_of({k: reserved_dict[k] for k in leftover}),
+                    l1_owners_of({k: reserved_dict[k] for k in leftover}),
                 )
-                self._storage_manager.delete_l1_keys(leftover)
 
         success = len(written_keys) == len(reserved_dict)
         if not success:
