@@ -24,7 +24,6 @@ class QRingInfo(msgspec.Struct):
             report; every other block is free for an SDK transfer.
         num_alloc: The ring's allocation count at the worker's last report;
             a change means vLLM took free blocks.
-        engine_id: Registration group shared with the worker's KV cache, if set.
     """
 
     instance_id: int
@@ -32,4 +31,3 @@ class QRingInfo(msgspec.Struct):
     q_caches: list[DeviceIPCWrapper]
     used_blocks: list[int]
     num_alloc: int
-    engine_id: str | None = None

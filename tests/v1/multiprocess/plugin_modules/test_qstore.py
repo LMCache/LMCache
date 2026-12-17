@@ -491,7 +491,13 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
 
     module._q_rings[7].engine_id = "replica"
     rings = module.get_q_ring(*REGISTER_ARGS)
-    assert [(r.instance_id, r.engine_id) for r in rings] == [(3, None), (7, "replica")]
+    # A pre-engine-ID SDK still gets legacy workers first.
+    assert [r.instance_id for r in rings] == [3, 7]
+    assert [r.instance_id for r in module.get_q_ring(*REGISTER_ARGS, "replica")] == [7]
+    assert module.get_q_ring(*REGISTER_ARGS, "missing") == []
+    del module._q_rings[3]
+    assert module.get_q_ring(*REGISTER_ARGS, legacy_only=True) == []
+    assert module.get_q_ring(*REGISTER_ARGS)[0].instance_id == 7
 
 
 def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> None:

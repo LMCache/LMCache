@@ -880,12 +880,21 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             state.num_alloc = num_alloc
 
     @request_handler()
-    def get_q_ring(self, model_name: str, world_size: int) -> list[QRingInfo]:
+    def get_q_ring(
+        self,
+        model_name: str,
+        world_size: int,
+        engine_id: str | None = None,
+        legacy_only: bool = False,
+    ) -> list[QRingInfo]:
         """Return the Q rings registered for a model, one per worker.
 
         Args:
             model_name: The query model name (``<model>##query``).
             world_size: The world size of the registration.
+            engine_id: Only return workers registered under this ID.
+            legacy_only: Pin an SDK that selected the group without an ID.
+                Older SDKs omit both fields and can discover all workers.
 
         Returns:
             Legacy rings first, then scoped rings, each sorted by rank.
@@ -895,6 +904,10 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             for instance_id, state in self._q_rings.items():
                 if state.model_name != model_name or state.world_size != world_size:
                     continue
+                if engine_id is not None and state.engine_id != engine_id:
+                    continue
+                if legacy_only and state.engine_id is not None:
+                    continue
                 state.reconcile_completed_stores()
                 rings.append(
                     QRingInfo(
@@ -903,12 +916,16 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         q_caches=list(state.q_caches),
                         used_blocks=sorted(state.used_blocks),
                         num_alloc=state.num_alloc,
-                        engine_id=state.engine_id,
                     )
                 )
-        return sorted(
-            rings, key=lambda r: (r.engine_id is not None, r.worker_id, r.instance_id)
-        )
+            return sorted(
+                rings,
+                key=lambda r: (
+                    self._q_rings[r.instance_id].engine_id is not None,
+                    r.worker_id,
+                    r.instance_id,
+                ),
+            )
 
     # SDK transfers: the engine's L1 objects through the Q ring, as bytes.
 

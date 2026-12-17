@@ -206,7 +206,7 @@ class RingMapping:
             ipc_collect()
 
     def get_ring(self) -> QRingInfo:
-        """Return the engine's ring as the server last saw it.
+        """Return a worker's ring from the selected engine group.
 
         With several engines of the model registered, keeps the open ring
         while it stays registered, and otherwise takes the first.
@@ -214,10 +214,10 @@ class RingMapping:
         Raises:
             RingStateError: If no ring is registered for the model.
         """
-        rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
-            timeout=self._timeout
-        )
-        rings = [ring for ring in rings if ring.engine_id == self._engine_id]
+        legacy_only = self._engine_id is None
+        rings = self._req_client.get_q_ring(
+            self._model_name, self._world_size, self._engine_id, legacy_only
+        ).result(timeout=self._timeout)
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "

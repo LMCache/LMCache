@@ -102,7 +102,7 @@ class FakeServer:
         self.alloc_on_call = False
         self.fail = False
 
-    def info(self, engine_id: str | None = None) -> QRingInfo:
+    def info(self) -> QRingInfo:
         return QRingInfo(
             instance_id=self.instance_id,
             worker_id=0,
@@ -112,10 +112,11 @@ class FakeServer:
             ],
             used_blocks=list(self.used),
             num_alloc=self.num_alloc,
-            engine_id=engine_id,
         )
 
-    def get_q_ring(self, model_name: str, world_size: int):
+    def get_q_ring(
+        self, model_name: str, world_size: int, engine_id=None, legacy_only=False
+    ):
         return _done([self.info()])
 
     def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
@@ -418,13 +419,19 @@ def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
     layout = _connect()._object_layouts[0]
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
-    rings = [FakeServer().info("r"), FakeServer().info()]
-    entries = {str(r.instance_id): dict(meta, engine_id=r.engine_id) for r in rings}
+    rings = {None: FakeServer().info(), "r": FakeServer().info()}
+    entries = {str(r.instance_id): dict(meta, engine_id=e) for e, r in rings.items()}
+
+    def get_q_ring(model_name, world_size, engine_id, legacy_only):
+        assert (model_name, world_size) == ("m##query", 1)
+        assert legacy_only == (engine_id is None)
+        return _done([rings[engine_id]] if engine_id in rings else [])
+
     with (
         patch.object(sdk.context.RequestClientFactory, "create") as create,
         patch.object(sdk.context.requests, "get") as get,
     ):
-        create.return_value.get_q_ring.return_value = _done(rings)
+        create.return_value.get_q_ring.side_effect = get_q_ring
         get.return_value.json.return_value = dict(
             mp={"chunk_size": CHUNK},
             cache_context_meta=entries,
@@ -432,12 +439,11 @@ def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
         )
         ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id=engine_id)
         mapping = ctx.transfer_ctx._ring
-        assert mapping.ring.info.engine_id == engine_id
-        rings.remove(mapping.ring.info)
+        assert mapping.ring.info is rings[engine_id]
+        del rings[engine_id]
         with pytest.raises(RingStateError, match="no Q ring"):
             mapping.get_ring()
-        replacement = FakeServer().info(engine_id)
-        rings.append(replacement)
+        replacement = rings[engine_id] = FakeServer().info()
         entries[str(replacement.instance_id)] = dict(meta, engine_id=engine_id)
         mapping.connect()
         assert mapping.ring.info.instance_id == replacement.instance_id

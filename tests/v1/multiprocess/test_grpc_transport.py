@@ -343,6 +343,16 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
     )
     assert store_codec.response_type == tuple[bytes, bool]
 
+    ring = registry.by_full_name["lmcache.mp.QStoreService.GetQRing"]
+    legacy = ("model##query", 1)
+    assert ring.request_decoder(ring.request_encoder(legacy, {})) == (
+        *legacy,
+        None,
+        False,
+    )
+    scoped = (*legacy, "replica", False)
+    assert ring.request_decoder(ring.request_encoder(scoped, {})) == scoped
+
     clear_codec = registry.by_full_name["lmcache.mp.ManagementService.Clear"]
     assert clear_codec.operation == "clear"
     assert clear_codec.payload_types == (bool,)
