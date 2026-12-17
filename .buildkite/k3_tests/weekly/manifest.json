@@ -51,6 +51,7 @@
         " / p2p_write / ",
         " / lazy_offload / ",
         " / eviction_aware_lazy_offload / ",
+        " / cpu_server_auto / ",
         " / sleep_mode / ",
         " / http_api / ",
         " / gds_smoke / ",
