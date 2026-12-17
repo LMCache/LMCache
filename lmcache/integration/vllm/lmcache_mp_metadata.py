@@ -135,6 +135,11 @@ class LMCacheMPRequestTracker:
     # Sticky: after a shrink, the request looks up the full prefix from token 0.
     need_full_lookup: bool = False
 
+    # Set once the server answered where the attention data ends (see
+    # ``LMCacheMPConnector._shared_prefix_boundary_ready``), so a request
+    # that vLLM polls again does not ask again.
+    attention_match_checked: bool = False
+
     # Lock ranges left by abandoned lookups, released with the next FREE.
     pending_free_ranges: list[tuple[int, int]] = field(default_factory=list)
 
