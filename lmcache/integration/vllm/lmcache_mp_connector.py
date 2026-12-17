@@ -1672,6 +1672,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 tracker.lookup_started_at = time.monotonic()
             return None, True
 
+        if self._boundary_state_groups:
+            # LMCache holds attention data past the reusable prefix but no
+            # recurrent state there. Have vLLM save one, so later prompts can
+            # reuse it. vLLM resets the field on every poll, so set it on each.
+            boundary = self.scheduler_adapter.get_full_hit_tokens(request.request_id)
+            engine_boundary = getattr(request, "shared_prefix_boundary", 0)
+            if boundary > max(ret, num_computed_tokens, engine_boundary):
+                request.shared_prefix_boundary = boundary
+
         if ret == 0:
             return 0, False
 
