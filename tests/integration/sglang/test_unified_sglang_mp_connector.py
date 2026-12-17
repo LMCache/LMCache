@@ -37,7 +37,7 @@ from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     LMCacheDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.custom_types import EngineType, PrefetchStatus
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
@@ -56,6 +56,7 @@ def _store_connector(
     revision: str | None = None,
     client: Mock | None = None,
     hybrid: bool = False,
+    recurrent: bool = False,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
     heartbeat_interval: float | None = None,
@@ -75,6 +76,17 @@ def _store_connector(
                 sliding_window_size=8,
                 tokens_per_block=4,
                 slots_per_block=4,
+            )
+        )
+    if recurrent:
+        adapter.resolve_registered_groups.return_value.append(
+            SGLangKVComponentGroup(
+                "mamba",
+                (torch.empty(32, 1, 3),),
+                sliding_window_size=8,
+                tokens_per_block=8,
+                slots_per_block=1,
+                recurrent_state=True,
             )
         )
     adapter.is_mla_enabled.return_value = False
@@ -177,7 +189,9 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
     try:
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
-        client.query_prefetch_status.return_value = _ResultFuture(True, 16)
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(16)
+        )
         with _store_connector(rank, parallel_axis, client=client, hybrid=True) as (
             connector,
             transfer,
@@ -221,6 +235,35 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
         dist.destroy_process_group()
 
 
+def _run_mixed_pipeline_lookup(rank: int, rendezvous: str, recurrent_rank: int) -> None:
+    """Poll a lookup on two stages when only one stage holds recurrent state."""
+    dist.set_debug_level(dist.DebugLevel.DETAIL)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(8, 16)
+        )
+        with _store_connector(
+            rank, "pp", client=client, recurrent=rank == recurrent_rank
+        ) as (connector, _, _):
+            lookup = connector.submit_lookup(
+                "mixed-pipeline", list(range(16)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) is None
+            assert connector.poll_lookup(lookup) == 8
+            assert lookup.full_hit_tokens == 16
+    finally:
+        dist.destroy_process_group()
+
+
 def test_independent_sglang_connectors_register_distinct_engines() -> None:
     """Two replicas with the same model and world size get separate layouts."""
     with (
@@ -242,7 +285,7 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
     client = Mock()
     client.lookup.return_value.query.return_value = True
     client.query_prefetch_status.return_value.query.return_value = True
-    client.query_prefetch_status.return_value.result.return_value = 24
+    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(24)
     tokens = list(range(18))
     extended = list(range(26))
     packed = pack_token_ids(tokens)
@@ -615,7 +658,9 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
     connector._engine_id = "sglang-17"
+    connector._report_full_prefetch_hits = False
     connector._model_revision = None
+    connector._kv_groups = ()
     connector._active_sessions = set()
     connector._control_futures = []
     connector.tp_size = 1
@@ -1185,8 +1230,8 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._req_client = Mock()
         self.connector._sync_leader_int = lambda value: value
         self.connector._store_submitted_tokens = {}
-        pending_query = _ResultFuture(False, None)
-        completed_query = _ResultFuture(True, 12)
+        pending_query = _ResultFuture(False, PrefetchStatus())
+        completed_query = _ResultFuture(True, PrefetchStatus(12))
         self.connector._req_client.query_prefetch_status.side_effect = [
             pending_query,
             completed_query,
@@ -1218,6 +1263,54 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
         self.assertTrue(operation.locks_held)
         self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 12)
+
+    def test_mamba_poll_keeps_full_hint_separate_from_restorable_hit(self):
+        self.connector.chunk_size = 4
+        self.connector._lookup_leader = True
+        self.connector._report_full_prefetch_hits = True
+        self.connector._req_client = Mock()
+        self.connector._store_submitted_tokens = {}
+        query = self.connector._req_client.query_prefetch_status
+        query.return_value = _ResultFuture(True, PrefetchStatus(8, 16))
+        operation = LMCacheLookupOperation(
+            request_id="lookup-request",
+            token_ids=list(range(16)),
+            local_hit_tokens=0,
+            cache_salt="",
+            submission_future=_ResultFuture(True, None),
+        )
+
+        self.assertIsNone(self.connector.poll_lookup(operation))
+        self.assertEqual(self.connector.poll_lookup(operation), 8)
+        self.assertEqual(operation.full_hit_tokens, 16)
+        self.assertTrue(operation.locks_held)
+        self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 8)
+        query.assert_called_with(operation.request_id)
+
+    def test_mamba_poll_without_full_field_uses_restorable_hit(self):
+        self.connector.chunk_size = 4
+        self.connector._lookup_leader = True
+        self.connector._report_full_prefetch_hits = True
+        self.connector._req_client = Mock()
+        self.connector._store_submitted_tokens = {}
+        query = self.connector._req_client.query_prefetch_status
+        query.side_effect = [
+            _ResultFuture(True, PrefetchStatus()),
+            _ResultFuture(True, PrefetchStatus(8)),
+        ]
+        operation = LMCacheLookupOperation(
+            request_id="legacy",
+            token_ids=list(range(16)),
+            local_hit_tokens=0,
+            cache_salt="",
+            submission_future=_ResultFuture(True, None),
+        )
+        for _ in range(3):
+            self.assertIsNone(self.connector.poll_lookup(operation))
+        self.assertEqual(self.connector.poll_lookup(operation), 8)
+        self.assertEqual(operation.full_hit_tokens, 8)
+        self.assertEqual(query.call_count, 2)
+        query.assert_called_with(operation.request_id)
 
     def test_slots_to_blocks_rejects_partial_page(self):
         with self.assertRaisesRegex(ValueError, "complete SGLang pages"):
@@ -1974,6 +2067,22 @@ class TestSGLangLocallyCoveredLookup:
             join=True,
         )
 
+    @pytest.mark.skipif(
+        not dist.is_available() or not dist.is_gloo_available(),
+        reason="requires CPU Gloo process groups",
+    )
+    @pytest.mark.parametrize("recurrent_rank", [0, 1])
+    def test_mixed_pipeline_lookup_shares_full_hit_on_every_rank(
+        self, tmp_path: Path, recurrent_rank: int
+    ) -> None:
+        """All pipeline stages observe the same lookup and advisory FULL hit."""
+        mp.spawn(
+            _run_mixed_pipeline_lookup,
+            args=((tmp_path / "lookup").as_uri(), recurrent_rank),
+            nprocs=2,
+            join=True,
+        )
+
     @pytest.mark.parametrize(
         "token_ids",
         [list(range(20)), pack_token_ids(list(range(20)))],
@@ -2111,7 +2220,9 @@ class TestSGLangModelRevision(unittest.TestCase):
         tokens = list(range(16))
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
-        client.query_prefetch_status.return_value = _ResultFuture(True, len(tokens))
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(len(tokens))
+        )
         client.free_lookup_locks.return_value = _ResultFuture(True, None)
 
         with _store_connector(revision=revision, client=client) as (connector, _, _):

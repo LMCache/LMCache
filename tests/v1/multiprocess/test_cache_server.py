@@ -170,8 +170,8 @@ def lookup_all(
             result = client.query_prefetch_status(lookup_key.request_id).result(
                 timeout=timeout
             )
-            if result is not None:
-                total += result // CHUNK_SIZE
+            if result.restorable_hit_tokens is not None:
+                total += result.restorable_hit_tokens // CHUNK_SIZE
                 break
     return total
 
