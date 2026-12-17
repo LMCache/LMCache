@@ -842,6 +842,12 @@ UNFULL_CHUNK_L1_EVICTION_RATIO = 0.05
 """Fraction of the unfull-chunk L1's keys one eviction pass deletes."""
 
 
+ControllerImplementation = Literal["python", "rust-state", "rust"]
+"""``rust-state`` keeps the store budget and the prefetch queue in the Rust
+core; ``rust`` also schedules the controller loops there. The loops run in
+Python in every mode."""
+
+
 @dataclass
 class StorageManagerConfig:
     """
@@ -875,6 +881,9 @@ class StorageManagerConfig:
 
     periodic_notifier_interval_ms: int = 5
     """ Interval (ms) for the periodic event notifier heartbeat. """
+
+    controller_implementation: ControllerImplementation = "python"
+    """ Implementation of the store and prefetch controller state. """
 
     l1_manager_configs: list[L1ManagerConfig] = field(default_factory=list)
     """All peer L1 configurations. Empty accepts the legacy single-L1 input."""
@@ -1297,6 +1306,15 @@ def add_storage_manager_args(
         default=5,
         help="Interval in ms for the periodic event notifier heartbeat. Default is 5.",
     )
+    policy_group.add_argument(
+        "--storage-controllers",
+        choices=["python", "rust-state", "rust"],
+        default="python",
+        help="Implementation of the L2 store and prefetch controller state. "
+        "'rust-state' keeps the store budget and the prefetch queue in the Rust "
+        "core extension; 'rust' also schedules the controller loops there. "
+        "Default is 'python'.",
+    )
 
     # Adapter config
     add_l2_adapters_args(parser)
@@ -1429,6 +1447,7 @@ def parse_args_to_config(
             prefetch_policy=args.l2_prefetch_policy,
             prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
             periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+            controller_implementation=args.storage_controllers,
             unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
         )
     if args.l1_size_gb is None or defaults is None:
@@ -1521,6 +1540,7 @@ def parse_args_to_config(
         prefetch_policy=args.l2_prefetch_policy,
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        controller_implementation=args.storage_controllers,
         unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
     )
     return config
