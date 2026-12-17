@@ -30,10 +30,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use io_uring::cqueue::{Entry, Entry32};
-use io_uring::squeue::{Entry as SqueueEntry, Entry128};
+use io_uring::opcode;
 use io_uring::types::Fd;
-use io_uring::{opcode, IoUring};
 
 mod align;
 mod aligned_buf;
@@ -44,6 +42,9 @@ use align::round_up;
 use aligned_buf::AlignedBuf;
 use device::Device;
 use error::DeviceError;
+mod uring;
+
+use uring::{IoCompletion, IoUringWrapper, UringEngine};
 mod posix;
 mod sys;
 
@@ -65,88 +66,6 @@ fn device_error_to_pyerr(err: DeviceError) -> PyErr {
         DeviceError::Io { errno, message } => PyOSError::new_err((errno, message)),
         DeviceError::Runtime(message) => PyRuntimeError::new_err(message),
         DeviceError::Value(message) => PyValueError::new_err(message),
-    }
-}
-
-// Wrapper enum to support both standard and big io_uring entries
-// This allows fallback to standard entries on kernels < 5.19
-#[derive(Clone)]
-enum IoUringWrapper {
-    Standard(Arc<Mutex<IoUring<SqueueEntry, Entry>>>),
-    Big(Arc<Mutex<IoUring<Entry128, Entry32>>>),
-}
-
-impl IoUringWrapper {
-    fn submit(&self) -> io::Result<usize> {
-        match self {
-            Self::Standard(ring) => ring.lock().unwrap().submitter().submit(),
-            Self::Big(ring) => ring.lock().unwrap().submitter().submit(),
-        }
-    }
-
-    // Get the submission queue length
-    fn submission_len(&self) -> usize {
-        match self {
-            IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap();
-                let len = ring.submission().len();
-                len
-            }
-            IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap();
-                let len = ring.submission().len();
-                len
-            }
-        }
-    }
-
-    // Sync the submission queue
-    fn submission_sync(&self) {
-        match self {
-            IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap();
-                ring.submission().sync();
-            }
-            IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap();
-                ring.submission().sync();
-            }
-        }
-    }
-
-    fn cancel_submitted(&self) -> io::Result<()> {
-        let timeout = Some(io_uring::types::Timespec::new().sec(1));
-        let cancel = io_uring::types::CancelBuilder::any();
-        match self {
-            Self::Standard(ring) => ring
-                .lock()
-                .unwrap()
-                .submitter()
-                .register_sync_cancel(timeout, cancel),
-            Self::Big(ring) => ring
-                .lock()
-                .unwrap()
-                .submitter()
-                .register_sync_cancel(timeout, cancel),
-        }
-    }
-
-    fn reap_without_submitting(&self) -> io::Result<usize> {
-        let flags = io_uring::EnterFlags::GETEVENTS.bits();
-        match self {
-            Self::Standard(ring) => unsafe {
-                ring.lock()
-                    .unwrap()
-                    .submitter()
-                    .enter::<libc::sigset_t>(0, 0, flags, None)
-            },
-            Self::Big(ring) => unsafe {
-                ring.lock()
-                    .unwrap()
-                    .submitter()
-                    .enter::<libc::sigset_t>(0, 0, flags, None)
-            },
-        }
     }
 }
 
@@ -700,50 +619,6 @@ fn release_pybuffer(mut view: pyo3::ffi::Py_buffer) {
     }
 }
 
-/// Completion primitive for synchronous io_uring operations.
-///
-/// When a Python call needs to wait for an I/O operation to complete,
-/// we use this primitive. The worker thread will call `set()` with the
-/// result, and the caller calls `wait()` to block until the result is ready.
-///
-/// Fields:
-/// - `result`: Stores the completion status (Ok or Err)
-/// - `cvar`: Condition variable for signaling when result is available
-struct IoCompletion {
-    result: Mutex<Option<PyResult<()>>>,
-    cvar: Condvar,
-}
-
-impl IoCompletion {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            cvar: Condvar::new(),
-        }
-    }
-    fn set(&self, r: PyResult<()>) {
-        let mut guard = self
-            .result
-            .lock()
-            .expect("IoCompletion: mutex poisoned in set()");
-        *guard = Some(r);
-        self.cvar.notify_one();
-    }
-    fn wait(&self) -> PyResult<()> {
-        let mut guard = self
-            .result
-            .lock()
-            .expect("IoCompletion: mutex poisoned in wait()");
-        while guard.is_none() {
-            guard = self
-                .cvar
-                .wait(guard)
-                .expect("IoCompletion: condition variable wait failed");
-        }
-        guard.take().unwrap()
-    }
-}
-
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
@@ -764,172 +639,6 @@ fn collect_iouring_completion_results(
         }
     }
     (results, errors)
-}
-
-/// Manages io_uring worker thread notification, using one `epoll` instance
-/// over two eventfds to wait on two event sources at once: a producer-side
-/// eventfd signalled when Python pushes a new submission, and a CQ-side
-/// eventfd signalled by the kernel when a completion is posted.
-struct UringNotify {
-    /// Epoll instance watching both `producer_efd` and `cq_efd`. A single
-    /// `epoll_wait` on this fd blocks until either eventfd becomes readable,
-    /// so the worker can react to user-space queue pushes and kernel CQE
-    /// posts from the same call site.
-    epoll_fd: RawFd,
-    /// Eventfd written by Python producer threads after pushing into the
-    /// submission queue. Replaces the `Condvar::notify_one` used in the
-    /// pre-eventfd design. Also written by `do_close` so the worker can
-    /// break out of `epoll_wait` and observe the shutdown flag.
-    producer_efd: RawFd,
-    /// Eventfd registered with the io_uring instance via
-    /// `Submitter::register_eventfd`. The kernel writes to it whenever a
-    /// CQE is posted, so the worker is woken without having to drain the
-    /// completion queue speculatively.
-    cq_efd: RawFd,
-}
-
-impl UringNotify {
-    /// Builds the three fds (two eventfds + one epoll) and wires the
-    /// eventfds into the epoll instance. Cleans up partially-built state
-    /// on any error path so no fd leaks if construction fails midway.
-    fn new() -> io::Result<Self> {
-        // Producer-side eventfd. Counter starts at 0 (no pending events).
-        // EFD_CLOEXEC prevents leaking the fd into a child process via
-        // execve. EFD_NONBLOCK makes read() return EAGAIN (instead of
-        // blocking) when the counter is already 0; wait() relies on this
-        // non-blocking behaviour to drain safely without hanging.
-        let producer_efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if producer_efd < 0 {
-            // Nothing else has been allocated yet -- just bubble the error.
-            return Err(io::Error::last_os_error());
-        }
-
-        // CQ-side eventfd. The kernel writes to this one after
-        // register_eventfd() is called on the io_uring instance.
-        let cq_efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if cq_efd < 0 {
-            // producer_efd is live -- close it before bubbling the error.
-            let e = io::Error::last_os_error();
-            unsafe { libc::close(producer_efd) };
-            return Err(e);
-        }
-
-        // Epoll instance fd. EPOLL_CLOEXEC for the same hygiene reason as
-        // EFD_CLOEXEC above.
-        let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epoll_fd < 0 {
-            // Both eventfds are live; close them before returning.
-            let e = io::Error::last_os_error();
-            unsafe {
-                libc::close(producer_efd);
-                libc::close(cq_efd);
-            }
-            return Err(e);
-        }
-
-        // Register both eventfds with the epoll instance so epoll_wait
-        // can block on either source.
-        //
-        // We use EPOLLIN: wake when the counter becomes non-zero
-        // (someone signalled). Alternatives we deliberately don't use:
-        //   - EPOLLOUT (writable): pointless -- eventfd is effectively
-        //     always writable, so it would just busy-loop epoll_wait.
-        //   - EPOLLET (edge-triggered): would require fully draining
-        //     every wake-up in one go to avoid missing edges. Default
-        //     level-triggered fits our drain pattern in wait().
-        //   - EPOLLONESHOT: would auto-disarm after each fire and force
-        //     us to re-register; not worth the complexity.
-        // u64 stores the fd value itself so wait() can identify which
-        // fd fired without keeping a side map.
-        for fd in [producer_efd, cq_efd] {
-            let mut ev = libc::epoll_event {
-                events: libc::EPOLLIN as u32,
-                u64: fd as u64,
-            };
-            let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
-            if rc < 0 {
-                // All three fds are live; clean up all of them.
-                let e = io::Error::last_os_error();
-                unsafe {
-                    libc::close(epoll_fd);
-                    libc::close(producer_efd);
-                    libc::close(cq_efd);
-                }
-                return Err(e);
-            }
-        }
-
-        // Ownership of all three fds moves into Self; Drop handles the
-        // happy-path close.
-        Ok(Self {
-            epoll_fd,
-            producer_efd,
-            cq_efd,
-        })
-    }
-
-    /// Wakes the worker thread by writing 1 to `producer_efd`. Called by
-    /// producers after pushing a submission into the queue and by `do_close`
-    /// to break the worker out of `epoll_wait` for shutdown.
-    fn signal_producer(&self) {
-        let v: u64 = 1;
-        // Given EFD_NONBLOCK and counter < u64::MAX - 1, the 8-byte write
-        // always succeeds, so the return value is intentionally ignored.
-        unsafe {
-            libc::write(
-                self.producer_efd,
-                &v as *const u64 as *const libc::c_void,
-                8,
-            );
-        }
-    }
-
-    /// Blocks until an eventfd is readable or the optional timeout expires, then drains
-    /// each fired fd. Drain is required because epoll is level-triggered:
-    /// without consuming the counter, the next epoll_wait would return
-    /// immediately on the same already-handled signal.
-    fn wait(&self, timeout: Option<Duration>) {
-        // A capacity of 2 is enough: only two fds are registered with this
-        // epoll instance, so at most two events can come back per call.
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
-
-        let timeout_ms = timeout.map_or(-1, |delay| {
-            delay.as_millis().max(1).min(i32::MAX as u128) as i32
-        });
-        let event_count =
-            unsafe { libc::epoll_wait(self.epoll_fd, events.as_mut_ptr(), 2, timeout_ms) };
-        if event_count <= 0 {
-            return;
-        }
-
-        // For each event reported, read 8 bytes from the corresponding
-        // eventfd to reset its counter to 0. The fd value was stashed in
-        // ev.u64 during epoll_ctl registration. We discard the read value
-        // (we only care that a signal arrived, not how many).
-        let mut buf = [0u8; 8];
-        for ev in &events[..event_count as usize] {
-            let fd = ev.u64 as RawFd;
-            // Discard the result. The wake-up was already delivered by
-            // epoll_wait; this read only exists to reset the eventfd
-            // counter so epoll stops reporting the fd as readable. If it
-            // fails, the worst case is one spurious wake-up next
-            // iteration. No work is lost, because the real submissions
-            // live in the queue and CQ, not in the bytes we just read.
-            unsafe {
-                libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8);
-            }
-        }
-    }
-}
-
-impl Drop for UringNotify {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.epoll_fd);
-            libc::close(self.producer_efd);
-            libc::close(self.cq_efd);
-        }
-    }
 }
 
 /// Represents a single I/O submission to io_uring.
@@ -1300,44 +1009,16 @@ struct RawBlockDevice {
     nvme_nsid: Option<u32>,      // Namespace ID
     nvme_lba_shift: Option<u32>, // LBA shift (log2 of LBA size)
     nvme_lba_size: Option<u32>,  // LBA size in bytes
-    // io_uring ring instance (only when use_iouring=true)
-    // Uses wrapper to support both standard and big entries for kernel compatibility
-    ring: Option<IoUringWrapper>,
-    // Queue for sending I/O requests from Python to worker thread
-    queue: Option<Arc<Mutex<Vec<IoSubmission>>>>,
-    // Background worker thread handle
-    worker: Option<thread::JoinHandle<()>>,
-    // Shutdown signal for worker thread
-    shutdown: Option<Arc<AtomicBool>>,
-    worker_error: Arc<Mutex<Option<String>>>,
-    // Sorted, non-overlapping fixed-buffer regions used for containment lookup.
-    fixed_buffer_regions: Arc<Mutex<Vec<FixedBufferRegion>>>,
-    // Flag indicating if fixed buffers have been registered
-    fixed_buffers_registered: Arc<AtomicBool>,
-    // Count of currently in-flight I/O operations (global)
-    // Used for shutdown and cleanup
-    in_flight_count: Arc<AtomicU64>,
-    // Condition variable for signaling when in_flight_count reaches 0
-    in_flight_cvar: Arc<Condvar>,
-    // Per-batch in-flight count tracking
-    // Maps batch_id -> (in_flight_count, condition_variable)
-    batch_in_flight: Arc<Mutex<HashMap<u64, BatchTracking>>>,
-    // Worker wake-up: producer eventfd + ring CQ eventfd, both polled via
-    // a single epoll_fd. Replaces the previous `Arc<Condvar>` which couldn't
-    // be signaled from the kernel-side completion queue.
-    batch_ready: Option<Arc<UringNotify>>,
-    // Store Python buffer objects for writes, reads to keep them alive until they complete
-    // This prevents premature garbage collection while io_uring is using the buffers
-    // Keyed by batch_id to isolate concurrent batches
-    batched_buffer_objs: Arc<Mutex<HashMap<u64, Vec<Py<PyAny>>>>>,
-    // Store IoCompletion objects for batched operations to check for I/O errors
-    // Keyed by batch_id to isolate concurrent batches
-    batched_completions: Arc<Mutex<HashMap<u64, Vec<Arc<IoCompletion>>>>>,
-    // Counter for generating unique batch IDs
-    next_batch_id: Arc<AtomicU64>,
+    // Rust io_uring engine; None when the POSIX engine is selected.
+    uring: Option<UringEngine>,
 }
 
-/// RAII guard for a raw file descriptor
+impl RawBlockDevice {
+    fn uring(&self) -> &UringEngine {
+        self.uring.as_ref().expect("io_uring engine must exist")
+    }
+}
+
 impl RawBlockDevice {
     /// Internal constructor performs all low level setup.
     #[allow(clippy::too_many_arguments)]
@@ -1419,738 +1100,10 @@ impl RawBlockDevice {
             fd_size_bytes(fd)?
         };
 
-        let worker_error = Arc::new(Mutex::new(None));
-        let (
-            ring_opt,
-            queue_opt,
-            shutdown_opt,
-            worker_opt,
-            batch_ready_opt,
-            in_flight_count_opt,
-            in_flight_cvar_opt,
-            batched_buffer_objs_opt,
-            batched_completions_opt,
-            next_batch_id_opt,
-            batch_in_flight_opt,
-        ) = if use_iouring {
-            let notify = UringNotify::new()
-                .map_err(|e| PyRuntimeError::new_err(format!("UringNotify init failed: {}", e)))?;
-            // Try to create IoUring with big entries (Entry128/Entry32) first
-            // This is required for io_uring_cmd support (kernel 5.19+)
-            // If that fails, fall back to standard entries (Entry/Entry) for kernel 5.4-5.18
-            let ring = match IoUring::<Entry128, Entry32>::builder()
-                .build(iouring_queue_depth as u32)
-            {
-                Ok(big_ring) => {
-                    // Big entries supported - io_uring_cmd can be used
-                    if use_uring_cmd {
-                        // Validate that device is a character device (required for io_uring_cmd)
-                        let is_char_dev = is_character_device(&path)?;
-                        if !is_char_dev {
-                            return Err(PyValueError::new_err(
-                                "use_uring_cmd requires an NVMe namespace character device (e.g., /dev/ng0n1)",
-                            ));
-                        }
-                    }
-                    // Register the CQ eventfd with the ring so the kernel writes to it
-                    // whenever a CQE is posted. Must happen before the ring is wrapped
-                    // in a Mutex / handed to the worker.
-                    big_ring
-                        .submitter()
-                        .register_eventfd(notify.cq_efd)
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!("register_eventfd failed: {}", e))
-                        })?;
-                    let big_ring = Arc::new(Mutex::new(big_ring));
-                    IoUringWrapper::Big(big_ring)
-                }
-                Err(_) => {
-                    // Big entries not supported (kernel < 5.19), fall back to standard entries
-                    // io_uring_cmd is not available on these kernels
-                    if use_uring_cmd {
-                        return Err(PyRuntimeError::new_err(
-                            "io_uring_cmd requires kernel 5.19 or later (big SQE/CQE entries not supported)",
-                        ));
-                    }
-                    let std_ring = IoUring::<SqueueEntry, Entry>::builder()
-                        .build(iouring_queue_depth as u32)
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!("io_uring init failed: {}", e))
-                        })?;
-                    // Register the CQ eventfd with the ring so the kernel writes to it
-                    // whenever a CQE is posted. Must happen before the ring is wrapped
-                    // in a Mutex / handed to the worker.
-                    std_ring
-                        .submitter()
-                        .register_eventfd(notify.cq_efd)
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!("register_eventfd failed: {}", e))
-                        })?;
-                    let std_ring = Arc::new(Mutex::new(std_ring));
-                    IoUringWrapper::Standard(std_ring)
-                }
-            };
-            let queue = Arc::new(Mutex::new(Vec::<IoSubmission>::new()));
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let batch_ready = Arc::new(notify);
-            let in_flight_count = Arc::new(AtomicU64::new(0));
-            let in_flight_cvar = Arc::new(Condvar::new());
-            let batched_buffer_objs = Arc::new(Mutex::new(HashMap::<u64, Vec<Py<PyAny>>>::new()));
-            let batched_completions =
-                Arc::new(Mutex::new(HashMap::<u64, Vec<Arc<IoCompletion>>>::new()));
-            let next_batch_id = Arc::new(AtomicU64::new(1));
-            let batch_in_flight = Arc::new(Mutex::new(HashMap::<u64, BatchTracking>::new()));
-
-            let ring_clone = ring.clone();
-            let queue_clone = Arc::clone(&queue);
-            let shutdown_clone = Arc::clone(&shutdown);
-            let worker_error_clone = Arc::clone(&worker_error);
-            let batch_ready_clone = Arc::clone(&batch_ready);
-            let in_flight_count_clone = Arc::clone(&in_flight_count);
-            let in_flight_cvar_clone = Arc::clone(&in_flight_cvar);
-            let batch_in_flight_clone = Arc::clone(&batch_in_flight);
-            let ring_size = iouring_queue_depth;
-
-            // Helper function to copy data from bounce buffer to original buffer
-            fn copy_from_bounce_buffer(bounce: &AlignedBuf, orig_ptr: usize, payload_len: usize) {
-                unsafe {
-                    libc::memcpy(
-                        orig_ptr as *mut libc::c_void,
-                        bounce.as_ptr() as *const libc::c_void,
-                        payload_len,
-                    );
-                }
-            }
-
-            // Helper function to handle completion result and set IoCompletion
-            // Returns Ok(()) for successful completion, Err for errors
-            // Note: Short I/O resubmission for regular I/O is handled BEFORE calling this function
-            // in the main completion loop. This function only handles:
-            // - Full completions
-            // - Errors (negative results)
-            // - Short I/O during shutdown (cannot resubmit)
-            fn handle_completion_result(
-                sub: &mut IoSubmission,
-                cqe_result: i32,
-                is_shutdown: bool,
-            ) -> PyResult<()> {
-                let is_uring_cmd = sub.nvme_cmd_data.is_some();
-
-                if cqe_result < 0 {
-                    let code = -cqe_result;
-                    let _ = sub.bounce.take();
-                    Err(PyOSError::new_err((code, "io_uring I/O error")))
-                } else if is_uring_cmd {
-                    // Non-zero result indicates NVMe command error
-                    if cqe_result != 0 {
-                        let _ = sub.bounce.take();
-                        Err(nvme_completion_error(sub, cqe_result))
-                    } else {
-                        // io_uring_cmd successful completion (result == 0)
-                        // For reads with bounce buffer, copy data back to original buffer
-                        if !sub.is_write {
-                            if let (Some(bounce), Some(orig_ptr), Some(payload_len)) =
-                                (sub.bounce.take(), sub.original_ptr, sub.payload_len)
-                            {
-                                copy_from_bounce_buffer(&bounce, orig_ptr, payload_len);
-                            }
-                        } else {
-                            let _ = sub.bounce.take();
-                        }
-                        Ok(())
-                    }
-                } else {
-                    // Regular io_uring read/write
-                    let bytes_transferred = cqe_result as usize;
-                    if bytes_transferred < sub.len {
-                        if is_shutdown {
-                            // Short read/write during shutdown: fail the request
-                            let _ = sub.bounce.take();
-                            Err(PyRuntimeError::new_err(
-                                "io_uring worker shutting down: short I/O during shutdown",
-                            ))
-                        } else {
-                            // This should never happen
-                            let _ = sub.bounce.take();
-                            Err(PyRuntimeError::new_err(
-                                "Unexpected short I/O: internal error",
-                            ))
-                        }
-                    } else {
-                        // Full completion
-                        // For reads with bounce buffer, copy data back to original buffer
-                        if !sub.is_write {
-                            if let (Some(bounce), Some(orig_ptr), Some(payload_len)) =
-                                (sub.bounce.take(), sub.original_ptr, sub.payload_len)
-                            {
-                                copy_from_bounce_buffer(&bounce, orig_ptr, payload_len);
-                            }
-                        } else {
-                            let _ = sub.bounce.take();
-                        }
-                        Ok(())
-                    }
-                }
-            }
-
-            // Helper function to decrement in-flight counts and notify condition variables
-            fn decrement_in_flight(
-                in_flight_count: &Arc<AtomicU64>,
-                in_flight_cvar: &Arc<Condvar>,
-                batch_in_flight: &Arc<Mutex<HashMap<u64, BatchTracking>>>,
-                batch_id: u64,
-            ) {
-                let prev = in_flight_count.fetch_sub(1, Ordering::Relaxed);
-                if prev == 1 {
-                    in_flight_cvar.notify_all();
-                }
-                // Decrement per-batch in-flight count and notify if batch is complete
-                if batch_id != 0 {
-                    let batch_map = batch_in_flight.lock().unwrap();
-                    if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
-                        let prev_batch = batch_count.fetch_sub(1, Ordering::Relaxed);
-                        if prev_batch == 1 {
-                            batch_cvar.notify_all();
-                        }
-                    }
-                }
-            }
-
-            // Helper function to build and submit an SQE for a submission
-            fn build_and_submit_sqe(
-                ring: &IoUringWrapper,
-                sub: &IoSubmission,
-                user_data: u64,
-            ) -> Result<(), PyErr> {
-                let ptr = sub.ptr_addr as *mut u8;
-
-                // Check if this is an io_uring_cmd submission
-                if let Some(nvme_data) = &sub.nvme_cmd_data {
-                    // Prepare NVMe uring command
-                    let mut nvme_cmd: NvmeUringCmd = unsafe { std::mem::zeroed() };
-                    nvme_uring_cmd_prep(
-                        &mut nvme_cmd,
-                        sub.is_write,
-                        nvme_data.nsid,
-                        sub.offset,
-                        sub.len,
-                        nvme_data.lba_shift,
-                        ptr,
-                        nvme_data.dtype,
-                        nvme_data.dspec,
-                    )?;
-
-                    // Convert NvmeUringCmd to byte array for UringCmd80
-                    let cmd_bytes: [u8; 80] = unsafe { std::mem::transmute_copy(&nvme_cmd) };
-
-                    // Build UringCmd80 with big SQE entry
-                    let mut uring_cmd =
-                        opcode::UringCmd80::new(Fd(sub.fd), NVME_URING_CMD_IO).cmd(cmd_bytes);
-
-                    // Set buf_index if using fixed buffers
-                    if let Some(idx) = sub.fixed_buffer_idx {
-                        uring_cmd = uring_cmd.buf_index(Some(idx));
-                    }
-
-                    let sqe128 = uring_cmd.build().user_data(user_data);
-
-                    // Push the big SQE entry (128 bytes)
-                    match ring {
-                        IoUringWrapper::Big(ring) => {
-                            let mut ring = ring.lock().unwrap();
-                            unsafe {
-                                ring.submission().push(&sqe128).map_err(|_| {
-                                    PyRuntimeError::new_err("submission queue full")
-                                })?;
-                            }
-                        }
-                        IoUringWrapper::Standard(_) => {
-                            return Err(PyRuntimeError::new_err(
-                                "io_uring_cmd requires big entries (kernel 5.19+)",
-                            ));
-                        }
-                    }
-                } else {
-                    // Regular read/write operations
-                    let sqe = if sub.is_write {
-                        if let Some(idx) = sub.fixed_buffer_idx {
-                            opcode::WriteFixed::new(
-                                Fd(sub.fd),
-                                ptr as *const u8,
-                                sub.len as u32,
-                                idx,
-                            )
-                            .offset(sub.offset)
-                            .build()
-                        } else {
-                            opcode::Write::new(Fd(sub.fd), ptr as *const u8, sub.len as u32)
-                                .offset(sub.offset)
-                                .build()
-                        }
-                    } else if let Some(idx) = sub.fixed_buffer_idx {
-                        opcode::ReadFixed::new(Fd(sub.fd), ptr, sub.len as u32, idx)
-                            .offset(sub.offset)
-                            .build()
-                    } else {
-                        opcode::Read::new(Fd(sub.fd), ptr, sub.len as u32)
-                            .offset(sub.offset)
-                            .build()
-                    };
-                    let sqe = sqe.user_data(user_data);
-                    // Convert to appropriate entry type based on ring type
-                    match ring {
-                        IoUringWrapper::Big(ring) => {
-                            let mut ring = ring.lock().unwrap();
-                            let sqe128: Entry128 = sqe.into();
-                            unsafe {
-                                ring.submission().push(&sqe128).map_err(|_| {
-                                    PyRuntimeError::new_err("submission queue full")
-                                })?;
-                            }
-                        }
-                        IoUringWrapper::Standard(ring) => {
-                            let mut ring = ring.lock().unwrap();
-                            unsafe {
-                                ring.submission().push(&sqe).map_err(|_| {
-                                    PyRuntimeError::new_err("submission queue full")
-                                })?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-
-            // Worker thread that handles io_uring submissions and completions.
-            //
-            // Runs a continuous loop that:
-            // - Processes completion queue events (CQ) from the kernel
-            // - Waits for new I/O requests from Python via the queue
-            // - Submits new requests to the kernel (SQ)
-            //
-            // On shutdown, we must process ALL pending requests to avoid deadlocks:
-            // - Requests still in the queue
-            // - Requests already submitted to kernel (in_flight)
-            // Each waiting Python thread must be woken up with an error.
-            //
-            // Thread safety: All access to shared state (ring, queue, in_flight)
-            // is protected by mutexes. The worker is the only thread that:
-            // - Reads from the submission queue
-            // - Submits to io_uring
-            // - Processes completions
-            let worker = thread::Builder::new()
-                .name("rust-rawblock-uring".into())
-                .spawn(move || {
-                    let mut in_flight: HashMap<u64, IoSubmission> = HashMap::new();
-                    let mut pending = VecDeque::with_capacity(ring_size);
-                    let mut next_user_data: u64 = 1;
-                    let mut submission_retry = SubmissionRetry::default();
-
-                    while !shutdown_clone.load(Ordering::Relaxed) {
-                        // This drains all completed I/O operations from the completion queue (CQ).
-                        // For each completion:
-                        //   - Remove the request from our in_flight tracking HashMap
-                        //   - Signal the waiting Python thread via IoCompletion
-                        //   - Decrement the in_flight_count atomic
-                        //   - Wake up any threads waiting for all I/O to complete
-                        {
-                            // Process completions for standard ring
-                            if let IoUringWrapper::Standard(ring) = &ring_clone {
-                                let completions: Vec<_> = {
-                                    let mut ring = ring.lock().unwrap();
-                                    ring.completion().collect()
-                                };
-                                for cqe in completions {
-                                    let user_data = cqe.user_data();
-                                    if let Some(mut sub) = in_flight.remove(&user_data) {
-                                        submission_retry.reset();
-                                        let batch_id = sub.batch_id;
-                                        let cqe_result = cqe.result();
-
-                                        // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                        if cqe_result > 0
-                                            && (cqe_result as usize) < sub.len
-                                            && sub.nvme_cmd_data.is_none()
-                                        {
-                                            let bytes_transferred = cqe_result as usize;
-                                            // Update offset and length for resubmission
-                                            sub.offset += bytes_transferred as u64;
-                                            sub.len -= bytes_transferred;
-                                            // Update buffer pointer for writes and direct reads
-                                            if sub.is_write || sub.bounce.is_none() {
-                                                sub.ptr_addr += bytes_transferred;
-                                            }
-                                            // For read with bounce buffer, copy partial data back
-                                            if !sub.is_write {
-                                                if let (
-                                                    Some(bounce),
-                                                    Some(orig_ptr),
-                                                    Some(payload_len),
-                                                ) = (
-                                                    sub.bounce.as_ref(),
-                                                    sub.original_ptr,
-                                                    sub.payload_len,
-                                                ) {
-                                                    copy_from_bounce_buffer(
-                                                        bounce,
-                                                        orig_ptr,
-                                                        bytes_transferred.min(payload_len),
-                                                    );
-                                                    sub.original_ptr =
-                                                        Some(orig_ptr + bytes_transferred);
-                                                    sub.payload_len = Some(
-                                                        payload_len
-                                                            .saturating_sub(bytes_transferred),
-                                                    );
-                                                }
-                                            }
-                                            // Re-insert into in_flight with updated values
-                                            // Don't decrement in_flight_count since we're resubmitting
-                                            in_flight.insert(user_data, sub.clone());
-                                            // Push a new SQE for the remaining data
-                                            if ring_clone.submission_len() < ring_size {
-                                                match build_and_submit_sqe(
-                                                    &ring_clone,
-                                                    &sub,
-                                                    user_data,
-                                                ) {
-                                                    Ok(()) => pending.push_back(user_data),
-                                                    Err(error) => {
-                                                        in_flight.remove(&user_data);
-                                                        sub.completion.set(Err(error));
-                                                        decrement_in_flight(
-                                                            &in_flight_count_clone,
-                                                            &in_flight_cvar_clone,
-                                                            &batch_in_flight_clone,
-                                                            batch_id,
-                                                        );
-                                                    }
-                                                }
-                                            } else {
-                                                in_flight.remove(&user_data);
-                                                let mut queue = queue_clone.lock().unwrap();
-                                                queue.push(sub);
-                                            }
-                                            continue;
-                                        }
-
-                                        // Handle completion result
-                                        let result =
-                                            handle_completion_result(&mut sub, cqe_result, false);
-                                        sub.completion.set(result);
-
-                                        // Decrement in-flight counts and notify
-                                        decrement_in_flight(
-                                            &in_flight_count_clone,
-                                            &in_flight_cvar_clone,
-                                            &batch_in_flight_clone,
-                                            batch_id,
-                                        );
-                                    }
-                                }
-                            } else if let IoUringWrapper::Big(ring) = &ring_clone {
-                                let completions: Vec<_> = {
-                                    let mut ring = ring.lock().unwrap();
-                                    ring.completion().collect()
-                                };
-                                for cqe in completions {
-                                    let user_data = cqe.user_data();
-                                    if let Some(mut sub) = in_flight.remove(&user_data) {
-                                        submission_retry.reset();
-                                        let batch_id = sub.batch_id;
-                                        let cqe_result = cqe.result();
-
-                                        // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                        if cqe_result > 0
-                                            && (cqe_result as usize) < sub.len
-                                            && sub.nvme_cmd_data.is_none()
-                                        {
-                                            let bytes_transferred = cqe_result as usize;
-                                            // Update offset and length for resubmission
-                                            sub.offset += bytes_transferred as u64;
-                                            sub.len -= bytes_transferred;
-                                            // Update buffer pointer for writes and direct reads
-                                            if sub.is_write || sub.bounce.is_none() {
-                                                sub.ptr_addr += bytes_transferred;
-                                            }
-                                            // For read with bounce buffer, copy partial data back
-                                            if !sub.is_write {
-                                                if let (
-                                                    Some(bounce),
-                                                    Some(orig_ptr),
-                                                    Some(payload_len),
-                                                ) = (
-                                                    sub.bounce.as_ref(),
-                                                    sub.original_ptr,
-                                                    sub.payload_len,
-                                                ) {
-                                                    copy_from_bounce_buffer(
-                                                        bounce,
-                                                        orig_ptr,
-                                                        bytes_transferred.min(payload_len),
-                                                    );
-                                                    sub.original_ptr =
-                                                        Some(orig_ptr + bytes_transferred);
-                                                    sub.payload_len = Some(
-                                                        payload_len
-                                                            .saturating_sub(bytes_transferred),
-                                                    );
-                                                }
-                                            }
-                                            // Re-insert into in_flight with updated values
-                                            // Don't decrement in_flight_count since we're resubmitting
-                                            in_flight.insert(user_data, sub.clone());
-                                            // Push a new SQE for the remaining data
-                                            if ring_clone.submission_len() < ring_size {
-                                                match build_and_submit_sqe(
-                                                    &ring_clone,
-                                                    &sub,
-                                                    user_data,
-                                                ) {
-                                                    Ok(()) => pending.push_back(user_data),
-                                                    Err(error) => {
-                                                        in_flight.remove(&user_data);
-                                                        sub.completion.set(Err(error));
-                                                        decrement_in_flight(
-                                                            &in_flight_count_clone,
-                                                            &in_flight_cvar_clone,
-                                                            &batch_in_flight_clone,
-                                                            batch_id,
-                                                        );
-                                                    }
-                                                }
-                                            } else {
-                                                in_flight.remove(&user_data);
-                                                let mut queue = queue_clone.lock().unwrap();
-                                                queue.push(sub);
-                                            }
-                                            continue;
-                                        }
-
-                                        // Handle completion result
-                                        let result =
-                                            handle_completion_result(&mut sub, cqe_result, false);
-                                        sub.completion.set(result);
-
-                                        // Decrement in-flight counts and notify
-                                        decrement_in_flight(
-                                            &in_flight_count_clone,
-                                            &in_flight_cvar_clone,
-                                            &batch_in_flight_clone,
-                                            batch_id,
-                                        );
-                                    }
-                                }
-                            }
-                            ring_clone.submission_sync();
-                        }
-
-                        if let Some(delay) = submission_retry.remaining_delay(Instant::now()) {
-                            let _ = ring_clone.reap_without_submitting();
-                            batch_ready_clone.wait(Some(delay));
-                            continue;
-                        }
-
-                        // Block on epoll only if there's truly nothing pending. The empty +
-                        // shutdown checks short-circuit so we don't sleep when a producer or
-                        // do_close() already left work for us. Race-free against a late
-                        // signal_producer(): eventfd is a counter, so a wake-up between the
-                        // check and wait() is buffered, not lost.
-                        if pending.is_empty() && !in_flight.is_empty() {
-                            let _ = ring_clone.submit();
-                        }
-                        if !shutdown_clone.load(Ordering::Relaxed)
-                            && pending.is_empty()
-                            && queue_clone.lock().unwrap().is_empty()
-                        {
-                            batch_ready_clone.wait(None);
-                        }
-
-                        let mut q = queue_clone.lock().unwrap();
-                        if !q.is_empty() {
-                            // Take all pending requests from our queue and submit them to io_uring.
-                            //
-                            // - Remove all pending requests from queue
-                            // - Check how much space is available in the ring (max 256 entries)
-                            // - If batch is larger than available space, put excess back in queue
-                            // - Increment in_flight_count for each request we're about to submit
-                            // - Build SQE (Submission Queue Entry) for each request
-                            // - Push SQEs to the ring
-                            // - Call submit() to send them to the kernel
-                            //
-                            // Fixed Buffer Support:
-                            // - If the buffer was pre-registered with register_fixed_buffers(),
-                            //   we use ReadFixed/WriteFixed for true zero-copy I/O
-                            // - Otherwise we use regular Read/Write with user-space pointers
-                            let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
-                            let batch_len = batch.len();
-
-                            // Submitted SQEs disappear from the SQ before completing.
-                            // Keep their CQ capacity reserved until they are reaped.
-                            ring_clone.submission_sync();
-                            let available = submission_capacity(
-                                ring_size,
-                                in_flight.len(),
-                                ring_clone.submission_len(),
-                            );
-                            let to_submit_count = std::cmp::min(available, batch_len);
-
-                            if to_submit_count < batch_len {
-                                let remaining: Vec<_> = batch[to_submit_count..].to_vec();
-                                if !remaining.is_empty() {
-                                    q.extend(remaining);
-                                }
-                            }
-
-                            drop(q);
-
-                            for sub in batch.iter().take(to_submit_count) {
-                                let user_data = next_user_data;
-                                next_user_data = next_user_data.wrapping_add(1);
-                                match build_and_submit_sqe(&ring_clone, sub, user_data) {
-                                    Ok(()) => {
-                                        pending.push_back(user_data);
-                                        in_flight.insert(user_data, sub.clone());
-                                    }
-                                    Err(error) => {
-                                        sub.completion.set(Err(error));
-                                        decrement_in_flight(
-                                            &in_flight_count_clone,
-                                            &in_flight_cvar_clone,
-                                            &batch_in_flight_clone,
-                                            sub.batch_id,
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            drop(q);
-                        }
-                        if !pending.is_empty() {
-                            let result = submit_pending(&ring_clone, &mut pending);
-                            if let Err(error) =
-                                submission_retry.record_result(result, Instant::now())
-                            {
-                                fail_submissions(
-                                    &queue_clone,
-                                    &shutdown_clone,
-                                    &worker_error_clone,
-                                    error,
-                                );
-                            }
-                        }
-                    }
-
-                    // SHUTDOWN: Wake up all waiting Python threads
-                    // Drain the queue and wake up all waiting threads with error
-                    {
-                        let mut q = queue_clone
-                            .lock()
-                            .expect("Worker: queue mutex poisoned during shutdown");
-                        while let Some(mut sub) = q.pop() {
-                            let batch_id = sub.batch_id;
-                            let _ = sub.bounce.take();
-                            sub.completion.set(Err(PyRuntimeError::new_err(
-                                "io_uring worker shutting down",
-                            )));
-                            decrement_in_flight(
-                                &in_flight_count_clone,
-                                &in_flight_cvar_clone,
-                                &batch_in_flight_clone,
-                                batch_id,
-                            );
-                        }
-                    }
-
-                    for user_data in pending.drain(..) {
-                        if let Some(mut sub) = in_flight.remove(&user_data) {
-                            let batch_id = sub.batch_id;
-                            let _ = sub.bounce.take();
-                            sub.completion.set(Err(PyRuntimeError::new_err(
-                                "io_uring worker stopped before submission",
-                            )));
-                            decrement_in_flight(
-                                &in_flight_count_clone,
-                                &in_flight_cvar_clone,
-                                &batch_in_flight_clone,
-                                batch_id,
-                            );
-                        }
-                    }
-                    if !in_flight.is_empty() {
-                        let _ = ring_clone.cancel_submitted();
-                    }
-                    while !in_flight.is_empty() {
-                        let _ = ring_clone.reap_without_submitting();
-                        // Process completions for standard ring
-                        if let IoUringWrapper::Standard(ring) = &ring_clone {
-                            let completions: Vec<_> = {
-                                let mut ring = ring.lock().unwrap();
-                                ring.completion().collect()
-                            };
-                            for cqe in completions {
-                                let user_data = cqe.user_data();
-                                if let Some(mut sub) = in_flight.remove(&user_data) {
-                                    let batch_id = sub.batch_id;
-                                    let result =
-                                        handle_completion_result(&mut sub, cqe.result(), true);
-                                    sub.completion.set(result);
-                                    decrement_in_flight(
-                                        &in_flight_count_clone,
-                                        &in_flight_cvar_clone,
-                                        &batch_in_flight_clone,
-                                        batch_id,
-                                    );
-                                }
-                            }
-                        } else if let IoUringWrapper::Big(ring) = &ring_clone {
-                            let completions: Vec<_> = {
-                                let mut ring = ring.lock().unwrap();
-                                ring.completion().collect()
-                            };
-                            for cqe in completions {
-                                let user_data = cqe.user_data();
-                                if let Some(mut sub) = in_flight.remove(&user_data) {
-                                    let batch_id = sub.batch_id;
-                                    let result =
-                                        handle_completion_result(&mut sub, cqe.result(), true);
-                                    sub.completion.set(result);
-                                    decrement_in_flight(
-                                        &in_flight_count_clone,
-                                        &in_flight_cvar_clone,
-                                        &batch_in_flight_clone,
-                                        batch_id,
-                                    );
-                                }
-                            }
-                        }
-                        if !in_flight.is_empty() {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                    }
-
-                    // Final notification in case any thread is waiting on in_flight_count
-                    in_flight_cvar_clone.notify_all();
-                })
-                .expect("spawn rust-rawblock-uring worker");
-
-            (
-                Some(ring),
-                Some(queue),
-                Some(shutdown),
-                Some(worker),
-                Some(batch_ready),
-                Some(in_flight_count),
-                Some(in_flight_cvar),
-                Some(batched_buffer_objs),
-                Some(batched_completions),
-                Some(next_batch_id),
-                Some(batch_in_flight),
-            )
+        let uring = if use_iouring {
+            Some(UringEngine::new(&path, use_uring_cmd, iouring_queue_depth)?)
         } else {
-            (
-                None, None, None, None, None, None, None, None, None, None, None,
-            )
+            None
         };
 
         // All fallible setup succeeded: hand the fd over to the struct, whose
@@ -2160,6 +1113,7 @@ impl RawBlockDevice {
 
         Ok(Self {
             device: Device::new(fd, size),
+            uring,
             closed: AtomicBool::new(false),
             use_odirect,
             alignment,
@@ -2168,23 +1122,6 @@ impl RawBlockDevice {
             nvme_nsid,
             nvme_lba_shift,
             nvme_lba_size,
-            ring: ring_opt,
-            queue: queue_opt,
-            worker: worker_opt,
-            shutdown: shutdown_opt,
-            worker_error,
-            fixed_buffer_regions: Arc::new(Mutex::new(Vec::new())),
-            fixed_buffers_registered: Arc::new(AtomicBool::new(false)),
-            in_flight_count: in_flight_count_opt.unwrap_or_else(|| Arc::new(AtomicU64::new(0))),
-            in_flight_cvar: in_flight_cvar_opt.unwrap_or_else(|| Arc::new(Condvar::new())),
-            batch_ready: batch_ready_opt,
-            batched_buffer_objs: batched_buffer_objs_opt
-                .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
-            batched_completions: batched_completions_opt
-                .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
-            next_batch_id: next_batch_id_opt.unwrap_or_else(|| Arc::new(AtomicU64::new(1))),
-            batch_in_flight: batch_in_flight_opt
-                .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
         })
     }
 
@@ -2257,7 +1194,9 @@ impl RawBlockDevice {
     /// stops accepting requests. The error is available before accepted I/O
     /// finishes draining. Normal shutdown and POSIX mode do not set an error.
     fn worker_error(&self) -> Option<String> {
-        self.worker_error.lock().unwrap().clone()
+        self.uring
+            .as_ref()
+            .and_then(|engine| engine.worker_error.lock().unwrap().clone())
     }
 
     /// Get NVMe namespace ID (only available when use_uring_cmd=true)
@@ -2300,8 +1239,11 @@ impl RawBlockDevice {
     /// kernel. Before successful registration and after close, this is
     /// `(false, 0)`. Failed registration attempts do not contribute bytes.
     fn fixed_buffer_status(&self) -> (bool, usize) {
-        let regions = self.fixed_buffer_regions.lock().unwrap();
-        let registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let Some(engine) = self.uring.as_ref() else {
+            return (false, 0);
+        };
+        let regions = engine.fixed_buffer_regions.lock().unwrap();
+        let registered = engine.fixed_buffers_registered.load(Ordering::Acquire);
         let registered_bytes = if registered {
             regions.iter().map(|region| region.end - region.start).sum()
         } else {
@@ -2344,17 +1286,22 @@ impl RawBlockDevice {
 
         // Serialize registration and userspace publication. The region table is
         // published only after the kernel has accepted the matching iovec table.
-        let mut published_regions = self.fixed_buffer_regions.lock().unwrap();
+        let mut published_regions = self.uring().fixed_buffer_regions.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if self.fixed_buffers_registered.load(Ordering::Acquire) {
+        if self
+            .uring()
+            .fixed_buffers_registered
+            .load(Ordering::Acquire)
+        {
             return Err(PyRuntimeError::new_err(
                 "fixed buffers are already registered",
             ));
         }
 
         let ring = self
+            .uring()
             .ring
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("io_uring ring is unavailable"))?;
@@ -2378,7 +1325,9 @@ impl RawBlockDevice {
         }
 
         *published_regions = regions;
-        self.fixed_buffers_registered.store(true, Ordering::Release);
+        self.uring()
+            .fixed_buffers_registered
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2418,18 +1367,14 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if self
-            .shutdown
-            .as_ref()
-            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
-        {
+        if self.uring().shutdown.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
         let n = offsets.len();
         if n == 0 {
             // Return a valid batch_id even for empty batches
-            return Ok(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
+            return Ok(self.uring().next_batch_id.fetch_add(1, Ordering::Relaxed));
         }
         if buffers.len() != n || total_lens.len() != n {
             return Err(PyValueError::new_err("All vectors must have same length"));
@@ -2514,11 +1459,11 @@ impl RawBlockDevice {
         }
 
         // Generate a unique batch ID for this batch
-        let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
+        let batch_id = self.uring().next_batch_id.fetch_add(1, Ordering::Relaxed);
 
         // Initialize per-batch tracking for this batch
         {
-            let mut batch_map = self.batch_in_flight.lock().unwrap();
+            let mut batch_map = self.uring().batch_in_flight.lock().unwrap();
             batch_map.insert(
                 batch_id,
                 (Arc::new(AtomicU64::new(0)), Arc::new(Condvar::new())),
@@ -2527,7 +1472,7 @@ impl RawBlockDevice {
 
         // Store buffer objects to keep them alive until they are complete
         {
-            let mut stored_objs = self.batched_buffer_objs.lock().unwrap();
+            let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
             let batch_buffers = stored_objs.entry(batch_id).or_default();
             for buffer in &buffers {
                 batch_buffers.push(buffer.clone().unbind());
@@ -2551,10 +1496,13 @@ impl RawBlockDevice {
         let use_odirect = self.use_odirect;
         let alignment = self.alignment;
         let use_uring_cmd = self.use_uring_cmd;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let fixed_buffers_registered = self
+            .uring()
+            .fixed_buffers_registered
+            .load(Ordering::Acquire);
         // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
         let fixed_buffer_regions = if fixed_buffers_registered {
-            let regions = self.fixed_buffer_regions.lock().unwrap();
+            let regions = self.uring().fixed_buffer_regions.lock().unwrap();
             regions.clone()
         } else {
             Vec::new()
@@ -2570,15 +1518,15 @@ impl RawBlockDevice {
         } else {
             None
         };
-        let in_flight_count = Arc::clone(&self.in_flight_count);
-        let queue = Arc::clone(self.queue.as_ref().unwrap());
-        let batch_ready = Arc::clone(self.batch_ready.as_ref().unwrap());
-        let batched_completions = Arc::clone(&self.batched_completions);
-        let batch_in_flight = Arc::clone(&self.batch_in_flight);
+        let in_flight_count = Arc::clone(&self.uring().in_flight_count);
+        let queue = Arc::clone(&self.uring().queue);
+        let batch_ready = Arc::clone(self.uring().batch_ready.as_ref().unwrap());
+        let batched_completions = Arc::clone(&self.uring().batched_completions);
+        let batch_in_flight = Arc::clone(&self.uring().batch_in_flight);
         // Additional clones for cleanup on error path
         let batch_in_flight_cleanup = Arc::clone(&batch_in_flight);
         let batched_completions_cleanup = Arc::clone(&batched_completions);
-        let batched_buffer_objs_cleanup = Arc::clone(&self.batched_buffer_objs);
+        let batched_buffer_objs_cleanup = Arc::clone(&self.uring().batched_buffer_objs);
 
         // Release the GIL while submitting I/O operations
         let res = py.allow_threads(move || {
@@ -2650,12 +1598,9 @@ impl RawBlockDevice {
                     }
                 }
                 {
-                    if let Err(error) = enqueue_if_running(
-                        &queue,
-                        self.shutdown.as_ref().expect("shutdown must exist"),
-                        &in_flight_count,
-                        sub,
-                    ) {
+                    if let Err(error) =
+                        enqueue_if_running(&queue, &self.uring().shutdown, &in_flight_count, sub)
+                    {
                         comp.set(Err(error));
                         let batch_map = batch_in_flight.lock().unwrap();
                         if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
@@ -2737,18 +1682,18 @@ impl RawBlockDevice {
 
         // Get the per-batch tracking for this batch
         let (batch_count, batch_cvar) = {
-            let batch_map = self.batch_in_flight.lock().unwrap();
+            let batch_map = self.uring().batch_in_flight.lock().unwrap();
             match batch_map.get(&batch_id) {
                 Some((count, cvar)) => (Arc::clone(count), Arc::clone(cvar)),
                 None => {
                     // Batch not found. This could be an empty batch or already completed
                     // Check if there are any completions for this batch
-                    let mut completions = self.batched_completions.lock().unwrap();
+                    let mut completions = self.uring().batched_completions.lock().unwrap();
                     let batch_completions = completions.remove(&batch_id);
                     drop(completions);
                     let results = collect_iouring_completion_results(batch_completions);
                     // Clear stored buffer objects for this batch
-                    let mut stored_objs = self.batched_buffer_objs.lock().unwrap();
+                    let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
                     stored_objs.remove(&batch_id);
                     return Ok(results);
                 }
@@ -2768,17 +1713,17 @@ impl RawBlockDevice {
         });
 
         // Check all completion results for errors for this specific batch
-        let mut completions = self.batched_completions.lock().unwrap();
+        let mut completions = self.uring().batched_completions.lock().unwrap();
         let batch_completions = completions.remove(&batch_id);
         drop(completions);
         let results = collect_iouring_completion_results(batch_completions);
 
         // Clear stored buffer objects for this batch now that I/O is complete
-        let mut stored_objs = self.batched_buffer_objs.lock().unwrap();
+        let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
         stored_objs.remove(&batch_id);
 
         // Clean up per-batch tracking
-        let mut batch_map = self.batch_in_flight.lock().unwrap();
+        let mut batch_map = self.uring().batch_in_flight.lock().unwrap();
         batch_map.remove(&batch_id);
 
         Ok(results)
@@ -2810,11 +1755,7 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if self
-            .shutdown
-            .as_ref()
-            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
-        {
+        if self.uring().shutdown.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
@@ -2866,9 +1807,12 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let use_fixed = self
+            .uring()
+            .fixed_buffers_registered
+            .load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let regions = self.fixed_buffer_regions.lock().unwrap();
+            let regions = self.uring().fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
             resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
@@ -2897,15 +1841,15 @@ impl RawBlockDevice {
                 nvme_cmd_data: self._build_nvme_cmd_data(0, 0)?,
             };
             if let Err(error) = enqueue_if_running(
-                self.queue.as_ref().expect("queue must exist"),
-                self.shutdown.as_ref().expect("shutdown must exist"),
-                &self.in_flight_count,
+                &self.uring().queue,
+                &self.uring().shutdown,
+                &self.uring().in_flight_count,
                 sub,
             ) {
                 release_pybuffer(view);
                 return Err(error);
             }
-            if let Some(batch_ready) = &self.batch_ready {
+            if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
             py.allow_threads(move || comp.wait())
@@ -2929,15 +1873,15 @@ impl RawBlockDevice {
                 nvme_cmd_data: self._build_nvme_cmd_data(0, 0)?,
             };
             if let Err(error) = enqueue_if_running(
-                self.queue.as_ref().expect("queue must exist"),
-                self.shutdown.as_ref().expect("shutdown must exist"),
-                &self.in_flight_count,
+                &self.uring().queue,
+                &self.uring().shutdown,
+                &self.uring().in_flight_count,
                 sub,
             ) {
                 release_pybuffer(view);
                 return Err(error);
             }
-            if let Some(batch_ready) = &self.batch_ready {
+            if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
             py.allow_threads(move || comp.wait())
@@ -2969,11 +1913,7 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if self
-            .shutdown
-            .as_ref()
-            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
-        {
+        if self.uring().shutdown.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
@@ -3019,9 +1959,12 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let use_fixed = self
+            .uring()
+            .fixed_buffers_registered
+            .load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let regions = self.fixed_buffer_regions.lock().unwrap();
+            let regions = self.uring().fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
             resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
@@ -3059,15 +2002,15 @@ impl RawBlockDevice {
                 )?,
             };
             if let Err(error) = enqueue_if_running(
-                self.queue.as_ref().expect("queue must exist"),
-                self.shutdown.as_ref().expect("shutdown must exist"),
-                &self.in_flight_count,
+                &self.uring().queue,
+                &self.uring().shutdown,
+                &self.uring().in_flight_count,
                 sub,
             ) {
                 release_pybuffer(view);
                 return Err(error);
             }
-            if let Some(batch_ready) = &self.batch_ready {
+            if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
             py.allow_threads(move || comp.wait())
@@ -3092,15 +2035,15 @@ impl RawBlockDevice {
                 )?,
             };
             if let Err(error) = enqueue_if_running(
-                self.queue.as_ref().expect("queue must exist"),
-                self.shutdown.as_ref().expect("shutdown must exist"),
-                &self.in_flight_count,
+                &self.uring().queue,
+                &self.uring().shutdown,
+                &self.uring().in_flight_count,
                 sub,
             ) {
                 release_pybuffer(view);
                 return Err(error);
             }
-            if let Some(batch_ready) = &self.batch_ready {
+            if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
             py.allow_threads(move || comp.wait())
@@ -3133,18 +2076,14 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if self
-            .shutdown
-            .as_ref()
-            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
-        {
+        if self.uring().shutdown.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
         let n = offsets.len();
         if n == 0 {
             // Return a valid batch_id even for empty batches
-            return Ok(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
+            return Ok(self.uring().next_batch_id.fetch_add(1, Ordering::Relaxed));
         }
         if buffers.len() != n || total_lens.len() != n {
             return Err(PyValueError::new_err("All vectors must have same length"));
@@ -3174,11 +2113,11 @@ impl RawBlockDevice {
         }
 
         // Generate a unique batch ID for this batch
-        let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
+        let batch_id = self.uring().next_batch_id.fetch_add(1, Ordering::Relaxed);
 
         // Initialize per-batch tracking for this batch
         {
-            let mut batch_map = self.batch_in_flight.lock().unwrap();
+            let mut batch_map = self.uring().batch_in_flight.lock().unwrap();
             batch_map.insert(
                 batch_id,
                 (Arc::new(AtomicU64::new(0)), Arc::new(Condvar::new())),
@@ -3187,7 +2126,7 @@ impl RawBlockDevice {
 
         // Store buffer objects to keep them alive until they complete
         {
-            let mut stored_objs = self.batched_buffer_objs.lock().unwrap();
+            let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
             let batch_buffers = stored_objs.entry(batch_id).or_default();
             for buffer in &buffers {
                 batch_buffers.push(buffer.clone().unbind());
@@ -3208,26 +2147,29 @@ impl RawBlockDevice {
         let use_odirect = self.use_odirect;
         let use_uring_cmd = self.use_uring_cmd;
         let alignment = self.alignment;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let fixed_buffers_registered = self
+            .uring()
+            .fixed_buffers_registered
+            .load(Ordering::Acquire);
         // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
         let fixed_buffer_regions = if fixed_buffers_registered {
-            let regions = self.fixed_buffer_regions.lock().unwrap();
+            let regions = self.uring().fixed_buffer_regions.lock().unwrap();
             regions.clone()
         } else {
             Vec::new()
         };
         // Get NVMe data for io_uring_cmd
         let nvme_cmd_data = self._build_nvme_cmd_data(0, 0)?;
-        let in_flight_count = Arc::clone(&self.in_flight_count);
-        let queue = Arc::clone(self.queue.as_ref().unwrap());
-        let batch_ready = Arc::clone(self.batch_ready.as_ref().unwrap());
-        let batched_completions = Arc::clone(&self.batched_completions);
-        let batch_in_flight = Arc::clone(&self.batch_in_flight);
+        let in_flight_count = Arc::clone(&self.uring().in_flight_count);
+        let queue = Arc::clone(&self.uring().queue);
+        let batch_ready = Arc::clone(self.uring().batch_ready.as_ref().unwrap());
+        let batched_completions = Arc::clone(&self.uring().batched_completions);
+        let batch_in_flight = Arc::clone(&self.uring().batch_in_flight);
 
         // Additional clones for cleanup on error path
         let batch_in_flight_cleanup = Arc::clone(&batch_in_flight);
         let batched_completions_cleanup = Arc::clone(&batched_completions);
-        let batched_buffer_objs_cleanup = Arc::clone(&self.batched_buffer_objs);
+        let batched_buffer_objs_cleanup = Arc::clone(&self.uring().batched_buffer_objs);
 
         // Release the GIL while submitting I/O operations
         let res = py.allow_threads(move || {
@@ -3318,12 +2260,9 @@ impl RawBlockDevice {
                 }
 
                 {
-                    if let Err(error) = enqueue_if_running(
-                        &queue,
-                        self.shutdown.as_ref().expect("shutdown must exist"),
-                        &in_flight_count,
-                        sub,
-                    ) {
+                    if let Err(error) =
+                        enqueue_if_running(&queue, &self.uring().shutdown, &in_flight_count, sub)
+                    {
                         comp.set(Err(error));
                         let batch_map = batch_in_flight.lock().unwrap();
                         if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
@@ -3650,29 +2589,31 @@ impl RawBlockDevice {
         // Serialize close with fixed-buffer registration. Holding this guard
         // until `closed` is published prevents a concurrent registration from
         // succeeding after the ring has already been torn down.
-        let fixed_regions_state = Arc::clone(&self.fixed_buffer_regions);
-        let mut published_regions = fixed_regions_state.lock().unwrap();
-
         if self.use_iouring {
-            if let (Some(queue), Some(shutdown)) = (&self.queue, &self.shutdown) {
-                stop_submissions(queue, shutdown);
-            }
-            if let Some(batch_ready) = &self.batch_ready {
+            let fixed_regions_state = Arc::clone(&self.uring().fixed_buffer_regions);
+            let mut published_regions = fixed_regions_state.lock().unwrap();
+            stop_submissions(&self.uring().queue, &self.uring().shutdown);
+            if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
 
             let mutex = Mutex::new(());
             let mut guard = mutex.lock().unwrap();
-            while self.in_flight_count.load(Ordering::Relaxed) > 0 {
+            while self.uring().in_flight_count.load(Ordering::Relaxed) > 0 {
                 let (g, _) = self
+                    .uring()
                     .in_flight_cvar
                     .wait_timeout(guard, Duration::from_millis(10))
                     .unwrap();
                 guard = g;
             }
 
-            if self.fixed_buffers_registered.load(Ordering::Acquire) {
-                if let Some(ring) = &self.ring {
+            if self
+                .uring()
+                .fixed_buffers_registered
+                .load(Ordering::Acquire)
+            {
+                if let Some(ring) = &self.uring().ring {
                     let _ = match ring {
                         IoUringWrapper::Standard(ring) => {
                             let ring = ring.lock().unwrap();
@@ -3684,14 +2625,17 @@ impl RawBlockDevice {
                         }
                     };
                 }
-                self.fixed_buffers_registered
+                self.uring()
+                    .fixed_buffers_registered
                     .store(false, Ordering::Release);
                 published_regions.clear();
             }
         }
 
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Some(engine) = self.uring.as_mut() {
+            if let Some(handle) = engine.worker.take() {
+                let _ = handle.join();
+            }
         }
 
         self.device.close().map_err(device_error_to_pyerr)?;
