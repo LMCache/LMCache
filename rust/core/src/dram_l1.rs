@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::object_key_identity::ObjectKeyIdentity;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
+use pyo3::types::{PyDict, PyList};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+type Obj = Py<PyAny>;
+type Keys = Vec<Obj>;
+type Rows = PyResult<Py<PyDict>>;
+
+struct Entry {
+    key: Obj,
+    buffer: Obj,
+    writer: Option<String>,
+    readers: usize,
+    temporary: bool,
+    prefetched: bool,
+    size: usize,
+}
+
+enum Op<'a> {
+    Publish(&'a str, usize),
+    Abort(&'a str),
+    Read(usize),
+    Release(usize),
+    Delete(bool),
+}
+
+impl Entry {
+    // A key has one staged writer or a published value. Return whether
+    // the caller must remove the entry and give the buffer back.
+    fn apply(&mut self, op: &Op<'_>) -> Result<bool, &'static str> {
+        match *op {
+            Op::Publish(tag, _) | Op::Abort(tag) if self.writer.as_deref() != Some(tag) => {
+                return Err("KEY_NOT_EXIST");
+            }
+            Op::Publish(_, count) => {
+                self.writer = None;
+                self.readers = count;
+            }
+            Op::Abort(_) => return Ok(true),
+            Op::Delete(false) if self.writer.is_some() || self.readers > 0 => {
+                return Err("KEY_IS_LOCKED");
+            }
+            Op::Delete(_) => return Ok(true),
+            _ if self.writer.is_some() => return Err("KEY_NOT_EXIST"),
+            Op::Read(0) if self.readers == 0 => return Err("KEY_NOT_READABLE"),
+            Op::Read(count) => self.readers += count,
+            Op::Release(_) if self.readers == 0 => return Err("KEY_IN_WRONG_STATE"),
+            Op::Release(count) => {
+                self.readers = self.readers.saturating_sub(count);
+                if self.readers == 0 {
+                    self.prefetched = false;
+                    return Ok(self.temporary);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[pyclass(frozen, weakref, module = "lmcache.v1.distributed._rust_core")]
+pub(super) struct RustDramL1Manager {
+    #[pyo3(get)]
+    config: Obj,
+    #[pyo3(get)]
+    l1_manager_id: Obj,
+    #[pyo3(get)]
+    backend_type: Obj,
+    pool: Obj,
+    errors: Obj,
+    listeners: Py<PyList>,
+    index: Mutex<HashMap<ObjectKeyIdentity, Entry>>,
+}
+
+fn count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
+    n.py()
+        .import("lmcache.v1.distributed.l1_manager.base")?
+        .call_method1("validate_read_locks", (n,))?
+        .extract()
+}
+
+fn identity(key: &Bound<'_, PyAny>) -> PyResult<ObjectKeyIdentity> {
+    let id = key.getattr("identity")?;
+    ObjectKeyIdentity::new(
+        id.getattr("chunk_hash")?.extract()?,
+        id.getattr("kv_rank")?.extract()?,
+        id.getattr("model_name")?.downcast()?,
+        id.getattr("object_group_id")?.extract()?,
+        Some(id.getattr("cache_salt")?.downcast()?),
+        Some(id.getattr("tags")?.downcast()?),
+    )
+}
+
+impl RustDramL1Manager {
+    fn bytes(&self, py: Python<'_>, filter: fn(&Entry) -> bool) -> usize {
+        let index = self.index.lock_py_attached(py).unwrap();
+        index.values().filter(|e| filter(e)).map(|e| e.size).sum()
+    }
+
+    fn notify(&self, py: Python<'_>, method: &str, keys: Keys) -> PyResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let keys = PyList::new(py, keys)?;
+        for listener in self.listeners.bind(py).to_tuple().iter() {
+            listener.call_method1(method, (&keys,))?;
+        }
+        Ok(())
+    }
+
+    fn run(&self, py: Python<'_>, keys: Keys, op: Op<'_>) -> Rows {
+        let rows = PyDict::new(py);
+        let mut done = Vec::new();
+        let mut deleted = Vec::new();
+        let mut free = Vec::new();
+        let mut index = self.index.lock_py_attached(py).unwrap();
+        for key in keys {
+            let id = identity(key.bind(py))?;
+            let mut buffer = None;
+            let result = index.get_mut(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
+                let remove = entry.apply(&op)?;
+                if !(matches!(op, Op::Publish(_, 0)) && entry.temporary) {
+                    done.push(key.clone_ref(py));
+                }
+                if !remove {
+                    buffer = Some(entry.buffer.clone_ref(py));
+                }
+                Ok(remove)
+            });
+            let status = match result {
+                Err(error) => error,
+                Ok(remove) => {
+                    if remove {
+                        let old = index.remove(&id).unwrap();
+                        deleted.push(old.key);
+                        free.push(old.buffer);
+                    }
+                    "SUCCESS"
+                }
+            };
+            let code = self.errors.getattr(py, status)?;
+            if matches!(op, Op::Read(_) | Op::Publish(_, 1..)) {
+                rows.set_item(key, (code, buffer))?;
+            } else {
+                rows.set_item(key, code)?;
+            }
+        }
+        drop(index);
+        if !free.is_empty() {
+            self.pool.call_method1(py, "free", (free,))?;
+            self.notify(py, "on_l1_keys_deleted_by_manager", deleted)?;
+        }
+        let event = match op {
+            Op::Read(0) | Op::Abort(_) | Op::Delete(_) => return Ok(rows.unbind()),
+            Op::Publish(_, 0) => "on_l1_keys_write_finished",
+            Op::Publish(_, _) => "on_l1_keys_finish_write_and_reserve_read",
+            Op::Read(_) => "on_l1_keys_reserved_read",
+            Op::Release(_) => "on_l1_keys_read_finished",
+        };
+        self.notify(py, event, done)?;
+        Ok(rows.unbind())
+    }
+}
+
+#[pymethods]
+impl RustDramL1Manager {
+    #[new]
+    fn new(py: Python<'_>, config: Obj) -> PyResult<Self> {
+        let base = py.import("lmcache.v1.distributed.l1_manager.base")?;
+        let api = py.import("lmcache.v1.distributed.api")?;
+        let memory = py.import("lmcache.v1.distributed.memory_manager")?;
+        let cfg = config.getattr(py, "memory_config")?;
+        let errors = py.import("lmcache.v1.distributed.error")?;
+        Ok(Self {
+            config,
+            pool: memory.call_method1("L1MemoryManager", (cfg,))?.unbind(),
+            errors: errors.getattr("L1Error")?.unbind(),
+            l1_manager_id: base.call_method0("next_l1_manager_id")?.unbind(),
+            backend_type: api.getattr("L1BackendType")?.getattr("DRAM")?.unbind(),
+            listeners: PyList::empty(py).unbind(),
+            index: Mutex::default(),
+        })
+    }
+
+    #[pyo3(signature=(keys, is_temporary, layout_desc, tag="", *, allow_resident=false))]
+    fn reserve_write(
+        &self,
+        py: Python<'_>,
+        keys: Keys,
+        is_temporary: Vec<bool>,
+        layout_desc: Obj,
+        tag: &str,
+        allow_resident: bool,
+    ) -> Rows {
+        if keys.len() != is_temporary.len() {
+            return Err(PyValueError::new_err("one flag per key required"));
+        }
+        let rows = PyDict::new(py);
+        // A resident key cannot accept a second writer in this single-slot index.
+        let _ = allow_resident;
+        let mut pending = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let rejected = self.errors.getattr(py, "KEY_NOT_WRITABLE")?;
+        let mut index = self.index.lock_py_attached(py).unwrap();
+        for (key, temporary) in keys.into_iter().zip(is_temporary) {
+            let id = identity(key.bind(py))?;
+            if index.contains_key(&id) {
+                rows.set_item(key, (&rejected, py.None()))?;
+            } else if seen.insert(id.clone()) {
+                pending.push((id, key, temporary));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(rows.unbind());
+        }
+        let (code, buffers): (Obj, Vec<Obj>) = self
+            .pool
+            .call_method1(py, "allocate", (layout_desc, pending.len()))?
+            .extract(py)?;
+        let mut wrote = Vec::new();
+        let mut buffers = buffers.into_iter();
+        for (id, key, temporary) in pending {
+            let buffer = buffers.next();
+            rows.set_item(&key, (&code, &buffer))?;
+            if let Some(buffer) = buffer {
+                buffer.call_method1(py, "set_l1_manager", (&self.l1_manager_id,))?;
+                let size = buffer.call_method0(py, "get_size")?.extract(py)?;
+                wrote.push(key.clone_ref(py));
+                let writer = Some(tag.into());
+                let entry = Entry {
+                    key,
+                    buffer,
+                    writer,
+                    readers: 0,
+                    temporary,
+                    prefetched: false,
+                    size,
+                };
+                index.insert(id, entry);
+            }
+        }
+        drop(index);
+        self.notify(py, "on_l1_keys_reserved_write", wrote)?;
+        Ok(rows.unbind())
+    }
+
+    #[pyo3(signature=(keys, tag=""))]
+    fn finish_write(&self, py: Python<'_>, keys: Keys, tag: &str) -> Rows {
+        self.run(py, keys, Op::Publish(tag, 0))
+    }
+
+    #[pyo3(signature=(keys, tag=""))]
+    fn finish_write_and_delete(&self, py: Python<'_>, keys: Keys, tag: &str) -> Rows {
+        self.run(py, keys, Op::Abort(tag))
+    }
+
+    #[pyo3(signature=(keys, read_locks=1, tag=""))]
+    fn finish_write_and_reserve_read(
+        &self,
+        py: Python<'_>,
+        keys: Keys,
+        #[pyo3(from_py_with = count)] read_locks: usize,
+        tag: &str,
+    ) -> Rows {
+        self.run(py, keys, Op::Publish(tag, read_locks))
+    }
+
+    #[pyo3(signature=(keys, read_locks=1))]
+    fn reserve_read(
+        &self,
+        py: Python<'_>,
+        keys: Keys,
+        #[pyo3(from_py_with = count)] read_locks: usize,
+    ) -> Rows {
+        self.run(py, keys, Op::Read(read_locks))
+    }
+
+    fn unsafe_read(&self, py: Python<'_>, keys: Keys) -> Rows {
+        self.run(py, keys, Op::Read(0))
+    }
+
+    #[pyo3(signature=(keys, read_locks=1))]
+    fn finish_read(
+        &self,
+        py: Python<'_>,
+        keys: Keys,
+        #[pyo3(from_py_with = count)] read_locks: usize,
+    ) -> Rows {
+        self.run(py, keys, Op::Release(read_locks))
+    }
+
+    #[pyo3(signature=(keys, force=false))]
+    fn delete(&self, py: Python<'_>, keys: Keys, force: bool) -> Rows {
+        self.run(py, keys, Op::Delete(force))
+    }
+
+    #[pyo3(signature=(force=false))]
+    fn clear(&self, py: Python<'_>, force: bool) -> PyResult<()> {
+        let index = self.index.lock_py_attached(py).unwrap();
+        let keys = index.values().map(|e| e.key.clone_ref(py)).collect();
+        drop(index);
+        self.delete(py, keys, force)?;
+        Ok(())
+    }
+
+    fn is_key_evictable(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let id = identity(key)?;
+        let index = self.index.lock_py_attached(key.py()).unwrap();
+        Ok(index
+            .get(&id)
+            .is_some_and(|e| e.writer.is_none() && e.readers == 0))
+    }
+
+    fn track_prefetch_locked(&self, py: Python<'_>, keys: Keys) -> PyResult<()> {
+        let mut index = self.index.lock_py_attached(py).unwrap();
+        for key in keys {
+            if let Some(e) = index.get_mut(&identity(key.bind(py))?) {
+                e.prefetched = e.readers > 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_prefetch_locked_bytes(&self, py: Python<'_>) -> usize {
+        self.bytes(py, |e| e.prefetched)
+    }
+
+    fn get_staging_memory_usage(&self, py: Python<'_>) -> usize {
+        self.bytes(py, |e| e.writer.is_some())
+    }
+
+    fn register_listener(&self, py: Python<'_>, listener: Obj) -> PyResult<()> {
+        self.listeners.bind(py).append(listener)
+    }
+
+    fn unregister_listener(&self, py: Python<'_>, listener: Obj) -> PyResult<()> {
+        if self.listeners.bind(py).contains(&listener)? {
+            self.listeners.call_method1(py, "remove", (listener,))?;
+        }
+        Ok(())
+    }
+
+    fn touch_keys(&self, py: Python<'_>, keys: Keys) -> PyResult<()> {
+        self.notify(py, "on_l1_keys_accessed", keys)
+    }
+
+    fn get_memory_tags(&self, py: Python<'_>) -> PyResult<Obj> {
+        let api = py.import("lmcache.v1.distributed.api")?;
+        let segment = api.getattr("MemorySegment")?.getattr("DRAM")?;
+        let locality = api.getattr("MemoryResidency")?.getattr("LOCAL")?;
+        Ok(api
+            .call_method1("MemoryTags", (segment, locality))?
+            .unbind())
+    }
+
+    fn get_memory_usage(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
+        self.pool.call_method0(py, "get_memory_usage")?.extract(py)
+    }
+
+    fn get_capacity_bytes(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.get_memory_usage(py)?.1)
+    }
+
+    fn get_l1_memory_desc(&self, py: Python<'_>) -> PyResult<Obj> {
+        self.pool.call_method0(py, "get_l1_memory_desc")
+    }
+
+    fn memcheck(&self, py: Python<'_>) -> PyResult<Obj> {
+        self.pool.call_method0(py, "memcheck")
+    }
+
+    fn report_status(&self, py: Python<'_>) -> Rows {
+        let status = PyDict::new(py);
+        let (used, total) = self.get_memory_usage(py)?;
+        let index = self.index.lock_py_attached(py).unwrap();
+        let writes = index.values().filter(|e| e.writer.is_some()).count();
+        let reads = index.values().filter(|e| e.readers > 0).count();
+        status.set_item("implementation", "rust")?;
+        status.set_item("rust_core_loaded", true)?;
+        status.set_item("backend", "dram")?;
+        status.set_item("is_healthy", self.memcheck(py)?)?;
+        status.set_item("memory_used_bytes", used)?;
+        status.set_item("memory_total_bytes", total)?;
+        status.set_item("total_object_count", index.len())?;
+        status.set_item("write_locked_count", writes)?;
+        status.set_item("staging_object_count", writes)?;
+        status.set_item("read_locked_count", reads)?;
+        Ok(status.unbind())
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.listeners.call_method0(py, "clear")?;
+        self.clear(py, true)?;
+        self.pool.call_method0(py, "close")?;
+        Ok(())
+    }
+}

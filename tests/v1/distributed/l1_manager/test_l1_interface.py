@@ -56,13 +56,30 @@ class RecordingListener(L1ManagerListener):
 
 
 @pytest.fixture
-def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
+def l1(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[L1ManagerInterface]:
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
         lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    if getattr(request, "param", "python") == "rust":
+        # First Party
+        from lmcache.v1.distributed.config import parse_args
+        from lmcache.v1.distributed.l1_manager import create_l1_manager
+
+        native = pytest.importorskip("lmcache.v1.distributed._rust_core")
+        monkeypatch.setattr(DramL1Manager, "__init__", lambda *_: pytest.fail())
+        spec = '{"type":"DRAM-RUST","tag":"host","size_gb":0.001}'
+        cfg = parse_args(["--eviction-policy", "noop", "--l1-manager", spec])
+        manager = create_l1_manager(cfg.l1_manager_config)
+        assert type(manager) is native.RustDramL1Manager
+        yield manager
+        manager.close()
+        return
+
     embedded = DramL1Manager(
         L1ManagerConfig(
             L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name="")
@@ -72,6 +89,10 @@ def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
     embedded.close()
 
 
+both = pytest.mark.parametrize("l1", ["python", "rust"], indirect=True)
+
+
+@both
 def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
     assert isinstance(l1, L1ManagerInterface)
     listener = RecordingListener()
@@ -145,6 +166,7 @@ def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> No
     assert listener.read_finished == [obj_key]
 
 
+@both
 def test_aborted_write_is_never_readable(l1: L1ManagerInterface) -> None:
     assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)][0] is L1Error.SUCCESS
     assert l1.finish_write_and_delete([key(2)]) == {key(2): L1Error.SUCCESS}
@@ -171,6 +193,7 @@ def test_aborted_write_returns_its_memory_to_the_allocator(
     assert l1.get_memory_usage()[0] == used_before
 
 
+@both
 def test_finish_write_and_reserve_read_hands_back_a_locked_object(
     l1: L1ManagerInterface,
 ) -> None:
@@ -183,6 +206,7 @@ def test_finish_write_and_reserve_read_hands_back_a_locked_object(
     assert l1.finish_read([key(3)]) == {key(3): L1Error.SUCCESS}
 
 
+@both
 def test_tags_are_independent_writers(l1: L1ManagerInterface) -> None:
     assert l1.reserve_write([key(4)], [False], LAYOUT, tag="a")[key(4)][0] is (
         L1Error.SUCCESS
@@ -231,6 +255,7 @@ def test_resident_key_needs_allow_resident_to_stage(l1: L1ManagerInterface) -> N
     assert l1.is_key_evictable(key(5)) is True
 
 
+@both
 def test_prefetch_locked_bytes_follow_the_read_lock(l1: L1ManagerInterface) -> None:
     keys = [key(1), key(2), key(3)]
     staged = l1.reserve_write(keys, [False] * 3, LAYOUT, tag="pf")
@@ -249,6 +274,7 @@ def test_prefetch_locked_bytes_follow_the_read_lock(l1: L1ManagerInterface) -> N
     assert l1.get_prefetch_locked_bytes() == 0
 
 
+@both
 def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> None:
     """Once the prefetch's reader is done, a later lock on the same object by
     another reader (e.g. a store to L2) is not counted as prefetch-locked."""
