@@ -306,6 +306,8 @@ def _run_pp_pending_transfers(rank: int, rendezvous: str) -> None:
             else:
                 raise AssertionError("replacement never completed")
             assert connector.complete_store(replacement)
+            connector.end_all_sessions()
+            assert connector.get_store_start("replacement", 8) == 0
 
             dist.barrier()
     finally:
@@ -884,6 +886,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._report_full_prefetch_hits = False
     connector._model_revision = None
     connector._lookups = {}
+    connector._store_submitted_tokens = {}
     connector._kv_groups = ()
     connector._active_sessions = set()
     connector._control_futures = []

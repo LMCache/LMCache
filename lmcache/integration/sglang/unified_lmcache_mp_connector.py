@@ -1676,6 +1676,7 @@ class UnifiedLMCacheMPConnector:
             self.end_session(request_id)
         # PP followers can hold lookups without owning a server session.
         self._lookups.clear()
+        self._store_submitted_tokens.clear()
 
     def clear(self) -> bool:
         self._ensure_heartbeat_started()
