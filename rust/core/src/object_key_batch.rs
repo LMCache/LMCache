@@ -20,8 +20,10 @@ pub(super) enum BatchBuildError {
 
 struct BatchIndex(isize);
 
-impl<'py> FromPyObject<'py> for BatchIndex {
-    fn extract_bound(item: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'py> FromPyObject<'_, 'py> for BatchIndex {
+    type Error = PyErr;
+
+    fn extract(item: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         // SAFETY: item is bound to Python. A null exception clips oversized
         // integers to isize limits, both out of bounds even for negative indexing.
         let index = unsafe { ffi::PyNumber_AsSsize_t(item.as_ptr(), std::ptr::null_mut()) };

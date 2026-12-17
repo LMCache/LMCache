@@ -9,7 +9,7 @@ use object_key_batch::ObjectKeyBatch;
 use object_key_identity::ObjectKeyIdentity;
 use pyo3::prelude::*;
 
-#[pymodule(gil_used = false)]
+#[pymodule]
 fn _rust_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ObjectKeyIdentity>()?;
     module.add_class::<ObjectKeyBatch>()?;

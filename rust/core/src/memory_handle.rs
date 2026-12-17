@@ -5,7 +5,7 @@ use pyo3::types::PyBytes;
 use std::sync::Arc;
 
 /// A read lease over an immutable allocation. Only Rust can issue one.
-#[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
+#[pyclass(frozen, from_py_object, module = "lmcache.v1.distributed._rust_core")]
 #[derive(Clone)]
 pub struct MemoryHandle {
     allocation: Arc<[u8]>,
