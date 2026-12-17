@@ -30,6 +30,17 @@ enum Op<'a> {
     Delete(bool),
 }
 
+impl Op<'_> {
+    fn should_process<K: Clone + Eq + std::hash::Hash>(
+        &self,
+        seen: &mut std::collections::HashSet<K>,
+        id: &K,
+    ) -> bool {
+        !matches!(self, Self::Publish(_, _) | Self::Read(_) | Self::Release(_))
+            || seen.insert(id.clone())
+    }
+}
+
 impl Entry {
     // A key has one staged writer or a published value. Return whether
     // the caller must remove the entry and give the buffer back.
@@ -122,7 +133,7 @@ impl RustDramL1Manager {
         let mut validated = Vec::with_capacity(keys.len());
         for key in keys {
             let id = identity(key.bind(py))?;
-            if matches!(op, Op::Read(_) | Op::Release(_)) && !seen.insert(id.clone()) {
+            if !op.should_process(&mut seen, &id) {
                 continue;
             }
             validated.push((id, key));
@@ -408,5 +419,22 @@ impl RustDramL1Manager {
         self.clear(py, true)?;
         self.pool.call_method0(py, "close")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_publication_processes_each_key_once() {
+        for op in [Op::Publish("", 0), Op::Publish("", 1)] {
+            let mut seen = std::collections::HashSet::new();
+            let keys: Vec<_> = [1, 1, 2, 1]
+                .into_iter()
+                .filter(|id| op.should_process(&mut seen, id))
+                .collect();
+            assert_eq!(keys, vec![1, 2]);
+        }
     }
 }
