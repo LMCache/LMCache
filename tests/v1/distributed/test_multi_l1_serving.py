@@ -215,7 +215,7 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
         ) as read_objects:
             assert read_objects is not None and read_objects[0].tensor is not None
             assert bool(torch.all(read_objects[0].tensor == 9))
-        storage.finish_read_prefetched([keys[1]], l1_owners=result.l1_owners)
+        storage.finish_read([keys[1]], l1_owners=result.l1_owners)
         assert storage.get_l1_usage()[0] == 0
         storage.delete_l2_adapter(0)
         assert storage.report_status()["num_l2_adapters"] == 0

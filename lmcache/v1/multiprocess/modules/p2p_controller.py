@@ -431,7 +431,7 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         if not keys:
             return
-        self._ctx.storage_manager.finish_read_prefetched(keys)
+        self._ctx.storage_manager.finish_read(keys)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(

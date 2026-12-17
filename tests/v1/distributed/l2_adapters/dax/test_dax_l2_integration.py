@@ -133,7 +133,7 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
             assert objects is not None and len(objects) == 1
             _check(objects[0], slot, 73)
         del objects
-        manager.finish_read_prefetched([key])
+        manager.finish_read([key])
     finally:
         manager.close()
 

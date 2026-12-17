@@ -517,7 +517,7 @@ class StorageManager:
                 self._finish_read_objects(good_keys, 1, l1_owners)
                 self._event_bus.publish(
                     Event(
-                        event_type=EventType.SM_READ_PREFETCHED_FINISHED,
+                        event_type=EventType.SM_READ_FINISHED,
                         metadata={
                             "succeeded_keys": good_keys,
                             "failed_keys": bad_keys,
@@ -532,25 +532,31 @@ class StorageManager:
                 )
 
     @enable_tracing(redact=("l1_owners",))
-    def finish_read_prefetched(
+    def finish_read(
         self,
         keys: list[ObjectKey],
         read_locks: int = 1,
         l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
-        """Finish reading prefetched objects.
+        """Release the read locks on objects that have been read.
+
+        This is the single release call of the read path: pass exactly the
+        keys that ``unsafe_read`` returned.
 
         Args:
             keys: Object keys that have been read.
             read_locks: Read locks to release per key (the whole
                 reservation when releasing a lookup's locks).
+            l1_owners: The prefetch result's owner map, as key to the id
+                of the L1 manager that holds it. None when a single L1
+                serves every key.
         """
         finish_result = self._finish_read_objects(keys, read_locks, l1_owners)
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
         failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
         self._event_bus.publish(
             Event(
-                event_type=EventType.SM_READ_PREFETCHED_FINISHED,
+                event_type=EventType.SM_READ_FINISHED,
                 metadata={
                     "succeeded_keys": successful_keys,
                     "failed_keys": failed_keys,
@@ -648,7 +654,7 @@ class StorageManager:
 
         Returns:
             The read locks the caller must release (e.g. with
-            finish_read_prefetched), as key to the id of the L1 manager
+            finish_read), as key to the id of the L1 manager
             holding it. Empty while the task is in progress, which then
             releases them itself, and after its result was queried.
 
@@ -1414,7 +1420,7 @@ class StorageManager:
         return all(checks)
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read_prefetched with l1_owners")
+    @deprecated_interface("finish_read with l1_owners")
     def prepare_read_completion(
         self,
         keys: list[ObjectKey],
@@ -1437,7 +1443,7 @@ class StorageManager:
         return list(self._read_groups(keys, l1_owners).items())
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read_prefetched with l1_owners")
+    @deprecated_interface("finish_read with l1_owners")
     def finish_read_by_owner(self, completion: L1WriteCompletion) -> None:
         """Release one read lock per key on its captured owner after device use.
 
@@ -1451,10 +1457,10 @@ class StorageManager:
             raise ValueError("Read completion requires a registered L1 owner")
         if not self.is_multi_l1:
             # Keep single-L1 traces portable across process-local owner IDs.
-            self.finish_read_prefetched([key for _, keys in completion for key in keys])
+            self.finish_read([key for _, keys in completion for key in keys])
             return
         for owner, keys in completion:
-            self.finish_read_prefetched(keys, l1_owners=dict.fromkeys(keys, owner))
+            self.finish_read(keys, l1_owners=dict.fromkeys(keys, owner))
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]

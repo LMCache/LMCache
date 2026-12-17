@@ -34,7 +34,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 | `GroupedObjectKeys` | One row: `keys` (chunk-ordered, `keys[i]` covers tokens `[i*chunk, (i+1)*chunk)`), `object_group_id`, `layout_desc` (L1 write-buffer layout for L2 loads), `sliding_window_size` (`-1` full attention, `w >= 1` window), `num_kv_readers` (read locks per object of the row). |
 | `PrefetchTaskSpec` | `key_groups` (one `GroupedObjectKeys` per `(object group, kv rank)`, in any order; all of the same `group_size`), `fetching_policy`, `lock_mode`, and the optional completion callbacks `on_lookup_finished` and `on_prefetch_finished`. |
 | `FetchingPolicy` | `"prefix"`: only the longest prefix every row can serve under its window. `"full"`: every found cell of every row; rows are independent, so gaps within a row and columns some rows miss are both allowed. `"whole_chunk"`: like `"full"`, but only columns complete across all rows, with gaps between columns allowed. `"full"` and `"whole_chunk"` refuse sliding-window rows. |
-| `PrefetchLockMode` | `LOCK`: the caller reads the objects and releases them with `finish_read_prefetched`. `NO_LOCK`: warm-up, nothing stays locked; loaded objects are permanent. |
+| `PrefetchLockMode` | `LOCK`: the caller reads the objects and releases them with `finish_read`. `NO_LOCK`: warm-up, nothing stays locked; loaded objects are permanent. |
 | `PrefetchHandle` | Opaque; carries `prefetch_request_id` (`-1` for an already-complete empty request), `external_request_id`, `total_requested_keys`, `submit_time` and the per-row `sliding_windows`. |
 | `PrefetchResult` | `hit_cells`, `l1_hit_cells`, `l2_hit_cells`: one bitmap per row, in `key_groups` order; `l1_hit_count` / `l2_hit_count` properties. `found_cells` reports availability before staging, under every fetching policy; `l1_owners` identifies the managers holding retained locks. |
 | `ipc_key_to_grouped_object_keys` | Builds the rows of a request from an `IPCCacheServerKey`, the chunk hashes, the object groups to read, the per-group layouts and the registration's `AttnWindowDesc`. |
@@ -88,7 +88,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 - `abandon_prefetch_task(handle) -> dict[ObjectKey, L1ManagerId]` gives up a task
   whose status nobody will query. For a finished task it drops the result and
   returns the read locks the caller must release (for example with
-  `finish_read_prefetched`), as key to L1 manager id. It returns an empty map
+  `finish_read`), as key to L1 manager id. It returns an empty map
   for a task still in progress, which releases its own locks when it
   finishes, and for a task whose result was already queried. Keys of a task
   older than their L1 manager's read-lock TTL are left out: that lock has
@@ -184,7 +184,7 @@ reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
 ```
 
 `finish_write(keys, l1_owners)` takes the owners the way
-`finish_read_prefetched` does, but requires them: every caller holds the
+`finish_read` does, but requires them: every caller holds the
 objects `reserve_write` returned, so there is no owner-less completion. The
 caller builds `l1_owners` from those objects with the module-level
 `l1_owners_of(objects)` (it reads `MemoryObj.get_l1_manager()` and raises
@@ -207,9 +207,9 @@ retain their write-TTL lifetime; they cannot be safely routed for an abort.
 `prepare_read_completion` and `finish_read_by_owner` (typed with
 `L1WriteCompletion`) are the read-side pair from before this design. They
 still work but are deprecated (`@deprecated_interface`, one warning per process):
-new callers pass `l1_owners` to `finish_read_prefetched` themselves.
+new callers pass `l1_owners` to `finish_read` themselves.
 
-When tracing is enabled, `finish_write` and `finish_read_prefetched` redact
+When tracing is enabled, `finish_write` and `finish_read` redact
 `l1_owners` and record key-only calls, so process-local owner ids never reach
 the trace. The replay dispatcher keeps the owners of its own `reserve_write`
 replays in `ReplayContext.write_owners` and hands them to the matching
@@ -246,7 +246,7 @@ failed close.
 Prefetch uses synchronous L1 calls and the existing per-manager lock maps. Its
 policy discards redundant copies and returns `PrefetchResult.l1_owners` for retained
 keys. Each session keeps its own owner map. `read_prefetched_results`,
-`finish_read_prefetched` and `unsafe_read` take that map as `l1_owners`;
+`finish_read` and `unsafe_read` take that map as `l1_owners`;
 with it, each key goes exactly to its owner. Without it a single L1 serves
 every key, as before. With several L1s the storage manager probes them in
 placement order with `unsafe_read` and the first L1 holding the key

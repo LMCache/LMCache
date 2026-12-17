@@ -144,7 +144,7 @@ def lend_keys(
 ) -> tuple[BorrowingMockL2Adapter, dict[ObjectKey, int]]:
     """Store ``keys`` at a borrowing mock's fake owner and borrow them through a
     LOCK prefetch; return the borrower and the read owners the caller must
-    release with ``finish_read_prefetched``."""
+    release with ``finish_read``."""
     layout = make_layout()
     adapter = adapter_by_id(sm, adapter_id)
     assert isinstance(adapter, BorrowingMockL2Adapter)
@@ -573,7 +573,7 @@ class TestStorageManagerRuntimeAdapters:
                 sm.delete_l2_adapter(adapter_id, timeout=5.0)
             assert adapter_id not in active_adapter_ids(sm)
             assert adapter.get_local_borrow_count() == 2
-            sm.finish_read_prefetched(keys, l1_owners=owners)
+            sm.finish_read(keys, l1_owners=owners)
             sm.delete_l2_adapter(adapter_id, timeout=5.0)
             assert adapter.get_local_borrow_count() == 0
             assert wait_for_condition(lambda: adapter.debug_get_locked_key_count() == 0)

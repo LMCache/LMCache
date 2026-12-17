@@ -878,7 +878,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
-        #  and will be deleted after finish_read_prefetched, when we touch all keys,
+        #  and will be deleted after finish_read, when we touch all keys,
         #  these keys has been deleted and will not be touched.
         self._ctx.storage_manager.touch_cached_keys(obj_keys)
 
