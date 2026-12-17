@@ -29,11 +29,13 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
     add_storage_manager_args,
+    default_devdax_root,
     parse_args_to_config,
     requires_single_l1_memory_region,
 )
@@ -60,7 +62,11 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureErro
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import (
+    StorageManager,
+    l1_owners_of,
+    resolve_devdax_path,
+)
 from lmcache.v1.multiprocess.config import add_mp_server_args
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
@@ -212,6 +218,85 @@ def test_devdax_config_validates_offset(tmp_path):
         )
     config = L1MemoryManagerConfig(**kwargs, devdax_offset_in_bytes=2 * 4096)
     assert config.devdax_offset_in_bytes == 2 * 4096
+
+
+def test_devdax_config_validates_root(tmp_path):
+    allowed_dir = tmp_path / "dax"
+    allowed_dir.mkdir()
+    path = _make_mmap_file(allowed_dir)
+
+    with pytest.raises(ValueError, match="devdax_root requires devdax_path"):
+        L1MemoryManagerConfig(
+            size_in_bytes=4096,
+            use_lazy=False,
+            shm_name="",
+            devdax_root=str(allowed_dir),
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        L1MemoryManagerConfig(
+            size_in_bytes=4096,
+            use_lazy=False,
+            shm_name="",
+            devdax_path=path,
+            devdax_root="   ",
+        )
+    with pytest.raises(ValueError, match="must stay within devdax_root"):
+        L1MemoryManagerConfig(
+            size_in_bytes=4096,
+            use_lazy=False,
+            shm_name="",
+            devdax_path=path,
+            devdax_root=str(tmp_path / "other"),
+        )
+
+    cfg = L1MemoryManagerConfig(
+        size_in_bytes=4096,
+        use_lazy=False,
+        shm_name="",
+        devdax_path=path,
+        devdax_root=str(allowed_dir),
+    )
+    assert cfg.devdax_root == str(allowed_dir)
+
+    parsed = DevDaxL1ManagerConfig.from_dict(
+        {
+            "type": "DEVDAX",
+            "tag": "dax",
+            "size_gb": 1,
+            "path": path,
+            "root": str(allowed_dir),
+        },
+        defaults=EvictionConfig(eviction_policy="LRU"),
+    )
+    assert parsed.memory_config.devdax_root == str(allowed_dir)
+
+
+def test_default_devdax_root_and_resolve(tmp_path):
+    assert default_devdax_root("/dev/dax/dax0.0") == "/dev/dax"
+    dax_dir = tmp_path / "dax"
+    dax_dir.mkdir()
+    primary = dax_dir / "arena0"
+    primary.write_bytes(b"")
+    assert default_devdax_root(str(primary)) == os.path.realpath(dax_dir)
+
+    inside = dax_dir / "sub" / "arena1"
+    inside.parent.mkdir()
+    inside.write_bytes(b"")
+    assert resolve_devdax_path(
+        str(dax_dir / "sub" / ".." / "sub" / "arena1"), str(dax_dir)
+    ) == os.path.realpath(inside)
+
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"")
+    for bad in (
+        str(outside),
+        str(dax_dir / ".." / "outside.bin"),
+        str(dax_dir),
+        "",
+    ):
+        with pytest.raises(L1ReconfigureError) as exc_info:
+            resolve_devdax_path(bad, str(dax_dir))
+        assert exc_info.value.status_code == 400
 
 
 def test_devdax_allocator_uses_mmap_backing_file(tmp_path):
@@ -414,13 +499,13 @@ def test_storage_manager_routes_l1_devdax_reconfigure(tmp_path: Path) -> None:
         assert primary_status.device_path == primary
         assert primary_status.is_primary is True
 
-        # An uninterpretable user path is a 404 lookup miss through the full
-        # manager chain rather than an unhandled 500.
+        # An uninterpretable user path is rejected by root validation with 400
+        # rather than raising an unhandled 500.
         with pytest.raises(L1ReconfigureError) as nul_lookup_miss:
             storage_manager.remove_l1_devdax_device(
                 "bad\x00path", DevDaxRemoveMode.DRAIN
             )
-        assert nul_lookup_miss.value.status_code == 404
+        assert nul_lookup_miss.value.status_code == 400
 
         added = storage_manager.add_l1_devdax_device(extra, 4096)
         assert added.device_path == extra
@@ -942,8 +1027,32 @@ def test_cli_parses_l1_devdax_path(tmp_path):
 
     mem_cfg = config.l1_manager_config.memory_config
     assert mem_cfg.devdax_path == path
+    assert mem_cfg.devdax_root is None
     assert mem_cfg.use_lazy is False
     assert mem_cfg.shm_name == ""
+
+
+def test_cli_parses_l1_devdax_root(tmp_path):
+    root = tmp_path / "dax"
+    root.mkdir()
+    path = _make_mmap_file(root)
+    config = _parse_mp_storage_args(
+        [
+            "--l1-size-gb",
+            "1",
+            "--eviction-policy",
+            "LRU",
+            "--no-l1-use-lazy",
+            "--shm-name",
+            "",
+            "--l1-devdax-path",
+            path,
+            "--l1-devdax-root",
+            str(root),
+        ]
+    )
+
+    assert config.l1_manager_config.memory_config.devdax_root == str(root)
 
 
 def test_cli_parses_l1_devdax_offset_gb(tmp_path):

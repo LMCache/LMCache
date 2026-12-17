@@ -527,6 +527,12 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        The range must fit within the device, and offset and size must be
        multiples of the device alignment.
        ``--l1-manager`` key: ``offset_gb``.
+   * - ``--l1-devdax-root``
+     - *(parent of ``--l1-devdax-path``)*
+     - Directory root that runtime Device-DAX reconfiguration
+       (``POST /reconfigure/dax/l1/add`` and ``remove``) is allowed to address.
+       Defaults to the parent directory of ``--l1-devdax-path`` (for example
+       ``/dev`` for ``/dev/dax0.0``). ``--l1-manager`` key: ``root``.
    * - ``--l1-mlock``
      - ``False``
      - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
