@@ -1114,11 +1114,15 @@ jobs:
                 test "$(docker image inspect --format '{{.Architecture}}' "${IMAGE}")" = "${{ matrix.arch }}"
                 docker run --rm -e SHARED_DIR=/out -v "$PWD/client-payload-out:/out" "${IMAGE}"
                 test -f client-payload-out/lmcache/__init__.py
-                minors="$(ls client-payload-out/lmcache/lmcache_native.cpython-3*.so | sed -E 's/.*cpython-3([0-9]+)-.*/3.\1/')"
-                test -n "${minors}"
-                for minor in ${minors}; do
-                  test -n "$(ls client-payload-out/grpc/_cython/cygrpc.cpython-${minor/./}-*.so)"
-                  docker run --rm -v "$PWD/client-payload-out:/p:ro" "python:${minor}-slim" sh -c \
+                shopt -s nullglob
+                natives=(client-payload-out/lmcache/lmcache_native.cpython-3*.so)
+                test "${#natives[@]}" -gt 0
+                for native in "${natives[@]}"; do
+                  tag="${native##*cpython-}"
+                  tag="${tag%%-*}"
+                  grpc_ext=(client-payload-out/grpc/_cython/cygrpc.cpython-"${tag}"-*.so)
+                  test "${#grpc_ext[@]}" -eq 1
+                  docker run --rm -v "$PWD/client-payload-out:/p:ro" "python:${tag:0:1}.${tag:1}-slim" sh -c \
                     "pip install -q --root-user-action=ignore typing_extensions && PYTHONPATH=/p python -c 'import grpc, sys; from importlib.metadata import version; assert grpc.__file__.startswith(\"/p/\"); print(sys.version.split()[0], version(\"lmcache-client\"), grpc.__version__)'"
                 done
 
