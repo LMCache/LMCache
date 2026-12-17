@@ -137,6 +137,7 @@ def test_store_owner_callback_round_trip(
         stores_unfull_chunks=True,
         storage_manager=storage,
         event_bus=MagicMock(),
+        layout_desc_registry=MagicMock(),
         resolve_obj_keys=lambda *_args: full_chunk_keys,
         resolve_unfull_chunk_obj_keys=lambda *_args: keys,
     )
@@ -160,7 +161,7 @@ def test_store_owner_callback_round_trip(
         token_hasher=TokenHasher(2),
         event_backend=backend,
     )
-    monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
+    module._cache_contexts[1] = entry
     try:
         _, succeeded = module.store(
             cast(
@@ -194,7 +195,11 @@ def test_store_owner_callback_round_trip(
         # behind the stream wait, before any copy.
         release_kind, release_encoded = queued[0]
         assert release_kind == "release_imported_event"
-        assert msgspec.msgpack.decode(release_encoded, type=tuple[int, int]) == (1, 7)
+        assert msgspec.msgpack.decode(release_encoded, type=tuple[int, int, int]) == (
+            1,
+            0,
+            7,
+        )
         # A failed store aborts every reservation once its copies drain,
         # routed by the owner each reservation had before any copy ran.
         assert order == ["callback", "copy", "copy", "record", "callback"]
@@ -207,8 +212,9 @@ def test_store_owner_callback_round_trip(
         }
         if not succeeded:
             assert all(obj.is_valid() for obj in copied)
-        module.close()
+        module._device_host_func_dispatcher._drain_once()
         cache_context.release_imported_event.assert_called_once_with(7)
+        module.close()
         for index, manager in enumerate(managers):
             # close() drained the queue: an aborted store left no staging behind.
             assert manager.report_status()["staging_object_count"] == 0

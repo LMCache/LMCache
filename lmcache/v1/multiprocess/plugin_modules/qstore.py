@@ -163,6 +163,8 @@ class _QRingState:
         num_alloc: The ring's allocation count at the worker's last report.
         pending_stores: ``(completion event, ring block ids)`` of stores whose
             copies may still be running.
+        generation: Monotonic registration generation matching the paired
+            ``ContextEntry`` in ``_q_contexts``.
     """
 
     q_caches: KVCache
@@ -172,6 +174,7 @@ class _QRingState:
     worker_id: int = -1
     num_alloc: int = 0
     pending_stores: list[tuple[Any, list[int]]] = field(default_factory=list)
+    generation: int = 0
 
     def reconcile_completed_stores(self) -> None:
         """Drop the blocks of completed stores from the used view."""
@@ -197,6 +200,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
     module_name = "qstore"
     # Requires the LMCache-driven transfer path to exist.
     module_dependencies = (LMCacheDrivenTransferModule,)
+    _next_generation: int = 0
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -241,6 +245,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         # Per-ring state for SDK retrieves into the ring, keyed like
         # _q_contexts and guarded by the same lock.
         self._q_rings: dict[int, _QRingState] = {}
+        self._next_generation: int = 0
         # Guards all reads/writes of _q_contexts. The reaper mutates it
         # outside the request handlers, so register/unregister/store and
         # report_status all serialize through this lock. Held only for dict
@@ -557,6 +562,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             model_name, world_size
         )
         with self._lock:
+            self._next_generation += 1
+            generation = self._next_generation
             self._q_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
                 model_name=model_name,
@@ -565,11 +572,13 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
+                generation=generation,
             )
             self._q_rings[instance_id] = _QRingState(
                 q_caches=list(q_caches),
                 model_name=model_name,
                 world_size=world_size,
+                generation=generation,
             )
 
         logger.info(
@@ -779,7 +788,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 logger.exception("Cannot store Q keys due to exception")
             finally:
                 event_backend.record_event(event, cache_context.stream)
-                self._track_store_completion(instance_id, gpu_block_ids)
+                self._track_store_completion(
+                    instance_id, entry.generation, gpu_block_ids
+                )
                 # Fail closed: commit the reserved objects only when every chunk
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = len(all_dict) if store_succeeded else 0
@@ -820,7 +831,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         return event_backend.export_event(event, cache_context.device), store_succeeded
 
     def _track_store_completion(
-        self, instance_id: int, gpu_block_ids: list[list[int]]
+        self, instance_id: int, generation: int, gpu_block_ids: list[list[int]]
     ) -> None:
         """Remember a store's ring blocks until its copies have completed.
 
@@ -829,6 +840,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
         Args:
             instance_id: The worker instance the ring is registered under.
+            generation: Registration generation of the ring that ran the store;
+                completions for replaced generations are ignored.
             gpu_block_ids: The store's ring block ids, per group.
         """
         done = torch_dev.Event()
@@ -836,7 +849,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         block_ids = [block_id for group in gpu_block_ids for block_id in group]
         with self._lock:
             state = self._q_rings.get(instance_id)
-            if state is not None:
+            if state is not None and state.generation == generation:
                 state.pending_stores.append((done, block_ids))
 
     @request_handler()
@@ -933,13 +946,20 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             ring or the model's KV registration is unknown, or a piece is out
             of range, repeated, or in a block vLLM holds.
         """
-        ring = self.get_and_touch_context_entry(instance_id)
-        kv = self._layout_entry(key.model_name, key.world_size)
+        now = time.monotonic()
+        ring: ContextEntry | None = None
         used: set[int] | None = None
         with self._lock:
+            entry = self._q_contexts.get(instance_id)
             state = self._q_rings.get(instance_id)
-            if state is not None:
+            if (
+                entry is not None
+                and state is not None
+                and entry.generation == state.generation
+            ):
+                entry.last_seen = now
                 state.reconcile_completed_stores()
+                ring = entry
                 used = set(state.used_blocks)
         if ring is None or used is None:
             logger.warning(
@@ -949,6 +969,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 instance_id,
             )
             return None
+        kv = self._layout_entry(key.model_name, key.world_size)
         if kv is None:
             logger.warning(
                 "Rejecting %s for request_id=%s: no registration of %r",
@@ -957,6 +978,17 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 key.model_name,
             )
             return None
+        with self._lock:
+            current = self._q_contexts.get(instance_id)
+            if current is not ring or current.generation != ring.generation:
+                logger.warning(
+                    "Rejecting %s for request_id=%s: Q ring registration for "
+                    "instance %d changed",
+                    op,
+                    key.request_id,
+                    instance_id,
+                )
+                return None
         pieces = _ring_pieces(ring.cache_context)
         num_layers, num_blocks = len(pieces), pieces[0].shape[0]
         bad = sorted(
@@ -1129,7 +1161,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         submit_callback_to_stream(
             cache_context.cupy_stream,
             "release_imported_event",
-            (instance_id, import_token),
+            (instance_id, kv.generation, import_token),
         )
 
     @request_handler(

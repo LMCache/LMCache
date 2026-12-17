@@ -217,11 +217,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
         token_hasher=TokenHasher(256),
         event_backend=cast(Any, backend),
     )
-    monkeypatch.setattr(
-        module,
-        "get_and_touch_context_entry",
-        lambda instance_id: entry,
-    )
+    module._cache_contexts[1] = entry
     key = SimpleNamespace(
         request_id="request",
         cache_salt="",
@@ -247,8 +243,8 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     # right behind the wait; the callback payload decodes as registered.
     assert held == [("remote", handle) for handle in imported_handles]
     assert callbacks == [
-        ("release_imported_event", (1, 0)),
-        ("release_imported_event", (1, 1)),
+        ("release_imported_event", (1, 0, 0)),
+        ("release_imported_event", (1, 0, 1)),
     ]
     for kind, payload in callbacks:
         decoder = msgspec.msgpack.Decoder(type=NoopDispatcher.payload_types[kind])

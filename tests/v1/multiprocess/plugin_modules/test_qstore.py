@@ -631,7 +631,9 @@ def test_ring_imports_are_held_on_the_workers_kv_registration(stub_device) -> No
         time.monotonic(),
         event_backend=stub_device,
     )
-    kv_context = kv_module.get_and_touch_context_entry.return_value.cache_context
+    kv_entry = kv_module.get_and_touch_context_entry.return_value
+    kv_entry.generation = 3
+    kv_context = kv_entry.cache_context
     kv_context.hold_imported_event.return_value = 7
 
     with patch.object(qstore_mod, "submit_callback_to_stream") as submit:
@@ -639,7 +641,7 @@ def test_ring_imports_are_held_on_the_workers_kv_registration(stub_device) -> No
 
     kv_module.get_and_touch_context_entry.assert_called_once_with(1)
     ring_context.hold_imported_event.assert_not_called()
-    assert submit.call_args.args[1:] == ("release_imported_event", (1, 7))
+    assert submit.call_args.args[1:] == ("release_imported_event", (1, 3, 7))
 
 
 def test_ring_imports_without_kv_registration_synchronize(stub_device) -> None:
