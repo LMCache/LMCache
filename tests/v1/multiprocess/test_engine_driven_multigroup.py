@@ -36,7 +36,12 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -559,7 +564,7 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     the request's L1 owners."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
-    owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    owners = {_obj_key(1, 0): L1ManagerId(0), _obj_key(1, 1): L1ManagerId(1)}
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,

@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
 
 logger = init_logger(__name__)
@@ -60,7 +60,7 @@ class ReplayContext:
     """
 
     sm: StorageManager
-    write_owners: dict[ObjectKey, int] = field(default_factory=dict)
+    write_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
     open_read_contexts: dict[tuple[ObjectKey, ...], deque[AbstractContextManager]] = (
         field(default_factory=dict)
     )

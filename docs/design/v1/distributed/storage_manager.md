@@ -60,7 +60,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   hit count.
 - `wait_prefetch_status(handle, timeout) -> bool` blocks until the result is
   published or the timeout elapses; it does not consume the result.
-- `abandon_prefetch_task(handle) -> dict[ObjectKey, int]` gives up a task
+- `abandon_prefetch_task(handle) -> dict[ObjectKey, L1ManagerId]` gives up a task
   whose status nobody will query. For a finished task it drops the result and
   returns the read locks the caller must release (for example with
   `finish_read_prefetched`), as key to L1 manager id. It returns an empty map
@@ -134,7 +134,12 @@ key to the first L1 in placement order, except unfull-chunk keys
 `l1_manager/l1-manager-types.md` for the policy registry.
 
 `BaseL1Manager.reserve_write` stamps each new object with its process-local
-integer `l1_manager_id`, including direct and prefetch reservations.
+`l1_manager_id`, including direct and prefetch reservations. The id has the
+type `L1ManagerId` (a `NewType` over `int`, imported from
+`lmcache/v1/distributed/api.py`):
+an L1 manager creates it at construction, and callers only compare it, use it
+as a dict key and pass it back. It is never persisted or sent to another
+process.
 `MemoryObj` starts unowned, rejects a different live owner, and resets
 ownership when an allocator reuses an object for a new lifetime. The tag is not
 a writer tag, key field, or serialized `MemoryObjMetadata` field. The manager

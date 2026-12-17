@@ -5,17 +5,17 @@
 from typing import Any, Callable
 
 # First Party
-from lmcache.v1.distributed.api import MemoryTags
+from lmcache.v1.distributed.api import L1ManagerId, MemoryTags
 from lmcache.v1.multiprocess.object_group_transfer import build_dma_contexts
 
 
-def no_l1(l1_manager_id: int) -> MemoryTags:
+def no_l1(l1_manager_id: L1ManagerId) -> MemoryTags:
     """A lookup for tests whose objects no L1 owns."""
     raise LookupError(f"No L1 manager {l1_manager_id} in this test")
 
 
 def attach_dma_contexts(
-    cache_context: Any, get_l1_memory_tags: Callable[[int], MemoryTags] = no_l1
+    cache_context: Any, get_l1_memory_tags: Callable[[L1ManagerId], MemoryTags] = no_l1
 ) -> Any:
     """Give a mocked cache context its DMA contexts and return it.
 

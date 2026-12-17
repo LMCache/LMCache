@@ -22,6 +22,7 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -469,12 +470,12 @@ class LMCacheDrivenTransferModule(
         self._device_host_func_dispatcher.register(
             "finish_write",
             self._finish_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "abort_write",
             self._abort_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "finish_read_prefetched",
@@ -525,7 +526,7 @@ class LMCacheDrivenTransferModule(
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
 
-    def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _finish_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Admit a store's reserved objects once their device copies landed.
 
         Args:
@@ -535,7 +536,7 @@ class LMCacheDrivenTransferModule(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
 
-    def _abort_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
 
         Args:
@@ -1209,7 +1210,7 @@ class LMCacheDrivenTransferModule(
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
             # Captured before any copy runs, so a failed store aborts per owner.
-            l1_owners: dict[ObjectKey, int] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -1793,7 +1794,7 @@ class LMCacheDrivenTransferModule(
         key: IPCCacheServerKey,
         obj_keys: list[ObjectKey],
         block_ids: list[list[int]],
-        l1_owners: dict[ObjectKey, int],
+        l1_owners: dict[ObjectKey, L1ManagerId],
         chunk_size: int,
     ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.

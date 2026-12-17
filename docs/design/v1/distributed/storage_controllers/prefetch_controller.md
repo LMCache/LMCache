@@ -70,7 +70,7 @@ PrefetchController(l1_managers, l1_manager_descriptors,
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
 wait_prefetch_result(request_id, timeout) -> bool            # does not consume
-abandon_prefetch_request(request_id) -> dict[ObjectKey, int]  # read locks to release
+abandon_prefetch_request(request_id) -> dict[ObjectKey, L1ManagerId]  # read locks to release
 add_adapter(adapter_id, adapter, descriptor) / request_remove_adapter(adapter_id)
 start() / stop()
 ```

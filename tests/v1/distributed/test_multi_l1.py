@@ -16,6 +16,7 @@ import torch
 # First Party
 from lmcache.cli.commands.trace._dispatch import ReplayContext, build_default_dispatcher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -47,6 +48,8 @@ import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+# An id no L1 manager in these tests was given.
+UNREGISTERED_L1 = L1ManagerId(2**62)
 StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
 
 
@@ -128,7 +131,7 @@ def test_policy_sees_the_request_keys_and_manager_ids_on_every_call(
 
     def answer(
         keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         calls.append((list(keys), [m.l1_manager_id for m in l1_managers]))
         return {l1_managers[0].l1_manager_id: keys}
 
@@ -196,9 +199,9 @@ def test_invalid_policy_answers_raise_before_any_reservation(
 
     def answer(
         keys: list[ObjectKey], _l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         if bad == "unregistered":
-            return {primary_id: [keys[0]], 2**62: [keys[1]]}
+            return {primary_id: [keys[0]], UNREGISTERED_L1: [keys[1]]}
         if bad == "duplicate":
             return {primary_id: keys, fallback_id: [keys[1]]}
         return {primary_id: keys[:1]}
@@ -248,7 +251,7 @@ def test_unknown_or_unset_owner_is_not_guessed(storage_factory: StorageFactory) 
     with pytest.raises(ValueError, match="no L1 owner"):
         l1_owners_of({key(1): obj})
     with pytest.raises(ValueError, match="registered L1 owner"):
-        store.finish_write([key(1)], {key(1): 2**62})
+        store.finish_write([key(1)], {key(1): UNREGISTERED_L1})
     with pytest.raises(ValueError, match="registered L1 owner"):
         store.finish_write([key(1)], {})
 
@@ -264,7 +267,7 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     # An owner id that is not a registered L1, or a missing owner, is an error.
     for operation in (store.finish_read_prefetched, store.unsafe_read):
         with pytest.raises(ValueError, match="registered L1 owner"):
-            operation([key(1)], l1_owners={key(1): 2**62})
+            operation([key(1)], l1_owners={key(1): UNREGISTERED_L1})
         with pytest.raises(ValueError, match="registered L1 owner"):
             operation([key(1)], l1_owners={})
     assert store.l1_managers() == list(managers)
@@ -272,7 +275,7 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     for manager in managers:
         assert store.get_l1_memory_tags(manager.l1_manager_id) == DRAM_LOCAL
     with pytest.raises(LookupError):
-        store.get_l1_memory_tags(2**62)
+        store.get_l1_memory_tags(UNREGISTERED_L1)
     # Two DRAM L1s are ambiguous for a tag lookup; no L1 is CXL.
     with pytest.raises(ValueError, match="found 2"):
         store.get_l1_manager_by_tags(DRAM_LOCAL)

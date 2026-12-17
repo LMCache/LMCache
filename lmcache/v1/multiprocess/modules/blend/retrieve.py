@@ -28,7 +28,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
@@ -556,7 +556,7 @@ class RetrieveMixin:
         all_obj_keys: list[ObjectKey],
         n_read: int,
         stream: Any,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> int:
         """Release the sparse-prefetch read locks of the scattered matches.
 
@@ -582,7 +582,7 @@ class RetrieveMixin:
                     stream, "finish_read_prefetched", release_keys
                 )
             else:
-                groups: dict[int, list[ObjectKey]] = {}
+                groups: dict[L1ManagerId, list[ObjectKey]] = {}
                 for key in release_keys:
                     groups.setdefault(l1_owners[key], []).append(key)
                 submit_callback_to_stream(

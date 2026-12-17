@@ -14,7 +14,12 @@ import enum
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -69,7 +74,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 class _L1TagLookup(AttachedDMA):
     """The storage manager's L1 tag lookup, held with the DMA contexts."""
 
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
+    def __init__(self, get_l1_memory_tags: Callable[[L1ManagerId], MemoryTags]) -> None:
         self.get_l1_memory_tags = get_l1_memory_tags
 
     def close(self) -> None:
@@ -144,7 +149,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
+    get_l1_memory_tags: Callable[[L1ManagerId], MemoryTags],
 ) -> None:
     """Build and attach one context per engine.
 
