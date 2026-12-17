@@ -112,7 +112,7 @@ _GRPC_MODULE_TYPES = (
     ExtServerModuleRouter,
 )
 
-_GRPC_SERVICE_NAME_OVERRIDES = {
+_GRPC_SERVICE_NAME_OVERRIDES: dict[type[object], str] = {
     EngineDrivenTransferModule: "EngineDrivenService",
     LMCacheDrivenTransferModule: "LMCacheDrivenService",
     ExtServerModuleRouter: "ExtensionService",
@@ -140,7 +140,7 @@ _GRPC_SERVER_MODES = ["sync", "aio", _NATIVE_MODE]
 
 @dataclass
 class _Calls:
-    lookup: tuple[IPCCacheServerKey, int] | None = None
+    lookup: tuple[IPCCacheServerKey, int, str | None] | None = None
     allocation: tuple[int, str, list[BlockAllocationRecord]] | None = None
     clear_force: bool | None = None
 
@@ -153,8 +153,10 @@ def grpc_client(
 
     class FakeModules:
         @request_handler(HandlerType.BLOCKING)
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
-            calls.lookup = (key, tp_size)
+        def lookup(
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+        ) -> None:
+            calls.lookup = (key, tp_size, engine_id)
 
         @request_handler(
             HandlerType.BLOCKING,
@@ -307,7 +309,7 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
 
     lookup_codec = registry.by_full_name["lmcache.mp.LookupService.Lookup"]
     assert lookup_codec.operation == "lookup"
-    assert lookup_codec.payload_types == (IPCCacheServerKey, int)
+    assert lookup_codec.payload_types == (IPCCacheServerKey, int, str | None)
     assert lookup_codec.response_type is type(None)
 
     store_codec = registry.by_full_name["lmcache.mp.LMCacheDrivenService.Store"]
@@ -700,7 +702,9 @@ def test_generated_grpc_services_communicate_end_to_end(
     )
 
     assert client.lookup(key, 2).result(timeout=5) is None
-    assert calls.lookup == (key, 2)
+    assert calls.lookup == (key, 2, None)
+    assert client.lookup(key, 2, "replica").result(timeout=5) is None
+    assert calls.lookup == (key, 2, "replica")
     assert client.store(key, 7, [[1, 2], [3]], b"input-event").result(5) == (
         b"output-event",
         True,

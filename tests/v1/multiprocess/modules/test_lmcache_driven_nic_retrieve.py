@@ -85,7 +85,7 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         event_bus=SimpleNamespace(
             publish=lambda event: None, publish_on_stream=publish_on_stream
         ),
-        resolve_obj_keys=lambda key, group_ids, token_hasher: [["k0", "k1"]],
+        resolve_obj_keys=lambda *_args: [["k0", "k1"]],
     )
     module: Any = transfer.LMCacheDrivenTransferModule(cast(Any, ctx))
     backend = FakeEventBackend()
