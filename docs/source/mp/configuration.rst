@@ -481,7 +481,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - Size in GB of a separate host DRAM pool that stores unfull chunks
        (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
        stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
-       no pool, and the server stores no unfull chunks.
+       no pool, and the server stores no unfull chunks. An unfull chunk that
+       its own request has stored over (with a longer one on the hit grid)
+       is evicted first, so the pool keeps the unfull chunks still waiting
+       to be read.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
