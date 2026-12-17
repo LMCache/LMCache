@@ -38,6 +38,7 @@ Each server runs its own chain; no server waits for another's ack.
 When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
 Each server that reported more than the minimum gets a `free_lookup_locks` for
 `[min, hits)`, because those chunks are locked but will never be retrieved.
+`get_full_hit_tokens()` is the minimum of the servers' attention coverage.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.

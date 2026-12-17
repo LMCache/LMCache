@@ -175,6 +175,7 @@ def test_covered_boundary_frozen_only_when_a_lookup_is_sent():
     connector._reserve_last_token_for_lookup = False
     connector._save_unfull_chunk = False
     connector._hit_alignment_tokens = CHUNK_SIZE
+    connector._boundary_state_groups = []
     connector._connector_stats = MagicMock()
     connector.lazy_offload = False
 
@@ -213,6 +214,7 @@ def _shrink_connector(covered_chunks: int = 4):
     connector._reserve_last_token_for_lookup = False
     connector._save_unfull_chunk = False
     connector._hit_alignment_tokens = CHUNK_SIZE
+    connector._boundary_state_groups = []
     connector._connector_stats = MagicMock()
     connector.lazy_offload = False
 

@@ -961,6 +961,19 @@ class LMCacheMPSchedulerAdapter:
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
 
+    def get_full_hit_tokens(self, request_id: str) -> int:
+        """Return how far LMCache holds a looked-up prompt's attention data.
+
+        Args:
+            request_id: The ID of the lookup request.
+
+        Returns:
+            The token count, see LookupState.get_full_hit_tokens; 0 if the
+            request has no lookup.
+        """
+        lookup = self._lookups.get(request_id)
+        return lookup.get_full_hit_tokens() if lookup is not None else 0
+
     def num_blocks_per_chunk(self) -> int:
         """
         Returns:
