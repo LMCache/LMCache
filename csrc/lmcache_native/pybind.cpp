@@ -267,6 +267,7 @@ PYBIND11_MODULE(lmcache_native, m) {
                   "Create the singleton PeriodicEventNotifier. "
                   "Idempotent -- second call is a no-op.")
       .def_static("get", &PeriodicEventNotifier::get,
+                  py::call_guard<py::gil_scoped_release>(),
                   "Get the singleton instance, or None if not created.")
       .def_static("shutdown", &PeriodicEventNotifier::shutdown,
                   py::call_guard<py::gil_scoped_release>(),
