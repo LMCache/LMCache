@@ -253,15 +253,20 @@ def _tq_fused_store_mse(
     MSE_BITS: tl.constexpr,
     N_CENTROIDS: tl.constexpr,
     BLOCK_GRP: tl.constexpr = 16,
+    ROWS_PER_LAYER=0,
+    stride_cache_layer=0,
 ):
     """Fused MSE quantize + pack + store.
 
     Performs binary-search bucketize, MSE index packing, norm storage,
-    and value quantization in one kernel.
+    and value quantization in one kernel. Layer row counts and cache strides
+    are runtime arguments rather than specializing on every object length.
     """
-    pid = tl.program_id(0)
-    token_idx = pid // H
-    head_idx = pid % H
+    row = tl.program_id(0)
+    layer = tl.program_id(1)
+    pid = layer * ROWS_PER_LAYER + row
+    token_idx = row // H
+    head_idx = row % H
 
     slot = tl.load(Slot_mapping_ptr + token_idx)
     if slot < 0:
@@ -269,7 +274,10 @@ def _tq_fused_store_mse(
     blk = slot // BLOCK_SIZE
     off = slot % BLOCK_SIZE
     slot_base = (
-        blk * stride_cache_block + off * stride_cache_pos + head_idx * stride_cache_head
+        layer * stride_cache_layer
+        + blk * stride_cache_block
+        + off * stride_cache_pos
+        + head_idx * stride_cache_head
     )
 
     base = pid * D
@@ -353,17 +361,23 @@ def triton_turboquant_store(
     value: torch.Tensor,  # [N, H, D] — raw values
     kv_cache: torch.Tensor,  # [num_blocks, block_size, Hk, padded_slot] uint8
     slot_mapping: torch.Tensor,  # [N] int32
-    PiT: torch.Tensor,  # [D, D] float32
+    PiT: torch.Tensor,  # [D, D] or [layers, D, D] float32
     midpoints: torch.Tensor,  # [n_centroids-1] float32
     mse_bits: int,
     key_packed_size: int,
     value_quant_bits: int,
     key_fp8: bool = False,
-):
-    """Launch TQ store kernel (FP8 or MSE path)."""
+) -> None:
+    """Store keys/values, optionally batching low-bit layers.
+
+    A batched rotation has shape ``[layers, D, D]``. In that case keys and
+    values concatenate equal-length layers along N, and the cache has shape
+    ``[layers, num_blocks, block_size, H, slot_size]``. Slot mappings are
+    relative to each layer, including when its final block is partial.
+    """
     N, H, D = key.shape
     NH = N * H
-    block_size = kv_cache.shape[1]
+    block_size = kv_cache.shape[-3]
     BLOCK_D = triton.next_power_of_2(D)
     mse_bytes = math.ceil(D * mse_bits / 8)
     n_centroids = 2**mse_bits
@@ -373,9 +387,9 @@ def triton_turboquant_store(
     BLOCK_VAL = triton.next_power_of_2(val_data_bytes)
 
     # Cache strides (element_size=1 for uint8, so stride in bytes = stride())
-    stride_block = kv_cache.stride(0)
-    stride_pos = kv_cache.stride(1)
-    stride_head = kv_cache.stride(2)
+    stride_block = kv_cache.stride(-4)
+    stride_pos = kv_cache.stride(-3)
+    stride_head = kv_cache.stride(-2)
 
     block_grp = triton.next_power_of_2(D // 8) if D >= 8 else 1
 
@@ -415,13 +429,23 @@ def triton_turboquant_store(
     k_flat = key.float().reshape(NH, D)
     norms = k_flat.norm(dim=1, keepdim=True)
     x_hat = k_flat / (norms + 1e-8)
-    y = x_hat @ PiT
+    num_layers = PiT.shape[0] if PiT.ndim == 3 else 1
+    if PiT.ndim == 3:
+        y = torch.empty_like(x_hat)
+        x_layers = x_hat.view(num_layers, -1, D)
+        y_layers = y.view(num_layers, -1, D)
+        # Keep the per-layer GEMM: changing its reduction order can move a
+        # rotated key across a codebook boundary and change serialized bytes.
+        for layer in range(num_layers):
+            torch.mm(x_layers[layer], PiT[layer], out=y_layers[layer])
+    else:
+        y = x_hat @ PiT
 
     v_flat = value.float().reshape(NH, D)
 
     # Fused kernel: bucketize + MSE index pack + norm store + value pack
-    grid = (NH,)
-    _tq_fused_store_mse[grid](
+    mse_grid = (NH // num_layers, num_layers)
+    _tq_fused_store_mse[mse_grid](
         y,
         norms.squeeze(1),
         v_flat,
@@ -442,6 +466,8 @@ def triton_turboquant_store(
         BLOCK_VAL=BLOCK_VAL,
         MSE_BITS=mse_bits,
         N_CENTROIDS=n_centroids,
+        ROWS_PER_LAYER=NH // num_layers,
+        stride_cache_layer=kv_cache.stride(0) if PiT.ndim == 3 else 0,
         BLOCK_GRP=block_grp,
         num_warps=4,
         num_stages=1,
