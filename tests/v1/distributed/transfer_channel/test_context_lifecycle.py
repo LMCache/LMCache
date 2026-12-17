@@ -89,9 +89,10 @@ def test_nixl_context_close_retries_only_failed_peers() -> None:
         patch(f"{module}.NixlTransferChannelServer"),
     ):
         context = NixlTransferChannelContext(_l1_desc(), "listen", "local")
-    first = context.register_client("first", MagicMock())
-    second = context.register_client("second", MagicMock())
-    healthy = context.register_client("healthy", MagicMock())
+    first, second, healthy = MagicMock(), MagicMock(), MagicMock()
+    context.register_client("first", first)
+    context.register_client("second", second)
+    context.register_client("healthy", healthy)
     first.close.side_effect = [RuntimeError("first busy"), None]
     second.close.side_effect = [RuntimeError("second busy"), None]
 
