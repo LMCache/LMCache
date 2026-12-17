@@ -88,7 +88,6 @@ def _store_connector(
         if heartbeat_interval is None
         else {"lmcache.mp.heartbeat_interval": heartbeat_interval}
     )
-    extra_config["lmcache.mp.pp_sync_window"] = pp_window
     config.get_extra_config_value = extra_config.get
     if client is None:
         client = Mock()
@@ -144,6 +143,8 @@ def _store_connector(
             mamba_component=None,
             sliding_window_size=None,
         )
+        if pp_window:
+            connector.enable_pp_progress(pp_window)
         try:
             yield connector, transfer, heartbeat
         finally:
@@ -302,7 +303,7 @@ def test_pp_deferred_completion_uses_operation_identity(tmp_path: Path) -> None:
 
 
 def _run_pp_load_admission(rank: int, rendezvous: str) -> None:
-    """Verify leader failure and the limit of an already relayed admission."""
+    """Collect rank-local load and admission failures before publishing KV."""
     dist.init_process_group(
         "gloo",
         init_method=rendezvous,
@@ -332,19 +333,17 @@ def _run_pp_load_admission(rank: int, rendezvous: str) -> None:
                 load = connector.submit_load(
                     lookup, torch.arange(4, 12), local_hit_tokens=0
                 )
-                if failed_stage == 1 and rank == 1:
-                    with pytest.raises(RuntimeError, match="cannot satisfy"):
-                        connector.prepare_load_on_stream(load, object())
+                prefix = connector.defer_pp_min(8 if rank == 0 else 4)
+                allocation = connector.defer_pp_min(int(rank != failed_stage))
+                assert not prefix.done() and not allocation.done()
+                for _ in range(10):
+                    if connector.ready_prefix_count([load]):
+                        break
                 else:
-                    admitted = connector.prepare_load_on_stream(load, object())
-                    assert admitted == (failed_stage != 0)
-                if failed_stage is None:
-                    for _ in range(10):
-                        if connector.ready_prefix_count([load]):
-                            break
-                    else:
-                        raise AssertionError("LOAD did not retire")
-                    assert connector.complete_load(load)
+                    raise AssertionError("LOAD did not retire")
+                assert prefix.result(timeout=0) == 4
+                assert allocation.result(timeout=0) == int(failed_stage is None)
+                assert connector.complete_load(load) == (failed_stage is None)
                 connector.finish_request(rid)
             dist.barrier()
     finally:

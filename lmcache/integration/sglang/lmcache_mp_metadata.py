@@ -2,6 +2,7 @@
 """Metadata shared by the SGLang unified LMCache integration."""
 
 # Standard
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -94,6 +95,8 @@ class LMCacheExternalFlow:
     load_completed: bool = False
     retire_requested: bool = False
     cancelled: bool = False
+    pp_vote: Optional[Future[int]] = None
+    pending_indices: Optional[torch.Tensor] = None
 
 
 @dataclass

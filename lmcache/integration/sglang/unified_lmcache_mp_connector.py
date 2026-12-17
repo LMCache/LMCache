@@ -12,6 +12,7 @@ from __future__ import annotations
 
 # Standard
 from collections import deque
+from concurrent.futures import Future
 from math import lcm
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 import hashlib
@@ -108,7 +109,10 @@ class _PPProgress:
             ranks=self.ranks, backend="gloo", use_local_synchronization=True
         )
         self.sends: deque[list[tuple[Any, torch.Tensor]]] = deque([[]])
-        self.votes: deque[tuple[Any, torch.Tensor, list[_Transfer]]] = deque()
+        self.pending: list[tuple[int, Future[int]]] = []
+        self.votes: deque[
+            tuple[Any, torch.Tensor, list[_Transfer], list[tuple[int, Future[int]]]]
+        ] = deque()
 
     def forward(self, tensor: torch.Tensor) -> None:
         """Relay one decision on a separate Gloo group, keeping send buffers alive."""
@@ -127,17 +131,22 @@ class _PPProgress:
         self.sends.append([])
         reset = False
         if len(self.votes) >= 2 * self.window:
-            work, previous, snapshot = self.votes.popleft()
+            work, previous, snapshot, decisions = self.votes.popleft()
             work.wait()
             keep, *states = previous.tolist()
             reset = not keep
-            for operation, state in zip(snapshot, states, strict=True):
+            for (_, decision), value in zip(
+                decisions, states[len(snapshot) :], strict=True
+            ):
+                decision.set_result(value)
+            for operation, state in zip(snapshot, states[: len(snapshot)], strict=True):
                 if state and operation.pp_success is None:
                     operation.pp_success = state == 2
         work = dist.all_reduce(
             values, op=dist.ReduceOp.MIN, group=self.group, async_op=True
         )
-        self.votes.append((work, values, operations))
+        self.votes.append((work, values, operations, self.pending))
+        self.pending = []
         return reset
 
 
@@ -445,11 +454,20 @@ class UnifiedLMCacheMPConnector:
         # EngineGroupInfo and ignores this compatibility argument.
         self.blocks_in_chunk = self.chunk_size // self._kv_groups[0].tokens_per_block
         self.register_kv_cache()
-        window = int(config.get_extra_config_value("lmcache.mp.pp_sync_window", 0))
-        if window and self.pp_size > 1:
+        logger.info("UnifiedLMCacheMPConnector initialized succeed.")
+
+    def enable_pp_progress(self, window: int) -> None:
+        """Only enable when the cache adapter supports deferred load admission."""
+        if self.pp_size > 1 and self._pp_progress is None:
             assert self.pp_group is not None
             self._pp_progress = _PPProgress(self.pp_group, self.pp_rank, window)
-        logger.info("UnifiedLMCacheMPConnector initialized succeed.")
+
+    def defer_pp_min(self, value: int) -> Future[int]:
+        """Reduce a decision in the next poll without blocking the PP relay."""
+        assert self._pp_progress is not None
+        decision: Future[int] = Future()
+        self._pp_progress.pending.append((value, decision))
+        return decision
 
     @staticmethod
     def _resolve_parallel_geometry(
@@ -639,6 +657,7 @@ class UnifiedLMCacheMPConnector:
             except Exception:
                 logger.exception("Failed PP cache transfer for %s", op.request_id)
                 states.append(1)
+        states.extend(value for value, _ in self._pp_progress.pending)
         values = torch.tensor(states, dtype=torch.int64, device="cpu")
         if self.tp_size > 1:
             dist.all_reduce(values, op=dist.ReduceOp.MIN, group=self.tp_group)
@@ -1159,6 +1178,21 @@ class UnifiedLMCacheMPConnector:
                 )
         self._control_futures.clear()
 
+    def failed_pp_load(
+        self, lookup: LMCacheLookupOperation, indices: torch.Tensor
+    ) -> LMCacheLoadOperation:
+        """Keep a failed submission in the same completion round as its peers."""
+        return LMCacheLoadOperation(
+            request_id=lookup.request_id,
+            token_ids=lookup.token_ids,
+            start=lookup.lock_start,
+            end=lookup.total_hit_tokens or 0,
+            local_hit_tokens=lookup.local_hit_tokens,
+            device_indices=indices,
+            future=_ImmediateFuture(False),
+            lookup=lookup,
+        )
+
     def submit_load(
         self,
         operation: LMCacheLookupOperation,
@@ -1314,12 +1348,7 @@ class UnifiedLMCacheMPConnector:
                 "LMCache retrieve preparation failed for %s", operation.request_id
             )
 
-        if self._pp_progress is not None:
-            vote = torch.tensor([int(local_success)], dtype=torch.int32, device="cpu")
-            self._forward_boundary(vote)
-            success = bool(vote.item())
-        else:
-            success = self._sync_success(local_success)
+        success = self._sync_success(local_success)
         if success:
             return True
 
