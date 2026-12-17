@@ -554,7 +554,7 @@ class _FakeStorageManager:
         objs = [self.objs[k] for k in obj_keys if k in self.objs]
         yield objs if len(objs) == len(obj_keys) else []
 
-    def finish_read_prefetched(self, keys, l1_owners=None):
+    def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
 
 

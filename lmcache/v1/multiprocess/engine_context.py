@@ -121,7 +121,7 @@ def finish_lookup_read(
             desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
-        ctx.storage_manager.finish_read_prefetched(
+        ctx.storage_manager.finish_read(
             group_keys, read_locks=read_locks, l1_owners=l1_owners
         )
 

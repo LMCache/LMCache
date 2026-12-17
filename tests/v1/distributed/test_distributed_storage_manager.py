@@ -380,7 +380,7 @@ class TestStorageManagerBasic:
             assert len(retrieved_objects) == len(object_keys)
 
         # Finish reading
-        storage_manager.finish_read_prefetched(object_keys)
+        storage_manager.finish_read(object_keys)
 
         # Now the objects should be unlocked again
         assert delete_l1_keys(storage_manager, object_keys) == (len(object_keys), 0)
@@ -480,14 +480,14 @@ class TestStorageManagerMultiReader:
         assert hit == len(keys)
 
         # Release the whole reservation
-        sm.finish_read_prefetched(keys, read_locks=num_kv_readers)
+        sm.finish_read(keys, read_locks=num_kv_readers)
 
         # All locks released -> objects writable again
         assert delete_l1_keys(sm, keys) == (len(keys), 0)
 
         sm.close()
 
-    def test_finish_read_prefetched_partial_read_locks(
+    def test_finish_read_partial_read_locks(
         self, basic_storage_manager_config, basic_layout
     ):
         """Partial read-lock release leaves locks held."""
@@ -505,13 +505,13 @@ class TestStorageManagerMultiReader:
         assert hit == len(keys)
 
         # Release 2 of 4 read locks
-        sm.finish_read_prefetched(keys, read_locks=2)
+        sm.finish_read(keys, read_locks=2)
 
         # Objects should still be locked (2 locks remain)
         assert delete_l1_keys(sm, keys) == (0, len(keys))
 
         # Release the remaining 2 read locks
-        sm.finish_read_prefetched(keys, read_locks=2)
+        sm.finish_read(keys, read_locks=2)
 
         # Now writable
         assert delete_l1_keys(sm, keys) == (len(keys), 0)
@@ -544,7 +544,7 @@ class TestStorageManagerMultiReader:
         assert hit == 2
 
         # Finish the prefix hits
-        sm.finish_read_prefetched(all_keys[:2], read_locks=num_kv_readers)
+        sm.finish_read(all_keys[:2], read_locks=num_kv_readers)
 
         # Keys {3,4} should be unlocked (skipped locks released)
         assert delete_l1_keys(sm, [all_keys[3], all_keys[4]]) == (2, 0)
@@ -566,7 +566,7 @@ class TestStorageManagerMultiReader:
         assert hit == len(keys)
 
         # Single finish is enough
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         assert delete_l1_keys(sm, keys) == (len(keys), 0)
 
@@ -639,12 +639,12 @@ def test_rows_declare_their_own_reader_count(
     assert [cells.count_leading_ones() for cells in status.hit_cells] == [2, 2]
 
     # The sharded group took the default single lock.
-    sm.finish_read_prefetched(sharded, read_locks=1)
+    sm.finish_read(sharded, read_locks=1)
     assert delete_l1_keys(sm, sharded) == (2, 0)
     # The shared group took three: one reader leaves two locks held.
-    sm.finish_read_prefetched(shared, read_locks=1)
+    sm.finish_read(shared, read_locks=1)
     assert delete_l1_keys(sm, shared) == (0, 2)
-    sm.finish_read_prefetched(shared, read_locks=2)
+    sm.finish_read(shared, read_locks=2)
     assert delete_l1_keys(sm, shared) == (2, 0)
 
     sm.close()
@@ -676,7 +676,7 @@ class TestStorageManagerL2Prefetch:
             assert objs is not None
             assert len(objs) == len(keys)
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         sm.close()
 
     def test_prefetch_mixed_l1_l2(self, l2_storage_manager_config, basic_layout):
@@ -703,7 +703,7 @@ class TestStorageManagerL2Prefetch:
         )
 
         # Clean up read locks
-        sm.finish_read_prefetched(all_keys)
+        sm.finish_read(all_keys)
         sm.close()
 
     def test_prefetch_nothing_in_l2(self, l2_storage_manager_config, basic_layout):
@@ -737,7 +737,7 @@ class TestStorageManagerL2Prefetch:
 
         handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
         assert wait_for_prefetch_status(sm, handle) == 3
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         l1 = sm.l1_managers()[0]
         freed = wait_for_condition(lambda: l1.get_memory_usage()[0] == 0, timeout=1.0)
@@ -811,7 +811,7 @@ class TestStorageManagerL2Prefetch:
         assert found is not None
         assert [row.get_indices_list() for row in found.hit_cells] == [[0, 2]]
 
-        sm.finish_read_prefetched([all_keys[0], all_keys[2]])
+        sm.finish_read([all_keys[0], all_keys[2]])
         sm.close()
 
     def test_query_prefetch_status_splits_cells_by_tier(
@@ -837,7 +837,7 @@ class TestStorageManagerL2Prefetch:
         assert [r.get_indices_list() for r in result.l2_hit_cells] == [[2, 3, 4]]
         assert sm.query_prefetch_status(handle) is None
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         sm.close()
 
     def test_prefetch_l2_partial_prefix(self, l2_storage_manager_config, basic_layout):
@@ -866,7 +866,7 @@ class TestStorageManagerL2Prefetch:
             assert objs is not None
             assert len(objs) == 2
 
-        sm.finish_read_prefetched(all_keys[:2])
+        sm.finish_read(all_keys[:2])
         sm.close()
 
     def test_prefetch_l1_prefix_plus_l2_continuation(
@@ -890,7 +890,7 @@ class TestStorageManagerL2Prefetch:
         assert hit_count is not None
         assert hit_count == 5, f"Expected 5 total hits (2 L1 + 3 L2), got {hit_count}"
 
-        sm.finish_read_prefetched(all_keys)
+        sm.finish_read(all_keys)
         sm.close()
 
     def test_prefetch_l2_with_sliding_window(
@@ -946,7 +946,7 @@ class TestStorageManagerL2Prefetch:
 
         # Clean up read locks on retained keys
         retained_keys = full_row.gather(full_keys) + sw_row.gather(sw_keys)
-        sm.finish_read_prefetched(retained_keys)
+        sm.finish_read(retained_keys)
         sm.close()
 
     def test_prefetch_l1_plus_l2_sliding_window(
@@ -1003,7 +1003,7 @@ class TestStorageManagerL2Prefetch:
         assert delete_l1_keys(sm, sw_keys[:2]) == (2, 0)
 
         retained_keys = full_row.gather(full_keys) + sw_row.gather(sw_keys)
-        sm.finish_read_prefetched(retained_keys)
+        sm.finish_read(retained_keys)
         sm.close()
 
 
@@ -1185,7 +1185,7 @@ class TestStorageManagerGroupedRows:
         ]
         assert delete_l1_keys(sm, retained) == (0, len(retained))
 
-        sm.finish_read_prefetched(retained)
+        sm.finish_read(retained)
         assert delete_l1_keys(sm, retained) == (len(retained), 0)
         sm.close()
 
@@ -1233,7 +1233,7 @@ class TestStorageManagerGroupedRows:
 
         if fetching_policy == "full":
             assert delete_l1_keys(sm, resident) == (0, len(resident))
-            sm.finish_read_prefetched(resident)
+            sm.finish_read(resident)
         assert delete_l1_keys(sm, resident) == (len(resident), 0)
 
         sm.close()
@@ -1267,7 +1267,7 @@ class TestStorageManagerSparsePrefetch:
         assert delete_l1_keys(sm, existing) == (0, len(existing))
 
         # Releasing the full found set frees them.
-        sm.finish_read_prefetched(existing)
+        sm.finish_read(existing)
         assert delete_l1_keys(sm, existing) == (len(existing), 0)
 
         sm.close()
@@ -1294,5 +1294,5 @@ class TestStorageManagerSparsePrefetch:
         # Sparse from L2: all found {0,1,3,4}, NOT the contiguous prefix {0,1}.
         assert found == {0, 1, 3, 4}
 
-        sm.finish_read_prefetched(existing)
+        sm.finish_read(existing)
         sm.close()

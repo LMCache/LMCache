@@ -480,9 +480,7 @@ class InlineTransferStrategy(TransferStrategy):
         finally:
             release_keys += [k for g_keys in group_keys[gid + 1 :] for k in g_keys]
             if release_keys:
-                self._storage_manager.finish_read_prefetched(
-                    release_keys, l1_owners=owners
-                )
+                self._storage_manager.finish_read(release_keys, l1_owners=owners)
 
     def commit_retrieve(
         self,
@@ -688,7 +686,7 @@ class ShmTransferStrategy(TransferStrategy):
 
         def _miss() -> PrepareRetrieveResponse:
             if all_prefetched:
-                self._storage_manager.finish_read_prefetched(all_prefetched)
+                self._storage_manager.finish_read(all_prefetched)
             return PrepareRetrieveResponse(success=False, data=b"", context={})
 
         for gid, g_keys in enumerate(group_keys):
@@ -733,5 +731,5 @@ class ShmTransferStrategy(TransferStrategy):
         with self._pending_lock:
             prefetched_keys = self._pending_reads.pop(transfer_key, [])
         if prefetched_keys:
-            self._storage_manager.finish_read_prefetched(prefetched_keys)
+            self._storage_manager.finish_read(prefetched_keys)
         return True

@@ -266,7 +266,7 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     with store.read_prefetched_results([key(1)]) as read:
         assert read is None
     # An owner id that is not a registered L1, or a missing owner, is an error.
-    for operation in (store.finish_read_prefetched, store.unsafe_read):
+    for operation in (store.finish_read, store.unsafe_read):
         with pytest.raises(ValueError, match="registered L1 owner"):
             operation([key(1)], l1_owners={key(1): UNREGISTERED_L1})
         with pytest.raises(ValueError, match="registered L1 owner"):
@@ -323,7 +323,7 @@ def test_reads_without_owners_fan_out_with_a_warning(
     try:
         found, read = store.unsafe_read([key(2)])
         assert found == [key(2)] and read[0].get_l1_manager() == fallback.l1_manager_id
-        store.finish_read_prefetched([key(1), key(2)])
+        store.finish_read([key(1), key(2)])
     finally:
         sm_logger.removeHandler(handler)
     # Every owner-less call on several L1s is announced.
@@ -352,7 +352,7 @@ def test_single_manager_write_prefetch_and_read(
         assert read is not None
         tensor = read[0].tensor
         assert tensor is not None and torch.all(tensor == 7)
-    store.finish_read_prefetched([key(1)], l1_owners=result.l1_owners)
+    store.finish_read([key(1)], l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 0
     assert store.memcheck()
     assert store.get_l1_usage() == (4096, 4096)
@@ -428,7 +428,7 @@ def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     try:
         with monkeypatch.context() as capture:
             capture.setattr(trace_decorator, "get_event_bus", lambda: bus)
-            source.finish_read_prefetched(keys, read_locks=2, l1_owners=owners)
+            source.finish_read(keys, read_locks=2, l1_owners=owners)
     finally:
         recorder.close()
         trace_decorator.set_tracing_enabled(saved_gate)
@@ -439,9 +439,7 @@ def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     assert source_l1.report_status()["read_locked_count"] == 0
     with TraceReader(path) as reader:
         records = list(reader.records())
-    qualname = (
-        "lmcache.v1.distributed.storage_manager.StorageManager.finish_read_prefetched"
-    )
+    qualname = "lmcache.v1.distributed.storage_manager.StorageManager.finish_read"
     assert [record.qualname for record in records] == [qualname]
     bus.publish.assert_called_once()
     event = bus.publish.call_args.args[0]
