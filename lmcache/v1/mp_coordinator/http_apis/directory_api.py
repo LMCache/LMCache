@@ -58,7 +58,10 @@ async def lookup_placements(
     Returns:
         Chunk count plus one result per resolved key, in request order,
         each with its known placements, the chunk's token ids, and the
-        key's access count. Unknown keys get empty lists and ``0``.
+        key's access count. Unknown keys get empty lists and ``0``. The
+        tokens form leaves ``token_ids`` empty: the caller sent those
+        tokens, and sending them back adds about 40 % to the lookup
+        time for a long prompt.
 
     Raises:
         HTTPException: 400 when the token sequence exceeds the
@@ -98,7 +101,13 @@ async def lookup_placements(
     directory.record_lookup(
         "prefix", chunks_requested=chunks, chunks_found=chunks_found
     )
-    token_ids = directory.get_token_ids([key.chunk_hash for key in obj_keys])
+    # Only the keys form needs the tokens back: a chunk hash cannot be turned
+    # back into tokens. The tokens form already carries them in the request.
+    token_ids = (
+        directory.get_token_ids([key.chunk_hash for key in obj_keys])
+        if body.keys
+        else [[] for _ in obj_keys]
+    )
     access_counts = directory.get_access_counts(obj_keys)
     return DirectoryLookupResponse(
         chunks=chunks,

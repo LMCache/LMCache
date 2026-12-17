@@ -237,8 +237,9 @@ groups selected by its per-leg read set (see
 ingest gate (list order; per-instance emission order required).
 Duplicates and stale batches are counted in the response, not errors.
 See [ingest.md](../ingest.md).
-- `POST /directory/lookup` — resolve content to placements **and** token
-ids, in either direction (POST because the payload rides in the body).
+- `POST /directory/lookup` — resolve keys to placements **and** token
+ids, or tokens to keys and placements (POST because the payload rides in
+the body).
 Supply exactly one of: `keys` (resolve keys directly) or `token_ids`
 (prefix-exact resolution via the fleet `TokenHasher` + per-rank fan-out,
 expanded to every stored object group -- see *Object groups* above;
@@ -246,7 +247,9 @@ requires `model_name` / `world_size` / `cache_salt`
 since key identity includes them — and the sequence must be the
 request's whole prefix, since chunk hashes are prefix-chained). One
 result per resolved key, request order, with placements, token ids,
-and `access_count`. Unknown keys get empty lists and `0`.
+and `access_count`. Unknown keys get empty lists and `0`. The tokens
+form leaves `token_ids` empty: the caller sent those tokens, and for a
+long prompt the reply would repeat the whole request body.
 Position-independent token matching arrives with the content index
 (M2).
 - `GET /directory/keys` — paginated listing (`offset`/`limit`) with
