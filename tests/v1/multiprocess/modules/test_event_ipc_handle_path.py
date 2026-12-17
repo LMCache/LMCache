@@ -14,9 +14,14 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
-from lmcache.v1.transport.rpc import get_rpc_spec
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 from tests.v1.multiprocess.modules.event_ipc_test_utils import (
     FakeEventBackend,
     FakeStorageManager,
@@ -51,6 +56,11 @@ def test_worker_exports_events_through_platform_backend(
     )
     monkeypatch.setattr(
         worker_transfer,
+        "device_ipc_to_proto",
+        lambda wrapper: common_pb.DeviceIpcWrapper(),
+    )
+    monkeypatch.setattr(
+        worker_transfer,
         "kv_wrapper_fds_delivered",
         lambda wrappers, fd_channel_path, timeout: nullcontext(),
     )
@@ -72,19 +82,18 @@ def test_worker_exports_events_through_platform_backend(
         1.0,
         lmcache_chunk_tokens=256,
     )
-    call = client.register_kv_cache.call_args
-    signature = get_rpc_spec("register_kv_cache").signature
-    arguments = signature.bind(*call.args, **call.kwargs).arguments
-    assert arguments["chunk_size"] == 256
-    assert arguments["worker_set_id"] == "p1"
+    (request,) = client.register_kv_cache.call_args.args
+    assert request.chunk_size == 256
+    assert request.worker_set_id == "p1"
     unregister_future = context.unregister()
     stream = MagicMock(name="current_stream")
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: stream)
     event = context.create_recorded_event()
 
+    key = IPCCacheServerKey.from_token_ids("model", 1, 0, [], request_id="request")
     store_future = context.submit_store(
         "request",
-        "key",
+        key,
         kv_caches,
         [[0]],
         event,
@@ -92,7 +101,7 @@ def test_worker_exports_events_through_platform_backend(
     )
     retrieve_future = context.submit_retrieve(
         "request",
-        "key",
+        key,
         kv_caches,
         [[0]],
         event,
@@ -103,9 +112,19 @@ def test_worker_exports_events_through_platform_backend(
     assert isinstance(store_future, DeviceMessagingFuture)
     assert isinstance(retrieve_future, DeviceMessagingFuture)
     assert unregister_future is client.unregister_kv_cache.return_value
-    client.unregister_kv_cache.assert_called_once_with(1)
-    client.store.assert_called_once_with("key", 1, [[0]], b"completion-handle")
-    client.retrieve.assert_called_once_with("key", 1, [[0]], b"completion-handle", 2)
+    client.unregister_kv_cache.assert_called_once_with(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=1)
+    )
+    transfer = dict(
+        key=cache_key_to_proto(key),
+        instance_id=1,
+        gpu_block_ids=block_ids_to_proto([[0]]),
+        event_ipc_handle=b"completion-handle",
+    )
+    client.store.assert_called_once_with(lmcache_driven_pb.StoreRequest(**transfer))
+    client.retrieve.assert_called_once_with(
+        lmcache_driven_pb.RetrieveRequest(**transfer, skip_first_n_tokens=2)
+    )
     assert [call[0] for call in backend.calls] == [
         "check",
         "create",

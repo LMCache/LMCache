@@ -47,7 +47,7 @@ LMCacheSDKContext                                                    QRingBuffer
   │   (pieces of free blocks)       │   (CUDA IPC + events)               │
   ├ RingMapping ─────GET_Q_RING──▶  └ per-ring used blocks ◀──REPORT_Q_RING_STATE
   │   (maps the ring's IPC handles; checks num_alloc)
-  └ RequestClient ──gRPC──────▶ LookupModule (LOOKUP / QUERY_PREFETCH_STATUS)
+  └ GrpcMultiprocessClient ──gRPC──▶ LookupModule (LOOKUP / QUERY_PREFETCH_STATUS)
 ```
 
 - **Ring state:** at the end of each step in which the ring changed, the vLLM worker reports
