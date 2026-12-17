@@ -70,25 +70,26 @@ pub(super) struct ObjectKeyBatch {
 }
 
 impl ObjectKeyBatch {
-    fn grid_len(chunks: usize, ranks: usize) -> PyResult<isize> {
-        chunks
-            .checked_mul(ranks)
-            .and_then(|n| isize::try_from(n).ok())
-            .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
+    pub(super) fn checked_len(chunks: usize, ranks: usize) -> Option<isize> {
+        isize::try_from(chunks.checked_mul(ranks)?).ok()
     }
 
-    pub(super) fn from_data(data: BatchData) -> Self {
+    pub(super) fn from_data(data: BatchData) -> Option<Self> {
         let len = match &data {
-            Grid(hashes, ranks, _) => hashes.len() * ranks.len(),
-            Keys(keys) => keys.len(),
+            Grid(hashes, ranks, _) => Self::checked_len(hashes.len(), ranks.len())?,
+            Keys(keys) => isize::try_from(keys.len()).ok()?,
         };
-        Self {
+        Some(Self {
             data: Arc::new(data),
             selection: None,
             start: 0,
             step: 1,
-            len: len as isize,
-        }
+            len,
+        })
+    }
+
+    fn build(data: BatchData) -> PyResult<Self> {
+        Self::from_data(data).ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
     }
 
     pub(super) fn keys(
@@ -140,7 +141,7 @@ impl ObjectKeyBatch {
     #[staticmethod]
     fn from_identities(identities: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
         let keys = identities.iter().map(ObjectKeyIdentity::snapshot);
-        Ok(Self::from_data(Keys(keys.collect::<PyResult<_>>()?)))
+        Self::build(Keys(keys.collect::<PyResult<_>>()?))
     }
 
     /// Compare the ordered identities of the two current views.
@@ -162,14 +163,15 @@ impl ObjectKeyBatch {
             Ok(false)
         }
 
-        if let Grid(hashes, ranks, _) = self.data.as_ref() {
+        match (self.data.as_ref(), &self.selection) {
+            _ if self.len() < 2 => Ok(false),
             // A complete grid repeats a key exactly when either axis repeats.
-            if self.selection.is_none() && self.len() == hashes.len() * ranks.len() {
+            (Grid(hashes, ranks, _), None) if self.len() == hashes.len() * ranks.len() => {
                 let chunks = (0..hashes.len()).map(|i| hashes.get(i));
-                return Ok(repeated(ranks.iter())? || repeated(chunks)?);
+                Ok(repeated(ranks.iter())? || repeated(chunks)?)
             }
+            _ => repeated(self.keys()),
         }
-        repeated(self.keys())
     }
 
     /// Snapshot the hashes, ranks and one group's common identity fields.
@@ -184,8 +186,8 @@ impl ObjectKeyBatch {
         tags: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Self> {
         let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
-        if Self::grid_len(chunk_hashes.len(), kv_ranks.len())? == 0 {
-            return Ok(Self::from_data(Keys(vec![])));
+        if chunk_hashes.is_empty() || kv_ranks.is_empty() {
+            return Self::build(Keys(vec![]));
         }
         let allocation = || PyMemoryError::new_err("cannot allocate batch hashes");
         let size = chunk_hashes
@@ -204,7 +206,7 @@ impl ObjectKeyBatch {
         }
         let hashes = Hashes::Variable(bytes, offsets);
         let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
-        Ok(Self::from_data(Grid(hashes, ranks, context)))
+        Self::build(Grid(hashes, ranks, context))
     }
 
     /// Build a batch from fixed-width hashes in the chunk range [start, end).
@@ -229,15 +231,10 @@ impl ObjectKeyBatch {
         if width == 0 || bytes.len() % width != 0 || start > end || end > bytes.len() / width {
             return Err(invalid());
         }
-        let len = Self::grid_len(end - start, kv_ranks.len())?;
-        let context = ObjectKeyContext::from_python(
-            model_name,
-            object_group_id,
-            Some(cache_salt),
-            Some(tags),
-        )?;
-        if len == 0 {
-            return Ok(Self::from_data(Keys(vec![])));
+        let (salt, tags) = (Some(cache_salt), Some(tags));
+        let context = ObjectKeyContext::from_python(model_name, object_group_id, salt, tags)?;
+        if start == end || kv_ranks.is_empty() {
+            return Self::build(Keys(vec![]));
         }
         // Only retain an entire immutable buffer. Copy subranges to avoid
         // pinning unused chunks, and subclasses to avoid cycles via attributes.
@@ -248,7 +245,7 @@ impl ObjectKeyBatch {
             Hashes::Fixed(Box::new(bytes[range].to_vec()), width)
         };
         let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
-        Ok(Self::from_data(Grid(packed, ranks, context)))
+        Self::build(Grid(packed, ranks, context))
     }
 
     /// Gather nonnegative positions in this view, preserving order and duplicates.

@@ -390,7 +390,10 @@ mod tests {
         let context = || Arc::new(ContextFields::default().into());
         let hashes = Hashes::Variable(vec![1; 65], vec![0, 0, 32, 65]);
         let ranks = vec![KvRank::Small(3), KvRank::Small(5)];
-        let batch = ObjectKeyBatch::from_data(BatchData::Grid(hashes, ranks, context()));
+        assert_eq!(ObjectKeyBatch::checked_len(usize::MAX, 2), None);
+        assert_eq!(ObjectKeyBatch::checked_len(isize::MAX as usize, 2), None);
+        let batch = ObjectKeyBatch::from_data(BatchData::Grid(hashes, ranks, context())).unwrap();
+        assert_eq!(batch.len(), 6);
         let hash = |i| batch.get_key(i).unwrap().chunk_hash;
         assert!(std::ptr::eq(hash(2), hash(3)));
         let state = std::collections::hash_map::RandomState::new();
