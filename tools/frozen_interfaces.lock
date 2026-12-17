@@ -183,14 +183,14 @@ module lmcache/v1/distributed/l2_adapters/base.py
     def list_l2_keys(self, model_name: str | None=None, page_size: int=500, cursor: str | None=None) -> KeyListPage doc=a09afd23d807
     @abstractmethod def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult] doc=68b92ed017be
     @abstractmethod def query_load_result(self, task_id: L2TaskId) -> Bitmap | None doc=a8775953134f
-    def query_lookup_and_lock_2d_result(self, task_id: L2TaskId, key_groups: list[GroupedObjectKeys] | None=None) -> list[Bitmap] | None doc=29e5a4ccacfb
-    @abstractmethod @deprecated_interface('query_lookup_and_lock_2d_result') def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None doc=dd8a5c28e68b
+    def query_lookup_and_lock_2d_result(self, task_id: L2TaskId, key_groups: list[GroupedObjectKeys] | None=None) -> list[Bitmap] | None doc=cffe1c72fe9e
+    @abstractmethod @deprecated_interface('query_lookup_and_lock_2d_result') def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None doc=fc12cc151b1a
     def register_listener(self, listener: L2AdapterListener) -> None doc=13a4b31f5947
     def report_status(self) -> dict doc=c6b0f4767d15
     def set_backend_identity(self, name: str, shared: bool=False) -> None doc=e935ec1f12a1
     @abstractmethod def submit_load_task(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> L2TaskId doc=4aa3f73af636
-    def submit_lookup_and_lock_2d_task(self, key_groups: list[GroupedObjectKeys], skip: list[Bitmap] | None=None) -> L2TaskId doc=47a6285738a8
-    @abstractmethod @deprecated_interface('submit_lookup_and_lock_2d_task') def submit_lookup_and_lock_task(self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]) -> L2TaskId doc=7e995489f258
+    def submit_lookup_and_lock_2d_task(self, key_groups: list[GroupedObjectKeys], skip: list[Bitmap] | None=None) -> L2TaskId doc=66322835bcc1
+    @abstractmethod @deprecated_interface('submit_lookup_and_lock_2d_task') def submit_lookup_and_lock_task(self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]) -> L2TaskId doc=01d5f2604f79
     @abstractmethod def submit_store_task(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> L2TaskId doc=db00bff4da69
     def submit_touch(self, keys: list[ObjectKey]) -> None doc=d7c17cb5f21f
     @abstractmethod def submit_unlock(self, keys: list[ObjectKey]) -> None doc=3566f1349acf

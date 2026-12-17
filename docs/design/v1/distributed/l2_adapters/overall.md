@@ -102,7 +102,7 @@ submit_unlock(keys) -> None
   retry.
 - **Deprecated for callers:** the flat pair is deprecated in favour of the 2D
   pair below. The prefetch controller no longer calls it. Every adapter keeps
-  implementing it, because the default 2D pair is built on it; it is frozen as
+  implementing it, because the default 2D pair is built on it. It is frozen as
   is.
 
 #### 2D (row-preserving) pair
@@ -118,7 +118,7 @@ the row structure: an adapter that needs rows (P2P forwards them to a peer)
 has to rebuild them from `group_layout_descs`. The 2D pair passes the rows as
 they are, and each row carries its own layout.
 
-- **`skip` is a hint.** One bitmap per row, bit `i` for `keys[i]`; a set bit
+- **`skip` is a hint.** One bitmap per row, bit `i` for `keys[i]`. A set bit
   means the caller does not need that cell. `None` skips nothing. The adapter
   may still look up and lock a skipped cell.
 - **The result is the truth.** One bitmap per submitted row, skipped cells
@@ -132,7 +132,7 @@ they are, and each row carries its own layout.
   rows, and calls the flat pair. It keeps no per-task state, so the query cuts
   the flat bitmap into rows using the row lengths of `key_groups`.
 - **`key_groups` on the query is transitional** and will be removed. It must be
-  the rows the task was submitted with; the prefetch controller always passes
+  the rows the task was submitted with. The prefetch controller always passes
   it. It exists only for the stateless default (which raises `ValueError`
   without it). An adapter that overrides the 2D pair must not rely on it.
 - **Wrappers forward both methods** to the inner adapter (`SerdeL2AdapterWrapper`,

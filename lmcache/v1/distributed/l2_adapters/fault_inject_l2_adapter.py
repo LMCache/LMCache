@@ -345,9 +345,9 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
         key_groups: list[GroupedObjectKeys] | None = None,
     ) -> list[Bitmap] | None:
-        """Delegate to the inner adapter; lookup results are passed through.
+        """Delegate to the inner adapter. Lookup results are passed through.
 
-        Like the flat pair, the 2D pair is not faulted: only the load
+        Like the flat pair, the 2D pair is not faulted. Only the load
         primitive is.
         """
         return self._inner.query_lookup_and_lock_2d_result(task_id, key_groups)

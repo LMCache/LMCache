@@ -350,29 +350,11 @@ class TestListenersStillFire:
 
 
 # ---------------------------------------------------------------------------
-# Default 2D lookup-and-lock (row-preserving pair built on the flat pair)
+# 2D lookup-and-lock contract, on an adapter that does not override the pair
 # ---------------------------------------------------------------------------
 
 _LAYOUT_A = MemoryLayoutDesc(shapes=[torch.Size([1])], dtypes=[torch.float32])
 _LAYOUT_B = MemoryLayoutDesc(shapes=[torch.Size([2])], dtypes=[torch.float16])
-
-
-class _FlatRecordingAdapter(MockL2Adapter):
-    """In-memory adapter that implements only the flat pair and records the
-    arguments of every flat submit, so the inherited 2D pair is the base
-    class default."""
-
-    def __init__(self) -> None:
-        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
-        self.flat_submits: list[
-            tuple[list[ObjectKey], dict[int, MemoryLayoutDesc]]
-        ] = []
-
-    def submit_lookup_and_lock_task(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-    ) -> L2TaskId:
-        self.flat_submits.append((keys, group_layout_descs))
-        return super().submit_lookup_and_lock_task(keys, group_layout_descs)
 
 
 def _memory_obj(size: int = 16) -> TensorMemoryObj:
@@ -406,15 +388,6 @@ def _bits(bitmap: Bitmap) -> list[bool]:
     return [bitmap.test(i) for i in range(len(bitmap))]
 
 
-def _flat_lookup(adapter: L2AdapterInterface, keys: list[ObjectKey]) -> list[bool]:
-    task_id = adapter.submit_lookup_and_lock_task(keys, {})
-    _wait_fd(adapter.get_lookup_and_lock_event_fd())
-    result = adapter.query_lookup_and_lock_result(task_id)
-    assert result is not None
-    adapter.submit_unlock(keys)
-    return _bits(result)
-
-
 def _lookup_2d(
     adapter: L2AdapterInterface,
     key_groups: list[GroupedObjectKeys],
@@ -429,8 +402,10 @@ def _lookup_2d(
 
 
 @pytest.fixture
-def flat_adapter() -> Iterator[_FlatRecordingAdapter]:
-    adapter = _FlatRecordingAdapter()
+def mock_adapter() -> Iterator[MockL2Adapter]:
+    adapter = MockL2Adapter(
+        MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+    )
     yield adapter
     adapter.close()
 
@@ -452,38 +427,39 @@ def _uneven_key_groups() -> list[GroupedObjectKeys]:
     ]
 
 
-class TestDefaultLookupAndLock2D:
-    def test_result_is_the_flat_result_cut_into_rows(
-        self, flat_adapter: _FlatRecordingAdapter
+_STORED = [_make_key(0), _make_key(2), _make_key(11)]
+_FOUND_ROWS = [[True, False, True], [], [False, True]]
+
+
+class TestLookupAndLock2DContract:
+    def test_result_has_one_row_per_key_group_marking_found_cells(
+        self, mock_adapter: MockL2Adapter
     ) -> None:
-        key_groups = _uneven_key_groups()
-        flat_keys = [key for row in key_groups for key in row.keys]
-        _store(flat_adapter, [_make_key(0), _make_key(2), _make_key(11)])
-        flat_bits = _flat_lookup(flat_adapter, flat_keys)
-        flat_adapter.flat_submits.clear()
+        _store(mock_adapter, _STORED)
 
-        rows = _lookup_2d(flat_adapter, key_groups)
+        assert _lookup_2d(mock_adapter, _uneven_key_groups()) == _FOUND_ROWS
 
-        assert rows == [[True, False, True], [], [False, True]]
-        assert [bit for row in rows for bit in row] == flat_bits
-        # The default submits the rows flattened in row order, with one
-        # layout per object group taken from the rows.
-        assert flat_adapter.flat_submits == [
-            (flat_keys, {0: _LAYOUT_A, 1: _LAYOUT_B}),
-        ]
+    def test_skip_is_a_hint_and_needed_cells_are_reported(
+        self, mock_adapter: MockL2Adapter
+    ) -> None:
+        _store(mock_adapter, _STORED)
+        # Skip the first two cells of row 0 and the last cell of row 2.
+        skip = [Bitmap(3, 2), Bitmap(0), Bitmap(2)]
+        skip[2].set(1)
 
-    def test_skip_mask_is_ignored(self, flat_adapter: _FlatRecordingAdapter) -> None:
-        key_groups = _uneven_key_groups()
-        _store(flat_adapter, [_make_key(0), _make_key(2), _make_key(11)])
-        expected = _lookup_2d(flat_adapter, key_groups)
-        skip = [Bitmap(3, 3), Bitmap(0), Bitmap(2, 2)]
+        rows = _lookup_2d(mock_adapter, _uneven_key_groups(), skip)
 
-        # A set result bit is a held lock even on a skipped cell, so the
-        # default, which ignores the hint, reports the same rows.
-        assert _lookup_2d(flat_adapter, key_groups, skip) == expected
+        assert [len(row) for row in rows] == [3, 0, 2]
+        for row, skip_row, found_row in zip(rows, skip, _FOUND_ROWS, strict=True):
+            for i, bit in enumerate(row):
+                if skip_row.test(i):
+                    # A skipped cell may be reported, but only if it is found.
+                    assert not bit or found_row[i]
+                else:
+                    assert bit == found_row[i]
 
-    def test_query_returns_none_while_the_flat_task_is_pending(self) -> None:
-        # _StubAdapter's flat query never completes.
+    def test_query_returns_none_while_the_task_is_pending(self) -> None:
+        # _StubAdapter never completes a lookup.
         adapter = _StubAdapter()
         key_groups = _uneven_key_groups()
         task_id = adapter.submit_lookup_and_lock_2d_task(key_groups)

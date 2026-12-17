@@ -269,8 +269,8 @@ class L2AdapterInterface(ABC):
 
         Deprecated in favour of the 2D pair
         (:meth:`submit_lookup_and_lock_2d_task` /
-        :meth:`query_lookup_and_lock_2d_result`); the prefetch controller no
-        longer calls it; adapters keep implementing it; frozen as is.
+        :meth:`query_lookup_and_lock_2d_result`). The prefetch controller no
+        longer calls it. Adapters keep implementing it. It is frozen as is.
 
         Args:
             keys (list[ObjectKey]): the list of keys to be looked up and locked.
@@ -297,8 +297,8 @@ class L2AdapterInterface(ABC):
 
         Deprecated in favour of the 2D pair
         (:meth:`submit_lookup_and_lock_2d_task` /
-        :meth:`query_lookup_and_lock_2d_result`); the prefetch controller no
-        longer calls it; adapters keep implementing it; frozen as is.
+        :meth:`query_lookup_and_lock_2d_result`). The prefetch controller no
+        longer calls it. Adapters keep implementing it. It is frozen as is.
 
         Args:
             task_id (L2TaskId): the task id of the lookup and lock task.
@@ -319,15 +319,13 @@ class L2AdapterInterface(ABC):
         Submit a task that looks up and locks the objects of a request, given
         as the request's rows.
 
-        Non-blocking: the task completes asynchronously and signals the
-        lookup-and-lock event fd. Thread-safe. Called by the prefetch loop
-        only.
+        Non-blocking and thread-safe.
 
         Args:
             key_groups (list[GroupedObjectKeys]): the rows of the request, as
                 they are. Each row carries its own memory layout.
             skip (list[Bitmap] | None): parallel to ``key_groups``, one bitmap
-                per row; bit ``i`` of a row's bitmap refers to that row's
+                per row. Bit ``i`` of a row's bitmap refers to that row's
                 ``keys[i]``. A set bit means the caller does not need that
                 cell. ``None`` means skip nothing. This is a hint: the
                 adapter may still look up and lock a skipped cell.
@@ -335,10 +333,6 @@ class L2AdapterInterface(ABC):
         Returns:
             L2TaskId: the task id, to pass to
             :meth:`query_lookup_and_lock_2d_result`.
-
-        Note:
-            The default implementation ignores ``skip`` and submits every
-            key, in row order, through :meth:`submit_lookup_and_lock_task`.
         """
         keys = [key for row in key_groups for key in row.keys]
         group_layout_descs = {
@@ -352,11 +346,11 @@ class L2AdapterInterface(ABC):
         key_groups: list[GroupedObjectKeys] | None = None,
     ) -> list[Bitmap] | None:
         """
-        Query, without blocking, the result of a task submitted with
+        Query the result of a task submitted with
         :meth:`submit_lookup_and_lock_2d_task`.
 
-        For a single task id, this function returns a non-None value only
-        once. Thread-safe.
+        Non-blocking and thread-safe. For a single task id, this function
+        returns a non-None value only once.
 
         The result is the truth about locks: a set bit always means this
         adapter holds a lock on that cell, also when the cell was marked in
@@ -368,26 +362,22 @@ class L2AdapterInterface(ABC):
                 :meth:`submit_lookup_and_lock_2d_task`.
             key_groups (list[GroupedObjectKeys] | None): TRANSITIONAL, will be
                 removed in the future. Must be the same rows the task was
-                submitted with. The prefetch controller always passes it. It
-                exists only so that the default implementation, which keeps
-                no per-task state, can cut the flat result into rows. An
-                adapter that overrides the 2D pair must not rely on it.
+                submitted with. The prefetch controller always passes it.
 
         Returns:
-            list[Bitmap] | None: one bitmap per submitted row, in row order;
-            bit ``i`` of a row's bitmap refers to that row's ``keys[i]``,
+            list[Bitmap] | None: one bitmap per submitted row, in row order.
+            Bit ``i`` of a row's bitmap refers to that row's ``keys[i]``,
             skipped cells included. 1 means found and locked, 0 means not.
             None is returned when the task is not completed.
 
         Raises:
-            ValueError: in the default implementation, if ``key_groups`` is
-                None, or if the adapter's flat result does not have one bit
-                per key of ``key_groups``.
+            ValueError: if ``key_groups`` is None or does not match the
+                submitted rows.
         """
         if key_groups is None:
             raise ValueError(
-                "query_lookup_and_lock_2d_result: the default implementation "
-                "needs key_groups to cut the flat result into rows"
+                "query_lookup_and_lock_2d_result needs the key_groups the "
+                "task was submitted with"
             )
         flat_result = self.query_lookup_and_lock_result(task_id)
         if flat_result is None:
