@@ -706,6 +706,7 @@ class LMCacheDrivenTransferModule(
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
+                "chunk_size": entry.chunk_size,
                 "kv_cache_layout": ctx.report_status(),
             }
 
