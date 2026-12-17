@@ -745,7 +745,10 @@ parameter on ``GET /cache/objects`` (``?adapter=<type_name>``) and a body
 field on ``DELETE /cache/objects``. Omit it to target the **primary**
 (first-configured) adapter. When multiple adapters share a ``type_name``,
 the first match wins. Use ``GET /config/adapters`` to learn the valid
-selectors.
+selectors. ``DELETE /cache/objects`` also takes ``shared``, which narrows the
+match to the adapter whose ``shared`` setting (``--l2-adapter``) has that
+value, so a node-local and a shared adapter of one ``type_name`` can be told
+apart.
 
 Both are intended for operator / admin workflows ("purge this
 user's keys", "show me what's resident", "garbage-collect orphans
@@ -804,6 +807,11 @@ that event flow, not from the response of this call.
      - Optional (default: primary, first-configured adapter). The ``type_name``
        of the target L2 adapter (see ``GET /config/adapters``); ignored when
        ``tier`` is ``l1``.
+   * - ``shared``
+     - bool
+     - Optional. With ``adapter``, select the adapter of that ``type_name``
+       whose ``shared`` setting (``--l2-adapter``) matches; ignored without
+       ``adapter``.
 
 Each ``EncodedObjectKey`` is
 
@@ -844,7 +852,8 @@ with ``ok=false`` and an ``error`` field carrying the reason.
 - ``400``: batch exceeds the limit, or a key payload violates an
   ``ObjectKey`` invariant (bad hex, ``@`` in ``model_name``, forbidden
   ``cache_salt`` character).
-- ``404``: ``adapter`` (body) does not match any configured adapter.
+- ``404``: ``adapter`` (body), with ``shared`` when given, does not match any
+  configured adapter.
 - ``422``: Pydantic-level body-shape failure (missing ``keys``,
   wrong field types).
 - ``503``: engine not initialized, or no L2 adapters configured (only when

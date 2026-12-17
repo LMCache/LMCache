@@ -226,11 +226,12 @@ Where the coordinator's fleet-level *doing* lives — the counterpart to
   acts to close the gap.
   Its `run()` wakes every `EVICTION_CHECK_INTERVAL` seconds, walks salts
   over their trigger watermark, and dispatches `DELETE /cache/objects`
-  requests (chunked at `MAX_DELETE_BATCH`) to a uniformly random registered
-  mp server (all servers share the backing L2, so one dispatch evicts the
-  fleet). Also tracks the pins taken via `POST /cache/pins` so pinned keys
-  are excluded from eviction and delete; `GET /cache/pins` pages through
-  that table. Reachable as
+  requests (chunked at `MAX_DELETE_BATCH`, one per L2 adapter the
+  `KeyDirectory` places the victims in) to a uniformly random registered
+  mp server (it deletes a fleet-shared adapter's copies for the whole fleet,
+  and a node-local copy only if it holds it). Also tracks the pins taken
+  via `POST /cache/pins` so pinned keys are excluded from eviction and
+  delete; `GET /cache/pins` pages through that table. Reachable as
   `ctx.eviction_controller`, with `.quota` for the `/quota` endpoints.
 - `views/usage_manager.py` — `CacheUsageManager`, byte totals per tier rolled
   up per `cache_salt` (the tenant axis the eviction controller enforces
