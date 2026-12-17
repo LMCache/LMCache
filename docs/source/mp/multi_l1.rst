@@ -9,9 +9,10 @@ automatically from the managers' memory types.
 Configuration
 -------------
 
-Repeat ``--l1-manager`` in write-placement order. Each JSON object requires
-``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The built-in types are
-``DRAM``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
+Repeat ``--l1-manager`` in write-placement order. Give each manager a unique
+non-empty ``tag`` and a ``size_gb`` (GiB), except for ``SHADOW``, which takes
+no size. Specify either a built-in ``type`` (``DRAM``, ``DEVDAX``, ``GDS``,
+``SHADOW``) or both ``module_path`` and ``class_name`` for a custom manager.
 The ``_default`` tag is reserved for DRAM in this interface.
 
 For example, use a dedicated Device-DAX device and a GDS-capable directory:
@@ -113,15 +114,14 @@ Python callers can use ``DRAML1ManagerConfig``, ``DevDaxL1ManagerConfig``,
 ``GDSL1ManagerConfig`` and ``ShadowL1ManagerConfig``; their ``from_dict``
 methods implement the JSON schema.
 
-L1 manager plugins
+Custom L1 managers
 ------------------
 
-An installed package can supply its own L1 implementation. For example,
-put this in ``custom_l1.py`` to add a field to the DRAM manager's status.
+To add a manager, put its class in any Python module the MP server can
+import. For example, save this as ``custom_l1.py`` in an empty directory.
 
 .. code-block:: python
 
-   from lmcache.v1.distributed.config import L1ManagerPluginConfig
    from lmcache.v1.distributed.l1_manager import DramL1Manager
 
 
@@ -129,42 +129,25 @@ put this in ``custom_l1.py`` to add a field to the DRAM manager's status.
        def report_status(self) -> dict[str, object]:
            return {**super().report_status(), "implementation": "custom"}
 
-
-   class CustomConfig(L1ManagerPluginConfig):
-       type_name = "CUSTOM"
-
-       def create_manager(self) -> CustomManager:
-           return CustomManager(self)
-
-In the same directory, create ``pyproject.toml`` with a matching entry point.
-
-.. code-block:: toml
-
-   [build-system]
-   requires = ["setuptools>=77"]
-   build-backend = "setuptools.build_meta"
-
-   [project]
-   name = "custom-l1"
-   version = "0.1.0"
-
-   [project.entry-points."lmcache.l1_managers"]
-   CUSTOM = "custom_l1:CustomConfig"
-
-Install the package in the MP server's environment. Only install trusted
-plugins. Selecting a type imports its Python code during configuration.
+Run the following command from that directory. The server can also import
+the class from an installed package, such as ``vendor.l1``, without setting
+``PYTHONPATH``.
 
 .. code-block:: bash
 
-   python -m pip install .
-   lmcache server --eviction-policy LRU \
-       --l1-manager '{"type":"CUSTOM","tag":"hot","size_gb":1}'
+   PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" lmcache server --eviction-policy LRU \
+       --l1-manager '{"module_path":"custom_l1","class_name":"CustomManager","tag":"hot","size_gb":1}'
 
 Check ``storage_manager.l1_managers.hot.implementation`` in ``GET /status``.
-The built-in names take precedence. Duplicate plugin names fail at startup.
-The default parser accepts common L1 fields and allocates eagerly when the
-manager opens. To support additional fields, override ``from_dict``, validate
-those fields and pass the remaining settings to ``super().from_dict``.
+The server calls ``CustomManager(config)`` at startup. The shared
+``L1ManagerPluginConfig`` carries the usual size, tag, alignment, lock TTLs
+and eviction settings. Pass implementation-specific options as a JSON
+object in ``params``. The manager validates ``config.params``, which defaults
+to an empty dictionary.
+
+Only use trusted modules. A manager can implement ``L1ManagerInterface``
+directly or extend an existing manager. It must honor the configured DRAM
+capacity and single-region registration contract.
 
 Placement, affinity, and reads
 ------------------------------

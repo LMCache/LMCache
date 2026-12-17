@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Sequence
+import importlib
 
 # First Party
 from lmcache.v1.distributed.config import (
@@ -21,7 +22,7 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
     """Create the L1 manager for the medium ``config`` describes.
 
     Args:
-        config: L1 settings. A plugin config supplies its own factory.
+        config: L1 settings. A plugin config names an importable manager class.
             A :class:`ShadowL1ManagerConfig` selects a
             shadow, ``gds_l1_config`` the GDS slab, ``memory_config.devdax_path``
             Device-DAX, otherwise the pinned-DRAM pool is used.
@@ -33,12 +34,19 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
         ValueError: If both the GDS slab and a Device-DAX path are configured,
             no L1 medium backs a shadow's segment, or the medium's memory
             configuration is invalid.
-        TypeError: A plugin returned an invalid manager.
+        ImportError: The selected module cannot be imported.
+        AttributeError: The module does not export the requested name.
+        TypeError: The selected object is not an L1 manager class.
     """
     if isinstance(config, L1ManagerPluginConfig):
-        manager = config.create_manager()
+        module = importlib.import_module(config.module_path)
+        manager_cls = getattr(module, config.class_name)
+        name = f"{config.module_path}.{config.class_name}"
+        if not isinstance(manager_cls, type):
+            raise TypeError(f"{name} must be an L1 manager class")
+        manager = manager_cls(config)
         if not isinstance(manager, L1ManagerInterface):
-            raise TypeError(f"{config.type_name} must return an L1ManagerInterface")
+            raise TypeError(f"{name} must implement L1ManagerInterface")
         return manager
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)

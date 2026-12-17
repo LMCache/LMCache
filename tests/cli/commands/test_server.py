@@ -86,28 +86,17 @@ def test_server_help_with_incompatible_bigtable(tmp_path: Path) -> None:
     assert "mock" in result.stdout
 
 
-def test_server_loads_installed_l1_manager(
+def test_server_loads_custom_l1_manager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parser: argparse.ArgumentParser
 ) -> None:
-    """An installed manager receives its CLI settings and serves alongside DRAM."""
+    """An importable class can serve alongside DRAM without registration."""
     http_server = pytest.importorskip("lmcache.v1.multiprocess.http_server")
-    metadata = tmp_path / "custom_l1-1.0.dist-info"
-    metadata.mkdir()
-    (metadata / "entry_points.txt").write_text(
-        "[lmcache.l1_managers]\nCUSTOM = custom_l1:CustomConfig\n"
-        "DRAM = missing_module:Broken\n"
-    )
     (tmp_path / "custom_l1.py").write_text(
-        "from lmcache.v1.distributed.config import L1ManagerPluginConfig\n"
         "from lmcache.v1.distributed.l1_manager import DramL1Manager\n"
         "class CustomManager(DramL1Manager):\n"
         "    def report_status(self):\n"
         "        status = super().report_status()\n"
-        "        return {**status, 'ttl': self.config.read_ttl_seconds}\n"
-        "class CustomConfig(L1ManagerPluginConfig):\n"
-        "    type_name = 'CUSTOM'\n"
-        "    def create_manager(self):\n"
-        "        return CustomManager(self)\n"
+        "        return {**status, 'label': self.config.params['label']}\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     args = parser.parse_args(
@@ -118,7 +107,8 @@ def test_server_loads_installed_l1_manager(
             "--l1-read-ttl-seconds",
             "42",
             "--l1-manager",
-            '{"type":"CUSTOM","tag":"hot","size_gb":0.001}',
+            '{"module_path":"custom_l1","class_name":"CustomManager",'
+            '"tag":"hot","size_gb":0.001,"params":{"label":"external"}}',
             "--l1-manager",
             '{"type":"DRAM","tag":"cold","size_gb":0.001,"use_lazy":false}',
         ]
@@ -128,7 +118,8 @@ def test_server_loads_installed_l1_manager(
     storage = StorageManager(run.call_args.kwargs["storage_manager_config"])
     try:
         statuses = storage.report_status()["l1_managers"]
-        assert statuses["hot"]["ttl"] == 42
+        assert statuses["hot"]["label"] == "external"
+        assert statuses["hot"]["read_ttl_seconds"] == 42
         assert statuses["cold"]["backend"] == "dram"
     finally:
         storage.close()

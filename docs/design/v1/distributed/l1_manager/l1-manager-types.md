@@ -75,27 +75,26 @@ only production caller; tests build single managers with
 `create_l1_manager(config)`. A `ShadowL1ManagerConfig` selects a shadow L1
 (see below).
 
-## Additional manager implementations
+## Custom manager implementations
 
-`--l1-manager '{"type":"CUSTOM","tag":"hot","size_gb":1}'` selects a
-manager by name. The four built-in names are reserved. For other names,
-look for a concrete `L1ManagerPluginConfig` subclass in a direct module of
-`lmcache.v1.distributed.l1_manager` or an installed `lmcache.l1_managers`
-entry point with that name. Reject ambiguous names before loading external
-code. An unrelated broken entry point cannot affect startup.
+To add a manager, make its class importable by the server and specify
+`module_path` and `class_name` together in place of `type`. For example,
+`{"module_path":"vendor.l1","class_name":"MyL1","tag":"hot","size_gb":1}`
+works for an in-tree module or a package outside LMCache. There is no
+registry, entry point or per-manager config class to maintain.
 
-The configuration is the link between parsing and construction. Its
-`from_dict` validates the usual size, tag, TTLs and eviction settings without
-allocating a pool and must return an instance of the selected config class.
-The factory calls `config.create_manager()` only after
-storage validation. It must return an open `L1ManagerInterface`, with a
-unique ID from `next_l1_manager_id()`. This also works for programmatic
-configs without discovery. Earlier managers close on construction failure.
+The CLI validates common fields and an optional `params` object without
+importing plugin code. After storage validation, the factory imports the
+module and calls `MyL1(config)` with an `L1ManagerPluginConfig`. The instance
+must implement `L1ManagerInterface`. It may reuse a built-in manager or
+own its index, locks and lifecycle. Use `next_l1_manager_id()` for a unique
+owner ID. The constructor owns partial allocations on failure. The factory
+closes earlier managers in reverse order.
 
-A new implementation still uses an existing memory medium. Keep its
-`memory_config`, GDS settings, memory tags, registration capabilities and
-`backend_type` consistent with that medium. A new wire-level medium or
-transfer path needs separate support.
+This selects an implementation within the existing host-memory contract.
+The CLI config describes a DRAM pool with a single registerable region.
+New storage media, capacity reporting rules and transfer protocols need
+separate support.
 
 ## Write placement
 
