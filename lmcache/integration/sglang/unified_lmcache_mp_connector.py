@@ -379,6 +379,7 @@ class UnifiedLMCacheMPConnector:
         self._health_event.set()
         self._lookups: dict[str, LMCacheLookupOperation] = {}
         self._active_sessions: set[str] = set()
+        self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
         self._heartbeat: Optional[HeartbeatThread] = None
@@ -1506,15 +1507,29 @@ class UnifiedLMCacheMPConnector:
         # cannot break _active_sessions rank-lockstep symmetry.
         self._active_sessions.discard(request_id)
         self._lookups.pop(request_id, None)
-        if was_active and self.is_lookup_leader:
-            self._track_control_future(self._req_client.end_session(request_id))
+        if self.is_lookup_leader and (
+            was_active or request_id in self._pending_end_sessions
+        ):
+            try:
+                future = self._req_client.end_session(request_id)
+            except BaseException:
+                self._pending_end_sessions.add(request_id)
+                raise
+            self._pending_end_sessions.discard(request_id)
+            self._track_control_future(future)
 
     def finish_request(self, request_id: str) -> None:
         self.end_session(request_id)
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
-        for request_id in list(self._active_sessions):
+        request_ids = list(self._active_sessions | self._pending_end_sessions)
+        if not request_ids:
+            return
+        self._active_sessions.clear()
+        if self.is_lookup_leader:
+            self._pending_end_sessions.update(request_ids)
+        for request_id in request_ids:
             self.end_session(request_id)
 
     def clear(self) -> bool:

@@ -681,6 +681,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._model_revision = None
     connector._kv_groups = ()
     connector._active_sessions = set()
+    connector._pending_end_sessions = set()
     connector._control_futures = []
     connector.tp_size = 1
     connector.pp_size = 1
@@ -1169,12 +1170,33 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
 
         self.assertIn("lookup-request", self.connector._active_sessions)
-        self.connector._req_client.end_session.side_effect = RuntimeError("rpc failed")
+        self.connector._req_client.end_session.side_effect = [
+            RuntimeError("rpc failed"),
+            RuntimeError("batch failed"),
+            _Future(True),
+            _Future(True),
+            _Future(True),
+        ]
         with self.assertRaisesRegex(RuntimeError, "rpc failed"):
             self.connector.end_session("lookup-request")
         self.assertNotIn("lookup-request", self.connector._active_sessions)
+        self.connector._active_sessions.update({"second-request", "third-request"})
+        with self.assertRaisesRegex(RuntimeError, "batch failed"):
+            self.connector.end_all_sessions()
+        self.assertEqual(self.connector._active_sessions, set())
+        self.assertEqual(self.connector._req_client.end_session.call_count, 2)
+        self.connector.end_all_sessions()
+        self.assertEqual(self.connector._req_client.end_session.call_count, 5)
+        self.assertEqual(
+            {
+                c.args[0]
+                for c in self.connector._req_client.end_session.call_args_list[-3:]
+            },
+            {"lookup-request", "second-request", "third-request"},
+        )
         self.connector.end_session("lookup-request")
-        self.connector._req_client.end_session.assert_called_once_with("lookup-request")
+        self.connector.end_all_sessions()
+        self.assertEqual(self.connector._req_client.end_session.call_count, 5)
 
     def test_lookup_carries_sglang_prefix_hit_hint(self):
         self.connector.chunk_size = 4
