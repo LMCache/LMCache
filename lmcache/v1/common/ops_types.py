@@ -54,7 +54,19 @@ class _NativePlanType:
 
 
 class StagingCopy(_NativePlanType):
-    """Fallback stub for the native ``StagingCopy`` plan type."""
+    """Fallback stub for the native ``StagingCopy`` plan type.
+
+    The native type exposes its fields read-only; see
+    ``csrc/cuda/transfer_plan_types.cuh`` for their meaning.
+    """
+
+    dest: int
+    src: int
+    nbytes: int
+    host_offset: int
+    height: int
+    src_pitch: int
+    dest_pitch: int
 
 
 class LaunchVar(_NativePlanType):

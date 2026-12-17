@@ -361,3 +361,46 @@ def lmcache_memcpy_async(
     else:
         # Pure CPU copy — no alignment constraints.
         _copy_bytes_with_tensor(dest, src, nbytes)
+
+
+def lmcache_memcpy_2d_async(
+    dest: int,
+    dest_pitch: int,
+    src: int,
+    src_pitch: int,
+    width: int,
+    height: int,
+    direction: TransferDirection,
+    host_buffer_offset: int,
+    host_buffer_alignment: int,
+) -> None:
+    """Python fallback for lmcache_memcpy_2d_async: one
+    :func:`lmcache_memcpy_async` per row.
+
+    Row ``r`` moves ``width`` bytes from ``src + r * src_pitch`` to
+    ``dest + r * dest_pitch``.
+
+    Args:
+        dest: Destination pointer.
+        dest_pitch: Bytes between consecutive destination rows.
+        src: Source pointer.
+        src_pitch: Bytes between consecutive source rows.
+        width: Bytes copied per row.
+        height: Number of rows.
+        direction: H2D (the host side is ``src``) or D2H (``dest``).
+        host_buffer_offset: Allocator virtual offset of the host side's first
+            row.
+        host_buffer_alignment: Registration granularity of the host buffer; a
+            power of two.
+    """
+    is_h2d = int(direction) == int(TransferDirection.H2D)
+    host_pitch = src_pitch if is_h2d else dest_pitch
+    for row in range(height):
+        lmcache_memcpy_async(
+            dest + row * dest_pitch,
+            src + row * src_pitch,
+            width,
+            direction,
+            host_buffer_offset + row * host_pitch,
+            host_buffer_alignment,
+        )

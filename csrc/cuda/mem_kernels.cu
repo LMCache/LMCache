@@ -954,3 +954,63 @@ void lmcache_memcpy_async(uintptr_t dest, uintptr_t src, size_t nbytes,
     offset += max_nbytes;
   }
 }
+
+/**
+ * Copy `height` rows of `width` bytes between an lmcache host buffer and a
+ * device buffer on the current CUDA stream: row r moves from
+ * src + r * src_pitch to dest + r * dest_pitch.
+ *
+ * Rows that lie in one cudaHostRegister chunk of the host buffer are copied
+ * with one cudaMemcpy2DAsync; a row that straddles a chunk boundary is copied
+ * with lmcache_memcpy_async, which splits it there.
+ *
+ * @param host_buffer_offset virtual offset of the host side's first row in
+ * the lmcache memory allocator (the source for H2D, the destination for D2H)
+ * @param host_buffer_alignment the cudaHostRegister granularity of the host
+ * buffer. Must be a power of two.
+ */
+void lmcache_memcpy_2d_async(uintptr_t dest, size_t dest_pitch, uintptr_t src,
+                             size_t src_pitch, size_t width, size_t height,
+                             TransferDirection direction,
+                             size_t host_buffer_offset,
+                             size_t host_buffer_alignment) {
+  TORCH_CHECK((host_buffer_alignment & (host_buffer_alignment - 1)) == 0,
+              "host_buffer_alignment must be power of two");
+  if (width == 0 || height == 0) return;
+  const bool is_h2d = direction == TransferDirection::H2D;
+  const cudaMemcpyKind kind =
+      is_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
+  const size_t host_pitch = is_h2d ? src_pitch : dest_pitch;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  // Rows [run_start, run_start + run_rows) share the pin chunk run_chunk.
+  size_t run_start = 0;
+  size_t run_rows = 0;
+  size_t run_chunk = 0;
+  auto flush = [&]() {
+    if (run_rows == 0) return;
+    CHECK_CUDA_CALL(cudaMemcpy2DAsync(
+        reinterpret_cast<void*>(dest + run_start * dest_pitch), dest_pitch,
+        reinterpret_cast<const void*>(src + run_start * src_pitch), src_pitch,
+        width, run_rows, kind, stream));
+    run_rows = 0;
+  };
+  for (size_t row = 0; row < height; ++row) {
+    const size_t first = host_buffer_offset + row * host_pitch;
+    const size_t first_chunk = first / host_buffer_alignment;
+    const size_t last_chunk = (first + width - 1) / host_buffer_alignment;
+    if (first_chunk != last_chunk) {
+      flush();
+      lmcache_memcpy_async(dest + row * dest_pitch, src + row * src_pitch,
+                           width, direction, first, host_buffer_alignment);
+      continue;
+    }
+    if (run_rows > 0 && first_chunk != run_chunk) flush();
+    if (run_rows == 0) {
+      run_start = row;
+      run_chunk = first_chunk;
+    }
+    ++run_rows;
+  }
+  flush();
+}

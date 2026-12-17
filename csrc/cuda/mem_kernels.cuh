@@ -43,3 +43,9 @@ void lmcache_memcpy_async(uintptr_t dest, uintptr_t src, size_t nbytes,
                           TransferDirection direction,
                           size_t host_buffer_offset,
                           size_t host_buffer_alignments);
+
+void lmcache_memcpy_2d_async(uintptr_t dest, size_t dest_pitch, uintptr_t src,
+                             size_t src_pitch, size_t width, size_t height,
+                             TransferDirection direction,
+                             size_t host_buffer_offset,
+                             size_t host_buffer_alignment);

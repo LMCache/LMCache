@@ -1386,6 +1386,57 @@ def scenario_record_drain_event(ops: Any, device: str) -> dict[str, torch.Tensor
     return {"record_drain_event": torch.tensor([1], dtype=torch.int32)}
 
 
+def scenario_lmcache_memcpy_2d_async(
+    ops: Any, device: str
+) -> dict[str, torch.Tensor] | None:
+    """Copy a column span of host rows to the device and back with
+    lmcache_memcpy_2d_async; some rows cross an alignment boundary.
+
+    Pointer mode only: backends without a 2-D copy skip it.
+    """
+    if not hasattr(ops, "lmcache_memcpy_2d_async") or device not in ("cpu", "cuda"):
+        return None
+    torch.manual_seed(7)
+    rows, pitch, width, column = 16, 32, 12, 8
+    alignment = 64  # rows 1, 3, ... cross a boundary at byte column + 24
+    src_host = torch.randint(0, 256, (rows * pitch,), dtype=torch.uint8)
+    dev_buffer = torch.zeros(rows * width, dtype=torch.uint8, device=device)
+    dst_host = torch.zeros(rows * pitch, dtype=torch.uint8)
+    if device == "cuda":
+        src_host, dst_host = src_host.pin_memory(), dst_host.pin_memory()
+
+    ops.lmcache_memcpy_2d_async(
+        dev_buffer.data_ptr(),
+        width,
+        src_host.data_ptr() + column,
+        pitch,
+        width,
+        rows,
+        lmcache_native.TransferDirection.H2D,
+        column,
+        alignment,
+    )
+    device_sync(device)
+    ops.lmcache_memcpy_2d_async(
+        dst_host.data_ptr() + column,
+        pitch,
+        dev_buffer.data_ptr(),
+        width,
+        width,
+        rows,
+        lmcache_native.TransferDirection.D2H,
+        column,
+        alignment,
+    )
+    device_sync(device)
+
+    expected = src_host.view(rows, pitch)[:, column : column + width]
+    got = dst_host.view(rows, pitch)
+    assert torch.equal(got[:, column : column + width], expected)
+    assert not got[:, :column].any() and not got[:, column + width :].any()
+    return {"rows": got.clone()}
+
+
 # ==========================================
 # 3. Registry
 # ==========================================
@@ -1395,6 +1446,7 @@ SCENARIO_REGISTRY = {
     "transfer_direction_enum": scenario_transfer_direction_enum,
     "multi_layer_block_kv_transfer": scenario_multi_layer_block_kv_transfer,
     "lmcache_memcpy_async": scenario_lmcache_memcpy_async,
+    "lmcache_memcpy_2d_async": scenario_lmcache_memcpy_2d_async,
     "alloc_free_pinned_ptr": scenario_alloc_free_pinned_ptr,
     "alloc_free_pinned_numa_ptr": scenario_alloc_free_pinned_numa_ptr,
     "alloc_free_numa_ptr": scenario_alloc_free_numa_ptr,

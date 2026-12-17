@@ -267,6 +267,72 @@ def test_lmcache_memcpy_async_int8_hidden132():
         rt.cudaHostUnregister(ptr_dst + i * chunk_size)
 
 
+@pytest.mark.parametrize(
+    "direction",
+    [lmcache_native.TransferDirection.H2D, lmcache_native.TransferDirection.D2H],
+)
+def test_lmcache_memcpy_2d_async_splits_rows_at_registration_boundaries(
+    direction: lmcache_native.TransferDirection,
+) -> None:
+    """A strided copy over a host buffer registered in separate regions moves
+    exactly ``width`` bytes of every row, including rows whose bytes span two
+    regions, and leaves the bytes between rows untouched."""
+    region = 1 << 20
+    num_regions = 4
+    host_pitch, device_pitch, width = 3000, 1024, 1000
+    # Start mid-region; with a pitch that does not divide the region, some
+    # rows straddle a region boundary.
+    host_start = region // 2 + 700
+    height = (num_regions * region - host_start - width) // host_pitch
+    host = torch.randint(0, 256, (num_regions * region,), dtype=torch.uint8)
+    device = torch.randint(
+        0, 256, (height * device_pitch,), dtype=torch.uint8, device=torch_device_type
+    )
+    host_before, device_before = host.clone(), device.clone()
+    straddling = sum(
+        (host_start + r * host_pitch) // region
+        != (host_start + r * host_pitch + width - 1) // region
+        for r in range(height)
+    )
+    assert straddling > 0
+
+    rt = torch_dev.cudart()
+    for i in range(num_regions):
+        rt.cudaHostRegister(host.data_ptr() + i * region, region, 0)
+    try:
+        is_h2d = direction == lmcache_native.TransferDirection.H2D
+        host_ptr = host.data_ptr() + host_start
+        cuda_ops.lmcache_memcpy_2d_async(
+            device.data_ptr() if is_h2d else host_ptr,
+            device_pitch if is_h2d else host_pitch,
+            host_ptr if is_h2d else device.data_ptr(),
+            host_pitch if is_h2d else device_pitch,
+            width,
+            height,
+            direction,
+            host_start,
+            region,
+        )
+        torch_dev.synchronize()
+    finally:
+        for i in range(num_regions):
+            rt.cudaHostUnregister(host.data_ptr() + i * region)
+
+    host_rows = host_before[host_start : host_start + height * host_pitch].view(
+        height, host_pitch
+    )
+    device_rows = device_before.cpu().view(height, device_pitch)
+    expected_host, expected_device = host_before.clone(), device_rows.clone()
+    if is_h2d:
+        expected_device[:, :width] = host_rows[:, :width]
+    else:
+        expected_host[host_start : host_start + height * host_pitch].view(
+            height, host_pitch
+        )[:, :width] = device_rows[:, :width]
+    assert torch.equal(device.cpu().view(height, device_pitch), expected_device)
+    assert torch.equal(host, expected_host)
+
+
 def test_multi_layer_kernel_offset_past_int32():
     """Regression: a paged pool over 2**31 scalars must not wrap the offset.
 

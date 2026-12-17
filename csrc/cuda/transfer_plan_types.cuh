@@ -14,11 +14,17 @@
 
 // One asynchronous host<->device copy. `host_offset` is the host-side virtual
 // offset in the lmcache allocator (source for H2D, destination for D2H).
+// With `height` > 1 it is a 2-D copy of `height` rows of `nbytes` bytes, row
+// r moving from src + r * src_pitch to dest + r * dest_pitch (a chunk
+// assembled from column spans of other objects).
 struct StagingCopy {
   uintptr_t dest;
   uintptr_t src;
   size_t nbytes;
   size_t host_offset;
+  size_t height = 1;
+  size_t src_pitch = 0;
+  size_t dest_pitch = 0;
 };
 
 // One kernel launch within a batch step. The batch-invariant arguments live in
