@@ -65,7 +65,7 @@ The selected `engine_id` scopes lookup, object layout and Q ring transfers.
 After a worker restart, a selected ID still restricts ring discovery to that engine.
 Without an ID, discovery returns all matching workers, with untagged workers first.
 
-1. HTTP `/config` → default `chunk_size` (the registration can override it).
+1. HTTP `/config` → `chunk_size`.
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.

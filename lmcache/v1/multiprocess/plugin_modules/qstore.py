@@ -396,7 +396,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 "world_size": entry.world_size,
                 "q_ring_layout": ctx.report_status(),
                 "engine_id": entry.engine_id,
-                "chunk_size": entry.chunk_size,
             }
 
         return {

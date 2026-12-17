@@ -297,7 +297,6 @@ class LMCacheSDKContext:
             )
         try:
             self._world_size = int(entry.get("world_size", 1))
-            self._chunk_size = int(entry.get("chunk_size", self._chunk_size))
             layout = entry.get(self._kind.status_layout_field(), {})
             if not layout:
                 raise LMCacheSDKError(
