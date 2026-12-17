@@ -102,6 +102,8 @@ def _get_prefetch_write_tag(request_id: PrefetchRequestId) -> str:
 def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
     """Return the L1 staging bytes a request needs if every cell is loaded
     from L2.
+    Counts at most ``sliding_window_size`` cells of a windowed row in separate
+    object groups case.
 
     Args:
         key_groups: The request's rows.
@@ -110,7 +112,11 @@ def _get_max_load_bytes(key_groups: list[GroupedObjectKeys]) -> int:
         The summed object size of every key in every row.
     """
     return sum(
-        len(group.keys)
+        (
+            min(len(group.keys), group.sliding_window_size)
+            if group.sliding_window_size > 0
+            else len(group.keys)
+        )
         * get_size_bytes(group.layout_desc.shapes, group.layout_desc.dtypes)
         for group in key_groups
     )

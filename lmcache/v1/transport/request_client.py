@@ -58,6 +58,7 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
@@ -157,7 +158,9 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[tuple[bytes, bool]]: ...
 
     @rpc_method
-    def lookup(self, key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[None]: ...
+    def lookup(
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
     def query_prefetch_status(self, request_id: str) -> MessagingFuture[int | None]: ...
@@ -292,7 +295,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def cb_unified_lookup(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> MessagingFuture[CBUnifiedLookupResult | None]: ...
 
     @rpc_method

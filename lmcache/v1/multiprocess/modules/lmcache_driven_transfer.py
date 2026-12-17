@@ -59,6 +59,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAFlushResult,
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
@@ -207,7 +208,7 @@ class _RetrieveCompletion:
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
         read_completion: Releases the retrieve's read locks; None if it
-            holds none or must keep them.
+            holds none.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -228,7 +229,7 @@ class _RetrieveCompletion:
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    def finish(self, succeeded: bool) -> None:
+    def finish(self, outcome: DMAFlushResult) -> None:
         """Complete the retrieve: record the event behind the last kernel,
         release the read locks, publish the end event and answer.
 
@@ -238,9 +239,12 @@ class _RetrieveCompletion:
         reply, and the read locks are released even if the event cannot be
         recorded.
 
+        UNCONFIRMED keeps the read locks and answers UnconfirmedDMAError.
+
         Args:
-            succeeded: Whether the blocks will hold the cached bytes.
+            outcome: OK if the blocks will hold the cached bytes.
         """
+        succeeded = outcome is DMAFlushResult.OK
         # The lock covers the work queued on the stream, so a second caller
         # (close failing the retrieve) returns only once that work is queued.
         # The reply is set after it, so the Deferred's callbacks run unlocked.
@@ -266,7 +270,10 @@ class _RetrieveCompletion:
                     except Exception as error:
                         logger.exception("Cannot record the completion event")
                         failure = error
-                    if self.read_completion is not None:
+                    if (
+                        self.read_completion is not None
+                        and outcome is not DMAFlushResult.UNCONFIRMED
+                    ):
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
                             "finish_read_by_owner",
@@ -282,6 +289,8 @@ class _RetrieveCompletion:
                 # Unanswered, the client's later requests would wait.
                 logger.exception("Cannot complete the retrieve")
                 failure = error
+        if outcome is DMAFlushResult.UNCONFIRMED:
+            failure = UnconfirmedDMAError("A retrieve's DMA may still be running")
         if failure is not None:
             self.response.set_exception(failure)
             return
@@ -333,6 +342,7 @@ class ContextEntry:
     event_profile: KVEventProfile | None = None
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
+    engine_id: str | None = None
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
@@ -380,8 +390,9 @@ class ContextEntry:
             self._pending_retrieves.append(completion)
 
     def close(self) -> None:
-        """Wait for running retrieve handlers, fail the retrieves still
-        pending, then close the cache context.
+        """Wait for running retrieve handlers, close the DMA contexts (each
+        reports what it had in flight), fail the retrieves still pending,
+        then close the cache context.
 
         Their replies are (event handle, False) and their read locks are
         released before the context goes away.
@@ -395,9 +406,11 @@ class ContextEntry:
                     "Closing a cache context waits for %d retrieve handler(s)",
                     self._running_retrieves,
                 )
+        self.cache_context.close_dma_contexts()
+        with self._retrieves_changed:
             pending, self._pending_retrieves = self._pending_retrieves, []
         for completion in pending:
-            completion.finish(False)
+            completion.finish(DMAFlushResult.FAILED)
         self.cache_context.close()
 
     @property
@@ -665,7 +678,7 @@ class LMCacheDrivenTransferModule(
         for entry in entries:
             entry.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -728,6 +741,7 @@ class LMCacheDrivenTransferModule(
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -808,7 +822,11 @@ class LMCacheDrivenTransferModule(
                     model_name,
                     world_size,
                 )
-                if same_context and entry.event_profile != event_profile:
+                if (
+                    same_context
+                    and entry.engine_id == engine_id
+                    and entry.event_profile != event_profile
+                ):
                     raise InvalidRequestError(
                         f"KV event profile conflicts with registration {registered_id} "
                         f"for model {model_name!r}, world size {world_size}"
@@ -828,6 +846,7 @@ class LMCacheDrivenTransferModule(
                     existing.model_name != model_name
                     or existing.world_size != world_size
                     or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {instance_id} is already registered with "
@@ -891,13 +910,14 @@ class LMCacheDrivenTransferModule(
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                engine_id=engine_id,
             )
         except ValueError:
             cache_context.close()
             raise
 
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            model_name, world_size
+            model_name, world_size, engine_id
         )
         with self._lock:
             self._cache_contexts[instance_id] = ContextEntry(
@@ -911,6 +931,7 @@ class LMCacheDrivenTransferModule(
                 event_profile=event_profile,
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
+                engine_id=engine_id,
             )
 
         logger.info(
@@ -1064,11 +1085,11 @@ class LMCacheDrivenTransferModule(
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1453,11 +1474,11 @@ class LMCacheDrivenTransferModule(
 
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups)), entry.token_hasher
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         unfull_obj_keys = (
             self._ctx.resolve_unfull_chunk_obj_keys(
-                key, list(range(num_object_groups)), entry.token_hasher
+                key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
             )
             if key.has_unfull_chunk(chunk_size)
             else []
@@ -1592,7 +1613,7 @@ class LMCacheDrivenTransferModule(
                 retained_keys, read_owners
             )
             total_bytes = 0
-            retrieve_succeeded = True
+            handler_outcome = DMAFlushResult.OK
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1607,7 +1628,7 @@ class LMCacheDrivenTransferModule(
                     )
                     if not window_objs or found_keys != in_window_keys:
                         logger.error("Some keys not found during retrieve!")
-                        retrieve_succeeded = False
+                        handler_outcome = DMAFlushResult.FAILED
                         break
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
@@ -1624,7 +1645,16 @@ class LMCacheDrivenTransferModule(
                         block_ids_host=gpu_block_ids,
                     )
                     prefetched_keys.extend(in_window_keys)
-                if retrieve_succeeded and unfull_retained_keys:
+                if handler_outcome is DMAFlushResult.OK and unfull_retained_keys:
+                    # A full chunk's later scatter would overwrite a block
+                    # the unfull chunk shares with it.
+                    if any(
+                        not set(full).isdisjoint(unfull)
+                        for full, unfull in zip(
+                            gpu_block_ids, unfull_block_ids, strict=True
+                        )
+                    ):
+                        dma_contexts.settle()
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,
@@ -1640,14 +1670,13 @@ class LMCacheDrivenTransferModule(
                     )
                     prefetched_keys.extend(unfull_retained_keys)
             except UnconfirmedDMAError:
-                # The copy may still run: keep the read locks, and raise so
-                # the engine gets an error, not the completion event.
-                retained_keys = []
-                retrieve_succeeded = False
-                raise
+                # The copy may still run: the read locks are kept and the
+                # engine gets an error, not the completion event.
+                logger.exception("A retrieve's DMA may still be running")
+                handler_outcome = DMAFlushResult.UNCONFIRMED
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
-                retrieve_succeeded = False
+                handler_outcome = DMAFlushResult.FAILED
             finally:
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
@@ -1680,11 +1709,13 @@ class LMCacheDrivenTransferModule(
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
                 try:
-                    dma_contexts.flush(retrieve_succeeded, completion.finish)
+                    dma_contexts.flush(handler_outcome, completion.finish)
                 except Exception:
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
-                    completion.finish(False)
+                    completion.finish(DMAFlushResult.FAILED)
+        if not completion.response.query() and dma_contexts.requests_may_overlap():
+            completion.response.allow_overlap()
         return completion.response
 
     def _publish_token_bindings(

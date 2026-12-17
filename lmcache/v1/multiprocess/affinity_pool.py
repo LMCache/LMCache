@@ -11,7 +11,8 @@ for per-instance locks on the shared temporary GPU buffer.
 
 A task may return a Deferred: its worker is then free for other keys, and
 the submitter's future completes when the Deferred does. Later tasks of the
-same key wait for it, so tasks of one key still never overlap.
+same key wait for it, so tasks of one key still never overlap, unless the
+Deferred allows overlap: then the key is free when the task returns.
 """
 
 # Standard
@@ -135,6 +136,11 @@ class AffinityThreadPool:
                 task.future.set_result(result)
             elif result.query():
                 _complete_from(task.future, result)
+            elif result.overlap_allowed:
+                # The key is free: the future completes on the thread that
+                # completes the Deferred.
+                future = task.future
+                result.add_done_callback(lambda done: _complete_from(future, done))
             else:
                 held[task.key] = _HeldKey(task.future)
                 key = task.key
@@ -218,7 +224,8 @@ class AffinityThreadPool:
 
         Returns a :class:`concurrent.futures.Future`. If *fn* returns a
         Deferred, the future completes when that does, on the worker, and
-        later tasks of *affinity_key* run after it.
+        later tasks of *affinity_key* run after it, unless the Deferred
+        allows overlap: the future then completes on the completing thread.
         """
         future: Future = Future()
         slot = self._slot_for_key(affinity_key)
@@ -230,7 +237,8 @@ class AffinityThreadPool:
 
         Sends a shutdown sentinel to every worker.  If *wait* is true, blocks
         until all workers have exited. A task whose Deferred is still pending
-        then, and the tasks waiting behind it, fail with RuntimeError.
+        then, and the tasks waiting behind it, fail with RuntimeError; one that
+        allows overlap is left to whoever completes its Deferred.
         """
         for q in self._queues:
             q.put(_SHUTDOWN)
