@@ -124,6 +124,7 @@ class _FakeSchedulerAdapter:
         self.ended_sessions: list[str] = []
         self.shutdown_calls = 0
         self.lookup_result: int | None = 0
+        self.is_healthy = True
         self.lmcache_tokens_per_chunk = TOKENS_PER_BLOCK
         self.lookup_requests: list[str] = []
         self.cleaned_up_lookups: list[str] = []
