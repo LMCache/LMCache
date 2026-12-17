@@ -118,9 +118,17 @@ impl RustDramL1Manager {
         let mut done = Vec::new();
         let mut deleted = Vec::new();
         let mut free = Vec::new();
-        let mut index = self.index.lock_py_attached(py).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut validated = Vec::with_capacity(keys.len());
         for key in keys {
             let id = identity(key.bind(py))?;
+            if matches!(op, Op::Read(_) | Op::Release(_)) && !seen.insert(id.clone()) {
+                continue;
+            }
+            validated.push((id, key));
+        }
+        let mut index = self.index.lock_py_attached(py).unwrap();
+        let result = validated.into_iter().try_for_each(|(id, key)| -> PyResult<()> {
             let mut buffer = None;
             let result = index.get_mut(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
                 let remove = entry.apply(&op)?;
@@ -149,12 +157,14 @@ impl RustDramL1Manager {
             } else {
                 rows.set_item(key, code)?;
             }
-        }
+            Ok(())
+        });
         drop(index);
         if !free.is_empty() {
             self.pool.call_method1(py, "free", (free,))?;
             self.notify(py, "on_l1_keys_deleted_by_manager", deleted)?;
         }
+        result?;
         let event = match op {
             Op::Read(0) | Op::Abort(_) | Op::Delete(_) => return Ok(rows.unbind()),
             Op::Publish(_, 0) => "on_l1_keys_write_finished",
