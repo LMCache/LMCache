@@ -36,8 +36,7 @@ impl Op<'_> {
         seen: &mut std::collections::HashSet<K>,
         id: &K,
     ) -> bool {
-        !matches!(self, Self::Publish(_, _) | Self::Read(_) | Self::Release(_))
-            || seen.insert(id.clone())
+        seen.insert(id.clone())
     }
 }
 
@@ -85,6 +84,7 @@ pub(super) struct RustDramL1Manager {
     pool: Obj,
     errors: Obj,
     listeners: Py<PyList>,
+    listener_lock: Obj,
     index: Mutex<HashMap<ObjectKeyIdentity, Entry>>,
 }
 
@@ -113,15 +113,28 @@ impl RustDramL1Manager {
         index.values().filter(|e| filter(e)).map(|e| e.size).sum()
     }
 
+    fn with_listener_lock<T>(&self, py: Python<'_>, f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+        self.listener_lock.call_method0(py, "acquire")?;
+        let result = f();
+        self.listener_lock.call_method0(py, "release")?;
+        result
+    }
+
     fn notify(&self, py: Python<'_>, method: &str, keys: Keys) -> PyResult<()> {
         if keys.is_empty() {
             return Ok(());
         }
         let keys = PyList::new(py, keys)?;
-        for listener in self.listeners.bind(py).to_tuple().iter() {
-            listener.call_method1(method, (&keys,))?;
-        }
-        Ok(())
+        self.with_listener_lock(py, || {
+            let listeners = self.listeners.bind(py);
+            for listener in listeners.to_tuple().iter() {
+                // An earlier callback may have unregistered this listener.
+                if listeners.iter().any(|current| current.is(&listener)) {
+                    listener.call_method1(method, (&keys,))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn run(&self, py: Python<'_>, keys: Keys, op: Op<'_>) -> Rows {
@@ -204,6 +217,7 @@ impl RustDramL1Manager {
             l1_manager_id: base.call_method0("next_l1_manager_id")?.unbind(),
             backend_type: api.getattr("L1BackendType")?.getattr("DRAM")?.unbind(),
             listeners: PyList::empty(py).unbind(),
+            listener_lock: py.import("threading")?.call_method0("RLock")?.unbind(),
             index: Mutex::default(),
         })
     }
@@ -356,14 +370,16 @@ impl RustDramL1Manager {
     }
 
     fn register_listener(&self, py: Python<'_>, listener: Obj) -> PyResult<()> {
-        self.listeners.bind(py).append(listener)
+        self.with_listener_lock(py, || self.listeners.bind(py).append(listener))
     }
 
     fn unregister_listener(&self, py: Python<'_>, listener: Obj) -> PyResult<()> {
-        if self.listeners.bind(py).contains(&listener)? {
-            self.listeners.call_method1(py, "remove", (listener,))?;
-        }
-        Ok(())
+        self.with_listener_lock(py, || {
+            if self.listeners.bind(py).contains(&listener)? {
+                self.listeners.call_method1(py, "remove", (listener,))?;
+            }
+            Ok(())
+        })
     }
 
     fn touch_keys(&self, py: Python<'_>, keys: Keys) -> PyResult<()> {
@@ -415,7 +431,7 @@ impl RustDramL1Manager {
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.listeners.call_method0(py, "clear")?;
+        self.with_listener_lock(py, || self.listeners.call_method0(py, "clear"))?;
         self.clear(py, true)?;
         self.pool.call_method0(py, "close")?;
         Ok(())

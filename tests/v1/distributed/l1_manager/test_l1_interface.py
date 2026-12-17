@@ -126,6 +126,7 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
     assert listener.read_finished == [key(1)]
 
 
+@both
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
     obj_key = key(1)
     l1.reserve_write([obj_key], [False], LAYOUT)
@@ -191,6 +192,21 @@ def test_aborted_write_returns_its_memory_to_the_allocator(
 
     assert l1.get_staging_memory_usage() == 0
     assert l1.get_memory_usage()[0] == used_before
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_duplicate_delete_preserves_success(l1: L1ManagerInterface) -> None:
+    assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)][0] is L1Error.SUCCESS
+    assert l1.finish_write([key(2)]) == {key(2): L1Error.SUCCESS}
+    assert l1.delete([key(2), key(2)]) == {key(2): L1Error.SUCCESS}
+    assert l1.delete([key(2)]) == {key(2): L1Error.KEY_NOT_EXIST}
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_duplicate_abort_preserves_success(l1: L1ManagerInterface) -> None:
+    assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)][0] is L1Error.SUCCESS
+    assert l1.finish_write_and_delete([key(2), key(2)]) == {key(2): L1Error.SUCCESS}
+    assert l1.finish_write_and_delete([key(2)]) == {key(2): L1Error.KEY_NOT_EXIST}
 
 
 @both

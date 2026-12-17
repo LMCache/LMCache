@@ -18,7 +18,7 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 The experimental `DRAM-RUST` type selects a PyO3 `RustDramL1Manager` directly.
 It reuses `L1MemoryManager` and the DRAM tags. A single index slot holds a
 writer or a published object, so even `allow_resident=True` cannot stage a
-second write. Listener removal does not wait for active callbacks.
+second write. Listener removal waits for callbacks running on other threads.
 
 ## One medium per manager
 
