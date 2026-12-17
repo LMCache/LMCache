@@ -170,8 +170,12 @@ afterwards.
    chunk, under `"full"` and `"whole_chunk"` L1 holds every cell), plan from
    L1 alone and finish (steps 3 and 7 with an empty L2 map).
    Otherwise, submit one `lookup_and_lock` task per
-   non-draining adapter, over the full key list. As each result arrives
-   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`.
+   non-draining adapter, over the full key list. The controller uses the
+   adapter's 2D pair (`submit_lookup_and_lock_2d_task(key_groups)` with no
+   skip mask, `query_lookup_and_lock_2d_result(task_id, key_groups)`), so the
+   rows reach the adapter as they are. As each result arrives
+   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`:
+   every set bit is a lock the adapter holds.
 3. **Plan** (`_plan_load`). Call `policy.plan_load` on the two maps. Release
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
