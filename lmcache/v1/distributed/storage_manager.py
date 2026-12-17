@@ -704,7 +704,9 @@ class StorageManager:
         The call is thread-safe and synchronous. The L1 delete happens in the
         call. The L2 delete is only submitted to each selected adapter: the
         storage manager does no I/O itself, does not wait for the adapters and
-        does not track their completion. Missing keys are a no-op.
+        does not track their completion. Missing keys are a no-op. An L2
+        adapter whose delete raises is logged and skipped, and the other
+        selected adapters still get the delete.
 
         Nothing is returned. What was deleted is reported only through the
         key-deleted notifications the L1 managers and L2 adapters already
@@ -728,9 +730,18 @@ class StorageManager:
                 if manager.get_memory_tags() in l1_memory_tags:
                     manager.delete(keys, force=force)
         if l2_memory_tags:
-            for _adapter_id, _desc, adapter in self._snapshot_adapters():
-                if adapter.get_memory_tags() in l2_memory_tags:
+            for _adapter_id, desc, adapter in self._snapshot_adapters():
+                if adapter.get_memory_tags() not in l2_memory_tags:
+                    continue
+                try:
                     adapter.delete(keys)
+                except Exception:
+                    # One failing backend must not keep the others serving
+                    # keys the caller asked to delete.
+                    logger.exception(
+                        "L2 adapter %s delete() failed; skipping it",
+                        desc.type_name,
+                    )
 
     def unsafe_read(
         self,

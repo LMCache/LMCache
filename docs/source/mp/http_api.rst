@@ -774,6 +774,11 @@ tags (segment and residency, for example local storage or remote storage) of
 the primary or selected adapter, and reaches **every** configured adapter that
 reports the same tags. With one adapter per medium this is the selected
 adapter only; two adapters on the same kind of medium both receive the delete.
+For example, on a node with S3 and Valkey (both remote storage), a delete with
+``"adapter": "s3"`` also deletes the keys from Valkey. A later release is
+planned to extend memory tags, for example with custom extra tags, so that a
+delete can select one adapter exactly. An adapter whose delete fails is logged
+and skipped; the others still receive the delete.
 
 The call only accepts the delete: it does not report which keys were removed.
 Read the outcome from the delete events described below.

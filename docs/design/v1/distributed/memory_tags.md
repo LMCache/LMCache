@@ -236,4 +236,8 @@ sm.delete_keys(
 
 Unlike the prefetch filters, `None` selects nothing here: a delete must name
 what it removes, and both arguments are required. Adapters with equal tags
-cannot be told apart, so a delete reaches all of them.
+cannot be told apart, so a delete reaches all of them: on a node with S3 and
+Valkey, both `(STORAGE, REMOTE)`, a delete aimed at S3 also deletes from
+Valkey. This is intended for now. The tag system is planned to grow, for
+example with custom extra tags, so that a delete can select one adapter
+exactly.

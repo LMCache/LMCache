@@ -55,12 +55,11 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
     stores: list[StorageManager] = []
 
-    def create(with_l2: bool = False) -> StorageManager:
-        adapters: list[L2AdapterConfigBase] = []
-        if with_l2:
-            adapters.append(
-                MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
-            )
+    def create(num_l2: int = 0) -> StorageManager:
+        adapters: list[L2AdapterConfigBase] = [
+            MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+            for _ in range(num_l2)
+        ]
         store = StorageManager(
             StorageManagerConfig(
                 l1_manager_config=L1ManagerConfig(
@@ -94,8 +93,8 @@ def _in_l1(sm: StorageManager, key: ObjectKey) -> bool:
     return manager.get_object_state(key) is not None  # type: ignore[attr-defined]
 
 
-def _in_l2(sm: StorageManager, key: ObjectKey) -> bool:
-    _, adapter = sm.l2_adapters()[0]
+def _in_l2(sm: StorageManager, key: ObjectKey, index: int = 0) -> bool:
+    _, adapter = sm.l2_adapters()[index]
     return adapter.debug_has_key(key)  # type: ignore[attr-defined]
 
 
@@ -106,16 +105,21 @@ def _write(sm: StorageManager, key: ObjectKey) -> None:
 
 
 def _write_to_both_tiers(sm: StorageManager, key: ObjectKey) -> None:
-    """Write ``key`` and wait until L2 holds it and L1 is unlocked again."""
+    """Write ``key`` and wait until every L2 adapter holds it and L1 is
+    unlocked again."""
     _write(sm, key)
     manager = sm.l1_managers()[0]
-    assert _wait_for(lambda: _in_l2(sm, key) and manager.is_key_evictable(key))
+    adapters = range(len(sm.l2_adapters()))
+    assert _wait_for(
+        lambda: all(_in_l2(sm, key, i) for i in adapters)
+        and manager.is_key_evictable(key)
+    )
 
 
 def test_l1_tags_delete_from_l1_and_leave_l2(storage_factory: StorageFactory) -> None:
     """Only the L1 tier is named: the L1 copy goes, a missing key is a no-op,
     and nothing is submitted to L2."""
-    sm = storage_factory(with_l2=True)
+    sm = storage_factory(num_l2=1)
     _write_to_both_tiers(sm, KEY)
 
     sm.delete_keys([KEY, MISSING], l1_memory_tags=L1_TAGS, l2_memory_tags=None)
@@ -126,7 +130,7 @@ def test_l1_tags_delete_from_l1_and_leave_l2(storage_factory: StorageFactory) ->
 
 def test_l2_tags_submit_to_l2_and_leave_l1(storage_factory: StorageFactory) -> None:
     """Only the L2 tier is named: the adapter deletes, L1 keeps its copy."""
-    sm = storage_factory(with_l2=True)
+    sm = storage_factory(num_l2=1)
     _write_to_both_tiers(sm, KEY)
 
     sm.delete_keys([KEY], l1_memory_tags=None, l2_memory_tags=L2_TAGS)
@@ -148,13 +152,34 @@ def test_tags_that_select_nothing_delete_nothing(
 ) -> None:
     """``None``, an empty set and tags no tier reports select nothing, even
     with ``force``."""
-    sm = storage_factory(with_l2=True)
+    sm = storage_factory(num_l2=1)
     _write_to_both_tiers(sm, KEY)
 
     sm.delete_keys([KEY], l1_memory_tags=l1_tags, l2_memory_tags=l2_tags, force=True)
 
     assert _in_l1(sm, KEY)
     assert _in_l2(sm, KEY)
+
+
+def test_a_raising_adapter_does_not_stop_the_others(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An L2 adapter whose delete raises is skipped: the call does not raise,
+    L1 is deleted and the other selected adapters still get the delete."""
+    sm = storage_factory(num_l2=2)
+    _write_to_both_tiers(sm, KEY)
+    _, failing = sm.l2_adapters()[0]
+
+    def raise_on_delete(keys: list[ObjectKey]) -> None:
+        raise RuntimeError("backend down")
+
+    monkeypatch.setattr(failing, "delete", raise_on_delete)
+
+    sm.delete_keys([KEY], l1_memory_tags=L1_TAGS, l2_memory_tags=L2_TAGS)
+
+    assert not _in_l1(sm, KEY)
+    assert _wait_for(lambda: not _in_l2(sm, KEY, 1))
+    assert _in_l2(sm, KEY, 0)
 
 
 def test_both_tiers_must_be_stated(storage_factory: StorageFactory) -> None:

@@ -240,6 +240,8 @@ The call is thread-safe and synchronous. The L1 delete happens in the call;
 `force` has the meaning it has on the L1 manager's `delete` (it also deletes
 read-locked keys and keys with a live write reservation) and does not apply to
 L2. The L2 delete is handed to the adapters and its completion is not tracked.
+An adapter whose `delete` raises is logged and skipped, so one failing backend
+does not stop the delete on the others or undo the L1 delete.
 Nothing is returned: what was deleted is reported only by the events the
 managers and adapters already publish (`L1_KEYS_EVICTED`, `L2_KEYS_DELETED`,
 and the L1 / L2 listeners), so there is one source of truth for deletions.
