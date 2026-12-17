@@ -8,13 +8,18 @@ exposes them through ``get_usage()``. Adapters drive accounting by passing
 """
 
 # Standard
+from collections.abc import Iterator
+import select
 import threading
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -27,6 +32,16 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
+    MockL2Adapter,
+    MockL2AdapterConfig,
+)
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
+from lmcache.v1.platform import consume_fd
 
 
 def _make_key(chunk_id: int, salt: str = "") -> ObjectKey:
@@ -332,3 +347,150 @@ class TestListenersStillFire:
         k = _make_key(1)
         a._notify_keys_accessed([k])
         assert lst.accessed == [[k]]
+
+
+# ---------------------------------------------------------------------------
+# Default 2D lookup-and-lock (row-preserving pair built on the flat pair)
+# ---------------------------------------------------------------------------
+
+_LAYOUT_A = MemoryLayoutDesc(shapes=[torch.Size([1])], dtypes=[torch.float32])
+_LAYOUT_B = MemoryLayoutDesc(shapes=[torch.Size([2])], dtypes=[torch.float16])
+
+
+class _FlatRecordingAdapter(MockL2Adapter):
+    """In-memory adapter that implements only the flat pair and records the
+    arguments of every flat submit, so the inherited 2D pair is the base
+    class default."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.flat_submits: list[
+            tuple[list[ObjectKey], dict[int, MemoryLayoutDesc]]
+        ] = []
+
+    def submit_lookup_and_lock_task(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> L2TaskId:
+        self.flat_submits.append((keys, group_layout_descs))
+        return super().submit_lookup_and_lock_task(keys, group_layout_descs)
+
+
+def _memory_obj(size: int = 16) -> TensorMemoryObj:
+    meta = MemoryObjMetadata(
+        shape=torch.Size([size]),
+        dtype=torch.float32,
+        address=0,
+        phy_size=size * 4,
+        fmt=MemoryFormat.KV_2LTD,
+        ref_count=1,
+    )
+    return TensorMemoryObj(
+        torch.zeros(size, dtype=torch.float32), meta, parent_allocator=None
+    )
+
+
+def _wait_fd(event_fd: int) -> None:
+    poller = select.poll()
+    poller.register(event_fd, select.POLLIN)
+    assert poller.poll(5000), "event fd was never signaled"
+    consume_fd(event_fd)
+
+
+def _store(adapter: L2AdapterInterface, keys: list[ObjectKey]) -> None:
+    adapter.submit_store_task(keys, [_memory_obj() for _ in keys])
+    _wait_fd(adapter.get_store_event_fd())
+    adapter.pop_completed_store_tasks()
+
+
+def _bits(bitmap: Bitmap) -> list[bool]:
+    return [bitmap.test(i) for i in range(len(bitmap))]
+
+
+def _flat_lookup(adapter: L2AdapterInterface, keys: list[ObjectKey]) -> list[bool]:
+    task_id = adapter.submit_lookup_and_lock_task(keys, {})
+    _wait_fd(adapter.get_lookup_and_lock_event_fd())
+    result = adapter.query_lookup_and_lock_result(task_id)
+    assert result is not None
+    adapter.submit_unlock(keys)
+    return _bits(result)
+
+
+def _lookup_2d(
+    adapter: L2AdapterInterface,
+    key_groups: list[GroupedObjectKeys],
+    skip: list[Bitmap] | None = None,
+) -> list[list[bool]]:
+    task_id = adapter.submit_lookup_and_lock_2d_task(key_groups, skip)
+    _wait_fd(adapter.get_lookup_and_lock_event_fd())
+    result = adapter.query_lookup_and_lock_2d_result(task_id, key_groups)
+    assert result is not None
+    adapter.submit_unlock([key for row in key_groups for key in row.keys])
+    return [_bits(row) for row in result]
+
+
+@pytest.fixture
+def flat_adapter() -> Iterator[_FlatRecordingAdapter]:
+    adapter = _FlatRecordingAdapter()
+    yield adapter
+    adapter.close()
+
+
+def _uneven_key_groups() -> list[GroupedObjectKeys]:
+    """Three rows of 3, 0 and 2 keys in two object groups."""
+    return [
+        GroupedObjectKeys(
+            keys=[_make_key(0), _make_key(1), _make_key(2)],
+            object_group_id=0,
+            layout_desc=_LAYOUT_A,
+        ),
+        GroupedObjectKeys(keys=[], object_group_id=1, layout_desc=_LAYOUT_B),
+        GroupedObjectKeys(
+            keys=[_make_key(10), _make_key(11)],
+            object_group_id=1,
+            layout_desc=_LAYOUT_B,
+        ),
+    ]
+
+
+class TestDefaultLookupAndLock2D:
+    def test_result_is_the_flat_result_cut_into_rows(
+        self, flat_adapter: _FlatRecordingAdapter
+    ) -> None:
+        key_groups = _uneven_key_groups()
+        flat_keys = [key for row in key_groups for key in row.keys]
+        _store(flat_adapter, [_make_key(0), _make_key(2), _make_key(11)])
+        flat_bits = _flat_lookup(flat_adapter, flat_keys)
+        flat_adapter.flat_submits.clear()
+
+        rows = _lookup_2d(flat_adapter, key_groups)
+
+        assert rows == [[True, False, True], [], [False, True]]
+        assert [bit for row in rows for bit in row] == flat_bits
+        # The default submits the rows flattened in row order, with one
+        # layout per object group taken from the rows.
+        assert flat_adapter.flat_submits == [
+            (flat_keys, {0: _LAYOUT_A, 1: _LAYOUT_B}),
+        ]
+
+    def test_skip_mask_is_ignored(self, flat_adapter: _FlatRecordingAdapter) -> None:
+        key_groups = _uneven_key_groups()
+        _store(flat_adapter, [_make_key(0), _make_key(2), _make_key(11)])
+        expected = _lookup_2d(flat_adapter, key_groups)
+        skip = [Bitmap(3, 3), Bitmap(0), Bitmap(2, 2)]
+
+        # A set result bit is a held lock even on a skipped cell, so the
+        # default, which ignores the hint, reports the same rows.
+        assert _lookup_2d(flat_adapter, key_groups, skip) == expected
+
+    def test_query_returns_none_while_the_flat_task_is_pending(self) -> None:
+        # _StubAdapter's flat query never completes.
+        adapter = _StubAdapter()
+        key_groups = _uneven_key_groups()
+        task_id = adapter.submit_lookup_and_lock_2d_task(key_groups)
+        assert adapter.query_lookup_and_lock_2d_result(task_id, key_groups) is None
+
+    def test_query_without_key_groups_raises(self) -> None:
+        adapter = _StubAdapter()
+        task_id = adapter.submit_lookup_and_lock_2d_task(_uneven_key_groups())
+        with pytest.raises(ValueError, match="key_groups"):
+            adapter.query_lookup_and_lock_2d_result(task_id)

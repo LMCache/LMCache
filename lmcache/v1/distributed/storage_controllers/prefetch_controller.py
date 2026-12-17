@@ -1350,9 +1350,7 @@ class PrefetchController(StorageControllerInterface):
         # support unequal length of key groups. We left this as future refactor
         # TODOs.
         for adapter_idx, adapter in active_adapters.items():
-            task_id = adapter.submit_lookup_and_lock_task(
-                flattened_keys, spec.group_layout_descs
-            )
+            task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
             request.inflight_lookup_tasks[adapter_idx] = task_id
 
         self._event_bus.publish(
@@ -1474,25 +1472,20 @@ class PrefetchController(StorageControllerInterface):
             signaled_adapters: Set of adapter indices that have signaled
                 completion of lookup tasks.
         """
-        num_rows = len(request.key_groups)
-        num_cols = len(request.key_groups[0].keys)
         for adapter_idx in list(request.inflight_lookup_tasks):
             if adapter_idx not in signaled_adapters:
                 continue
 
             task_id = request.inflight_lookup_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_result(
-                task_id
+            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_2d_result(
+                task_id, request.key_groups
             )
             if result is None:
                 continue
 
-            # Update the l2 locked key states
-            # NOTE: since we do full global bitmap for L2 load, we use
-            # _scatter_bitmaps_full_global instead of _scatter_bitmaps here.
-            # Will be changed in the future after we implemented partial L2
-            # lookup.
-            l2_found_bitmap = _scatter_bitmaps_full_global(result, num_rows, num_cols)
+            # Update the l2 locked key states. Every set bit is a lock this
+            # adapter holds, so the result is the adapter's locked map as is.
+            l2_found_bitmap = Bitmap2D(result)
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
 
