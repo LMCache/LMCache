@@ -5,19 +5,17 @@ tagged DRAM pool once at creation. Keep one tensor and one address manager so
 that transfer code can continue to use a base pointer plus offsets.
 
 * Omitted `numa_sizes_gb` leaves the existing allocation path unchanged.
-* `"auto"` starts with equal shares across allowed online memory nodes on
-  recognized uniform-affinity A3 systems. It skips per-device PCI discovery
-  on those hosts. Otherwise, count visible devices by PCI NUMA node within
-  the thread's allowed memory set. For unknown PCI locality, Ascend can use
-  an unambiguous CPU affinity from the device topology. Missing or ambiguous
-  topology elsewhere requires explicit quotas.
+* `"auto"` counts visible devices by PCI node within the thread's allowed
+  memory set. Ascend may also use a CPU affinity that resolves to one node.
+  If any device has unknown or ambiguous locality, or no mapping survives
+  filtering, start with equal shares across allowed online memory nodes.
 * An object maps decimal node IDs to exact positive GiB quotas, in 64 MiB
-  units. Validate the sum and allowed nodes before mapping. This lets a
-  deployment account for other host allocations without probing any GPU.
+  units. Validate the sum, allowed nodes and per-node free memory before
+  mapping. Never redistribute explicit quotas.
 
 For automatic placement, split 64 MiB chunks by device count (equal weights
 for uniform affinity) using largest remainders and stable node-ID ties.
-Budget each node's MemFree less 5% of MemTotal (up to 8 GiB).
+Round each node's current `MemFree` down to whole 64 MiB chunks.
 Protect all feasible local shares first. Redistribute
 only shortfalls, exhausting same-socket options before crossing sockets.
 Within each tier prefer shorter Linux NUMA distances. Split a shortfall among
@@ -42,8 +40,8 @@ nodes in bounded runs so the initial prefix can cover multiple nodes. The
 layout sets capacity by node, not the destination of a particular worker's KV.
 It does not reserve physical memory in advance.
 
-Reuse lazy registration and publish only a successfully registered prefix.
-An initial failure aborts pool creation. A background failure stops growth at
-the first gap. Stop and join the worker before releasing registrations in
-reverse order on the owning device. Tensor views retain the mapping until
-their last reference is dropped.
+Keep the existing initial pin, background registration loop, publication
+schedule and failure handling. A placement plan does not guarantee successful
+registration. Stop and join the worker before releasing the mapped pool's
+registrations. Tensor views retain the mapping until their last reference
+is dropped.

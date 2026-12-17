@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
+#include <system_error>
+#include <utility>
+#include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include "ttl_lock.h"

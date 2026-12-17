@@ -267,25 +267,9 @@ class DeviceOps:
     def get_gpu_pci_bus_id(self, device_id=0):
         return torch_ops.get_gpu_pci_bus_id(device_id)
 
-    def has_uniform_numa_affinity(self) -> bool:
-        """Return True only when the platform documents equal device locality."""
-        return False
-
-    def get_numa_cpu_affinity(self, device_id: int) -> str:
-        """Resolve locality when Linux reports an unknown PCI node.
-
-        Args:
-            device_id: Visible device ordinal.
-
-        Returns:
-            A Linux CPU list.
-
-        Raises:
-            RuntimeError: The device has no reliable locality information.
-        """
-        raise RuntimeError(
-            f"Unknown PCI NUMA node for device {device_id}. Set explicit numa_sizes_gb."
-        )
+    def get_numa_cpu_affinity(self, device_id: int) -> str | None:
+        """Return a visible device's Linux CPU list if the backend provides it."""
+        return None
 
     def lmcache_memcpy_async(self, *args, **kwargs):
         return torch_ops.lmcache_memcpy_async(*args, **kwargs)

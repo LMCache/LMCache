@@ -12,6 +12,7 @@ from lmcache.cli.commands.quota._helpers import (
     http_request,
     normalize_url,
 )
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
 
 
 class SetCommand(BaseCommand):
@@ -45,6 +46,7 @@ class SetCommand(BaseCommand):
             default="http://localhost:8080",
             help="LMCache HTTP server URL (default: http://localhost:8080).",
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)
@@ -55,6 +57,7 @@ class SetCommand(BaseCommand):
             "PUT",
             f"{base_url}/quota/{quote(salt, safe='')}",
             data={"limit_gb": limit_gb},
+            headers=lmcache_auth_headers(args),
         )
 
         metrics = self.create_metrics("Quota Set", args)

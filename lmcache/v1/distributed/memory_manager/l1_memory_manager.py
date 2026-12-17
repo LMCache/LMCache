@@ -10,6 +10,9 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.memory_manager.l1_manager_protocol import (
+    L1MemoryManagerProtocol,
+)
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
@@ -64,19 +67,12 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             config.align_bytes,
         )
-        if config.numa_sizes is not None:
-            return LazyMemoryAllocator(
-                config.init_size_in_bytes,
-                config.size_in_bytes,
-                config.align_bytes,
-                mlock=config.mlock,
-                numa_sizes=config.numa_sizes,
-            )
         return LazyMemoryAllocator(
             config.init_size_in_bytes,
             config.size_in_bytes,
             config.align_bytes,
             mlock=config.mlock,
+            numa_sizes=config.numa_sizes,
         )
     else:
         logger.debug(
@@ -107,7 +103,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
 
 
 # MAIN CLASS
-class L1MemoryManager:
+class L1MemoryManager(L1MemoryManagerProtocol):
     """
     L1MemoryManager manages the allocation and deallocation of L1 memory.
 
@@ -221,10 +217,12 @@ class L1MemoryManager:
             # TODO(ApostaC): need to test if the RDMA registration works
             # before the lazy expansion is finished
             buffer = self._allocator.get_underlying_buffer()
-            # Unbound allocation permits synchronous fallback after a failed
-            # pin. Do not register the gap or a later successfully pinned tail.
+            # Lazy expansion pins each new prefix before publishing it through
+            # AddressManager.sbrk(), so the current heap size is a stable
+            # registration snapshot even though ``size`` remains final capacity.
             stable_registration_size = min(
-                self._size_in_bytes, self._allocator.get_pinned_prefix_size()
+                self._size_in_bytes,
+                self._allocator.get_address_manager().get_heap_size(),
             )
             if stable_registration_size <= 0:
                 stable_registration_size = None
@@ -237,6 +235,8 @@ class L1MemoryManager:
             size=self._size_in_bytes,
             align_bytes=self._align_bytes,
             stable_registration_size=stable_registration_size,
+            use_hugepages=isinstance(self._allocator, MixedMemoryAllocator)
+            and self._allocator.use_hugepages,
         )
 
     def close(self) -> None:

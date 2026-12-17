@@ -13,7 +13,6 @@ import torch
 from lmcache import device_ops, torch_dev, torch_device_type
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.system_detection import (
-    PIN_CHUNK_BYTES,
     NUMAMapping,
     NumaSizes,
     resolve_numa_sizes,
@@ -25,7 +24,8 @@ from lmcache.v1.memory_management import (
     MemoryObj,
 )
 from lmcache.v1.platform import current_device_spec
-from lmcache.v1.platform.numa import alloc_numa_buffer
+from lmcache.v1.server_common.memory.allocators import constants
+from lmcache.v1.server_common.memory.allocators.numa_buffer import alloc_numa_buffer
 from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
     TensorMemoryAllocator,
 )
@@ -82,10 +82,6 @@ def align_to(size: int, align_size: int) -> int:
     return (size + align_size - 1) & (~(align_size - 1))
 
 
-class _NumaPinError(RuntimeError):
-    """The backend refused a range of a NUMA pool."""
-
-
 # Main class
 class LazyMemoryAllocator(MemoryAllocatorInterface):
     """
@@ -97,9 +93,9 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
     - Once everything is registered, the background thread stops
     """
 
-    PIN_CHUNK_SIZE = PIN_CHUNK_BYTES
-    COMMIT_SIZE = 1 << 30  # Do a commit every 1 GB
-    LOG_INTERVAL = 10 << 30  # Log expansion progress every 10 GB
+    PIN_CHUNK_SIZE = constants.PIN_CHUNK_BYTES
+    COMMIT_SIZE = constants.COMMIT_BYTES
+    LOG_INTERVAL = constants.LOG_INTERVAL_BYTES
 
     def __init__(
         self,
@@ -128,14 +124,14 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
             OSError: If topology discovery or the NUMA mapping fails.
             RuntimeError: If the platform does not support memory pinning, if
                 the allocated buffer could not be aligned to ``align_bytes``,
-                or if locking or initial NUMA registration fails.
+                or if mlock fails.
         """
         if align_bytes <= 0 or align_bytes & (align_bytes - 1) != 0:
             raise ValueError("align_bytes must be a positive power of two")
 
         # Whether using NUMA allocation
         self._use_numa = numa_mapping is not None
-        # Expanded address space, including unbound synchronous fallback.
+        # Currently pinned size, only accessed by the expansion thread
         self._curr_size = align_to(init_size, self.PIN_CHUNK_SIZE)
         # Final size of the allocation, only accessed by the expansion thread
         self._final_size = align_to(final_size, self.PIN_CHUNK_SIZE)
@@ -149,7 +145,6 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
 
         # List of (ptr, size) for pinned memory chunks
         self._pin_record: list[tuple[int, int]] = []
-        self._pinned_prefix = 0
 
         self._placed = numa_sizes is not None
         if numa_sizes is not None:
@@ -172,9 +167,6 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
                 torch_dev.device_count,
                 device_ops.get_gpu_pci_bus_id,
                 device_ops.get_numa_cpu_affinity,
-                uniform_affinity=(
-                    numa_sizes == "auto" and device_ops.has_uniform_numa_affinity()
-                ),
             )
             logger.info("L1 NUMA planned bytes by node: %s", quotas)
             self._buffer = alloc_numa_buffer(quotas, align_bytes)
@@ -213,19 +205,14 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         if mlock:
             mlock_on_fault(self._buffer)
 
-        if self._placed:
-            try:
-                if self._curr_size:
-                    self._pin_memory_chunk(0, self._curr_size)
-                self._start_allocator(align_bytes)
-            except BaseException:
-                self._release_placement()
-                raise
-            return
-
         # Pin the first `curr_size` bytes (aligned to the internal chunk size)
         self._pin_memory_chunk(0, self._curr_size)
-        self._start_allocator(align_bytes)
+        try:
+            self._start_allocator(align_bytes)
+        except BaseException:
+            if self._placed:
+                self._release_placement()
+            raise
 
     def _start_allocator(self, align_bytes: int) -> None:
         # Create the tensor memory allocator
@@ -245,9 +232,7 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         # Launch the background expansion thread
         self._stop_expand = threading.Event()
         self._expand_thread = threading.Thread(
-            target=self._expand_placed if self._placed else self._expand_worker,
-            daemon=True,
-            name="lazy-mem-expand-thread",
+            target=self._expand_worker, daemon=True, name="lazy-mem-expand-thread"
         )
         self._expand_thread.start()
 
@@ -354,8 +339,6 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         # Stop the background expansion thread
         self._stop_expand.set()
         self._expand_thread.join()
-        # Do not expose ranges once deregistration begins.
-        self._pinned_prefix = 0
 
         if self._placed:
             with self._close_lock:
@@ -386,13 +369,9 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         Raises:
             RuntimeError: The NUMA mapping was already released.
         """
-        if self._placed and not self._buffer.numel():
+        if self._placed and self._stop_expand.is_set():
             raise RuntimeError("NUMA L1 is closed")
         return self._buffer
-
-    def get_pinned_prefix_size(self) -> int:
-        """Return the committed, gap-free region backed by successful pins."""
-        return min(self.get_address_manager().get_heap_size(), self._pinned_prefix)
 
     def get_address_manager(self) -> AddressManager:
         """
@@ -432,10 +411,6 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         ptr = self._buffer.data_ptr() + offset
         # Use flag: cudaHostRegisterMapped (0x02)
         if not current_device_spec.pin_memory(ptr, size, 2):
-            if self._placed:
-                raise _NumaPinError(
-                    f"Failed to pin NUMA range at offset {offset}, size {size}"
-                )
             logger.warning(
                 "pin_memory failed for chunk at ptr=%#x size=%d; "
                 "DMA performance may be degraded",
@@ -444,8 +419,6 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
             )
         else:
             self._pin_record.append((ptr, size))
-            if offset == self._pinned_prefix:
-                self._pinned_prefix += size
 
     def _commit_expansion(self, expand_size: int) -> None:
         """
@@ -459,33 +432,13 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         """
         percent = 100.0 * self._curr_size / self._final_size
         logger.info(
-            "LazyMemoryAllocator: expanded address space by %s MB, "
-            "committed %s MB / %s MB (%.1f%%), pinned prefix %s MB",
+            "LazyMemoryAllocator: Expanded %s MB pinned memory, "
+            "now total is %s MB / %s MB (%.1f%%)",
             expanded_since_last_log >> 20,
             self._curr_size >> 20,
             self._final_size >> 20,
             percent,
-            self.get_pinned_prefix_size() >> 20,
         )
-
-    def _expand_placed(self) -> None:
-        """Run the existing worker on the pool's device and stop at the first hole."""
-        if self._owner is not None and self._curr_size < self._final_size:
-            try:
-                torch_dev.set_device(self._owner)
-            except RuntimeError:
-                logger.exception(
-                    "Cannot select device %d for NUMA L1 expansion", self._owner
-                )
-                return
-        try:
-            self._expand_worker()
-        except _NumaPinError:
-            # The worker advances _curr_size only after a successful pin.
-            pending = self._curr_size - self._address_manager.get_heap_size()
-            if pending > 0:
-                self._commit_expansion(pending)
-            logger.exception("NUMA L1 expansion stopped at %d bytes", self._curr_size)
 
     def _expand_worker(self) -> None:
         """

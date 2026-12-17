@@ -36,10 +36,10 @@ def _parse(**options: object) -> L1MemoryManagerConfig:
 
 
 @pytest.mark.parametrize("selector", [{"0": 0.1875}, "auto"])
-def test_ascend_lazy_numa_stops_on_backend_registration_failure(
+def test_ascend_lazy_numa_keeps_background_registration_on_failure(
     monkeypatch: pytest.MonkeyPatch, selector: object
 ) -> None:
-    """A rejected background chunk must never be published or unregistered."""
+    """Use the upstream fallback on failure and unpin only successful chunks."""
     rt = Mock()
     rt.host_unregister.return_value = 0
     failed = threading.Event()
@@ -49,7 +49,7 @@ def test_ascend_lazy_numa_stops_on_backend_registration_failure(
     ptr = buffer.data_ptr()
 
     def register(base: int, size: int, flags: int) -> tuple[int, int]:
-        if base == ptr:
+        if base != ptr + CHUNK:
             return 0xDEAD0000, 0
         failed.set()
         return 0, 207001
@@ -70,14 +70,18 @@ def test_ascend_lazy_numa_stops_on_backend_registration_failure(
     manager = L1MemoryManager(pool)
     try:
         assert failed.wait(5)
-        assert manager.get_l1_memory_desc().stable_registration_size == CHUNK
+        assert isinstance(manager._allocator, lazy.LazyMemoryAllocator)
+        manager._allocator._expand_thread.join(5)
+        assert not manager._allocator._expand_thread.is_alive()
+        assert manager._allocator.get_address_manager().get_heap_size() == 3 * CHUNK
     finally:
         manager.close()
     assert rt.host_register.call_args_list == [
         call(ptr, CHUNK, 0),
         call(ptr + CHUNK, CHUNK, 0),
+        call(ptr + 2 * CHUNK, CHUNK, 0),
     ]
-    rt.host_unregister.assert_called_once_with(ptr)
+    assert rt.host_unregister.call_args_list == [call(ptr + 2 * CHUNK), call(ptr)]
 
 
 def test_unconfigured_ascend_skips_numa(
@@ -96,10 +100,10 @@ def test_unconfigured_ascend_skips_numa(
     pin.unpin_memory.assert_called_once()
 
 
-def test_off_keeps_original_lazy_call_and_background_behavior(
+def test_off_keeps_lazy_pinning_and_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Omitting the selector must not change the call, pin policy or cleanup."""
+    """The default pool skips NUMA and continues pinning after a failed chunk."""
     spec = Mock(is_pin_supported=True)
     spec.pin_memory.side_effect = [True, False, True]
     monkeypatch.setattr(config, "current_device_spec", spec)
@@ -108,8 +112,6 @@ def test_off_keeps_original_lazy_call_and_background_behavior(
     monkeypatch.setattr(lazy, "resolve_numa_sizes", forbidden)
     monkeypatch.setattr(lazy, "alloc_numa_buffer", forbidden)
     monkeypatch.setattr(lazy, "torch_dev", Mock(is_available=forbidden))
-    create = Mock(wraps=lazy.LazyMemoryAllocator)
-    monkeypatch.setattr(l1_memory_manager, "LazyMemoryAllocator", create)
     pool = l1_memory_manager.create_memory_allocator(
         _parse(size_gb=0.1875, init_size_gb=0.0625)
     )
@@ -119,10 +121,8 @@ def test_off_keeps_original_lazy_call_and_background_behavior(
         assert not pool._expand_thread.is_alive()
         ptr = pool.get_underlying_buffer().data_ptr()
         assert pool.get_address_manager().get_heap_size() == 3 * CHUNK
-        assert pool.get_pinned_prefix_size() == CHUNK
     finally:
         pool.close()
-    create.assert_called_once_with(CHUNK, 3 * CHUNK, 4096, mlock=False)
     assert spec.pin_memory.call_args_list == [
         call(ptr + i * CHUNK, CHUNK, 2) for i in range(3)
     ]
@@ -142,6 +142,7 @@ def test_cli_keeps_one_contiguous_l1_and_releases_it(
     monkeypatch.setattr(config, "current_device_spec", spec)
     monkeypatch.setattr(lazy, "current_device_spec", spec)
     monkeypatch.setattr(lazy, "torch_dev", Mock(is_available=lambda: False))
+    _host(monkeypatch, tmp_path, [1, 1], [0, 0], [[10, 15], [15, 10]])
     status = tmp_path / "status"
     status.write_text("Mems_allowed_list:\t0-1\n")
     monkeypatch.setattr("lmcache.v1.common.system_detection.THREAD_STATUS", status)
@@ -172,7 +173,7 @@ def _host(
     packages: list[int],
     distances: list[list[int]],
 ) -> None:
-    """Model Linux sysfs with budgets in pin chunks after an 8 GiB reserve."""
+    """Model Linux sysfs with per-node free memory in whole pin chunks."""
     monkeypatch.setattr("lmcache.v1.common.system_detection.SYSTEM", root)
     (root / "node").mkdir()
     (root / "node" / "online").write_text(f"0-{len(budgets) - 1}")
@@ -181,7 +182,7 @@ def _host(
         node.mkdir()
         (node / "meminfo").write_text(
             f"Node {i} MemTotal: {320 << 20} kB\n"
-            f"Node {i} MemFree: {(8 << 20) + units * (CHUNK >> 10)} kB\n"
+            f"Node {i} MemFree: {units * (CHUNK >> 10)} kB\n"
         )
         (node / "cpulist").write_text(f"{2 * i}-{2 * i + 1}")
         (node / "distance").write_text(" ".join(map(str, distances[i])))
@@ -191,7 +192,7 @@ def _host(
 
 
 @pytest.mark.parametrize("first_budget", [2, 1])
-def test_auto_publishes_only_the_registered_prefix(
+def test_auto_preserves_lazy_heap_growth(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first_budget: int
 ) -> None:
     """Hold the second pin in flight while inspecting the initial descriptor."""
@@ -226,7 +227,7 @@ def test_auto_publishes_only_the_registered_prefix(
     monkeypatch.setattr(
         lazy,
         "device_ops",
-        Mock(get_gpu_pci_bus_id=str, has_uniform_numa_affinity=lambda: False),
+        Mock(get_gpu_pci_bus_id=str),
     )
     monkeypatch.setattr(lazy, "alloc_numa_buffer", reserve)
     original = lazy.AddressManager.sbrk
@@ -251,7 +252,6 @@ def test_auto_publishes_only_the_registered_prefix(
     finally:
         resume.set()
         manager.close()
-    device.set_device.assert_called_once_with(1)
     device.synchronize.assert_called_once_with(1)
     assert spec.unpin_memory.call_count == 3
 
@@ -323,12 +323,15 @@ def test_auto_weights_visible_devices_and_filters_mems(
     }
     with pytest.raises(ValueError, match="allowed"):
         resolve_numa_sizes({2: CHUNK}, CHUNK, CHUNK, Mock(), Mock())
-    with pytest.raises(RuntimeError, match="PCI"):
-        resolve_numa_sizes("auto", CHUNK, CHUNK, lambda: 1, lambda _: None)
-    # A PCI address can be visible even when its NUMA locality is unknown.
+    even = {0: 3 * CHUNK, 1: 3 * CHUNK, 4: 2 * CHUNK}
+    assert (
+        resolve_numa_sizes("auto", 8 * CHUNK, CHUNK, lambda: 1, lambda _: None) == even
+    )
+    # Incomplete topology must not bias placement toward known devices.
     (tmp_path / ids[1] / "numa_node").write_text("-1\n")
-    with pytest.raises(RuntimeError, match="explicit numa_sizes_gb"):
-        resolve_numa_sizes("auto", 8 * CHUNK, CHUNK, lambda: 4, ids.__getitem__)
+    assert (
+        resolve_numa_sizes("auto", 8 * CHUNK, CHUNK, lambda: 4, ids.__getitem__) == even
+    )
     quotas = {0: 5 * CHUNK, 4: 3 * CHUNK}
     explicit = resolve_numa_sizes(quotas, 8 * CHUNK, CHUNK, lambda: 4, ids.__getitem__)
     assert explicit == quotas
@@ -393,7 +396,7 @@ def test_auto_uses_online_distance_columns_and_respects_allowed_capacity(
         resolve_numa_sizes("auto", 19 * CHUNK, CHUNK, lambda: 1, str)
 
 
-def test_auto_distinguishes_uniform_affinity_from_unknown_topology(
+def test_auto_uses_unambiguous_cpu_affinity_or_equal_shares(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _host(monkeypatch, tmp_path, [2, 8, 6], [0, 0, 1], [[10, 15, 20]] * 3)
@@ -405,18 +408,16 @@ def test_auto_distinguishes_uniform_affinity_from_unknown_topology(
     (tmp_path / "0" / "numa_node").write_text("-1")
     args = (6 * CHUNK, CHUNK, lambda: 1, str)
     assert resolve_numa_sizes("auto", *args, lambda _: "2-3") == {1: 6 * CHUNK}
+    even = {0: 2 * CHUNK, 1: 2 * CHUNK, 2: 2 * CHUNK}
+    assert resolve_numa_sizes("auto", *args, lambda _: "0-5") == even
+    assert resolve_numa_sizes("auto", *args, lambda _: "") == even
     status.write_text("Mems_allowed_list:\t0,2\n")
-    forbidden = Mock(side_effect=AssertionError("uniform host needs no PCI topology"))
-    assert resolve_numa_sizes(
-        "auto", 6 * CHUNK, CHUNK, lambda: 16, forbidden, uniform_affinity=True
-    ) == {0: 2 * CHUNK, 2: 4 * CHUNK}
-    forbidden.assert_not_called()
-    with pytest.raises(RuntimeError, match="explicit numa_sizes_gb"):
-        resolve_numa_sizes("auto", *args, lambda _: "0-3")
+    assert resolve_numa_sizes("auto", *args, lambda _: "0-3") == {
+        0: 2 * CHUNK,
+        2: 4 * CHUNK,
+    }
     with pytest.raises(ValueError, match="No visible device"):
-        resolve_numa_sizes(
-            "auto", CHUNK, CHUNK, lambda: 0, forbidden, uniform_affinity=True
-        )
+        resolve_numa_sizes("auto", CHUNK, CHUNK, lambda: 0, str)
 
 
 @pytest.mark.parametrize(
@@ -443,47 +444,63 @@ def test_uniform_affinity_starts_equal_and_only_moves_overflow(
     status.write_text("Mems_allowed_list:\t0-3\n")
     monkeypatch.setattr("lmcache.v1.common.system_detection.THREAD_STATUS", status)
     result = resolve_numa_sizes(
-        "auto", chunks * CHUNK, CHUNK, lambda: 16, Mock(), uniform_affinity=True
+        "auto",
+        chunks * CHUNK,
+        CHUNK,
+        lambda: 16,
+        Mock(side_effect=RuntimeError("no PCI")),
     )
     assert [result.get(n, 0) // CHUNK for n in range(4)] == expected
     assert sum(result.values()) == chunks * CHUNK
 
 
-def test_auto_reserves_five_percent_on_small_nodes(
+def test_auto_uses_all_whole_chunks_of_free_memory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _host(monkeypatch, tmp_path, [0], [0], [[10]])
+    _host(monkeypatch, tmp_path, [2], [0], [[10]])
     status = tmp_path / "status"
     status.write_text("Mems_allowed_list:\t0\n")
     monkeypatch.setattr("lmcache.v1.common.system_detection.THREAD_STATUS", status)
     monkeypatch.setattr("lmcache.v1.common.system_detection.PCI_DEVICES", tmp_path)
     (tmp_path / "0").mkdir()
     (tmp_path / "0" / "numa_node").write_text("0")
-    # 20 chunks total, two free and one reserved. Exact quotas bypass the estimate.
-    (tmp_path / "node/node0/meminfo").write_text(
-        "Node 0 MemTotal: 1310720 kB\nNode 0 MemFree: 131072 kB\n"
-    )
-    assert resolve_numa_sizes("auto", CHUNK, CHUNK, lambda: 1, str) == {0: CHUNK}
-    with pytest.raises(ValueError, match="Insufficient"):
-        resolve_numa_sizes("auto", 2 * CHUNK, CHUNK, lambda: 1, str)
+    # An exact fit is valid. A partial chunk cannot satisfy the same request.
     exact = {0: 2 * CHUNK}
-    assert resolve_numa_sizes(exact, 2 * CHUNK, CHUNK, Mock(), Mock()) == exact
+    assert resolve_numa_sizes("auto", 2 * CHUNK, CHUNK, lambda: 1, str) == exact
+    (tmp_path / "node/node0/meminfo").write_text(
+        f"Node 0 MemTotal: {320 << 20} kB\nNode 0 MemFree: {(2 * CHUNK >> 10) - 1} kB\n"
+    )
+    with pytest.raises(ValueError, match="Insufficient.*MemFree"):
+        resolve_numa_sizes("auto", 2 * CHUNK, CHUNK, lambda: 1, str)
+    # Explicit quotas are strict even if another node has room.
+    with pytest.raises(ValueError, match="Insufficient.*MemFree"):
+        resolve_numa_sizes(exact, 2 * CHUNK, CHUNK, Mock(), Mock())
 
 
-def test_failed_registration_preserves_prefix_and_close_can_retry(
-    monkeypatch: pytest.MonkeyPatch,
+def test_explicit_does_not_borrow_and_auto_skips_memoryless_nodes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    committed = threading.Event()
+    _host(monkeypatch, tmp_path, [1, 4, 0], [0, 0, 1], [[10, 15, 20]] * 3)
+    status = tmp_path / "status"
+    status.write_text("Mems_allowed_list:\t0-3\n")
+    monkeypatch.setattr("lmcache.v1.common.system_detection.THREAD_STATUS", status)
+    (tmp_path / "node/node2/meminfo").write_text(
+        "Node 2 MemTotal: 0 kB\nNode 2 MemFree: 0 kB\n"
+    )
+    forbidden = Mock(side_effect=AssertionError("unexpected device lookup"))
+    with pytest.raises(ValueError, match="Insufficient.*MemFree"):
+        resolve_numa_sizes({0: 2 * CHUNK}, 2 * CHUNK, CHUNK, forbidden, forbidden)
+    with pytest.raises(ValueError, match="allowed"):
+        resolve_numa_sizes({3: CHUNK}, CHUNK, CHUNK, forbidden, forbidden)
+    assert resolve_numa_sizes("auto", 2 * CHUNK, CHUNK, lambda: 2, lambda _: None) == {
+        0: CHUNK,
+        1: CHUNK,
+    }
+
+
+def test_placed_pool_retries_failed_unpin(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = Mock(is_pin_supported=True)
-    original = lazy.AddressManager.sbrk
-
-    def publish(addresses: lazy.AddressManager, size: int) -> None:
-        original(addresses, size)
-        committed.set()
-
-    monkeypatch.setattr(lazy.AddressManager, "sbrk", publish)
-    spec.pin_memory.side_effect = [True, True, False]
-    spec.unpin_memory.side_effect = [False, True, True]
+    spec.unpin_memory.side_effect = [False, True]
     monkeypatch.setattr(config, "current_device_spec", spec)
     monkeypatch.setattr(lazy, "current_device_spec", spec)
     monkeypatch.setattr(lazy, "torch_dev", Mock(is_available=lambda: False))
@@ -492,22 +509,13 @@ def test_failed_registration_preserves_prefix_and_close_can_retry(
     offset = -backing.data_ptr() % 4096
     buf = backing[offset : offset + 4 * CHUNK]
     monkeypatch.setattr(lazy, "alloc_numa_buffer", Mock(return_value=buf))
-    pool = _parse(size_gb=0.25, init_size_gb=0.0625, numa_sizes_gb={"0": 0.25})
+    pool = _parse(size_gb=0.25, init_size_gb=0.25, numa_sizes_gb={"0": 0.25})
     manager = L1MemoryManager(pool)
-    assert committed.wait(5)
-    assert spec.pin_memory.call_count == 3
-    assert manager.get_l1_memory_desc().stable_registration_size == 2 * CHUNK
     with pytest.raises(RuntimeError, match="unpin"):
         manager.close()
-    assert manager.get_l1_memory_desc().stable_registration_size is None
+    with pytest.raises(RuntimeError, match="closed"):
+        manager.get_l1_memory_desc()
     manager.close()
     manager.close()
-    assert [c.args[0] - buf.data_ptr() for c in spec.unpin_memory.call_args_list] == [
-        CHUNK,
-        CHUNK,
-        0,
-    ]
-    spec.pin_memory.side_effect = None
-    spec.pin_memory.return_value = False
-    with pytest.raises(RuntimeError, match="pin"):
-        L1MemoryManager(pool)
+    assert spec.unpin_memory.call_args_list == [call(buf.data_ptr())] * 2
+    spec.pin_memory.assert_called_once_with(buf.data_ptr(), 4 * CHUNK, 2)

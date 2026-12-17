@@ -8,11 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+# First Party
+from lmcache.v1.common.logging import init_logger
+
+logger = init_logger(__name__)
+
 THREAD_STATUS = Path("/proc/thread-self/status")
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 SYSTEM = Path("/sys/devices/system")
 NumaSizes = Literal["auto"] | dict[int, int]
-PIN_CHUNK_BYTES = 1 << 26
 
 
 def _parse_list(value: str) -> set[int]:
@@ -49,15 +53,12 @@ def _node_file(node: int, name: str) -> str:
 
 
 def _cpu_node(affinity: str, online: list[int]) -> int:
-    try:
-        cpus = _parse_list(affinity)
-        matches = [
-            n for n in online if cpus and cpus <= _parse_list(_node_file(n, "cpulist"))
-        ]
-    except (OSError, ValueError) as exc:
-        raise RuntimeError("Invalid CPU affinity. Set explicit numa_sizes_gb.") from exc
+    cpus = _parse_list(affinity)
+    matches = [
+        n for n in online if cpus and cpus <= _parse_list(_node_file(n, "cpulist"))
+    ]
     if len(matches) != 1:
-        raise RuntimeError("Ambiguous CPU affinity. Set explicit numa_sizes_gb.")
+        raise ValueError("Missing or ambiguous device CPU affinity")
     return matches[0]
 
 
@@ -70,8 +71,8 @@ def _socket(node: int) -> int | None:
     return package if package >= 0 else None
 
 
-def _budget(node: int, chunk: int) -> int:
-    """Budget whole chunks from MemFree, withholding 5% of RAM up to 8 GiB."""
+def _budget(node: int, chunk: int) -> int | None:
+    """Return whole free chunks, or None for a memoryless node."""
     memory = {}
     for line in _node_file(node, "meminfo").splitlines():
         fields = line.split()
@@ -82,9 +83,8 @@ def _budget(node: int, chunk: int) -> int:
         ):
             memory[fields[2]] = int(fields[3]) * 1024
     if len(memory) != 2 or not 0 <= memory["MemFree:"] <= memory["MemTotal:"]:
-        raise ValueError(f"Invalid node {node} meminfo. Set explicit numa_sizes_gb.")
-    reserve = min((memory["MemTotal:"] + 19) // 20, 8 << 30)
-    return max(0, memory["MemFree:"] - reserve) // chunk
+        raise ValueError(f"Invalid node {node} meminfo.")
+    return memory["MemFree:"] // chunk if memory["MemTotal:"] else None
 
 
 def _split(chunks: int, weights: dict[int, int]) -> dict[int, int]:
@@ -105,7 +105,7 @@ def _place(
 ) -> dict[int, int]:
     """Protect feasible shares before lending any capacity to another node."""
     if sum(budgets.values()) < sum(shares.values()):
-        raise ValueError("Insufficient allowed MemFree after NUMA reserves")
+        raise ValueError("Insufficient MemFree on allowed NUMA nodes")
     spare = {n: max(0, cap - shares.get(n, 0)) for n, cap in budgets.items()}
     debt = {n: size - budgets[n] for n, size in shares.items() if size > budgets[n]}
     if debt:
@@ -140,9 +140,7 @@ def resolve_numa_sizes(
     chunk: int,
     device_count: Callable[[], int],
     pci_bus_id: Callable[[int], str | None],
-    cpu_affinity: Callable[[int], str] | None = None,
-    *,
-    uniform_affinity: bool = False,
+    cpu_affinity: Callable[[int], str | None] | None = None,
 ) -> dict[int, int]:
     """Resolve placement for a single lazy pool before allocating its pages.
 
@@ -153,17 +151,17 @@ def resolve_numa_sizes(
         device_count: Number of visible accelerators.
         pci_bus_id: PCI domain, bus, device and function for a visible ordinal.
         cpu_affinity: Optional CPU list lookup for unknown PCI locality.
-        uniform_affinity: All devices have equal affinity to all host nodes.
 
     Returns:
         Sorted, nonzero quotas on allowed nodes, in bytes.
 
     Raises:
         ValueError: Invalid quotas or insufficient allowed memory capacity.
-        RuntimeError: PCI locality cannot be determined.
+        RuntimeError: The process memory-node mask cannot be determined.
         OSError: Kernel topology information cannot be read.
     """
-    allowed = _allowed_nodes()
+    online = sorted(_parse_list((SYSTEM / "node" / "online").read_text()))
+    allowed = _allowed_nodes().intersection(online)
     if sizes != "auto":
         if (
             not sizes
@@ -180,21 +178,24 @@ def resolve_numa_sizes(
             raise ValueError(
                 "Expected exact positive chunk quotas on allowed NUMA nodes"
             )
+        for node, size in sizes.items():
+            available = _budget(node, chunk)
+            if available is None or available < size // chunk:
+                raise ValueError(f"Insufficient MemFree on requested NUMA node {node}")
         return dict(sorted(sizes.items()))
 
     if total <= 0 or total % chunk:
         raise ValueError("Expected a positive whole number of registration chunks")
-    online = sorted(_parse_list((SYSTEM / "node" / "online").read_text()))
-    allowed.intersection_update(online)
+    budgets = {
+        n: units for n in sorted(allowed) if (units := _budget(n, chunk)) is not None
+    }
+    if not budgets:
+        raise ValueError("No allowed NUMA node with memory")
     devices = device_count()
-    if not devices or not allowed:
-        raise ValueError("No visible device on an allowed NUMA node")
-    if uniform_affinity:
-        weights = Counter(allowed)
-    else:
-        weights = _device_weights(devices, allowed, online, pci_bus_id, cpu_affinity)
+    if devices <= 0:
+        raise ValueError("No visible device for automatic NUMA placement")
+    weights = _device_weights(devices, set(budgets), online, pci_bus_id, cpu_affinity)
     shares = _split(total // chunk, weights)
-    budgets = {n: _budget(n, chunk) for n in sorted(allowed)}
     placed = _place(shares, budgets, online)
     return {node: units * chunk for node, units in placed.items()}
 
@@ -204,31 +205,35 @@ def _device_weights(
     allowed: set[int],
     online: list[int],
     pci_bus_id: Callable[[int], str | None],
-    cpu_affinity: Callable[[int], str] | None,
+    cpu_affinity: Callable[[int], str | None] | None,
 ) -> Counter[int]:
     """Count visible devices on allowed nodes only when locality is meaningful."""
     mapping = NUMAMapping({})
     for device in range(devices):
-        bus = pci_bus_id(device)
-        if not bus:
-            raise RuntimeError(
-                f"No PCI address for device {device}. Set explicit numa_sizes_gb."
-            )
         try:
+            bus = pci_bus_id(device)
+            if not bus:
+                raise ValueError("Missing PCI address")
             node = int((PCI_DEVICES / bus.lower() / "numa_node").read_text())
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(
-                f"Cannot read PCI NUMA node for {bus}. Set explicit numa_sizes_gb."
-            ) from exc
-        if node == -1 and cpu_affinity is not None:
-            node = _cpu_node(cpu_affinity(device), online)
-        if node not in online:
-            raise RuntimeError(
-                f"Unknown PCI NUMA node for {bus}. Set explicit numa_sizes_gb."
-            )
+            if node not in online:
+                raise ValueError(f"Unknown PCI node {node}")
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            try:
+                affinity = cpu_affinity(device) if cpu_affinity else None
+                node = _cpu_node(affinity or "", online)
+            except (OSError, ValueError, RuntimeError, AttributeError) as cpu_error:
+                logger.warning(
+                    "Cannot resolve device %d locality (%s, %s). "
+                    "Using equal NUMA shares for this pool.",
+                    device,
+                    exc,
+                    cpu_error,
+                )
+                return Counter(allowed)
         if node in allowed:
             mapping.gpu_to_numa_mapping[device] = node
 
     if not mapping.gpu_to_numa_mapping:
-        raise ValueError("No visible device on an allowed NUMA node")
+        logger.warning("No device maps to allowed memory. Using equal NUMA shares.")
+        return Counter(allowed)
     return Counter(mapping.gpu_to_numa_mapping.values())

@@ -846,18 +846,18 @@ def _wrapped_in_fault_inject(inner: L2AdapterConfigBase) -> FaultInjectL2Adapter
     )
 
 
-@pytest.mark.parametrize(
-    ("setup_config", "expected"),
-    [
-        ({"protocol": "rdma"}, "mooncake_store"),
-        ({"protocol": "tcp"}, None),
-        ({}, None),
-    ],
-)
+@pytest.mark.parametrize("requires_registration", [True, False])
 def test_single_region_predicate_sees_through_wrapper_configs(
-    setup_config: dict[str, str], expected: str | None
+    monkeypatch: pytest.MonkeyPatch, requires_registration: bool
 ) -> None:
-    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig(setup_config))
+    requirements = SimpleNamespace(requires_registration=requires_registration)
+    monkeypatch.setattr(
+        MooncakeStoreL2AdapterConfig,
+        "l1_requirements",
+        property(lambda _: requirements),
+    )
+    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig({}))
+    expected = "mooncake_store" if requires_registration else None
     assert requires_single_l1_memory_region(wrapper) == expected
 
 

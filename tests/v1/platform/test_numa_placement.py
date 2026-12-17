@@ -2,7 +2,6 @@
 """CPU checks for Linux placement and visible Ascend device numbering."""
 
 # Standard
-from pathlib import Path
 from unittest.mock import Mock
 import ctypes
 import errno
@@ -17,38 +16,38 @@ import torch
 # First Party
 from lmcache import lmcache_native
 from lmcache.v1.common.system_detection import _allowed_nodes
-from lmcache.v1.platform import numa
 from lmcache.v1.platform.devices.npu.device_ops import NpuDeviceOps
+from lmcache.v1.server_common.memory.allocators import numa_buffer
 
 
 def test_contiguous_native_buffer_and_error_propagation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chunk = mmap.PAGESIZE
-    monkeypatch.setattr(numa, "PIN_CHUNK_BYTES", chunk)
+    monkeypatch.setattr(numa_buffer, "PIN_CHUNK_BYTES", chunk)
     storage = bytearray(2 * chunk)
     allocate = Mock(return_value=memoryview(storage))
     monkeypatch.setattr(lmcache_native, "alloc_numa_ptr_multi", allocate, raising=False)
-    buf = numa.alloc_numa_buffer({1: chunk, 65: chunk}, 2 << 20)
+    buf = numa_buffer.alloc_numa_buffer({1: chunk, 65: chunk}, 2 << 20)
     allocate.assert_called_once_with([(1, chunk), (65, chunk)], 2 << 20)
     assert buf.numel() == 2 * chunk and buf.dtype == torch.uint8
     buf[chunk - 1 : chunk + 1].fill_(7)
     assert storage[chunk - 1 : chunk + 1] == bytes([7, 7])
     allocate.side_effect = OSError("mbind node 1")
     with pytest.raises(OSError, match="mbind node 1"):
-        numa.alloc_numa_buffer({0: chunk, 1: chunk}, chunk)
+        numa_buffer.alloc_numa_buffer({0: chunk, 1: chunk}, chunk)
 
 
 def test_uneven_quotas_cover_one_range_and_spread_the_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chunk = 4096
-    monkeypatch.setattr(numa, "PIN_CHUNK_BYTES", chunk)
-    monkeypatch.setattr(numa, "_MAX_RUN_BYTES", 16 * chunk)
+    monkeypatch.setattr(numa_buffer, "PIN_CHUNK_BYTES", chunk)
+    monkeypatch.setattr(numa_buffer, "_MAX_RUN_BYTES", 16 * chunk)
     quotas = {0: 16 * chunk, 2: 48 * chunk, 4: 32 * chunk}
     allocate = Mock(return_value=memoryview(bytearray(sum(quotas.values()))))
     monkeypatch.setattr(lmcache_native, "alloc_numa_ptr_multi", allocate, raising=False)
-    buf = numa.alloc_numa_buffer(quotas, chunk)
+    buf = numa_buffer.alloc_numa_buffer(quotas, chunk)
     counts = dict.fromkeys(quotas, 0)
     runs, alignment = allocate.call_args.args
     assert alignment == chunk
@@ -93,7 +92,7 @@ def test_native_view_retains_the_aligned_mapping() -> None:
 
 
 def test_npu_uses_physical_card_and_chip_for_pci(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = Mock()
     dcmi = Mock()
@@ -135,8 +134,6 @@ def test_npu_uses_physical_card_and_chip_for_pci(
     with pytest.raises(RuntimeError, match="dcmi_get_device_pcie_info_v2"):
         ops.get_gpu_pci_bus_id(0)
 
-    product = tmp_path / "product_name"
-    monkeypatch.setattr("lmcache.v1.platform.devices.npu.device_ops.PRODUCT", product)
     topo = Mock(
         return_value="  NPU0 NPU3 CPU Affinity\nNPU0 X SYS 0-3\nNPU3 SYS X 8-11\n"
     )
@@ -146,13 +143,9 @@ def test_npu_uses_physical_card_and_chip_for_pci(
     topo.assert_called_once()
     topo.return_value = "Phy-ID7 CPU Affinity\nPhy-ID7 X 16-19\n"
     assert NpuDeviceOps().get_numa_cpu_affinity(0) == "16-19"
-    product.write_text("A200T A3 Box8\n")
-    assert not NpuDeviceOps().has_uniform_numa_affinity()
     topo.return_value = "  NPU0 NPU3\nNPU0 X SYS\nNPU3 SYS X\n"
-    with pytest.raises(RuntimeError, match="explicit numa_sizes_gb"):
+    with pytest.raises(RuntimeError, match="No CPU affinity"):
         NpuDeviceOps().get_numa_cpu_affinity(0)
     topo.side_effect = PermissionError()
-    with pytest.raises(RuntimeError, match="explicit numa_sizes_gb"):
+    with pytest.raises(RuntimeError, match="Cannot query NPU affinity"):
         NpuDeviceOps().get_numa_cpu_affinity(0)
-    product.write_text("Atlas 900 A3 SuperPoD Compute Node\n")
-    assert NpuDeviceOps().has_uniform_numa_affinity()

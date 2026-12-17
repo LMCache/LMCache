@@ -76,8 +76,9 @@ from zero retains the existing bounded-history limit. Invalidation emits CPU
 
 `tests/v1/client/test_kv_event_subscriber.py` covers the engine-neutral
 receiver, cancellation, callback ownership, reconnect delay, and borrowed client
-lifetime. `tests/v1/test_vllm_mp_adapter.py` covers scheduler startup and identity,
-ordered conversion and metrics, per-server resets, and failures without local
-store fallback. `tests/v1/test_mp_connector_kv_roles.py` checks direct and real
+lifetime. `tests/integration/vllm/test_vllm_mp_adapter.py` covers scheduler
+startup and identity, ordered conversion and metrics, per-server resets, and
+failures without local store fallback.
+`tests/integration/vllm/test_mp_connector_kv_roles.py` checks direct and real
 `MultiConnector` drains without worker execution and preserves lazy-offload
 completion behavior. Native identities and residency are not part of these tests.

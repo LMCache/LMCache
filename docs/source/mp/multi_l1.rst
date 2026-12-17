@@ -48,26 +48,24 @@ runtime that supports registering anonymous host memory.
    lmcache server --eviction-policy LRU \
        --l1-manager '{"type":"DRAM","tag":"dram","size_gb":64,"numa_sizes_gb":{"0":48,"1":16}}'
 
-Auto starts with shares proportional to the visible device count on each
-allowed memory node. On recognized uniform-affinity A3 systems it divides
-the pool equally among allowed online memory nodes. Each node's
-budget is its current free memory less 5% of its total memory (up to 8 GiB
-reserved). Shortfalls go to the same socket first, then to other sockets
-in NUMA distance order. Equally close nodes take only the excess in
-proportion to their remaining budgets. If all shares fit, they stay
-unchanged. Insufficient aggregate capacity fails at startup.
-This estimate does not account for cgroup limits or concurrent allocations.
+Auto counts visible devices by PCI NUMA node and filters the result by
+the allocating thread's allowed memory nodes. On Ascend it can use the
+device's CPU affinity when PCI locality is unknown. If any device's
+locality is ambiguous or no mapping remains after filtering, auto starts
+with equal shares across allowed online nodes with memory. It does not
+depend on a particular product name.
 
-Uniform-affinity A3 hosts skip PCI discovery. Other Ascend systems use CANN
-and DCMI to find PCI addresses. If PCI locality is unknown, auto can use
-the CPU affinity from ``npu-smi info -t topo``. Use explicit
-quotas for missing or ambiguous topology. Explicit quotas must be
-positive multiples of 0.0625 GiB (64 MiB) and sum to ``size_gb``. Omitted
-nodes receive no memory. Both modes require ``align_bytes`` at most 64 MiB.
-Neither form routes requests by worker ID.
-The initial prefix follows ``init_size_gb``. If initial registration fails,
-pool creation fails. If background registration fails, the server logs the
-error and keeps only the successfully registered prefix.
+Auto rounds each node's current ``MemFree`` down to 64 MiB chunks. Only
+shortfalls move, first within the socket, then across sockets in order of
+NUMA distance. Equally close nodes take the overflow in proportion to
+their spare capacity. Insufficient aggregate capacity fails at startup.
+
+Explicit quotas must be positive multiples of 0.0625 GiB (64 MiB) and sum
+to ``size_gb``. If a specified node has insufficient free memory, startup
+fails without redistribution. Both modes require ``align_bytes`` at most
+64 MiB. The free-memory snapshot cannot account for concurrent allocations
+or cgroup limits. Placement changes neither worker routing nor the existing
+initial registration, lazy background expansion or pin failure handling.
 
 For ``O_DIRECT``, check the alignment of individual L1 objects. With
 ``fs_native``, set ``align_bytes`` to a multiple of the filesystem block size.

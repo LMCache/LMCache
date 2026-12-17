@@ -29,11 +29,14 @@ from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
 )
-from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    DurableComponent,
+    PersistenceType,
+)
 from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
 
 
-class IsolatedLRUEvictionPolicy(EvictionPolicy):
+class IsolatedLRUEvictionPolicy(EvictionPolicy, DurableComponent):
     """Per-``cache_salt`` LRU eviction policy.
 
     Maintains one ``OrderedDict`` per ``cache_salt`` (keyed by
