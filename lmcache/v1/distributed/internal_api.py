@@ -282,9 +282,6 @@ class L1ManagerInterface(Protocol):
         Its wire value is the ``backend`` of capacity declarations, cache
         events and the Prometheus gauges; usage telemetry's ``l1_medium``
         uses the same vocabulary.
-
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        the memory tags from ``get_memory_tags()``.
         """
         ...
 
@@ -305,26 +302,17 @@ class L1ManagerInterface(Protocol):
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         """Return already read-locked objects without new locks.
 
-        Takes no lock and releases none, and is safe to call for any key,
-        held or not: a key the caller cannot read is answered with an error
-        code, never an exception.
-
         Args:
             keys: The object keys to read.
 
         Returns:
-            Per key, ``(SUCCESS, obj)`` for a resident object that is
-            read-locked, else ``(error, None)``.
+            Per key, one of:
 
-        Errors:
-            KEY_NOT_EXIST: The key has no resident object.
-            KEY_NOT_READABLE: The object is resident but no read lock is
-                held on it, or it can no longer be read.
-
-        Note:
-            The read locks are not attributed to a caller: a key another
-            reader holds locked is also ``SUCCESS``. Only a caller that
-            holds its own read lock may rely on the object staying valid.
+            - ``(SUCCESS, obj)``: the object can be read.
+            - ``(KEY_NOT_EXIST, None)``: the key has no resident object.
+            - ``(KEY_NOT_READABLE, None)``: the object is resident but not
+              reserved for reading with ``reserve_read``, or can no longer
+              be read.
         """
         ...
 

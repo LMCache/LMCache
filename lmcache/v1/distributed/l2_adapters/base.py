@@ -561,10 +561,9 @@ class L2AdapterInterface(ABC):
         """
         Delete a batch of objects from L2 storage.
 
-        A synchronous call with no task id, no completion event and no
-        result: the caller cannot tell from it which keys were deleted.
-        Deletion is best effort. Keys that are locked (being read) may be
-        skipped, and keys that are not stored are ignored.
+        Synchronous, non-blocking, submit-only function that submits a
+        delete request. Deletion is best-effort and whether the keys are
+        deleted is indicated by cache events.
 
         Args:
             keys (list[ObjectKey]): The keys of the objects to delete.

@@ -948,9 +948,6 @@ class StorageManager:
     def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus]:
         """Return runtime status for every arena of the Device-DAX L1.
 
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
-
         Returns:
             One status per mapped arena, in pool order.
 
@@ -967,9 +964,6 @@ class StorageManager:
         offset_in_bytes: int = 0,
     ) -> DevDaxArenaStatus:
         """Add a Device-DAX range to the Device-DAX L1's arena pool.
-
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
 
         A successful addition publishes the current whole capacity topology.
 
@@ -1027,9 +1021,6 @@ class StorageManager:
         offset_in_bytes: int = 0,
     ) -> DevDaxArenaStatus:
         """Remove a Device-DAX arena from the Device-DAX L1's arena pool.
-
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
 
         Whenever the call changes usable capacity, it publishes the current
         whole topology. This includes a drain transition whose later device
@@ -1124,9 +1115,6 @@ class StorageManager:
     def get_l2_adapter_reconfigure_status(self) -> dict:
         """Return status for all runtime-reconfigurable L2 adapters.
 
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
-
         Returns:
             JSON-serializable status. If no reconfigurable adapter is configured,
             ``enabled`` is ``False`` and the adapter list is empty.
@@ -1157,9 +1145,6 @@ class StorageManager:
     def reconfigurable_l2_backends(self) -> set[str]:
         """Return the ``type_name`` of every L2 adapter that supports runtime
         reconfiguration.
-
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
 
         Returns:
             The set of reconfigurable adapter ``type_name`` strings (empty when
@@ -1201,9 +1186,6 @@ class StorageManager:
         payload: dict[str, object],
     ) -> dict:
         """Route a runtime reconfiguration request to one L2 adapter.
-
-        Deprecated: frozen as is; no changes are accepted. To be replaced by
-        a general reconfigure interface.
 
         Publish capacity after success or a cleanup error, since failed
         unmapping can still make a device unavailable for new allocations.

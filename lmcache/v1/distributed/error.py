@@ -13,10 +13,7 @@ from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_inte
 
 @deprecated_interface()
 class L1ReconfigureError(RuntimeError):
-    """HTTP-mappable runtime L1 reconfiguration error.
-
-    Deprecated: frozen as is; no changes are accepted.
-    """
+    """HTTP-mappable runtime L1 reconfiguration error."""
 
     def __init__(self, status_code: int, message: str) -> None:
         """Create a runtime error with an ``{"error": message}`` payload.

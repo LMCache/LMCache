@@ -13,10 +13,7 @@ from lmcache.v1.common.frozen_interface import deprecated_interface
 
 @deprecated_interface()
 class L2ReconfigureError(RuntimeError):
-    """HTTP-mappable runtime L2 reconfiguration error.
-
-    Deprecated: frozen as is; no changes are accepted.
-    """
+    """HTTP-mappable runtime L2 reconfiguration error."""
 
     def __init__(
         self,
