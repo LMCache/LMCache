@@ -37,7 +37,23 @@ from lmcache.v1.mp_observability.config import DEFAULT_OBSERVABILITY_CONFIG
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_to_proto,
+    cache_key_to_proto,
+    device_ipc_to_proto,
+    engine_group_info_to_proto,
+    event_result_future,
+)
 
 CHUNK = 16
 TIMEOUT = 30.0
@@ -88,7 +104,7 @@ def native_client() -> Generator[GrpcMultiprocessClient, None, None]:
         while time.monotonic() < deadline:
             assert process.is_alive(), f"MP server exited: {process.exitcode}"
             try:
-                if client.ping(None).result(timeout=0.5):
+                if client.ping(management_pb.PingRequest()).result(timeout=0.5).ok:
                     break
             except LMCacheTimeoutError:
                 continue
@@ -117,10 +133,19 @@ def _transfer(
     event = backend.create_event(device)
     backend.record_event(event, None)
     handle = backend.export_event(event, device)
-    if operation == "store":
-        future = client.store(key, instance_id, block_ids, handle)
-    else:
-        future = client.retrieve(key, instance_id, block_ids, handle, 0)
+    request_type = (
+        lmcache_driven_pb.StoreRequest
+        if operation == "store"
+        else lmcache_driven_pb.RetrieveRequest
+    )
+    request = request_type(
+        key=cache_key_to_proto(key),
+        instance_id=instance_id,
+        gpu_block_ids=block_ids_to_proto(block_ids),
+        event_ipc_handle=handle,
+    )
+    reply = getattr(client, operation)(request)
+    future = event_result_future(reply)
     # Keep the producer event alive until the remote copy has completed.
     future.retain_reference(event)
     return future.to_device_future(device, backend).result(TIMEOUT)
@@ -128,10 +153,14 @@ def _transfer(
 
 def _lookup(client: GrpcMultiprocessClient, key: IPCCacheServerKey) -> int:
     """Submit a real prefetch and wait for its final common prefix, in chunks."""
-    client.lookup(key, 1).result(TIMEOUT)
-    result = client.wait_prefetch_status(key.request_id, TIMEOUT).result(TIMEOUT + 1)
-    assert result is not None and result % CHUNK == 0
-    return int(result) // CHUNK
+    client.lookup(
+        lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=1)
+    ).result(TIMEOUT)
+    reply = client.wait_prefetch_status(
+        lookup_pb.WaitPrefetchStatusRequest(request_id=key.request_id, timeout=TIMEOUT)
+    ).result(TIMEOUT + 1)
+    assert reply.HasField("chunk_count") and reply.chunk_count % CHUNK == 0
+    return reply.chunk_count // CHUNK
 
 
 def _lookup_when_visible(
@@ -154,8 +183,14 @@ def _lookup_when_visible(
         last_hit = _lookup(client, attempt_key)
         if last_hit == expected_hit:
             return attempt_key
-        client.free_lookup_locks(attempt_key, 1).result(TIMEOUT)
-        client.end_session(attempt_key.request_id).result(TIMEOUT)
+        client.free_lookup_locks(
+            lookup_pb.FreeLookupLocksRequest(
+                key=cache_key_to_proto(attempt_key), tp_size=1
+            )
+        ).result(TIMEOUT)
+        client.end_session(
+            lookup_pb.EndSessionRequest(request_id=attempt_key.request_id)
+        ).result(TIMEOUT)
         if last_hit > expected_hit:
             break
         attempt += 1
@@ -214,14 +249,14 @@ def test_native_alias_sparse_checkpoint_roundtrip(
         request_id="native-save",
     )
     native_client.register_kv_cache(
-        instance_id,
-        [CudaIPCWrapper(alias) for alias in aliases],
-        key.model_name,
-        1,
-        EngineType.ATOM,
-        {},
-        groups,
-        None,
+        lmcache_driven_pb.RegisterKvCacheRequest(
+            instance_id=instance_id,
+            kv_cache=[device_ipc_to_proto(CudaIPCWrapper(alias)) for alias in aliases],
+            model_name=key.model_name,
+            world_size=1,
+            engine_type=EngineType.ATOM.value,
+            engine_group_infos=[engine_group_info_to_proto(g) for g in groups],
+        )
     ).result(TIMEOUT)
     try:
         assert _transfer(
@@ -273,7 +308,9 @@ def test_native_alias_sparse_checkpoint_roundtrip(
                 torch.testing.assert_close(
                     alias[destination_unit].cpu(), expected[source_unit]
                 )
-            native_client.end_session(lookup_key.request_id).result(TIMEOUT)
+            native_client.end_session(
+                lookup_pb.EndSessionRequest(request_id=lookup_key.request_id)
+            ).result(TIMEOUT)
         # Aliases expose payload bytes only: padding/gaps and other checkpoint
         # units must remain untouched by both restore operations.
         assert torch.all(page_pool[:, :, 64:] == 199)
@@ -281,7 +318,9 @@ def test_native_alias_sparse_checkpoint_roundtrip(
         assert torch.all(state_pool[:, :, 96:] == 199)
         assert torch.all(state_pool[[0, 1, 2, 5, 6, 7]] == 199)
     finally:
-        native_client.unregister_kv_cache(instance_id).result(TIMEOUT)
+        native_client.unregister_kv_cache(
+            lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=instance_id)
+        ).result(TIMEOUT)
 
 
 def test_state_ordinals_alias_the_page_allocation(
@@ -321,14 +360,14 @@ def test_state_ordinals_alias_the_page_allocation(
         request_id="same-pool-save",
     )
     native_client.register_kv_cache(
-        instance_id,
-        [CudaIPCWrapper(alias) for alias in aliases],
-        key.model_name,
-        1,
-        EngineType.ATOM,
-        {},
-        groups,
-        None,
+        lmcache_driven_pb.RegisterKvCacheRequest(
+            instance_id=instance_id,
+            kv_cache=[device_ipc_to_proto(CudaIPCWrapper(alias)) for alias in aliases],
+            model_name=key.model_name,
+            world_size=1,
+            engine_type=EngineType.ATOM.value,
+            engine_group_infos=[engine_group_info_to_proto(g) for g in groups],
+        )
     ).result(TIMEOUT)
     try:
         assert _transfer(
@@ -356,6 +395,10 @@ def test_state_ordinals_alias_the_page_allocation(
         assert torch.all(pool[31, :, 32:] == 199)
         untouched = [i for i in range(40) if i not in {*range(16, 24), 30, 31}]
         assert torch.all(pool[untouched] == 199)
-        native_client.end_session(lookup_key.request_id).result(TIMEOUT)
+        native_client.end_session(
+            lookup_pb.EndSessionRequest(request_id=lookup_key.request_id)
+        ).result(TIMEOUT)
     finally:
-        native_client.unregister_kv_cache(instance_id).result(TIMEOUT)
+        native_client.unregister_kv_cache(
+            lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=instance_id)
+        ).result(TIMEOUT)
