@@ -16,13 +16,18 @@ import weakref
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
+    L1BackendType,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
 )
-from lmcache.v1.distributed.config import L1MemoryManagerConfig
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1MemoryDesc
+from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    l1_medium_name,
+)
+from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -65,33 +70,31 @@ class DevDaxSlab:
     """New per owner process."""
 
     @classmethod
-    def lent_by(cls, l1: L1ManagerInterface, pool_id: str) -> "DevDaxSlab":
-        """Return the slab a Device-DAX L1 lends: its primary range.
+    def lent_by(cls, config: L1ManagerConfig | None, pool_id: str) -> "DevDaxSlab":
+        """Return the slab a Device-DAX L1 lends: its configured range.
 
         Args:
-            l1: The lender's Device-DAX L1.
+            config: The lender's Device-DAX L1; None if it has none.
             pool_id: The pool of the L1's device.
 
         Raises:
-            ValueError: If the L1 has no buffer of its own, or its read TTL
-                is not above READ_WINDOW_S.
+            ValueError: If the L1 is not a Device-DAX one, or its read TTL is
+                not above READ_WINDOW_S.
         """
-        desc = l1.get_l1_memory_desc()
-        if desc is None or l1.get_memory_tags() != MemoryTags(
-            MemorySegment.CXL, MemoryResidency.LOCAL
-        ):
+        if config is None or l1_medium_name(config) != L1BackendType.DEVDAX.value:
             raise ValueError("Only a Device-DAX L1 of its own can lend a CXL slab")
-        read_ttl = l1.config.read_ttl_seconds
+        read_ttl = config.read_ttl_seconds
         if read_ttl <= READ_WINDOW_S:
             raise ValueError(
                 f"A CXL slab needs an L1 read TTL above {READ_WINDOW_S} s, "
                 f"got {read_ttl} s"
             )
+        memory = config.memory_config
         return cls(
             pool_id=pool_id,
-            offset=l1.config.memory_config.devdax_offset_in_bytes,
-            size=desc.size,
-            alignment=desc.align_bytes,
+            offset=memory.devdax_offset_in_bytes,
+            size=memory.size_in_bytes,
+            alignment=memory.align_bytes,
             read_ttl_s=read_ttl,
             session_id=_SESSION_ID,
         )

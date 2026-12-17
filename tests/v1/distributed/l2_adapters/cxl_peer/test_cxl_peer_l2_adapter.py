@@ -25,9 +25,7 @@ from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     MemoryLayoutDesc,
-    MemoryResidency,
     MemorySegment,
-    MemoryTags,
     ObjectKey,
     PrefetchTaskSpec,
 )
@@ -401,40 +399,30 @@ def test_close_attempt_ends_an_open_lease(peers: _Peers) -> None:
 
 
 def test_slab_lent_by_a_devdax_l1(tmp_path: Path) -> None:
-    """A Device-DAX L1 lends its primary range under this process's session;
-    an L1 without a buffer, or whose read TTL leaves a copy no time, lends
-    nothing."""
+    """A Device-DAX L1 lends its configured range under this process's
+    session, which is the buffer the L1 serves; no Device-DAX L1, or a read
+    TTL that leaves a copy no time, lends nothing."""
     path = tmp_path / "pool.bin"
     with path.open("wb") as stream:
         stream.truncate(PAGE * 16)
-    owner = DevDaxL1Manager(_slab_config(path, PAGE * 8))
+    config = _slab_config(path, PAGE * 8)
+    slab = DevDaxSlab.lent_by(config, "pool")
+    assert (slab.pool_id, slab.offset, slab.read_ttl_s) == ("pool", PAGE * 8, TTL)
+    owner = DevDaxL1Manager(config)
     try:
-        slab = DevDaxSlab.lent_by(owner, "pool")
-        assert (slab.pool_id, slab.offset, slab.size, slab.alignment) == (
-            "pool",
-            PAGE * 8,
-            PAGE * 4,
-            PAGE,
-        )
-        assert slab.read_ttl_s == TTL
-        assert slab.session_id and DevDaxSlab.lent_by(owner, "pool") == slab
+        desc = owner.get_l1_memory_desc()
+        assert (slab.size, slab.alignment) == (desc.size, desc.align_bytes)
     finally:
         owner.close()
+    assert slab.session_id and DevDaxSlab.lent_by(config, "pool") == slab
+
     short_ttl = _slab_config(path, 0)
     short_ttl.read_ttl_seconds = int(cxl_mod.READ_WINDOW_S)
-    owner = DevDaxL1Manager(short_ttl)
-    try:
-        with pytest.raises(ValueError, match="read TTL"):
-            DevDaxSlab.lent_by(owner, "pool")
-    finally:
-        owner.close()
-    no_buffer = MagicMock()
-    no_buffer.get_l1_memory_desc.return_value = None
-    dram = MagicMock()
-    dram.get_memory_tags.return_value = MemoryTags(
-        MemorySegment.DRAM, MemoryResidency.LOCAL
-    )
-    for not_devdax in (no_buffer, dram):
+    with pytest.raises(ValueError, match="read TTL"):
+        DevDaxSlab.lent_by(short_ttl, "pool")
+    dram = _slab_config(path, 0)
+    dram.memory_config.devdax_path = None
+    for not_devdax in (None, dram):
         with pytest.raises(ValueError, match="Device-DAX"):
             DevDaxSlab.lent_by(not_devdax, "pool")
 

@@ -16,13 +16,19 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
+    L1BackendType,
     L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
+from lmcache.v1.distributed.config import (
+    UNFULL_CHUNK_L1_TAG,
+    L1ManagerConfig,
+    StorageManagerConfig,
+    l1_medium_name,
+)
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
@@ -558,6 +564,11 @@ class MPCacheServerContext:
             for c in storage_manager_config.l1_manager_configs
         )
         self._is_multi_l1 = len(storage_manager_config.l1_manager_configs) > 1
+        self._devdax_l1_configs = [
+            c
+            for c in storage_manager_config.l1_manager_configs
+            if l1_medium_name(c) == L1BackendType.DEVDAX.value
+        ]
         if not self._stores_unfull_chunks:
             logger.info(
                 "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
@@ -588,6 +599,14 @@ class MPCacheServerContext:
         kept. Without one the full chunks of the same STORE are still written.
         """
         return self._stores_unfull_chunks
+
+    @property
+    def devdax_l1_config(self) -> L1ManagerConfig | None:
+        """The startup config of the one Device-DAX L1; None unless there is
+        exactly one."""
+        if len(self._devdax_l1_configs) != 1:
+            return None
+        return self._devdax_l1_configs[0]
 
     @property
     def default_chunk_size(self) -> int:

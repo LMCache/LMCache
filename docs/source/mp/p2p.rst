@@ -59,7 +59,9 @@ Requirements
 * **A single, contiguous L1 region.** The transfer channel registers the whole
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  server refuses to start in those configurations. The exception is
+  ``--p2p-load-mode cxl``, which needs a Device-DAX L1 and none of the RDMA
+  setup: see :ref:`p2p-cxl-borrowing`.
 * **The same model name on every vLLM instance.** The model name is part of
   every cache key, so vLLM instances share KV only when they report the same
   model name.
@@ -105,7 +107,11 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-load-mode MODE``
      - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
        ``gdr`` reads it straight into GPU memory at retrieve. See
-       :ref:`p2p-gpu-direct-borrowing`.
+       :ref:`p2p-gpu-direct-borrowing`. ``cxl`` borrows it in place from a
+       shared CXL pool. See :ref:`p2p-cxl-borrowing`.
+   * - ``--p2p-cxl-pool-id NAME``
+     - Name of the shared CXL pool. Required with, and only with,
+       ``--p2p-load-mode cxl``.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -165,6 +171,79 @@ or to save the copy through host memory. Requirements and limits:
   its KV cache and registers it with the transfer channel: at least 512 MiB,
   more when two batches of chunks need more. If that fails, the engine's
   registration is refused.
+
+.. _p2p-cxl-borrowing:
+
+CXL borrowing (experimental)
+----------------------------
+
+When several hosts attach one CXL memory pool, ``--p2p-load-mode cxl`` lets a
+server read a peer's KV in place instead of copying it over the network. Each
+server's L1 is its own slab of the pool; the borrower maps the owner's slab
+and copies from it straight into GPU memory, using none of its own L1.
+
+.. code-block:: bash
+
+   lmcache server ... --coordinator-url http://coord:9300 \
+     --l1-devdax-path /dev/dax0.0 --l1-size-gb 64 --l1-devdax-offset-gb 0 \
+     --l1-align-bytes 2097152 --no-l1-use-lazy --shm-name "" \
+     --p2p-load-mode cxl --p2p-cxl-pool-id pool0
+
+Give every server the same device and pool id, and its own range: the next
+server uses ``--l1-devdax-offset-gb 64``. Servers of a pool find each other
+through the coordinator, without ``--p2p-advertise-url``.
+
+* ``--enable-p2p-write`` is refused, and ``--l1-read-ttl-seconds`` must be
+  above 5.
+* ``--p2p-advertise-url`` is refused too: no transfer channel listens.
+* LMCache does not check that the ranges are disjoint: the deployment must
+  give each server its own range to write, for example through the device
+  access of its container. Reading a peer's range is how borrowing works.
+* Only the range a server started with is lent. KV that lands in a range added
+  at runtime (``/reconfigure/dax/l1/add``) is served locally, and a peer that
+  looks it up recomputes it.
+* After an owner restarts, a chunk borrowed before the restart may already be
+  overwritten until the borrower's next coordinator poll, which ends those
+  borrows.
+* Do not pin ``--p2p-rpc-port`` unless a firewall or port mapping needs it.
+  Peer calls do not name the owner's process, so until that poll a borrower
+  can reach a restarted owner on the same port and release a lock another
+  reader holds. If the owner also restarted with another
+  ``--l1-devdax-offset-gb``, it can read the wrong bytes.
+* Run with ``--disable-grpc-metrics``: the gRPC metrics plugin
+  (``grpcio-observability`` 1.86.1) can deadlock a busy server.
+
+**Latency.** A borrowed lookup takes two calls to the owner, so it waits for
+more thread wake-ups than a local one. If idle CPU cores enter deep sleep
+states, those wake-ups cost more than the borrowing itself. Keep the cores
+awake on serving hosts; both settings last until the next reboot:
+
+.. code-block:: bash
+
+   sudo cpupower frequency-set -g performance
+   sudo cpupower idle-set -D 10   # no idle state slower than 10 us to leave
+
+Median time to first token for Llama-3.1-8B, one 3,950-token request at a time,
+two servers on one host (cores kept awake with low-priority busy loops, not
+with the commands above):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 30 30
+
+   * - CPU cores
+     - Own L1
+     - Borrowed
+   * - Sleeping when idle
+     - 67-71 ms
+     - 83-86 ms
+   * - Kept awake
+     - 42 ms
+     - 44 ms
+
+Where the CPU settings cannot change, the native gRPC server
+(``--grpc-server-mode native``, needs ``pygrpc-native``) helps: 61-63 ms and
+72-73 ms on sleeping cores.
 
 Transfer engine backends
 ------------------------

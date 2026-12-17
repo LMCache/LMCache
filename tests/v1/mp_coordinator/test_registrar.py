@@ -63,6 +63,7 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
                 p2p_advertised_url="10.0.0.1:7600",
                 mq_port=5555,
                 chunk_size=640,
+                metadata={"slab": "{}"},
             )
 
     asyncio.run(run())
@@ -72,6 +73,7 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
     assert captured["p2p_advertised_url"] == "10.0.0.1:7600"
     assert captured["mq_port"] == 5555
     assert captured["chunk_size"] == 640
+    assert captured["metadata"] == {"slab": "{}"}
 
 
 def test_register_omits_mq_port_when_p2p_disabled():
