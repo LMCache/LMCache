@@ -195,6 +195,43 @@ def test_aborted_write_returns_its_memory_to_the_allocator(
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
+    obj_key = key(1)
+    initial = l1.get_memory_usage()[0]
+    for _ in range(3):
+        assert l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+        assert l1.get_memory_usage()[0] > initial
+        assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
+        assert l1.get_memory_usage()[0] == initial
+        assert l1.reserve_read([obj_key])[obj_key] == (L1Error.KEY_NOT_EXIST, None)
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_read_hash_error_leaves_batch_unlocked(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = [key(1), key(2)]
+    l1.reserve_write(keys, [False, False], LAYOUT)
+    assert l1.finish_write(keys) == {k: L1Error.SUCCESS for k in keys}
+    listener = RecordingListener()
+    l1.register_listener(listener)
+    original_hash = ObjectKey.__hash__
+
+    def failing_hash(obj: ObjectKey) -> int:
+        if obj is keys[1]:
+            raise RuntimeError("key hash failed")
+        return original_hash(obj)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ObjectKey, "__hash__", failing_hash)
+        with pytest.raises(RuntimeError, match="key hash failed"):
+            l1.reserve_read(keys)
+
+    assert listener.read_reserved == []
+    assert all(l1.is_key_evictable(k) for k in keys)
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
 def test_excessive_release_preserves_read_lock(l1: L1ManagerInterface) -> None:
     obj_key = key(1)
     assert l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS

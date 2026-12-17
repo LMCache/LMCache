@@ -51,6 +51,7 @@ impl Entry {
             Op::Publish(_, count) => {
                 self.writer = None;
                 self.readers = count;
+                return Ok(self.temporary && count == 0);
             }
             Op::Abort(_) => return Ok(true),
             Op::Delete(false) if self.writer.is_some() || self.readers > 0 => {
@@ -156,26 +157,33 @@ impl RustDramL1Manager {
             validated.push((id, key));
         }
         let mut index = self.index.lock_py_attached(py).unwrap();
-        let result = validated.into_iter().try_for_each(|(id, key)| -> PyResult<()> {
+        // Stage changes until every Python result key has been inserted successfully.
+        let mut changes = Vec::with_capacity(validated.len());
+        for (id, key) in validated {
             let mut buffer = None;
-            let result = index.get_mut(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
-                let remove = entry.apply(&op)?;
-                if !(matches!(op, Op::Publish(_, 0)) && entry.temporary) {
+            let result = index.get(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
+                let mut staged = Entry {
+                    key: entry.key.clone_ref(py),
+                    buffer: entry.buffer.clone_ref(py),
+                    writer: entry.writer.clone(),
+                    readers: entry.readers,
+                    temporary: entry.temporary,
+                    prefetched: entry.prefetched,
+                    size: entry.size,
+                };
+                let remove = staged.apply(&op)?;
+                if !(matches!(op, Op::Publish(_, 0)) && staged.temporary) {
                     done.push(key.clone_ref(py));
                 }
                 if !remove {
-                    buffer = Some(entry.buffer.clone_ref(py));
+                    buffer = Some(staged.buffer.clone_ref(py));
                 }
-                Ok(remove)
+                Ok((!remove).then_some(staged))
             });
             let status = match result {
                 Err(error) => error,
-                Ok(remove) => {
-                    if remove {
-                        let old = index.remove(&id).unwrap();
-                        deleted.push(old.key);
-                        free.push(old.buffer);
-                    }
+                Ok(change) => {
+                    changes.push((id, change));
                     "SUCCESS"
                 }
             };
@@ -185,14 +193,21 @@ impl RustDramL1Manager {
             } else {
                 rows.set_item(key, code)?;
             }
-            Ok(())
-        });
+        }
+        for (id, change) in changes {
+            if let Some(entry) = change {
+                index.insert(id, entry);
+            } else {
+                let old = index.remove(&id).unwrap();
+                deleted.push(old.key);
+                free.push(old.buffer);
+            }
+        }
         drop(index);
         if !free.is_empty() {
             self.pool.call_method1(py, "free", (free,))?;
             self.notify(py, "on_l1_keys_deleted_by_manager", deleted)?;
         }
-        result?;
         let event = match op {
             Op::Read(0) | Op::Abort(_) | Op::Delete(_) => return Ok(rows.unbind()),
             Op::Publish(_, 0) => "on_l1_keys_write_finished",
