@@ -473,21 +473,4 @@ mod tests {
         assert!(a != context(b'b'));
         assert!(a == context(b'a'));
     }
-
-    #[test]
-    fn group_salt_and_tags_distinguish_identities() {
-        let key = |fields: ContextFields| {
-            ObjectKeyIdentity::from_parts(vec![1], 0.into(), Arc::new(fields.into()))
-        };
-        let original = key(fields());
-        let mut variant = fields();
-        variant.object_group_id = 1.into();
-        assert!(original != key(variant));
-        let mut variant = fields();
-        variant.cache_salt = b"tenant".to_vec();
-        assert!(original != key(variant));
-        let mut variant = fields();
-        variant.tags.insert(b"tenant".to_vec(), b"a".to_vec());
-        assert!(original != key(variant));
-    }
 }

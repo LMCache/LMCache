@@ -21,16 +21,15 @@ def identity_class(request: pytest.FixtureRequest) -> type[ObjectKeyIdentity]:
 
 
 def test_identity_equality_and_hash(identity_class: type[ObjectKeyIdentity]) -> None:
-    identity = identity_class(
-        b"chunk", 7, "model", 2, "salt", {"tenant": "a", "region": "west"}
-    )
-    same = identity_class(
-        b"chunk", 7, "model", 2, "salt", {"region": "west", "tenant": "a"}
-    )
+    tags = {"tenant": "a", "region": "west"}
+    identity = identity_class(b"chunk", 7, "model", 2, "salt", tags)
+    same = identity_class(b"chunk", 7, "model", 2, "salt", dict(reversed(tags.items())))
     assert {identity: "found"}[same] == "found"
     assert identity_class(b"chunk", 7, "model").object_group_id == 0
+    assert identity != identity_class(b"chunk", 7, "model", 3, "salt", tags)
+    assert identity != identity_class(b"chunk", 7, "model", 2, "other", tags)
     assert identity != identity_class(
-        b"chunk", 7, "model", 3, "salt", {"tenant": "a", "region": "west"}
+        b"chunk", 7, "model", 2, "salt", {**tags, "tenant": "b"}
     )
 
 
