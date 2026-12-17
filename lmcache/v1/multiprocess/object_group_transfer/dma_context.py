@@ -18,7 +18,6 @@ import functools
 import threading
 
 # First Party
-from lmcache.v1.distributed.api import MemoryTags
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
@@ -65,6 +64,9 @@ class DMAContext(ABC, AttachedDMA):
     retrieve_dma_contexts may finish a bulky transfer after the call.
     """
 
+    needs_unified_memory = False
+    """Whether its kernels read host memory directly."""
+
     def __init__(
         self,
         engine: DMAEngine,
@@ -78,16 +80,6 @@ class DMAContext(ABC, AttachedDMA):
         self._engine = engine
         self._cache_context = cache_context
         self._staging: StagingBuffer = cache_context
-
-    def serve_l1s(self, tags: set[MemoryTags]) -> None:
-        """Learn which L1s select this engine; called once, before any step.
-
-        Args:
-            tags: The memory tags of those L1s.
-
-        Raises:
-            ValueError: If the engine cannot serve them on this device.
-        """
 
     @abstractmethod
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:

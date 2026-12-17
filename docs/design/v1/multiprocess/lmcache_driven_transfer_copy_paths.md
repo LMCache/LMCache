@@ -83,7 +83,7 @@ class DMAContext:                    # the on-stream default
 |---|---|---|
 | GPU DMA, NVMe DMA in order (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
 | NVMe DMA with `io_concurrency` > 0 (off-stream) | Each read is checked on the host before its scatter is queued. | `NvmeDmaContext`: runs and steps are queued for its pipeline thread; `flush` reports once nothing of the retrieve is in flight. See [multi_l1_transfer.md](multi_l1_transfer.md#nvme-dma-overlapped-aligned-io). |
-| NVMe DMA into host memory (blocking) | `run_step` waits for the reads into pinned host slots, then queues the kernels. | `NvmeDmaContext`, see [fs_native_borrow.md](../distributed/l2_adapters/fs_native_borrow.md). |
+| NVMe UMA DMA (blocking) | `stage` waits for the reads into pinned host slots, then the kernels are queued. | `NvmeUmaDmaContext`, see [fs_native_borrow.md](../distributed/l2_adapters/fs_native_borrow.md). |
 | NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;

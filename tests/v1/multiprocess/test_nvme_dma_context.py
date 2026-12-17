@@ -9,10 +9,8 @@ are fakes, and a step's kernels copy between a KV tensor and its slot."""
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
-import ctypes
 import gc
 import threading
 import weakref
@@ -26,11 +24,7 @@ from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTag
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector.gds_context import GdsIOError
-from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
-    GDSMemoryObject,
-    MemoryObjMetadata,
-)
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObjMetadata
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
     nvme_dma,
@@ -57,8 +51,6 @@ import lmcache.lmcache_native as lmcache_native
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
 OWNER = 31
-GDS = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-FILES = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
 CHUNK = 16
 CHUNK_BYTES = 5000  # not a whole page: the aligned path pads it
 PAGE = 4096
@@ -178,7 +170,7 @@ class Setup:
         self.gathered_ids: list[weakref.ReferenceType[torch.Tensor]] = []
         self.contexts: list[Any] = []
 
-    def allocate(self, slots: int, alignment: int, device: Any = None) -> SlotStaging:
+    def allocate(self, slots: int, alignment: int) -> SlotStaging:
         staging = SlotStaging(
             [(torch.Size([CHUNK_BYTES]), torch.uint8)],
             [[0]],
@@ -193,7 +185,7 @@ class Setup:
         self.next_handle += 1
         return FakeStream(self.next_handle, self.log)
 
-    def cache_context(self, tags: MemoryTags = GDS) -> MagicMock:
+    def cache_context(self) -> MagicMock:
         context = MagicMock()
         context.device = torch.device("cpu")
         context.stream = self.main
@@ -207,7 +199,8 @@ class Setup:
         context.calculate_num_blocks.side_effect = lambda tokens, group: (
             -(-tokens // CHUNK)
         )
-        attach_dma_contexts(context, {OWNER: tags})
+        gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+        attach_dma_contexts(context, {OWNER: gds})
         self.contexts.append(context)
         return context
 
@@ -522,76 +515,6 @@ def test_close_releases_the_slot_streams_then_the_slots(setup):
     assert released[:4] == [("deregister_stream", h) for h in range(101, 105)]
     assert [c[1] for c in released if c[0] == "deregister_buffer"] == staging_ptrs
     assert released[4:].count(("deregister_stream", MAIN)) == 1
-
-
-class Borrower:
-    """A fake borrower of files filled with one value; a read or a kernel
-    event stays pending while its step is in stalled."""
-
-    def __init__(self, setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.stalled: set[int] = set()
-        self.reads: list[int] = []
-        self._setup = setup
-        self._step = 0
-        setup.streams.current = setup.main
-        monkeypatch.setattr(nvme_dma, "READ_TIMEOUT_S", 0.01)
-        monkeypatch.setattr(nvme_dma, "get_device_spec", lambda t: MagicMock())
-        monkeypatch.setattr(
-            nvme_dma.platform_stream,
-            "record_completion_event",
-            lambda *a: SimpleNamespace(is_complete=self._ready(-self._step)),
-        )
-        self.dma = get_dma_context(setup.cache_context(FILES), TransferEngine.NVME_DMA)
-
-    def _ready(self, step: int):
-        return lambda: step not in self.stalled
-
-    def _read_many(self, region_id, targets):
-        self.reads.append(self._step)
-        for obj, offset in targets:
-            ctypes.memset(region_id + offset, obj.meta.address, obj.get_size())
-        ready = self._ready(self._step)
-        return SimpleNamespace(is_finished=ready, succeeded=lambda: True)
-
-    def run(self, step: int, size: int = CHUNK_BYTES) -> None:
-        """Read a file of step into KV row step."""
-        self._step = step
-        meta = MemoryObjMetadata(torch.Size([size]), torch.uint8, 0, size, 0)
-        obj = BorrowedMemoryObj(meta)
-        lease = (lambda: True, lambda: None)
-        obj.bind(lease, read_many=self._read_many, address=step, source="file://x")
-        self.dma.run_step(_step(self._setup, step, obj, torch.arange(1), H2D))
-
-
-def test_borrowed_files_are_read_into_host_slots_then_copied(setup, monkeypatch):
-    borrower = Borrower(setup, monkeypatch)
-    for step in (1, 2, 3):
-        borrower.run(step)
-    borrower.dma.close()
-    assert setup.kv[1:4, [0, -1]].tolist() == [[1, 1], [2, 2], [3, 3]]
-    with pytest.raises(ValueError):
-        Borrower(setup, monkeypatch).run(4, size=CHUNK_BYTES + 1)
-
-
-@pytest.mark.parametrize("pending", [2, -2], ids=["read", "kernels"])
-def test_host_slots_in_use_are_neither_reused_nor_freed(setup, monkeypatch, pending):
-    """Step 2's read, or its kernels, never finish: step 4 may not read into
-    the same slots, and close keeps them."""
-    monkeypatch.setattr(nvme_dma, "_abandoned_slots", [])
-    borrower = Borrower(setup, monkeypatch)
-    borrower.stalled = {pending}
-    borrower.run(1)
-    if pending > 0:
-        with pytest.raises(RuntimeError):
-            borrower.run(2)
-    else:
-        borrower.run(2)
-    borrower.run(3)
-    with pytest.raises(RuntimeError):
-        borrower.run(4)
-    assert borrower.reads == [1, 2, 3]
-    borrower.dma.close()
-    assert len(nvme_dma._abandoned_slots) == 1
 
 
 # ------------------------------------------------------------------ #

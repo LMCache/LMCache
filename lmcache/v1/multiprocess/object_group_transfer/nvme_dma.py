@@ -8,10 +8,6 @@ is Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
 The overlap runs on the context's pipeline thread, so a request handler
 only queues its runs; the request's flush reports how they ended. The host
 checks each read and write; a read's scatter is ordered by stream events.
-
-The staging area decides the route. For GDS L1s it is GPU memory; for others
-it is pinned host memory, which objects read themselves into and the kernels
-read directly.
 """
 
 # Standard
@@ -19,17 +15,15 @@ from collections import deque
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Callable, cast
 import queue
 import threading
-import time
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemorySegment, MemoryTags
 from lmcache.v1.gpu_connector.gds_context import (
     GDSContext,
     GdsIOError,
@@ -39,11 +33,7 @@ from lmcache.v1.gpu_connector.gds_context import (
     live_gds_contexts,
     register_gds_gpu_buffer,
 )
-from lmcache.v1.memory_management import (
-    GDSMemoryObject,
-    MemoryObj,
-    PendingRead,
-)
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StagingBuffer,
@@ -57,7 +47,6 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     current_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
-from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform import stream as platform_stream
 from lmcache.v1.platform import torch_dev
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -73,31 +62,6 @@ STAGING_ALIGNMENT = 64 * 1024
 # their block ids: kept, never freed.
 _abandoned_slots: list[SlotStaging] = []
 _abandoned_steps: list[StepTransfer] = []
-
-# Reads into host staging, and the kernels after them, must finish within this.
-READ_TIMEOUT_S = 60.0
-
-
-def _wait(uses: Sequence[Callable[[], bool]]) -> None:
-    """Poll until every use of some host slots is over; RuntimeError after
-    READ_TIMEOUT_S."""
-    deadline = time.monotonic() + READ_TIMEOUT_S
-    pause = 20e-6
-    while not all(over() for over in uses):
-        if time.monotonic() > deadline:
-            raise RuntimeError("NVMe host staging is still in use")
-        time.sleep(pause)
-        pause = min(2 * pause, 500e-6)
-
-
-class _HostReadable(Protocol):
-    """An object that can read itself into host memory."""
-
-    def get_size(self) -> int: ...
-
-    def read_many(
-        self, region_id: int, targets: Sequence[tuple[Any, int]]
-    ) -> PendingRead: ...
 
 
 class NvmeDmaEngine(DMAEngine):
@@ -598,11 +562,6 @@ class NvmeDmaContext(DMAContext):
             cache_context: The cache context the steps fill or read.
         """
         super().__init__(engine, cache_context)
-        self._stage_in_host = False
-        # Two sets of host slots, used in turn so a step's reads
-        # overlap the last step's kernels. Each comes with a check per read
-        # or kernel that may still use it: True once that is over.
-        self._host_halves: list[tuple[SlotStaging, list[Callable[[], bool]]]] = []
         self._slots: SlotStaging | None = None
         self._slot_streams: list[Any] = []
         self._aligned_slabs: list[GDSContext] = []
@@ -632,20 +591,6 @@ class NvmeDmaContext(DMAContext):
                 self._slot_streams,
                 super().run_step,
                 self._abandoned,
-            )
-
-    def serve_l1s(self, tags: set[MemoryTags]) -> None:
-        """Pick the staging area: GPU memory for GDS L1s, else host memory."""
-        areas = {tag.segment is not MemorySegment.GDS for tag in tags}
-        if len(areas) > 1:
-            raise ValueError("NVMe L1s of one server must share a staging area")
-        self._stage_in_host = True in areas
-        device = self._cache_context.device
-        spec = get_device_spec(device.type)
-        if self._stage_in_host and not (spec and spec.has_unified_memory(device)):
-            raise ValueError(
-                "NVMe L1s without GDS stage in host memory, which needs unified "
-                f"memory; {device} has none. Use a DRAM or GDS L1"
             )
 
     def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
@@ -705,12 +650,9 @@ class NvmeDmaContext(DMAContext):
         queued before it, and the call waits for it.
 
         Raises:
-            RuntimeError: If a DMA may still use the slots, the context is
-                closed, or a read into host staging failed or timed out.
+            RuntimeError: If a DMA may still use the slots, or the context
+                is closed.
         """
-        if self._stage_in_host:
-            self._run_host_step(step)
-            return
         if self._abandoned.is_set():
             raise RuntimeError("The NVMe staging slots may still be in use")
         pipeline = self._pipeline
@@ -754,13 +696,6 @@ class NvmeDmaContext(DMAContext):
     def close(self) -> None:
         """Finish what is queued, release the slot streams, then the slots,
         unless a DMA may still use them."""
-        for host_slots, uses in self._host_halves:
-            try:
-                _wait(uses)
-            except RuntimeError:
-                _abandoned_slots.append(host_slots)
-                logger.exception("Host staging slots kept")
-        self._host_halves = []
         # The pipeline stays: a transfer during or after close is refused
         # by it, not staged in the slots beside it.
         if self._pipeline is not None:
@@ -785,42 +720,6 @@ class NvmeDmaContext(DMAContext):
             self._abandoned.set()
             _abandoned_slots.append(slots)
             logger.error("NVMe staging slots kept: a DMA may still use them")
-
-    def _run_host_step(self, step: StepTransfer) -> None:
-        """Read the objects into free host slots, then queue the kernels.
-
-        Args:
-            step: A retrieve step.
-
-        Raises:
-            ValueError: If an object and its region differ in size.
-            RuntimeError: If a read failed, or the slots stayed in use.
-        """
-        context = self._cache_context
-        while len(self._host_halves) < 2:
-            slots = context.allocate_dma_staging(
-                context.max_batch_size, STAGING_ALIGNMENT, torch.device("cpu")
-            )
-            self._host_halves.append((slots, []))
-        self._host_halves.reverse()
-        slots, uses = self._host_halves[0]
-        _wait(uses)
-        uses.clear()
-        reads = []
-        objs = cast(Sequence[_HostReadable], step.memory_objs)
-        for obj, region in zip(objs, step.staging_regions(slots), strict=True):
-            if obj.get_size() != region.numel():
-                raise ValueError("An object and its region differ in size")
-            reads.append(obj.read_many(region.data_ptr(), [(obj, 0)]))
-            uses.append(reads[-1].is_finished)
-        _wait(uses)
-        if not all(read.succeeded() for read in reads):
-            raise RuntimeError("An NVMe read into host staging failed")
-        step.launch_kernels(slots, step.block_ids)
-        done = platform_stream.record_completion_event(
-            context.device, platform_stream.current_stream(context.device)
-        )
-        uses.append(done.is_complete)
 
     def _submit(
         self,

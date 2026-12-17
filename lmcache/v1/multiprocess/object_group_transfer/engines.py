@@ -39,6 +39,11 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
     NvmeDmaEngine,
 )
+from lmcache.v1.multiprocess.object_group_transfer.nvme_uma_dma import (
+    NvmeUmaDmaContext,
+    NvmeUmaDmaEngine,
+)
+from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -50,6 +55,8 @@ class TransferEngine(enum.Enum):
     """Host memory (DRAM, DevDAX): a host/GPU copy."""
     NVME_DMA = "nvme_dma"
     """Storage-backed object: a file read or write against GPU memory."""
+    NVME_UMA_DMA = "nvme_uma_dma"
+    """Storage-backed object: a file read into host memory the GPU shares."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory. Not
     implemented yet."""
@@ -63,7 +70,9 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
-    MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.NVME_DMA,
+    MemoryTags(
+        MemorySegment.STORAGE, MemoryResidency.SHADOW
+    ): TransferEngine.NVME_UMA_DMA,
 }
 
 
@@ -107,6 +116,7 @@ def select_engine(
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
+    TransferEngine.NVME_UMA_DMA: NvmeUmaDmaEngine(),
     TransferEngine.NIC_DMA: NicDmaEngine(),
 }
 
@@ -138,6 +148,7 @@ def stage(
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
+    TransferEngine.NVME_UMA_DMA: NvmeUmaDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""
@@ -158,10 +169,21 @@ def build_dma_contexts(
             storage manager; select_engine looks objects' L1s up in it.
 
     Raises:
-        ValueError: If an engine cannot serve its L1s on the device.
+        ValueError: If an L1's engine needs unified memory the device lacks.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
+    device = cache_context.device
+    for tags in l1_memory_tags.values():
+        engine = ENGINE_BY_MEMORY_TAGS.get(tags)
+        if engine is None or not DMA_CONTEXT_TYPES[engine].needs_unified_memory:
+            continue
+        spec = get_device_spec(device.type)
+        if spec is None or not spec.has_unified_memory(device):
+            raise ValueError(
+                f"A {tags.segment.value} {tags.residency.value} L1 needs unified "
+                f"memory, which {device} does not have. Use a DRAM or GDS L1"
+            )
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
@@ -170,13 +192,6 @@ def build_dma_contexts(
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
-            context.serve_l1s(
-                {
-                    tags
-                    for tags in l1_memory_tags.values()
-                    if ENGINE_BY_MEMORY_TAGS.get(tags) is engine
-                }
-            )
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
 

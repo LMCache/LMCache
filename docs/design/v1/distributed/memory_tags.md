@@ -18,7 +18,7 @@
 >    (`ENGINE_BY_MEMORY_TAGS` in
 >    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
 >    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA. Registering a
->    device fails if an engine cannot serve its L1s on it.
+>    device fails if an L1's engine needs unified memory it lacks.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
