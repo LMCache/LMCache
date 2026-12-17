@@ -12,9 +12,10 @@ from lmcache.v1.distributed.cache_policy.actions import (
     ActionId,
     ActionResult,
     ActionStatus,
-    Delete,
     Location,
     Move,
+    Pin,
+    PolicyAction,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.cache_control.errors import InvalidRequest
@@ -33,7 +34,7 @@ class JobExecutor:
     def __init__(self, storage: StorageManager) -> None:
         self._storage = storage
 
-    def execute(self, actions: Sequence[Move | Delete]) -> None:
+    def execute(self, actions: Sequence[PolicyAction]) -> None:
         """Apply ``actions`` in order, logging those this server cannot run."""
         if len(actions) > MAX_ACTIONS_PER_REQUEST:
             raise InvalidRequest(f"too many actions (limit={MAX_ACTIONS_PER_REQUEST})")
@@ -75,8 +76,11 @@ class JobExecutor:
                 dst.index,
             )
 
-    def _apply(self, action: Move | Delete) -> None:
+    def _apply(self, action: PolicyAction) -> None:
         keys = _distinct_keys(action)
+        if isinstance(action, Pin):
+            self._pin(action, keys)
+            return
         if isinstance(action, Move):
             if action.dst is not None:
                 self._move(action, action.dst, keys)
@@ -96,7 +100,8 @@ class JobExecutor:
         elif loc.tier is Tier.L2:
             for descriptor, adapter in self._storage.l2_adapters():
                 if descriptor.index == loc.index:
-                    adapter.delete(keys)
+                    pinned = adapter.cache_pinned_keys()
+                    adapter.delete([key for key in keys if key not in pinned])
                     return
         logger.debug(
             "Cache action %d skipped: no %s index %d on this server",
@@ -105,8 +110,23 @@ class JobExecutor:
             loc.index,
         )
 
+    def _pin(self, action: Pin, keys: list[ObjectKey]) -> None:
+        loc = action.location
+        if loc.tier is not Tier.L2:
+            logger.debug("Cache action %d skipped", action.id)
+            return
+        for descriptor, adapter in self._storage.l2_adapters():
+            if descriptor.index == loc.index:
+                adapter.set_cache_pins(keys, action.pinned, action.ttl_s)
+                return
+        logger.debug(
+            "Cache action %d skipped: no L2 index %d on this server",
+            action.id,
+            loc.index,
+        )
 
-def _distinct_keys(action: Move | Delete) -> list[ObjectKey]:
+
+def _distinct_keys(action: PolicyAction) -> list[ObjectKey]:
     """Return ``action``'s keys without repeats.
 
     Raises:

@@ -338,7 +338,10 @@ class L2EvictionController(StorageControllerInterface):
             current_usage,
             watermark,
         )
-        actions = state.eviction_policy.get_eviction_actions(eviction_ratio)
+        pinned = state.adapter.cache_pinned_keys()
+        actions = state.eviction_policy.get_eviction_actions(
+            eviction_ratio, key_eligible_filter=lambda key: key not in pinned
+        )
         for action in actions:
             self._execute_eviction_action(state.adapter, action)
 
@@ -366,6 +369,7 @@ class L2EvictionController(StorageControllerInterface):
 
         # destination -> accumulated keys across all over-budget salts.
         pending: dict[EvictionDestination, list[ObjectKey]] = {}
+        pinned = state.adapter.cache_pinned_keys()
 
         for cache_salt, user_bytes in usage.bytes_by_cache_salt.items():
             if user_bytes <= 0:
@@ -390,7 +394,9 @@ class L2EvictionController(StorageControllerInterface):
                 effective_ratio,
             )
             actions = state.eviction_policy.get_eviction_actions(
-                effective_ratio, cache_salt=cache_salt
+                effective_ratio,
+                key_eligible_filter=lambda key: key not in pinned,
+                cache_salt=cache_salt,
             )
             for action in actions:
                 pending.setdefault(action.destination, []).extend(action.keys)

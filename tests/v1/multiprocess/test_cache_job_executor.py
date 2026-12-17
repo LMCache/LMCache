@@ -17,6 +17,7 @@ from lmcache.v1.distributed.cache_policy.actions import (
     Delete,
     Location,
     Move,
+    Pin,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -57,6 +58,7 @@ def test_drop_precedes_store_and_only_successful_moves_delete(status, keep_src):
     key = ObjectKey(chunk_hash=b"new", model_name="m", kv_rank=0)
     actions = Mock()
     actions.store.return_value = True
+    actions.l2.cache_pinned_keys.return_value = set()
     actions.drop_l1.return_value = {key: L1Error.SUCCESS}
     dram = SimpleNamespace(l1_manager_id=0, delete=actions.drop_l1)
     storage = SimpleNamespace(
@@ -73,6 +75,7 @@ def test_drop_precedes_store_and_only_successful_moves_delete(status, keep_src):
 
     callback = actions.store.call_args.args[4]
     assert actions.mock_calls == [
+        call.l2.cache_pinned_keys(),
         call.l2.delete([old]),
         call.store(move.id, 0, 0, [key], callback),
     ]
@@ -104,9 +107,12 @@ def test_a_move_the_server_cannot_run_is_logged(logger, dst_tier, reason):
     assert _skips(logger) == [f"Cache action {move.id} skipped: {reason}"]
 
 
-def test_an_l2_delete_targets_the_adapter_id(logger):
+def test_pin_unpin_and_delete_target_the_l2_adapter_id(logger):
+    location = Location(Tier.L2, 1, "mp")
     key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
+    pinned = ObjectKey(chunk_hash=b"pinned", model_name="m", kv_rank=0)
     adapter = Mock()
+    adapter.cache_pinned_keys.return_value = {pinned}
     other = Mock()
     storage = SimpleNamespace(
         l2_adapters=lambda: [
@@ -115,16 +121,24 @@ def test_an_l2_delete_targets_the_adapter_id(logger):
         ],
     )
     actions = [
-        Delete([key], Location(Tier.L2, 1, "mp")),
+        Pin([key], location, True, 10),
+        Pin([key], location, False),
+        Pin([key], Location(Tier.L1, 0, "mp")),
+        Delete([pinned, key], location),
         Delete([key], Location(Tier.L2, 5, "mp")),
     ]
 
     JobExecutor(storage).execute(actions)
 
-    assert adapter.mock_calls == [call.delete([key])]
+    assert adapter.mock_calls == [
+        call.set_cache_pins([key], True, 10),
+        call.set_cache_pins([key], False, None),
+        call.cache_pinned_keys(),
+        call.delete([key]),
+    ]
     assert not other.mock_calls
     assert _skips(logger) == [
-        f"Cache action {actions[1].id} skipped: no L2 index 5 on this server"
+        f"Cache action {actions[4].id} skipped: no L2 index 5 on this server"
     ]
 
 
@@ -157,6 +171,7 @@ def test_l1_delete_uses_the_selected_manager_without_forcing(logger, manager_id)
 def test_a_move_without_destination_deletes_at_its_source():
     key = ObjectKey(chunk_hash=b"key", model_name="m", kv_rank=0)
     adapter = Mock()
+    adapter.cache_pinned_keys.return_value = set()
     storage = SimpleNamespace(l2_adapters=lambda: [(SimpleNamespace(index=0), adapter)])
     action = Move([key], Location(Tier.L2, 0, "mp"), None, keep_src=False)
 

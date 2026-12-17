@@ -68,6 +68,9 @@ class _FakeAdapter:
         if self.delete_raises is not None:
             raise self.delete_raises
 
+    def cache_pinned_keys(self) -> set[ObjectKey]:
+        return set()
+
     def list_l2_keys(
         self,
         model_name: Optional[str] = None,
@@ -789,10 +792,13 @@ _DELETE = {
     "keys": _ACTION_KEYS,
     "location": {"tier": "l2", "index": 0, "instance": "mp"},
 }
-# Adapter 5 does not exist, so a valid delete there is skipped.
-_DELETE_ELSEWHERE = {
-    **_DELETE,
+# Adapter 5 does not exist, so a valid pin there is skipped.
+_PIN = {
+    "kind": "pin",
+    "keys": _ACTION_KEYS,
     "location": {"tier": "l2", "index": 5, "instance": "mp"},
+    "pinned": True,
+    "ttl_s": 30.0,
 }
 
 
@@ -818,12 +824,13 @@ def test_a_delete_action_runs_before_the_response():
 @pytest.mark.parametrize(
     ("action", "status"),
     [
-        (_DELETE_ELSEWHERE, 202),
-        ({**_DELETE, "location": {"tier": "l0", "index": 0, "instance": "mp"}}, 422),
-        ({**_DELETE, "location": {"tier": "all", "index": 0, "instance": "mp"}}, 422),
-        ({**_DELETE, "keys": []}, 422),
-        ({**_DELETE, "kind": "copy"}, 422),
-        ({**_DELETE, "kind": "pin", "pinned": True}, 422),
+        (_PIN, 202),
+        ({**_PIN, "location": {"tier": "l0", "index": 0, "instance": "mp"}}, 422),
+        ({**_PIN, "location": {"tier": "all", "index": 0, "instance": "mp"}}, 422),
+        ({**_PIN, "ttl_s": -1.0}, 422),
+        ({**_PIN, "pinned": False}, 422),
+        ({**_PIN, "keys": []}, 422),
+        ({**_PIN, "kind": "copy"}, 422),
         (
             {
                 "kind": "move",

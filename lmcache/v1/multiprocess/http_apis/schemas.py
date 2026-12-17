@@ -11,6 +11,7 @@ belong to the ``cache_control`` services. ``Tier`` is imported from the domain
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
+import math
 
 # First Party
 from lmcache.v1.common.frozen_dict import freeze_dict
@@ -20,7 +21,7 @@ from lmcache.v1.distributed.api import (
     Tier,
     validate_identity_tags,
 )
-from lmcache.v1.distributed.cache_policy.actions import Delete, Location, Move
+from lmcache.v1.distributed.cache_policy.actions import Delete, Location, Move, Pin
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
 
 
@@ -101,7 +102,7 @@ class MoveActionEntry:
 @dataclass(frozen=True)
 class DeleteActionEntry:
     """``delete`` entry of ``POST /cache/actions``: remove keys from one L1
-    manager or L2 adapter.
+    manager or L2 adapter; L2 pins hold.
 
     Raises:
         ValueError: no keys, a key that cannot convert into an ``ObjectKey``, or
@@ -121,10 +122,44 @@ class DeleteActionEntry:
 
 
 @dataclass(frozen=True)
+class PinActionEntry:
+    """``pin`` entry of ``POST /cache/actions``: set (``pinned``) or clear an L2
+    adapter's eviction protection for keys, for ``ttl_s`` seconds if given.
+
+    Raises:
+        ValueError: no keys, a key that cannot convert into an ``ObjectKey``, a
+            bad location, or a ``ttl_s`` that is not finite and positive or comes
+            with an unpin (surfaced as 422).
+    """
+
+    kind: Literal["pin"]
+    keys: list[EncodedObjectKey]
+    location: ActionLocation
+    pinned: bool
+    ttl_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.ttl_s is not None and (
+            not self.pinned or not math.isfinite(self.ttl_s) or self.ttl_s <= 0
+        ):
+            raise ValueError("'ttl_s' requires 'pinned' and a finite positive value")
+        self.to_action()
+
+    def to_action(self) -> Pin:
+        """Return the cache policy action."""
+        return Pin(
+            _object_keys(self.keys),
+            self.location.to_location(),
+            self.pinned,
+            self.ttl_s,
+        )
+
+
+@dataclass(frozen=True)
 class ApplyActionsRequest:
     """Wire body for ``POST /cache/actions``: cache actions to run in order."""
 
-    actions: list[MoveActionEntry | DeleteActionEntry]
+    actions: list[MoveActionEntry | DeleteActionEntry | PinActionEntry]
 
 
 @dataclass(frozen=True)

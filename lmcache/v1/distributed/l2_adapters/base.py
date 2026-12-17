@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
 import threading
+import time
 
 if TYPE_CHECKING:
     # First Party
@@ -147,6 +148,8 @@ class L2AdapterInterface(ABC):
         self._total_bytes_used: int = 0
         self._bytes_by_cache_salt: dict[str, int] = {}
         self._usage_lock = threading.Lock()
+        self._cache_pins: dict[ObjectKey, float | None] = {}
+        self._cache_pins_lock = threading.Lock()
 
     #####################
     # Event Fd Interface
@@ -553,6 +556,35 @@ class L2AdapterInterface(ABC):
         declared.
         """
         return self._max_capacity_bytes > 0
+
+    def set_cache_pins(
+        self, keys: list[ObjectKey], pinned: bool, ttl_s: float | None
+    ) -> None:
+        """Set this adapter's eviction protection for a batch of keys."""
+        with self._cache_pins_lock:
+            now = time.monotonic()
+            self._cache_pins = {
+                key: deadline
+                for key, deadline in self._cache_pins.items()
+                if deadline is None or deadline > now
+            }
+            if pinned:
+                deadline = None if ttl_s is None else now + ttl_s
+                self._cache_pins.update(dict.fromkeys(keys, deadline))
+            else:
+                for key in keys:
+                    self._cache_pins.pop(key, None)
+
+    def cache_pinned_keys(self) -> set[ObjectKey]:
+        """Snapshot the pinned keys. :meth:`delete` does not check pins, so
+        callers leave these keys out."""
+        with self._cache_pins_lock:
+            now = time.monotonic()
+            return {
+                key
+                for key, deadline in self._cache_pins.items()
+                if deadline is None or deadline > now
+            }
 
     def delete(self, keys: list[ObjectKey]) -> None:
         """
