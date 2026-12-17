@@ -37,8 +37,6 @@ message GetQRingRequest {
   string model_name = 1;
   int64 world_size = 2;
   optional string engine_id = 3;
-  // Distinguish a pinned legacy group from an old SDK requesting all workers.
-  bool legacy_only = 4;
 }
 
 // QRingInfo mirrors the Python msgspec.Struct field-by-field.

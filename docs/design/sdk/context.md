@@ -62,7 +62,8 @@ LMCacheSDKContext                                                    QRingBuffer
 model name is suffixed `##query`):
 
 The selected `engine_id` scopes lookup, object layout and Q ring transfers.
-After a worker restart, the SDK reopens a ring in the same group.
+After a worker restart, a selected ID still restricts ring discovery to that engine.
+Without an ID, discovery returns all matching workers, with untagged workers first.
 
 1. HTTP `/config` → default `chunk_size` (the registration can override it).
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,

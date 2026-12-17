@@ -496,7 +496,6 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     assert [r.instance_id for r in module.get_q_ring(*REGISTER_ARGS, "replica")] == [7]
     assert module.get_q_ring(*REGISTER_ARGS, "missing") == []
     del module._q_rings[3]
-    assert module.get_q_ring(*REGISTER_ARGS, legacy_only=True) == []
     assert module.get_q_ring(*REGISTER_ARGS)[0].instance_id == 7
 
 

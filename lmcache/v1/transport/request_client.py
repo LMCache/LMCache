@@ -121,7 +121,6 @@ class RequestClient(Protocol):
         model_name: str,
         world_size: int,
         engine_id: str | None = None,
-        legacy_only: bool = False,
     ) -> MessagingFuture[list[QRingInfo]]: ...
 
     @rpc_method

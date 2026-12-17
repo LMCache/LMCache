@@ -114,9 +114,7 @@ class FakeServer:
             num_alloc=self.num_alloc,
         )
 
-    def get_q_ring(
-        self, model_name: str, world_size: int, engine_id=None, legacy_only=False
-    ):
+    def get_q_ring(self, model_name: str, world_size: int, engine_id=None):
         return _done([self.info()])
 
     def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
@@ -415,16 +413,17 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
 
 @pytest.mark.parametrize("engine_id", [None, "r"])
 def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
-    """A replacement must stay in the selected group, including legacy."""
+    """An explicit ID survives remapping. Unscoped requests omit the ID."""
     layout = _connect()._object_layouts[0]
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
     rings = {None: FakeServer().info(), "r": FakeServer().info()}
     entries = {str(r.instance_id): dict(meta, engine_id=e) for e, r in rings.items()}
 
-    def get_q_ring(model_name, world_size, engine_id, legacy_only):
+    def get_q_ring(model_name, world_size, engine_id):
         assert (model_name, world_size) == ("m##query", 1)
-        assert legacy_only == (engine_id is None)
+        if engine_id is None:
+            return _done([rings[e] for e in (None, "r") if e in rings])
         return _done([rings[engine_id]] if engine_id in rings else [])
 
     with (
@@ -441,8 +440,11 @@ def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
         mapping = ctx.transfer_ctx._ring
         assert mapping.ring.info is rings[engine_id]
         del rings[engine_id]
-        with pytest.raises(RingStateError, match="no Q ring"):
-            mapping.get_ring()
+        if engine_id is None:
+            assert mapping.get_ring() is rings["r"]
+        else:
+            with pytest.raises(RingStateError, match="no Q ring"):
+                mapping.get_ring()
         replacement = rings[engine_id] = FakeServer().info()
         entries[str(replacement.instance_id)] = dict(meta, engine_id=engine_id)
         mapping.connect()

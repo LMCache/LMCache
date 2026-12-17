@@ -885,7 +885,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         model_name: str,
         world_size: int,
         engine_id: str | None = None,
-        legacy_only: bool = False,
     ) -> list[QRingInfo]:
         """Return the Q rings registered for a model, one per worker.
 
@@ -893,8 +892,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             model_name: The query model name (``<model>##query``).
             world_size: The world size of the registration.
             engine_id: Only return workers registered under this ID.
-            legacy_only: Pin an SDK that selected the group without an ID.
-                Older SDKs omit both fields and can discover all workers.
+                Omit to discover all matching workers.
 
         Returns:
             Legacy rings first, then scoped rings, each sorted by rank.
@@ -905,8 +903,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 if state.model_name != model_name or state.world_size != world_size:
                     continue
                 if engine_id is not None and state.engine_id != engine_id:
-                    continue
-                if legacy_only and state.engine_id is not None:
                     continue
                 state.reconcile_completed_stores()
                 rings.append(

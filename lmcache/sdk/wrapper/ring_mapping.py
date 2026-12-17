@@ -112,7 +112,7 @@ class RingMapping:
         model_name: The query model name (``<model>##query``).
         world_size: World size of the engine's registration.
         timeout: Timeout in seconds for each server call.
-        engine_id: Select rings for this engine, or legacy rings when omitted.
+        engine_id: Select rings for this engine, or all matching rings when omitted.
     """
 
     # Transferring all requests' KV cache at once slows down the transfer since
@@ -206,7 +206,7 @@ class RingMapping:
             ipc_collect()
 
     def get_ring(self) -> QRingInfo:
-        """Return a worker's ring from the selected engine group.
+        """Return a matching worker's ring, scoped by engine ID when set.
 
         With several engines of the model registered, keeps the open ring
         while it stays registered, and otherwise takes the first.
@@ -214,9 +214,8 @@ class RingMapping:
         Raises:
             RingStateError: If no ring is registered for the model.
         """
-        legacy_only = self._engine_id is None
         rings = self._req_client.get_q_ring(
-            self._model_name, self._world_size, self._engine_id, legacy_only
+            self._model_name, self._world_size, self._engine_id
         ).result(timeout=self._timeout)
         if not rings:
             raise RingStateError(

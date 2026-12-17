@@ -348,9 +348,8 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
     assert ring.request_decoder(ring.request_encoder(legacy, {})) == (
         *legacy,
         None,
-        False,
     )
-    scoped = (*legacy, "replica", False)
+    scoped = (*legacy, "replica")
     assert ring.request_decoder(ring.request_encoder(scoped, {})) == scoped
 
     clear_codec = registry.by_full_name["lmcache.mp.ManagementService.Clear"]

@@ -142,6 +142,8 @@ Each type of tensor (KV, query intermediate) has its own context.
 To target a specific replica, pass the same optional ``engine_id`` to both connections.
 If omitted, the SDK prefers workers registered without an ID. When all workers
 have IDs and more than one ID matches the model, you must choose one.
+In mixed deployments, pass an explicit ID to stay on that engine after a
+worker restart. Without a selected ID, ring discovery can use any matching worker.
 
 .. code-block:: python
 
