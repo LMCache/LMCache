@@ -906,8 +906,8 @@ def test_write_completion_targets_granting_registration(cleanup: str) -> None:
             reserve.set_result([grant])
         elif cleanup == "close":
             dial = threading.Event()
-            context.get_transfer_channel_client.side_effect = (
-                lambda url: dial.wait(2) and transfer
+            context.get_transfer_channel_client.side_effect = lambda url: (
+                dial.wait(2) and transfer
             )
             try:
                 reserve.set_result([grant])
@@ -1661,13 +1661,13 @@ def test_status_counts_only_the_objects_read() -> None:
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=True, succeeded_mask=[False, True]
         )
-        adapter.query_load_result(task_id)
+        _poll_load_result(adapter, task_id)
         assert adapter.report_status()["loaded_bytes"] == 20
 
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=True, succeeded_mask=[True, True]
         )
-        adapter.query_load_result(adapter.submit_load_task(keys, objects))
+        _poll_load_result(adapter, adapter.submit_load_task(keys, objects))
 
         status = adapter.report_status()
         assert status["loaded_objects"] == 3
