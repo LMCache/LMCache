@@ -380,29 +380,35 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete a batch of keys from the remote backend.
 
+        Skips any key currently locked via ``_locked_keys`` so eviction does
+        not drop objects held for an in-flight load.
+
         Submits a batch delete to the native connector and blocks
         until the demux thread signals completion (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
         tracking stays in sync, also for a delete that completes after
         the wait timed out.
 
-        No-op if the connector does not expose ``submit_batch_delete``
-        or if the key list is empty.
+        No-op if the connector does not expose ``submit_batch_delete``,
+        if the key list is empty, or if every key is currently locked.
         """
         if not keys or not self._has_delete:
             return
 
-        key_strings = [_object_key_to_string(k) for k in keys]
         done_event = threading.Event()
 
         with self._lock:
+            deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
+            if not deletable:
+                return
+            key_strings = [_object_key_to_string(k) for k in deletable]
             task_id = self._get_next_task_id()
             future_id = int(self._client.submit_batch_delete(key_strings))
             self._pending_ops[future_id] = (
                 self._OP_DELETE,
                 task_id,
-                len(keys),
-                list(keys),
+                len(deletable),
+                deletable,
             )
             self._pending_delete_events[task_id] = done_event
 
@@ -416,7 +422,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             logger.warning(
                 "delete() of %d keys still running after %.0fs; their usage "
                 "is released when it completes",
-                len(keys),
+                len(deletable),
                 self._DELETE_WAIT_S,
             )
             return
