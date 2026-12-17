@@ -206,9 +206,13 @@ class FakeCacheContext:
     def dma_context(self, kind: Any) -> Any:
         return self._attached[kind]
 
-    def close(self) -> None:
-        for context in self._attached.values():
+    def close_dma_contexts(self) -> None:
+        contexts, self._attached = self._attached, {}
+        for context in contexts.values():
             context.close()
+
+    def close(self) -> None:
+        self.close_dma_contexts()
 
     def _slots(self, slots: int, alignment: int) -> SlotStaging:
         return SlotStaging(

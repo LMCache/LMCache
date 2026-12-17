@@ -25,7 +25,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
-    RetrieveDMAContexts,
+    DMAFlushResult,
     retrieve_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
@@ -33,6 +33,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     build_dma_contexts,
     get_dma_context,
+    maybe_execute_bulky_transfer,
     run_step,
     select_engine,
     split_into_runs,
@@ -257,19 +258,19 @@ def test_an_on_stream_step_is_staged_then_launched_and_queued_at_once(
         lambda self, *args: calls.append(("stage", engine, *args)),
     )
     context, objs, ids = cache_context, [make()], [torch.arange(2)]
-    done: list[bool] = []
+    done: list[DMAFlushResult] = []
     with retrieve_dma_contexts() as dma_contexts:
         run_step(engine, context, _step(objs, ids, calls))
-        dma_contexts.flush(True, done.append)
+        dma_contexts.flush(DMAFlushResult.OK, done.append)
     assert calls == [
         ("targets", context),
         ("stage", engine, objs, ["region-0"], lmcache_native.TransferDirection.H2D),
         ("launch", context, ids),
     ]
-    assert done == [True]
+    assert done == [DMAFlushResult.OK]
 
 
-@pytest.mark.parametrize("result", [True, False])
+@pytest.mark.parametrize("result", list(DMAFlushResult))
 def test_an_off_stream_step_is_queued_when_its_engine_says_so(
     nic_engine, result, cache_context
 ):
@@ -277,11 +278,11 @@ def test_an_off_stream_step_is_queued_when_its_engine_says_so(
     the transfers ran and reports when it is queued."""
     calls: list = []
     context, objs = cache_context, [_peer()]
-    done: list[bool] = []
+    done: list[DMAFlushResult] = []
     with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, context, _step(objs, [torch.arange(2)], calls))
         assert nic_engine.submitted == []
-        dma_contexts.flush(True, done.append)
+        dma_contexts.flush(DMAFlushResult.OK, done.append)
     ((submitted_context, steps, on_done),) = nic_engine.submitted
     assert submitted_context is context
     assert [step.memory_objs for step in steps] == [objs]
@@ -297,15 +298,56 @@ def test_an_off_stream_step_outside_a_retrieve_is_an_error(nic_engine, cache_con
     assert error.type is RuntimeError
 
 
-def test_a_failed_retrieve_gives_its_off_stream_steps_to_no_engine(
-    nic_engine, cache_context
-):
-    done: list[bool] = []
+def test_a_failed_retrieve_still_flushes_its_contexts(nic_engine, cache_context):
+    """A context may have work in flight: the request is done when it says
+    so, and stays failed whatever it reports."""
+    done: list[DMAFlushResult] = []
     with retrieve_dma_contexts() as dma_contexts:
         run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
-        dma_contexts.flush(False, done.append)
-    assert done == [False]
-    assert nic_engine.submitted == []
+        dma_contexts.flush(DMAFlushResult.FAILED, done.append)
+    ((_, _, on_done),) = nic_engine.submitted
+    assert done == []
+    on_done(DMAFlushResult.OK)
+    assert done == [DMAFlushResult.FAILED]
+
+
+def test_a_request_ends_with_the_worst_outcome(nic_engine, cache_context):
+    done: list[DMAFlushResult] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+        dma_contexts.flush(DMAFlushResult.FAILED, done.append)
+    nic_engine.submitted[0][2](DMAFlushResult.UNCONFIRMED)
+    assert done == [DMAFlushResult.UNCONFIRMED]
+
+
+def test_requests_overlap_only_if_every_context_of_the_request_allows_it(
+    monkeypatch, nic_engine, cache_context
+):
+    """A context keeps one client's requests one after another by default."""
+    context = get_dma_context(cache_context, NIC)
+    with retrieve_dma_contexts() as dma_contexts:
+        run_step(NIC, cache_context, _step([_peer()], [torch.arange(2)], []))
+        assert not dma_contexts.requests_may_overlap()
+        monkeypatch.setattr(type(context), "requests_may_overlap", lambda self: True)
+        assert dma_contexts.requests_may_overlap()
+
+
+def test_a_bulky_transfer_notes_its_context_for_the_flush(
+    monkeypatch, nic_engine, cache_context
+):
+    """A context that takes a whole run and moves it later is flushed too."""
+    context = get_dma_context(cache_context, NIC)
+    monkeypatch.setattr(
+        type(context), "maybe_execute_bulky_transfer", lambda self, transfer: True
+    )
+    done: list[DMAFlushResult] = []
+    with retrieve_dma_contexts() as dma_contexts:
+        assert maybe_execute_bulky_transfer(NIC, cache_context, MagicMock())
+        dma_contexts.flush(DMAFlushResult.OK, done.append)
+    ((_, steps, on_done),) = nic_engine.submitted
+    assert steps == [] and done == []
+    on_done(DMAFlushResult.OK)
+    assert done == [DMAFlushResult.OK]
 
 
 def test_a_retrieve_is_queued_once_after_every_context_reported(
@@ -315,16 +357,16 @@ def test_a_retrieve_is_queued_once_after_every_context_reported(
     the off-stream context says so, with what it reported."""
     monkeypatch.setattr(GpuDmaEngine, "stage", lambda self, *args: None)
     context = cache_context
-    done: list[bool] = []
+    done: list[DMAFlushResult] = []
     with retrieve_dma_contexts() as dma_contexts:
         run_step(GPU, context, _step([_host()], [torch.arange(2)], []))
         run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
         run_step(NIC, context, _step([_peer()], [torch.arange(2)], []))
-        dma_contexts.flush(True, done.append)
+        dma_contexts.flush(DMAFlushResult.OK, done.append)
     ((_, steps, on_done),) = nic_engine.submitted
     assert len(steps) == 2 and done == []
-    on_done(False)
-    assert done == [False]
+    on_done(DMAFlushResult.FAILED)
+    assert done == [DMAFlushResult.FAILED]
 
 
 def test_a_context_reporting_twice_does_not_stand_in_for_another(cache_context):
@@ -454,54 +496,6 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         transfer_key="test",
     )
     assert calls == [("gpu_dma", (0, 2))]
-
-
-class _RecordingContext(_OnStreamContext):
-    """Logs its flush and abort under a name; its flush may raise."""
-
-    def __init__(self, name: str, log: list, error: Exception | None = None) -> None:
-        super().__init__(MagicMock(), MagicMock())
-        self._name, self._log, self._error = name, log, error
-
-    def flush(self, on_done) -> None:
-        self._log.append(("flush", self._name))
-        if self._error is not None:
-            raise self._error
-        on_done(True)
-
-    def abort(self) -> None:
-        self._log.append(("abort", self._name))
-
-
-def test_a_failed_retrieve_aborts_its_contexts_in_place_of_the_flush():
-    """A context outlives the retrieve, so steps it kept must not reach the
-    next one."""
-    log: list = []
-    done: list[bool] = []
-    contexts = RetrieveDMAContexts()
-    contexts.get(GPU, lambda: _RecordingContext("gpu", log))
-    contexts.get(NIC, lambda: _RecordingContext("nic", log))
-    contexts.flush(False, done.append)
-    assert log == [("abort", "gpu"), ("abort", "nic")]
-    assert done == [False]
-
-
-def test_a_flush_that_raises_aborts_every_context():
-    """Also the ones flushed already: their reads may still be in flight."""
-    log: list = []
-    done: list[bool] = []
-    contexts = RetrieveDMAContexts()
-    contexts.get(NIC, lambda: _RecordingContext("nic", log))
-    contexts.get(GPU, lambda: _RecordingContext("gpu", log, RuntimeError("boom")))
-    with pytest.raises(RuntimeError, match="boom"):
-        contexts.flush(True, done.append)
-    assert log == [
-        ("flush", "nic"),
-        ("flush", "gpu"),
-        ("abort", "nic"),
-        ("abort", "gpu"),
-    ]
-    assert done == []
 
 
 @pytest.mark.parametrize(

@@ -28,6 +28,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    DMAFlushResult,
     current_dma_contexts,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -162,7 +163,7 @@ class _KeptStep:
 class _Retrieve:
     """One flush."""
 
-    on_done: Callable[[bool], None]
+    on_done: Callable[[DMAFlushResult], None]
     waiting: "deque[list[_KeptStep]]"
     unqueued: int
     failed: bool = False
@@ -310,21 +311,22 @@ class NicDmaContext(DMAContext):
             _KeptStep(replace(step, block_ids=self._ids_copy[1]), covered)
         )
 
-    def flush(self, on_done: Callable[[bool], None]) -> None:
+    def flush(self, on_done: Callable[[DMAFlushResult], None]) -> None:
         """Read the kept steps in waves and queue their kernels; return at once.
 
         Args:
             on_done: Called once, on the watcher thread (on the caller's if
-                the first wave cannot start): True after the last wave's
-                kernels are queued; False once a read fails, a lease ends
+                the first wave cannot start): OK after the last wave's
+                kernels are queued; FAILED once a read fails, a lease ends
                 mid-read, no half can free up, or the context closes.
-                Earlier waves' kernels may already be queued. It runs under
-                the context's lock, so it must not wait for the affinity
-                worker.
+                Earlier waves' kernels may already be queued, later ones
+                never are; a read still running lands in the staging only.
+                It runs under the context's lock, so it must not wait for
+                the affinity worker.
         """
         kept, self._kept, self._ids_copy = self._kept, [], None
         if not kept:
-            on_done(True)
+            on_done(DMAFlushResult.OK)
             return
         waves: deque[list[_KeptStep]] = deque()
         used = self._half_slots
@@ -335,16 +337,33 @@ class NicDmaContext(DMAContext):
             waves[-1].append(step)
             used += step.slots
         with self._lock:
-            self._retrieve = _Retrieve(on_done, waves, len(waves))
-            self._start_waves()
+            retrieve = _Retrieve(on_done, waves, len(waves))
+            self._retrieve = retrieve
+            try:
+                self._start_waves()
+            except Exception:
+                # Waves already being read must queue no kernels.
+                logger.exception("Cannot read the objects a peer owns")
+                self._fail(retrieve)
 
-    def abort(self) -> None:
-        """Drop the kept steps and fail a flush in progress: waves that
-        land later queue no kernels."""
-        self._kept, self._ids_copy = [], None
-        with self._lock:
-            if self._retrieve is not None:
-                self._fail(self._retrieve)
+    def settle(self) -> None:
+        """Read the steps kept so far and wait until their kernels are
+        queued on the cache context's stream.
+
+        Raises:
+            RuntimeError: If they could not all be read.
+        """
+        settled = threading.Event()
+        results: list[DMAFlushResult] = []
+
+        def on_done(result: DMAFlushResult) -> None:
+            results.append(result)
+            settled.set()
+
+        self.flush(on_done)
+        settled.wait()
+        if results != [DMAFlushResult.OK]:
+            raise RuntimeError("Cannot read the objects a peer owns")
 
     def close(self) -> None:
         """Wait for reads and queued kernels, then deregister the staging.
@@ -463,7 +482,7 @@ class NicDmaContext(DMAContext):
         if queue:
             retrieve.unqueued -= 1
             if retrieve.unqueued == 0:
-                self._report(retrieve, True)
+                self._report(retrieve, DMAFlushResult.OK)
         else:
             if not landed:
                 logger.warning("A peer read failed; the blocks are recomputed")
@@ -522,15 +541,15 @@ class NicDmaContext(DMAContext):
     def _fail(self, retrieve: _Retrieve) -> None:
         retrieve.failed = True
         retrieve.waiting.clear()
-        self._report(retrieve, False)
+        self._report(retrieve, DMAFlushResult.FAILED)
 
-    def _report(self, retrieve: _Retrieve, succeeded: bool) -> None:
+    def _report(self, retrieve: _Retrieve, result: DMAFlushResult) -> None:
         if retrieve.reported:
             return
         retrieve.reported = True
         if self._retrieve is retrieve:
             self._retrieve = None
-        retrieve.on_done(succeeded)
+        retrieve.on_done(result)
 
     def _watch(
         self, wave: _Wave, check: Callable[[], bool], then: Callable[[], None]

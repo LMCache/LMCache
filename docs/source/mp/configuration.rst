@@ -1588,5 +1588,7 @@ environment/configuration snapshot at startup and interval counters
 (tokens retrieved/stored, bytes stored, uptime) every
 ``LMCACHE_USAGE_TRACK_INTERVAL`` seconds. No prompts, keys, KV-cache
 data, model names, or ``--instance-id`` are ever sent, and reporting can
-never affect serving. Opt out with ``LMCACHE_TRACK_USAGE=false`` or
+never affect serving. The usage server records the network (ASN, AS
+name and country) the report comes from, but not the IP address itself.
+Opt out with ``LMCACHE_TRACK_USAGE=false`` or
 ``DO_NOT_TRACK=1``; see :ref:`usage-stats-collection` for details.
