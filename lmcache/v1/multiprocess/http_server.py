@@ -22,7 +22,7 @@ from lmcache.v1.distributed.config import (
     l1_exposes_single_memory_region,
     parse_args_to_config,
 )
-from lmcache.v1.distributed.transfer_channel.factory import (
+from lmcache.v1.distributed.transfer_channel.validation import (
     validate_transfer_channel_l1_config,
 )
 from lmcache.v1.mp_coordinator.cache_events import (
