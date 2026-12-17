@@ -23,6 +23,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
@@ -2738,3 +2739,100 @@ class TestPrefetchLockedBudget:
             ctrl.stop()
             adapter.close()
             l1_manager.close()
+
+
+class TestAbortWithLoadsInFlight:
+    def test_request_abort_precedes_l2_unlock(self, l1_manager):
+        """A request aborted with a load in flight aborts that load task at
+        its adapter before deleting its staging buffers and returning the L2
+        locks, so the adapter can keep what its transfer may still touch
+        safe."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        submitted: list[L2TaskId] = []
+        events: list[tuple[str, L2TaskId | None]] = []
+        real_submit = adapter.submit_load_task
+        real_unlock = adapter.submit_unlock
+        real_delete = l1_manager.finish_write_and_delete
+
+        def record_submit(*args, **kwargs) -> L2TaskId:
+            task_id = real_submit(*args, **kwargs)
+            submitted.append(task_id)
+            return task_id
+
+        def record_unlock(unlock_keys: list[ObjectKey]) -> None:
+            events.append(("unlock", None))
+            real_unlock(unlock_keys)
+
+        def record_delete(*args, **kwargs):
+            events.append(("delete", None))
+            return real_delete(*args, **kwargs)
+
+        def fail_query(task_id: L2TaskId) -> Bitmap | None:
+            raise RuntimeError("boom")
+
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            with (
+                patch.object(adapter, "submit_load_task", side_effect=record_submit),
+                patch.object(adapter, "query_load_result", side_effect=fail_query),
+                patch.object(
+                    adapter,
+                    "abort_load_task",
+                    side_effect=lambda task_id: events.append(("abort", task_id)),
+                ),
+                patch.object(adapter, "submit_unlock", side_effect=record_unlock),
+                patch.object(
+                    l1_manager, "finish_write_and_delete", side_effect=record_delete
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert events[0] == ("abort", submitted[0])
+            assert ("delete", None) in events[1:]
+            assert ("unlock", None) in events[1:]
+            assert_l2_unlocked(adapter)
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_absent(l1_manager, keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_stop_aborts_a_load_in_flight(self, l1_manager):
+        """Stopping the controller with a load in flight aborts that load at
+        its adapter before releasing the request."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        submitted: list[L2TaskId] = []
+        load_submitted = Event()
+        real_submit = adapter.submit_load_task
+
+        def record_submit(*args, **kwargs) -> L2TaskId:
+            task_id = real_submit(*args, **kwargs)
+            submitted.append(task_id)
+            load_submitted.set()
+            return task_id
+
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            # The load never reports a result, so it stays in flight.
+            with (
+                patch.object(adapter, "submit_load_task", side_effect=record_submit),
+                patch.object(adapter, "query_load_result", return_value=None),
+                patch.object(adapter, "abort_load_task") as abort,
+            ):
+                ctrl.submit_prefetch_request(single_row_spec(keys))
+                assert load_submitted.wait(timeout=5.0)
+                # stop() joins the loop thread, which records the task first.
+                ctrl.stop()
+        finally:
+            adapter.close()
+        abort.assert_called_once_with(submitted[0])
+        assert l1_manager.get_staging_memory_usage() == 0

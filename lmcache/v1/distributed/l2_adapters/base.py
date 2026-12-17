@@ -364,6 +364,25 @@ class L2AdapterInterface(ABC):
         """
         pass
 
+    def abort_load_task(self, task_id: L2TaskId) -> None:
+        """Give up on a load task whose result will not be queried.
+
+        Called when a request is dropped with the load in flight, before the
+        caller unlocks the task's keys and deletes its destination buffers,
+        and the caller will not query the task afterwards. It does not cancel
+        a transfer that is still running and does not wait for it: an adapter
+        whose transfer may still write the destination buffers overrides it
+        to keep them out of reuse (for example by pinning them). The default
+        does nothing, so an adapter that does not override it relies on its
+        transfer no longer touching those buffers once the request is
+        dropped, as before this hook existed. An unknown or already consumed
+        task id is a no-op. Must not raise.
+
+        Args:
+            task_id (L2TaskId): the id ``submit_load_task`` returned.
+        """
+        return None
+
     #####################
     # Memory Tags Interface
     #####################

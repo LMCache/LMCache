@@ -1937,10 +1937,16 @@ class PrefetchController(StorageControllerInterface):
     def _release_all_locks(self, request: InFlightPrefetchRequest) -> None:
         """Return every lock and buffer the request's key states record.
 
-        L2 read locks are returned, reserved L1 staging buffers are deleted,
-        and L1 read locks are released. Outstanding adapter tasks are left
-        to complete on their own.
+        Loads in flight are aborted first, so an adapter can keep the
+        buffers its transfer may still write out of reuse. Then L2
+        read locks are returned, reserved L1 staging buffers are deleted, and
+        L1 read locks are released. Outstanding lookup tasks are left to
+        complete on their own.
         """
+        for l2_idx, task_id in request.inflight_load_tasks.items():
+            if l2_idx in self._l2_adapters:
+                self._l2_adapters[l2_idx].abort_load_task(task_id)
+        request.inflight_load_tasks.clear()
         states = request.key_states
         tag = _get_prefetch_write_tag(request.request_id)
         for l2_idx, cells in states.l2_locked_keys.items():

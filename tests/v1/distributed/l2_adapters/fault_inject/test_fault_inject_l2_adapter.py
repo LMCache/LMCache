@@ -8,6 +8,7 @@ the lookup bitmap is left intact, using only public interface methods.
 """
 
 # Standard
+from unittest.mock import patch
 import select
 import time
 
@@ -248,6 +249,21 @@ def test_rate_drop_within_tolerance():
         dropped = sum(1 for i in range(len(keys)) if not load.test(i))
         # Deterministic hash bucketing -> roughly rate * N, allow a wide band.
         assert 25 <= dropped <= 75
+    finally:
+        adapter.close()
+
+
+def test_abort_load_task_delegates_to_inner():
+    """Aborting a load aborts the inner adapter's task with the same id."""
+    keys = [_object_key(i) for i in range(2)]
+    adapter, inner = _make_adapter()
+    try:
+        _store_all(adapter, keys)
+        _lookup_bitmap(adapter, keys)
+        tid = adapter.submit_load_task(keys, [_memory_obj() for _ in keys])
+        with patch.object(inner, "abort_load_task") as inner_abort:
+            adapter.abort_load_task(tid)
+        inner_abort.assert_called_once_with(tid)
     finally:
         adapter.close()
 

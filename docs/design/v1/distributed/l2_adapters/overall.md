@@ -106,6 +106,7 @@ submit_unlock(keys) -> None
 ```
 submit_load_task(keys, objects) -> L2TaskId
 query_load_result(task_id) -> Bitmap | None
+abort_load_task(task_id) -> None
 ```
 
 - **Caller provides buffers:** The `objects` list contains pre-allocated L1 write
@@ -113,6 +114,12 @@ query_load_result(task_id) -> Bitmap | None
 - **Fine-grained results:** Returns a `Bitmap` where bit `i` is set if `keys[i]`
   was successfully loaded.
 - **One-shot query:** Same semantics as lookup — returns the Bitmap exactly once.
+- **Abort:** `abort_load_task` is called when a request is dropped with the
+  load in flight, before the caller unlocks the keys and deletes the
+  buffers; the task is not queried afterwards. It does not cancel the
+  transfer. The default does nothing; an adapter whose transfer may still
+  write the buffers overrides it to keep them out of reuse. It must not
+  raise.
 
 ### Thread Safety
 

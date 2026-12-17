@@ -92,6 +92,10 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 4. **unlock** — `P2P_UNLOCK_OBJECTS([keys])` releases the peer's read locks and
    drops the stashed addresses. Fire-and-forget: the result future is not awaited.
    An address stays until every lookup that hit its key has been unlocked.
+   When a read times out, is reported undrained, or is aborted while it may
+   still run, its destination buffers are pinned (quarantined); the peer is
+   still unlocked, since the one-sided read never writes peer memory and a
+   reused source can only feed those quarantined buffers.
 
 `group_layout_descs` (one `MemoryLayoutDesc` per object group) is the advisory
 hint added to the L2 lookup interface; the P2P adapter forwards the real
