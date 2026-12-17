@@ -22,18 +22,23 @@ an existing context's connected clients short of closing it.
 # Standard
 from unittest.mock import MagicMock
 import itertools
+import threading
 import time
 
 # Third Party
+import msgspec
 import pytest
 import torch
+import zmq
 
 nixl = pytest.importorskip("nixl")
 
 # First Party
 from lmcache import torch_dev, torch_device_type  # noqa: E402
+from lmcache.v1.common.transfer_channel.api import TransferChannelAddress  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
+    MemRegReq,
     NixlTransferChannelContext,
 )
 
@@ -49,6 +54,12 @@ def _next_url() -> str:
     return f"127.0.0.1:{next(_port_counter)}"
 
 
+def _peer_pattern() -> torch.Tensor:
+    """The peer's initial bytes; a period of 251 makes every aligned block
+    distinct, so a read from the wrong offset cannot match."""
+    return (torch.arange(_BUF_SIZE) % 251).to(torch.uint8)
+
+
 def _make_context_pair():
     """Create two contexts backed by two distinct CPU buffers.
 
@@ -56,7 +67,7 @@ def _make_context_pair():
     ``buf_a`` starts zeroed. Returns ``(ctx_a, buf_a, ctx_b, buf_b)``.
     """
     buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
-    buf_b = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+    buf_b = _peer_pattern()
     desc_a = L1MemoryDesc(ptr=buf_a.data_ptr(), size=buf_a.numel(), align_bytes=_ALIGN)
     desc_b = L1MemoryDesc(ptr=buf_b.data_ptr(), size=buf_b.numel(), align_bytes=_ALIGN)
 
@@ -168,6 +179,82 @@ def test_read_into_offset_region(shared_contexts):
     assert torch.equal(buf_a[1024:1280], buf_b[0:256])
 
 
+def test_read_many_objects_lands_each_at_its_offset(shared_contexts):
+    ctx_a, buf_a, ctx_b, buf_b = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+
+    # Scatter four unaligned objects of different sizes from remote [0, 1000)
+    # into local [2048, 3048) in reverse order.
+    sizes = [100, 300, 256, 344]
+    starts = [sum(sizes[:i]) for i in range(4)]
+    dsts = [2048 + sum(sizes[i + 1 :]) for i in range(4)]
+    remote = ctx_b.get_transfer_channel_address(list(zip(starts, sizes, strict=True)))
+    local = ctx_a.get_transfer_channel_address(list(zip(dsts, sizes, strict=True)))
+    buf_a[2048:3048].zero_()
+    task_id = client.submit_read(local, remote)
+
+    result = _wait_finished(client, task_id)
+    assert result.succeeded_mask == [True] * 4
+    for src, dst, size in zip(starts, dsts, sizes, strict=True):
+        assert torch.equal(buf_a[dst : dst + size], buf_b[src : src + size])
+
+
+def test_peers_with_different_alignments_can_read():
+    """The reader and the peer may register L1 with different alignments."""
+    buf_a = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+    buf_b = _peer_pattern()
+    url_a, url_b = _next_url(), _next_url()
+    ctx_a = NixlTransferChannelContext(
+        L1MemoryDesc(ptr=buf_a.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
+        listen_url=url_a,
+        advertise_url=url_a,
+    )
+    ctx_b = NixlTransferChannelContext(
+        L1MemoryDesc(ptr=buf_b.data_ptr(), size=_BUF_SIZE, align_bytes=2 * _ALIGN),
+        listen_url=url_b,
+        advertise_url=url_b,
+    )
+    try:
+        client = ctx_a.get_transfer_channel_client(url_b)
+        local = ctx_a.get_transfer_channel_address([(0, _ALIGN)])
+        remote = ctx_b.get_transfer_channel_address([(_ALIGN, _ALIGN)])
+        result = _wait_finished(client, client.submit_read(local, remote))
+        assert result.succeeded_mask == [True]
+        assert torch.equal(buf_a[:_ALIGN], buf_b[_ALIGN : 2 * _ALIGN])
+    finally:
+        ctx_a.close()
+        ctx_b.close()
+
+
+@pytest.mark.parametrize("offset", [_BUF_SIZE, _BUF_SIZE - _ALIGN // 2])
+def test_read_outside_the_peer_region_is_rejected(shared_contexts, offset):
+    """A remote address not inside the peer's registered L1 fails at submit."""
+    ctx_a, buf_a, ctx_b, _ = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    before = buf_a.clone()
+    local = ctx_a.get_transfer_channel_address([(0, _ALIGN)])
+    remote = [TransferChannelAddress(offset=offset, size=_ALIGN)]
+    with pytest.raises(Exception, match="NIXL_ERR"):
+        client.submit_read(local, remote)
+    assert torch.equal(buf_a, before)
+
+
+def test_read_moves_exactly_the_object_size(shared_contexts):
+    """An object whose size is not a multiple of the alignment leaves the
+    local bytes after it untouched."""
+    ctx_a, buf_a, ctx_b, buf_b = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    buf_a[3072:3584].fill_(0xEE)
+
+    local = ctx_a.get_transfer_channel_address([(3072, 100)])
+    remote = ctx_b.get_transfer_channel_address([(0, 100)])
+    result = _wait_finished(client, client.submit_read(local, remote))
+
+    assert result.succeeded_mask == [True]
+    assert torch.equal(buf_a[3072:3172], buf_b[0:100])
+    assert bool((buf_a[3172:3584] == 0xEE).all())
+
+
 def test_submit_read_mismatched_lengths_raises_value_error(shared_contexts):
     ctx_a, _, ctx_b, _ = shared_contexts
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
@@ -202,7 +289,7 @@ def test_write_copies_local_data_into_remote_buffer(fresh_contexts):
     assert result.succeeded_mask == [True] * len(remote)
     assert torch.all(buf_b[:512] == 0xAB)
     # Bytes outside the written region keep the peer's pattern.
-    assert torch.equal(buf_b[512:768], torch.arange(0, 256, dtype=torch.uint8))
+    assert torch.equal(buf_b[512:768], _peer_pattern()[512:768])
 
 
 def test_write_into_offset_region(fresh_contexts):
@@ -218,7 +305,7 @@ def test_write_into_offset_region(fresh_contexts):
     result = _wait_finished(client, task_id)
     assert result.is_finished() is True
     assert torch.all(buf_b[1024:1280] == 0x5C)
-    assert torch.equal(buf_b[1280:1536], torch.arange(0, 256, dtype=torch.uint8))
+    assert torch.equal(buf_b[1280:1536], _peer_pattern()[1280:1536])
 
 
 def test_write_then_read_back_round_trips(fresh_contexts):
@@ -344,6 +431,77 @@ def test_connecting_registers_clients_on_both_sides(fresh_contexts):
     assert ctx_b.get_num_connected_clients() == 1
 
 
+def test_submits_succeed_while_new_peers_handshake(fresh_contexts):
+    """Submits on several threads keep succeeding while peers dial the reader.
+
+    Each submit looks up the remote agent while the reader's handshake server
+    adds the joining peers' agents.
+    """
+    ctx_a, _, ctx_b, _ = fresh_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    half = _BUF_SIZE // 2
+    local = ctx_a.get_transfer_channel_address(
+        [(i, _ALIGN) for i in range(0, half, _ALIGN)]
+    )
+    remote = ctx_b.get_transfer_channel_address(
+        [(half + i, _ALIGN) for i in range(0, half, _ALIGN)]
+    )
+    stop = threading.Event()
+    # Peers dial only once every thread has finished a transfer, so all three
+    # are submitting while the handshakes run.
+    submitting = threading.Barrier(4, timeout=30)
+    errors: list[str] = []
+    completed = [0, 0, 0]
+
+    def submit_loop(slot: int, write: bool) -> None:
+        submit = client.submit_write if write else client.submit_read
+        first = True
+        while True:
+            try:
+                result = _wait_finished(client, submit(local, remote))
+                if result.succeeded_mask != [True] * len(local):
+                    errors.append(f"mask {result.succeeded_mask}")
+                completed[slot] += 1
+            except Exception as err:  # noqa: BLE001 - collected for the assert
+                errors.append(repr(err))
+            if first:
+                first = False
+                submitting.wait()
+            if stop.is_set():
+                return
+
+    threads = [
+        threading.Thread(target=submit_loop, args=(slot, write))
+        for slot, write in enumerate([False, False, True])
+    ]
+    for thread in threads:
+        thread.start()
+    peers = []
+    try:
+        submitting.wait()
+        for _ in range(8):
+            buf = torch.zeros(_BUF_SIZE, dtype=torch.uint8)
+            url = _next_url()
+            peer = NixlTransferChannelContext(
+                L1MemoryDesc(ptr=buf.data_ptr(), size=_BUF_SIZE, align_bytes=_ALIGN),
+                listen_url=url,
+                advertise_url=url,
+            )
+            peers.append((peer, buf))
+            peer.get_transfer_channel_client(ctx_a.advertise_url)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=10)
+        for peer, _ in peers:
+            peer.close()
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert all(count > 0 for count in completed)
+    assert ctx_a.get_num_connected_clients() == 1 + len(peers)
+
+
 def test_server_is_available_from_context(shared_contexts):
     ctx_a, _, _, _ = shared_contexts
     assert ctx_a.get_transfer_channel_server() is not None
@@ -427,3 +585,113 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+# =========================================================
+# Handshake protocol
+# =========================================================
+
+
+def _raw_request(url: str, msg: bytes) -> bytes:
+    """Send one raw handshake request and return the raw reply."""
+    sock = zmq.Context.instance().socket(zmq.REQ)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.RCVTIMEO, 5000)
+    sock.connect(f"tcp://{url}")
+    try:
+        sock.send(msg)
+        return sock.recv()
+    finally:
+        sock.close(linger=0)
+
+
+def _unversioned_init_req(ctx: NixlTransferChannelContext) -> bytes:
+    """An InitReq with valid agent metadata from a peer that predates the
+    protocol version, so only the version check can reject it."""
+    return msgspec.msgpack.encode(
+        {
+            "type": "InitReq",
+            "agent_name": ctx.agent_name,
+            "agent_meta": ctx.agent.get_agent_metadata(),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("make_request", "error_part"),
+    [
+        (_unversioned_init_req, "speaks version 0"),
+        (lambda ctx: b"not a handshake message", ""),
+    ],
+    ids=["unversioned-peer", "garbage"],
+)
+def test_rejected_request_is_answered_and_later_handshakes_work(
+    fresh_contexts, make_request, error_part
+):
+    """A request the server cannot handle gets an error reply, and the server
+    keeps answering later handshakes."""
+    ctx_a, _, ctx_b, _ = fresh_contexts
+
+    reply = msgspec.msgpack.decode(
+        _raw_request(ctx_b.advertise_url, make_request(ctx_a))
+    )
+    assert reply["type"] == "ErrorResp"
+    assert error_part in reply["message"]
+
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    local = ctx_a.get_transfer_channel_address([(0, _ALIGN)])
+    remote = ctx_b.get_transfer_channel_address([(0, _ALIGN)])
+    assert _wait_finished(client, client.submit_read(local, remote)).succeeded_mask == [
+        True
+    ]
+
+
+def test_dialing_a_peer_of_another_protocol_version_fails_fast(fresh_contexts):
+    """A server answering with an unversioned InitResp is rejected after the
+    first stage; without the check the dialer would load the agent and wait
+    out the 60 s timeout for a second reply that never comes."""
+    ctx_a, _, ctx_b, _ = fresh_contexts
+    url = _next_url()
+    server = zmq.Context.instance().socket(zmq.REP)
+    server.setsockopt(zmq.LINGER, 0)
+    server.setsockopt(zmq.RCVTIMEO, 5000)
+    server.bind(f"tcp://{url}")
+    try:
+        reply = msgspec.msgpack.encode(
+            {
+                "type": "InitResp",
+                "agent_name": ctx_b.agent_name,
+                "agent_meta": ctx_b.agent.get_agent_metadata(),
+            }
+        )
+
+        def answer_once() -> None:
+            server.recv()
+            server.send(reply)
+
+        responder = threading.Thread(target=answer_once, daemon=True)
+        responder.start()
+        with pytest.raises(RuntimeError, match="protocol mismatch"):
+            ctx_a.get_transfer_channel_client(url)
+        responder.join(timeout=10.0)
+        assert not responder.is_alive()
+    finally:
+        server.close(linger=0)
+
+
+def test_second_stage_from_an_unknown_agent_is_rejected(fresh_contexts):
+    """A MemRegReq whose sender never completed stage one (e.g. the server
+    restarted in between) is refused instead of caching an unusable client."""
+    _, _, ctx_b, _ = fresh_contexts
+    request = msgspec.msgpack.encode(
+        MemRegReq(
+            sender_agent_name="never-introduced",
+            sender_advertise_url=_next_url(),
+            l1_base_ptr=0,
+        )
+    )
+
+    reply = msgspec.msgpack.decode(_raw_request(ctx_b.advertise_url, request))
+
+    assert reply["type"] == "ErrorResp"
+    assert ctx_b.get_num_connected_clients() == 0
