@@ -217,13 +217,14 @@ class MockL2Adapter(L2AdapterInterface):
             Coroutine to unlock keys in the event loop thread.
             This is a helper function to avoid blocking the main thread.
             """
-            for key in keys:
-                if key not in self._locked_keys:
-                    continue
-                if self._locked_keys[key] <= 1:
-                    del self._locked_keys[key]
-                else:
-                    self._locked_keys[key] -= 1
+            with self._lock:
+                for key in keys:
+                    if key not in self._locked_keys:
+                        continue
+                    if self._locked_keys[key] <= 1:
+                        del self._locked_keys[key]
+                    else:
+                        self._locked_keys[key] -= 1
 
         # Schedule the unlock operation in the event loop thread
         self._loop.call_soon_threadsafe(_unlock_keys, keys)
@@ -354,11 +355,13 @@ class MockL2Adapter(L2AdapterInterface):
     #####################
 
     def delete(self, keys: list[ObjectKey]) -> None:
-        """Delete a batch of objects from the mock adapter."""
+        """Delete unpinned objects from the mock adapter."""
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
         with self._lock:
             for key in keys:
+                if self._locked_keys.get(key, 0) > 0:
+                    continue
                 if key not in self._memory_objects:
                     continue
                 obj = self._memory_objects.pop(key)
@@ -458,12 +461,12 @@ class MockL2Adapter(L2AdapterInterface):
         self, keys: list[ObjectKey], task_id: L2TaskId
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
-            if key not in self._memory_objects:
-                continue
-            bitmap.set(i)
-            self._locked_keys[key] += 1
         with self._lock:
+            for i, key in enumerate(keys):
+                if key not in self._memory_objects:
+                    continue
+                bitmap.set(i)
+                self._locked_keys[key] += 1
             self._completed_lookup_tasks[task_id] = bitmap
         self._signal_lookup_event()
 
