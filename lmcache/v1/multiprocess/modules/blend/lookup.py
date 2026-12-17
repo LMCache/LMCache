@@ -1244,6 +1244,12 @@ class LookupMixin:
                         job.prefix_lock_gids,
                         dict(job.prefix_l1_owners),
                     )
+                    # Re-check after recording in case SessionManager.remove()
+                    # raced between the pre-check and record_prefetch_result.
+                    if self._ctx.session_manager.get(rid) is not job.session:
+                        job.session.record_prefetch_result(0, (), {})
+                        self._release_job_resources(rid, job)
+                        return None
                 else:
                     session = self._ctx.session_manager.get_or_create(rid)
                     session.record_prefetch_result(

@@ -1239,3 +1239,43 @@ def test_superseded_job_does_not_wipe_replacement_coordinator_match() -> None:
         assert storage.errors == []
     finally:
         blend.close()
+
+
+def test_prefix_handoff_releases_locks_if_session_removed_during_record() -> None:
+    """If SessionManager.remove() races with record_prefetch_result(), the
+    post-write recheck must clear the dead session's owners and release
+    prefix L1 read locks instead of leaking them until TTL."""
+    storage = _CountingStorageManager()
+    blend, ctx = _make_blend(storage, world_size=2)
+    try:
+        tokens = list(range(2 * CHUNK_SIZE))
+        key = _make_key("req-prefix-race", tokens, world_size=2)
+
+        assert blend.cb_unified_lookup(key, tp_size=2) is None
+        job = blend._cb_jobs["req-prefix-race"]
+        assert job.prefix_handle is not None
+        locked = storage.complete_task(job.prefix_handle)
+        assert len(locked) > 0
+        assert storage.outstanding() > 0
+
+        session = ctx.session_manager.get("req-prefix-race")
+        assert session is not None
+        orig_record = session.record_prefetch_result
+        removed_once = False
+
+        def _record_then_remove(*args, **kwargs) -> None:
+            nonlocal removed_once
+            orig_record(*args, **kwargs)
+            if not removed_once:
+                removed_once = True
+                ctx.session_manager.remove("req-prefix-race")
+
+        session.record_prefetch_result = _record_then_remove  # type: ignore[method-assign]
+
+        assert blend.cb_unified_lookup(key, tp_size=2) is None
+        assert removed_once is True
+        assert session.get_prefetch_owners() == {}
+        assert storage.outstanding() == 0
+        assert storage.errors == []
+    finally:
+        blend.close()
