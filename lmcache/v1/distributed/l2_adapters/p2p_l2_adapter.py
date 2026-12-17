@@ -1306,14 +1306,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
     def report_status(self) -> dict:
-        """Return the peer endpoint and load/store state.
-
-        ``loaded_objects`` and ``loaded_bytes`` count the objects whose load
-        result this adapter reported as successful, and their payload size
-        (``shm_byte_length``; the transfer may move more, rounded up to its
-        alignment). They start at zero when the adapter is created. Loads
-        that time out, fail, or whose result is never polled are not counted.
-        """
+        """Return the peer endpoint and load/store state."""
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
         with self._loaded_lock:
