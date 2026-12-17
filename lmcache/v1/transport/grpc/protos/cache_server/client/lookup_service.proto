@@ -21,7 +21,10 @@ message QueryPrefetchStatusRequest {
 }
 
 message QueryPrefetchStatusResponse {
-  optional int64 chunk_count = 1;
+  // Absent while pending, zero on miss.
+  optional int64 restorable_hit_tokens = 1;
+  // Advisory FULL coverage.
+  optional int64 full_hit_tokens = 2;
 }
 
 message WaitPrefetchStatusRequest {

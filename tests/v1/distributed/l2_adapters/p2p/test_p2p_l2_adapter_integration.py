@@ -378,6 +378,9 @@ def test_p2p_adapter_end_to_end() -> None:
             assert torch.all(page == expected_values[key]), (
                 f"page {i} did not receive the peer's bytes"
             )
+        status = adapter.report_status()
+        assert status["loaded_objects"] == _NUM_KEYS
+        assert status["loaded_bytes"] == sum(o.shm_byte_length for o in local_objs)
 
         # Unlock: releases the peer locks and clears the stashed addresses.
         adapter.submit_unlock(keys)

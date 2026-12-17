@@ -241,7 +241,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--worker-registration-grace-seconds``
      - ``3600.0``
      - Silence budget (seconds) for a worker that registered but has never
-       sent a PING (still warming up, or died before its first request).
+       sent a PING. vLLM workers ping right after they register; this covers
+       a death before that first PING and clients that start pinging later.
        Must be >= ``--worker-reap-timeout-seconds``. Generous by default so
        slow model warmup is never mistaken for a dead worker.
    * - ``--kv-load-policy``
