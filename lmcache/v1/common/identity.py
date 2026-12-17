@@ -45,7 +45,7 @@ def identity_tags_match(
     } == query_tags
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ObjectKeyIdentity:
     """Matching fields shared by local objects and internal wire messages."""
 

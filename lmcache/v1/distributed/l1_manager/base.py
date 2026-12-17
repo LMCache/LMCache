@@ -76,7 +76,7 @@ def validate_read_locks(read_locks: int) -> int:
 
 
 # Internal classes and helper functions
-@dataclass
+@dataclass(slots=True)
 class L1ObjectState:
     """
     The internal state of an object in L1 cache

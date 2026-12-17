@@ -26,7 +26,10 @@ import threading
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.multiprocess.deferred import Deferred
-from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.futures import (
+    MessagingFuture,
+    clear_exception_traceback,
+)
 
 logger = init_logger(__name__)
 
@@ -41,10 +44,11 @@ def _complete_from(target: "Future[T]", source: MessagingFuture[T]) -> None:
     try:
         target.set_result(source.result())
     except BaseException as exc:
+        clear_exception_traceback(exc)
         target.set_exception(exc)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Task:
     """A submitted call and its submitter's future."""
 
@@ -55,7 +59,7 @@ class _Task:
     key: int
 
 
-@dataclass
+@dataclass(slots=True)
 class _HeldKey:
     """A key whose Deferred is pending, and its later tasks in order."""
 
@@ -63,7 +67,7 @@ class _HeldKey:
     waiting: "deque[_Task]" = field(default_factory=deque)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Resume:
     """Queued when a held key's Deferred completes."""
 
@@ -130,6 +134,7 @@ class AffinityThreadPool:
             try:
                 result = task.fn(*task.args, **task.kwargs)
             except BaseException as exc:
+                clear_exception_traceback(exc)
                 task.future.set_exception(exc)
                 return
             if not isinstance(result, Deferred):
@@ -161,10 +166,12 @@ class AffinityThreadPool:
                     run(resumed.waiting.popleft())
                 if resumed.waiting:
                     held[item.key].waiting.extend(resumed.waiting)
+                del resumed
             elif item.key in held:
                 held[item.key].waiting.append(item)
             else:
                 run(item)
+            del item
         error = RuntimeError("AffinityThreadPool was shut down")
         for key in held.values():
             key.future.set_exception(error)
