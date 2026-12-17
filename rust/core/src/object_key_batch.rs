@@ -18,6 +18,22 @@ pub(super) enum BatchBuildError {
     Allocation,
 }
 
+struct BatchIndex(isize);
+
+impl<'py> FromPyObject<'py> for BatchIndex {
+    fn extract_bound(item: &Bound<'py, PyAny>) -> PyResult<Self> {
+        // SAFETY: item is bound to Python. A null exception clips oversized
+        // integers to isize limits, both out of bounds even for negative indexing.
+        let index = unsafe { ffi::PyNumber_AsSsize_t(item.as_ptr(), std::ptr::null_mut()) };
+        if index == -1 {
+            if let Some(err) = PyErr::take(item.py()) {
+                return Err(err);
+            }
+        }
+        Ok(Self(index))
+    }
+}
+
 enum ObjectKeyBatchData {
     Grid {
         hashes: HashBytes,
@@ -323,14 +339,13 @@ impl ObjectKeyBatch {
 
     /// Gather nonnegative positions in this view, preserving order and duplicates.
     /// A position beyond the last key raises IndexError.
-    fn select(&self, positions: Vec<BigInt>) -> PyResult<Self> {
+    fn select(&self, positions: Vec<BatchIndex>) -> PyResult<Self> {
         let len = isize::try_from(positions.len())
             .map_err(|_| PyOverflowError::new_err("too many keys in batch"))?;
-        let limit = BigInt::from(self.len());
         let mut selection = Vec::with_capacity(positions.len());
         // Flatten nested selections so lookup never walks a chain of views.
-        for pos in positions {
-            if pos >= limit {
+        for BatchIndex(pos) in positions {
+            if pos >= self.len {
                 return Err(PyIndexError::new_err("object key batch index out of range"));
             }
             let pos = usize::try_from(pos)
@@ -363,18 +378,12 @@ impl ObjectKeyBatch {
             return Ok(Py::new(py, view)?.into_any());
         }
 
-        // SAFETY: item is valid while attached to Python. PyNumber_Index returns
-        // a new reference on success or null with a Python exception on failure.
-        let index =
-            unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyNumber_Index(item.as_ptr()))? };
-        let out_of_range = || PyIndexError::new_err("object key batch index out of range");
-        // PyNumber_Index returned an exact int. Only conversion overflow remains.
-        let index = index.extract::<isize>().map_err(|_| out_of_range())?;
+        let BatchIndex(index) = item.extract()?;
         let index = if index < 0 { index + self.len } else { index };
         let key = usize::try_from(index)
             .ok()
             .and_then(|index| self.get_key(index))
-            .ok_or_else(out_of_range)?;
+            .ok_or_else(|| PyIndexError::new_err("object key batch index out of range"))?;
         Ok(Py::new(py, ObjectKeyIdentity::from_data(key.into_owned()))?.into_any())
     }
 }

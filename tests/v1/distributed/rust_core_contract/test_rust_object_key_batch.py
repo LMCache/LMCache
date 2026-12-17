@@ -126,6 +126,8 @@ def test_batch_sequence() -> None:
 
     with pytest.raises(OverflowError, match="overflow in __index__"):
         batch[OverflowingIndex()]
+    with pytest.raises(OverflowError, match="overflow in __index__"):
+        batch.select([OverflowingIndex()])
 
 
 def test_sequence_c_api_normalizes_negative_index_once() -> None:
@@ -170,8 +172,9 @@ def test_packed_views_outlive_inputs() -> None:
     for i in (len(view), 2**100):
         with pytest.raises(IndexError):
             view.select([0, i])
-    with pytest.raises(OverflowError):
-        view.select([-1])
+    for i in (-1, -(2**100)):
+        with pytest.raises(OverflowError):
+            view.select([i])
 
 
 @pytest.mark.parametrize(
