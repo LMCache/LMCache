@@ -110,7 +110,7 @@ Wire / IPC:
 | `IPCCacheServerKey` | No new field. New method `has_unfull_chunk(chunk_size)`: `end % chunk_size != 0` for a key carrying tokens; always false for a key carrying `chunk_hashes`. |
 | QUERY_PREFETCH_STATUS / WAIT_PREFETCH_STATUS reply | **Always a token count** now, for every lookup (was a chunk count). It is a multiple of `C` unless the hit ends with a tail. Every MP client is updated (vLLM `LookupState`, SGLang, TensorRT-LLM, ATOM, SDK, `lmcache bench server`); server and clients must be upgraded together. |
 | STORE / RETRIEVE on the LMCache-driven path | An unaligned `end` now also stores or loads the tail `[kC, end)`; its block IDs follow the full chunks' in every group. vLLM, SGLang, TensorRT-LLM, the SDK and the bench send aligned ends unless they mean a tail; ATOM's ranges come from ATOM. |
-| FREE_LOOKUP_LOCKS | An unaligned `end` also frees the tail ending exactly there, if this request's lookup locked it. |
+| FREE_LOOKUP_LOCKS | An unaligned `end`, of the key or of an extra range, also frees the tail ending exactly there. |
 
 Server:
 
@@ -312,9 +312,20 @@ hits `336`.
   `num_kv_readers` read locks per key, like a chunk; a partial hit releases
   what it locked. Shorter candidates are never tried once a longer one locks,
   so a read-once tail below the hit is not deleted by the lookup.
-- The tail's L1 owners are recorded with the chunks' owners. FREE_LOOKUP_LOCKS
-  frees a tail only if all its keys are among them, so a key ending anywhere
-  else releases nothing extra.
+- FREE_LOOKUP_LOCKS frees the tail at every unaligned end it is sent, of
+  its key or of an extra range, without consulting the session's lock
+  record. Clients keep the rule that makes this safe: an unaligned end is a
+  lookup's hit boundary. The vLLM connector floors the end it frees at
+  vLLM's own hit (the retrieve releases that chunk), and sends unaligned
+  extra ranges only for an abandoned lookup's range and for the hit beyond
+  what a full-prompt hit reports; the SGLang and ATOM adapters, whose
+  lookups never lock a tail, floor every end.
+- The tail's L1 owners are recorded with the chunks' owners and route each
+  released key to the L1 that holds it. A key the record does not name (an
+  abandoned lookup's that the re-lookup did not lock again) is found by
+  probing the L1s for its read-locked copy, with a warning: it is
+  uncommon, and a client sending an `end` that is not a hit boundary
+  shows up the same way.
 - Stage 2 hashes each candidate from the lookup key's own tokens, chaining
   from its hit chunks, and FREE_LOOKUP_LOCKS hashes the tail from its own key
   the same way. Neither reads the request's session tokens: the session
@@ -548,9 +559,6 @@ multiple of `T`.)
   no boundary-state block for it, so only block-end boundaries are stored.
 - Sliding-window blocks below the window can be freed while a tail store is in
   flight, the same risk as for full-chunk sliding-window stores.
-- A failed tail retrieve, or a lookup dropped for an APC-shrink re-lookup
-  (`apc_covered_lookup.md`), leaves the tail's locks (and a temporary object)
-  to the read-lock TTL.
 - Only prompt tails are stored. A next round hits the previous round's prompt
   tail, not its generated tokens.
 - vLLM must accept an external hit that is not block-aligned (current vLLM
