@@ -1679,7 +1679,9 @@ Fleet memory
 The ``/instances/usage`` endpoints report how full each MP server's memory
 compartments are. A **compartment** is one thing that owns bytes: the L1 pool
 of a backing medium, or one L2 adapter. It is identified by
-``(tier, backend)`` -- the same pair cache events tag placements with.
+``(tier, backend, shared)`` -- the same fields cache events tag placements
+with -- so a local ``fs_native`` adapter and a shared ``fs_native`` pool on
+one server are reported separately.
 
 Two inputs are joined, and both ride the cache-event stream. **Usage** is
 derived from the events the servers already publish. **Capacity** arrives as
