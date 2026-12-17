@@ -330,6 +330,8 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
     assert state.on_scheduler_check() == ["s0"]
     assert state.get_result() == 0
     assert state.on_scheduler_check() == []
+    in_flight = client.queries[0] if acked else client.lookups[0]
+    assert [rpc for _, rpc, _ in state.close_and_get_in_flight()] == [in_flight]
 
     sent = len(client.queries)
     client.lookups[0].set_result(None)
@@ -337,7 +339,7 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
         client.queries[0].set_result(4 * TOKENS_PER_CHUNK)
     assert len(client.queries) == sent
     assert state.get_result() == 0
-    assert state.drain() is None
+    assert state.close_and_get_in_flight() == []
 
 
 def test_blocking_check_does_not_wait_before_the_ack() -> None:
@@ -417,36 +419,19 @@ def test_close_keeps_a_resolved_result() -> None:
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
 
 
-def test_drain_waits_for_rpcs_in_flight_without_sending_more() -> None:
+def test_close_returns_rpcs_in_flight_and_sends_no_more() -> None:
     state, (acked, unacked) = make_state(2)
     state.submit()
     acked.lookups[0].set_result(None)
 
-    done = threading.Event()
-
-    def drain() -> None:
-        state.drain()
-        done.set()
-
-    thread = threading.Thread(target=drain)
-    thread.start()
-    try:
-        assert not done.wait(0.05)
-        unacked.lookups[0].set_result(None)
-        assert not done.wait(0.05)
-        acked.queries[0].set_result(None)
-        assert done.wait(1)
-    finally:
-        unacked.lookups[0].set_result(None)
-        acked.queries[0].set_result(None)
-        thread.join(6)
+    in_flight = state.close_and_get_in_flight()
+    assert [(url, future) for url, future, _ in in_flight] == [
+        ("s0", acked.queries[0]),
+        ("s1", unacked.lookups[0]),
+    ]
+    unacked.lookups[0].set_result(None)
+    acked.queries[0].set_result(None)
     assert len(acked.queries) == 1 and not unacked.queries
-
-
-def test_drain_returns_the_server_that_missed_its_deadline() -> None:
-    state, (client,) = make_state(timeout=0.05)
-    state.submit()
-    assert run_bounded(state.drain) == "s0"
 
 
 def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
