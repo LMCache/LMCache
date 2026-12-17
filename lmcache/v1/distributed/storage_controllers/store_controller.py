@@ -11,6 +11,7 @@ The controller runs a background thread with an event-driven loop that:
 
 # Standard
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 import enum
 import select
@@ -22,6 +23,11 @@ import weakref
 from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_l1_only
+from lmcache.v1.distributed.cache_policy.actions import (
+    ActionId,
+    ActionResult,
+    ActionStatus,
+)
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
@@ -35,6 +41,7 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
@@ -181,6 +188,17 @@ class StorePhase(enum.Enum):
 
 
 @dataclass
+class _JobRequest:
+    """A store job, a store requested outside the write path, waiting for the
+    store loop."""
+
+    action_id: ActionId
+    keys: list[ObjectKey]
+    adapter_id: int
+    on_done: Callable[[ActionResult], None]
+
+
+@dataclass
 class InFlightStoreTask:
     """
     Tracks a single submitted L2 store task so the controller can
@@ -202,6 +220,10 @@ class InFlightStoreTask:
 
     l2_bytes_transferred: int = 0
     """Bytes actually transferred by the adapter for this task."""
+
+    on_job_done: Callable[[ActionStatus, str], None] | None = None
+    """Set for a store job: called with the task's status and, unless it
+    succeeded, why; the store policy's L1 deletions are skipped."""
 
 
 # Main class
@@ -290,6 +312,10 @@ class StoreController(StorageControllerInterface):
 
         # Shadow counter for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
+
+        # Store jobs (submit_job_request) waiting for the loop thread.
+        self._job_requests_lock = threading.Lock()
+        self._job_requests: list[_JobRequest] = []
 
         # Same-shape key groups waiting for the budget.
         self._queued: deque[list[ObjectKey]] = deque()
@@ -529,6 +555,11 @@ class StoreController(StorageControllerInterface):
             except Exception:
                 logger.exception("Unexpected error processing L1 key changes")
 
+            try:
+                self._process_job_requests()
+            except Exception:
+                logger.exception("Unexpected error submitting store jobs")
+
             if any(signaled_adapters.values()):
                 try:
                     self._drain_l2_store_completions(
@@ -561,6 +592,124 @@ class StoreController(StorageControllerInterface):
                 self._retry_deferred_l1_deletions()
             except Exception:
                 logger.exception("Unexpected error retrying deferred L1 deletions")
+
+    def submit_job_request(
+        self,
+        action_id: ActionId,
+        keys: list[ObjectKey],
+        adapter_id: int,
+        on_done: Callable[[ActionResult], None],
+    ) -> None:
+        """Store ``keys`` from this controller's L1 to one adapter, outside the write
+        path, and call ``on_done`` once with the result of action ``action_id``."""
+        job = _JobRequest(action_id, list(keys), adapter_id, on_done)
+        with self._job_requests_lock:
+            self._job_requests.append(job)
+        self._listener.notify()
+
+    def has_adapter(self, adapter_id: int) -> bool:
+        """Whether ``adapter_id`` is attached and not draining."""
+        return adapter_id in self._l2_adapters and adapter_id not in self._draining
+
+    def _process_job_requests(self) -> None:
+        """Submit the store jobs requested since the last round."""
+        with self._job_requests_lock:
+            jobs = self._job_requests
+            self._job_requests = []
+        for job in jobs:
+            self._submit_job_request(job)
+
+    def _submit_job_request(self, job: _JobRequest) -> None:
+        """Read-lock one job's keys and submit them, one task per shape."""
+
+        def finish(status: ActionStatus, reason: str = "") -> None:
+            job.on_done(ActionResult(job.action_id, status, reason))
+
+        if not self.has_adapter(job.adapter_id):
+            finish(
+                ActionStatus.REJECTED,
+                f"L2 adapter {job.adapter_id} is gone or draining",
+            )
+            return
+        keys = list(dict.fromkeys(job.keys))
+        if not keys:
+            finish(ActionStatus.SUCCEEDED)
+            return
+        results = self._l1_manager.reserve_read(keys)
+        objs = {}
+        for key in keys:
+            err, obj = results.get(key, (L1Error.KEY_NOT_EXIST, None))
+            if err == L1Error.SUCCESS and obj is not None:
+                objs[key] = obj
+        if len(objs) != len(keys):
+            if objs:
+                self._l1_manager.finish_read(list(objs))
+            missing = len(keys) - len(objs)
+            finish(
+                ActionStatus.REJECTED,
+                f"{missing} of {len(keys)} keys are not readable in L1",
+            )
+            return
+        groups = _group_keys_by_shape(keys)
+        remaining = len(groups)
+        failure: tuple[ActionStatus, str] | None = None
+
+        def part_done(status: ActionStatus, reason: str) -> None:
+            nonlocal remaining, failure
+            remaining -= 1
+            if status is not ActionStatus.SUCCEEDED and failure is None:
+                failure = (status, reason)
+            if remaining == 0:
+                finish(*(failure or (ActionStatus.SUCCEEDED, "")))
+
+        for group in groups.values():
+            self._submit_job_task(
+                job.adapter_id, group, [objs[k] for k in group], part_done
+            )
+
+    def _submit_job_task(
+        self,
+        adapter_index: int,
+        keys: list[ObjectKey],
+        objs: list[MemoryObj],
+        on_job_done: Callable[[ActionStatus, str], None],
+    ) -> None:
+        """Submit one store task for a store job, outside the store budget."""
+        adapter = self._l2_adapters[adapter_index]
+        try:
+            task_id = adapter.submit_store_task(keys, objs)
+        except Exception:
+            logger.exception(
+                "Failed to submit store task to adapter %d for %d keys.",
+                adapter_index,
+                len(keys),
+            )
+            self._l1_manager.finish_read(keys)
+            on_job_done(
+                ActionStatus.FAILED, f"L2 adapter {adapter_index} refused the task"
+            )
+            return
+
+        self._in_flight_tasks[(adapter_index, task_id)] = InFlightStoreTask(
+            adapter_index=adapter_index,
+            keys=keys,
+            read_locked_keys=list(keys),
+            on_job_done=on_job_done,
+        )
+        self._status_in_flight_count += 1
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L2_STORE_SUBMITTED,
+                metadata={
+                    "adapter_index": adapter_index,
+                    "task_id": task_id,
+                    "l2_name": self._adapter_descriptors[adapter_index].type_name,
+                    "key_count": len(keys),
+                    "total_bytes": sum(obj.get_size() for obj in objs),
+                    "key_count_per_salt": Counter(k.cache_salt for k in keys),
+                },
+            )
+        )
 
     def _apply_pending_adapter_ops(self, poller: "select.poll") -> None:
         """Apply queued add/remove ops on the store loop thread."""
@@ -904,6 +1053,9 @@ class StoreController(StorageControllerInterface):
                     },
                 )
             )
+            if task.on_job_done is not None:
+                task.on_job_done(ActionStatus.SUCCEEDED, "")
+                return
             logger.debug(
                 "L2 store task %d completed: adapter %d, %d keys.",
                 task_id,
@@ -926,6 +1078,11 @@ class StoreController(StorageControllerInterface):
                     },
                 )
             )
+            if task.on_job_done is not None:
+                task.on_job_done(
+                    ActionStatus.FAILED, f"L2 adapter {adapter_index} failed the task"
+                )
+                return
             logger.warning(
                 "Store task %d to adapter %d failed for keys: %s",
                 task_id,
@@ -965,7 +1122,20 @@ class StoreController(StorageControllerInterface):
                 len(task.read_locked_keys),
             )
             l1_mgr.finish_read(task.read_locked_keys)
+            if task.on_job_done is not None:
+                task.on_job_done(ActionStatus.FAILED, "the store controller stopped")
         self._in_flight_tasks.clear()
+        with self._job_requests_lock:
+            pending_jobs = self._job_requests
+            self._job_requests = []
+        for job in pending_jobs:
+            job.on_done(
+                ActionResult(
+                    job.action_id,
+                    ActionStatus.CANCELLED,
+                    "the store controller stopped",
+                )
+            )
         self._status_in_flight_count = 0
         self._locked_objects.clear()
         self._in_flight_bytes = 0

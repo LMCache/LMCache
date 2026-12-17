@@ -9,7 +9,7 @@ services resolved from the app context, so these inject a fake engine via
 """
 
 # Standard
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Optional, cast
 
 # Third Party
@@ -44,9 +44,11 @@ class _FakeConfig:
 
 @dataclass
 class _FakeDescriptor:
-    """Minimal descriptor — only ``type_name`` and ``config.shared`` are read."""
+    """Minimal descriptor — only ``type_name``, ``index`` and ``config.shared`` are
+    read."""
 
     type_name: str = "s3"
+    index: int = 0
     config: _FakeConfig = field(default_factory=_FakeConfig)
 
 
@@ -65,6 +67,9 @@ class _FakeAdapter:
         self.delete_calls.append(list(keys))
         if self.delete_raises is not None:
             raise self.delete_raises
+
+    def cache_pinned_keys(self) -> set[ObjectKey]:
+        return set()
 
     def list_l2_keys(
         self,
@@ -94,7 +99,10 @@ class _FakeStorageManager:
     l1_delete_calls: list[tuple[list, bool]] = field(default_factory=list)
 
     def l2_adapters(self) -> list[tuple[_FakeDescriptor, _FakeAdapter]]:
-        return [(_FakeDescriptor(type_name=n), a) for n, a in self.adapters]
+        return [
+            (_FakeDescriptor(type_name=n, index=i), a)
+            for i, (n, a) in enumerate(self.adapters)
+        ]
 
     def delete_l1_keys(self, keys: list, force: bool = False) -> tuple[int, int]:
         self.l1_delete_calls.append((list(keys), force))
@@ -770,3 +778,77 @@ class TestClearEndpoint:
         client = TestClient(_make_clear_app(_ClearEngine()))
         resp = client.post("/cache/checksums", json={"block_ids": [0], "chunk_size": 1})
         assert resp.status_code == 501
+
+
+# =============================================================================
+# Cache actions
+# =============================================================================
+
+
+_ACTION_KEY = ObjectKey(chunk_hash=b"\x01" * 4, model_name="m", kv_rank=0)
+_ACTION_KEYS = [asdict(_ACTION_KEY.to_encoded_object_key())]
+_DELETE = {
+    "kind": "delete",
+    "keys": _ACTION_KEYS,
+    "location": {"tier": "l2", "index": 0, "instance": "mp"},
+}
+# Adapter 5 does not exist, so a valid pin there is skipped.
+_PIN = {
+    "kind": "pin",
+    "keys": _ACTION_KEYS,
+    "location": {"tier": "l2", "index": 5, "instance": "mp"},
+    "pinned": True,
+    "ttl_s": 30.0,
+}
+
+
+def _actions_client(adapter: _FakeAdapter) -> TestClient:
+    app = FastAPI()
+    app.include_router(cache_router)
+    register_error_handlers(app)
+    app.state.context = build_context(_FakeEngine(_sm_with(("s3", adapter))))
+    return TestClient(app)
+
+
+def test_a_delete_action_runs_before_the_response():
+    adapter = _FakeAdapter()
+
+    response = _actions_client(adapter).post(
+        "/cache/actions", json={"actions": [_DELETE]}
+    )
+
+    assert (response.status_code, response.json()) == (202, {"actions": 1})
+    assert adapter.delete_calls == [[_ACTION_KEY]]
+
+
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [
+        (_PIN, 202),
+        ({**_PIN, "location": {"tier": "l0", "index": 0, "instance": "mp"}}, 422),
+        ({**_PIN, "location": {"tier": "all", "index": 0, "instance": "mp"}}, 422),
+        ({**_PIN, "ttl_s": -1.0}, 422),
+        ({**_PIN, "pinned": False}, 422),
+        ({**_PIN, "keys": []}, 422),
+        ({**_PIN, "kind": "copy"}, 422),
+        (
+            {
+                "kind": "move",
+                "keys": _ACTION_KEYS,
+                "src": {"tier": "l1", "index": 0, "instance": "mp"},
+                "dst": None,
+                "keep_src": True,
+            },
+            422,
+        ),
+    ],
+)
+def test_an_invalid_action_rejects_the_whole_batch(action, status):
+    adapter = _FakeAdapter()
+
+    response = _actions_client(adapter).post(
+        "/cache/actions", json={"actions": [_DELETE, action]}
+    )
+
+    assert response.status_code == status
+    assert adapter.delete_calls == ([[_ACTION_KEY]] if status == 202 else [])

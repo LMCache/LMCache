@@ -32,8 +32,10 @@ import torch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import Tier
 from lmcache.v1.distributed.utils import compress_slot_mapping
+from lmcache.v1.multiprocess.cache_control.job_executor import JobExecutor
 from lmcache.v1.multiprocess.http_apis.dependencies import get_context
 from lmcache.v1.multiprocess.http_apis.schemas import (
+    ApplyActionsRequest,
     ChecksumRequest,
     ClearRequest,
     DeleteObjectsRequest,
@@ -145,6 +147,30 @@ async def get_prefetch(request_id: str, request: Request) -> dict[str, object]:
         404: unknown id. 503: server not initialized.
     """
     return get_context(request).prefetch_service.status(request_id)
+
+
+# ---------------------------------------------------------------------------
+# CacheActions -- pass-through to JobExecutor
+# ---------------------------------------------------------------------------
+
+
+@router.post("/cache/actions", response_model=None, status_code=202)
+async def post_cache_actions(
+    body: ApplyActionsRequest, request: Request
+) -> dict[str, int]:
+    """Run cache actions in request order.
+
+    Responses:
+        202: ``{"actions": <count>}``. Moves may still be storing; an action
+            this server cannot run is skipped and logged.
+        400: more than ``MAX_ACTIONS_PER_REQUEST`` actions.
+        422: body validation, which rejects the whole batch before any action
+            runs.
+    """
+    actions = [entry.to_action() for entry in body.actions]
+    executor = JobExecutor(get_context(request).engine.storage_manager)
+    await asyncio.to_thread(executor.execute, actions)
+    return {"actions": len(actions)}
 
 
 # ---------------------------------------------------------------------------

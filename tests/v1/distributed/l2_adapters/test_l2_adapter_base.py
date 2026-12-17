@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
+from lmcache.v1.distributed.l2_adapters import base
 from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
@@ -79,6 +80,23 @@ class _StubAdapter(L2AdapterInterface):
 
     def close(self) -> None:
         return None
+
+
+def test_cache_pins_hold_until_expiry_or_unpin(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(base.time, "monotonic", lambda: now)
+    adapter = _StubAdapter()
+    temporary, permanent = map(_make_key, (1, 2))
+
+    adapter.set_cache_pins([temporary], pinned=True, ttl_s=5)
+    adapter.set_cache_pins([permanent], pinned=True, ttl_s=None)
+    assert adapter.cache_pinned_keys() == {temporary, permanent}
+
+    now = 105.0
+    assert adapter.cache_pinned_keys() == {permanent}
+
+    adapter.set_cache_pins([permanent], pinned=False, ttl_s=None)
+    assert adapter.cache_pinned_keys() == set()
 
 
 # ---------------------------------------------------------------------------

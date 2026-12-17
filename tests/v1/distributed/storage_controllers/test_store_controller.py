@@ -26,6 +26,11 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
 )
+from lmcache.v1.distributed.cache_policy.actions import (
+    ActionId,
+    ActionResult,
+    ActionStatus,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -1314,3 +1319,138 @@ class TestBufferOnlyMode:
 
         ctrl.stop()
         adapter.close()
+
+
+class TestJobStoreEvents:
+    """A store job is counted like a write-time store."""
+
+    class SkipAllPolicy(StorePolicy):
+        """Never store to L2."""
+
+        def select_store_targets(self, keys, adapters):
+            return {}
+
+        def select_l1_deletions(self, keys, adapter):
+            return []
+
+    def test_job_store_publishes_l2_store_events(self, l1_manager):
+        bus = init_event_bus(EventBusConfig(enabled=True))
+        events: list[Event] = []
+        bus.subscribe(EventType.L2_STORE_SUBMITTED, events.append)
+        bus.subscribe(EventType.L2_STORE_COMPLETED, events.append)
+        bus.start()
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=self.SkipAllPolicy([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [make_object_key(i) for i in range(3)]
+            write_keys_to_l1(l1_manager, keys, make_layout())
+            results: list[ActionResult] = []
+            ctrl.submit_job_request(ActionId(1), keys, 0, results.append)
+
+            assert wait_for_condition(
+                lambda: len(results) == 1 and len(events) == 2, timeout=5.0
+            )
+            assert results == [ActionResult(ActionId(1), ActionStatus.SUCCEEDED)]
+            submitted, completed = events
+            assert submitted.event_type == EventType.L2_STORE_SUBMITTED
+            assert submitted.metadata["key_count"] == 3
+            assert completed.event_type == EventType.L2_STORE_COMPLETED
+            assert completed.metadata["succeeded_count"] == 3
+            assert completed.metadata["task_id"] == submitted.metadata["task_id"]
+            assert completed.metadata["bytes_transferred"] > 0
+            assert (
+                completed.metadata["bytes_transferred"]
+                == submitted.metadata["total_bytes"]
+            )
+            # The job, not the store policy, decides about the L1 copy.
+            assert all(l1_manager.get_object_state(k) is not None for k in keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            bus.stop()
+            init_event_bus(EventBusConfig(enabled=False))
+
+    @pytest.mark.parametrize("fail_second", [False, True])
+    def test_move_deletes_source_only_if_all_store_tasks_succeed(
+        self, l1_manager, monkeypatch, fail_second
+    ):
+        adapter = make_adapter()
+        keys = [make_object_key(0), make_object_key(1, kv_rank=1)]
+        submit = adapter.submit_store_task
+
+        def submit_group(group: list[ObjectKey], objects: list[MemoryObj]) -> int:
+            if fail_second and keys[1] in group:
+                raise RuntimeError("injected second group failure")
+            return submit(group, objects)
+
+        monkeypatch.setattr(adapter, "submit_store_task", submit_group)
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=self.SkipAllPolicy([l1_manager]),
+        )
+        results: list[ActionResult] = []
+
+        def on_done(result: ActionResult) -> None:
+            if result.status is ActionStatus.SUCCEEDED:
+                l1_manager.delete(keys)
+            results.append(result)
+
+        ctrl.start()
+        try:
+            assert set(write_keys_to_l1(l1_manager, keys, make_layout())) == set(keys)
+            ctrl.submit_job_request(ActionId(1), keys, 0, on_done)
+            assert wait_for_condition(lambda: bool(results))
+            if fail_second:
+                assert results == [
+                    ActionResult(
+                        ActionId(1),
+                        ActionStatus.FAILED,
+                        "L2 adapter 0 refused the task",
+                    )
+                ]
+                assert adapter.debug_get_stored_object_count() == 1
+                assert all(l1_manager.get_object_state(key) is not None for key in keys)
+            else:
+                assert results == [ActionResult(ActionId(1), ActionStatus.SUCCEEDED)]
+                assert adapter.debug_get_stored_object_count() == 2
+                assert all(l1_manager.get_object_state(key) is None for key in keys)
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+    def test_a_job_with_a_key_missing_from_l1_is_rejected(self, l1_manager):
+        adapter = make_adapter()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=self.SkipAllPolicy([l1_manager]),
+        )
+        keys = [make_object_key(i) for i in range(2)]
+        results: list[ActionResult] = []
+        ctrl.start()
+        try:
+            write_keys_to_l1(l1_manager, keys[:1], make_layout())
+            ctrl.submit_job_request(ActionId(1), keys, 0, results.append)
+            assert wait_for_condition(lambda: bool(results))
+            assert results == [
+                ActionResult(
+                    ActionId(1),
+                    ActionStatus.REJECTED,
+                    "1 of 2 keys are not readable in L1",
+                )
+            ]
+            assert adapter.debug_get_stored_object_count() == 0
+            # The key that was found is no longer read-locked.
+            assert l1_manager.delete(keys[:1]) == {keys[0]: L1Error.SUCCESS}
+        finally:
+            ctrl.stop()
+            adapter.close()
