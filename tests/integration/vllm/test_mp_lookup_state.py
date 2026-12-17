@@ -484,3 +484,17 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
     assert [len(client.frees) for client in clients] == [1, 0, 1, 0]
     assert not any(client.violations for client in clients)
+
+
+def test_full_hit_is_the_chunks_every_server_holds() -> None:
+    state, (first, second) = make_state(2)
+    state.submit()
+    for client in (first, second):
+        client.lookups[0].set_result(None)
+    # No FULL coverage reported: the hit counts. It ends on an unfull chunk.
+    first.queries[0].set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK + 5))
+    assert state.get_full_hit_tokens() == 0
+    second.queries[0].set_result(PrefetchStatus(0, 4 * TOKENS_PER_CHUNK))
+
+    assert state.get_result() == 0
+    assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
