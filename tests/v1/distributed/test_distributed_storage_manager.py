@@ -5,6 +5,7 @@ Unit tests for StorageManager.
 
 # Standard
 import dataclasses
+import threading
 import time
 
 # Third Party
@@ -13,8 +14,10 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchLockMode,
@@ -826,8 +829,21 @@ class TestStorageManagerL2Prefetch:
         deleted, skipped = sm.delete_l1_keys(keys[2:])
         assert (deleted, skipped) == (3, 0)
 
-        handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
-        assert sm.wait_prefetch_status(handle, timeout=10.0)
+        finished = threading.Event()
+        reported: list[tuple[list[list[int]], dict[ObjectKey, L1ManagerId]]] = []
+
+        def on_prefetch_finished(
+            hits: list[Bitmap], l1_owners: dict[ObjectKey, L1ManagerId]
+        ) -> None:
+            reported.append(([r.get_indices_list() for r in hits], dict(l1_owners)))
+            finished.set()
+
+        handle = sm.submit_prefetch_task(
+            single_row_spec(
+                keys, basic_layout, on_prefetch_finished=on_prefetch_finished
+            )
+        )
+        assert finished.wait(timeout=10.0)
         result = sm.query_prefetch_status(handle)
 
         assert result is not None
@@ -835,6 +851,9 @@ class TestStorageManagerL2Prefetch:
         assert [r.get_indices_list() for r in result.l1_hit_cells] == [[0, 1]]
         assert [r.get_indices_list() for r in result.l2_hit_cells] == [[2, 3, 4]]
         assert sm.query_prefetch_status(handle) is None
+        # The callback saw the same hits and owners, exactly once.
+        assert reported == [([[0, 1, 2, 3, 4]], result.l1_owners)]
+        assert set(result.l1_owners) == set(keys)
 
         sm.finish_read_prefetched(keys)
         sm.close()

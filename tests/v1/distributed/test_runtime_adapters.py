@@ -57,7 +57,11 @@ from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
 )
-from tests.v1.distributed.utils import should_use_lazy_alloc, single_row_spec
+from tests.v1.distributed.utils import (
+    should_use_lazy_alloc,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 if not torch_dev.is_available():
     pytest.skip(
@@ -158,8 +162,7 @@ def lend_keys(
     adapter.submit_store_task(keys, objs)
     assert wait_for_condition(lambda: all(adapter.debug_has_key(k) for k in keys))
     handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
-    assert sm.wait_prefetch_status(handle, timeout=5.0)
-    result = sm.query_prefetch_status(handle)
+    result = wait_for_prefetch_result(sm, handle, timeout=5.0)
     assert result is not None
     assert result.hit_cells[0].count_leading_ones() == len(keys)
     assert adapter.get_local_borrow_count() == len(keys)

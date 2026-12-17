@@ -91,7 +91,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
-from tests.v1.distributed.utils import single_row_spec  # noqa: E402
+from tests.v1.distributed.utils import (  # noqa: E402
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 _PAGE = 4096
 _NUM_KEYS = 3
@@ -546,8 +549,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
             handle = main_sm.submit_prefetch_task(
                 single_row_spec(spilled, _LAYOUT, fetching_policy="full")
             )
-            assert main_sm.wait_prefetch_status(handle, timeout=10.0)
-            result = main_sm.query_prefetch_status(handle)
+            result = wait_for_prefetch_result(main_sm, handle, timeout=10.0)
             assert result is not None
             assert result.l2_hit_cells[0].popcount() == len(spilled)
             with main_sm.read_prefetched_results(spilled) as objects:
