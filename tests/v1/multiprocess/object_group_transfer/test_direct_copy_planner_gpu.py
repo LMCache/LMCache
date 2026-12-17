@@ -234,17 +234,28 @@ def test_store_direct_matches_kernel(name: str, allocator: LazyMemoryAllocator):
         ctx.close()
 
 
-@pytest.mark.parametrize("name", sorted(_CASES))
-def test_retrieve_direct_matches_kernel(name: str, allocator: LazyMemoryAllocator):
-    """H2D through the planner with batch size 4 and a skipped token prefix:
-    identical pages on both paths."""
+@pytest.mark.parametrize(
+    "name,contiguous",
+    [(name, False) for name in sorted(_CASES)] + [("nhd_16", True)],
+)
+def test_retrieve_direct_matches_kernel(
+    name: str, contiguous: bool, allocator: LazyMemoryAllocator
+):
+    """Compare full NHD spans and fragmented transfers with a skipped prefix."""
     ctx, tensors = _make_context(name)
     _, _, chunk, num_chunks = _CASES[name]
     blocks_per_chunk = ctx.calculate_num_blocks(chunk, 0)
     block_size = chunk // blocks_per_chunk
-    block_ids = [random.sample(range(ctx.num_blocks), num_chunks * blocks_per_chunk)]
-    # Skip one whole chunk plus one block of the next one.
-    skip_first_n_tokens = chunk + block_size
+    if contiguous:
+        # Start off a chunk boundary and leave the first and last pages untouched.
+        num_chunks -= 1
+        block_ids = [list(range(1, 1 + num_chunks * blocks_per_chunk))]
+        skip_first_n_tokens = 0
+    else:
+        block_ids = [
+            random.sample(range(ctx.num_blocks), num_chunks * blocks_per_chunk)
+        ]
+        skip_first_n_tokens = chunk + block_size
     try:
         objs = _allocate_objects(allocator, ctx, num_chunks, fill=True)
         before = [t.clone() for t in tensors]
@@ -264,7 +275,7 @@ def test_retrieve_direct_matches_kernel(name: str, allocator: LazyMemoryAllocato
         )
         for k, d in zip(after_kernel, tensors, strict=True):
             assert _bitwise_equal(k, d)
-        # The skipped prefix was left alone, the rest was written.
+        # Make sure both paths actually wrote data.
         assert any(
             not _bitwise_equal(k, snap)
             for k, snap in zip(after_kernel, before, strict=True)
