@@ -427,7 +427,7 @@ def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
         get.return_value.json.return_value = dict(
             mp={"chunk_size": CHUNK},
             cache_context_meta=entries,
-            object_layouts=[dict(layout, engine_id="b")],
+            object_layouts=[layout, dict(layout, engine_id="b")],
         )
         ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id="b")
         ctx.maybe_submit_lookup_request("req", list(range(CHUNK)))
@@ -445,6 +445,19 @@ def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
         ) as exc:
             sdk.kvcache.connect("test", "http://test", "m", engine_id="missing")
         assert "Available engine_ids: ['a', 'b']" in str(exc.value)
+
+        # An untagged KV registration may have no Q ring of its own.
+        entries["a"].pop("engine_id")
+        with pytest.raises(sdk.context.LMCacheSDKError, match="specify engine_id"):
+            sdk.kvcache.connect("test", "http://test", "m")
+        client.get_q_ring.assert_called_once()
+
+        del entries["a"]
+        client.reset_mock()
+        ctx = sdk.kvcache.connect("test", "http://test", "m")
+        ctx.maybe_submit_lookup_request("auto", list(range(CHUNK)))
+        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
+        assert client.lookup.call_args.args[-1] == "b"
 
 
 @pytest.mark.parametrize(

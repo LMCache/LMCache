@@ -140,9 +140,8 @@ generated token. The example gets these ids straight from vLLM by passing
 Here's an example of creating a context and connecting to the LMCache server.
 Each type of tensor (KV, query intermediate) has its own context.
 To target a specific replica, pass the same optional ``engine_id`` to both connections.
-If omitted, the SDK prefers workers registered without an ID. When all workers
-have IDs and more than one ID matches the model, you must choose one.
-In mixed deployments, specify the ID to keep lookup and ring selection on the same engine.
+The SDK selects a single engine group automatically. If the model has multiple
+groups, specify an ``engine_id``. Workers without an ID count as one group.
 
 .. code-block:: python
 

@@ -281,11 +281,12 @@ class LMCacheSDKContext:
         for registration in self._engine_meta_conf.values():
             if registration.get("model_name") == self._model_name:
                 by_engine.setdefault(registration.get("engine_id"), registration)
-        if self._engine_id is None and None not in by_engine:
+        available = [eid for eid in by_engine if eid is not None]
+        if self._engine_id is None:
             if len(by_engine) > 1:
                 raise LMCacheSDKError(
                     f"Multiple engines for {self._model_name!r}; specify engine_id. "
-                    f"Available engine_ids: {list(by_engine)}"
+                    f"Available engine_ids: {available}"
                 )
             self._engine_id = next(iter(by_engine), None)
         entry = by_engine.get(self._engine_id)
@@ -293,7 +294,7 @@ class LMCacheSDKContext:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
                 f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
-                f"Available engine_ids: {list(by_engine)}"
+                f"Available engine_ids: {available}"
             )
         try:
             self._world_size = int(entry.get("world_size", 1))

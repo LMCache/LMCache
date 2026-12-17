@@ -62,7 +62,8 @@ LMCacheSDKContext                                                    QRingBuffer
 model name is suffixed `##query`):
 
 The selected `engine_id` scopes lookup, object layout and Q ring transfers.
-Without an ID, discovery returns all matching workers, with untagged workers first.
+The SDK selects a sole group automatically. Untagged registrations count as one
+group, so mixing them with named engines requires an explicit ID.
 
 1. HTTP `/config` → `chunk_size`.
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
