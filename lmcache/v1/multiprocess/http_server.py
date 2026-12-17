@@ -258,7 +258,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if launcher is not None:
         launcher.stop_plugins()
     get_event_bus().stop()
-    request_server.close()
+    request_server.close(wait=True)
     engine.close()
     shutdown_grpc_otel_metrics()
     logger.info("LMCache HTTP server stopped")
@@ -384,11 +384,15 @@ if __name__ == "__main__":
     obs_config = parse_args_to_observability_config(args)
     coordinator_config = parse_args_to_coordinator_config(args)
     http_authentication = HTTPAuthenticationConfig.from_sources(args.api_key_file)
-    run_http_server(
-        http_config=http_config,
-        mp_config=mp_config,
-        storage_manager_config=storage_manager_config,
-        obs_config=obs_config,
-        coordinator_config=coordinator_config,
-        http_authentication=http_authentication,
-    )
+    # First Party
+    from lmcache.v1.mp_observability.gc_monitor import standalone_gc_pacing
+
+    with standalone_gc_pacing():
+        run_http_server(
+            http_config=http_config,
+            mp_config=mp_config,
+            storage_manager_config=storage_manager_config,
+            obs_config=obs_config,
+            coordinator_config=coordinator_config,
+            http_authentication=http_authentication,
+        )

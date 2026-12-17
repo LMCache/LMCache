@@ -18,8 +18,13 @@ from __future__ import annotations
 
 # Standard
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gc
+import os
+import sys
+import sysconfig
 import time
 
 # First Party
@@ -184,3 +189,120 @@ def shutdown_gc_monitor() -> None:
     if _global_monitor is not None:
         _global_monitor.uninstall()
         _global_monitor = None
+
+
+class _SlowFullGC:
+    """Pace repeated, costly, low-yield full sweeps in a dedicated MP process.
+
+    Keep both young-generation thresholds intact. Never initiate a collection
+    from the callback. A subsequent GC observation returns the old generation
+    to its original threshold after the time budget, even under continuous load.
+    """
+
+    default = (2000, 10, 10)
+    paced = (2000, 10, 512)
+
+    def __init__(self) -> None:
+        self.started: float | None = None
+        self.previous: float | None = None
+        self.deadline: float | None = None
+        self.retired = False
+
+    def _restore(self) -> None:
+        """Give up ownership on an external threshold change."""
+        if self.deadline is not None:
+            if gc.get_threshold() == self.paced:
+                gc.set_threshold(*self.default)
+            else:
+                # Another component changed GC policy. Give up ownership.
+                self.retired = True
+            self.deadline = None
+
+    def close(self) -> None:
+        """Remove this hook and return any threshold it still owns."""
+        self.retired = True
+        if self in gc.callbacks:
+            gc.callbacks.remove(self)
+        self._restore()
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        """Observe the start and stop of one collection.
+
+        Args:
+            phase: The collector's start or stop callback phase.
+            info: Generation and, at stop, reclaimed and uncollectable counts.
+        """
+        if self.retired:
+            return
+        full = info["generation"] == 2
+        if phase == "start":
+            if full:
+                self.started = time.monotonic()
+            return
+
+        if not full and self.deadline is None:
+            return
+        now = time.monotonic()
+        if info["uncollectable"] or info["collected"] >= 1024:
+            self.previous = None
+            self._restore()
+            return
+        if not full:
+            if self.deadline is not None and now >= self.deadline:
+                self._restore()
+            return
+
+        expected = self.default if self.deadline is None else self.paced
+        if gc.get_threshold() != expected:
+            self.retired = True
+            self.deadline = None
+            return
+        if (
+            self.started is None
+            or now - self.started < 0.25
+            or not gc.isenabled()
+            or gc.get_freeze_count()
+        ):
+            self.previous = None
+            self._restore()
+            return
+
+        last, self.previous = self.previous, now
+        if last is None or now - last > 90.0:
+            self._restore()
+            return
+        self.deadline = now + 60.0
+        if expected == self.default:
+            gc.set_threshold(*self.paced)
+
+
+@contextmanager
+def standalone_gc_pacing() -> Iterator[None]:
+    """Pace expensive full collections for standalone MP server entry points.
+
+    This context owns its callback only for the lifetime of the command.
+    Skip custom policies and unsupported interpreters. Leave both younger
+    generations and explicit collections available.
+
+    Yields:
+        Control to the caller until its server returns or raises.
+    """
+    if (
+        os.getenv("LMCACHE_MP_GC_PACING", "auto") != "auto"
+        or sys.implementation.name != "cpython"
+        or sys.version_info[:3] != (3, 14, 11)
+        or sysconfig.get_config_var("Py_GIL_DISABLED")
+        or not gc.isenabled()
+        or gc.get_freeze_count()
+        or gc.get_threshold() != _SlowFullGC.default
+        or any(isinstance(cb, _SlowFullGC) for cb in gc.callbacks)
+    ):
+        yield
+        return
+
+    monitor = _SlowFullGC()
+    gc.callbacks.append(monitor)
+    try:
+        yield
+    finally:
+        monitor.close()
