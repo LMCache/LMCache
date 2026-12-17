@@ -176,7 +176,7 @@ retain their write-TTL lifetime; they cannot be safely routed for an abort.
 
 `prepare_read_completion` and `finish_read_by_owner` (typed with
 `L1WriteCompletion`) are the read-side pair from before this design. They
-still work but are deprecated (`lmcache_deprecate`, one warning per process):
+still work but are deprecated (`@deprecated_interface`, one warning per process):
 new callers pass `l1_owners` to `finish_read_prefetched` themselves.
 
 When tracing is enabled, `finish_write` and `finish_read_prefetched` redact
