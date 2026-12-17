@@ -138,7 +138,7 @@ module lmcache/v1/distributed/internal_api.py
     def register_listener(self, listener: L1ManagerListener) -> None doc=b9df81adca52
     def report_status(self) -> dict doc=9cea68e9e25d
     def reserve_read(self, keys: list[ObjectKey], read_locks: int=1) -> dict[ObjectKey, L1OperationResult] doc=4c051ee144f9
-    def reserve_write(self, keys: list[ObjectKey], is_temporary: list[bool], layout_desc: MemoryLayoutDesc, tag: str='', *, allow_resident: bool=False) -> dict[ObjectKey, L1OperationResult] doc=a7b978a2173f
+    def reserve_write(self, keys: list[ObjectKey], is_temporary: list[bool], layout_desc: MemoryLayoutDesc, tag: str='', *, allow_resident: bool=False) -> dict[ObjectKey, L1OperationResult] doc=54993ab709f0
     def touch_keys(self, keys: list[ObjectKey]) -> None doc=bff09b1e1a66
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None doc=ae83beb7e1de
     def unregister_listener(self, listener: L1ManagerListener) -> None doc=6149fce8c63d
@@ -356,6 +356,6 @@ module lmcache/v1/distributed/storage_manager.py
     @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False) -> dict[ObjectKey, MemoryObj] doc=0057aecb809f
     @enable_tracing() def submit_prefetch_task(self, spec: PrefetchTaskSpec, external_request_id: str='') -> PrefetchHandle doc=e3d46430ce4f
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None doc=e42f6c128160
-    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=95d89be40647
+    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=ddc3979cd9f5
     def wait_prefetch_status(self, handle: PrefetchHandle, timeout: float) -> bool doc=300b3db85429
   non-frozen def l1_owners_of

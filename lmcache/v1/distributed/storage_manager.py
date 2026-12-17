@@ -767,8 +767,9 @@ class StorageManager:
 
         Note:
             A key absent from ``good_keys`` is one the caller holds no
-            usable read lock on, and the caller must not release it. The
-            caller later releases exactly ``good_keys``, with
+            usable read lock on, and the caller must not release it.
+
+            The caller should later release exactly ``good_keys``, with
             ``finish_read_prefetched``.
         """
         read_results = self._read_objects(keys, l1_owners)

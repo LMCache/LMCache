@@ -340,8 +340,7 @@ class L1ManagerInterface(Protocol):
         Note:
             A reserved object is staged: reads do not see it until its
             writer finishes the write. Different tags may reserve the same
-            key at the same time; the first writer to finish wins, and its
-            object becomes the resident one.
+            key at the same time.
         """
         ...
 
