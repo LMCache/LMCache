@@ -12,7 +12,6 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import KVEventBatch
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.deferred import Deferred
@@ -28,6 +27,10 @@ from lmcache.v1.transport.errors import (
     MPServerUnavailableError,
 )
 from lmcache.v1.transport.futures import MessagingStream
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 _NATIVE = pytest.param(
     "native",
@@ -42,15 +45,21 @@ class _Module:
     """ping answers instance 1 when pending completes, others at once."""
 
     def __init__(self) -> None:
-        self.pending: Deferred[bool] = Deferred()
+        self.pending: Deferred[management_pb.PingResponse] = Deferred()
         self.entered = threading.Event()
 
     @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
-    def ping(self, instance_id: int | None) -> Deferred[bool]:
-        if instance_id != 1:
-            return Deferred.completed(True)
+    def ping(
+        self, request: management_pb.PingRequest
+    ) -> Deferred[management_pb.PingResponse]:
+        if request.instance_id != 1:
+            return Deferred.completed(management_pb.PingResponse(ok=True))
         self.entered.set()
         return self.pending
+
+
+def _ping(instance_id: int) -> management_pb.PingRequest:
+    return management_pb.PingRequest(instance_id=instance_id)
 
 
 @pytest.fixture(params=["sync", "aio", _NATIVE])
@@ -73,7 +82,7 @@ def served(request: pytest.FixtureRequest) -> Any:
     )
     server.start()
     url = f"grpc://127.0.0.1:{port}"
-    clients = [RequestClientFactory.create(url) for _ in range(2)]
+    clients = [GrpcMultiprocessClient(url) for _ in range(2)]
     yield module, *clients, server
     for client in clients:
         client.close()
@@ -84,15 +93,15 @@ def test_the_reply_waits_for_the_deferred_and_the_worker_does_not(served) -> Non
     """The one affinity worker serves another client meanwhile; the same
     client's next request waits, so its handlers never overlap."""
     module, client, other, _server = served
-    first = client.ping(1)
+    first = client.ping(_ping(1))
     assert module.entered.wait(5)
-    second = client.ping(2)
-    assert other.ping(2).result(5) is True
+    second = client.ping(_ping(2))
+    assert other.ping(_ping(2)).result(5).ok
     assert not first.query()
     assert not second.query()
-    module.pending.set_result(True)
-    assert first.result(5) is True
-    assert second.result(5) is True
+    module.pending.set_result(management_pb.PingResponse(ok=True))
+    assert first.result(5).ok
+    assert second.result(5).ok
 
 
 def test_a_deferred_that_allows_overlap_lets_the_same_client_go_on(served) -> None:
@@ -100,12 +109,12 @@ def test_a_deferred_that_allows_overlap_lets_the_same_client_go_on(served) -> No
     answered when its Deferred completes, on whichever thread does it."""
     module, client, _other, _server = served
     module.pending.allow_overlap()
-    first = client.ping(1)
+    first = client.ping(_ping(1))
     assert module.entered.wait(5)
-    assert client.ping(2).result(5) is True
+    assert client.ping(_ping(2)).result(5).ok
     assert not first.query()
-    module.pending.set_result(True)
-    assert first.result(5) is True
+    module.pending.set_result(management_pb.PingResponse(ok=True))
+    assert first.result(5).ok
 
 
 @pytest.mark.parametrize(
@@ -119,7 +128,7 @@ def test_a_deferred_that_allows_overlap_lets_the_same_client_go_on(served) -> No
 def test_a_deferred_failure_fails_the_request(served, error, code) -> None:
     """With the status code a handler that raised would get."""
     module, client, _other, _server = served
-    first = client.ping(1)
+    first = client.ping(_ping(1))
     assert module.entered.wait(5)
     module.pending.set_exception(error)
     with pytest.raises(MPRequestError, match="late failure") as failure:
@@ -132,8 +141,10 @@ def test_a_handler_without_client_affinity_may_not_return_a_deferred() -> None:
 
     class _Serialized:
         @request_handler(HandlerType.SERIALIZED)
-        def ping(self, instance_id: int | None) -> Deferred[bool]:
-            return Deferred.completed(True)
+        def ping(
+            self, request: management_pb.PingRequest
+        ) -> Deferred[management_pb.PingResponse]:
+            return Deferred.completed(management_pb.PingResponse(ok=True))
 
     with pytest.raises(TypeError, match="client affinity"):
         iter_request_handlers(_Serialized())
@@ -157,7 +168,7 @@ def test_closing_the_server_fails_a_pending_call(served) -> None:
     """It fails as its connection does instead of waiting for ever. The
     pool test covers the calls waiting behind it."""
     module, client, _other, server = served
-    first = client.ping(1)
+    first = client.ping(_ping(1))
     assert module.entered.wait(5)
     server.close()
     with pytest.raises((MPRequestError, MPServerUnavailableError)):

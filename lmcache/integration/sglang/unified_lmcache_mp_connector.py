@@ -38,6 +38,13 @@ from lmcache.v1.common.engine_dtype import (
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 if TYPE_CHECKING:
     # First Party
@@ -154,9 +161,7 @@ class UnifiedLMCacheMPConnector:
         try:
             # First Party
             from lmcache.v1.client.client_config import load_mp_client_config
-            from lmcache.v1.client.transport.factory import (
-                RequestClientFactory,
-            )
+            from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
         except ImportError as exc:
             raise ImportError(
                 "LMCacheUnifiedRadixCache requires the `lmcache` package and "
@@ -359,7 +364,7 @@ class UnifiedLMCacheMPConnector:
             self.instance_id if self.is_lookup_leader else 0
         )
         self._engine_id = f"sglang-{leader_id}"
-        self._req_client = RequestClientFactory.create(self.server_url)
+        self._req_client = GrpcMultiprocessClient(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
         self._registered = False
@@ -467,8 +472,10 @@ class UnifiedLMCacheMPConnector:
         return specs, tuple(spec["engine_group_id"] for spec in specs)
 
     def _get_chunk_size(self) -> int:
-        server_minimum = self._req_client.get_chunk_size().result(
-            timeout=self._mq_timeout
+        server_minimum = (
+            self._req_client.get_chunk_size(management_pb.GetChunkSizeRequest())
+            .result(timeout=self._mq_timeout)
+            .chunk_size
         )
         if server_minimum <= 0:
             raise ValueError(
@@ -873,7 +880,11 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size, self._engine_id
+                    lookup_pb.LookupRequest(
+                        key=cache_key_to_proto(key),
+                        tp_size=self.kv_world_size,
+                        engine_id=self._engine_id,
+                    )
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
@@ -903,20 +914,26 @@ class UnifiedLMCacheMPConnector:
                 elif operation.completion_future is None:
                     operation.submission_future.result(timeout=0)
                     operation.completion_future = (
-                        self._req_client.query_prefetch_status(operation.request_id)
+                        self._req_client.query_prefetch_status(
+                            lookup_pb.QueryPrefetchStatusRequest(
+                                request_id=operation.request_id
+                            )
+                        )
                     )
                     result = -1
                 elif not operation.completion_future.query():
                     result = -1
                 else:
-                    matched_tokens = operation.completion_future.result(timeout=0)
-                    # QUERY_PREFETCH_STATUS returns None while the server-side
+                    reply = operation.completion_future.result(timeout=0)
+                    # QUERY_PREFETCH_STATUS omits chunk_count while the server-side
                     # prefetch is still running. Retire this short-lived query
                     # future so a later scheduler pass submits another poll;
                     # unlike WAIT_PREFETCH_STATUS, no server worker remains
                     # blocked for the lifetime of the prefetch operation.
                     operation.completion_future = None
-                    result = -1 if matched_tokens is None else int(matched_tokens)
+                    result = (
+                        int(reply.chunk_count) if reply.HasField("chunk_count") else -1
+                    )
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
@@ -1464,7 +1481,11 @@ class UnifiedLMCacheMPConnector:
                 operation, start=start, end=release_end, worker_id=None
             )
             self._track_control_future(
-                self._req_client.free_lookup_locks(key, self.kv_world_size)
+                self._req_client.free_lookup_locks(
+                    lookup_pb.FreeLookupLocksRequest(
+                        key=cache_key_to_proto(key), tp_size=self.kv_world_size
+                    )
+                )
             )
         operation.lock_start = end
         if end == operation.total_hit_tokens:
@@ -1478,7 +1499,11 @@ class UnifiedLMCacheMPConnector:
         was_active = request_id in self._active_sessions
         self._lookups.pop(request_id, None)
         if was_active and self.is_lookup_leader:
-            self._track_control_future(self._req_client.end_session(request_id))
+            self._track_control_future(
+                self._req_client.end_session(
+                    lookup_pb.EndSessionRequest(request_id=request_id)
+                )
+            )
         self._active_sessions.discard(request_id)
 
     def finish_request(self, request_id: str) -> None:
@@ -1497,7 +1522,9 @@ class UnifiedLMCacheMPConnector:
                 if not self.is_healthy:
                     success = False
                 else:
-                    self._req_client.clear().result(timeout=self._mq_timeout)
+                    self._req_client.clear(
+                        management_pb.ClearRequest(force=False)
+                    ).result(timeout=self._mq_timeout)
         except Exception:
             logger.exception("Failed to clear LMCache MP storage")
             success = False

@@ -6,6 +6,7 @@ layer selection, and the ring-state reports SDK transfers rely on.
 
 # Standard
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 # Third Party
@@ -329,6 +330,16 @@ def _reporting_adapter() -> tuple[QRingBufferAdapter, MagicMock]:
     return adapter, worker.req_client
 
 
+def _report(call: Any) -> tuple[int, int, list[int], int]:
+    (request,) = call.args
+    return (
+        request.instance_id,
+        request.worker_id,
+        list(request.used_blocks),
+        request.num_alloc,
+    )
+
+
 def test_publish_reports_only_steps_that_changed_the_ring() -> None:
     adapter, client = _reporting_adapter()
     assert adapter.q_ring is not None
@@ -338,7 +349,7 @@ def test_publish_reports_only_steps_that_changed_the_ring() -> None:
     taken = adapter.q_ring.allocate(1)
     adapter.publish_state()
 
-    reports = [c.args for c in client.report_q_ring_state.call_args_list]
+    reports = [_report(c) for c in client.report_q_ring_state.call_args_list]
     assert reports == [(11, 1, [], 0), (11, 1, taken, 1)]
 
 
@@ -356,7 +367,7 @@ def test_only_allocations_count_toward_num_alloc() -> None:
     ring.free(blocks)
     adapter.publish_state()
 
-    reports = [c.args for c in client.report_q_ring_state.call_args_list]
+    reports = [_report(c) for c in client.report_q_ring_state.call_args_list]
     assert [(r[2], r[3]) for r in reports] == [(sorted(blocks), 1), ([], 1)]
 
 

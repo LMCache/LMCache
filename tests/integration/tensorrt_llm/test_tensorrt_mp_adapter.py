@@ -11,6 +11,34 @@ import sys
 # Third Party
 import pytest
 
+# First Party
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_from_proto,
+    cache_key_from_proto,
+)
+
+_KEY = IPCCacheServerKey.from_token_ids(
+    model_name="m",
+    world_size=1,
+    worker_id=0,
+    token_ids=[1, 2],
+    start=0,
+    end=2,
+    request_id="7",
+)
+
 
 @pytest.fixture
 def trt_mp_module(monkeypatch: pytest.MonkeyPatch):
@@ -71,7 +99,7 @@ def test_failed_retrieve_waits_for_device_result_and_fails_closed(
     worker._mq_timeout = 5.0
     worker._instance_id = 42
     worker._device = "cpu"
-    worker._create_key = MagicMock(return_value=SimpleNamespace())
+    worker._create_key = MagicMock(return_value=_KEY)
 
     event = MagicMock(name="event")
     event.ipc_handle.return_value = b"producer-event"
@@ -86,10 +114,15 @@ def test_failed_retrieve_waits_for_device_result_and_fails_closed(
     device_future.result.return_value = False
     raw_future = MagicMock(name="raw_future")
     raw_future.to_device_future.return_value = device_future
-    worker._req_client.retrieve.return_value = raw_future
+    event_result_future = MagicMock(return_value=raw_future)
+    monkeypatch.setattr(module, "event_result_future", event_result_future)
 
     with pytest.raises(RuntimeError, match="refusing to use unloaded KV blocks"):
         worker.start_load_kv(MagicMock(name="stream"))
+
+    event_result_future.assert_called_once_with(
+        worker._req_client.retrieve.return_value
+    )
 
     raw_future.to_device_future.assert_called_once_with(
         device="cpu",
@@ -106,11 +139,15 @@ def test_lookup_uses_block_aligned_server_chunk_size(
     """TensorRT-LLM lookup boundaries use the aligned server minimum."""
     module = trt_mp_module
     client = MagicMock(name="req_client")
-    client.get_chunk_size.return_value.result.return_value = 250
-    client.query_prefetch_status.return_value.result.return_value = 0
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=250)
+    )
+    client.query_prefetch_status.return_value.result.return_value = (
+        lookup_pb.QueryPrefetchStatusResponse(chunk_count=0)
+    )
     monkeypatch.setattr(
-        module.RequestClientFactory,
-        "create",
+        module,
+        "GrpcMultiprocessClient",
         MagicMock(return_value=client),
     )
     llm_args = SimpleNamespace(
@@ -124,11 +161,12 @@ def test_lookup_uses_block_aligned_server_chunk_size(
     request = SimpleNamespace(request_id=7, get_tokens=lambda beam: list(range(300)))
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert client.lookup.call_args.args[0].end == 256
+    assert client.lookup.call_args.args[0].key.end == 256
 
 
 def test_store_wait_retains_event_on_raw_future(
     trt_mp_module,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A timed store keeps its exported event alive on the raw future."""
     module = trt_mp_module
@@ -142,7 +180,7 @@ def test_store_wait_retains_event_on_raw_future(
     worker._mq_timeout = 5.0
     worker._instance_id = 42
     worker._device = "cpu"
-    worker._create_key = MagicMock(return_value=SimpleNamespace())
+    worker._create_key = MagicMock(return_value=_KEY)
 
     event = MagicMock(name="event")
     event.ipc_handle.return_value = b"producer-event"
@@ -157,9 +195,12 @@ def test_store_wait_retains_event_on_raw_future(
     device_future.result.return_value = True
     raw_future = MagicMock(name="raw_future")
     raw_future.to_device_future.return_value = device_future
-    worker._req_client.store.return_value = raw_future
+    event_result_future = MagicMock(return_value=raw_future)
+    monkeypatch.setattr(module, "event_result_future", event_result_future)
 
     worker.wait_for_save(MagicMock(name="stream"))
+
+    event_result_future.assert_called_once_with(worker._req_client.store.return_value)
 
     raw_future.to_device_future.assert_called_once_with(
         device="cpu",
@@ -183,12 +224,16 @@ def test_lookup_carries_trt_prefix_hit_hint(trt_mp_module) -> None:
     scheduler._model_name = "m"
     scheduler._world_size = 1
     scheduler._req_client = MagicMock(name="req_client")
-    scheduler._req_client.query_prefetch_status.return_value.result.return_value = 0
+    scheduler._req_client.query_prefetch_status.return_value.result.return_value = (
+        lookup_pb.QueryPrefetchStatusResponse(chunk_count=0)
+    )
     request = SimpleNamespace(request_id=7, get_tokens=lambda beam: list(range(16)))
 
     assert scheduler.get_num_new_matched_tokens(request, 4) == (0, False)
 
-    lookup_key = scheduler._req_client.lookup.call_args.args[0]
+    lookup_key = cache_key_from_proto(
+        scheduler._req_client.lookup.call_args.args[0].key
+    )
     assert lookup_key.request_configs == {"lmcache.hint.engine_computed_tokens": 4}
 
 
@@ -236,14 +281,32 @@ def test_retrieve_covers_only_the_locked_range(
     """A lookup hit frees the chunks inside TensorRT-LLM's prefix and
     retrieves the rest, so each lookup lock is released exactly once."""
     module = trt_mp_module
-    client = MagicMock(spec=module.RequestClient)
-    client.get_chunk_size.return_value.result.return_value = 16
-    client.query_prefetch_status.return_value.result.return_value = cached
+    client = MagicMock()
+    client.get_chunk_size.return_value.result.return_value = (
+        management_pb.GetChunkSizeResponse(chunk_size=16)
+    )
+    client.query_prefetch_status.return_value.result.return_value = (
+        lookup_pb.QueryPrefetchStatusResponse(chunk_count=cached)
+    )
+    retrieved: MessagingFuture[lmcache_driven_pb.RetrieveResponse] = MessagingFuture()
+    retrieved.set_result(
+        lmcache_driven_pb.RetrieveResponse(
+            result=common_pb.EventIpcHandleResult(success=True)
+        )
+    )
+    client.retrieve.return_value = retrieved
     monkeypatch.setattr(
-        module.RequestClientFactory, "create", MagicMock(return_value=client)
+        module, "GrpcMultiprocessClient", MagicMock(return_value=client)
     )
     monkeypatch.setattr(module, "RawCudaIPCWrapper", MagicMock())
-    monkeypatch.setattr(module, "get_event_ipc_backend", MagicMock())
+    monkeypatch.setattr(
+        module, "device_ipc_to_proto", lambda _: common_pb.DeviceIpcWrapper()
+    )
+    event_backend = MagicMock(name="event_backend")
+    event_backend.export_event.return_value = b"producer-event"
+    monkeypatch.setattr(
+        module, "get_event_ipc_backend", MagicMock(return_value=event_backend)
+    )
     monkeypatch.setattr(
         "transformers.AutoConfig.from_pretrained",
         lambda name: SimpleNamespace(hidden_size=128, num_attention_heads=8),
@@ -277,11 +340,13 @@ def test_retrieve_covers_only_the_locked_range(
     worker.start_load_kv(MagicMock())
 
     if start:
-        free_key = client.free_lookup_locks.call_args.args[0]
+        free_key = client.free_lookup_locks.call_args.args[0].key
         assert (free_key.start, free_key.end) == (0, start)
     else:
         client.free_lookup_locks.assert_not_called()
-    key, _, block_ids, _, skip_first_n_tokens = client.retrieve.call_args.args
-    assert (key.start, key.end) == (start, cached)
-    assert block_ids == [list(range(start // 4, cached // 4))]
-    assert skip_first_n_tokens == skip
+    (retrieve,) = client.retrieve.call_args.args
+    assert (retrieve.key.start, retrieve.key.end) == (start, cached)
+    assert block_ids_from_proto(retrieve.gpu_block_ids) == [
+        list(range(start // 4, cached // 4))
+    ]
+    assert retrieve.skip_first_n_tokens == skip

@@ -14,12 +14,13 @@ when the server is started with
 # Standard
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 import math
 import threading
 import time
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -50,12 +51,26 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
-from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, KVCache
 from lmcache.v1.platform.cache_context import create_cache_context
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
+)
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
+from lmcache.v1.transport.grpc.messages import (
+    cache_key_from_proto,
+    engine_group_info_from_proto,
 )
 from lmcache.v1.transport.qstore import QRingInfo
 import lmcache.lmcache_native as lmcache_native
@@ -458,6 +473,51 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
     @request_handler()
     def register_q_cache(
+        self, request: qstore_pb.RegisterQCacheRequest
+    ) -> qstore_pb.RegisterQCacheResponse:
+        """Register the paged Q ring tensors for a given worker instance ID.
+
+        Args:
+            request: A ``RegisterQCacheRequest`` with these fields:
+                instance_id: The worker instance ID (shared with its KV cache).
+                q_caches: The Q ring tensor wrappers from the serving engine.
+                model_name: The query-specific model name (e.g. "<model>##query").
+                world_size: The world size associated with the Q ring.
+                engine_type: Which serving engine produced the caches.
+                    Forwarded to GPUCacheContext for format detection.
+                layout_hints: See LayoutHints.  Forwarded to
+                    GPUCacheContext for GPU KV format detection.
+                engine_group_infos: Engine-neutral KV cache group metadata
+                    (already decoded by the request transport).
+                chunk_size: Effective logical tokens per LMCache chunk, or
+                    ``None`` to use the server default.
+
+        Raises:
+            ValueError: If the chunk size is invalid, conflicts with an
+                existing model layout, or the instance is already registered
+                with different metadata.
+        """
+        self.register_ring(
+            request.instance_id,
+            [
+                DeviceIPCWrapper.Deserialize(item.descriptor_payload)
+                for item in request.kv_cache
+            ],
+            request.model_name,
+            request.world_size,
+            EngineType(request.engine_type),
+            cast(
+                LayoutHints,
+                msgspec.msgpack.decode(request.encoded_layout_hints, type=dict)
+                if request.encoded_layout_hints
+                else {},
+            ),
+            [engine_group_info_from_proto(item) for item in request.engine_group_infos],
+            request.chunk_size if request.HasField("chunk_size") else None,
+        )
+        return qstore_pb.RegisterQCacheResponse()
+
+    def register_ring(
         self,
         instance_id: int,
         q_caches: KVCache,
@@ -579,12 +639,16 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         )
 
     @request_handler()
-    def unregister_q_cache(self, instance_id: int) -> None:
+    def unregister_q_cache(
+        self, request: lmcache_driven_pb.UnregisterQCacheRequest
+    ) -> lmcache_driven_pb.UnregisterKvCacheResponse:
         """Unregister the paged Q ring tensors for a given worker instance ID.
 
         Args:
-            instance_id: The worker instance ID (shared with its KV cache).
+            request: A ``UnregisterQCacheRequest`` with these fields:
+                instance_id: The worker instance ID (shared with its KV cache).
         """
+        instance_id = request.instance_id
         with self._lock:
             popped = [
                 e for e in (self._q_contexts.pop(instance_id, None),) if e is not None
@@ -592,41 +656,35 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             self._q_rings.pop(instance_id, None)
         if not popped:
             logger.warning("No registered Q ring found for instance ID %d", instance_id)
-            return
+            return lmcache_driven_pb.UnregisterKvCacheResponse()
 
         # No scalar binding: `popped` must stay the only reference so
         # _release_entries' reclaim actually unmaps the IPC segments.
         self._release_entries(popped)
         logger.info("Unregistered Q ring for instance ID %d", instance_id)
+        return lmcache_driven_pb.UnregisterKvCacheResponse()
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def store_q(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        gpu_block_ids: list[list[int]],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
+        self, request: lmcache_driven_pb.StoreRequest
+    ) -> lmcache_driven_pb.StoreResponse:
         """Store the paged Q ring blocks to CPU.
 
         Args:
-            key: The IPC key for the Q ring blocks.
-                Must have worker_id != None (worker store operation).
-            instance_id: The worker instance ID (such as PID).
-            gpu_block_ids: Q ring block IDs to store, indexed by LMCache KV
-                group index.
-            event_ipc_handle: The IPC handle of the event to wait on.
+            request: A ``StoreRequest`` with these fields:
+                key: The IPC key for the Q ring blocks.
+                    Must have worker_id != None (worker store operation).
+                instance_id: The worker instance ID (such as PID).
+                gpu_block_ids: Q ring block IDs to store, indexed by LMCache KV
+                    group index.
+                event_ipc_handle: The IPC handle of the event to wait on.
 
         Returns:
-            A tuple where the first element is the IPC handle of the event
-            that signals the completion of the store operation, and the second
-            element indicates whether the store operation completed without a
-            fatal error (not whether every requested chunk was stored; see
-            Notes).
+            ``result``: the IPC handle of the event that signals the completion
+            of the store operation, and whether the store operation completed
+            without a fatal error (not whether every requested chunk was
+            stored; see Notes).
 
         Raises:
             ValueError: If no Q ring is registered for the given instance ID.
@@ -640,6 +698,10 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             and the engine recomputes. The boolean result reports whether the
             store completed without such a failure.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        gpu_block_ids = [list(item.block_ids) for item in request.gpu_block_ids]
+        event_ipc_handle = request.event_ipc_handle
         st = time.perf_counter()
 
         entry = self.get_and_touch_context_entry(instance_id)
@@ -698,7 +760,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                     blocks_per_chunk,
                 )
                 event_backend.record_event(event, cache_context.stream)
-                return event_backend.export_event(event, cache_context.device), False
+                return lmcache_driven_pb.StoreResponse(
+                    result=common_pb.EventIpcHandleResult(
+                        event_ipc_handle=event_backend.export_event(
+                            event, cache_context.device
+                        ),
+                        success=False,
+                    )
+                )
 
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
                 cache_context, gpu_block_ids
@@ -817,7 +886,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 num_chunks * chunk_size,
                 ed - st,
             )
-        return event_backend.export_event(event, cache_context.device), store_succeeded
+        return lmcache_driven_pb.StoreResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=event_backend.export_event(
+                    event, cache_context.device
+                ),
+                success=store_succeeded,
+            )
+        )
 
     def _track_store_completion(
         self, instance_id: int, gpu_block_ids: list[list[int]]
@@ -841,32 +917,65 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
     @request_handler()
     def report_q_ring_state(
-        self,
-        instance_id: int,
-        worker_id: int,
-        used_blocks: list[int],
-        num_alloc: int,
-    ) -> None:
+        self, request: qstore_pb.ReportQRingStateRequest
+    ) -> qstore_pb.ReportQRingStateResponse:
         """At the end of step, report the allocated blocks in the Q ring.
 
         Args:
-            instance_id: The worker instance the ring is registered under.
-            worker_id: The worker's rank.
-            used_blocks: The ring's used blocks at the end of the step.
-            num_alloc: The ring's allocation count; a report with fewer
-                allocations is older and ignored.
+            request: A ``ReportQRingStateRequest`` with these fields:
+                instance_id: The worker instance the ring is registered under.
+                worker_id: The worker's rank.
+                used_blocks: The ring's used blocks at the end of the step.
+                num_alloc: The ring's allocation count; a report with fewer
+                    allocations is older and ignored.
         """
+        instance_id = request.instance_id
+        worker_id = request.worker_id
+        used_blocks = list(request.used_blocks)
+        num_alloc = request.num_alloc
         with self._lock:
             state = self._q_rings.get(instance_id)
             if state is None or num_alloc < state.num_alloc:
-                return
+                return qstore_pb.ReportQRingStateResponse()
             state.reconcile_completed_stores()
             state.used_blocks = set(used_blocks)
             state.worker_id = worker_id
             state.num_alloc = num_alloc
+        return qstore_pb.ReportQRingStateResponse()
 
     @request_handler()
-    def get_q_ring(self, model_name: str, world_size: int) -> list[QRingInfo]:
+    def get_q_ring(
+        self, request: qstore_pb.GetQRingRequest
+    ) -> qstore_pb.GetQRingResponse:
+        """Return the Q rings registered for a model, one per worker.
+
+        Args:
+            request: A ``GetQRingRequest`` with these fields:
+                model_name: The query model name (``<model>##query``).
+                world_size: The world size of the registration.
+
+        Returns:
+            ``result``: one entry per registered worker, sorted by rank.
+        """
+        return qstore_pb.GetQRingResponse(
+            result=[
+                qstore_pb.QRingInfo(
+                    instance_id=item.instance_id,
+                    worker_id=item.worker_id,
+                    q_caches=[
+                        common_pb.DeviceIpcWrapper(
+                            descriptor_payload=DeviceIPCWrapper.Serialize(item)
+                        )
+                        for item in item.q_caches
+                    ],
+                    used_blocks=item.used_blocks,
+                    num_alloc=item.num_alloc,
+                )
+                for item in self._snapshot_rings(request.model_name, request.world_size)
+            ]
+        )
+
+    def _snapshot_rings(self, model_name: str, world_size: int) -> list[QRingInfo]:
         """Return the Q rings registered for a model, one per worker.
 
         Args:
@@ -1132,36 +1241,34 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             (instance_id, import_token),
         )
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def sdk_retrieve(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        object_group_ids: list[int],
-        piece_ids: list[int],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
+        self, request: qstore_pb.SDKRetrieveRequest
+    ) -> qstore_pb.SDKRetrieveResponse:
         """Copy the engine's L1 objects, as bytes, into free Q ring pieces in
         QRingBuffer. Retrieve and store (QKV transfer) must not happen when
         vLLM is decoding a request.
 
         Args:
-            key: The KV model's key; its range's objects are read.
-            instance_id: The worker instance whose ring is written.
-            object_group_ids: The object groups to read, every chunk of each.
-            piece_ids: Pieces to write, ``block * num_layers + layer``: the
-                objects of each group in ascending group order, chunk after
-                chunk, each object's bytes over its pieces in order.
-            event_ipc_handle: The IPC handle of the caller's event to wait on.
+            request: A ``SDKRetrieveRequest`` with these fields:
+                key: The KV model's key; its range's objects are read.
+                instance_id: The worker instance whose ring is written.
+                object_group_ids: The object groups to read, every chunk of each.
+                piece_ids: Pieces to write, ``block * num_layers + layer``: the
+                    objects of each group in ascending group order, chunk after
+                    chunk, each object's bytes over its pieces in order.
+                event_ipc_handle: The IPC handle of the caller's event to wait on.
 
         Returns:
-            The completion event's IPC handle and whether every object was
-            copied. The handle is empty when no device work was submitted.
+            ``result``: the completion event's IPC handle and whether every
+            object was copied. The handle is empty when no device work was submitted.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        object_group_ids = list(request.object_group_ids)
+        piece_ids = list(request.piece_ids)
+        event_ipc_handle = request.event_ipc_handle
         st = time.perf_counter()
         prepared = self._prepare_sdk_transfer(
             "SDK_RETRIEVE", key, instance_id, object_group_ids, piece_ids
@@ -1175,7 +1282,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                     "Failed to release SDK_RETRIEVE locks for request_id=%s",
                     key.request_id,
                 )
-            return b"", False
+            return qstore_pb.SDKRetrieveResponse(
+                result=common_pb.EventIpcHandleResult(
+                    event_ipc_handle=b"", success=False
+                )
+            )
         ring, _, pieces, plan = prepared
         cache_context = ring.cache_context
         event_backend = ring.event_backend
@@ -1233,42 +1344,51 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 len(retained),
                 time.perf_counter() - st,
             )
-        return event_backend.export_event(event, cache_context.device), succeeded
+        return qstore_pb.SDKRetrieveResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=event_backend.export_event(
+                    event, cache_context.device
+                ),
+                success=succeeded,
+            )
+        )
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def sdk_store(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        object_group_ids: list[int],
-        piece_ids: list[int],
-        event_ipc_handle: bytes,
-    ) -> tuple[bytes, bool]:
+        self, request: qstore_pb.SDKStoreRequest
+    ) -> qstore_pb.SDKStoreResponse:
         """Store the engine's objects, written as bytes into Q ring pieces in
         the QRingBuffer.
 
         Args:
-            key: The KV model's key; its range's objects are written.
-            instance_id: The worker instance whose ring is read.
-            object_group_ids: The object groups to write, every chunk of each.
-            piece_ids: The objects' pieces, in ``sdk_retrieve``'s order.
-            event_ipc_handle: The IPC handle of the caller's event to wait on.
+            request: A ``SDKStoreRequest`` with these fields:
+                key: The KV model's key; its range's objects are written.
+                instance_id: The worker instance whose ring is read.
+                object_group_ids: The object groups to write, every chunk of each.
+                piece_ids: The objects' pieces, in ``sdk_retrieve``'s order.
+                event_ipc_handle: The IPC handle of the caller's event to wait on.
 
         Returns:
-            The completion event's IPC handle and whether the store completed
-            without a failure. The handle is empty when no device work was
-            submitted.
+            ``result``: the completion event's IPC handle and whether the
+            store completed without a failure. The handle is empty when no
+            device work was submitted.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        object_group_ids = list(request.object_group_ids)
+        piece_ids = list(request.piece_ids)
+        event_ipc_handle = request.event_ipc_handle
         st = time.perf_counter()
         prepared = self._prepare_sdk_transfer(
             "SDK_STORE", key, instance_id, object_group_ids, piece_ids
         )
         if prepared is None:
-            return b"", False
+            return qstore_pb.SDKStoreResponse(
+                result=common_pb.EventIpcHandleResult(
+                    event_ipc_handle=b"", success=False
+                )
+            )
         ring, kv, pieces, plan = prepared
         cache_context = ring.cache_context
         event_backend = ring.event_backend
@@ -1324,4 +1444,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 len(all_dict),
                 time.perf_counter() - st,
             )
-        return event_backend.export_event(event, cache_context.device), succeeded
+        return qstore_pb.SDKStoreResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=event_backend.export_event(
+                    event, cache_context.device
+                ),
+                success=succeeded,
+            )
+        )

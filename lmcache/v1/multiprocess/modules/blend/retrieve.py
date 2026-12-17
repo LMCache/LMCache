@@ -43,11 +43,19 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
     _CBRopeState,
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
 )
+from lmcache.v1.transport.grpc._proto_gen import common_pb2 as common_pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -587,11 +595,64 @@ class RetrieveMixin:
                 )
         return len(release_keys)
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def cb_retrieve_pre_computed(
+        self, request: blend_pb.CbRetrievePreComputedRequest
+    ) -> blend_pb.CbRetrievePreComputedResponse:
+        """Scatter every matched token range into the request's paged KV.
+
+        Fills tmp slots from the lookup's prefetched chunks, K-only re-RoPEs
+        the shifted subset, then writes per-token via the slot kernel — so
+        non-block-aligned matches and partial vLLM blocks shared with
+        recomputed tokens are written correctly. Scatter is all-or-nothing:
+        defer while the allocation covers no matched token (vLLM calls this
+        per block-alloc round), fail with scatter_ran=False when it covers
+        only part. Never a partial scatter.
+
+        Args:
+            request: A ``CbRetrievePreComputedRequest`` with these fields:
+                key: The request key.
+                cb_match_result: Matched ranges to scatter, any order.
+                gpu_block_ids: One block table per engine group, indexed by
+                    ``EngineGroupInfo.engine_group_id``.
+                instance_id: Target KV-cache instance.
+                event_ipc_handle: IPC handle to the forward's CUDA event.
+
+        Returns:
+            ``result``: the scatter-complete event handle and whether the scatter ran.
+
+        Raises:
+            ValueError: If the instance has no registered KV cache or rope
+                state.
+
+        Note:
+            ``gpu_block_ids`` may be partially allocated — some non-prefix
+            matches can lie beyond the allocated bound; they defer or fail
+            the scatter per the all-or-nothing rule above.
+        """
+        event_handle, success = self._scatter_matched_ranges(
+            cache_key_from_proto(request.key),
+            [
+                CBMatchResult(
+                    old_st=item.old_st,
+                    old_ed=item.old_ed,
+                    cur_st=item.cur_st,
+                    cur_ed=item.cur_ed,
+                    hash=item.hash,
+                )
+                for item in request.cb_match_result
+            ],
+            [list(item.block_ids) for item in request.gpu_block_ids],
+            request.instance_id,
+            request.event_ipc_handle,
+        )
+        return blend_pb.CbRetrievePreComputedResponse(
+            result=common_pb.EventIpcHandleResult(
+                event_ipc_handle=event_handle, success=success
+            )
+        )
+
+    def _scatter_matched_ranges(
         self,
         key: IPCCacheServerKey,
         cb_match_result: list[CBMatchResult],

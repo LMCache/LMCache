@@ -24,11 +24,16 @@ from lmcache.v1.multiprocess.modules.blend.rope import (
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
 
 logger = init_logger(__name__)
 
 
 # Default for the wire-typed group_rot parameter; never mutated.
+
+
 _EMPTY_GROUP_ROT: list[list[int]] = []
 _EMPTY_GROUP_HEAD_SIZE: list[int] = []
 
@@ -53,6 +58,55 @@ class RegistrationMixin:
 
     @request_handler()
     def cb_register_rope(
+        self, request: blend_pb.CbRegisterRopeRequest
+    ) -> blend_pb.CbRegisterRopeResponse:
+        """Attach CB re-RoPE state to a registered KV-cache instance.
+
+        Idempotent; requires a prior ``REGISTER_KV_CACHE``. Strips any baked-in
+        YaRN/longrope mscale so re-RoPE stays a pure rotation.
+
+        Args:
+            request: A ``CbRegisterRopeRequest`` with these fields:
+                instance_id: KV-cache instance to attach rope state to.
+                cos_sin_caches_ipc: IPC handles to vLLM's cos/sin rope cache(s),
+                    one per distinct rope.
+                head_size: Rotary head dimension.
+                is_neox_style: True for NeoX (contiguous halves), else GPT-J.
+                group_to_cache: Per-engine-group index into the caches list;
+                    ``-1`` skips re-RoPE for that group; empty means every
+                    group uses cache 0.
+                group_rot: Per-engine-group rotation window ``(offset_elems,
+                    width_elems)``, or ``None`` per entry to skip that group.
+                    Empty/omitted = legacy inference (rotate ``head_size`` dims at
+                    offset 0). MLA models must declare this: a single-plane MLA
+                    row is indistinguishable from a key-only cache to the legacy
+                    inference and would get its content dims rotated.
+                group_head_size: Per-engine-group scatter head size. Empty means
+                    ``head_size`` covers every group.
+                kv_quant: fp8 flavor of the paged KV (``"fp8_e4m3"`` /
+                    ``"fp8_e5m2"``); empty for unquantized KV.
+
+        Raises:
+            ValueError: On a missing KV cache, bad ``group_to_cache``
+                coverage, a malformed ``group_rot`` entry, or an unknown
+                ``kv_quant`` flavor.
+        """
+        self._attach_rope(
+            request.instance_id,
+            [
+                DeviceIPCWrapper.Deserialize(item.descriptor_payload)
+                for item in request.cos_sin_caches_ipc
+            ],
+            request.head_size,
+            request.is_neox_style,
+            list(request.group_to_cache),
+            [list(item.values) for item in request.group_rot],
+            list(request.group_head_size),
+            request.kv_quant,
+        )
+        return blend_pb.CbRegisterRopeResponse()
+
+    def _attach_rope(
         self,
         instance_id: int,
         cos_sin_caches_ipc: list[DeviceIPCWrapper],
@@ -219,12 +273,16 @@ class RegistrationMixin:
             logger.debug("CB plan pre-warm skipped", exc_info=True)
 
     @request_handler()
-    def cb_unregister_rope(self, instance_id: int) -> None:
-        """Drop the instance's CB rope state; the paged KV cache stays intact."""
+    def cb_unregister_rope(
+        self, request: blend_pb.CbUnregisterRopeRequest
+    ) -> blend_pb.CbUnregisterRopeResponse:
+        """Drop the instance's CB rope state while retaining its paged KV cache."""
+        instance_id = request.instance_id
         self._cb_rope_state.pop(instance_id, None)
         if self._transfer_module.get_and_touch_context_entry(instance_id) is None:
             logger.warning(
                 "cb_unregister_rope: instance %d not registered", instance_id
             )
-            return
-        logger.info("Unregistered CB rope state for instance %d", instance_id)
+        else:
+            logger.info("Unregistered CB rope state for instance %d", instance_id)
+        return blend_pb.CbUnregisterRopeResponse()
