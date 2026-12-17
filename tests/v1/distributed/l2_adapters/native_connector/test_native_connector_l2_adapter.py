@@ -9,6 +9,7 @@ C++ IStorageConnector interface, so no Redis or C++ build is needed.
 # Standard
 from types import ModuleType
 from typing import Iterator
+from unittest.mock import patch
 import ctypes
 import logging
 import os
@@ -29,6 +30,9 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2AdapterListener
+from lmcache.v1.distributed.l2_adapters import (
+    native_connector_l2_adapter as native_connector_module,
+)
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     NativeConnectorL2Adapter,
     _obj_to_memoryview,
@@ -560,6 +564,104 @@ class TestStoreInterface:
 
         completed = adapter.pop_completed_store_tasks()
         assert completed[task_id].is_successful()
+
+
+class TestStoreAdmission:
+    def test_skip_rejects_before_buffer_conversion_and_logs_transition(self) -> None:
+        """A closed native admission gate fails without touching the buffer."""
+
+        class AdmissionClient(MockNativeConnector):
+            admission = "SKIP"
+
+            def store_admission(self) -> str:
+                return self.admission
+
+            def report_status(self) -> dict[str, str]:
+                return {"store_admission": self.admission}
+
+        client = AdmissionClient()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        try:
+            with (
+                patch.object(
+                    native_connector_module,
+                    "_obj_to_memoryview",
+                    side_effect=AssertionError("rejected buffer was converted"),
+                ),
+                patch.object(native_connector_module.logger, "warning") as warning,
+                patch.object(native_connector_module.logger, "info") as info,
+            ):
+                task_id = adapter.submit_store_task(
+                    [create_object_key(1)], [create_memory_obj()]
+                )
+                assert wait_for_event_fd(adapter.get_store_event_fd())
+                assert not adapter.pop_completed_store_tasks()[task_id].is_successful()
+                assert adapter.report_status()["store_rejected_skip_total"] == 1
+                assert warning.call_count == 1
+
+                client.admission = "OK"
+                assert adapter.report_status()["native"]["store_admission"] == "OK"
+                assert info.call_count == 1
+        finally:
+            adapter.close()
+
+    def test_report_status_does_not_control_store_admission(self) -> None:
+        """A status-only connector does not opt in to rejecting writes."""
+
+        class StatusOnlyClient(MockNativeConnector):
+            def report_status(self) -> dict[str, str]:
+                return {"store_admission": "SKIP"}
+
+        adapter = NativeConnectorL2Adapter(StatusOnlyClient(), _MEMORY_TAGS)
+        try:
+            task_id = adapter.submit_store_task(
+                [create_object_key(3)], [create_memory_obj()]
+            )
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[task_id].is_successful()
+        finally:
+            adapter.close()
+
+    def test_report_status_queries_admission_when_native_snapshot_omits_it(
+        self,
+    ) -> None:
+        """A connector may expose admission without including it in status."""
+
+        class SnapshotClient(MockNativeConnector):
+            admission_calls = 0
+
+            def report_status(self) -> dict[str, int]:
+                return {"queued_store_bytes": 1024}
+
+            def store_admission(self) -> str:
+                self.admission_calls += 1
+                return "SKIP"
+
+        client = SnapshotClient()
+        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        try:
+            status = adapter.report_status()
+            assert status["native"] == {
+                "queued_store_bytes": 1024,
+                "store_admission": "SKIP",
+            }
+            assert client.admission_calls == 1
+        finally:
+            adapter.close()
+
+    def test_invalid_store_admission_is_rejected_at_native_boundary(self) -> None:
+        """An opted-in connector must return a documented admission value."""
+
+        class InvalidAdmissionClient(MockNativeConnector):
+            def store_admission(self) -> str:
+                return "BUSY"
+
+        adapter = NativeConnectorL2Adapter(InvalidAdmissionClient(), _MEMORY_TAGS)
+        try:
+            with pytest.raises(ValueError, match="store_admission"):
+                adapter.submit_store_task([create_object_key(4)], [create_memory_obj()])
+        finally:
+            adapter.close()
 
 
 # =============================================================================

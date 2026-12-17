@@ -41,6 +41,19 @@ I/O queue depth on a single Python thread.
   ``num_read_workers`` x object size, so ``num_read_workers`` must be
   large enough for the budget to bind.  Sizing notes:
   ``docs/design/v1/distributed/l2_adapters/fs_native_read_depth.md``.
+- ``store_queue_max_bytes`` (int, default ``0``): Maximum bytes of write data
+  waiting in the queue. At the limit, new stores to this L2 fail until queued
+  bytes fall to half the limit or less. The snapshot-based limit can be exceeded;
+  it does not cancel submitted writes or interrupt a blocked filesystem call.
+  ``0`` disables this check.
+- ``store_stall_timeout_ms`` (int, default ``0``): If a write worker completes
+  no key within this many milliseconds, treat it as a suspected silent write
+  failure and stop accepting new stores to this L2. The progress timestamp is
+  updated after each key completes; admission is rechecked on the next store
+  or status query. ``0`` disables this check.
+``report_status()`` shows the admission state (``OK``, ``SKIP`` or ``STOP``),
+queue and progress metrics, and cumulative rejection counts. Observed state
+changes are logged. Rejected stores do not create a copy through that submission.
 
 .. important::
 
@@ -90,6 +103,9 @@ I/O queue depth on a single Python thread.
 
     # O_DIRECT for real-disk benchmarking
     --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "num_workers": 32, "use_odirect": true}'
+
+    # Example only: set write admission limits for this FS Native L2
+    --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "store_queue_max_bytes": 1073741824, "store_stall_timeout_ms": 30000}'
 
 **Buffer-only mode example.**  L1 acts as a pure write buffer that
 absorbs the peak burst of in-flight chunks while the C++ worker pool

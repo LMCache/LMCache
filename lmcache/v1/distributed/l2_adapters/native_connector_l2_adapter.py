@@ -22,8 +22,9 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
+from enum import Enum
 from functools import cache
-from typing import Any
+from typing import Any, Callable
 import ctypes
 import select
 import threading
@@ -42,6 +43,14 @@ from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+
+class NativeStoreAdmission(str, Enum):
+    """Optional native connector decision for accepting a new store task."""
+
+    OK = "OK"
+    SKIP = "SKIP"
+    STOP = "STOP"
 
 
 @cache
@@ -138,6 +147,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
       - drain_completions()
           -> list[tuple[int, bool, str, list[bool]|None]]
       - close()
+    An optional ``store_admission() -> str`` returns ``OK``, ``SKIP``, or
+    ``STOP``; connectors without it admit stores as before.
     """
 
     # Operation type tags for the pending-ops map
@@ -180,6 +191,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
+        native_store_admission = getattr(native_client, "store_admission", None)
+        self._store_admission_query: Callable[[], str] | None = (
+            native_store_admission if callable(native_store_admission) else None
+        )
         self._client_fd: int = int(native_client.event_fd())
         self._type_name: str = type_name or type(native_client).__name__
         self._extra_status: dict[str, Any] = dict(extra_status or {})
@@ -228,6 +243,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
         # Task ID counter
         self._next_task_id: L2TaskId = 0
+        self._last_observed_store_admission = NativeStoreAdmission.OK
+        self._store_rejected_skip_total = 0
+        self._store_rejected_stop_total = 0
 
         # Lock for all shared state above
         self._lock = threading.Lock()
@@ -263,6 +281,13 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
+        with self._lock:
+            admission = self._native_store_admission()
+            if admission != NativeStoreAdmission.OK:
+                task_id = self._complete_rejected_store(admission)
+                self._store_efd.notify()
+                return task_id
+
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
             _obj_to_memoryview(
@@ -440,13 +465,34 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
               * ``type`` (str): Stable adapter type label, supplied by the
                 factory or derived from the native client class name.
             Plus any caller-supplied ``extra_status`` fields (e.g. backend
-            configuration like ``base_path``, ``num_workers``).
+            configuration like ``base_path``, ``num_workers``). Native clients
+            may also supply a backend-specific ``native`` status dictionary.
+            For clients reporting store admission, the dict additionally has
+            ``store_rejected_skip_total`` and ``store_rejected_stop_total``.
         """
         status: dict[str, Any] = {
             "is_healthy": (self._demux_thread.is_alive() and not self._stop.is_set()),
             "type": self._type_name,
         }
         status.update(self._extra_status)
+        with self._lock:
+            native_report = getattr(self._client, "report_status", None)
+            reported = native_report() if callable(native_report) else None
+            native_status = dict(reported) if reported is not None else None
+            if self._store_admission_query is not None:
+                if native_status is None:
+                    native_status = {}
+                raw_admission = (
+                    native_status["store_admission"]
+                    if "store_admission" in native_status
+                    else self._store_admission_query()
+                )
+                admission = self._observe_store_admission(raw_admission)
+                status["store_rejected_skip_total"] = self._store_rejected_skip_total
+                status["store_rejected_stop_total"] = self._store_rejected_stop_total
+                native_status["store_admission"] = admission.value
+            if native_status is not None:
+                status["native"] = native_status
         return status
 
     # ---------------------------------------------------------------
@@ -470,6 +516,45 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
     # Internal helpers
     # ---------------------------------------------------------------
+
+    def _native_store_admission(self) -> NativeStoreAdmission:
+        """Query, validate, and record native admission."""
+        query = self._store_admission_query
+        if query is None:
+            return NativeStoreAdmission.OK
+        return self._observe_store_admission(query())
+
+    def _observe_store_admission(self, raw_admission: str) -> NativeStoreAdmission:
+        """Validate and log an observed admission."""
+        try:
+            admission = NativeStoreAdmission(raw_admission)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Unknown native store_admission: {raw_admission}"
+            ) from exc
+        previous = self._last_observed_store_admission
+        if admission != previous:
+            log = (
+                logger.info if admission == NativeStoreAdmission.OK else logger.warning
+            )
+            log(
+                "Native connector %s store admission changed: %s -> %s",
+                self._type_name,
+                previous.value,
+                admission.value,
+            )
+            self._last_observed_store_admission = admission
+        return admission
+
+    def _complete_rejected_store(self, admission: NativeStoreAdmission) -> L2TaskId:
+        """Publish a failed task and count its rejection."""
+        task_id = self._get_next_task_id()
+        self._completed_stores[task_id] = L2StoreResult(False, 0)
+        if admission == NativeStoreAdmission.SKIP:
+            self._store_rejected_skip_total += 1
+        else:
+            self._store_rejected_stop_total += 1
+        return task_id
 
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.
