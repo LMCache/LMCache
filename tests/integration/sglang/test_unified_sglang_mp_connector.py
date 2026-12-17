@@ -208,6 +208,20 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 assert engine_id == f"sglang-{connector.instance_id}"
                 assert heartbeat.register_recover_callback.call_args.args[0]()
                 assert transfer.register.call_args.kwargs["engine_id"] == engine_id
+            reduces_per_sync = 2 if parallel_axis == "tp_pp" else 1
+
+            def store_syncs(req_id: str, start: int) -> int:
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as red:
+                    op = connector.submit_store(
+                        req_id,
+                        list(range(start + 8)),
+                        [torch.arange(4, 12)] * 2,
+                        device_indices_start=start,
+                        cache_salt="",
+                    )
+                assert op is not None
+                return red.call_count
+
             for request_id, local_hit_tokens in (
                 ("covered", 16),
                 ("mixed", 16 - 4 * rank),
@@ -228,9 +242,14 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 else:
                     client.lookup.assert_not_called()
                 # Submission only shares the leader's status once per axis.
-                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
+                assert reduce.call_count == reduces_per_sync
+                assert store_syncs(request_id, 16) == reduces_per_sync
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
+
+            assert store_syncs("store-only", 0) == 2 * reduces_per_sync
+            assert store_syncs("store-only", 8) == reduces_per_sync
+            connector.finish_request("store-only")
     finally:
         dist.destroy_process_group()
 
@@ -1150,6 +1169,12 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
 
         self.assertIn("lookup-request", self.connector._active_sessions)
+        self.connector._req_client.end_session.side_effect = RuntimeError("rpc failed")
+        with self.assertRaisesRegex(RuntimeError, "rpc failed"):
+            self.connector.end_session("lookup-request")
+        self.assertNotIn("lookup-request", self.connector._active_sessions)
+        self.connector.end_session("lookup-request")
+        self.connector._req_client.end_session.assert_called_once_with("lookup-request")
 
     def test_lookup_carries_sglang_prefix_hit_hint(self):
         self.connector.chunk_size = 4
