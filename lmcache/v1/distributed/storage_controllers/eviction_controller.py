@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_L1_DELETE_BATCH_SIZE = 128
+
 
 class EvictionController(StorageControllerInterface):
     """
@@ -189,12 +191,18 @@ class L1EvictionController(EvictionController):
             self._publish_triggered(usage, watermark)
 
     def execute_eviction_action(self, action: EvictionAction):
-        if action.destination == EvictionDestination.DISCARD:
-            self._l1_manager.delete(action.keys)
-        else:
+        if action.destination != EvictionDestination.DISCARD:
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
-            self._l1_manager.delete(action.keys)
+
+        # A large discard can otherwise keep the L1 lock for a whole watermark
+        # cycle. Each delete rechecks live readers and transfer pins.
+        keys = action.keys
+        if len(keys) <= _L1_DELETE_BATCH_SIZE:
+            self._l1_manager.delete(keys)
+            return
+        for start in range(0, len(keys), _L1_DELETE_BATCH_SIZE):
+            self._l1_manager.delete(keys[start : start + _L1_DELETE_BATCH_SIZE])
 
 
 class L2AdapterEvictionState:
