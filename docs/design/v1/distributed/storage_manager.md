@@ -2,7 +2,7 @@
 
 Design notes for the prefetch entry points of
 `lmcache/v1/distributed/storage_manager.py`: `submit_prefetch_task`,
-`query_prefetch_status`, `wait_prefetch_status` and `abandon_prefetch_task`.
+`query_prefetch_status` and `abandon_prefetch_task`.
 The storage manager owns the request handle and the logging; planning, locking
 and loading live in the prefetch controller (see
 [`storage_controllers/prefetch_controller.md`](storage_controllers/prefetch_controller.md)).
@@ -32,7 +32,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 | Type | Purpose |
 |---|---|
 | `GroupedObjectKeys` | One row: `keys` (chunk-ordered, `keys[i]` covers tokens `[i*chunk, (i+1)*chunk)`), `object_group_id`, `layout_desc` (L1 write-buffer layout for L2 loads), `sliding_window_size` (`-1` full attention, `w >= 1` window), `num_kv_readers` (read locks per object of the row). |
-| `PrefetchTaskSpec` | `key_groups` (one `GroupedObjectKeys` per `(object group, kv rank)`, in any order; all of the same `group_size`), `fetching_policy`, `lock_mode`. |
+| `PrefetchTaskSpec` | `key_groups` (one `GroupedObjectKeys` per `(object group, kv rank)`, in any order; all of the same `group_size`), `fetching_policy`, `lock_mode`, and the optional completion callbacks `on_lookup_finished` and `on_prefetch_finished`. |
 | `FetchingPolicy` | `"prefix"`: only the longest prefix every row can serve under its window. `"full"`: every found cell of every row; rows are independent, so gaps within a row and columns some rows miss are both allowed. `"whole_chunk"`: like `"full"`, but only columns complete across all rows, with gaps between columns allowed. `"full"` and `"whole_chunk"` refuse sliding-window rows. |
 | `PrefetchLockMode` | `LOCK`: the caller reads the objects and releases them with `finish_read`. `NO_LOCK`: warm-up, nothing stays locked; loaded objects are permanent. |
 | `PrefetchHandle` | Opaque; carries `prefetch_request_id` (`-1` for an already-complete empty request), `external_request_id`, `total_requested_keys`, `submit_time` and the per-row `sliding_windows`. |
@@ -58,8 +58,33 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   Callers fold `hit_cells` with `bitmap_ops.fold_unfold_grouped(rows,
   windows)`, passing each row's own `sliding_window_size`, to get the chunk
   hit count.
-- `wait_prefetch_status(handle, timeout) -> bool` blocks until the result is
-  published or the timeout elapses; it does not consume the result.
+- There is no blocking wait. A caller that must not poll sets the spec's
+  completion callbacks, each called once:
+  `on_lookup_finished(found: list[Bitmap])` when the lookup phase is
+  finished (one bitmap per key group, a set bit meaning the key was found),
+  and `on_prefetch_finished(hits: list[Bitmap], l1_owners: dict[ObjectKey, L1ManagerId])`
+  when the result can be queried (the result's `hit_cells` and `l1_owners`).
+  For example, to wait with a timeout:
+
+  ```python
+  finished = threading.Event()
+  handle = sm.submit_prefetch_task(
+      PrefetchTaskSpec(
+          key_groups=rows,
+          on_prefetch_finished=lambda hits, l1_owners: finished.set(),
+      )
+  )
+  if finished.wait(timeout):
+      result = sm.query_prefetch_status(handle)
+  ```
+
+  The callbacks must not block and must not call back into the
+  StorageManager in a way that waits on the prefetch controller (adding or
+  removing an L2 adapter, closing). A caller should not assume which thread
+  runs a callback. No callback is called once `abandon_prefetch_task` has
+  returned. An exception a callback raises is logged and does not affect the
+  request. The callbacks are not recorded in traces, since callables cannot
+  be serialized: a replayed request has none.
 - `abandon_prefetch_task(handle) -> dict[ObjectKey, L1ManagerId]` gives up a task
   whose status nobody will query. For a finished task it drops the result and
   returns the read locks the caller must release (for example with
