@@ -11,7 +11,6 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -24,7 +23,22 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc.messages import (
+    block_ids_to_proto,
+    cache_key_to_proto,
+    device_ipc_to_proto,
+    event_result_future,
+)
 
 # Configuration constants
 SERVER_HOST = "localhost"
@@ -150,8 +164,37 @@ def create_cache_key(index: int, model: str = "testmodel") -> IPCCacheServerKey:
 BLOCKS_PER_KEY = 16
 
 
+def _register_request(
+    instance_id: int, client_context: "ClientContext"
+) -> lmcache_driven_pb.RegisterKvCacheRequest:
+    # No engine group infos are sent, so the server detects the geometry
+    # from the tensors (uncompressed).
+    return lmcache_driven_pb.RegisterKvCacheRequest(
+        instance_id=instance_id,
+        kv_cache=[device_ipc_to_proto(w) for w in client_context.get_kv_cache()],
+        model_name="testmodel",
+        world_size=1,
+        engine_type=EngineType.VLLM.value,
+        chunk_size=256,
+    )
+
+
+def _store_request(
+    key: IPCCacheServerKey,
+    instance_id: int,
+    gpu_block_ids: list[list[int]],
+    event_handle: bytes,
+) -> lmcache_driven_pb.StoreRequest:
+    return lmcache_driven_pb.StoreRequest(
+        key=cache_key_to_proto(key),
+        instance_id=instance_id,
+        gpu_block_ids=block_ids_to_proto(gpu_block_ids),
+        event_ipc_handle=event_handle,
+    )
+
+
 def lookup_all(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     timeout: float = DEFAULT_TIMEOUT,
 ) -> int:
@@ -164,14 +207,16 @@ def lookup_all(
     for key in keys:
         lookup_key = key.no_worker_id_version()
         # Phase 1: Submit lookup (server tracks by request_id, returns None)
-        client.lookup(lookup_key, 1).result(timeout=timeout)
+        client.lookup(
+            lookup_pb.LookupRequest(key=cache_key_to_proto(lookup_key), tp_size=1)
+        ).result(timeout=timeout)
         # Phase 2: Poll by request_id until done
         while True:
-            result = client.query_prefetch_status(lookup_key.request_id).result(
-                timeout=timeout
-            )
-            if result is not None:
-                total += result // CHUNK_SIZE
+            result = client.query_prefetch_status(
+                lookup_pb.QueryPrefetchStatusRequest(request_id=lookup_key.request_id)
+            ).result(timeout=timeout)
+            if result.HasField("chunk_count"):
+                total += result.chunk_count // CHUNK_SIZE
                 break
     return total
 
@@ -196,7 +241,7 @@ def _recorded_event_handle() -> bytes:
 
 
 def store_keys(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     instance_id: int,
     gpu_block_ids: list[int],
@@ -208,13 +253,15 @@ def store_keys(
         start = i * BLOCKS_PER_KEY
         end = start + BLOCKS_PER_KEY
         block_ids = gpu_block_ids[start:end]
-        future = client.store(key, instance_id, [block_ids], event_handle)
+        future = event_result_future(
+            client.store(_store_request(key, instance_id, [block_ids], event_handle))
+        )
         result = future.to_device_future().result(timeout=timeout)
         assert result is True, f"Store should succeed for key {i}"
 
 
 def retrieve_keys(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     keys: list[IPCCacheServerKey],
     instance_id: int,
     gpu_block_ids: list[int],
@@ -227,12 +274,15 @@ def retrieve_keys(
         start = i * BLOCKS_PER_KEY
         end = start + BLOCKS_PER_KEY
         block_ids = gpu_block_ids[start:end]
-        future = client.retrieve(
-            key,
-            instance_id,
-            [block_ids],
-            event_handle,
-            0,
+        future = event_result_future(
+            client.retrieve(
+                lmcache_driven_pb.RetrieveRequest(
+                    key=cache_key_to_proto(key),
+                    instance_id=instance_id,
+                    gpu_block_ids=block_ids_to_proto([block_ids]),
+                    event_ipc_handle=event_handle,
+                )
+            )
         )
         result = future.to_device_future().result(timeout=timeout)
         results.append(result)
@@ -318,12 +368,12 @@ def server_process(
 def client(
     server_process: mp.Process,
     request_transport: RequestTransport,
-) -> Generator[RequestClient, None, None]:
+) -> Generator[GrpcMultiprocessClient, None, None]:
     """
     Fixture that provides a request client for each test function.
     """
     server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
-    client = RequestClientFactory.create(server_url)
+    client = GrpcMultiprocessClient(server_url)
     yield client
     # Client cleanup
     client.close()
@@ -345,7 +395,7 @@ def client_context() -> Generator[ClientContext, None, None]:
 
 @pytest.fixture(scope="function")
 def registered_instance(
-    client: RequestClient, client_context: ClientContext
+    client: GrpcMultiprocessClient, client_context: ClientContext
 ) -> Generator[int, None, None]:
     """
     Fixture that registers a KV cache instance and returns the instance ID.
@@ -356,19 +406,9 @@ def registered_instance(
     # Register KV cache. No engine group infos are sent, so the server
     # detects ``slots_per_block`` from the tensors and treats every group
     # as uncompressed (``compress_ratio == 1``).
-    future = client.register_kv_cache(
-        instance_id,
-        client_context.get_kv_cache(),
-        "testmodel",
-        1,
-        EngineType.VLLM,
-        {},
-        [],
-        None,
-        256,
-    )
+    future = client.register_kv_cache(_register_request(instance_id, client_context))
     result = future.result(timeout=DEFAULT_TIMEOUT)
-    assert result is None, "Register should return None"
+    assert not result.HasField("result"), "Register should return no profile"
 
     yield instance_id
 
@@ -377,8 +417,12 @@ def registered_instance(
         # Fixture cleanup must restore the old test-isolation behavior:
         # retrieve paths can leave completed entries read-locked briefly, and
         # non-force clear intentionally preserves those objects.
-        client.clear(force=True).result(timeout=DEFAULT_TIMEOUT)
-        client.unregister_kv_cache(instance_id).result(timeout=DEFAULT_TIMEOUT)
+        client.clear(management_pb.ClearRequest(force=True)).result(
+            timeout=DEFAULT_TIMEOUT
+        )
+        client.unregister_kv_cache(
+            lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=instance_id)
+        ).result(timeout=DEFAULT_TIMEOUT)
     except Exception as e:
         print(f"Error during unregister: {e}")
 
@@ -396,7 +440,7 @@ def test_server_running(server_process: mp.Process):
 
 
 def test_register_unregister_kv_cache(
-    client: RequestClient, client_context: ClientContext
+    client: GrpcMultiprocessClient, client_context: ClientContext
 ):
     """
     Test registering and unregistering a KV cache.
@@ -405,27 +449,18 @@ def test_register_unregister_kv_cache(
 
     # Register. No engine group infos: geometry is detected from the
     # tensors (uncompressed).
-    future = client.register_kv_cache(
-        instance_id,
-        client_context.get_kv_cache(),
-        "testmodel",
-        1,
-        EngineType.VLLM,
-        {},
-        [],
-        None,
-        256,
-    )
+    future = client.register_kv_cache(_register_request(instance_id, client_context))
     result = future.result(timeout=DEFAULT_TIMEOUT)
-    assert result is None
+    assert not result.HasField("result")
 
     # Unregister
-    result = client.unregister_kv_cache(instance_id).result(timeout=DEFAULT_TIMEOUT)
-    assert result is None
+    client.unregister_kv_cache(
+        lmcache_driven_pb.UnregisterKvCacheRequest(instance_id=instance_id)
+    ).result(timeout=DEFAULT_TIMEOUT)
 
 
 def test_store_and_lookup(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -451,7 +486,7 @@ def test_store_and_lookup(
 
 
 def test_store_fails_closed_on_incomplete_block_ids(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -474,11 +509,15 @@ def test_store_fails_closed_on_incomplete_block_ids(
     event_handle = _recorded_event_handle()
 
     result = (
-        client.store(
-            key,
-            registered_instance,
-            [list(range(BLOCKS_PER_KEY // 2))],
-            event_handle,
+        event_result_future(
+            client.store(
+                _store_request(
+                    key,
+                    registered_instance,
+                    [list(range(BLOCKS_PER_KEY // 2))],
+                    event_handle,
+                )
+            )
         )
         .to_device_future()
         .result(timeout=DEFAULT_TIMEOUT)
@@ -488,7 +527,7 @@ def test_store_fails_closed_on_incomplete_block_ids(
 
 
 def test_store_retrieve_verify(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -539,7 +578,7 @@ def test_store_retrieve_verify(
 
 
 def test_retrieve_partial_miss(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -597,7 +636,7 @@ def test_retrieve_partial_miss(
 
 
 def test_multiple_retrieve_operations(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -678,7 +717,7 @@ def test_multiple_retrieve_operations(
 
 
 def test_multiple_store_operations(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
     client_context: ClientContext,
     registered_instance: int,
 ):
@@ -705,11 +744,15 @@ def test_multiple_store_operations(
 
 
 def test_get_chunk_size(
-    client: RequestClient,
+    client: GrpcMultiprocessClient,
 ):
     """
     Test retrieving the chunk size from the server.
     """
-    chunk_size = client.get_chunk_size().result(timeout=DEFAULT_TIMEOUT)
+    chunk_size = (
+        client.get_chunk_size(management_pb.GetChunkSizeRequest())
+        .result(timeout=DEFAULT_TIMEOUT)
+        .chunk_size
+    )
 
     assert chunk_size == CHUNK_SIZE, f"Chunk size should be {CHUNK_SIZE}"

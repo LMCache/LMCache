@@ -20,6 +20,12 @@ from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.common.utils import cdiv, get_device
 from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
 
 if TYPE_CHECKING:
     # Third Party
@@ -901,10 +907,12 @@ class QRingBufferAdapter:
         if self.q_ring is None or not self.q_ring.dirty:
             return
         self._adapter.req_client.report_q_ring_state(
-            self._adapter.instance_id,
-            self._adapter.worker_id,
-            self.q_ring.used_block_ids(),
-            self.q_ring.num_alloc,
+            qstore_pb.ReportQRingStateRequest(
+                instance_id=self._adapter.instance_id,
+                worker_id=self._adapter.worker_id,
+                used_blocks=self.q_ring.used_block_ids(),
+                num_alloc=self.q_ring.num_alloc,
+            )
         )
         self.q_ring.dirty = False
 
@@ -1075,7 +1083,9 @@ class QRingBufferAdapter:
             return
         try:
             self._adapter.req_client.unregister_q_cache(
-                self._adapter.instance_id
+                lmcache_driven_pb.UnregisterQCacheRequest(
+                    instance_id=self._adapter.instance_id
+                )
             ).result(timeout=self._adapter._mq_timeout)
         except REQUEST_FAILURES as exc:
             logger.warning(

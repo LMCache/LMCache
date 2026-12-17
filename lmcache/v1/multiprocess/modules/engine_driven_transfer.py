@@ -10,16 +10,13 @@ import threading
 import time
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
-    PrepareRetrieveResponse,
-    PrepareStoreResponse,
-    RegisterEngineDrivenContextPayload,
-    RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
@@ -40,8 +37,15 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     drop_mirrored_instance_state,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 # Local
 from .server_transfer import (
@@ -366,25 +370,26 @@ class EngineDrivenTransferModule(
 
     @request_handler()
     def register_kv_cache_engine_driven_context(
-        self,
-        payload: RegisterEngineDrivenContextPayload,
-    ) -> RegisterEngineDrivenContextResponse:
+        self, payload: engine_driven_pb.RegisterKvCacheEngineDrivenContextRequest
+    ) -> engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse:
         """Register non-CUDA KV layout metadata for non-GPU context mode.
 
         The worker context retains the layout registry's token hasher for
         transfer sessions and chunk arithmetic.
 
         Args:
-            payload: Struct containing all registration fields
-                (instance_id, model_name, world_size, block_size,
-                num_layers, hidden_dim_size, dtype_str, use_mla, chunk_size,
-                num_physical_slots, group_layouts, worker_set_id, engine_id).
+            payload: The registration request, with the worker's KV layout
+                and its optional worker_set_id and engine_id.
+
+        Returns:
+            The shared-memory pool name and size, and the null block ID.
 
         Raises:
             ValueError: If the payload has an invalid dtype, chunk geometry,
                 or metadata that conflicts with an existing registration.
         """
         worker_set_id = payload.worker_set_id or None
+        engine_id = payload.engine_id if payload.HasField("engine_id") else None
         shm_name = self._shm_pool_info["shm_name"]
         pool_size = self._shm_pool_info["pool_size"]
         self._ctx.validate_chunk_size(payload.chunk_size)
@@ -414,7 +419,7 @@ class EngineDrivenTransferModule(
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
                     or existing.chunk_size != payload.chunk_size
-                    or existing.engine_id != payload.engine_id
+                    or existing.engine_id != engine_id
                 ):
                     raise ValueError(
                         f"Instance {payload.instance_id} is already registered "
@@ -427,7 +432,7 @@ class EngineDrivenTransferModule(
                     "Instance %d already registered (non-GPU); refreshing liveness",
                     payload.instance_id,
                 )
-                return RegisterEngineDrivenContextResponse(
+                return engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
                     shm_name=shm_name,
                     pool_size=pool_size,
                     null_block_id=self._ctx.null_block_id,
@@ -524,7 +529,7 @@ class EngineDrivenTransferModule(
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
-                engine_id=payload.engine_id,
+                engine_id=engine_id,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -533,10 +538,10 @@ class EngineDrivenTransferModule(
                 layout_desc,
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
-                engine_id=payload.engine_id,
+                engine_id=engine_id,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            payload.model_name, payload.world_size, payload.engine_id
+            payload.model_name, payload.world_size, engine_id
         )
         # Build the entry and strategy outside the lock, then insert the pair
         # atomically so a concurrent reap can never strand one without the
@@ -549,7 +554,7 @@ class EngineDrivenTransferModule(
             last_seen=now,
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
-            engine_id=payload.engine_id,
+            engine_id=engine_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -571,27 +576,24 @@ class EngineDrivenTransferModule(
             payload.model_name,
             payload.world_size,
         )
-        return RegisterEngineDrivenContextResponse(
+        return engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse(
             shm_name=shm_name,
             pool_size=pool_size,
             null_block_id=self._ctx.null_block_id,
         )
 
-    @request_handler(operation="unregister_kv_cache_engine_driven_context")
-    def unregister_kv_cache(
-        self, instance_id: int | None = None, worker_set_id: str | None = None
-    ) -> None:
-        """Remove one instance or every current registration in a worker set.
+    @request_handler()
+    def unregister_kv_cache_engine_driven_context(
+        self, request: engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest
+    ) -> engine_driven_pb.UnregisterKvCacheEngineDrivenContextResponse:
+        """Release the shared-memory registration for a worker or worker set.
 
         For set cleanup, the caller must confirm all workers have stopped.
-
-        Args:
-            instance_id: Individual worker ID, mutually exclusive with the set.
-            worker_set_id: Non-empty opaque execution-unit ID, or None.
-
-        Raises:
-            InvalidRequestError: Unless exactly one valid target is supplied.
         """
+        instance_id = request.instance_id if request.HasField("instance_id") else None
+        worker_set_id = (
+            request.worker_set_id if request.HasField("worker_set_id") else None
+        )
         if (instance_id is None) == (worker_set_id is None) or worker_set_id == "":
             raise InvalidRequestError(
                 "Specify exactly one instance_id or non-empty worker_set_id"
@@ -635,35 +637,34 @@ class EngineDrivenTransferModule(
                 worker_set_id,
                 len(popped),
             )
+        return engine_driven_pb.UnregisterKvCacheEngineDrivenContextResponse()
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def prepare_store(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        skipped_chunks: tuple[tuple[int, ...], ...] = (),
-    ) -> PrepareStoreResponse:
+        self, request: engine_driven_pb.PrepareStoreRequest
+    ) -> engine_driven_pb.PrepareStoreResponse:
         """Prepare a store and begin observing a non-empty worker transfer.
 
         Args:
-            key: Cache key for the token range to store.
-            instance_id: Worker instance identifier.
-            skipped_chunks: Per LMCache group, the chunk positions the worker
-                will not store because every engine block in them is the null
-                block. Empty means none; otherwise one entry per registered
-                group. Only grouped-protocol workers send it.
+            request: A ``PrepareStoreRequest`` with these fields:
+                key: Cache key for the token range to store.
+                instance_id: Worker instance identifier.
+                skipped_chunks: Per LMCache group, the chunk positions the worker
+                    will not store because every engine block in them is the null
+                    block. Empty means none; otherwise one entry per registered
+                    group. Only grouped-protocol workers send it.
 
         Returns:
-            PrepareStoreResponse with empty slots for inline mode.
+            A response with empty slots for inline mode.
 
         Raises:
             ValueError: If ``skipped_chunks`` does not have one entry per
                 registered group or names a chunk outside the key's range.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        skipped_chunks = tuple((tuple(item.indices) for item in request.skipped_chunks))
         entry, strategy = self._resolve_for_transfer(instance_id)
         group_keys = self._group_keys_for(entry, key)
         if skipped_chunks:
@@ -705,21 +706,17 @@ class EngineDrivenTransferModule(
             group_keys,
             skipped_chunks,
         )
-        return response
+        return engine_driven_pb.PrepareStoreResponse(
+            encoded_context=msgspec.msgpack.encode(response.context)
+            if response.context
+            else b""
+        )
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def commit_store(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        cpu_data: bytes,
-        chunk_start: int = 0,
-        chunk_count: int = 0,
-    ) -> bool:
+        self, request: engine_driven_pb.CommitStoreRequest
+    ) -> engine_driven_pb.CommitStoreResponse:
         """Commit CPU chunks and publish completion, including failed commits.
 
         A large inline store arrives as several pages of the same prepared
@@ -727,20 +724,26 @@ class EngineDrivenTransferModule(
         or on the first failed page.
 
         Args:
-            key: Cache key for the token range to store.
-            instance_id: Worker instance identifier.
-            cpu_data: Typed inline CPU tensor payload produced by the worker.
-            chunk_start: First chunk position of this page within ``key``.
-            chunk_count: Chunks in this page; ``0`` means through the last
-                chunk, so the default commits the whole range.
+            request: A ``CommitStoreRequest`` with these fields:
+                key: Cache key for the token range to store.
+                instance_id: Worker instance identifier.
+                cpu_data: Typed inline CPU tensor payload produced by the worker.
+                chunk_start: First chunk position of this page within ``key``.
+                chunk_count: Chunks in this page; ``0`` means through the last
+                    chunk, so the default commits the whole range.
 
         Returns:
-            ``True`` when all reserved objects are written, otherwise ``False``.
+            ``success`` is True when all reserved objects are written.
 
         Raises:
             ValueError: If no non-GPU context is registered for the given
                 instance ID, or the page is outside the key's chunks.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        cpu_data = request.data
+        chunk_start = request.chunk_start
+        chunk_count = request.chunk_count
         entry, strategy = self._resolve_for_transfer(instance_id)
         chunk_size = entry.chunk_size
         last_page = chunk_count == 0
@@ -777,7 +780,7 @@ class EngineDrivenTransferModule(
                 num_tokens,
                 time.perf_counter() - st,
             )
-        return result
+        return engine_driven_pb.CommitStoreResponse(success=result)
 
     def _page_range(
         self,
@@ -800,18 +803,11 @@ class EngineDrivenTransferModule(
             )
         return chunk_start, end
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def prepare_retrieve(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        chunk_start: int = 0,
-        chunk_count: int = 0,
-    ) -> PrepareRetrieveResponse:
+        self, request: engine_driven_pb.PrepareRetrieveRequest
+    ) -> engine_driven_pb.PrepareRetrieveResponse:
         """Prepare prefetched chunks and begin observing a successful transfer.
 
         A large inline retrieve is read as several pages. Windows are
@@ -824,19 +820,24 @@ class EngineDrivenTransferModule(
         unread pages and records the transfer as failed.
 
         Args:
-            key: Cache key for the token range to retrieve.
-            instance_id: Worker instance identifier.
-            chunk_start: First chunk position of this page within ``key``.
-            chunk_count: Chunks in this page; ``0`` means through the last
-                chunk, so the default reads the whole range.
+            request: A ``PrepareRetrieveRequest`` with these fields:
+                key: Cache key for the token range to retrieve.
+                instance_id: Worker instance identifier.
+                chunk_start: First chunk position of this page within ``key``.
+                chunk_count: Chunks in this page; ``0`` means through the last
+                    chunk, so the default reads the whole range.
 
         Returns:
-            PrepareRetrieveResponse with serialized data on hit.
+            A response with serialized data on hit.
 
         Raises:
             ValueError: If no non-GPU context is registered for the given
                 instance ID, or the page is outside the key's chunks.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        chunk_start = request.chunk_start
+        chunk_count = request.chunk_count
         entry, strategy = self._resolve_for_transfer(instance_id)
         chunk_size = entry.chunk_size
         start, end = self._page_range(key, chunk_start, chunk_count, chunk_size)
@@ -916,7 +917,13 @@ class EngineDrivenTransferModule(
                     window_keys,
                 )
         if whole:
-            return response
+            return engine_driven_pb.PrepareRetrieveResponse(
+                success=response.success,
+                data=response.data,
+                encoded_context=msgspec.msgpack.encode(response.context)
+                if response.context
+                else b"",
+            )
         if not (response.success and response.data):
             self._abandon_retrieve(
                 key,
@@ -938,7 +945,13 @@ class EngineDrivenTransferModule(
                     )
                 else:
                     self._unread_retrieve_pages.pop(page_key, None)
-        return response
+        return engine_driven_pb.PrepareRetrieveResponse(
+            success=response.success,
+            data=response.data,
+            encoded_context=msgspec.msgpack.encode(response.context)
+            if response.context
+            else b"",
+        )
 
     def _abandon_retrieve(
         self,
@@ -987,28 +1000,26 @@ class EngineDrivenTransferModule(
                 remaining, l1_owners=self._ctx.get_read_owners(key.request_id)
             )
 
-    @request_handler(
-        HandlerType.BLOCKING,
-        requires_client_affinity=True,
-    )
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     @_lmcache_nvtx_annotate
     def commit_retrieve(
-        self,
-        key: IPCCacheServerKey,
-        instance_id: int,
-        failed: bool = False,
-    ) -> bool:
+        self, request: engine_driven_pb.CommitRetrieveRequest
+    ) -> engine_driven_pb.CommitRetrieveResponse:
         """Finalize a retrieve and publish its transfer completion.
 
         Args:
-            key: Cache key identifying the prepared retrieve.
-            instance_id: Worker instance identifier.
-            failed: The worker did not get or apply the data, so the transfer
-                is recorded as failed.
+            request: A ``CommitRetrieveRequest`` with these fields:
+                key: Cache key identifying the prepared retrieve.
+                instance_id: Worker instance identifier.
+                failed: The worker did not get or apply the data, so the transfer
+                    is recorded as failed.
 
         Returns:
-            Whether the transfer is recorded as successful.
+            ``success``: whether the transfer is recorded as successful.
         """
+        key = cache_key_from_proto(request.key)
+        instance_id = request.instance_id
+        failed = request.failed
         entry, strategy = self._resolve_for_transfer(instance_id)
         session = self._ctx.session_manager.get_or_create(
             key.request_id, entry.token_hasher
@@ -1036,7 +1047,7 @@ class EngineDrivenTransferModule(
                 num_tokens,
                 time.perf_counter() - st,
             )
-        return result
+        return engine_driven_pb.CommitRetrieveResponse(success=result)
 
     def _start_transfer(
         self,

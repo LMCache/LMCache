@@ -20,7 +20,6 @@ from lmcache.v1.platform.devices.xpu.ipc_wrapper import (
     XpuIPCWrapper,
 )
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
 
 METADATA = TensorMetadata("float32", (2, 3), (3, 1), 0, "device-uuid")
 HANDLE = (0, b"h" * 64, 24, 0, b"/refcounter", 0, b"e" * 64, False)
@@ -38,10 +37,10 @@ def _descriptor(**overrides: object) -> dict:
 def test_descriptor_round_trips_through_grpc_codec() -> None:
     wrapper = DeviceIPCWrapper.Deserialize(msgspec.msgpack.encode(_descriptor()))
     assert type(wrapper) is XpuIPCWrapper
-    message = common_pb2.DeviceIpcWrapper()
-    codec = get_message_codecs()[0]
-    codec.writer(message, wrapper)
-    restored = codec.reader(message)
+    message = common_pb2.DeviceIpcWrapper(
+        descriptor_payload=DeviceIPCWrapper.Serialize(wrapper)
+    )
+    restored = DeviceIPCWrapper.Deserialize(message.descriptor_payload)
     assert type(restored) is XpuIPCWrapper
     assert restored.to_wire() == XpuIPCData(version=1, metadata=METADATA, handle=HANDLE)
 

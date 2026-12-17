@@ -40,8 +40,15 @@ from lmcache.v1.multiprocess.kv_load_policy import (
     KVLoadPolicy,
     create_kv_load_policy,
 )
-from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.request_handler import (
+    HandlerType,
+    request_handler,
+)
 from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_from_proto
 
 logger = init_logger(__name__)
 
@@ -346,12 +353,7 @@ class LookupModule(DiscoverableModule, EngineModule):
     # -----------------------------------------------------------------
 
     @request_handler(HandlerType.BLOCKING)
-    def lookup(
-        self,
-        key: IPCCacheServerKey,
-        tp_size: int,
-        engine_id: str | None = None,
-    ) -> None:
+    def lookup(self, request: lookup_pb.LookupRequest) -> lookup_pb.LookupResponse:
         """Submit a prefix lookup.
 
         Hashes the key, submits a prefetch task to the storage manager,
@@ -363,15 +365,20 @@ class LookupModule(DiscoverableModule, EngineModule):
         token bindings of the looked-up chunks for cache-event subscribers.
 
         Args:
-            key: Cache key with request_id embedded.
-            tp_size: Legacy wire field; ignored (kept for payload arity).
-            engine_id: Optional ID shared with the registering workers.
+            request: The cache key with request_id embedded, and an optional
+                engine_id shared with the registering workers. ``tp_size``
+                is a legacy field and is ignored.
+
+        Returns:
+            An empty response once the lookup is submitted.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
                 need token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
         """
+        key = cache_key_from_proto(request.key)
+        engine_id = request.engine_id if request.HasField("engine_id") else None
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
         self._ctx.event_bus.publish(
@@ -401,7 +408,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 token_hasher=self._ctx.default_token_hasher,
                 early_exit_reason="no_gpu_context",
             )
-            return
+            return lookup_pb.LookupResponse()
 
         token_hasher = registration.token_hasher
         chunk_size = token_hasher.chunk_size
@@ -416,7 +423,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
             )
-            return
+            return lookup_pb.LookupResponse()
 
         # Chunk-aligned tokens submitted for lookup; the full-chunk prefetch
         # and the load policy work on these.
@@ -479,7 +486,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
             )
-            return
+            return lookup_pb.LookupResponse()
 
         if not self._load_policy.should_load(
             KVLoadContext(
@@ -503,7 +510,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 engine_covered_chunks=start_chunk,
                 early_exit_reason="load_policy_recompute",
             )
-            return
+            return lookup_pb.LookupResponse()
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
@@ -538,7 +545,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 engine_covered_chunks=start_chunk,
                 probe_unfull_chunk=True,
             )
-            return
+            return lookup_pb.LookupResponse()
 
         # The prefetch can commit chunks to L1 that this server's engine never
         # stored: copies loaded from a shared L2 or a P2P peer. Bind their
@@ -608,9 +615,34 @@ class LookupModule(DiscoverableModule, EngineModule):
                 unfull_chunk_lookup_key=key,
             )
         )
+        return lookup_pb.LookupResponse()
 
     @request_handler(HandlerType.BLOCKING)
     def query_prefetch_status(
+        self, request: lookup_pb.QueryPrefetchStatusRequest
+    ) -> lookup_pb.QueryPrefetchStatusResponse:
+        """Poll the status of a prefetch job by request_id.
+
+        Returns the hit token count when the prefetch is complete, or None
+        if it is still in progress.  The job entry is automatically
+        removed once a non-None result is returned (exactly-once
+        semantics).
+
+        Args:
+            request: A ``QueryPrefetchStatusRequest`` with these fields:
+                request_id: The external request ID passed in the lookup key.
+
+        Returns:
+            ``chunk_count``: hit tokens when done, unset while still in progress,
+            0 if the request_id is unknown (already completed and consumed,
+            or invalid). The hit is a multiple of the chunk size unless it ends
+            with an unfull chunk.
+        """
+        return lookup_pb.QueryPrefetchStatusResponse(
+            chunk_count=self._poll_prefetch_job(request.request_id)
+        )
+
+    def _poll_prefetch_job(
         self,
         request_id: str,
     ) -> int | None:
@@ -643,10 +675,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
     @request_handler(HandlerType.BLOCKING)
     def wait_prefetch_status(
-        self,
-        request_id: str,
-        timeout: float,
-    ) -> int | None:
+        self, request: lookup_pb.WaitPrefetchStatusRequest
+    ) -> lookup_pb.WaitPrefetchStatusResponse:
         """Block until a prefetch job completes, then return its hit tokens.
 
         Like query_prefetch_status, but waits for the daemon to publish the
@@ -655,13 +685,17 @@ class LookupModule(DiscoverableModule, EngineModule):
         removed once a non-None result is returned (exactly-once semantics).
 
         Args:
-            request_id: The external request ID passed in the lookup key.
-            timeout: Maximum number of seconds to wait for the prefetch.
+            request: A ``WaitPrefetchStatusRequest`` with these fields:
+                request_id: The external request ID passed in the lookup key.
+                timeout: Maximum number of seconds to wait for the prefetch.
 
         Returns:
-            Hit tokens (int) when done, None if the wait timed out, 0 if the
-            request_id is unknown (already completed and consumed, or invalid).
+            ``chunk_count``: hit tokens when done, unset if the wait timed out, 0 if
+            the request_id is unknown (already completed and consumed, or
+            invalid).
         """
+        request_id = request.request_id
+        timeout = request.timeout
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.get(request_id)
         if job is None:
@@ -669,19 +703,18 @@ class LookupModule(DiscoverableModule, EngineModule):
                 "Prefetch job for request %s not found (already completed or invalid)",
                 request_id,
             )
-            return 0
+            return lookup_pb.WaitPrefetchStatusResponse(chunk_count=0)
 
         if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
-            return None
-        return self.query_prefetch_status(request_id)
+            return lookup_pb.WaitPrefetchStatusResponse()
+        return lookup_pb.WaitPrefetchStatusResponse(
+            chunk_count=self._poll_prefetch_job(request_id)
+        )
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
-        self,
-        key: IPCCacheServerKey,
-        tp_size: int,
-        extra_ranges: tuple[tuple[int, int], ...] = (),
-    ) -> None:
+        self, request: lookup_pb.FreeLookupLocksRequest
+    ) -> lookup_pb.FreeLookupLocksResponse:
         """Release read locks acquired during lookup.
 
         Hashes are computed only for chunks in ``[start, end)`` to avoid
@@ -705,27 +738,30 @@ class LookupModule(DiscoverableModule, EngineModule):
         prefetch controller and expire with the read-lock TTL.
 
         Args:
-            key: Cache key whose read locks should be released.
-            tp_size: Legacy wire field; ignored (kept for payload arity).
-            extra_ranges: Lock ranges left over from this request's earlier,
-                abandoned lookups, or from the current lookup's hit beyond
-                what the engine loads, as ``(start, end)`` token pairs. Each
-                end must be that lookup's hit boundary, so the range resolves
-                to exactly the keys it locked (sliding-window groups translate
-                from the hit). An unaligned end releases the unfull chunk
-                ending there too.
+            request: A ``FreeLookupLocksRequest`` with these fields:
+                key: Cache key whose read locks should be released.
+                tp_size: Legacy wire field; ignored (kept for payload arity).
+                extra_ranges: Lock ranges left over from this request's earlier,
+                    abandoned lookups, or from the current lookup's hit beyond
+                    what the engine loads, as ``(start, end)`` token pairs. Each
+                    end must be that lookup's hit boundary, so the range
+                    resolves to exactly the keys it locked (sliding-window
+                    groups translate from the hit). An unaligned end releases
+                    the unfull chunk ending there too.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes the server cannot use
                 (see ``check_chunk_hash_key``).
         """
+        key = cache_key_from_proto(request.key)
+        extra_ranges = tuple((item.start, item.end) for item in request.extra_ranges)
         if key.start >= key.end and not extra_ranges:
-            return
+            return lookup_pb.FreeLookupLocksResponse()
 
         check_chunk_hash_key(self._ctx, key)
         session = self._ctx.session_manager.get(key.request_id)
         if session is None:
-            return
+            return lookup_pb.FreeLookupLocksResponse()
         lookup_layout = (
             session.lookup_layout
             or self._ctx.layout_desc_registry.require_registration(
@@ -750,7 +786,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     "still running; leaving its locks to the prefetch controller",
                     key.request_id,
                 )
-                return
+                return lookup_pb.FreeLookupLocksResponse()
 
         hit_chunks = session.prefetch_hit_chunks
         if hit_chunks < 0:
@@ -762,7 +798,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 "nothing to release",
                 key.request_id,
             )
-            return
+            return lookup_pb.FreeLookupLocksResponse()
         # Release exactly the groups the prefetch locked (std lookup: all;
         # CB prefix leg: its prefix set) -- releasing an unlocked group
         # would drop another request's lock on the shared object key.
@@ -816,13 +852,13 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
             )
         if not obj_keys:
-            return
+            return lookup_pb.FreeLookupLocksResponse()
 
         owners = self._ctx.get_read_owners(key.request_id)
         desc = lookup_layout.shard_replication_desc
         if owners is None:
             finish_lookup_read(self._ctx, key, obj_keys, None, desc)
-            return
+            return lookup_pb.FreeLookupLocksResponse()
         # The session records the L1 of every key its current lookup locked.
         # Only an abandoned lookup's keys that the re-lookup did not lock
         # again are missing from it: the storage manager finds the L1 that
@@ -841,14 +877,19 @@ class LookupModule(DiscoverableModule, EngineModule):
                 len(obj_keys),
             )
             finish_lookup_read(self._ctx, key, unrecorded, None, desc)
+        return lookup_pb.FreeLookupLocksResponse()
 
     @request_handler(HandlerType.BLOCKING)
-    def end_session(self, request_id: str) -> None:
+    def end_session(
+        self, request: lookup_pb.EndSessionRequest
+    ) -> lookup_pb.EndSessionResponse:
         """Remove the session for a finished request.
 
         Args:
-            request_id: The request ID whose session should be removed.
+            request: A ``EndSessionRequest`` with these fields:
+                request_id: The request ID whose session should be removed.
         """
+        request_id = request.request_id
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_VLLM_END_SESSION,
@@ -864,13 +905,13 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         if session is None:
             logger.warning("Session %s not found, skipping touch", request_id)
-            return
+            return lookup_pb.EndSessionResponse()
         if session.lookup_ipc_key is None:
             logger.warning(
                 "Session %s has no lookup ipc key, skipping touch",
                 request_id,
             )
-            return
+            return lookup_pb.EndSessionResponse()
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
         obj_keys = self._all_object_keys(
@@ -881,6 +922,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         #  and will be deleted after finish_read_prefetched, when we touch all keys,
         #  these keys has been deleted and will not be touched.
         self._ctx.storage_manager.touch_cached_keys(obj_keys)
+        return lookup_pb.EndSessionResponse()
 
     # -----------------------------------------------------------------
     # Internal helpers

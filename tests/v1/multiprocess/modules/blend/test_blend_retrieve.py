@@ -32,6 +32,10 @@ from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    blend_service_pb2 as blend_pb,
+)
+from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 import lmcache.lmcache_native as lmcache_native
 
 # ---------------------------------------------------------------------------
@@ -673,10 +677,13 @@ def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
 
         with patch.object(registry, "get_registration", capture):
             deadline = time.monotonic() + 5
-            while (result := blend.cb_unified_lookup(key, 1, engine_id="a")) is None:
+            request = blend_pb.CbUnifiedLookupRequest(
+                key=cache_key_to_proto(key), tp_size=1, engine_id="a"
+            )
+            while not (reply := blend.cb_unified_lookup(request)).HasField("payload"):
                 assert time.monotonic() < deadline
                 time.sleep(0.001)
-        assert result.prefix_coverage_tokens == 8
+        assert reply.payload.prefix_coverage_tokens == 8
         assert (registry.get_by_engine_id("a") is None) == unregister
 
 
@@ -823,8 +830,13 @@ def _run_unretrieved_lookup(
         end=len(query),
         request_id=request_id,
     )
-    result = blend.cb_unified_lookup(key, tp_size=tp_replicas, engine_id=engine_id)
-    assert result is not None
+    reply = blend.cb_unified_lookup(
+        blend_pb.CbUnifiedLookupRequest(
+            key=cache_key_to_proto(key), tp_size=tp_replicas, engine_id=engine_id
+        )
+    )
+    assert reply.HasField("payload")
+    result = reply.payload
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
     return key
@@ -866,7 +878,13 @@ def test_session_end_releases_whole_reservation_mla():
     entry.cache_context, entry.engine_id = gpu_context, "a"
     blend._cb_rope_state[1] = rope
     with pytest.raises(ValueError, match="No KV cache registered for model 'm'"):
-        blend.cb_retrieve_pre_computed(replace(key, worker_id=0), [], [[]], 1, b"")
+        blend.cb_retrieve_pre_computed(
+            blend_pb.CbRetrievePreComputedRequest(
+                key=cache_key_to_proto(replace(key, worker_id=0)),
+                gpu_block_ids=block_ids_to_proto([[]]),
+                instance_id=1,
+            )
+        )
 
     ctx.session_manager.remove("req-mla")
     assert storage.outstanding() == 0
@@ -885,8 +903,10 @@ def test_repeat_lookup_releases_superseded_stash():
 
     # Repeat lookup: a fresh reservation is taken and the previous stash's
     # reservation is released at overwrite — never both held.
-    result = blend.cb_unified_lookup(key, tp_size=1)
-    assert result is not None
+    reply = blend.cb_unified_lookup(
+        blend_pb.CbUnifiedLookupRequest(key=cache_key_to_proto(key), tp_size=1)
+    )
+    assert reply.HasField("payload")
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 2
 
     ctx.session_manager.remove("req-repeat")

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Async engine-driven data transfer context for multiprocess worker adapters."""
 
+# Future
+from __future__ import annotations
+
 # Standard
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import threading
 
 # Third Party
@@ -24,7 +27,11 @@ from lmcache.v1.client.worker_transfer import (
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.request_client import RequestClient
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
+
 
 logger = init_logger(__name__)
 
@@ -73,7 +80,7 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
     def __init__(
         self,
         instance_id: int,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         commit_workers: int = DEFAULT_ENGINE_DRIVEN_COMMIT_WORKERS,
         *,
         worker_set_id: str | None = None,

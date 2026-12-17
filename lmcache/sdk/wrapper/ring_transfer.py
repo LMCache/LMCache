@@ -35,6 +35,10 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    qstore_service_pb2 as qstore_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto, event_result_future
 from lmcache.v1.transport.qstore import QRingInfo
 
 logger = init_logger(__name__)
@@ -317,6 +321,7 @@ class RingSDKTransferWrapper:
     def _call(
         self,
         method: Callable,
+        request_type: type[qstore_pb.SDKRetrieveRequest | qstore_pb.SDKStoreRequest],
         key: IPCCacheServerKey,
         info: QRingInfo,
         piece_ids: list[int],
@@ -330,6 +335,7 @@ class RingSDKTransferWrapper:
 
         Args:
             method: The client's ``sdk_retrieve`` or ``sdk_store``.
+            request_type: The request message ``method`` takes.
             key: The batch's key.
             info: The ring the batch goes through.
             piece_ids: The batch's pieces, chunk after chunk.
@@ -345,12 +351,16 @@ class RingSDKTransferWrapper:
         event_backend = get_event_ipc_backend(device)
         event = event_backend.create_event(device)
         event_backend.record_event(event, torch_dev.current_stream())
-        future = method(
-            key,
-            info.instance_id,
-            groups,
-            piece_ids,
-            event_backend.export_event(event, device),
+        future = event_result_future(
+            method(
+                request_type(
+                    key=cache_key_to_proto(key),
+                    instance_id=info.instance_id,
+                    object_group_ids=groups,
+                    piece_ids=piece_ids,
+                    event_ipc_handle=event_backend.export_event(event, device),
+                )
+            )
         ).to_device_future(device=device, event_backend=event_backend)
         return bool(future.result(timeout=self._timeout))
 
@@ -377,6 +387,7 @@ class RingSDKTransferWrapper:
         with torch_dev.device(device):
             ok = self._call(
                 self._ring.req_client.sdk_retrieve,
+                qstore_pb.SDKRetrieveRequest,
                 self._sub_key(key, info, start, end),
                 info,
                 reservation.pieces,
@@ -546,6 +557,7 @@ class RingSDKTransferWrapper:
                 self._write_object(pieces, state_ids, self._encode_state(state))
             return self._call(
                 self._ring.req_client.sdk_store,
+                qstore_pb.SDKStoreRequest,
                 self._sub_key(key, info, start, end),
                 info,
                 reservation.pieces,
