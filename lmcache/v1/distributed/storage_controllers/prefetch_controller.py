@@ -702,7 +702,7 @@ class PrefetchController(StorageControllerInterface):
                 "lmcache_mp.num_inflight_l2_loads",
                 "L2 -> L1 prefetch load tasks currently executing, per adapter",
                 lambda: (
-                    PrefetchController._gauge_target.get_inflight_loads_observations()
+                    PrefetchController._gauge_target._get_inflight_loads_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -712,7 +712,7 @@ class PrefetchController(StorageControllerInterface):
                 "lmcache_mp.inflight_load_memory_usage_bytes",
                 "L1 bytes reserved by in-flight L2 -> L1 prefetch loads, per adapter",
                 lambda: (
-                    PrefetchController._gauge_target.get_inflight_load_bytes_observations()
+                    PrefetchController._gauge_target._get_inflight_load_bytes_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -725,7 +725,7 @@ class PrefetchController(StorageControllerInterface):
                     "tagged by ``state`` (active or draining)."
                 ),
                 lambda: (
-                    PrefetchController._gauge_target.get_adapter_state_observations()
+                    PrefetchController._gauge_target._get_adapter_state_observations()
                     if PrefetchController._gauge_target is not None
                     else []
                 ),
@@ -876,7 +876,7 @@ class PrefetchController(StorageControllerInterface):
             "num_draining_adapters": len(self._draining),
         }
 
-    def get_adapter_state_observations(
+    def _get_adapter_state_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return ``(count, {"state": ...})`` pairs for active and draining
@@ -908,7 +908,7 @@ class PrefetchController(StorageControllerInterface):
                 bytes_by_adapter[idx] += reserved
         return {idx: (counts[idx], bytes_by_adapter[idx]) for idx in counts}
 
-    def get_inflight_loads_observations(
+    def _get_inflight_loads_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return per-adapter ``(task_count, attributes)`` pairs for the
@@ -923,7 +923,7 @@ class PrefetchController(StorageControllerInterface):
             )
         return observations
 
-    def get_inflight_load_bytes_observations(
+    def _get_inflight_load_bytes_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Return per-adapter ``(reserved_bytes, attributes)`` pairs for the

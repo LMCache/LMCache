@@ -315,7 +315,7 @@ class StoreController(StorageControllerInterface):
                 lambda: [
                     observation
                     for c in list(StoreController._gauge_targets.values())
-                    for observation in c.get_inflight_stores_observations()
+                    for observation in c._get_inflight_stores_observations()
                 ],
             )
             register_gauge(
@@ -328,7 +328,7 @@ class StoreController(StorageControllerInterface):
                 lambda: [
                     (count, {**attrs, "l1_tag": tag})
                     for tag, c in list(StoreController._gauge_targets.items())
-                    for count, attrs in c.get_adapter_state_observations()
+                    for count, attrs in c._get_adapter_state_observations()
                 ],
             )
 
@@ -433,7 +433,7 @@ class StoreController(StorageControllerInterface):
         self._adapter_ctrl_efd.notify()
         return op.done
 
-    def get_adapter_state_observations(
+    def _get_adapter_state_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """``(count, {"state": ...})`` tuples for the ``lmcache_mp.l2_adapters``
@@ -444,7 +444,7 @@ class StoreController(StorageControllerInterface):
             (num_draining, {"state": "draining"}),
         ]
 
-    def get_inflight_stores_observations(
+    def _get_inflight_stores_observations(
         self,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Per-adapter ``(count, attributes)`` snapshot for the

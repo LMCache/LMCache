@@ -223,15 +223,13 @@ module lmcache/v1/distributed/quota_manager.py
 module lmcache/v1/distributed/storage_controller.py
   frozen class StorageControllerInterface(ABC) doc=-
     @abstractmethod def report_status(self) -> dict doc=bee9ebc88dac
-    @abstractmethod def start(self) doc=f3e04dddce46
-    @abstractmethod def stop(self) doc=719904945cab
+    @abstractmethod def start(self) -> None doc=f3e04dddce46
+    @abstractmethod def stop(self) -> None doc=719904945cab
 
 module lmcache/v1/distributed/storage_controllers/eviction_controller.py
   non-frozen class EvictionController
   frozen class L1EvictionController(EvictionController) doc=ad0d72919d51
     def __init__(self, l1_manager: L1ManagerInterface, eviction_config: EvictionConfig) doc=-
-    def eviction_loop(self) doc=-
-    def execute_eviction_action(self, action: EvictionAction) doc=-
     def report_status(self) -> dict doc=-
   non-frozen class L2AdapterEvictionState
   frozen class L2EvictionController(StorageControllerInterface) doc=0d7c4cbe0add
@@ -239,8 +237,8 @@ module lmcache/v1/distributed/storage_controllers/eviction_controller.py
     def add_adapter_state(self, state: L2AdapterEvictionState) -> None doc=9a7bd35e3a26
     def remove_adapter_state(self, adapter_id: int) -> None doc=dbbe963e610e
     def report_status(self) -> dict doc=-
-    def start(self) doc=-
-    def stop(self) doc=-
+    def start(self) -> None doc=-
+    def stop(self) -> None doc=-
 
 module lmcache/v1/distributed/storage_controllers/prefetch_controller.py
   non-frozen class InFlightPrefetchRequest
@@ -248,9 +246,6 @@ module lmcache/v1/distributed/storage_controllers/prefetch_controller.py
     def __init__(self, l1_managers: list[L1ManagerInterface], l1_manager_descriptors: list[L1ManagerDescriptor], l2_adapters: list[L2AdapterInterface], adapter_descriptors: list[L2AdapterDescriptor], policy: PrefetchPolicy, inflight_watermark: float=0.5) -> None doc=-
     def abandon_prefetch_request(self, request_id: PrefetchRequestId) -> dict[ObjectKey, int] doc=56ef93ef16bc
     def add_adapter(self, adapter_id: int, adapter: L2AdapterInterface, descriptor: L2AdapterDescriptor) -> None doc=27c38af668f2
-    def get_adapter_state_observations(self) -> list[tuple[int | float, dict[str, object]]] doc=be8ded24d052
-    def get_inflight_load_bytes_observations(self) -> list[tuple[int | float, dict[str, object]]] doc=bf675d3538da
-    def get_inflight_loads_observations(self) -> list[tuple[int | float, dict[str, object]]] doc=175bdf90d1f8
     def query_prefetch_result(self, request_id: PrefetchRequestId) -> PrefetchResult | None doc=3df63fc1d8e9
     def report_status(self) -> dict doc=8461721acf38
     def request_remove_adapter(self, adapter_id: int) -> threading.Event doc=0642fb96ba57
@@ -277,8 +272,6 @@ module lmcache/v1/distributed/storage_controllers/store_controller.py
   frozen class StoreController(StorageControllerInterface) doc=614cc1e60312
     def __init__(self, l1_manager: L1ManagerInterface, l2_adapters: list[L2AdapterInterface], adapter_descriptors: list[L2AdapterDescriptor], policy: StorePolicy, eviction_config: EvictionConfig | None=None) -> None doc=-
     def add_adapter(self, adapter_id: int, adapter: L2AdapterInterface, descriptor: L2AdapterDescriptor) -> None doc=5a8b430f4f1c
-    def get_adapter_state_observations(self) -> list[tuple[int | float, dict[str, object]]] doc=dbe2a70d04c0
-    def get_inflight_stores_observations(self) -> list[tuple[int | float, dict[str, object]]] doc=b2bc4221cf1f
     def report_status(self) -> dict doc=7bfba4b189e2
     def request_remove_adapter(self, adapter_id: int) -> threading.Event doc=fc3109566f19
     def start(self) -> None doc=9e9ae6a418d8
@@ -323,8 +316,8 @@ module lmcache/v1/distributed/storage_manager.py
     def abort_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]) -> None doc=9f86566e2857
     def add_l1_devdax_device(self, device_path: str, size_in_bytes: int, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=853b0ef7fb11
     def add_l2_adapter(self, config: L2AdapterConfigBase) -> int doc=54e4876d6864
-    def clear(self, force: bool=False) doc=46d95d9e3f33
-    def close(self) doc=e38f075141f5
+    def clear(self, force: bool=False) -> None doc=46d95d9e3f33
+    def close(self) -> None doc=e38f075141f5
     def delete_l1_keys(self, keys: list[ObjectKey], force: bool=False) -> tuple[int, int] doc=0ab5be55fe33
     def delete_l2_adapter(self, adapter_id: int, timeout: float=30.0) -> None doc=491d177ea3d5
     @deprecated_interface('finish_read_prefetched with l1_owners') def finish_read_by_owner(self, completion: L1WriteCompletion) -> None doc=81a185189d6c
@@ -335,8 +328,7 @@ module lmcache/v1/distributed/storage_manager.py
     def get_l1_memory_tags(self, l1_manager_id: int) -> MemoryTags doc=89f627749243
     def get_l1_usage(self) -> tuple[int, int] doc=25c1e7d189ca
     def get_l2_adapter_reconfigure_status(self) -> dict doc=7888a008c36e
-    def get_l2_usages(self) -> list[tuple[int | float, dict[str, object]]] doc=e4540f24c8a6
-    def get_l2_usages_by_type(self) -> dict[str, list[AdapterUsage]] doc=00ae31e2a579
+    def get_l2_usages_by_type(self) -> dict[str, list[AdapterUsage]] doc=fcb544bd9cc7
     def get_usage_bytes_by_cache_salt(self) -> dict[str, int] doc=27f7cd0b52fc
     @property def is_multi_l1(self) -> bool doc=5f0c4c2e68a9
     def l1_managers(self) -> list[L1ManagerInterface] doc=242b08d87695
@@ -349,7 +341,6 @@ module lmcache/v1/distributed/storage_manager.py
     @contextmanager def read_prefetched_results(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int] | None=None) -> Iterator[list[MemoryObj] | None] doc=92602173b908
     def reconfigurable_l2_backends(self) -> set[str] doc=5c997a341809
     def reconfigure_l2_adapter(self, adapter_index: int, operation: str, payload: dict[str, object]) -> dict doc=be11118fc0b5
-    def register_l2_listener(self, listener: L2AdapterListener) -> None doc=8bab5a39492c
     def remove_l1_devdax_device(self, device_path: str, mode: DevDaxRemoveMode=DevDaxRemoveMode.DRAIN, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=8ac9c49058fe
     def report_status(self) -> dict doc=278efb747ceb
     @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False) -> dict[ObjectKey, MemoryObj] doc=0057aecb809f

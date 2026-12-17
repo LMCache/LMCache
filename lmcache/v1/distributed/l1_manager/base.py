@@ -1211,6 +1211,11 @@ class BaseL1Manager(L1ManagerInterface):
 
         Returns:
             The L1ObjectState if the object exists, None otherwise.
+
+        Note:
+            This method exists for tests only. Production code must not
+            call it: the returned state is the manager's internal record
+            and is not safe to use outside the manager's lock.
         """
         return self._objects.get(key, None)
 

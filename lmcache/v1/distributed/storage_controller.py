@@ -16,7 +16,7 @@ from lmcache.v1.common.frozen_interface import frozen_interface
 @frozen_interface
 class StorageControllerInterface(ABC):
     @abstractmethod
-    def start(self):
+    def start(self) -> None:
         """
         Start the storage controller.
         This function should be implemented by subclasses to start
@@ -25,7 +25,7 @@ class StorageControllerInterface(ABC):
         pass
 
     @abstractmethod
-    def stop(self):
+    def stop(self) -> None:
         """
         Stop the storage controller.
         This function should be implemented by subclasses to stop
