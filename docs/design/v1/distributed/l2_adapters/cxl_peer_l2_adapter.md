@@ -71,9 +71,29 @@ Approval: pending.
 - **Owner restart**: the owner registers a new `session_id` and its peers
   close the adapter, which ends the old leases. Until then a retrieve can copy
   bytes the new owner already overwrote; nothing in the pool itself marks the
-  restart.
+  restart. Peer RPCs do not carry the session either. If the owner comes back
+  on the same port, which needs a pinned `--p2p-rpc-port`, an unlock for an
+  old borrow can release another reader's lock there, and a slab that moved
+  is read at the wrong offset.
 
 An older reader may still hold a view that can no longer be read. A new
 request for the key then puts its fresh view in the shadow L1 instead, with
 the older reader's lock. The old view is released with the fresh one, since a
 copy from it may still be queued.
+
+## Discovery
+
+`--p2p-load-mode cxl` turns it on. The server adds a CXL shadow L1 and
+registers its `DevDaxSlab` (pool, range, read TTL, a session id per process)
+as coordinator metadata. The P2P controller, otherwise the same as for `l1`,
+serves `(CXL, LOCAL)` instead of the DRAM L1, starts no transfer channel, and
+connects each server of the same pool.
+
+- **Disjoint slabs**: each server writes only its own slab and reads its
+  peers'. Nothing here checks that the slabs are disjoint; the deployment
+  hands out the ranges, as for any shared device.
+- **Runtime growth**: only the primary arena is registered. A lookup hit in an
+  arena added at runtime is a miss for the peer and is unlocked at once.
+- **Refused removal**: the adapter no longer serves lookups, so the peer is
+  not reported as connected. Every poll retries the removal, and a peer that
+  is listed reconnects once it succeeds.

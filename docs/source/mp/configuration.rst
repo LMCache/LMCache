@@ -419,6 +419,14 @@ is set, which additionally requires a coordinator URL via
      - ``""`` (P2P disabled)
      - Transfer-channel server ``host:port`` this instance advertises to
        peers. Setting it enables P2P (also requires ``--coordinator-url``).
+   * - ``--p2p-load-mode``
+     - ``l1``
+     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup; ``cxl``
+       borrows it in place from a shared CXL pool and turns P2P on without
+       ``--p2p-advertise-url``. See :ref:`p2p-cxl-borrowing`.
+   * - ``--p2p-cxl-pool-id``
+     - ``""``
+     - Name of the shared CXL pool, for ``--p2p-load-mode cxl``.
    * - ``--p2p-listen-url``
      - ``""``
      - Transfer-channel server ``host:port`` to bind. Defaults to
