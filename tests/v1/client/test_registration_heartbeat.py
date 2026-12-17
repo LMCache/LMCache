@@ -13,13 +13,22 @@ import pytest
 from lmcache.v1.client import heartbeat as heartbeat_module
 from lmcache.v1.client.heartbeat import HeartbeatThread, probe_worker_registration
 from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+
+_PROBE = management_pb.PingRegisteredRequest(
+    instance_id=42, registration_type="register_kv_cache"
+)
 
 
 @pytest.mark.parametrize("registered", [True, False], ids=["present", "missing"])
 def test_registration_reply_skips_capability_discovery(registered: bool) -> None:
     """Return either registration status when capability discovery would time out."""
     client = MagicMock()
-    client.ping_registered.return_value.result.return_value = registered
+    client.ping_registered.return_value.result.return_value = (
+        management_pb.PingRegisteredResponse(registered=registered)
+    )
     client.get_experimental.return_value.result.side_effect = TimeoutError(
         "capability discovery timed out"
     )
@@ -42,17 +51,17 @@ def test_legacy_grpc_fallback_shares_registration_probe_timeout(
         clock.return_value = 10.25
         raise MPRequestError("UNIMPLEMENTED", "registration probe is unavailable")
 
-    def discover(*, timeout: float) -> list[str]:
+    def discover(*, timeout: float) -> management_pb.GetExperimentalResponse:
         assert timeout == 0.75
         clock.return_value = 10.75
-        return []
+        return management_pb.GetExperimentalResponse()
 
     client.ping_registered.return_value.result.side_effect = reject_probe
     client.get_experimental.return_value.result.side_effect = discover
-    client.ping.return_value.result.return_value = True
+    client.ping.return_value.result.return_value = management_pb.PingResponse(ok=True)
 
     assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is True
-    client.ping.assert_called_once_with(42)
+    client.ping.assert_called_once_with(management_pb.PingRequest(instance_id=42))
     client.ping.return_value.result.assert_called_once_with(timeout=0.25)
 
 
@@ -67,11 +76,11 @@ def test_expired_discovery_leaves_no_time_for_plain_ping(
     monkeypatch.setattr(heartbeat_module, "time", SimpleNamespace(monotonic=clock))
     client = MagicMock()
 
-    def discover(*, timeout: float) -> list[str]:
+    def discover(*, timeout: float) -> management_pb.GetExperimentalResponse:
         clock.return_value += timeout
         if discovery_times_out:
             raise TimeoutError("capability discovery timed out")
-        return []
+        return management_pb.GetExperimentalResponse()
 
     client.ping_registered.return_value.result.side_effect = MPRequestError(
         "UNIMPLEMENTED", "registration probe is unavailable"
@@ -79,7 +88,7 @@ def test_expired_discovery_leaves_no_time_for_plain_ping(
     client.get_experimental.return_value.result.side_effect = discover
 
     assert probe_worker_registration(client, 1.0, 42, "register_kv_cache") is None
-    client.ping_registered.assert_called_once_with(42, "register_kv_cache")
+    client.ping_registered.assert_called_once_with(_PROBE)
     client.ping.assert_not_called()
 
 

@@ -10,7 +10,7 @@ from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 import threading
 import time
 import unittest
@@ -231,7 +231,10 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 assert connector.poll_lookup(lookup) is None
                 assert connector.poll_lookup(lookup) == 16
                 if rank == 0:
-                    client.lookup.assert_called_once_with(ANY, world_size, engine_id)
+                    client.lookup.assert_called_once()
+                    request = client.lookup.call_args.args[0]
+                    assert request.tp_size == world_size
+                    assert request.engine_id == engine_id
                 else:
                     client.lookup.assert_not_called()
                 # Submission only shares the leader's status once per axis.
@@ -435,7 +438,7 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
     client.get_experimental.return_value.result.side_effect = TimeoutError(
         "capability discovery timed out"
     )
-    client.ping.return_value.result.return_value = True
+    client.ping.return_value.result.return_value = management_pb.PingResponse(ok=True)
     registered = threading.Event()
     registered.set()
     failure_observed = threading.Event()
@@ -444,11 +447,11 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
     failed_context = Mock(spec=context_type)
     recovered_context = Mock(spec=context_type)
 
-    def probe_registration(**kwargs: Any) -> bool:
+    def probe_registration(**kwargs: Any) -> management_pb.PingRegisteredResponse:
         if failure_observed.is_set() and not registered.is_set():
             retry_probe_started.set()
             assert allow_retry.wait(5)
-        return registered.is_set()
+        return management_pb.PingRegisteredResponse(registered=registered.is_set())
 
     def fail_registration(*args: Any, **kwargs: Any) -> None:
         failure_observed.set()
@@ -488,7 +491,10 @@ def test_recovers_missing_registration_after_fast_restart(engine_driven: bool) -
             failed_context.register.assert_called_once()
             recovered_context.register.assert_called_once()
             client.ping_registered.assert_any_call(
-                connector.instance_id, registration_type
+                management_pb.PingRegisteredRequest(
+                    instance_id=connector.instance_id,
+                    registration_type=registration_type,
+                )
             )
             client.get_experimental.assert_not_called()
 
@@ -504,21 +510,28 @@ def test_heartbeat_falls_back_only_on_legacy_server(
         "registration probe failed",
     )
     client.get_experimental.return_value.result.return_value = (
-        ["ping_registered"] if supports_registration_probe else []
+        management_pb.GetExperimentalResponse(
+            names=["ping_registered"] if supports_registration_probe else []
+        )
     )
-    client.ping.return_value.result.return_value = True
+    client.ping.return_value.result.return_value = management_pb.PingResponse(ok=True)
     with _store_connector(client=client) as (connector, _, heartbeat):
         assert heartbeat.register_probe_callback.call_count == 1
         probe = heartbeat.register_probe_callback.call_args.args[0]
         expected = None if supports_registration_probe else True
         assert probe() is expected
         client.ping_registered.assert_called_once_with(
-            connector.instance_id, "register_kv_cache"
+            management_pb.PingRegisteredRequest(
+                instance_id=connector.instance_id,
+                registration_type="register_kv_cache",
+            )
         )
         if supports_registration_probe:
             client.ping.assert_not_called()
         else:
-            client.ping.assert_called_once_with(connector.instance_id)
+            client.ping.assert_called_once_with(
+                management_pb.PingRequest(instance_id=connector.instance_id)
+            )
 
 
 def _run_staggered_recovery(rank: int, rendezvous: str, parallel_axis: str) -> None:
