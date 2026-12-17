@@ -55,6 +55,7 @@ class LMCacheLoadOperation:
     future: Any
     lookup: LMCacheLookupOperation
     result: Optional[bool] = None
+    pp_success: Optional[bool] = None
 
     def query(self) -> bool:
         return self.result is not None or bool(self.future.query())
@@ -67,6 +68,7 @@ class LMCacheStoreOperation:
     end: int
     future: Any
     result: Optional[bool] = None
+    pp_success: Optional[bool] = None
 
     def query(self) -> bool:
         return self.result is not None or bool(self.future.query())
