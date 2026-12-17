@@ -10,10 +10,17 @@ belong to the ``cache_control`` services. ``Tier`` is imported from the domain
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal
 
 # First Party
 from lmcache.v1.common.frozen_dict import freeze_dict
-from lmcache.v1.distributed.api import EncodedObjectKey, Tier, validate_identity_tags
+from lmcache.v1.distributed.api import (
+    EncodedObjectKey,
+    ObjectKey,
+    Tier,
+    validate_identity_tags,
+)
+from lmcache.v1.distributed.cache_policy.actions import Delete, Location, Move
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
 
 
@@ -33,6 +40,91 @@ class DeleteObjectsRequest:
     tier: Tier = Tier.L2
     force: bool = False
     adapter: str | None = None
+
+
+@dataclass(frozen=True)
+class ActionLocation:
+    """Wire form of a cache policy ``Location``: ``index`` is the L1 manager id or
+    the L2 adapter id on server ``instance``.
+
+    Raises:
+        ValueError: ``tier`` is not ``l1`` or ``l2`` (surfaced as 422).
+    """
+
+    tier: Tier
+    index: int
+    instance: str
+
+    def __post_init__(self) -> None:
+        if self.tier not in (Tier.L1, Tier.L2):
+            raise ValueError(f"cache actions address l1 or l2, not {self.tier.value}")
+
+    def to_location(self) -> Location:
+        """Return the cache policy ``Location``."""
+        return Location(self.tier, self.index, self.instance)
+
+
+def _object_keys(keys: list[EncodedObjectKey]) -> list[ObjectKey]:
+    """Convert a cache action's keys, of which it needs at least one."""
+    if not keys:
+        raise ValueError("a cache action needs at least one key")
+    return [encoded.to_object_key() for encoded in keys]
+
+
+@dataclass(frozen=True)
+class MoveActionEntry:
+    """``move`` entry of ``POST /cache/actions``: store L1 keys in the same
+    server's L2, then drop the L1 copies unless ``keep_src``. Without ``dst``,
+    delete the keys at ``src``.
+
+    Raises:
+        ValueError: no keys, a key that cannot convert into an ``ObjectKey``, a
+            bad location, or a move without ``dst`` that keeps its source
+            (surfaced as 422).
+    """
+
+    kind: Literal["move"]
+    keys: list[EncodedObjectKey]
+    src: ActionLocation
+    dst: ActionLocation | None
+    keep_src: bool
+
+    def __post_init__(self) -> None:
+        self.to_action()
+
+    def to_action(self) -> Move:
+        """Return the cache policy action."""
+        dst = None if self.dst is None else self.dst.to_location()
+        return Move(_object_keys(self.keys), self.src.to_location(), dst, self.keep_src)
+
+
+@dataclass(frozen=True)
+class DeleteActionEntry:
+    """``delete`` entry of ``POST /cache/actions``: remove keys from one L1
+    manager or L2 adapter.
+
+    Raises:
+        ValueError: no keys, a key that cannot convert into an ``ObjectKey``, or
+            a bad location (surfaced as 422).
+    """
+
+    kind: Literal["delete"]
+    keys: list[EncodedObjectKey]
+    location: ActionLocation
+
+    def __post_init__(self) -> None:
+        self.to_action()
+
+    def to_action(self) -> Delete:
+        """Return the cache policy action."""
+        return Delete(_object_keys(self.keys), self.location.to_location())
+
+
+@dataclass(frozen=True)
+class ApplyActionsRequest:
+    """Wire body for ``POST /cache/actions``: cache actions to run in order."""
+
+    actions: list[MoveActionEntry | DeleteActionEntry]
 
 
 @dataclass(frozen=True)
