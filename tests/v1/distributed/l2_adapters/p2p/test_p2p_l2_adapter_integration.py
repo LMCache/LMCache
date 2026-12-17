@@ -46,8 +46,8 @@ from lmcache.v1.distributed.api import (  # noqa: E402
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (  # noqa: E402
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -147,7 +147,7 @@ def _make_storage_manager(
         align_bytes=_PAGE,
         shm_name=shm_name,
     )
-    l1_config = L1ManagerConfig(
+    l1_config = DRAML1ManagerConfig(
         memory_config=memory_config,
         write_ttl_seconds=write_ttl_seconds,
         read_ttl_seconds=300,

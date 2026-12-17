@@ -22,6 +22,10 @@ from lmcache.v1.memory_management import MemoryObj
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.config import L1ManagerConfig
+    from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
+        DevDaxArenaStatus,
+        DevDaxRemoveMode,
+    )
 
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
 
@@ -248,6 +252,42 @@ class QuotaEntry:
     limit_bytes: int
 
 
+class L1DeviceControl(Protocol):
+    """Optional device mappings and hot-plug operations offered by an L1."""
+
+    def memory_region_count(self) -> int:
+        """Return the number of live mappings, including draining ones."""
+        ...
+
+    def owns_range(
+        self, device_path: str, offset_in_bytes: int, size_in_bytes: int
+    ) -> bool:
+        """Check overlap against live mappings, accounting for device aliases."""
+        ...
+
+    def get_devdax_arena_statuses(self) -> list["DevDaxArenaStatus"]:
+        """List the current device arenas."""
+        ...
+
+    def get_devdax_arena_status(
+        self, device_path: str, offset_in_bytes: int = 0
+    ) -> "DevDaxArenaStatus":
+        """Describe a mapped arena."""
+        ...
+
+    def add_devdax_device(
+        self, device_path: str, size_in_bytes: int, offset_in_bytes: int = 0
+    ) -> "DevDaxArenaStatus":
+        """Map an additional arena."""
+        ...
+
+    def remove_devdax_device(
+        self, device_path: str, mode: "DevDaxRemoveMode", offset_in_bytes: int = 0
+    ) -> "DevDaxArenaStatus":
+        """Drain a mapped arena."""
+        ...
+
+
 @runtime_checkable
 class L1ManagerInterface(Protocol):
     """The L1 surface ``StorageManager`` and the storage controllers call.
@@ -257,6 +297,10 @@ class L1ManagerInterface(Protocol):
     answers with the documented ``L1Error`` codes instead of raising, so
     the callers keep one code path.
     """
+
+    def device_control(self) -> L1DeviceControl | None:
+        """Return live device operations, if this manager supports them."""
+        return None
 
     @property
     def l1_manager_id(self) -> int:

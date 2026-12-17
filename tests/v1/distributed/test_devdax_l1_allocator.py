@@ -29,8 +29,9 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
     add_storage_manager_args,
@@ -38,7 +39,7 @@ from lmcache.v1.distributed.config import (
     requires_single_l1_memory_region,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager
+from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     L2AdaptersConfig,
@@ -369,7 +370,7 @@ def test_devdax_close_failure_preserves_allocator_state(tmp_path):
 
 def test_l1_manager_round_trip_on_devdax_mapping(tmp_path):
     path = _make_mmap_file(tmp_path)
-    cfg = L1ManagerConfig(
+    cfg = DevDaxL1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=1024 * 1024,
             use_lazy=False,
@@ -442,7 +443,7 @@ def test_storage_manager_routes_l1_devdax_reconfigure(tmp_path: Path) -> None:
 def test_storage_manager_l1_devdax_reconfigure_rejects_cpu_l1() -> None:
     storage_manager = StorageManager(
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=4096,
                     use_lazy=False,
@@ -467,7 +468,7 @@ def _pure_devdax_storage_manager(
 ) -> StorageManager:
     return StorageManager(
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DevDaxL1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=4096,
                     use_lazy=False,
@@ -646,7 +647,7 @@ def test_storage_manager_rejects_overlapping_static_l1_and_l2(tmp_path: Path):
     def build(l1_offset: int, l2_offset: int, l2_size: int) -> StorageManager:
         return StorageManager(
             StorageManagerConfig(
-                l1_manager_config=L1ManagerConfig(
+                l1_manager_config=DevDaxL1ManagerConfig(
                     memory_config=L1MemoryManagerConfig(
                         size_in_bytes=4096,
                         use_lazy=False,
@@ -1034,7 +1035,7 @@ def test_cli_rejects_dax_adapter_on_the_l1_device(tmp_path):
 def test_devdax_l1_does_not_advertise_shm_pool(tmp_path):
     path = _make_mmap_file(tmp_path)
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DevDaxL1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1024 * 1024,
                 use_lazy=False,
@@ -1212,7 +1213,7 @@ def test_draining_arena_capacity_excluded_from_total(tmp_path):
     # by capacity that is going away and eviction never triggers.
     primary = _make_mmap_file(tmp_path, size=4096, name="primary.bin")
     manager = DevDaxL1Manager(
-        L1ManagerConfig(
+        DevDaxL1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=4096,
                 use_lazy=False,

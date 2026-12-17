@@ -35,8 +35,8 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.config import (
     UNFULL_CHUNK_L1_TAG,
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -203,7 +203,7 @@ def test_server_stores_unfull_chunks_only_with_an_unfull_chunk_l1(
     the store and eviction policies do not matter; without that L1 no tail
     is stored."""
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=16 * 1024 * 1024, use_lazy=False
             ),
@@ -272,7 +272,7 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
     assert not any(is_l1_only(k) for k in full_keys)
     manager = StorageManager(
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=16 * 1024 * 1024,
                     use_lazy=False,
@@ -1050,7 +1050,7 @@ def test_registry_falls_back_to_full_layouts_for_unfull_chunks() -> None:
 
 def _l1_only_storage_config() -> StorageManagerConfig:
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=16 * 1024 * 1024,
                 use_lazy=False,
@@ -1759,7 +1759,7 @@ def server():
     """A server context over a real storage manager with an unfull-chunk L1,
     and a lookup module on it."""
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=16 * 1024 * 1024, use_lazy=False
             ),

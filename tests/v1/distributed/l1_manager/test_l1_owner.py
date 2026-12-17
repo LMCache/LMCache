@@ -11,9 +11,9 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     GDSMemoryObject,
@@ -38,7 +38,7 @@ def managers() -> Iterator[tuple[DramL1Manager, DramL1Manager]]:
         ),
         patch("lmcache.v1.memory_management._free_cpu_memory"),
     ):
-        config = L1ManagerConfig(
+        config = DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=4096, use_lazy=False, align_bytes=64, shm_name=""
             )

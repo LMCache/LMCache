@@ -29,8 +29,8 @@ from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -63,7 +63,7 @@ def _serve(port: int) -> None:
             separate_object_groups=True,
         ),
         storage_manager_config=StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=64 * 1024**2,
                     use_lazy=True,

@@ -1268,7 +1268,7 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     """Build a real BaseL1Manager backed by a CPU TensorMemoryAllocator."""
     # First Party
     from lmcache.v1.distributed.api import L1BackendType
-    from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+    from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
     from lmcache.v1.distributed.error import L1Error
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
@@ -1322,7 +1322,7 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
         def get_memory_tags(self) -> MemoryTags:
             return MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
-    l1_cfg = L1ManagerConfig(
+    l1_cfg = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=total_bytes,
             use_lazy=False,

@@ -21,8 +21,8 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -83,7 +83,7 @@ def small_memory_config():
 @pytest.fixture
 def basic_l1_config(basic_memory_config):
     """Create a basic L1ManagerConfig for testing."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=basic_memory_config,
         write_ttl_seconds=600,
         read_ttl_seconds=300,
@@ -93,7 +93,7 @@ def basic_l1_config(basic_memory_config):
 @pytest.fixture
 def small_l1_config(small_memory_config):
     """Create a small L1ManagerConfig to test memory exhaustion."""
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=small_memory_config,
         write_ttl_seconds=600,
         read_ttl_seconds=300,

@@ -9,7 +9,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
 )
-from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed.config import GDSL1ManagerConfig
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
 from lmcache.v1.gpu_connector.gds_context import (
@@ -28,7 +28,7 @@ class GdsL1Manager(BaseL1Manager):
     context for its slab: it is initialized here and closed in :meth:`close`.
     """
 
-    def __init__(self, config: L1ManagerConfig) -> None:
+    def __init__(self, config: GDSL1ManagerConfig) -> None:
         """Create the slab address space and the GDS context behind it.
 
         Args:

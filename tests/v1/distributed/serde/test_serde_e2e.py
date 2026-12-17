@@ -30,8 +30,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -122,7 +122,7 @@ def make_storage_manager_config(
 ) -> StorageManagerConfig:
     """Build a StorageManagerConfig with the given L2 adapter configs."""
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=l1_size_mb * 1024 * 1024,
                 use_lazy=current_device_spec.is_pin_supported,

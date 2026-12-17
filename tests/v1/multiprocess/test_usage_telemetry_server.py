@@ -20,8 +20,8 @@ import pytest
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -71,7 +71,7 @@ def _usage_server_runner(port: int, l2_fs_path: str) -> None:
     filesystem L2 adapter (so per-connector L2 usage is reported)."""
     mp_config = MPServerConfig(host="localhost", port=port)
     storage_manager_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1 << 30,
                 use_lazy=True,

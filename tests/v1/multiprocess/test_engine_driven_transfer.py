@@ -203,14 +203,14 @@ def _make_storage_manager_config(
     """Build a StorageManagerConfig for multiprocess engine-context tests."""
     # First Party
     from lmcache.v1.distributed.config import (
+        DRAML1ManagerConfig,
         EvictionConfig,
-        L1ManagerConfig,
         L1MemoryManagerConfig,
         StorageManagerConfig,
     )
 
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=pool_size,
                 use_lazy=use_lazy,

@@ -35,8 +35,8 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     L2AdaptersConfig,
     StorageManagerConfig,
@@ -88,7 +88,7 @@ def _storage_config(
     l2_dir: Path | None, prefetch_policy: str = "default"
 ) -> StorageManagerConfig:
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=4 * 1024 * 1024, use_lazy=False, shm_name=""
             )

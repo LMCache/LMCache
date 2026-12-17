@@ -13,8 +13,8 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -59,7 +59,7 @@ def basic_memory_config():
 
 @pytest.fixture
 def basic_l1_config(basic_memory_config):
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         memory_config=basic_memory_config,
         write_ttl_seconds=600,
         read_ttl_seconds=300,

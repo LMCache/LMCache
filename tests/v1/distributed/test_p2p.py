@@ -22,8 +22,8 @@ from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed import p2p as p2p_mod
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -96,7 +96,7 @@ def test_run_cache_server_closes_built_p2p_server_on_startup_failure(
         p2p_config=P2PConfig(advertise_url="peer:7600"),
     )
     storage_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1,
                 use_lazy=False,
@@ -153,7 +153,7 @@ def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
         p2p_config=P2PConfig(advertise_url="peer:7600"),
     )
     storage_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=1,
                 use_lazy=False,

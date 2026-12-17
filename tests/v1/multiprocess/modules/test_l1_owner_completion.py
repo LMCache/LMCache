@@ -17,6 +17,7 @@ from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -58,7 +59,7 @@ def test_store_owner_callback_round_trip(
         "lmcache.v1.server_common.memory.allocators.mixed_memory_allocator.torch_dev",
         SimpleNamespace(is_available=lambda: False),
     )
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=8192 // owner_count,
             use_lazy=False,
@@ -66,7 +67,9 @@ def test_store_owner_callback_round_trip(
             shm_name="",
         )
     )
-    configs = [replace(config, tag=f"l1-{index}") for index in range(owner_count)]
+    configs: list[L1ManagerConfig] = [
+        replace(config, tag=f"l1-{index}") for index in range(owner_count)
+    ]
     storage = StorageManager(
         StorageManagerConfig(
             l1_manager_config=configs[0],

@@ -17,17 +17,20 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
 )
 from lmcache.v1.distributed.config import (
+    DevDaxL1ManagerConfig,
+    DRAML1ManagerConfig,
     GdsL1Config,
+    GDSL1ManagerConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager import (
-    DevDaxL1Manager,
-    DramL1Manager,
     create_l1_manager,
     create_l1_managers,
 )
+from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 import lmcache.v1.memory_management as memory_management
 
 LOCAL = MemoryResidency.LOCAL
@@ -52,7 +55,7 @@ def managers() -> Iterator[list[L1ManagerInterface]]:
 
 
 def _dram_config(tag: str = "_default") -> L1ManagerConfig:
-    return L1ManagerConfig(
+    return DRAML1ManagerConfig(
         L1MemoryManagerConfig(size_in_bytes=4096, use_lazy=False, shm_name=""),
         tag=tag,
     )
@@ -65,7 +68,7 @@ def _devdax_file(tmp_path: Path, name: str, size: int = 8192) -> str:
 
 
 def _devdax_config(path: str, tag: str, offset: int = 0) -> L1ManagerConfig:
-    return L1ManagerConfig(
+    return DevDaxL1ManagerConfig(
         L1MemoryManagerConfig(
             size_in_bytes=4096,
             use_lazy=False,
@@ -100,8 +103,12 @@ def test_devdax_path_builds_a_devdax_manager(
 
 
 def test_gds_and_devdax_together_are_rejected(tmp_path: Path) -> None:
-    config = _devdax_config(_devdax_file(tmp_path, "a.bin"), "dax")
-    config.gds_l1_config = GdsL1Config(file_location=str(tmp_path), size_in_bytes=4096)
+    config = GDSL1ManagerConfig(
+        memory_config=_devdax_config(
+            _devdax_file(tmp_path, "a.bin"), "dax"
+        ).memory_config,
+        gds_l1_config=GdsL1Config(file_location=str(tmp_path), size_in_bytes=4096),
+    )
     with pytest.raises(ValueError, match="separate L1 managers"):
         create_l1_manager(config)
 

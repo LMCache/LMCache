@@ -16,7 +16,7 @@ import pytest
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.config import (
-    L1ManagerConfig,
+    DRAML1ManagerConfig,
     L1MemoryManagerConfig,
 )
 from lmcache.v1.distributed.storage_controllers.utils import (
@@ -804,7 +804,7 @@ def _memory_config() -> L1MemoryManagerConfig:
 
 class TestL1ManagerDescriptor:
     def test_carries_the_manager_id_and_config(self) -> None:
-        config = L1ManagerConfig(_memory_config())
+        config = DRAML1ManagerConfig(_memory_config())
         desc = L1ManagerDescriptor(index=7, config=config)
 
         assert desc.index == 7
@@ -812,7 +812,9 @@ class TestL1ManagerDescriptor:
 
     def test_descriptor_is_immutable(self) -> None:
         """Descriptors are frozen so they can be shared across controllers."""
-        desc = L1ManagerDescriptor(index=0, config=L1ManagerConfig(_memory_config()))
+        desc = L1ManagerDescriptor(
+            index=0, config=DRAML1ManagerConfig(_memory_config())
+        )
 
         with pytest.raises(AttributeError):
             desc.index = 5  # type: ignore[misc]

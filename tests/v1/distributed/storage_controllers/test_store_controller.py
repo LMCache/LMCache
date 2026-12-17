@@ -27,15 +27,15 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction_policy.noop import (
     NoOpEvictionPolicy,
 )
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -151,7 +151,7 @@ def budget_config(budget_bytes: float, total_bytes: int) -> EvictionConfig:
 
 def make_l1_manager(read_ttl_seconds: int = 300) -> DramL1Manager:
     """Create an DramL1Manager with a reasonable memory config."""
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=128 * 1024 * 1024,
             use_lazy=should_use_lazy_alloc(),

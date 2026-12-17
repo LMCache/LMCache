@@ -12,10 +12,11 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.config import DRAML1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -64,7 +65,7 @@ def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1ManagerInterface]:
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
     embedded = DramL1Manager(
-        L1ManagerConfig(
+        DRAML1ManagerConfig(
             L1MemoryManagerConfig(size_in_bytes=CAPACITY, use_lazy=False, shm_name="")
         )
     )

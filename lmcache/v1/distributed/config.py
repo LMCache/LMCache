@@ -5,20 +5,27 @@ Configuration for distributed storage manager
 """
 
 # Standard
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Literal, TypeVar, cast
+from typing import ClassVar, Literal, TypeVar, cast
 import argparse
+import importlib
 import json
 import math
 import mmap
 import os
 
+# Third Party
+from typing_extensions import Self
+
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     L2AdaptersConfig,
+    L2DeviceRange,
     add_l2_adapters_args,
     get_type_name_for_config,
     parse_args_to_l2_adapters_config,
@@ -118,8 +125,8 @@ def _parse_l1_common(
     tag = values.get("tag")
     if not isinstance(tag, str) or not tag.strip():
         raise ValueError("tag must be a non-empty string")
-    if tag == "_default" and cls is not DRAML1ManagerConfig:
-        raise ValueError("Only DRAM can use the _default tag")
+    if tag == "_default" and not cls.DEFAULT:
+        raise ValueError("The _default tag is reserved for the default L1")
     ints = []
     for name, default in (
         ("align_bytes", 4096),
@@ -198,7 +205,7 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
     first = config.l1_manager_config
     memory = first.memory_config
     defaults = config.eviction_config
-    return L1ManagerConfig(
+    return _default_l1_config_class()(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
             use_lazy=memory.use_lazy,
@@ -426,9 +433,7 @@ class L1MemoryManagerConfig:
 class GdsL1Config:
     """Configuration for the GDS L1 tier.
 
-    When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
-    slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile,
+    The slab is accessed via GPUDirect Storage DMA. cuFile,
     hipFile, phx, and NDS use a filesystem slab; uGDS uses a raw device.
     Phoenix uses a filesystem slab on any VFS-mounted storage: local NVMe
     for the DMA fast path, NFS / NVMe-oF mounts with degraded (non-DMA)
@@ -503,17 +508,28 @@ class SharedDevDaxConfig:
 
 
 @dataclass
-class L1ManagerConfig:
+class L1ManagerConfig(ABC):
     """
-    Special config for the L1 Object/Key manager
+    Settings and construction hook for one L1 manager.
+
+    Built-ins declare a unique ``TYPE`` in this module and override
+    ``create_manager()``. External configs can omit ``TYPE``.
     """
+
+    MEDIUM: ClassVar[str] = "unknown"
+    """Wire name used by capacity telemetry."""
+
+    DEFAULT: ClassVar[bool] = False
+    """Provide the default legacy pool and the optional unfull-chunk pool."""
+
+    LEGACY_PATH_ARG: ClassVar[str | None] = None
+    """Legacy argparse destination that selects this config, if any."""
+
+    SINGLE_REGION: ClassVar[bool] = False
+    """Whether a transfer channel can register the entire L1 as one region."""
 
     memory_config: L1MemoryManagerConfig
     """ The memory manager configuration for L1 cache. """
-
-    gds_l1_config: "GdsL1Config | None" = None
-    """ Optional GDS L1 tier. When set, the GDS slab is the L1 medium
-    (mutually exclusive with the pinned-DRAM tier in ``memory_config``). """
 
     write_ttl_seconds: int = field(default=600)
     """ Time to live for each object's write lock. Default is 600s (10 minutes). """
@@ -527,15 +543,98 @@ class L1ManagerConfig:
     eviction: "EvictionConfig | None" = None
     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
 
+    @classmethod
+    def from_dict(
+        cls,
+        values: dict[str, object],
+        defaults: "EvictionConfig | None",
+        read_ttl: int = 300,
+        write_ttl: int = 600,
+    ) -> Self:
+        """Parse common L1 fields without allocating storage.
+
+        Args:
+            values: L1 settings after removing the class selector.
+            defaults: Global eviction settings, if supplied.
+            read_ttl: Default read lock lifetime in seconds.
+            write_ttl: Default write lock lifetime in seconds.
+
+        Returns:
+            An instance of the selected config class.
+
+        Raises:
+            ValueError: A field is unknown or invalid.
+        """
+        return _parse_l1_common(cls, values, defaults, read_ttl, write_ttl, set())
+
+    @classmethod
+    def from_legacy_args(
+        cls, args: argparse.Namespace, memory: L1MemoryManagerConfig
+    ) -> Self:
+        """Build the selected config from the original single-pool flags."""
+        return cls(
+            memory_config=memory,
+            write_ttl_seconds=args.l1_write_ttl_seconds,
+            read_ttl_seconds=args.l1_read_ttl_seconds,
+        )
+
+    def configured_capacity_bytes(self) -> int:
+        """Return the configured capacity before any manager has opened."""
+        return self.memory_config.size_in_bytes
+
+    def medium_name(self) -> str:
+        """Return the wire name used for capacity telemetry."""
+        return self.MEDIUM
+
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the device ranges this config will map at startup."""
+        return ()
+
+    def validate_placement(self, index: int, resources: set[str]) -> None:
+        """Validate placement and reserve any exclusive process resources."""
+        return None
+
+    def require_hugepages(self) -> int:
+        """Apply a transfer adapter's requirements and return bytes to reserve."""
+        return 0
+
+    def shared_memory_name(self) -> str:
+        """Return the registerable shared-memory name, or an empty string."""
+        return ""
+
+    @abstractmethod
+    def create_manager(self) -> L1ManagerInterface:
+        """Open this config's manager after placement and resource validation."""
+        raise NotImplementedError
+
+
+def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
+    """Ask the validated configuration to open its manager.
+
+    Args:
+        config: Settings for one L1.
+
+    Returns:
+        A new, open L1 manager.
+
+    Raises:
+        ValueError: The memory configuration is invalid.
+        TypeError: The config returned an incompatible manager.
+    """
+    manager = config.create_manager()
+    if not isinstance(manager, L1ManagerInterface):
+        raise TypeError(
+            f"{type(config).__name__}.create_manager() must return an "
+            "L1ManagerInterface"
+        )
+    return manager
+
 
 def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
     """Return the boot-configured capacity of an L1 in bytes.
 
-    The boot-time source for "how large is L1". Unlike
-    ``BaseL1Manager.get_memory_usage()``, whose total is the grown heap on
-    the lazy tier, this is stable from boot. Reports the *configured*
-    topology, so Device-DAX arenas added later via ``add_device`` are not
-    counted; ``DevDaxL1Manager.get_capacity_bytes()`` reports the live value.
+    This value excludes any growth of a lazy heap or device ranges
+    attached after startup. Use the manager for live capacity.
 
     Args:
         config: The L1 manager configuration.
@@ -543,29 +642,12 @@ def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
     Returns:
         Configured bytes of the medium ``config`` selects.
     """
-    if config.gds_l1_config is not None:
-        return config.gds_l1_config.size_in_bytes
-    return config.memory_config.size_in_bytes
+    return config.configured_capacity_bytes()
 
 
 def l1_medium_name(config: L1ManagerConfig) -> str:
-    """Return the medium an L1 configuration selects.
-
-    Mirrors ``create_l1_manager``: GDS when ``gds_l1_config`` is set,
-    Device-DAX when ``memory_config.devdax_path`` is set, else DRAM.
-
-    Args:
-        config: The L1 manager configuration.
-
-    Returns:
-        ``"gds"``, ``"devdax"`` or ``"dram"``, the manager's ``backend_type``
-        wire value.
-    """
-    if config.gds_l1_config is not None:
-        return L1BackendType.GDS.value
-    if config.memory_config.devdax_path:
-        return L1BackendType.DEVDAX.value
-    return L1BackendType.DRAM.value
+    """Return the configured memory medium for usage telemetry."""
+    return config.medium_name()
 
 
 @dataclass
@@ -594,6 +676,38 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
+    TYPE: ClassVar[str] = "DRAM"
+    MEDIUM: ClassVar[str] = L1BackendType.DRAM.value
+    DEFAULT: ClassVar[bool] = True
+    SINGLE_REGION: ClassVar[bool] = True
+
+    def shared_memory_name(self) -> str:
+        """Only a preallocated pool can expose a shared segment."""
+        return "" if self.memory_config.use_lazy else self.memory_config.shm_name
+
+    def validate_placement(self, index: int, resources: set[str]) -> None:
+        """Require a unique shared-memory name for each named pool."""
+        name = self.shared_memory_name()
+        if name:
+            key = f"shm:{name}"
+            if key in resources:
+                raise ValueError("DRAM L1 managers require distinct shm_name values")
+            resources.add(key)
+
+    def require_hugepages(self) -> int:
+        """Preallocate the pool for adapters that require hugepage DMA."""
+        self.memory_config = replace(
+            self.memory_config, use_hugepages=True, use_lazy=False
+        )
+        return self.memory_config.size_in_bytes
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the DRAM manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
+
+        return DramL1Manager(self)
+
     @classmethod
     def from_dict(
         cls,
@@ -601,7 +715,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "DRAML1ManagerConfig":
+    ) -> Self:
         """Parse a DRAM pool without allocating its memory.
 
         Args:
@@ -650,8 +764,40 @@ class DRAML1ManagerConfig(L1ManagerConfig):
 class DevDaxL1ManagerConfig(L1ManagerConfig):
     """A Device-DAX L1 whose whole pool lives on the device."""
 
+    TYPE: ClassVar[str] = "DEVDAX"
+    MEDIUM: ClassVar[str] = L1BackendType.DEVDAX.value
+    LEGACY_PATH_ARG: ClassVar[str] = "l1_devdax_path"
+
     shared: SharedDevDaxConfig | None = None
     """ Memory orchestrator binding; None keeps the private Device-DAX L1. """
+
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Describe the initial device arena."""
+        memory = self.memory_config
+        if not memory.devdax_path:
+            raise ValueError("A Device-DAX L1 requires a path")
+        return (
+            L2DeviceRange(
+                memory.devdax_path, memory.devdax_offset_in_bytes, memory.size_in_bytes
+            ),
+        )
+
+    def validate_placement(self, index: int, resources: set[str]) -> None:
+        """Enforce shared-arena ownership and eviction rules."""
+        if self.shared is None:
+            return
+        if "shared-devdax" in resources:
+            raise ValueError("Only one shared Device-DAX L1 is supported per MP server")
+        resources.add("shared-devdax")
+        if self.eviction is not None and self.eviction.eviction_policy != "noop":
+            raise ValueError("A shared Device-DAX L1 requires eviction_policy noop")
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the DEVDAX manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
+
+        return DevDaxL1Manager(self)
 
     @classmethod
     def from_dict(
@@ -660,7 +806,7 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "DevDaxL1ManagerConfig":
+    ) -> Self:
         """Parse a Device-DAX pool without opening its required backing path.
 
         Args:
@@ -692,24 +838,52 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         return config
 
 
-def validate_shared_devdax_l1(config: DevDaxL1ManagerConfig) -> None:
-    """Reject a shared Device-DAX L1 this revision cannot serve, before mapping.
-
-    Args:
-        config: A Device-DAX L1 configuration with ``shared`` set.
-
-    Raises:
-        ValueError: The path is missing or the eviction policy is not ``noop``.
-    """
-    if not config.memory_config.devdax_path:
-        raise ValueError("A shared Device-DAX L1 requires a path")
-    if config.eviction is not None and config.eviction.eviction_policy != "noop":
-        raise ValueError("A shared Device-DAX L1 requires eviction_policy noop")
-
-
 @dataclass
 class GDSL1ManagerConfig(L1ManagerConfig):
     """A GDS L1 whose slab belongs to this manager's process-local owner ID."""
+
+    TYPE: ClassVar[str] = "GDS"
+    MEDIUM: ClassVar[str] = L1BackendType.GDS.value
+    LEGACY_PATH_ARG: ClassVar[str] = "gds_l1_path"
+
+    gds_l1_config: GdsL1Config | None = None
+    """Slab settings populated by either parser before construction."""
+
+    @classmethod
+    def from_legacy_args(
+        cls, args: argparse.Namespace, memory: L1MemoryManagerConfig
+    ) -> Self:
+        """Build slab settings from the single-pool GDS flags."""
+        config = super().from_legacy_args(args, memory)
+        config.gds_l1_config = GdsL1Config(
+            file_location=args.gds_l1_path,
+            size_in_bytes=memory.size_in_bytes,
+            use_direct_io=args.gds_l1_use_direct_io,
+            backend=args.gds_l1_backend,
+            io_concurrency=args.gds_l1_io_concurrency,
+        )
+        return config
+
+    def configured_capacity_bytes(self) -> int:
+        """Return the slab size, independent of host allocation settings."""
+        if self.gds_l1_config is None:
+            raise ValueError("GDS requires a slab")
+        return self.gds_l1_config.size_in_bytes
+
+    def validate_placement(self, index: int, resources: set[str]) -> None:
+        """The slab owns a process-wide context."""
+        if "gds" in resources:
+            raise ValueError("Only one GDS L1 slab is supported per process")
+        resources.add("gds")
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the GDS manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
+
+        if self.memory_config.devdax_path:
+            raise ValueError("GDS and Device-DAX require separate L1 managers")
+        return GdsL1Manager(self)
 
     @classmethod
     def from_dict(
@@ -718,7 +892,7 @@ class GDSL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "GDSL1ManagerConfig":
+    ) -> Self:
         """Parse a GDS slab and backend selection without loading its driver.
 
         Args:
@@ -766,6 +940,9 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
     L1 receives the engine's writes.
     """
 
+    TYPE: ClassVar[str] = "SHADOW"
+    MEDIUM: ClassVar[str] = L1BackendType.DRAM.value
+
     memory_config: L1MemoryManagerConfig = field(
         default_factory=lambda: L1MemoryManagerConfig(
             size_in_bytes=0, use_lazy=False, shm_name=""
@@ -775,6 +952,20 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
     segment: MemorySegment = MemorySegment.DRAM
     """The segment of the peer memory the views point into."""
 
+    def validate_placement(self, index: int, resources: set[str]) -> None:
+        """Borrowed views cannot receive the engine's writes."""
+        if index == 0:
+            raise ValueError(
+                "The first L1 receives engine writes: a shadow cannot be first"
+            )
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the SHADOW manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
+
+        return ShadowL1Manager(self)
+
     @classmethod
     def from_dict(
         cls,
@@ -782,7 +973,7 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
         defaults: EvictionConfig | None,
         read_ttl: int = 300,
         write_ttl: int = 600,
-    ) -> "ShadowL1ManagerConfig":
+    ) -> Self:
         """Parse a shadow L1: its tag, borrowed segment and lock TTLs.
 
         Args:
@@ -830,6 +1021,75 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
             write_ttl_seconds=ttls[1],
             eviction=defaults,
         )
+
+
+def _builtin_l1_configs() -> dict[str, type[L1ManagerConfig]]:
+    """Discover only classes that declare their own TYPE in this module."""
+    configs: dict[str, type[L1ManagerConfig]] = {}
+    for cls in globals().values():
+        if not (
+            isinstance(cls, type)
+            and issubclass(cls, L1ManagerConfig)
+            and cls.__module__ == __name__
+            and "TYPE" in vars(cls)
+        ):
+            continue
+        name = vars(cls)["TYPE"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{cls.__name__}.TYPE must be a non-empty string")
+        if name in configs:
+            raise ValueError(f"Duplicate L1 manager type {name}")
+        configs[name] = cls
+    return configs
+
+
+def _default_l1_config_class() -> type[L1ManagerConfig]:
+    """Find the provider of pools with no explicit selector."""
+    defaults = [
+        cls for cls in _builtin_l1_configs().values() if vars(cls).get("DEFAULT")
+    ]
+    if len(defaults) != 1:
+        raise ValueError("Exactly one L1 config must provide the default pool")
+    return defaults[0]
+
+
+def _legacy_l1_selector(args: argparse.Namespace) -> type[L1ManagerConfig] | None:
+    """Resolve explicit legacy selectors without opening a pool."""
+    matches: dict[str, type[L1ManagerConfig]] = {}
+    for cls in _builtin_l1_configs().values():
+        arg = vars(cls).get("LEGACY_PATH_ARG")
+        if arg and getattr(args, arg, None):
+            matches[arg] = cls
+    if len(matches) > 1:
+        flags = ", ".join("--" + arg.replace("_", "-") for arg in matches)
+        raise ValueError(f"Conflicting L1 flags: {flags}")
+    return next(iter(matches.values()), None)
+
+
+def _pop_l1_config_class(values: dict[str, object]) -> type[L1ManagerConfig]:
+    """Remove the selector and leave only the fields for from_dict()."""
+    if "module_path" not in values and "class_name" not in values:
+        configs = _builtin_l1_configs()
+        name = values.pop("type", None)
+        if isinstance(name, str) and name in configs:
+            return configs[name]
+        raise ValueError(
+            f"--l1-manager requires type {', '.join(configs)} "
+            "or both module_path and class_name"
+        )
+
+    if "type" in values:
+        raise ValueError("Use either type or module_path and class_name")
+    module_path = values.pop("module_path", None)
+    class_name = values.pop("class_name", None)
+    if not isinstance(module_path, str) or not module_path.strip():
+        raise ValueError("module_path must be a non-empty string")
+    if not isinstance(class_name, str) or not class_name.strip():
+        raise ValueError("class_name must be a non-empty string")
+    config_cls = getattr(importlib.import_module(module_path), class_name)
+    if not isinstance(config_cls, type) or not issubclass(config_cls, L1ManagerConfig):
+        raise TypeError(f"{module_path}.{class_name} must extend L1ManagerConfig")
+    return config_cls
 
 
 UNFULL_CHUNK_L1_TAG = "_unfull_chunks"
@@ -916,12 +1176,6 @@ class StorageManagerConfig:
             raise ValueError("L1 tags must be non-empty strings")
         if len(set(tags)) != len(tags):
             raise ValueError("L1 tags must be unique")
-        if isinstance(self.l1_manager_configs[0], ShadowL1ManagerConfig):
-            raise ValueError(
-                "The first L1 receives engine writes: a shadow cannot be first"
-            )
-        if sum(c.gds_l1_config is not None for c in self.l1_manager_configs) > 1:
-            raise ValueError("Only one GDS L1 slab is supported per process")
         for c in self.l1_manager_configs:
             if c.eviction is None:
                 c.eviction = self.eviction_config
@@ -963,42 +1217,18 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         None.
 
     Raises:
-        ValueError: If mutually exclusive L1 tiers are both configured, DRAM
-            managers share a shared-memory name, a ``dax`` L2 adapter maps
-            the device range of a Device-DAX L1, or more than one shared
-            Device-DAX L1 or an unsupported one is configured, or an L2
-            adapter's L1 hugepage requirement cannot be met.
+        ValueError: If placement, resource ownership or adapter requirements
+            conflict.
     """
-    by_tag = {c.tag: c for c in config.l1_manager_configs}
-    shared = [
-        c
-        for c in by_tag.values()
-        if isinstance(c, DevDaxL1ManagerConfig) and c.shared is not None
-    ]
-    if len(shared) > 1:
-        raise ValueError("Only one shared Device-DAX L1 is supported per MP server")
-    for c in shared:
-        validate_shared_devdax_l1(c)
-    shm_names = [
-        c.memory_config.shm_name
-        for c in by_tag.values()
-        if c.memory_config.shm_name
-        and not c.memory_config.use_lazy
-        and c.gds_l1_config is None
-    ]
-    if len(set(shm_names)) != len(shm_names):
-        raise ValueError("DRAM L1 managers require distinct shm_name values")
-    for l1 in by_tag.values():
-        if l1.gds_l1_config is not None and l1.memory_config.devdax_path:
-            raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
-    # A device range belongs to exactly one owner, an L1 or an L2 adapter;
-    # reject the overlap here, before the mapping fails deep inside startup.
-    l1_devices = {
-        (c.memory_config.devdax_path, c.memory_config.devdax_offset_in_bytes)
-        for c in by_tag.values()
-        if c.memory_config.devdax_path
-    }
-    has_hugepage_l1 = any(c.memory_config.use_hugepages for c in by_tag.values())
+    resources: set[str] = set()
+    l1_devices = set()
+    for index, l1 in enumerate(config.l1_manager_configs):
+        l1.validate_placement(index, resources)
+        for region in l1.get_device_ranges():
+            l1_devices.add((region.device_path, region.offset_bytes))
+    has_hugepage_l1 = any(
+        c.memory_config.use_hugepages for c in config.l1_manager_configs
+    )
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
         device_config.validate_l1_hugepages(has_hugepage_l1)
@@ -1020,17 +1250,11 @@ def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
         config: Storage manager configuration to inspect.
 
     Returns:
-        ``True`` if L1 is a single registerable memory region, ``False`` for
-        GDS L1 or Device-DAX L1.
+        Whether a single configured pool advertises one registerable region.
     """
-    if len(config.l1_manager_configs) != 1:
-        return False
-    l1_config = config.l1_manager_config
-    if l1_config.gds_l1_config is not None:
-        return False
-    if l1_config.memory_config.devdax_path:
-        return False
-    return True
+    return (
+        len(config.l1_manager_configs) == 1 and config.l1_manager_config.SINGLE_REGION
+    )
 
 
 def add_storage_manager_args(
@@ -1067,9 +1291,10 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
-            "fields. Owned L1s require size_gb; SHADOW requires segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "Tagged L1 JSON: provide a tag and either a built-in type "
+            f"({', '.join(_builtin_l1_configs())}) or module_path and class_name "
+            "for an L1 config class. Owned L1s require size_gb; SHADOW takes "
+            "segment and must follow an owned L1. Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config
@@ -1351,44 +1576,24 @@ def parse_args_to_config(
         else None
     )
     raw_configs = getattr(args, "l1_manager", [])
+    legacy_cls = _legacy_l1_selector(args)
     if raw_configs:
-        if (
-            args.l1_size_gb is not None
-            or args.gds_l1_path is not None
-            or args.l1_devdax_path is not None
-        ):
+        if args.l1_size_gb is not None or legacy_cls is not None:
             raise ValueError("Use either --l1-manager or legacy L1 flags")
-        classes: dict[
-            str,
-            type[DRAML1ManagerConfig]
-            | type[DevDaxL1ManagerConfig]
-            | type[GDSL1ManagerConfig]
-            | type[ShadowL1ManagerConfig],
-        ] = {
-            "DRAM": DRAML1ManagerConfig,
-            "DEVDAX": DevDaxL1ManagerConfig,
-            "GDS": GDSL1ManagerConfig,
-            "SHADOW": ShadowL1ManagerConfig,
-        }
         l1_configs: list[L1ManagerConfig] = []
         for raw in raw_configs:
             values = json.loads(raw)
-            if (
-                not isinstance(values, dict)
-                or not isinstance(values.get("type"), str)
-                or values["type"] not in classes
-            ):
-                raise ValueError(
-                    "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW"
-                )
-            l1_configs.append(
-                classes[values["type"]].from_dict(
-                    values,
-                    defaults,
-                    args.l1_read_ttl_seconds,
-                    args.l1_write_ttl_seconds,
-                )
+            if not isinstance(values, dict):
+                raise ValueError("--l1-manager requires a JSON object")
+            config_cls = _pop_l1_config_class(values)
+            l1_config = config_cls.from_dict(
+                values, defaults, args.l1_read_ttl_seconds, args.l1_write_ttl_seconds
             )
+            if not isinstance(l1_config, config_cls):
+                raise TypeError(
+                    f"{config_cls.__name__}.from_dict() returned the wrong config type"
+                )
+            l1_configs.append(l1_config)
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")
@@ -1399,25 +1604,10 @@ def parse_args_to_config(
         # hugepage allocation
         spdk_hugepage_mb = _spdk_requires_hugepages(l2_adapter_config)
         if spdk_hugepage_mb:
-            dram_l1_bytes = 0
-            for cfg in l1_configs:
-                if not isinstance(cfg, DRAML1ManagerConfig):
-                    continue
-                if cfg.memory_config.use_lazy:
-                    logger.info(
-                        "Disabling lazy allocation for L1 %r because SPDK "
-                        "hugepage allocation requires pre-allocated memory",
-                        cfg.tag,
-                    )
-                cfg.memory_config = replace(
-                    cfg.memory_config,
-                    use_hugepages=True,
-                    use_lazy=False,
-                )
-                dram_l1_bytes += cfg.memory_config.size_in_bytes
-            if dram_l1_bytes:
+            pool_bytes = sum(cfg.require_hugepages() for cfg in l1_configs)
+            if pool_bytes:
                 _check_hugepage_availability(
-                    dram_l1_bytes + spdk_hugepage_mb * 1024 * 1024
+                    pool_bytes + spdk_hugepage_mb * 1024 * 1024
                 )
 
         return StorageManagerConfig(
@@ -1463,47 +1653,20 @@ def parse_args_to_config(
             raise
 
     devdax_offset = int(getattr(args, "l1_devdax_offset_gb", 0.0) * (1 << 30))
-    if shm_name is None:
-        memory_config = L1MemoryManagerConfig(
-            size_in_bytes=int(args.l1_size_gb * (1 << 30)),
-            use_lazy=use_lazy,
-            init_size_in_bytes=int(args.l1_init_size_gb * (1 << 30)),
-            align_bytes=args.l1_align_bytes,
-            use_hugepages=use_hugepages,
-            devdax_path=args.l1_devdax_path,
-            devdax_offset_in_bytes=devdax_offset,
-            mlock=args.l1_mlock,
-        )
-    else:
-        memory_config = L1MemoryManagerConfig(
-            size_in_bytes=int(args.l1_size_gb * (1 << 30)),
-            use_lazy=use_lazy,
-            init_size_in_bytes=int(args.l1_init_size_gb * (1 << 30)),
-            align_bytes=args.l1_align_bytes,
-            shm_name=shm_name,
-            use_hugepages=use_hugepages,
-            devdax_path=args.l1_devdax_path,
-            devdax_offset_in_bytes=devdax_offset,
-            mlock=args.l1_mlock,
-        )
-
-    gds_l1_config: GdsL1Config | None = None
-    if getattr(args, "gds_l1_path", None):
-        # --l1-size-gb is the single L1 size flag; under GDS it sizes the slab.
-        gds_l1_config = GdsL1Config(
-            file_location=args.gds_l1_path,
-            size_in_bytes=int(args.l1_size_gb * (1 << 30)),
-            use_direct_io=args.gds_l1_use_direct_io,
-            backend=args.gds_l1_backend,
-            io_concurrency=args.gds_l1_io_concurrency,
-        )
-
-    l1_manager_config = L1ManagerConfig(
-        memory_config=memory_config,
-        gds_l1_config=gds_l1_config,
-        write_ttl_seconds=args.l1_write_ttl_seconds,
-        read_ttl_seconds=args.l1_read_ttl_seconds,
+    memory_config = L1MemoryManagerConfig(
+        size_in_bytes=int(args.l1_size_gb * (1 << 30)),
+        use_lazy=use_lazy,
+        init_size_in_bytes=int(args.l1_init_size_gb * (1 << 30)),
+        align_bytes=args.l1_align_bytes,
+        use_hugepages=use_hugepages,
+        devdax_path=args.l1_devdax_path,
+        devdax_offset_in_bytes=devdax_offset,
+        mlock=args.l1_mlock,
+        **({"shm_name": shm_name} if shm_name is not None else {}),
     )
+
+    legacy_cls = legacy_cls or _default_l1_config_class()
+    l1_manager_config = legacy_cls.from_legacy_args(args, memory_config)
 
     eviction_config = EvictionConfig(
         eviction_policy=args.eviction_policy,

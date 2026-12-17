@@ -25,8 +25,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -125,7 +125,7 @@ class TestFp8SerdeFsRoundTrip:
         )
 
         sm_cfg = StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=4 << 30,
                     use_lazy=current_device_spec.is_pin_supported,

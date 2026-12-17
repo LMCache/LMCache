@@ -9,8 +9,8 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
 )
-from lmcache.v1.distributed.config import DevDaxL1ManagerConfig, L1ManagerConfig
-from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.config import DevDaxL1ManagerConfig
+from lmcache.v1.distributed.internal_api import L1DeviceControl, L1MemoryDesc
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import DevDaxL1MemoryManager
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
@@ -22,7 +22,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 logger = init_logger(__name__)
 
 
-class DevDaxL1Manager(BaseL1Manager):
+class DevDaxL1Manager(BaseL1Manager, L1DeviceControl):
     """L1 manager backed by Device-DAX arenas.
 
     The configured device range is the primary arena. Arenas can be added
@@ -31,7 +31,7 @@ class DevDaxL1Manager(BaseL1Manager):
     :class:`~lmcache.v1.distributed.internal_api.L1ManagerInterface`.
     """
 
-    def __init__(self, config: L1ManagerConfig) -> None:
+    def __init__(self, config: DevDaxL1ManagerConfig) -> None:
         """Map the arena pool described by ``config.memory_config``.
 
         Args:
@@ -42,7 +42,7 @@ class DevDaxL1Manager(BaseL1Manager):
                 set.
         """
         memory_config = config.memory_config
-        if isinstance(config, DevDaxL1ManagerConfig) and config.shared is not None:
+        if config.shared is not None:
             # A private allocator over orchestrator-owned bytes would corrupt
             # them; the coordination change serves the region.
             raise ValueError("A shared Device-DAX L1 is not served yet")
@@ -55,6 +55,10 @@ class DevDaxL1Manager(BaseL1Manager):
                 "l1-use-hugepages is a no-op for a Device-DAX L1 arena (no DRAM pool)."
             )
         logger.info("DevDaxL1Manager: Device-DAX L1 tier enabled; CPU-only L1 disabled")
+
+    def device_control(self) -> L1DeviceControl:
+        """Expose the arenas managed by this L1."""
+        return self
 
     @property
     def backend_type(self) -> L1BackendType:

@@ -396,7 +396,10 @@ def _start_cache_server(
         mem_cfg = storage_manager_config.l1_manager_config.memory_config
         if mp_config.shm_name is not None:
             mem_cfg.shm_name = mp_config.shm_name
-        if mem_cfg.shm_name and (mem_cfg.use_lazy or mem_cfg.devdax_path):
+        if (
+            mem_cfg.shm_name
+            and not storage_manager_config.l1_manager_config.shared_memory_name()
+        ):
             # _compute_shm_pool_info advertises an empty pool for these
             # combinations; warn here where the operator's explicit
             # --shm-name intent is still visible.
@@ -407,8 +410,7 @@ def _start_cache_server(
                 "lazy L1 allocation cannot back a named SHM segment "
                 "(--l1-use-lazy defaults to on; pass --no-l1-use-lazy)"
                 if mem_cfg.use_lazy
-                else "a devdax-backed L1 cannot back a named SHM segment "
-                "(unset --l1-devdax-path)",
+                else "this L1 cannot back a named SHM segment",
             )
         elif mem_cfg.shm_name and sys.platform.startswith("linux"):
             logger.info("Checking if shm capacity is larger than L1 request")

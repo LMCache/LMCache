@@ -17,8 +17,8 @@ import torch
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -59,7 +59,7 @@ def wait_for_condition(predicate, timeout: float = 10.0, poll_interval: float = 
 
 def make_storage_manager(l1_size_mb: int = 256) -> StorageManager:
     cfg = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=l1_size_mb * 1024 * 1024,
                 use_lazy=True,

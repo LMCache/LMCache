@@ -22,8 +22,8 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
@@ -394,7 +394,7 @@ def _make_turboquant_storage_manager(preset: str) -> StorageManager:
     )
 
     cfg = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=256 * 1024 * 1024,
                 use_lazy=current_device_spec.is_pin_supported,
@@ -633,7 +633,7 @@ def _make_turboquant_fs_storage_manager(
     )
 
     cfg = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=256 * 1024 * 1024,
                 use_lazy=current_device_spec.is_pin_supported,

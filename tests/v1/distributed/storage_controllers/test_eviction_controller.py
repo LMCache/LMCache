@@ -12,11 +12,11 @@ import pytest
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
 )
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L1EvictionController,
     L2EvictionController,
@@ -35,7 +35,7 @@ class _WaitObservedEvent(threading.Event):
 
 @pytest.fixture
 def l1_manager():
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=128 * 1024 * 1024,
             use_lazy=torch_dev.is_available(),

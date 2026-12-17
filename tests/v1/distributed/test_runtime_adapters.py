@@ -31,13 +31,13 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     ShadowL1ManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
@@ -169,7 +169,7 @@ def lend_keys(
 
 @pytest.fixture
 def l1_manager():
-    config = L1ManagerConfig(
+    config = DRAML1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=128 * 1024 * 1024,
             use_lazy=should_use_lazy_alloc(),
@@ -188,7 +188,7 @@ def l1_manager():
 def empty_storage_manager_config():
     """A StorageManagerConfig with no L2 adapters configured."""
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=128 * 1024 * 1024,
                 use_lazy=should_use_lazy_alloc(),

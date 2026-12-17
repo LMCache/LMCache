@@ -1,6 +1,6 @@
 # L1 manager types
 
-`lmcache/v1/distributed/l1_manager/` holds one object-lifecycle state machine
+`lmcache/v1/distributed/l1_manager/` holds the built-in object-lifecycle state machine
 (`BaseL1Manager`, package-private) and one subclass per memory medium. Every
 subclass implements `L1ManagerInterface`
 ([../l1_manager_interface.md](../l1_manager_interface.md)); the write path
@@ -13,7 +13,8 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 | `devdax.py` | `DevDaxL1Manager` | Device-DAX arenas (`DevDaxL1MemoryManager`) | `DEVDAX` | `(CXL, LOCAL)` |
 | `gds.py` | `GdsL1Manager` | NVMe slab via GPUDirect Storage (`GDSL1MemoryManager`) | `GDS` | `(GDS, LOCAL)` |
 | `shadow.py` | `ShadowL1Manager` | none: borrowed views of a peer's bytes (`ShadowL1MemoryManager`) | the borrowed segment's | the borrowed segment, `SHADOW` |
-| `factory.py` | `create_l1_manager`, `create_l1_managers` | picks the subclass from `L1ManagerConfig` | | |
+| `../config.py` | `create_l1_manager` | delegates to the selected config | | |
+| `factory.py` | `create_l1_managers` | placement order, range checks and rollback | | |
 
 ## One medium per manager
 
@@ -64,16 +65,43 @@ value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
 
 ## Factory
 
-`create_l1_manager(config)` selects GDS when `config.gds_l1_config` is set,
-Device-DAX when `memory_config.devdax_path` is set, otherwise DRAM, and
-rejects a config that sets both. `create_l1_managers(configs)` builds the
-list in placement order, refuses a Device-DAX config whose range an earlier
-`DevDaxL1Manager.owns_range` already maps (checked against the live mapping
-so device aliases resolve the way the allocator sees them), and closes the
-already-created managers on any failure. `StorageManager.__init__` is the
-only production caller; tests build single managers with
-`create_l1_manager(config)`. A `ShadowL1ManagerConfig` selects a shadow L1
-(see below).
+The CLI discovers built-ins by scanning `lmcache.v1.distributed.config` for
+`L1ManagerConfig` subclasses defined there with their own `TYPE` constant.
+Each name must be unique. Imported classes and inherited constants do not
+add names. The same scan supplies CLI help and validation. It runs without
+importing concrete managers or constructing config instances.
+
+After validation, `create_l1_manager(config)` in `config.py` calls the
+selected config's `create_manager()` and checks the result against
+`L1ManagerInterface`. Each built-in config loads only its implementation.
+Import a concrete manager directly from its implementation module if needed.
+
+`L1ManagerConfig` is abstract. Python callers must construct a concrete
+config. The legacy flags select the config that declares the matching
+argument. With no explicit selector, the config declaring `DEFAULT = True`
+provides the pool. It also provides the optional unfull-chunk pool.
+Each config describes its capacity, placement constraints and memory
+registration requirements before allocating anything.
+
+`create_l1_managers(configs)` preserves placement order, checks Device-DAX
+ranges against live mappings, and closes earlier managers in reverse order
+on failure. Each config is responsible for any partial allocations if its
+own construction fails.
+
+## Custom manager implementations
+
+Each `--l1-manager` selects an `L1ManagerConfig` subclass. The built-in
+`type` names are shortcuts. For example, `"type":"DRAM"` selects the same
+class as `"module_path":"lmcache.v1.distributed.config"` with
+`"class_name":"DRAML1ManagerConfig"`. Use only one form per entry.
+
+The server imports the config class while parsing, so use trusted modules.
+Its `from_dict()` receives the remaining fields, eviction defaults and lock
+TTLs. It should validate settings without opening resources. Once storage
+validation succeeds, `create_manager()` can reuse a built-in implementation
+or construct a manager with its own index, locks and lifecycle. Use
+`next_l1_manager_id()` for a unique owner ID. Existing capacity, memory
+registration and transfer contracts still apply.
 
 ## Write placement
 

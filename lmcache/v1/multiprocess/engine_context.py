@@ -846,11 +846,11 @@ class MPCacheServerContext:
         """
         if len(storage_manager_config.l1_manager_configs) != 1:
             return {"shm_name": "", "pool_size": 0}
-        mem_cfg = storage_manager_config.l1_manager_config.memory_config
-        shm_name = mem_cfg.shm_name or ""
-        if not shm_name or mem_cfg.use_lazy or mem_cfg.devdax_path:
+        config = storage_manager_config.l1_manager_config
+        shm_name = config.shared_memory_name()
+        if not shm_name:
             return {"shm_name": "", "pool_size": 0}
         bare = shm_name.lstrip("/")
         if not bare.startswith("lmcache_l1_pool_"):
             shm_name = f"lmcache_l1_pool_{bare}"
-        return {"shm_name": shm_name, "pool_size": mem_cfg.size_in_bytes}
+        return {"shm_name": shm_name, "pool_size": config.configured_capacity_bytes()}

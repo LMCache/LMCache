@@ -24,8 +24,8 @@ from lmcache.v1.distributed.config import (
     UNFULL_CHUNK_L1_EVICTION_RATIO,
     UNFULL_CHUNK_L1_TAG,
     UNFULL_CHUNK_L1_TRIGGER_WATERMARK,
+    DRAML1ManagerConfig,
     EvictionConfig,
-    L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
     parse_args,
@@ -57,7 +57,7 @@ def _key(i: int, tail: bool = False) -> ObjectKey:
 
 def _config(unfull_chunk_l1_size_in_bytes: int = 16 * MiB) -> StorageManagerConfig:
     return StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=16 * MiB, use_lazy=False, align_bytes=0x1000
             ),
@@ -233,7 +233,7 @@ def test_negative_unfull_chunk_l1_size_is_rejected():
 def test_configured_l1_cannot_take_the_unfull_chunk_l1_tag():
     with pytest.raises(ValueError, match="reserved"):
         StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
+            l1_manager_config=DRAML1ManagerConfig(
                 memory_config=L1MemoryManagerConfig(
                     size_in_bytes=16 * MiB, use_lazy=False
                 ),
@@ -263,7 +263,7 @@ def test_unfull_chunk_l1_follows_the_first_l1_lazy_setting(
         SimpleNamespace(is_pin_supported=True, backend_name="cuda"),
     )
     config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
+        l1_manager_config=DRAML1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
                 size_in_bytes=16 * MiB, use_lazy=use_lazy
             ),

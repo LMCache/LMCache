@@ -161,7 +161,6 @@ class MPServerMessage(UsageMessage):
         l1_size_bytes = sum(get_configured_capacity_bytes(c) for c in l1_configs)
         media = {l1_medium_name(c) for c in l1_configs}
         l1_medium = "+".join(sorted(media, key=lambda n: (n != "dram", n)))
-        memory_config = storage_manager_config.l1_manager_config.memory_config
         adapter_configs = storage_manager_config.l2_adapter_config.adapters
         l2_adapter_types = ",".join(
             get_type_name_for_config(adapter_config)
@@ -187,7 +186,8 @@ class MPServerMessage(UsageMessage):
             p2p_enabled=mp_config.p2p_config.enabled,
             l1_size_bytes=l1_size_bytes,
             l1_medium=l1_medium,
-            l1_shm_enabled=len(l1_configs) == 1 and bool(memory_config.shm_name),
+            l1_shm_enabled=len(l1_configs) == 1
+            and bool(l1_configs[0].shared_memory_name()),
             eviction_policy=",".join(
                 c.eviction.eviction_policy for c in l1_configs if c.eviction is not None
             ),
