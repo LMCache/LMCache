@@ -13,6 +13,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import (
+    REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
@@ -83,8 +84,12 @@ def _l1s(manager: StorageManager) -> tuple[L1ManagerInterface, L1ManagerInterfac
     return peer, tail_l1
 
 
-def _write(manager: StorageManager, keys: list[ObjectKey]) -> None:
-    reserved = manager.reserve_write(keys, LAYOUT)
+def _write(
+    manager: StorageManager,
+    keys: list[ObjectKey],
+    layout: MemoryLayoutDesc = LAYOUT,
+) -> None:
+    reserved = manager.reserve_write(keys, layout)
     assert set(reserved) == set(keys)
     manager.finish_write(keys, l1_owners_of(reserved))
 
@@ -126,6 +131,72 @@ def test_fifo_evicts_in_creation_order_and_ignores_touches():
 
     assert first_victim(fifo) == keys[0]
     assert first_victim(lru) == keys[1]
+
+
+def test_fifo_evicts_first_the_tail_a_new_tail_replaces():
+    """A created key naming a replaced tail moves that tail to the eviction
+    end, ahead of older tails; a name nobody holds changes nothing."""
+    fifo = FIFOEvictionPolicy()
+    for i in range(3):
+        fifo.on_keys_created([_key(i, tail=True)])
+    for i, replaced in ((3, 1), (4, 99)):
+        new = _key(i, tail=True)
+        new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = ObjectKey.IntHash2Bytes(
+            replaced
+        )
+        fifo.on_keys_created([new])
+
+    (action,) = fifo.get_eviction_actions(0.4)
+    assert action.keys == [_key(1), _key(0)]
+
+
+def test_fifo_moves_a_replaced_tail_only_once_the_new_tail_is_written():
+    """A reserved key naming a replaced tail leaves that tail in place, so a
+    store that never finishes demotes nothing; the finished write moves it."""
+    fifo = FIFOEvictionPolicy()
+    for i in range(2):
+        fifo.on_keys_created([_key(i, tail=True)])
+    new = _key(2, tail=True)
+    new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = _key(1).chunk_hash
+
+    fifo.on_keys_reserved([new])
+    (action,) = fifo.get_eviction_actions(0.1)
+    assert action.keys == [_key(0)]
+
+    fifo.on_keys_created([new])
+    (action,) = fifo.get_eviction_actions(0.1)
+    assert action.keys == [_key(1)]
+
+
+def test_unfull_chunk_l1_evicts_a_replaced_tail_before_older_ones():
+    """Through the storage manager: once a tail naming a replaced one is
+    written and the pool reaches its watermark, the next eviction pass takes
+    the replaced tail, not the oldest."""
+    # One 64 MiB pin chunk: a host that pins memory rounds the pool up to
+    # whole chunks, so size the objects from the pool's own total. 18 tails
+    # stay under the 0.95 watermark; the 19th crosses it.
+    manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=64 * MiB))
+    try:
+        _, tail_l1 = _l1s(manager)
+        _, tail_total = tail_l1.get_memory_usage()
+        object_bytes = tail_total // 19 // 4096 * 4096
+        layout = MemoryLayoutDesc(
+            shapes=[torch.Size([object_bytes])], dtypes=[torch.uint8]
+        )
+        tails = [_key(i, tail=True) for i in range(18)]
+        for tail in tails:
+            _write(manager, [tail], layout)
+        new = _key(18, tail=True)
+        new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = tails[5].chunk_hash
+        _write(manager, [new], layout)
+
+        deadline = time.monotonic() + 10
+        while _resident(tail_l1, [tails[5]]) == [True]:
+            assert time.monotonic() < deadline, "the replaced tail was not evicted"
+            time.sleep(0.05)
+        assert _resident(tail_l1, [tails[0], new]) == [True, True]
+    finally:
+        manager.close()
 
 
 def test_fifo_is_built_from_the_eviction_config():

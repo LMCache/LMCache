@@ -95,6 +95,19 @@ def test_the_reply_waits_for_the_deferred_and_the_worker_does_not(served) -> Non
     assert second.result(5) is True
 
 
+def test_a_deferred_that_allows_overlap_lets_the_same_client_go_on(served) -> None:
+    """The client's next request is answered first; the pending one is
+    answered when its Deferred completes, on whichever thread does it."""
+    module, client, _other, _server = served
+    module.pending.allow_overlap()
+    first = client.ping(1)
+    assert module.entered.wait(5)
+    assert client.ping(2).result(5) is True
+    assert not first.query()
+    module.pending.set_result(True)
+    assert first.result(5) is True
+
+
 @pytest.mark.parametrize(
     "error, code",
     [

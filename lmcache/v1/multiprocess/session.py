@@ -63,13 +63,19 @@ class Session:
     lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
-        """Update the token sequence (idempotent, replaces not extends).
+        """Update the token sequence without rolling back to an older prefix.
 
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
         """
         with self._lock:
+            # TP stores can arrive out of order. A late prefix must not
+            # shrink the session while another rank reads its parent hash.
+            if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
+                packed_token_ids
+            ):
+                return
             self.tokens = packed_token_ids
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:

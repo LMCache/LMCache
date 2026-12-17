@@ -481,7 +481,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - Size in GB of a separate host DRAM pool that stores unfull chunks
        (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
        stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
-       no pool, and the server stores no unfull chunks.
+       no pool, and the server stores no unfull chunks. An unfull chunk that
+       its own request has stored over (with a longer one on the hit grid)
+       is evicted first, so the pool keeps the unfull chunks still waiting
+       to be read.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -1581,5 +1584,7 @@ environment/configuration snapshot at startup and interval counters
 (tokens retrieved/stored, bytes stored, uptime) every
 ``LMCACHE_USAGE_TRACK_INTERVAL`` seconds. No prompts, keys, KV-cache
 data, model names, or ``--instance-id`` are ever sent, and reporting can
-never affect serving. Opt out with ``LMCACHE_TRACK_USAGE=false`` or
+never affect serving. The usage server records the network (ASN, AS
+name and country) the report comes from, but not the IP address itself.
+Opt out with ``LMCACHE_TRACK_USAGE=false`` or
 ``DO_NOT_TRACK=1``; see :ref:`usage-stats-collection` for details.

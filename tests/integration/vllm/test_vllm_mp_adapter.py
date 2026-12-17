@@ -35,6 +35,7 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    PrefetchStatus,
     RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -565,7 +566,7 @@ def test_scheduler_reset_cache_keeps_lookups_in_flight(
 
     assert adapter.reset_cache() is True
 
-    client.query_prefetch_status.return_value = ready_future(512)
+    client.query_prefetch_status.return_value = ready_future(PrefetchStatus(512))
     client.lookup.return_value.set_result(None)
     assert adapter.check_lookup_result("req-1") == 512
 

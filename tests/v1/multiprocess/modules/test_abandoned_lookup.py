@@ -130,7 +130,9 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
         l2_hit_cells=[Bitmap(NUM_CHUNKS)],
         l1_owners=OWNERS,
     )
-    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    assert (
+        module.query_prefetch_status(REQUEST_ID).restorable_hit_tokens == 2 * CHUNK_SIZE
+    )
 
     module.end_session(REQUEST_ID)
 
