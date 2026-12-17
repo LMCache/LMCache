@@ -31,6 +31,7 @@ from lmcache.v1.transport.auth import (
     load_request_client_api_key,
     request_client_auth_headers,
 )
+from lmcache.v1.transport.qstore import QRingInfo
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -56,6 +57,10 @@ def _model_kv_heads(hf_model_name: str, world_size: int) -> tuple[int, int]:
     return max(1, num_kv_heads // world_size), head_dim
 
 
+def _reported_head_dims(shape: str) -> list[str]:
+    return shape.split("[", 1)[-1].rstrip("] ").split(",")[3:5]
+
+
 def _attention_kernel_block_size(
     group: Mapping[str, Any],
     num_kv_heads: int,
@@ -72,8 +77,7 @@ def _attention_kernel_block_size(
             f"{group['engine_kv_shape']}; the hybrid path supports "
             "NL x [NB, 2, BS, NH, HS] only"
         )
-    dims = str(group["engine_kv_concrete_shape"]).partition("[")[2].rstrip("] ")
-    heads, width = [int(size) for size in dims.split(",")][3:5]
+    heads, width = map(int, _reported_head_dims(group["engine_kv_concrete_shape"]))
     if (heads, width) == (num_kv_heads, head_dim):
         return tokens_per_block
     if heads != 1 or width != num_kv_heads * head_dim:
@@ -178,15 +182,11 @@ class LMCacheSDKContext:
         self._http_url = http_url
 
         api_key = load_request_client_api_key()
-        auth_headers = (
+        self._headers = (
             request_client_auth_headers(api_key=api_key) if api_key is not None else {}
         )
         try:
-            response = requests.get(
-                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
-            )
-            response.raise_for_status()
-            mp_conf = response.json()["mp"]
+            mp_conf = self._metadata("config")["mp"]
         except (requests.RequestException, KeyError, ValueError) as err:
             raise LMCacheSDKError(
                 f"failed to fetch server config from {self._http_url}/config"
@@ -203,11 +203,7 @@ class LMCacheSDKContext:
         # L1 read-lock TTL in seconds, from /status or the server default.
         self._read_ttl = 300
         try:
-            response = requests.get(
-                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
-            )
-            response.raise_for_status()
-            status = response.json()
+            status = self._metadata("status")
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
             self._object_layouts = status.get("object_layouts", [])
             l1s = status.get("storage_manager", {}).get("l1_managers", {})
@@ -302,7 +298,7 @@ class LMCacheSDKContext:
                     f"reports {len(kernel_groups)} kernel groups; SDK mode "
                     "supports dense models (one kernel group)"
                 )
-            self._connect_sdk(kernel_groups)
+            self._connect_sdk(kernel_groups, entry)
         except LMCacheSDKError:
             raise
         except Exception as err:
@@ -311,7 +307,11 @@ class LMCacheSDKContext:
                 f"model_name={self._model_name!r}"
             ) from err
 
-    def _connect_sdk(self, kernel_groups: Sequence[Mapping[str, Any]]) -> None:
+    def _connect_sdk(
+        self,
+        kernel_groups: Sequence[Mapping[str, Any]],
+        registration: Mapping[str, Any],
+    ) -> None:
         """Set up the transfer context to transfer this kind through vLLM's Q
         ring as raw L1 objects.
 
@@ -323,6 +323,7 @@ class LMCacheSDKContext:
 
         Args:
             kernel_groups: The registration's kernel groups, from ``/status``.
+            registration: The worker metadata used to decode this layout.
 
         Raises:
             LMCacheSDKError: If the server does not report the model's object
@@ -331,15 +332,16 @@ class LMCacheSDKContext:
                 ring is registered.
         """
         is_kv = self._kind is LMCacheSDKCacheKind.KV
-        object_groups = next(
+        object_layout = next(
             (
-                entry["object_groups"]
+                entry
                 for entry in self._object_layouts
                 if entry.get("model_name") == self._model_name
                 and int(entry.get("world_size", 0)) == self._world_size
             ),
             None,
         )
+        object_groups = object_layout["object_groups"] if object_layout else None
         if not object_groups:
             raise LMCacheSDKError(
                 "the server reports no object layout for "
@@ -429,6 +431,33 @@ class LMCacheSDKContext:
             tokens_per_block=tokens_per_block if recurrent else 0,
             kernel_block_size=kernel_block_size,
         )
+
+        # Capacity may change, but hybrid head dimensions determine page decoding.
+        layout_field = self._kind.status_layout_field()
+
+        def registration_layout(entry: Mapping[str, Any]) -> dict[str, Any]:
+            groups = []
+            for raw in entry.get(layout_field, {}).get("kernel_groups", []):
+                group = dict(raw)
+                shape = group.pop("engine_kv_concrete_shape", "")
+                if hybrid and group.get("engine_kv_format") == "NL_X_NB_TWO_BS_NH_HS":
+                    group["heads"] = _reported_head_dims(shape)
+                groups.append(group)
+            return {**entry, layout_field: groups}
+
+        expected_layout = registration_layout(registration)
+
+        def validate_layout(info: QRingInfo) -> None:
+            try:
+                status = self._metadata("status")
+            except (requests.RequestException, ValueError) as err:
+                raise RingStateError("Cannot verify the Q ring layout") from err
+            entries = status.get(self._kind.status_meta_field(), {})
+            current = registration_layout(entries.get(str(info.instance_id), {}))
+            objects = status.get("object_layouts", [])
+            if current != expected_layout or object_layout not in objects:
+                raise RingStateError("SDK cache layout changed; reconnect the SDK")
+
         ring = RingMapping(
             self._req_client,
             LMCacheSDKCacheKind.QUERY.server_model_name(
@@ -437,6 +466,7 @@ class LMCacheSDKContext:
             self._world_size,
             self._mq_timeout,
         )
+        ring.validate_layout = validate_layout
         try:
             ring.connect()
         except RingStateError as err:
@@ -900,6 +930,12 @@ class LMCacheSDKContext:
             self.end_session(request_id)
 
     # Helper functions
+    def _metadata(self, endpoint: str) -> dict[str, Any]:
+        url = f"{self._http_url}/{endpoint}"
+        response = requests.get(url, timeout=self._mq_timeout, headers=self._headers)
+        response.raise_for_status()
+        return response.json()
+
     def _create_key(
         self,
         token_ids: list[int],

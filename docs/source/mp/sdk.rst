@@ -161,6 +161,9 @@ Each type of tensor (KV, query intermediate) has its own context.
     q_ctx.close()
 
 
+After a worker restart, the SDK can reopen a ring with a different capacity.
+If the transfer layout changes, close the context and call ``connect()`` again.
+
 Writing a custom edit function
 ------------------------------
 

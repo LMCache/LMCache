@@ -15,6 +15,7 @@ no ring blocks.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 import dataclasses
 import threading
 import time
@@ -149,6 +150,8 @@ class RingMapping:
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
+        # Check the worker before opening its IPC handles, outside _RESERVED_LOCK.
+        self.validate_layout: Callable[[QRingInfo], None] | None = None
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
@@ -205,7 +208,7 @@ class RingMapping:
         """Return the engine's ring as the server last saw it.
 
         With several engines of the model registered, keeps the open ring
-        while it stays registered, and otherwise takes the first.
+        while it stays registered, and otherwise validates the first candidate.
 
         Raises:
             RingStateError: If no ring is registered for the model.
@@ -223,6 +226,8 @@ class RingMapping:
             for info in rings:
                 if info.instance_id == current.info.instance_id:
                     return info
+        if self.validate_layout is not None:
+            self.validate_layout(rings[0])
         return rings[0]
 
     def map_ring(self, info: QRingInfo) -> None:
