@@ -161,11 +161,6 @@ def build_dma_contexts(
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    l1_tags = set(l1_memory_tags.values())
-    for engine, context_type in DMA_CONTEXT_TYPES.items():
-        tags = {tag for tag in l1_tags if ENGINE_BY_MEMORY_TAGS.get(tag) is engine}
-        if tags:
-            context_type.check_l1_support(tags, cache_context.device)
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
@@ -174,6 +169,13 @@ def build_dma_contexts(
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
+            context.serve_l1s(
+                {
+                    tags
+                    for tags in l1_memory_tags.values()
+                    if ENGINE_BY_MEMORY_TAGS.get(tags) is engine
+                }
+            )
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
 

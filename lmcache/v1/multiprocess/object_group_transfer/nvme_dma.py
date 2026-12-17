@@ -5,9 +5,9 @@ With the slab's io_concurrency set, the context overlaps the chunks of a
 run, each on its own slot stream in whole aligned pages. The overlap design
 is Dongjoo Seo's (DongDongJu), from LMCache PR #5701.
 
-The staging area decides the route. With a GDS slab it is GPU memory;
-without one it is pinned host memory, which objects read themselves into and
-the kernels read directly.
+The staging area decides the route. For GDS L1s it is GPU memory; for others
+it is pinned host memory, which objects read themselves into and the kernels
+read directly.
 """
 
 # Standard
@@ -157,6 +157,7 @@ class NvmeDmaContext(DMAContext):
             cache_context: The cache context the steps fill or read.
         """
         super().__init__(engine, cache_context)
+        self._stage_in_host = False
         # Two sets of host slots, used in turn so a step's reads
         # overlap the last step's kernels. Each comes with a check per read
         # or kernel that may still use it: True once that is over.
@@ -183,14 +184,15 @@ class NvmeDmaContext(DMAContext):
                 self.close()
                 raise
 
-    @classmethod
-    def check_l1_support(cls, tags: set[MemoryTags], device: torch.device) -> None:
-        """Refuse L1s the one staging area cannot serve."""
-        in_gpu = {tag.segment is MemorySegment.GDS for tag in tags}
-        if len(in_gpu) > 1:
+    def serve_l1s(self, tags: set[MemoryTags]) -> None:
+        """Pick the staging area: GPU memory for GDS L1s, else host memory."""
+        areas = {tag.segment is not MemorySegment.GDS for tag in tags}
+        if len(areas) > 1:
             raise ValueError("NVMe L1s of one server must share a staging area")
+        self._stage_in_host = True in areas
+        device = self._cache_context.device
         spec = get_device_spec(device.type)
-        if False in in_gpu and not (spec and spec.has_unified_memory(device)):
+        if self._stage_in_host and not (spec and spec.has_unified_memory(device)):
             raise ValueError(
                 "NVMe L1s without GDS stage in host memory, which needs unified "
                 f"memory; {device} has none. Use a DRAM or GDS L1"
@@ -236,7 +238,7 @@ class NvmeDmaContext(DMAContext):
             RuntimeError: If a DMA may still use the slots, or a read
                 failed or timed out.
         """
-        if self._slots is None:
+        if self._stage_in_host:
             self._run_host_step(step)
             return
         if self._abandoned:

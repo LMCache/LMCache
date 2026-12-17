@@ -48,6 +48,8 @@ import lmcache.lmcache_native as lmcache_native
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
 OWNER = 31
+GDS = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+FILES = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
 CHUNK = 16
 CHUNK_BYTES = 5000  # not a whole page: the aligned path pads it
 PAGE = 4096
@@ -123,7 +125,7 @@ class Setup:
         self.next_handle += 1
         return FakeStream(self.next_handle, self.log)
 
-    def cache_context(self) -> MagicMock:
+    def cache_context(self, tags: MemoryTags = GDS) -> MagicMock:
         context = MagicMock()
         context.device = torch.device("cpu")
         context.stream = self.main
@@ -137,8 +139,7 @@ class Setup:
         context.calculate_num_blocks.side_effect = lambda tokens, group: (
             -(-tokens // CHUNK)
         )
-        gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-        return attach_dma_contexts(context, {OWNER: gds})
+        return attach_dma_contexts(context, {OWNER: tags})
 
 
 @pytest.fixture
@@ -452,12 +453,13 @@ class Borrower:
         self._step = 0
         setup.streams.current = setup.main
         monkeypatch.setattr(nvme_dma, "READ_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(nvme_dma, "get_device_spec", lambda t: MagicMock())
         monkeypatch.setattr(
             nvme_dma.platform_stream,
             "record_completion_event",
             lambda *a: SimpleNamespace(is_complete=self._ready(-self._step)),
         )
-        self.dma = get_dma_context(setup.cache_context(), TransferEngine.NVME_DMA)
+        self.dma = get_dma_context(setup.cache_context(FILES), TransferEngine.NVME_DMA)
 
     def _ready(self, step: int):
         return lambda: step not in self.stalled
