@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Literal, TypeVar, cast
+from typing import ClassVar, Literal, TypeVar, cast
 import argparse
 import importlib
 import json
@@ -510,7 +510,10 @@ class SharedDevDaxConfig:
 @dataclass
 class L1ManagerConfig:
     """
-    Special config for the L1 Object/Key manager
+    Settings and construction hook for one L1 manager.
+
+    Built-ins declare a unique ``TYPE`` in this module and override
+    ``create_manager()``. External configs can omit ``TYPE``.
     """
 
     memory_config: L1MemoryManagerConfig
@@ -557,7 +560,7 @@ class L1ManagerConfig:
         return _parse_l1_common(cls, values, defaults, read_ttl, write_ttl, set())
 
     def create_manager(self) -> L1ManagerInterface:
-        """Open this L1 after storage validation.
+        """Select the medium for a directly constructed base config.
 
         Returns:
             The manager that owns this configuration.
@@ -565,24 +568,39 @@ class L1ManagerConfig:
         Raises:
             ValueError: The memory settings are incompatible.
         """
-        # The managers import this module for their config types and helpers.
+        # Legacy flags and Python callers can supply the base config directly.
         # First Party
-        from lmcache.v1.distributed.l1_manager import (
-            DevDaxL1Manager,
-            DramL1Manager,
-            GdsL1Manager,
-            ShadowL1Manager,
-        )
+        from lmcache.v1.distributed import l1_manager
 
-        if isinstance(self, ShadowL1ManagerConfig):
-            return ShadowL1Manager(self)
         if self.gds_l1_config is not None:
-            if self.memory_config.devdax_path:
-                raise ValueError("GDS and Device-DAX require separate L1 managers")
-            return GdsL1Manager(self)
+            return l1_manager.GdsL1Manager(self)
         if self.memory_config.devdax_path:
-            return DevDaxL1Manager(self)
-        return DramL1Manager(self)
+            return l1_manager.DevDaxL1Manager(self)
+        return l1_manager.DramL1Manager(self)
+
+
+def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
+    """Ask the validated configuration to open its manager.
+
+    Args:
+        config: Settings for one L1.
+
+    Returns:
+        A new, open L1 manager.
+
+    Raises:
+        ValueError: The memory configuration is invalid.
+        TypeError: The config returned an incompatible manager.
+    """
+    if config.gds_l1_config is not None and config.memory_config.devdax_path:
+        raise ValueError("GDS and Device-DAX require separate L1 managers")
+    manager = config.create_manager()
+    if not isinstance(manager, L1ManagerInterface):
+        raise TypeError(
+            f"{type(config).__name__}.create_manager() must return an "
+            "L1ManagerInterface"
+        )
+    return manager
 
 
 def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
@@ -651,6 +669,15 @@ class EvictionConfig:
 class DRAML1ManagerConfig(L1ManagerConfig):
     """DRAM configuration parsed from a tagged --l1-manager JSON object."""
 
+    TYPE: ClassVar[str] = "DRAM"
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the DRAM manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
+
+        return DramL1Manager(self)
+
     @classmethod
     def from_dict(
         cls,
@@ -707,8 +734,17 @@ class DRAML1ManagerConfig(L1ManagerConfig):
 class DevDaxL1ManagerConfig(L1ManagerConfig):
     """A Device-DAX L1 whose whole pool lives on the device."""
 
+    TYPE: ClassVar[str] = "DEVDAX"
+
     shared: SharedDevDaxConfig | None = None
     """ Memory orchestrator binding; None keeps the private Device-DAX L1. """
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the DEVDAX manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
+
+        return DevDaxL1Manager(self)
 
     @classmethod
     def from_dict(
@@ -768,6 +804,15 @@ def validate_shared_devdax_l1(config: DevDaxL1ManagerConfig) -> None:
 class GDSL1ManagerConfig(L1ManagerConfig):
     """A GDS L1 whose slab belongs to this manager's process-local owner ID."""
 
+    TYPE: ClassVar[str] = "GDS"
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the GDS manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.gds import GdsL1Manager
+
+        return GdsL1Manager(self)
+
     @classmethod
     def from_dict(
         cls,
@@ -823,6 +868,8 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
     L1 receives the engine's writes.
     """
 
+    TYPE: ClassVar[str] = "SHADOW"
+
     memory_config: L1MemoryManagerConfig = field(
         default_factory=lambda: L1MemoryManagerConfig(
             size_in_bytes=0, use_lazy=False, shm_name=""
@@ -831,6 +878,13 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
 
     segment: MemorySegment = MemorySegment.DRAM
     """The segment of the peer memory the views point into."""
+
+    def create_manager(self) -> L1ManagerInterface:
+        """Open the SHADOW manager for this configuration."""
+        # First Party
+        from lmcache.v1.distributed.l1_manager.shadow import ShadowL1Manager
+
+        return ShadowL1Manager(self)
 
     @classmethod
     def from_dict(
@@ -889,22 +943,35 @@ class ShadowL1ManagerConfig(L1ManagerConfig):
         )
 
 
-_L1_CONFIG_CLASSES: dict[str, type[L1ManagerConfig]] = {
-    "DRAM": DRAML1ManagerConfig,
-    "DEVDAX": DevDaxL1ManagerConfig,
-    "GDS": GDSL1ManagerConfig,
-    "SHADOW": ShadowL1ManagerConfig,
-}
+def _builtin_l1_configs() -> dict[str, type[L1ManagerConfig]]:
+    """Discover only classes that declare their own TYPE in this module."""
+    configs: dict[str, type[L1ManagerConfig]] = {}
+    for cls in globals().values():
+        if not (
+            isinstance(cls, type)
+            and issubclass(cls, L1ManagerConfig)
+            and cls.__module__ == __name__
+            and "TYPE" in vars(cls)
+        ):
+            continue
+        name = vars(cls)["TYPE"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{cls.__name__}.TYPE must be a non-empty string")
+        if name in configs:
+            raise ValueError(f"Duplicate L1 manager type {name}")
+        configs[name] = cls
+    return configs
 
 
 def _pop_l1_config_class(values: dict[str, object]) -> type[L1ManagerConfig]:
     """Remove the selector and leave only the fields for from_dict()."""
     if "module_path" not in values and "class_name" not in values:
+        configs = _builtin_l1_configs()
         name = values.pop("type", None)
-        if isinstance(name, str) and name in _L1_CONFIG_CLASSES:
-            return _L1_CONFIG_CLASSES[name]
+        if isinstance(name, str) and name in configs:
+            return configs[name]
         raise ValueError(
-            "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW, "
+            f"--l1-manager requires type {', '.join(configs)} "
             "or both module_path and class_name"
         )
 
@@ -1157,10 +1224,10 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: provide a tag and either a built-in type (DRAM, "
-            "DEVDAX, GDS, SHADOW) or module_path and class_name for an "
-            "L1 config class. Owned L1s require size_gb; SHADOW takes segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "Tagged L1 JSON: provide a tag and either a built-in type "
+            f"({', '.join(_builtin_l1_configs())}) or module_path and class_name "
+            "for an L1 config class. Owned L1s require size_gb; SHADOW takes "
+            "segment and must follow an owned L1. Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config

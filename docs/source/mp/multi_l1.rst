@@ -164,6 +164,13 @@ override ``from_dict()`` and handle your fields before passing the rest to
 validation. The returned manager must implement ``L1ManagerInterface`` and
 honor the capacity and memory registration rules of the selected config.
 
+To add a built-in, define an ``L1ManagerConfig`` subclass in
+``lmcache/v1/distributed/config.py``. Give it a unique class constant such
+as ``TYPE: ClassVar[str] = "CUSTOM"`` and implement ``create_manager()``.
+Load the manager inside that method so other configurations do not import
+it. The CLI discovers the new type and includes it in its help. External
+configs use the module and class selectors and need no ``TYPE`` constant.
+
 Placement, affinity, and reads
 ------------------------------
 

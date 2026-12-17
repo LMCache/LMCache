@@ -64,12 +64,19 @@ value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
 
 ## Factory
 
-`create_l1_manager(config)` calls `config.create_manager()` and checks the
-result against `L1ManagerInterface`. The default implementation keeps the
-existing selection for callers that construct `L1ManagerConfig` directly.
-A shadow config selects a shadow. Otherwise a GDS slab selects GDS, a
-Device-DAX path selects Device-DAX, and neither selects DRAM. Setting both
-is invalid.
+The CLI discovers built-ins by scanning `lmcache.v1.distributed.config` for
+`L1ManagerConfig` subclasses defined there with their own `TYPE` constant.
+Each name must be unique. Imported classes and inherited constants do not
+add names. The same scan supplies CLI help and validation. It runs without
+importing concrete managers or constructing config instances.
+
+After validation, `create_l1_manager(config)` in `config.py` calls the
+selected config's `create_manager()` and checks the result against
+`L1ManagerInterface`. Each built-in config loads only its implementation.
+The package still exports the original manager classes on demand.
+For callers that construct the base `L1ManagerConfig` directly, a GDS slab
+selects GDS, a Device-DAX path selects Device-DAX, and neither selects DRAM.
+Setting both is invalid.
 
 `create_l1_managers(configs)` preserves placement order, checks Device-DAX
 ranges against live mappings, and closes earlier managers in reverse order

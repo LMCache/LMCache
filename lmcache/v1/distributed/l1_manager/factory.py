@@ -3,33 +3,21 @@
 
 # Standard
 from collections.abc import Sequence
+from typing import TypeGuard
 
 # First Party
-from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed import l1_manager
+from lmcache.v1.distributed.config import L1ManagerConfig, create_l1_manager
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
-from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 
 
-def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
-    """Ask the validated configuration to open its manager.
-
-    Args:
-        config: Settings for one L1.
-
-    Returns:
-        A new, open L1 manager.
-
-    Raises:
-        ValueError: The memory configuration is invalid.
-        TypeError: The config returned an incompatible manager.
-    """
-    manager = config.create_manager()
-    if not isinstance(manager, L1ManagerInterface):
-        raise TypeError(
-            f"{type(config).__name__}.create_manager() must return an "
-            "L1ManagerInterface"
-        )
-    return manager
+def is_devdax_manager(
+    manager: L1ManagerInterface,
+) -> TypeGuard["l1_manager.DevDaxL1Manager"]:
+    """Check for a live Device-DAX manager without loading it for other pools."""
+    return bool(manager.config.memory_config.devdax_path) and isinstance(
+        manager, l1_manager.DevDaxL1Manager
+    )
 
 
 def create_l1_managers(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInterface]:
@@ -60,7 +48,7 @@ def create_l1_managers(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInte
                     path, memory.devdax_offset_in_bytes, memory.size_in_bytes
                 )
                 for manager in created
-                if isinstance(manager, DevDaxL1Manager)
+                if is_devdax_manager(manager)
             ):
                 raise ValueError(f"Device-DAX path already owned by an L1: {path}")
             created.append(create_l1_manager(config))

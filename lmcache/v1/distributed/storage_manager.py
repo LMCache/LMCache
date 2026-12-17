@@ -7,7 +7,7 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Iterator, Optional, cast
+from typing import TYPE_CHECKING, Iterator, Optional, cast
 import threading
 import time
 
@@ -41,7 +41,10 @@ from lmcache.v1.distributed.internal_api import (
     L1OperationResult,
     L2AdapterListener,
 )
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager.factory import (
+    create_l1_managers,
+    is_devdax_manager,
+)
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -89,6 +92,10 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaStatus,
     DevDaxRemoveMode,
 )
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.l1_manager.devdax import DevDaxL1Manager
 
 logger = init_logger(__name__)
 
@@ -1203,9 +1210,7 @@ class StorageManager:
             adapter_name = requires_single_l1_memory_region(config)
             manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
             region_count = (
-                manager.memory_region_count()
-                if isinstance(manager, DevDaxL1Manager)
-                else 1
+                manager.memory_region_count() if is_devdax_manager(manager) else 1
             )
             if adapter_name is not None and region_count > 1:
                 raise ValueError(
@@ -1595,7 +1600,7 @@ class StorageManager:
             )
         return results
 
-    def _devdax_l1(self) -> DevDaxL1Manager:
+    def _devdax_l1(self) -> "DevDaxL1Manager":
         """Return the one Device-DAX L1 the ``/reconfigure/dax/l1`` routes act on.
 
         Raises:
@@ -1611,7 +1616,7 @@ class StorageManager:
                 f"more than one Device-DAX L1 is configured: {exc}",
             ) from exc
         # Only DevDaxL1Manager reports CXL tags.
-        return cast(DevDaxL1Manager, manager)
+        return cast("DevDaxL1Manager", manager)
 
     def _snapshot_adapters(
         self, include_closing: bool = False
@@ -1755,7 +1760,7 @@ class StorageManager:
         owners = [
             f"L1[{manager.config.tag}]" if self.is_multi_l1 else "L1"
             for manager in self._l1_managers
-            if isinstance(manager, DevDaxL1Manager)
+            if is_devdax_manager(manager)
             and manager.owns_range(device_path, offset_in_bytes, size_in_bytes)
         ]
         return owners + self._l2_device_owner_names(

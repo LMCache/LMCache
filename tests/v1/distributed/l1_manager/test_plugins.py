@@ -2,13 +2,20 @@
 """Config class selection for tagged L1 managers."""
 
 # Standard
+from typing import ClassVar
+import argparse
 import json
 
 # Third Party
 import pytest
 
 # First Party
-from lmcache.v1.distributed.config import L1ManagerConfig, parse_args
+from lmcache.v1.distributed import config as config_module
+from lmcache.v1.distributed.config import (
+    DRAML1ManagerConfig,
+    L1ManagerConfig,
+    parse_args,
+)
 from lmcache.v1.distributed.l1_manager import create_l1_manager
 
 
@@ -24,6 +31,37 @@ def _parse(**fields: object) -> L1ManagerConfig:
             json.dumps(fields),
         ]
     ).l1_manager_configs[1]
+
+
+def test_discover_local_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only configs defined in config.py can introduce a built-in type."""
+
+    class NewConfig(DRAML1ManagerConfig):
+        TYPE: ClassVar[str] = "NEW"
+
+    monkeypatch.setattr(config_module, "NewConfig", NewConfig, raising=False)
+    with pytest.raises(ValueError, match="type DRAM"):
+        _parse(type="NEW", tag="new", size_gb=1)
+
+    monkeypatch.setattr(NewConfig, "__module__", config_module.__name__)
+    parser = config_module.add_storage_manager_args(argparse.ArgumentParser())
+    assert "NEW" in parser.format_help()
+    parsed = _parse(type="NEW", tag="new", size_gb=1)
+    assert isinstance(parsed, NewConfig)
+
+
+def test_duplicate_builtin_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not let a second config silently replace an existing type."""
+
+    class DuplicateConfig(DRAML1ManagerConfig):
+        TYPE: ClassVar[str] = "DRAM"
+
+    monkeypatch.setattr(DuplicateConfig, "__module__", config_module.__name__)
+    monkeypatch.setattr(
+        config_module, "DuplicateConfig", DuplicateConfig, raising=False
+    )
+    with pytest.raises(ValueError, match="Duplicate.*DRAM"):
+        _parse(type="DRAM", tag="hot", size_gb=1)
 
 
 @pytest.mark.parametrize(

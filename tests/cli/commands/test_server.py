@@ -86,6 +86,34 @@ def test_server_help_with_incompatible_bigtable(tmp_path: Path) -> None:
     assert "mock" in result.stdout
 
 
+def test_server_loads_only_selected_l1(tmp_path: Path) -> None:
+    """A fresh DRAM server must work without importing any other L1 manager."""
+    script = """
+import sys
+from lmcache.v1.distributed.config import parse_args
+from lmcache.v1.distributed.storage_manager import StorageManager
+
+prefix = "lmcache.v1.distributed.l1_manager."
+modules = {prefix + name for name in ("dram", "devdax", "gds", "shadow")}
+config = parse_args(["--eviction-policy", "noop", "--l1-manager",
+                     '{"type":"DRAM","tag":"hot","size_gb":0.001}'])
+assert not modules.intersection(sys.modules), modules.intersection(sys.modules)
+storage = StorageManager(config)
+try:
+    assert modules.intersection(sys.modules) == {prefix + "dram"}
+    assert storage.report_status()["l1_managers"]["hot"]["backend"] == "dram"
+finally:
+    storage.close()
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=lmcache_subprocess_env(),
+        check=True,
+        timeout=60,
+    )
+
+
 def test_server_loads_custom_l1_manager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parser: argparse.ArgumentParser
 ) -> None:
