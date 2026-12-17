@@ -155,7 +155,7 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         """
         for root, _dirs, files in os.walk(self.file_path):
             for name in files:
-                # Temp suffix format: "<final_name>.tmp.<hex>"
+                # Match both .tmp.<uuid> and legacy <final_name>.tmp.<uuid>.
                 if ".tmp." in name:
                     try:
                         os.unlink(os.path.join(root, name))
