@@ -3,8 +3,9 @@
 
 # Standard
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 import asyncio
+import json
 import time
 
 # Third Party
@@ -32,6 +33,7 @@ from lmcache.v1.mp_coordinator.views.instance_registry import (
     InstanceRegistry,
     MPInstance,
 )
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory, Placement
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
@@ -50,6 +52,7 @@ def _setup(
     default_limit_bytes: int | None = 0,
     check_interval: float = 0.0,
     instances: tuple[MPInstance, ...] = (),
+    key_directory: KeyDirectory | None = None,
 ) -> tuple[FleetEvictionController, QuotaManager, CacheUsageManager]:
     """Build the controller plus the quota registry it owns and the
     usage view it reads.
@@ -64,6 +67,7 @@ def _setup(
     ctrl = FleetEvictionController(
         usage_manager=usage,
         registry=_make_registry(*instances),
+        key_directory=key_directory if key_directory is not None else KeyDirectory(),
         eviction_ratio=eviction_ratio,
         trigger_watermark=trigger_watermark,
         check_interval=check_interval,
@@ -494,6 +498,109 @@ async def test_execute_evictions_empty_plan_is_noop():
         await ctrl.wait_for_in_flight_dispatches()
 
     assert plan == {}
+
+
+def _store_placed(
+    ctrl: FleetEvictionController,
+    usage: CacheUsageManager,
+    directory: KeyDirectory,
+    key: ObjectKey,
+    *,
+    instance_id: str = "node-a",
+    tier: Tier = Tier.L2,
+    backend: str = "fs",
+    shared: bool = False,
+) -> None:
+    """Helper: store ``key`` in one placement, fed to the directory, the usage
+    view and the controller in ``create_app``'s registration order."""
+    batch = replace(
+        _l2_batch(CacheEventType.STORE, key, 100),
+        instance_id=instance_id,
+        tier=tier,
+        backend=backend,
+        shared=shared,
+    )
+    directory.consume(batch)
+    _broadcast(ctrl, usage, batch)
+
+
+async def _dispatched_bodies(ctrl: FleetEvictionController) -> list[dict]:
+    """Helper: run one sweep and return the DELETE bodies it sent."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.read()))
+        return httpx.Response(200, json={"deleted": 0, "skipped": 0, "ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await ctrl.execute_evictions(client)
+        await ctrl.wait_for_in_flight_dispatches()
+    return bodies
+
+
+@pytest.mark.asyncio
+async def test_execute_evictions_names_the_l2_adapter_holding_each_victim():
+    """Each request names one L2 adapter by ``adapter`` and ``shared``, so a
+    copy outside the server's primary adapter is deleted too, and a local and
+    a shared adapter of one type are told apart. A key on the same adapter at
+    two servers is sent once for it; an L1 placement names no request."""
+    directory = KeyDirectory()
+    ctrl, quota, usage = _setup(
+        eviction_ratio=1.0, instances=(_instance("mp-1"),), key_directory=directory
+    )
+    local_and_pool, in_mock = _make_key("s", h="01"), _make_key("s", h="02")
+    _store_placed(ctrl, usage, directory, local_and_pool, instance_id="mp-1")
+    _store_placed(ctrl, usage, directory, local_and_pool, instance_id="mp-2")
+    _store_placed(ctrl, usage, directory, local_and_pool, shared=True)
+    _store_placed(ctrl, usage, directory, local_and_pool, tier=Tier.L1, backend="dram")
+    _store_placed(ctrl, usage, directory, in_mock, backend="mock")
+    quota.set_quota("s", 0)
+
+    bodies = await _dispatched_bodies(ctrl)
+
+    def encoded(key: ObjectKey) -> dict:
+        return asdict(key.to_encoded_object_key())
+
+    assert sorted(bodies, key=lambda b: (b["adapter"], b["shared"])) == [
+        {"keys": [encoded(local_and_pool)], "adapter": "fs", "shared": False},
+        {"keys": [encoded(local_and_pool)], "adapter": "fs", "shared": True},
+        {"keys": [encoded(in_mock)], "adapter": "mock", "shared": False},
+    ]
+
+
+class _RecordingDirectory(KeyDirectory):
+    """A key directory that records how many keys each lookup names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookup_sizes: list[int] = []
+
+    def lookup(self, keys: list[ObjectKey]) -> list[list[Placement]]:
+        self.lookup_sizes.append(len(keys))
+        return super().lookup(keys)
+
+
+@pytest.mark.asyncio
+async def test_execute_evictions_looks_up_placements_one_batch_at_a_time(
+    monkeypatch,
+):
+    """A large plan is looked up ``MAX_DELETE_BATCH`` keys at a time."""
+    # First Party
+    import lmcache.v1.mp_coordinator.controllers.eviction_controller as em
+
+    monkeypatch.setattr(em, "MAX_DELETE_BATCH", 2)
+    directory = _RecordingDirectory()
+    ctrl, quota, usage = _setup(
+        eviction_ratio=1.0, instances=(_instance("mp-1"),), key_directory=directory
+    )
+    keys = [_make_key("s", h=f"{i:02x}") for i in range(5)]
+    for key in keys:
+        _store_placed(ctrl, usage, directory, key)
+    quota.set_quota("s", 0)
+
+    await _dispatched_bodies(ctrl)
+
+    assert directory.lookup_sizes == [2, 2, 1]
 
 
 # =============================================================================
@@ -934,6 +1041,29 @@ async def test_the_controller_dispatches_to_the_shared_membership_view():
         await ctrl.wait_for_in_flight_dispatches()
 
     assert dispatched == ["http://10.9.9.9:8000/cache/objects"]
+
+
+@pytest.mark.asyncio
+async def test_the_controller_reads_the_shared_key_directory():
+    """A controller built by discovery must read the coordinator's key
+    directory. A private copy would place no victim on L2 and name no
+    adapter."""
+    config = MPCoordinatorConfig()
+    views = build_views(config)
+    ctrl = build_controllers(config, views).get(FleetEvictionController)
+    views.get(InstanceRegistry).register(_instance("mp-1"))
+    ctrl.quota.set_default_limit_bytes(0)
+    _store_placed(
+        ctrl,
+        views.get(CacheUsageManager),
+        views.get(KeyDirectory),
+        _make_key("alice"),
+        shared=True,
+    )
+
+    bodies = await _dispatched_bodies(ctrl)
+
+    assert [(b["adapter"], b["shared"]) for b in bodies] == [("fs", True)]
 
 
 # -- Pins across object groups ------------------------------------------------

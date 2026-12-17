@@ -37,7 +37,7 @@ from lmcache.v1.multiprocess.http_apis.schemas import PrefetchRequest
 
 @dataclass
 class _FakeConfig:
-    """Minimal adapter config — only ``shared`` is read (listing)."""
+    """Minimal adapter config — only ``shared`` is read (listing, delete)."""
 
     shared: bool = False
 
@@ -56,6 +56,7 @@ class _FakeAdapter:
 
     delete_calls: list[list[ObjectKey]] = field(default_factory=list)
     delete_raises: Optional[BaseException] = None
+    shared: bool = False
 
     list_page: Optional[KeyListPage] = None
     list_raises: Optional[BaseException] = None
@@ -94,7 +95,10 @@ class _FakeStorageManager:
     l1_delete_calls: list[tuple[list, bool]] = field(default_factory=list)
 
     def l2_adapters(self) -> list[tuple[_FakeDescriptor, _FakeAdapter]]:
-        return [(_FakeDescriptor(type_name=n), a) for n, a in self.adapters]
+        return [
+            (_FakeDescriptor(type_name=n, config=_FakeConfig(shared=a.shared)), a)
+            for n, a in self.adapters
+        ]
 
     def delete_l1_keys(self, keys: list, force: bool = False) -> tuple[int, int]:
         self.l1_delete_calls.append((list(keys), force))
@@ -186,6 +190,58 @@ class TestDeleteObjectsEndpoint:
         assert resp.json()["deleted"] == 1
         assert primary.delete_calls == []
         assert len(secondary.delete_calls) == 1
+
+    @pytest.mark.parametrize("shared_first", [False, True])
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_shared_in_body_picks_the_adapter_with_that_flag(
+        self, shared: bool, shared_first: bool
+    ):
+        """``shared`` tells a local and a shared adapter of one type apart,
+        whichever is configured first."""
+        local, pool = _FakeAdapter(), _FakeAdapter(shared=True)
+        entries = [("fs", local), ("fs", pool)]
+        sm = _sm_with(*(reversed(entries) if shared_first else entries))
+        client = TestClient(_make_app(sm))
+
+        resp = client.request(
+            "DELETE",
+            "/cache/objects",
+            json={
+                "adapter": "fs",
+                "shared": shared,
+                "keys": [{"chunk_hash_hex": _hex(1), "model_name": "m", "kv_rank": 0}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        target, other = (pool, local) if shared else (local, pool)
+        assert len(target.delete_calls) == 1
+        assert other.delete_calls == []
+
+    def test_shared_without_adapter_targets_the_primary(self):
+        primary, pool = _FakeAdapter(), _FakeAdapter(shared=True)
+        client = TestClient(_make_app(_sm_with(("fs", primary), ("fs", pool))))
+
+        resp = client.request(
+            "DELETE",
+            "/cache/objects",
+            json={
+                "shared": True,
+                "keys": [{"chunk_hash_hex": _hex(1), "model_name": "m", "kv_rank": 0}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(primary.delete_calls) == 1
+        assert pool.delete_calls == []
+
+    def test_404_when_no_adapter_of_the_type_has_the_shared_flag(self):
+        client = TestClient(_make_app(_sm_with(("fs", _FakeAdapter()))))
+        resp = client.request(
+            "DELETE",
+            "/cache/objects",
+            json={"adapter": "fs", "shared": True, "keys": []},
+        )
+        assert resp.status_code == 404
+        assert "shared=True" in resp.json()["detail"]
 
     def test_404_when_adapter_no_match(self):
         client = TestClient(_make_app(_sm_with(("s3", _FakeAdapter()))))
