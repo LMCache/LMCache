@@ -46,6 +46,25 @@ including lazy and type-only imports.
 Which packages make up each part, and where the files the diagram does not draw
 belong, is in `tools/module_deps.yaml`.
 
+## Device implementation imports from Core
+
+The `check-core-device-imports` pre-commit hook checks the server part for
+direct imports of `lmcache.v1.platform.devices` and the native operations
+modules listed in `core_device_native_modules` in `tools/module_deps.yaml`.
+New Python modules under `platform.devices` are discovered automatically. List
+build-generated device extensions by their full import name in
+`core_device_native_modules`, including extensions under `platform.devices`, so
+`from ... import ...` resolves to the extension in a clean checkout. Core uses
+the public platform interfaces and factories, including `device_ops` and
+`create_cache_context`.
+
+An assembly entry point that needs a concrete import must declare the exact
+importing module and exact target in `core_device_assembly` in
+`tools/module_deps.yaml`. This check uses the same import scanner as the
+dependency graph, including its limits for dynamic imports. Device-specific
+code outside the implementation namespaces follows the normal dependency
+graph until it is moved behind the platform boundary.
+
 ## What counts as an import
 
 - Every `import` and `from ... import`, including relative imports, imports

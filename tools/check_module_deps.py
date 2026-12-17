@@ -14,7 +14,8 @@ literal or an f-string with a literal prefix inside one part.
 """
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 import argparse
 import ast
@@ -43,6 +44,8 @@ class Rules:
             directly.
         exceptions: ``(importer, target)`` pairs; each side is a part name or a
             package.
+        core_device_assembly: Exact import edges allowed at assembly entry points.
+        core_device_native_modules: Native device modules checked by the Core gate.
     """
 
     default: str
@@ -51,6 +54,8 @@ class Rules:
     outside: list[str]
     allowed: dict[str, list[str]]
     exceptions: list[tuple[str, str]]
+    core_device_assembly: dict[str, list[str]]
+    core_device_native_modules: list[str] = field(default_factory=list)
 
 
 def load_rules(path: Path) -> Rules:
@@ -64,7 +69,7 @@ def load_rules(path: Path) -> Rules:
 
     Raises:
         OSError: If the file cannot be read.
-        ValueError: If an exception line is not ``"<a> -> <b>"``.
+        ValueError: If an exception line or a Core device rule is invalid.
     """
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     packages = [
@@ -76,6 +81,26 @@ def load_rules(path: Path) -> Rules:
         if not arrow:
             raise ValueError(f"exception {line!r} is not '<a> -> <b>'")
         exceptions.append((importer.strip(), target.strip()))
+    core_device_assembly = data.get("core_device_assembly", {})
+    if not isinstance(core_device_assembly, dict):
+        raise ValueError(f"{path}: core_device_assembly must be a mapping")
+    for importer, targets in core_device_assembly.items():
+        if not isinstance(importer, str):
+            raise ValueError(
+                f"{path}: core_device_assembly importer {importer!r} must be a string"
+            )
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) for target in targets
+        ):
+            raise ValueError(
+                f"{path}: core_device_assembly targets for {importer!r} "
+                "must be a list of strings"
+            )
+    core_device_native_modules = data.get("core_device_native_modules", [])
+    if not isinstance(core_device_native_modules, list) or not all(
+        isinstance(module, str) for module in core_device_native_modules
+    ):
+        raise ValueError(f"{path}: core_device_native_modules must be a list of strings")
     return Rules(
         default=data["default"],
         packages=sorted(packages, key=lambda item: -len(item[0])),
@@ -83,6 +108,8 @@ def load_rules(path: Path) -> Rules:
         outside=data["outside"],
         allowed=data["allowed"],
         exceptions=exceptions,
+        core_device_assembly=core_device_assembly,
+        core_device_native_modules=core_device_native_modules,
     )
 
 
@@ -220,10 +247,15 @@ def _attribute_chain(node: ast.Attribute) -> str:
     return ".".join([value.id, *reversed(parts)])
 
 
-def _imports(
-    module: str, path: Path, modules: set[str], rules: Rules
+def module_imports(
+    module: str,
+    path: Path,
+    modules: set[str],
+    rules: Rules,
+    *,
+    package_bindings: Callable[[str], set[str]] | None = None,
 ) -> list[tuple[int, str]]:
-    """Return ``(line, imported module)`` for every import in one module."""
+    """Return import edges, using known initializer bindings when supplied."""
     tree = ast.parse(path.read_bytes(), str(path))
     is_package = path.name == "__init__.py"
     package = module if is_package else module.rpartition(".")[0]
@@ -247,6 +279,10 @@ def _imports(
                 listed = full in modules or any(
                     full == package for package, _ in rules.packages
                 )
+                # A package attribute takes precedence over a same-named child.
+                # Imports from the initializer itself can run before it is bound.
+                if listed and package_bindings is not None and base != module:
+                    listed = alias.name not in package_bindings(base)
                 found.append((node.lineno, full if listed else base))
         elif isinstance(node, ast.Call) and _is_import_call(
             node, importlib_names, import_functions
@@ -264,7 +300,7 @@ def _imports(
     return found
 
 
-def _collect_modules(root: Path) -> dict[str, Path]:
+def collect_modules(root: Path) -> dict[str, Path]:
     modules = {}
     for path in sorted((root / "lmcache").rglob("*.py")):
         parts = list(path.relative_to(root).with_suffix("").parts)
@@ -310,7 +346,7 @@ def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
     Raises:
         SyntaxError: If a module under ``root/lmcache`` cannot be parsed.
     """
-    modules = _collect_modules(root)
+    modules = collect_modules(root)
     reachable = _reachable(rules.allowed)
     violations: list[str] = []
     used: set[tuple[str, str]] = set()
@@ -318,7 +354,7 @@ def check(root: Path, rules: Rules) -> tuple[list[str], list[str]]:
         source = part_of(module, rules)
         if source is None:
             continue
-        for line, target in _imports(module, path, set(modules), rules):
+        for line, target in module_imports(module, path, set(modules), rules):
             target_part = part_of(target, rules)
             if target_part is None or target_part == source:
                 continue
