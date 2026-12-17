@@ -13,6 +13,7 @@ skip them. The coordinator integration pipeline,
 """
 
 # Standard
+from dataclasses import replace
 from urllib.parse import urlsplit
 import os
 import pathlib
@@ -29,7 +30,9 @@ from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
 from .mp_server_harness import (
     L1_BACKEND,
     L1_SIZE_GB,
+    L2Backend,
     Placement,
+    coordinator_config,
     directory,
     encoded,
     keys_of,
@@ -260,6 +263,42 @@ def test_a_coordinator_delete_by_key_removes_only_that_chunk(
                 Placement("mp-1", *LOCAL_L2, first, size),
             }
             assert settle(lambda: directory(url), kept) == kept
+
+
+def test_fleet_eviction_deletes_the_copy_in_every_l2_adapter(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A sweep names the L2 adapter each victim is in, so the copy in the
+    server's second adapter is deleted too, even when both adapters have the
+    same type and only ``shared`` tells them apart."""
+    local = tmp_path / "local"
+    local.mkdir()
+    backends = [
+        L2Backend("fs", options={"base_path": str(local)}),
+        shared_l2(tmp_path / "pool"),
+    ]
+    config = replace(coordinator_config(), eviction_check_interval=0.2)
+    with running_coordinator(config) as url:
+        with running_server(url, tmp_path, "mp-1", backends) as server:
+            with kv_client(server.rpc_url, MODEL) as client:
+                client.store(TOKENS, cache_salt="alice")
+            assert settle(lambda: len(directory(url)), 6) == 6
+
+            response = httpx.put(f"{url}/quota/alice", json={"limit_gb": 0}, timeout=5)
+            assert response.status_code == httpx.codes.OK, response.text
+
+            def l2_placements() -> set[Placement]:
+                return {p for p in directory(url) if p.tier == Tier.L2}
+
+            nothing: set[Placement] = set()
+            assert settle(l2_placements, nothing) == nothing
+
+    keys = set(keys_of(MODEL, TOKENS, "alice"))
+    deletes = _entries(server.batches(), CacheEventType.DELETE)
+    assert {backend: {e[0] for e in rows} for backend, rows in deletes.items()} == {
+        (Tier.L2, "fs", False): keys,
+        SHARED_L2: keys,
+    }
 
 
 def test_capacity_is_declared_per_compartment_and_again_on_reregistration(
