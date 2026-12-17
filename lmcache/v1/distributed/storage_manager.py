@@ -14,7 +14,8 @@ import time
 # First Party
 from lmcache.lmcache_native import PeriodicEventNotifier
 from lmcache.v1.common.errors import LMCacheTimeoutError
-from lmcache.v1.common.logging import init_logger, lmcache_deprecate
+from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
     L1BackendType,
@@ -124,6 +125,7 @@ def _validate_write_targets(
         raise ValueError("The write policy must place every key exactly once")
 
 
+@frozen_interface
 class StorageManager:
     def __init__(self, config: StorageManagerConfig) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
@@ -1452,7 +1454,7 @@ class StorageManager:
         return all(checks)
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @lmcache_deprecate("this method will be dropped in a future refactor")
+    @deprecated_interface()
     def prepare_read_completion(
         self,
         keys: list[ObjectKey],
@@ -1475,7 +1477,7 @@ class StorageManager:
         return list(self._read_groups(keys, l1_owners).items())
 
     # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @lmcache_deprecate("this method will be dropped in a future refactor")
+    @deprecated_interface()
     def finish_read_by_owner(self, completion: L1WriteCompletion) -> None:
         """Release one read lock per key on its captured owner after device use.
 

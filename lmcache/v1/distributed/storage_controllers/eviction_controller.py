@@ -11,6 +11,7 @@ import threading
 import time
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
@@ -85,6 +86,7 @@ class EvictionController(StorageControllerInterface):
         pass
 
 
+@frozen_interface
 class L1EvictionController(EvictionController):
     """
     Eviction controller for L1 cache.
@@ -214,6 +216,7 @@ class L2AdapterEvictionState:
         adapter.register_listener(self.listener)
 
 
+@frozen_interface
 class L2EvictionController(StorageControllerInterface):
     """
     Unified eviction controller for all L2 adapters.

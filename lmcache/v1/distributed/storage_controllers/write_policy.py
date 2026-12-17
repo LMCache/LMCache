@@ -11,6 +11,7 @@ batch, before any allocation.
 from abc import ABC, abstractmethod
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
@@ -19,6 +20,7 @@ from lmcache.v1.distributed.internal_api import L1ManagerInterface
 logger = init_logger(__name__)
 
 
+@frozen_interface
 class WritePolicy(ABC):
     """
     Abstract interface for L1 write placement.
