@@ -937,6 +937,9 @@ class _SerdeLikeWrapper:
     def __init__(self, inner_adapter: _FakeReconfigurableAdapter) -> None:
         self.inner_adapter = inner_adapter
 
+    def get_usage(self) -> AdapterUsage:
+        return self.inner_adapter.get_usage()
+
 
 class _FakeAdapterDescriptor:
     def __init__(self, type_name: str, shared: bool = False) -> None:
@@ -966,6 +969,7 @@ def _wire_capacity_publishing(sm: StorageManager) -> None:
         sm: The partially-constructed storage manager to wire up.
     """
     sm._lifecycle_lock = threading.Lock()
+    sm._eviction_controllers = []
     sm._capacity_publish_lock = threading.Lock()
     sm._event_bus = cast(EventBus, _RecordingBus())
     # Declares no L1, keeping these tests about the L2 path.
@@ -1003,6 +1007,23 @@ def test_storage_manager_routes_generic_l2_reconfigure_to_adapter():
         "adapter_index": 0,
     }
     assert adapter.calls == [("flip", {"enabled": True})]
+
+
+def test_reconfigure_detaches_outer_wrapped_adapter():
+    sm = StorageManager.__new__(StorageManager)
+    inner = _FakeReconfigurableAdapter()
+    outer = _SerdeLikeWrapper(inner)
+    detached = []
+    sm._adapters_lock = threading.Lock()
+    sm._closing_adapters = set()
+    sm._l2_adapters = {0: cast(L2AdapterInterface, outer)}
+    _wire_capacity_publishing(sm)
+    sm._eviction_controllers = [SimpleNamespace(detach_l2_backing=detached.append)]
+
+    sm.reconfigure_l2_adapter(0, "flip", {"enabled": True})
+
+    assert detached == [outer]
+    assert inner.calls == [("flip", {"enabled": True})]
 
 
 def test_storage_manager_finds_serde_wrapped_reconfigurable_adapter():

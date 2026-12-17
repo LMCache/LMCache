@@ -125,3 +125,30 @@ class TestEvictionLoopMemoryLogging:
             l1_manager, EvictionConfig(eviction_policy="noop")
         )
         assert not any("L1 memory usage" in m for m in messages)
+
+
+def test_l2_backed_eviction_flag_flows_through_cli():
+    args = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
+    assert not parse_args(args).eviction_config.prefer_l2_backed
+    config = parse_args(
+        [
+            *args,
+            "--l1-evict-l2-backed-first",
+            "--l2-adapter",
+            '{"type":"fs_native","base_path":"/tmp/cache"}',
+        ]
+    )
+    assert config.eviction_config.prefer_l2_backed
+
+
+def test_l2_backed_eviction_requires_lru():
+    with pytest.raises(ValueError, match="requires --eviction-policy LRU"):
+        parse_args(
+            [
+                "--l1-size-gb",
+                "1",
+                "--eviction-policy",
+                "ARC",
+                "--l1-evict-l2-backed-first",
+            ]
+        )

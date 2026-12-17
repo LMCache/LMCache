@@ -15,11 +15,15 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
-from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
+from lmcache.v1.distributed.eviction_policy import (
+    CreateEvictionPolicy,
+    LRUEvictionPolicy,
+)
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
     L1ManagerInterface,
+    L2AdapterListener,
 )
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
@@ -85,6 +89,34 @@ class EvictionController(StorageControllerInterface):
         pass
 
 
+class L2BackingListener(L2AdapterListener):
+    """Send confirmed backing events from one adapter to the L1 LRU policy."""
+
+    def __init__(self, policy: LRUEvictionPolicy) -> None:
+        self._policy = policy
+        self._lock = threading.Lock()
+        self._active = True
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        with self._lock:
+            if self._active:
+                self._policy.mark_l2_backed(keys)
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        with self._lock:
+            if self._active:
+                self._policy.remove_l2_backing(keys)
+
+    def detach(self) -> None:
+        """Discard hints and ignore events delivered during adapter shutdown."""
+        with self._lock:
+            self._active = False
+            self._policy.clear_l2_backing()
+
+
 class L1EvictionController(EvictionController):
     """
     Eviction controller for L1 cache.
@@ -105,8 +137,33 @@ class L1EvictionController(EvictionController):
         self._l1_manager = l1_manager
         self._listener = L1EvictionPolicy(self._eviction_policy)
         self._l1_manager.register_listener(self._listener)
+        self._backing: tuple[L2AdapterInterface, L2BackingListener] | None = None
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
+
+    def register_l2_backing(self, adapter: L2AdapterInterface) -> None:
+        """Attach the startup backing adapter when L1 preference is enabled.
+
+        Args:
+            adapter: The single non-shared L2 adapter configured at startup.
+        """
+        if self._eviction_config.prefer_l2_backed and isinstance(
+            self._eviction_policy, LRUEvictionPolicy
+        ):
+            listener = L2BackingListener(self._eviction_policy)
+            adapter.register_listener(listener)
+            self._backing = (adapter, listener)
+
+    def detach_l2_backing(self, adapter: L2AdapterInterface) -> None:
+        """Withdraw preferences when their adapter leaves the active set.
+
+        Args:
+            adapter: The adapter being detached.
+        """
+        backing = self._backing
+        if backing is not None and backing[0] is adapter:
+            backing[1].detach()
+            self._backing = None
 
     def report_status(self) -> dict:
         return {
