@@ -6,19 +6,29 @@ wave slotting, and the fallback gates (non-lazy objects, compressed groups).
 Moved from test_blend_load_store_opts.py in the blend package split."""
 
 # Standard
+from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache import device_ops  # noqa: F401
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed import config as cfg
 from lmcache.v1.distributed.api import (
-    DEFAULT_SHARD_REPLICATION_DESC,
+    MemoryLayoutDesc,
     ShardReplicationDesc,
+    ipc_key_to_object_keys,
 )
+from lmcache.v1.distributed.storage_manager import l1_owners_of
+from lmcache.v1.multiprocess import engine_context
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
 from lmcache.v1.multiprocess.modules.blend.module import BlendModule
 from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
@@ -628,6 +638,48 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
         assert cb.call_args.args[2] == ["k1"]
 
 
+@pytest.mark.parametrize("unregister", [False, True])
+def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
+    """Unregistering A after selection must not lose its cached prefix."""
+    memory = cfg.L1MemoryManagerConfig(16 << 20, use_lazy=False, shm_name="")
+    l1 = cfg.L1ManagerConfig(memory)
+    config = cfg.StorageManagerConfig(l1, cfg.EvictionConfig("LRU"))
+    with (
+        closing(engine_context.MPCacheServerContext(config, chunk_size=4)) as ctx,
+        closing(BlendModule(ctx, MagicMock())) as blend,
+    ):
+        registry = ctx.layout_desc_registry
+        layout = MemoryLayoutDesc([torch.Size([2, 4, 8, 16])], [torch.bfloat16])
+        other = MemoryLayoutDesc([torch.Size([2, 4, 4, 16])], [torch.bfloat16])
+        registry.register("m", 1, layout, 4, "blake3", engine_id="a")
+        registry.register("m", 1, other, 4, "blake3", engine_id="b")
+
+        key = IPCCacheServerKey.from_token_ids("m", 1, None, range(8), 0, 8, "req")
+        hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(key.token_bytes)
+        keys = ipc_key_to_object_keys(key, hashes, [0], ShardReplicationDesc())[0]
+        reserved = ctx.storage_manager.reserve_write(keys, layout)
+        assert len(reserved) == 2
+        ctx.storage_manager.finish_write(keys, l1_owners_of(reserved))
+
+        resolve = registry.get_registration
+
+        def capture(
+            model_name: str, world_size: int, engine_id: str | None = None
+        ) -> engine_context.LayoutDescEntry | None:
+            entry = resolve(model_name, world_size, engine_id)
+            if unregister and engine_id == "a":
+                registry.unregister("m", 1, "a")
+            return entry
+
+        with patch.object(registry, "get_registration", capture):
+            deadline = time.monotonic() + 5
+            while (result := blend.cb_unified_lookup(key, 1, engine_id="a")) is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        assert result.prefix_coverage_tokens == 8
+        assert (registry.get_by_engine_id("a") is None) == unregister
+
+
 # ---------------------------------------------------------------------------
 # L2: sparse-prefetch read-lock release when the request never retrieves
 # ---------------------------------------------------------------------------
@@ -710,7 +762,6 @@ def _unretrieved_ctx(
 ) -> MagicMock:
     """Mock server context with a REAL SessionManager (no cleanup thread)."""
     # First Party
-    from lmcache.v1.common.attn_window import AttnWindowDesc
     from lmcache.v1.multiprocess.session import SessionManager
 
     ctx = MagicMock()
@@ -719,14 +770,7 @@ def _unretrieved_ctx(
     ctx.event_bus.has_subscribers.return_value = False
     # Prefix leg: no full chunk hashes -> handle None -> 0 coverage.
     ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
-    # One registered attention-only object group.
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1], world_size=1, group_kinds=("attention",)
-    )
+    ctx.layout_desc_registry = LayoutDescRegistry()
     ctx.session_manager = SessionManager(
         hasher=MagicMock(), ttl=ttl, cleanup_interval=None
     )
@@ -739,7 +783,9 @@ def _unretrieved_blend(ctx: MagicMock):
     return BlendModule(ctx, lmcache_driven_transfer=MagicMock())
 
 
-def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
+def _run_unretrieved_lookup(
+    blend, request_id: str, tp_replicas: int = 1, engine_id: str | None = None
+):
     """Register ``_UNRETRIEVED_N_CHUNKS`` fingerprints and run a lookup that
     finds them all shifted (prefix coverage 0), i.e. the sparse leg locks
     every chunk once per rank sharing it (``tp_replicas``). Returns the
@@ -747,8 +793,14 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
     # First Party
     from lmcache.v1.common.custom_types import IPCCacheServerKey
 
-    blend._ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        ShardReplicationDesc(group_tp_replicas=(tp_replicas,))
+    blend._ctx.layout_desc_registry.register(
+        "m",
+        tp_replicas,
+        MemoryLayoutDesc([], []),
+        _UNRETRIEVED_CHUNK,
+        "blake3",
+        shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(tp_replicas,)),
+        engine_id=engine_id,
     )
 
     n_tokens = _UNRETRIEVED_N_CHUNKS * _UNRETRIEVED_CHUNK
@@ -764,14 +816,14 @@ def _run_unretrieved_lookup(blend, request_id: str, tp_replicas: int = 1):
     query = list(range(50_000, 50_128)) + stored_tokens
     key = IPCCacheServerKey(
         model_name="m",
-        world_size=1,
+        world_size=tp_replicas,
         worker_id=None,
         token_bytes=pack_token_ids(query),
         start=0,
         end=len(query),
         request_id=request_id,
     )
-    result = blend.cb_unified_lookup(key, tp_size=1)
+    result = blend.cb_unified_lookup(key, tp_size=tp_replicas, engine_id=engine_id)
     assert result is not None
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
@@ -802,8 +854,19 @@ def test_session_end_releases_whole_reservation_mla():
     ctx = _unretrieved_ctx(storage)
     blend = _unretrieved_blend(ctx)
 
-    _run_unretrieved_lookup(blend, "req-mla", tp_replicas=8)
+    registry = ctx.layout_desc_registry
+    registry.register("m", 8, MemoryLayoutDesc([], []), 256, "blake3", engine_id="b")
+    key = _run_unretrieved_lookup(blend, "req-mla", tp_replicas=8, engine_id="a")
     assert storage.outstanding() == _UNRETRIEVED_N_CHUNKS * 8
+
+    # A disappeared. Retrieve must not consume its locks using B's layout.
+    registry.unregister("m", 8, "a")
+    _, gpu_context, rope, _ = _build_plan_engine_and_context(num_groups=1)
+    entry = blend._transfer_module.get_and_touch_context_entry.return_value
+    entry.cache_context, entry.engine_id = gpu_context, "a"
+    blend._cb_rope_state[1] = rope
+    with pytest.raises(ValueError, match="No KV cache registered for model 'm'"):
+        blend.cb_retrieve_pre_computed(replace(key, worker_id=0), [], [[]], 1, b"")
 
     ctx.session_manager.remove("req-mla")
     assert storage.outstanding() == 0
@@ -966,9 +1029,7 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
 
     eng = _classify_engine()
     # Eight ranks share each object, so the lookup took eight locks per key.
-    eng._ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        ShardReplicationDesc(group_tp_replicas=(8,))
-    )
+    registration = MagicMock(shard_replication_desc=ShardReplicationDesc((8,)))
     key = _classify_key()
     matches = [_classify_match(0, b"whole"), _classify_match(1, b"partial")]
     per_hash_obj_keys = {
@@ -988,6 +1049,7 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
         per_hash_obj_keys,
         hash_to_col,
         l1_owners=l1_owners,
+        registration=registration,
     )
 
     assert [r.hash for r in found] == [b"whole"]

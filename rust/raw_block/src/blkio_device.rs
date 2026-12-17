@@ -17,17 +17,17 @@
 //!   used.  This matches the NIXL `registerBlkioBuf` pattern and keeps the
 //!   implementation simple at the cost of some overhead per I/O.
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::PyErr;
 use std::ffi::CString;
 use std::os::raw::c_void;
 use std::ptr;
 use std::sync::Mutex;
 
 use crate::blkio_ffi;
+use crate::error::DeviceError;
 
-/// Convert a negative libblkio error code to a Python exception.
-fn blkio_err(msg: &str, code: i32) -> PyErr {
+/// Convert a negative libblkio error code to a `DeviceError` (raised to Python
+/// as `RuntimeError`).
+fn blkio_err(msg: &str, code: i32) -> DeviceError {
     let errno_str = unsafe {
         let p = libc::strerror(-code);
         if p.is_null() {
@@ -36,7 +36,7 @@ fn blkio_err(msg: &str, code: i32) -> PyErr {
             std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
         }
     };
-    PyRuntimeError::new_err(format!("{msg}: {errno_str}"))
+    DeviceError::runtime(format!("{msg}: {errno_str}"))
 }
 
 /// Raw libblkio pointers.  Only reachable through [`BlkioSession`]'s mutex.
@@ -71,7 +71,7 @@ impl BlkioSession {
     /// Returns:
     ///     `(session, capacity_bytes)` on success.
     ///
-    /// Raises:
+    /// Errors (raised to Python by the adapter):
     ///     ValueError: if `path` is empty or an argument contains a NUL byte.
     ///     RuntimeError: if any libblkio setup call fails.
     pub(crate) fn open(
@@ -79,15 +79,15 @@ impl BlkioSession {
         writable: bool,
         use_odirect: bool,
         blkio_driver: &str,
-    ) -> Result<(Self, u64), PyErr> {
+    ) -> Result<(Self, u64), DeviceError> {
         if path.is_empty() {
-            return Err(PyValueError::new_err("path must not be empty"));
+            return Err(DeviceError::value("path must not be empty"));
         }
 
         let c_driver = CString::new(blkio_driver)
-            .map_err(|_| PyValueError::new_err("blkio_driver contains null byte"))?;
+            .map_err(|_| DeviceError::value("blkio_driver contains null byte"))?;
         let c_path =
-            CString::new(path).map_err(|_| PyValueError::new_err("path contains null byte"))?;
+            CString::new(path).map_err(|_| DeviceError::value("path contains null byte"))?;
 
         let mut handle: *mut blkio_ffi::blkio = ptr::null_mut();
         let ret = unsafe { blkio_ffi::blkio_create(c_driver.as_ptr(), &mut handle) };
@@ -137,7 +137,7 @@ impl BlkioSession {
 
         let queue = unsafe { blkio_ffi::blkio_get_queue(handle, 0) };
         if queue.is_null() {
-            return Err(PyRuntimeError::new_err("blkio_get_queue(0) returned null"));
+            return Err(DeviceError::runtime("blkio_get_queue(0) returned null"));
         }
 
         let mut capacity: u64 = 0;
@@ -164,7 +164,7 @@ impl BlkioSession {
     ///         stay valid for `len` bytes until this call returns.
     ///     len: transfer length in bytes.
     ///
-    /// Raises:
+    /// Errors (raised to Python by the adapter):
     ///     RuntimeError: if the lock is poisoned or any libblkio call fails.
     pub(crate) fn do_aligned_io(
         &self,
@@ -172,7 +172,7 @@ impl BlkioSession {
         offset: u64,
         buf: *mut u8,
         len: usize,
-    ) -> Result<(), PyErr> {
+    ) -> Result<(), DeviceError> {
         let guard = self.lock()?;
         let (handle, queue) = (guard.handle, guard.queue);
 
@@ -221,10 +221,10 @@ impl BlkioSession {
         Ok(())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, BlkioHandles>, PyErr> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, BlkioHandles>, DeviceError> {
         self.inner
             .lock()
-            .map_err(|_| PyRuntimeError::new_err("blkio session lock poisoned"))
+            .map_err(|_| DeviceError::runtime("blkio session lock poisoned"))
     }
 }
 

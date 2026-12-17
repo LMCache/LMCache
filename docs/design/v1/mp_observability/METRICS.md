@@ -117,7 +117,7 @@ The two loop counters distinguish "loop is alive" from "eviction fired" — impo
 
 ---
 
-## L1 Failure Metrics (LM-291 health monitoring)
+## L1 Failure Metrics (health monitoring)
 
 Tagged counters covering L1 allocation and read failures. The subscriber
 groups keys by `ObjectKey.model_name` to emit a `model_name` OTel
@@ -299,7 +299,7 @@ sum(rate(lmcache_mp_lookup_early_exit_requests_total[5m])) by (reason)
 
 ---
 
-## L2 Failure Metrics (LM-291 health monitoring)
+## L2 Failure Metrics (health monitoring)
 
 | OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
 |---|---|---|---|---|---|
