@@ -697,8 +697,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._defer_kv_registration = hasattr(KVConnectorBase_V1, "on_kv_cache_ready")
         if role == KVConnectorRole.WORKER and not self._defer_kv_registration:
             logger.warning(
-                "vLLM lacks on_kv_cache_ready; keeping legacy KV registration "
-                "and lazy heartbeat startup. Upgrade vLLM to a version with "
+                "vLLM lacks on_kv_cache_ready; registering KV caches before "
+                "engine warmup. Upgrade vLLM to a version with "
                 "vllm-project/vllm#66574 to enable startup-ready registration."
             )
         self._connector_stats = LMCacheMPConnectorStats()
@@ -1150,6 +1150,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._defer_kv_registration:
             self._register_kv_caches(kv_caches)
+            # Ping now so the server soon frees a worker that dies in warmup.
+            self.worker_adapter.start_heartbeat(warming_up=True)
             return
         if self._kv_cache_ready:
             raise RuntimeError(
