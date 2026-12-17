@@ -14,7 +14,12 @@ import enum
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -68,7 +73,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 class _L1TagLookup(AttachedDMA):
     """The memory tags of the server's L1s, held with the DMA contexts."""
 
-    def __init__(self, l1_memory_tags: Mapping[int, MemoryTags]) -> None:
+    def __init__(self, l1_memory_tags: Mapping[L1ManagerId, MemoryTags]) -> None:
         self.l1_memory_tags = l1_memory_tags
 
     def close(self) -> None:
@@ -143,7 +148,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    l1_memory_tags: Mapping[int, MemoryTags],
+    l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
 ) -> None:
     """Build and attach GPU DMA and each engine the server's L1s select.
 

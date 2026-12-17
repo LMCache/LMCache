@@ -15,6 +15,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
@@ -30,7 +31,9 @@ REQUEST_ID = "req-abandoned"
 CHUNK_SIZE = 256
 NUM_CHUNKS = 3
 OWNERS = {
-    ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0): 11
+    ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0
+    ): L1ManagerId(11)
     for i in range(2)
 }
 
@@ -130,7 +133,9 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
         l2_hit_cells=[Bitmap(NUM_CHUNKS)],
         l1_owners=OWNERS,
     )
-    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    assert (
+        module.query_prefetch_status(REQUEST_ID).restorable_hit_tokens == 2 * CHUNK_SIZE
+    )
 
     module.end_session(REQUEST_ID)
 

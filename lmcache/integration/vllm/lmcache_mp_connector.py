@@ -697,8 +697,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._defer_kv_registration = hasattr(KVConnectorBase_V1, "on_kv_cache_ready")
         if role == KVConnectorRole.WORKER and not self._defer_kv_registration:
             logger.warning(
-                "vLLM lacks on_kv_cache_ready; keeping legacy KV registration "
-                "and lazy heartbeat startup. Upgrade vLLM to a version with "
+                "vLLM lacks on_kv_cache_ready; registering KV caches before "
+                "engine warmup. Upgrade vLLM to a version with "
                 "vllm-project/vllm#66574 to enable startup-ready registration."
             )
         self._connector_stats = LMCacheMPConnectorStats()
@@ -1152,6 +1152,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._defer_kv_registration:
             self._register_kv_caches(kv_caches)
+            # Ping now so the server soon frees a worker that dies in warmup.
+            self.worker_adapter.start_heartbeat(warming_up=True)
             return
         if self._kv_cache_ready:
             raise RuntimeError(
@@ -1670,6 +1672,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 tracker.lookup_started_at = time.monotonic()
             return None, True
 
+        if self._boundary_state_groups:
+            # LMCache holds attention data past the reusable prefix but no
+            # recurrent state there. Have vLLM save one, so later prompts can
+            # reuse it. vLLM resets the field on every poll, so set it on each.
+            boundary = self.scheduler_adapter.get_full_hit_tokens(request.request_id)
+            engine_boundary = getattr(request, "shared_prefix_boundary", 0)
+            if boundary > max(ret, num_computed_tokens, engine_boundary):
+                request.shared_prefix_boundary = boundary
+
         if ret == 0:
             return 0, False
 
@@ -1818,13 +1829,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     # No retrieve needed — free ALL locked chunks
                     free_end = tracker.num_lmcache_hit_tokens
                 else:
-                    # Note(Roy): Boundary misalignment between vLLM blocks and LMCache
-                    # blocks is handled in free_lookup_locks. It makes sure that if
-                    # the last vLLM computed block ends in the middle of a LMCache
-                    # block, the end LMCache block is not freed (i.e., floor division)
-                    # since it will still be needed by vLLM and such block's lock will
-                    # be freed by vLLM's retrieve.
-                    free_end = tracker.num_vllm_hit_tokens
+                    # Note(Roy): if the last vLLM computed block ends in the middle
+                    # of a LMCache chunk, that chunk is not freed here (floor
+                    # division): vLLM still needs it, and its lock is freed by the
+                    # retrieve. The server releases an unfull chunk at any unaligned
+                    # end, so only a lookup's hit boundary may be sent unaligned.
+                    chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
+                    free_end = tracker.num_vllm_hit_tokens // chunk * chunk
 
             if free_end > 0 or tracker.pending_free_ranges:
                 self.scheduler_adapter.free_lookup_locks(

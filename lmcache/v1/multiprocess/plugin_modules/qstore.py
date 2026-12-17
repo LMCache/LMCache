@@ -28,7 +28,7 @@ from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheS
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -532,7 +532,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.l1_memory_tags()
+                cache_context,
+                {
+                    manager.l1_manager_id: manager.get_memory_tags()
+                    for manager in self._ctx.storage_manager.l1_managers()
+                },
             )
             rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
@@ -1275,7 +1279,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         assert event_backend is not None
         storage_manager = self._ctx.storage_manager
         all_dict: dict[ObjectKey, MemoryObj] = {}
-        l1_owners: dict[ObjectKey, int] = {}
+        l1_owners: dict[ObjectKey, L1ManagerId] = {}
         succeeded = False
         with (
             torch_dev.device(cache_context.device),

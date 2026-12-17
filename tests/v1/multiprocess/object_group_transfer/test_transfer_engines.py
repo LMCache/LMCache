@@ -11,7 +11,12 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
@@ -53,12 +58,12 @@ NIC = TransferEngine.NIC_DMA
 
 
 _TAGS_BY_L1 = {
-    1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
-    2: MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL),
-    3: MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),
-    4: MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
-    5: MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW),
-    6: MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL),
+    L1ManagerId(1): MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+    L1ManagerId(2): MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL),
+    L1ManagerId(3): MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),
+    L1ManagerId(4): MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
+    L1ManagerId(5): MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW),
+    L1ManagerId(6): MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL),
 }
 
 
@@ -142,7 +147,7 @@ def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
         address=0,
         source="peer",
     )
-    obj.set_l1_manager(5)
+    obj.set_l1_manager(L1ManagerId(5))
     plans: list[tuple[int, int]] = []
     monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
     monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)

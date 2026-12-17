@@ -66,7 +66,10 @@ strictly after the replacement lookup's result was consumed, so there is
 nothing left to race. Each extra range ends at its own lookup's hit boundary
 and resolves self-contained: full-attention groups release `[start, end)`,
 sliding-window groups translate from the range's `end`, never from the
-replacement lookup's hit.
+replacement lookup's hit. A range ending inside a chunk ends at the
+abandoned lookup's tail, which is released too. The session keeps only the
+replacement's lock record; the server finds the L1 holding each key that
+record does not name by probing for its read-locked copy.
 
 Pinning the covered blocks instead is implemented on the `core/skip-apc-pin`
 branch. Non-pin won: no block-pool pressure, no coupling to vLLM's

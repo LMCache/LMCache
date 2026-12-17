@@ -14,7 +14,12 @@ import time
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     MemoryObjMetadata,
@@ -28,7 +33,7 @@ from lmcache.v1.platform.base.dma_resources import SlotStaging
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK_BYTES = 64
-SHADOW_L1 = 3
+SHADOW_L1 = L1ManagerId(3)
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
 _TIMEOUT_S = 5.0
