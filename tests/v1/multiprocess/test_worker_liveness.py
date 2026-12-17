@@ -953,6 +953,40 @@ def test_bus_loss_during_notification_cannot_replay_an_evicted_completion() -> N
     ] == ["stored"]
 
 
+def test_bus_loss_ends_when_only_unsubscribed_events_remain_queued() -> None:
+    """An event this channel never receives cannot hold recovery open.
+
+    Recovery discards queued events through an observed empty boundary.  An
+    unsubscribed event is never dispatched here, so counting it towards that
+    boundary leaves the module discarding records no producer can clear.
+    """
+    bus = EventBus(EventBusConfig(max_queue_size=1))
+    key = _event_key(1)
+    refilled = False
+
+    def refill_during_loss() -> None:
+        nonlocal refilled
+        if not refilled:
+            refilled = True
+            bus.publish(Event(EventType.L1_EVICTION_LOOP_TICK, metadata={}))
+
+    bus.subscribe_drops(refill_during_loss)
+    module, _ = _event_module(bus=bus)
+    _bind_kv(bus, [key])
+    lookup = Event(EventType.MP_LOOKUP, metadata={"l1_tag": "_default"})
+    bus.publish(lookup)
+    bus.publish(lookup)  # Overflows, and neither event reaches this channel.
+    bus.stop()  # The drop callback records the loss and refills the queue.
+    bus.stop()  # Drains the refill, which no subscriber here consumes.
+
+    lost = module.read_kv_events("model", 0, 8)
+    assert lost.lost and lost.events == []
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
+    assert [
+        r.kind for r in module.read_kv_events("model", lost.next_cursor, 8).events
+    ] == ["stored"]
+
+
 @pytest.mark.parametrize("other", ["model", "salt", "world", "tags"])
 def test_cpu_events_do_not_combine_objects_from_other_namespaces(other: str) -> None:
     """Equal chunk hashes in another namespace cannot complete the missing rank."""
