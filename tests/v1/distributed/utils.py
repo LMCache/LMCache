@@ -13,6 +13,8 @@ from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchHandle,
+    PrefetchResult,
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
@@ -98,6 +100,28 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.01)
     return predicate()
+
+
+def wait_for_prefetch_result(
+    sm: "StorageManager", handle: PrefetchHandle, timeout: float = 10.0
+) -> PrefetchResult | None:
+    """Poll ``query_prefetch_status`` until the task's result is available.
+
+    Args:
+        sm: The storage manager the task was submitted to.
+        handle: The task's handle.
+        timeout: Maximum number of seconds to wait.
+
+    Returns:
+        The task's result, consumed from the storage manager, or None if the
+        task did not finish before the timeout.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        result = sm.query_prefetch_status(handle)
+        if result is not None or time.monotonic() >= deadline:
+            return result
+        time.sleep(0.01)
 
 
 def single_row_spec(
