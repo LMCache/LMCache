@@ -7,7 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Protocol, Sequence, cast
+from typing import Callable, Hashable, Sequence, cast
 import enum
 
 # Third Party
@@ -21,8 +21,10 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     StepTransfer,
     UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    DMAFlushResult,
     current_dma_contexts,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
@@ -64,7 +66,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 }
 
 
-class _L1TagLookup:
+class _L1TagLookup(AttachedDMA):
     """The storage manager's L1 tag lookup, held with the DMA contexts."""
 
     def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
@@ -99,29 +101,6 @@ def select_engine(
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
     return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
-
-
-class DMAEngine(Protocol):
-    """What every transfer engine implements.
-
-    An engine only moves bytes between objects and staging regions; it
-    knows nothing about chunks, block ids or kernels.
-    """
-
-    def stage(
-        self,
-        memory_objs: Sequence[MemoryObj],
-        buffers: Sequence[torch.Tensor],
-        direction: "lmcache_native.TransferDirection",
-    ) -> None:
-        """Move objects to or from their staging regions.
-
-        Args:
-            memory_objs: Objects of this engine's type.
-            buffers: One staging region per object.
-            direction: H2D fills the regions, D2H fills the objects.
-        """
-        ...
 
 
 _ENGINES: dict[TransferEngine, DMAEngine] = {
@@ -217,7 +196,12 @@ def maybe_execute_bulky_transfer(
     Returns:
         False if nothing was done: the run is then staged per batch.
     """
-    return get_dma_context(cache_context, engine).maybe_execute_bulky_transfer(transfer)
+    context = get_dma_context(cache_context, engine)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        # Noted before the call, so the request's flush reaches the context.
+        context = contexts.get(engine, lambda: context)
+    return context.maybe_execute_bulky_transfer(transfer)
 
 
 def maybe_execute_unfull_chunk_transfer(
@@ -263,9 +247,9 @@ def run_step(
         contexts.get(engine, lambda: context).run_step(step)
         return
     context.run_step(step)
-    queued: list[bool] = []
+    queued: list[DMAFlushResult] = []
     context.flush(queued.append)
-    if queued != [True]:
+    if queued != [DMAFlushResult.OK]:
         raise RuntimeError(
             "This step's kernels are not queued when its transfer returns: "
             "call the transfer inside retrieve_dma_contexts()"

@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchResult,
     ShardReplicationDesc,
+    ipc_key_to_object_keys,
 )
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
@@ -142,13 +143,14 @@ def _make_free_locks_ctx(
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
     ctx.layout_desc_registry.get_chunk_size.return_value = 256
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+    session = ctx.session_manager.get.return_value
+    ctx.session_manager.get_or_create.return_value = session
+    session.hasher = token_hasher
+    session.lookup_layout.token_hasher = token_hasher
+    session.lookup_layout.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        shard_replication_desc
-    )
-    session = ctx.session_manager.get_or_create.return_value
+    session.lookup_layout.shard_replication_desc = shard_replication_desc
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
     session.lookup_ipc_key = _free_locks_key(1024, start=lookup_start, end=1024)
@@ -334,12 +336,19 @@ def test_server_free_lookup_locks_without_result_releases_nothing():
 def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
-    session = ctx.session_manager.get_or_create.return_value
+    session = ctx.session_manager.get.return_value
     session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
         setattr(session, "prefetch_hit_chunks", hit),
         setattr(session, "prefetch_locked_gids", gids),
     )
-    owners = {"owner-map": 1}
+    free_key = _free_locks_key(1024, start=0, end=768)
+    # The L1 of each key the lookup locked (the hit's two chunks).
+    owners = {
+        obj_key: 1
+        for obj_key in ipc_key_to_object_keys(
+            free_key, [b"h0", b"h1"], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+    }
     ctx.get_read_owners.return_value = owners
     ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
         hit_cells=[Bitmap(3, 2)],
@@ -358,10 +367,10 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
-    module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
+    module.free_lookup_locks(free_key, 1)
 
     session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
     assert "req-sw" not in module._prefetch_jobs
@@ -394,7 +403,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)

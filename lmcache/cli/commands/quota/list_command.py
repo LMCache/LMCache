@@ -7,6 +7,7 @@ import argparse
 # First Party
 from lmcache.cli.commands.base import BaseCommand
 from lmcache.cli.commands.quota._helpers import http_request, normalize_url
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
 
 
 class ListCommand(BaseCommand):
@@ -25,11 +26,14 @@ class ListCommand(BaseCommand):
             default="http://localhost:8080",
             help="LMCache HTTP server URL (default: http://localhost:8080).",
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)
 
-        result = http_request("GET", f"{base_url}/quota")
+        result = http_request(
+            "GET", f"{base_url}/quota", headers=lmcache_auth_headers(args)
+        )
         users = result.get("users", {})
 
         metrics = self.create_metrics("Quota List", args, width=55)

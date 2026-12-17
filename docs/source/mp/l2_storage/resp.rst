@@ -3,7 +3,8 @@ RESP (Redis/Valkey)
 
 An L2 adapter backed by a native RESP (Redis Serialization Protocol)
 connector, targeting **Redis** or **Valkey** servers. I/O is dispatched
-through a C++ worker-thread pool.
+through a C++ worker-thread pool. Dragonfly speaks the same protocol and has
+its own page: :doc:`dragonfly`.
 
 **Required fields:**
 

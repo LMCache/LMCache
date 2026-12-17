@@ -11,6 +11,7 @@ import threading
 import time
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
@@ -85,6 +86,7 @@ class EvictionController(StorageControllerInterface):
         pass
 
 
+@frozen_interface
 class L1EvictionController(EvictionController):
     """
     Eviction controller for L1 cache.
@@ -161,8 +163,7 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.is_set():
-            time.sleep(1)
+        while not self._stop_flag.wait(1):
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
@@ -215,6 +216,7 @@ class L2AdapterEvictionState:
         adapter.register_listener(self.listener)
 
 
+@frozen_interface
 class L2EvictionController(StorageControllerInterface):
     """
     Unified eviction controller for all L2 adapters.
@@ -301,8 +303,7 @@ class L2EvictionController(StorageControllerInterface):
         }
 
     def _eviction_loop(self):
-        while not self._stop_flag.is_set():
-            time.sleep(1)
+        while not self._stop_flag.wait(1):
             # Hold the lock across the whole pass so remove_adapter_state
             # cannot detach (and the caller close) an adapter while we are
             # calling into it.

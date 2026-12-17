@@ -217,6 +217,33 @@ def test_atom_lookup_submits_valid_reader_count(
     assert lookup_call.args[1] == 2
 
 
+def test_atom_free_lookup_locks_releases_whole_chunks_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server releases an unfull chunk at any unaligned end, and an ATOM
+    lookup locks none: a release ending inside a chunk names only the whole
+    chunks below it."""
+    client = MagicMock(name="req_client")
+    _patch_request_client_factory(monkeypatch, client)
+    monkeypatch.setattr(atom_adapter, "_get_chunk_size", lambda *args: 256)
+    scheduler = AtomMPSchedulerAdapter(
+        server_url="tcp://127.0.0.1:5555",
+        context=None,
+        model_name="atom-test-model",
+        block_size=64,
+        parallel_config=AtomMPParallelConfig(2, 1, 2),
+    )
+
+    scheduler.free_lookup_locks(list(range(600)), 0, 576, "request-1")
+    key = client.free_lookup_locks.call_args.args[0]
+    assert (key.start, key.end) == (0, 512)
+
+    # Inside the first chunk: nothing whole to release.
+    client.free_lookup_locks.reset_mock()
+    scheduler.free_lookup_locks(list(range(600)), 0, 192, "request-1")
+    client.free_lookup_locks.assert_not_called()
+
+
 def test_the_scheduler_lookup_uses_the_salted_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

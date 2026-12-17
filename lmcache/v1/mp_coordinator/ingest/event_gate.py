@@ -25,8 +25,14 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import Tier
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
 from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventBroadcaster
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
-from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    DurableComponent,
+    PersistenceType,
+)
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
 
 logger = init_logger(__name__)
@@ -140,7 +146,7 @@ class _StreamCursor:
     event_delivery_delay_seconds: float | None = None
 
 
-class EventGate:
+class EventGate(DurableComponent, MetricSource):
     """Ordering and fencing gate in front of the cache-event consumers.
 
     Thread-safe: one lock guards the cursor map and is held across the
