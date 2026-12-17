@@ -17,7 +17,7 @@ import pytest
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
-from lmcache.v1.common.custom_types import TRANSFER_QUERY, IPCCacheServerKey
+from lmcache.v1.common.custom_types import TRANSFER_QUERY
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess import server as server_mod
@@ -75,7 +75,6 @@ def _register(
     module: QStoreModule,
     instance_id: int = 1,
     chunk_size: int | None = None,
-    engine_id: str | None = None,
 ) -> None:
     """Registers a Q ring with the module, using the stubbed
     create_cache_context."""
@@ -87,7 +86,6 @@ def _register(
         MagicMock(),
         [],
         chunk_size=chunk_size,
-        engine_id=engine_id,
     )
 
 
@@ -621,8 +619,8 @@ def _sdk_module(stub_device, monkeypatch):
     return module, ctx, ring_context, callbacks
 
 
-def _sdk_key() -> IPCCacheServerKey:
-    return IPCCacheServerKey.from_token_ids("m", 1, 0, [], request_id="req")
+def _sdk_key() -> Any:
+    return SimpleNamespace(model_name="m", world_size=1, request_id="req")
 
 
 def _piece(ring_context, piece_id: int):
@@ -729,7 +727,9 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage.unsafe_read.assert_not_called()
 
 
-def test_rejected_retrieve_falls_back_after_ring_exit(stub_device, monkeypatch) -> None:
+def test_rejected_retrieve_without_a_ring_uses_unambiguous_layout(
+    stub_device, monkeypatch
+) -> None:
     """A missing ring can still use an unambiguous registered layout."""
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
     registry = ctx.layout_desc_registry
@@ -757,7 +757,7 @@ def test_sdk_retrieve_without_the_kv_registration_is_rejected(
     """Without a registration the keys cannot be resolved; the locks expire
     with the read-lock TTL."""
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
-    key = IPCCacheServerKey.from_token_ids("other", 1, 0, [], request_id="req")
+    key = SimpleNamespace(model_name="other", world_size=1, request_id="req")
 
     assert module.sdk_retrieve(key, 1, [0], [0, 1, 2, 3, 4, 5], b"h") == (
         b"",
@@ -892,7 +892,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
         keys,
         [objects[k] for k in keys],
     )
-    key = IPCCacheServerKey.from_token_ids("model##query", 2, 0, [], request_id="r")
+    key = SimpleNamespace(model_name="model##query", world_size=2, request_id="r")
 
     assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
     assert ctx.resolve_obj_keys.call_args.args[-1] == engine_id
@@ -906,9 +906,6 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
     the engine's KV model and the Q ring."""
     # Third Party
     import torch
-
-    # First Party
-    from lmcache.v1.distributed.api import MemoryLayoutDesc
 
     ctx = _ctx()
     ctx.layout_desc_registry = LayoutDescRegistry()

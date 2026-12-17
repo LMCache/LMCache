@@ -62,7 +62,6 @@ LMCacheSDKContext                                                    QRingBuffer
 model name is suffixed `##query`):
 
 The selected `engine_id` scopes lookup, object layout and Q ring transfers.
-After a worker restart, a selected ID still restricts ring discovery to that engine.
 Without an ID, discovery returns all matching workers, with untagged workers first.
 
 1. HTTP `/config` → `chunk_size`.

@@ -411,48 +411,29 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     assert wrapper._layout == _kv_layout()
 
 
-@pytest.mark.parametrize("engine_id", [None, "r"])
-def test_sdk_keeps_engine_after_worker_restart(engine_id: str | None) -> None:
-    """An explicit ID survives remapping. Unscoped requests omit the ID."""
+def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
+    """Both RPCs use the selected ID. Selection errors list only this model's IDs."""
     layout = _connect()._object_layouts[0]
     kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
     meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
-    rings = {None: FakeServer().info(), "r": FakeServer().info()}
-    entries = {str(r.instance_id): dict(meta, engine_id=e) for e, r in rings.items()}
-
-    def get_q_ring(model_name, world_size, engine_id):
-        assert (model_name, world_size) == ("m##query", 1)
-        if engine_id is None:
-            return _done([rings[e] for e in (None, "r") if e in rings])
-        return _done([rings[engine_id]] if engine_id in rings else [])
-
+    entries = {e: dict(meta, engine_id=e) for e in ("a", "b")}
+    entries["other"] = dict(meta, model_name="other", engine_id="c")
     with (
         patch.object(sdk.context.RequestClientFactory, "create") as create,
         patch.object(sdk.context.requests, "get") as get,
     ):
-        create.return_value.get_q_ring.side_effect = get_q_ring
+        client = create.return_value
+        client.get_q_ring.return_value = _done([FakeServer().info()])
         get.return_value.json.return_value = dict(
             mp={"chunk_size": CHUNK},
             cache_context_meta=entries,
-            object_layouts=[layout, dict(layout, engine_id="r")],
+            object_layouts=[dict(layout, engine_id="b")],
         )
-        ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id=engine_id)
-        mapping = ctx.transfer_ctx._ring
-        assert mapping.ring.info is rings[engine_id]
-        del rings[engine_id]
-        if engine_id is None:
-            assert mapping.get_ring() is rings["r"]
-        else:
-            with pytest.raises(RingStateError, match="no Q ring"):
-                mapping.get_ring()
-        replacement = rings[engine_id] = FakeServer().info()
-        entries[str(replacement.instance_id)] = dict(meta, engine_id=engine_id)
-        mapping.connect()
-        assert mapping.ring.info.instance_id == replacement.instance_id
+        ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id="b")
+        ctx.maybe_submit_lookup_request("req", list(range(CHUNK)))
+        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
+        assert client.lookup.call_args.args[-1] == "b"
 
-        entries.clear()
-        entries.update(a=dict(meta, engine_id="a"), b=dict(meta, engine_id="b"))
-        entries["other"] = dict(meta, model_name="other", engine_id="c")
         with pytest.raises(
             sdk.context.LMCacheSDKError, match="specify engine_id"
         ) as exc:
