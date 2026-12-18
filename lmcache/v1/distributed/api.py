@@ -580,21 +580,6 @@ class ObjectKey:
         """
         return (kv_rank >> 24) & 0xFF
 
-    @staticmethod
-    def GlobalRankFromKVRank(kv_rank: int) -> int:
-        """Recover the global rank :meth:`ComputeKVRank` packed into a rank."""
-        return (kv_rank >> 16) & 0xFF
-
-    @staticmethod
-    def LocalWorldSizeFromKVRank(kv_rank: int) -> int:
-        """Recover the local world size :meth:`ComputeKVRank` packed into a rank."""
-        return (kv_rank >> 8) & 0xFF
-
-    @staticmethod
-    def LocalRankFromKVRank(kv_rank: int) -> int:
-        """Recover the local rank :meth:`ComputeKVRank` packed into a rank."""
-        return kv_rank & 0xFF
-
 
 @dataclass(frozen=True)
 class EncodedObjectKey:

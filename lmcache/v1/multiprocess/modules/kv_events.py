@@ -55,6 +55,14 @@ def _chunk_key(key: ObjectKey) -> _ChunkKey:
     )
 
 
+def _unpack_local_kv_rank(kv_rank: int) -> tuple[int, int]:
+    """Extract (local_world_size, rank_offset) packed by ObjectKey.ComputeKVRank."""
+    global_rank = (kv_rank >> 16) & 0xFF
+    local_world_size = (kv_rank >> 8) & 0xFF
+    local_rank = kv_rank & 0xFF
+    return local_world_size, global_rank - local_rank
+
+
 class CommittedKVResidency:
     """Project committed L1 copies onto complete chunks.
 
@@ -104,10 +112,8 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        local_world_size = ObjectKey.LocalWorldSizeFromKVRank(key.kv_rank) or world_size
-        rank_offset = ObjectKey.GlobalRankFromKVRank(
-            key.kv_rank
-        ) - ObjectKey.LocalRankFromKVRank(key.kv_rank)
+        local_world_size, rank_offset = _unpack_local_kv_rank(key.kv_rank)
+        local_world_size = local_world_size or world_size
         geometry = self._layouts.find_group_shard_geometry(
             key.model_name, local_world_size
         )
