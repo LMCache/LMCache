@@ -246,6 +246,26 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def advertise_memory_region(self, ptr: int, size: int) -> int:
+        """Make a local host region readable by peers that connect afterwards.
+
+        Peers see its pages after L1's and earlier advertised regions'.
+
+        Args:
+            ptr: Base address.
+            size: Size in bytes, a positive multiple of the L1 alignment.
+
+        Returns:
+            The region id. get_transfer_channel_address(..., region=id)
+            returns the addresses a peer reads it at.
+
+        Raises:
+            NotImplementedError: If peers can read only L1.
+            ValueError: If the size is not a positive multiple of the L1
+                alignment.
+        """
+        raise NotImplementedError
+
     def deregister_memory_region(self, region: int) -> None:
         """Remove a region. No read into it may be in flight.
 

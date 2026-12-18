@@ -28,6 +28,9 @@ from lmcache.v1.distributed.api import (
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
     ObjectKey,
     ipc_key_to_object_keys,
     is_l1_only,
@@ -48,6 +51,12 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2AdapterConfig,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObj,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import object_group_transfer
 from lmcache.v1.multiprocess.engine_context import (
@@ -1074,6 +1083,12 @@ def storage_manager():
 
 @pytest.fixture
 def lookup_module(storage_manager):
+    return _make_lookup_module(storage_manager)
+
+
+def _make_lookup_module(
+    storage_manager: StorageManager,
+) -> tuple[LookupModule, StorageManager, TokenHasher]:
     hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = mock.Mock()
     ctx.default_chunk_size = CHUNK_SIZE
@@ -1899,3 +1914,131 @@ def test_the_commit_payload_keeps_the_replaced_hash(server):
     )
 
     assert _replaced(list(decoded)) == [_hash_of_round_1_tail()]
+
+
+# ============================================================================
+# Tails from a peer
+# ============================================================================
+
+# Memory tags of a P2P peer adapter (L1 or GDR load mode).
+_PEER_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
+
+
+@pytest.fixture
+def peer_lookup_module(monkeypatch: pytest.MonkeyPatch):
+    """A lookup module whose storage manager has one peer: a mock L2 adapter
+    reporting a P2P peer's memory tags. It serves full chunks and tails."""
+    monkeypatch.setattr(MockL2Adapter, "get_memory_tags", lambda self: _PEER_TAGS)
+    manager = StorageManager(
+        replace(
+            _l1_only_storage_config(),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
+            ),
+        )
+    )
+    ((_, peer),) = manager.l2_adapters()
+    yield (*_make_lookup_module(manager), cast(MockL2Adapter, peer))
+    manager.close()
+
+
+def _put_on_peer(peer: MockL2Adapter, keys: list[ObjectKey]) -> None:
+    """Store ``keys`` on the peer only."""
+    shape = LAYOUT.shapes[0]
+    objs: list[MemoryObj] = [
+        TensorMemoryObj(
+            torch.zeros(shape.numel(), dtype=torch.uint8),
+            MemoryObjMetadata(
+                shape=shape,
+                dtype=torch.uint8,
+                address=0,
+                phy_size=shape.numel(),
+                fmt=MemoryFormat.KV_2LTD,
+                ref_count=1,
+            ),
+            parent_allocator=None,
+        )
+        for _ in keys
+    ]
+    peer.submit_store_task(keys, objs)
+    deadline = time.monotonic() + 5
+    while not all(peer.debug_has_key(k) for k in keys):
+        assert time.monotonic() < deadline, "the peer did not store the keys"
+        time.sleep(0.01)
+
+
+def _locked(storage_manager: StorageManager, keys: list[ObjectKey]) -> list[bool]:
+    """Whether each key is read-locked in the main L1."""
+    main_l1 = storage_manager.l1_managers()[0]
+    return [not main_l1.is_key_evictable(k) for k in keys]
+
+
+def test_a_tail_missing_locally_is_fetched_from_a_peer(peer_lookup_module):
+    """A tail the server misses is read from a peer through the same peer
+    adapter as full chunks; it counts as an L2 hit, and the free releases
+    its lock."""
+    module, storage_manager, hasher, peer = peer_lookup_module
+    tokens = list(range(2 * CHUNK_SIZE + 5))
+    chunks = _chunk_keys(hasher, tokens, 2)
+    _write(storage_manager, chunks, is_temporary=False)
+    tail = _unfull_keys(hasher, tokens, len(tokens))
+    _put_on_peer(peer, tail)
+
+    assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+    meta = _end_metadata(module, "r1")
+    assert meta["l1_hit_tokens"] == 2 * CHUNK_SIZE
+    assert meta["l2_hit_tokens"] == 5
+    assert _locked(storage_manager, tail) == [True]
+
+    module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    assert _locked(storage_manager, tail) == [False]
+
+
+def test_a_local_tail_does_not_ask_the_peer(peer_lookup_module, monkeypatch):
+    """The peer is asked for a tail only when the server misses it."""
+    module, storage_manager, hasher, peer = peer_lookup_module
+    tokens = list(range(2 * CHUNK_SIZE + 5))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 2), is_temporary=False)
+    tail = _unfull_keys(hasher, tokens, len(tokens))
+    _write(storage_manager, tail, is_temporary=False)
+    _put_on_peer(peer, tail)
+    asked: list[ObjectKey] = []
+    lookup_and_lock = peer.submit_lookup_and_lock_task
+
+    def record(keys, group_layout_descs):
+        asked.extend(keys)
+        return lookup_and_lock(keys, group_layout_descs)
+
+    monkeypatch.setattr(peer, "submit_lookup_and_lock_task", record)
+
+    assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+    assert not set(asked) & set(tail)
+    assert _end_metadata(module, "r1")["l2_hit_tokens"] == 0
+
+
+def test_ending_a_session_while_a_peer_tail_is_pending_releases_its_locks(
+    peer_lookup_module, monkeypatch
+):
+    """The full-chunk hit waits for the peer's tail; a session that ends
+    meanwhile releases the full chunks it locked."""
+    module, storage_manager, hasher, peer = peer_lookup_module
+    tokens = list(range(2 * CHUNK_SIZE + 5))
+    chunks = _chunk_keys(hasher, tokens, 2)
+    _write(storage_manager, chunks, is_temporary=False)
+    tail = _unfull_keys(hasher, tokens, len(tokens))
+    _put_on_peer(peer, tail)
+    lookup_and_lock = peer.submit_lookup_and_lock_task
+
+    def slow_tails(keys, group_layout_descs):
+        if set(keys) & set(tail):
+            time.sleep(1.0)
+        return lookup_and_lock(keys, group_layout_descs)
+
+    monkeypatch.setattr(peer, "submit_lookup_and_lock_task", slow_tails)
+
+    module.lookup(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    assert module.wait_prefetch_status("r1", timeout=0.3) is None
+    assert _locked(storage_manager, chunks) == [True, True]
+
+    module.end_session("r1")
+    assert _locked(storage_manager, chunks) == [False, False]

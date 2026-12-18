@@ -290,6 +290,8 @@ LOOKUP [0, L), L unaligned, hint unfull_chunk_grid = g
          L itself (if inside chunk k)
          floor(min(L, kC + C - 1) / g) * g, then - g, ... while > kC
        one L1-only prefetch per length; stop at the first one that locks
+       none locked and a P2P peer: one prefetch of every length from the
+       peers, keep the longest; the reply waits for it
   reply in tokens: the tail length e, or k * C if no tail was locked
 ```
 
@@ -500,8 +502,8 @@ multiple of `T`.)
   are routed by the L1 owners the lookup recorded, `report_status` lists the
   L1s by tag, and the engine-driven SHM transfer pool is off, as for any
   multi-L1 configuration (tails need the `lmcache_driven` transfer mode,
-  which does not use it). P2P serves peers from the main L1 only (see
-  Limits).
+  which does not use it). P2P peers read both L1s; a lookup that misses a
+  tail here asks the peers for it.
 - Tail keys are L1-only (`is_l1_only`), and its store controller never
   queues such a key, so tails never reach L2 under any store policy, and its own eviction frees them, so tails also
   work under `skip_l1` and `noop` eviction, neither of which would free a
@@ -598,12 +600,12 @@ throughput from 208,962 to 214,109 tokens a second (+2.5%).
   (`CircularBufferSpec`) that LMCache does not store (#5042). Storing the ring
   is a follow-up.
 - Tails are served from the unfull-chunk L1 only (see
-  [Where tails live](#where-tails-live)), so they are never offloaded to L2
-  and are not shared over P2P L1. Tails an older version already copied to L2
-  are not read by the tail lookup; only L2 eviction, where configured,
-  removes them. Looking tails up in L2, and P2P lookup of tails for
-  LMCache-native PD, are follow-ups.
-- P2P serves peers from the main L1 only, so tails are not shared over P2P.
+  [Where tails live](#where-tails-live)), so they are never offloaded to L2.
+  Tails an older version already copied to L2 are not read by the tail
+  lookup; only L2 eviction, where configured, removes them. Looking tails up
+  in L2 is a follow-up.
+- A tail read from a peer lands in the main L1, under its eviction policy.
+  NIXL only: with Mooncake, peers read the main L1 alone.
 - A tail reserves the lead blocks of its narrow-window groups even when the
   engine already holds them and they are not written; not reserving them
   would let the same unfull-chunk L1 hold more tails. A follow-up.

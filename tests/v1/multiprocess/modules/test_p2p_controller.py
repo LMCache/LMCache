@@ -18,6 +18,8 @@ from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
+    UNFULL_CHUNK_ATTRIBUTE,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -53,16 +55,20 @@ import lmcache.v1.memory_management as memory_management
 _INVALID = TransferChannelAddress(offset=-1, size=0)
 _READ_TTL = 300
 # Runtime id of the local DRAM L1, the L1 peers are served from.
-_L1_ID = 4
+_L1_ID = L1ManagerId(4)
 _DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
 
-def _result(rows: list[Bitmap]) -> PrefetchResult:
-    """A finished prefetch whose hits all came from L1."""
+def _result(
+    rows: list[Bitmap], locked: list[ObjectKey] | None = None
+) -> PrefetchResult:
+    """A finished prefetch whose hits all came from L1, the local DRAM L1
+    holding the ``locked`` keys."""
     return PrefetchResult(
         hit_cells=rows,
         l1_hit_cells=[row.copy() for row in rows],
         l2_hit_cells=[Bitmap(len(row)) for row in rows],
+        l1_owners=dict.fromkeys(locked or [], _L1_ID),
     )
 
 
@@ -279,7 +285,9 @@ def test_query_lookup_results_builds_addresses_for_prefix():
     keys = [_make_key(0), _make_key(1), _make_key(2)]
     task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
 
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(3, 2)])
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [Bitmap(3, 2)], keys[:2]
+    )
     obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
     obj1 = MagicMock(shm_offset=200, shm_byte_length=20)
     ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[1]], [obj0, obj1])
@@ -304,7 +312,9 @@ def test_query_lookup_results_builds_addresses_for_sparse_hits():
 
     found = Bitmap(3)
     found.batched_set([0, 2])
-    ctx.storage_manager.query_prefetch_status.return_value = _result([found])
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [found], [keys[0], keys[2]]
+    )
     obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
     obj2 = MagicMock(shm_offset=300, shm_byte_length=30)
     ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[2]], [obj0, obj2])
@@ -339,7 +349,9 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
     row_g1 = Bitmap(2)
     row_g1.set(1)  # keys[2] found
     row_g0 = Bitmap(2, 1)  # keys[1] found
-    ctx.storage_manager.query_prefetch_status.return_value = _result([row_g1, row_g0])
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [row_g1, row_g0], [keys[2], keys[1]]
+    )
     obj1 = MagicMock(shm_offset=100, shm_byte_length=10)
     obj2 = MagicMock(shm_offset=200, shm_byte_length=20)
     ctx.storage_manager.unsafe_read.return_value = ([keys[2], keys[1]], [obj2, obj1])
@@ -396,7 +408,7 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
     row_01.set(0)  # keys[1]
     row_10 = Bitmap(2, 2)  # keys[2], keys[5]
     ctx.storage_manager.query_prefetch_status.return_value = _result(
-        [row_00, row_01, row_10]
+        [row_00, row_01, row_10], [keys[3], keys[1], keys[2], keys[5]]
     )
     found = [keys[3], keys[1], keys[2], keys[5]]
     objs = [MagicMock(shm_offset=100 * i, shm_byte_length=i) for i in (3, 1, 2, 5)]
@@ -527,11 +539,21 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
     ctx.storage_manager.query_prefetch_status.assert_called_once()
 
 
-def test_unlock_objects_calls_finish_read():
-    """p2p_unlock_objects releases the keys in the local DRAM L1 by id."""
+def test_unlock_objects_releases_the_keys_a_lookup_handed_out():
+    """p2p_unlock_objects releases each key a lookup handed out on the L1
+    that holds it, and ignores keys no lookup handed out."""
     controller, ctx = _make_controller()
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock()
     keys = [_make_key(0), _make_key(1)]
-    controller.p2p_unlock_objects(keys)
+    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    ctx.storage_manager.query_prefetch_status.return_value = _result(
+        [Bitmap(2, 2)], keys
+    )
+    objs = [MagicMock(shm_offset=100, shm_byte_length=10) for _ in keys]
+    ctx.storage_manager.unsafe_read.return_value = (keys, objs)
+    controller.p2p_query_lookup_results(task_id)
+
+    controller.p2p_unlock_objects([*keys, _make_key(2)])
     ctx.storage_manager.finish_read.assert_called_once_with(
         keys, l1_owners=dict.fromkeys(keys, _L1_ID)
     )
@@ -958,13 +980,9 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 # ============================================================================
 
 
-@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
-def test_p2p_starts_and_serves_with_an_unfull_chunk_l1(
-    load_mode: Literal["l1", "gdr"], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With an unfull-chunk L1 next to the main DRAM L1, P2P starts on the
-    main L1's buffer: a peer's write lands there and a later peer lookup
-    serves it at the same address."""
+@pytest.fixture
+def unfull_storage_manager(monkeypatch: pytest.MonkeyPatch):
+    """A real storage manager with a main DRAM L1 and an unfull-chunk L1."""
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
@@ -982,32 +1000,130 @@ def test_p2p_starts_and_serves_with_an_unfull_chunk_l1(
             unfull_chunk_l1_size_in_bytes=1 << 16,
         )
     )
+    yield storage_manager
+    storage_manager.close()
+
+
+def _start_controller(
+    storage_manager: StorageManager,
+    channel: MagicMock,
+    load_mode: Literal["l1", "gdr"] = "l1",
+) -> tuple[P2PController, MagicMock]:
+    """Start a P2P-enabled controller whose transfer channel is ``channel``.
+
+    Returns:
+        The controller and the patched transfer-channel initializer.
+    """
     ctx = MagicMock()
     ctx.storage_manager = storage_manager
     config = P2PConfig(advertise_url="me:1", load_mode=load_mode)
-    try:
-        with (
-            patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
-            patch.object(p2p_controller, "create_periodic_thread"),
-        ):
-            controller = P2PController(
-                ctx, config, CoordinatorConfig(), instance_id="self"
-            )
-        first_l1 = storage_manager.l1_managers()[0]
-        assert init.call_args.args[1] == first_l1.get_l1_memory_desc()
+    with (
+        patch.object(
+            p2p_controller, "initialize_transfer_channel_context", return_value=channel
+        ) as init,
+        patch.object(p2p_controller, "create_periodic_thread"),
+    ):
+        controller = P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
+    return controller, init
 
-        key = _make_key(0)
-        layout = _make_layout_desc()
-        (written,) = controller.p2p_reserve_write([key], layout)
-        assert written.is_valid()
-        assert controller.p2p_finish_write([key], [True]) == [True]
 
-        task_id = controller.p2p_lookup_and_lock([key], {0: layout})
-        assert controller.p2p_query_lookup_results(task_id) == [written]
-        controller.p2p_unlock_objects([key])
-        controller.close()
-    finally:
-        storage_manager.close()
+def _write_temporary(storage_manager: StorageManager, keys: list[ObjectKey]) -> None:
+    """Write read-once objects: the last released read lock deletes them."""
+    reserved, owners = storage_manager.reserve_write(
+        keys, _make_layout_desc(), is_temporary=True
+    )
+    assert set(reserved) == set(keys)
+    storage_manager.finish_write(keys, owners)
+
+
+def _make_tail_key(i: int) -> ObjectKey:
+    """An unfull-chunk key, which the default write policy places in the
+    unfull-chunk L1."""
+    key = _make_key(i)
+    key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
+    return key
+
+
+@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
+def test_p2p_starts_and_serves_with_an_unfull_chunk_l1(
+    load_mode: Literal["l1", "gdr"], unfull_storage_manager: StorageManager
+) -> None:
+    """With an unfull-chunk L1 next to the main DRAM L1, P2P starts on the
+    main L1's buffer: a peer's write lands there and a later peer lookup
+    serves it at the same address."""
+    controller, init = _start_controller(unfull_storage_manager, MagicMock(), load_mode)
+    first_l1 = unfull_storage_manager.l1_managers()[0]
+    assert init.call_args.args[1] == first_l1.get_l1_memory_desc()
+
+    key = _make_key(0)
+    layout = _make_layout_desc()
+    (written,) = controller.p2p_reserve_write([key], layout)
+    assert written.is_valid()
+    assert controller.p2p_finish_write([key], [True]) == [True]
+
+    task_id = controller.p2p_lookup_and_lock([key], {0: layout})
+    assert controller.p2p_query_lookup_results(task_id) == [written]
+    controller.p2p_unlock_objects([key])
+    controller.close()
+
+
+@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
+def test_p2p_serves_a_tail_from_the_unfull_chunk_l1(
+    load_mode: Literal["l1", "gdr"], unfull_storage_manager: StorageManager
+) -> None:
+    """The unfull-chunk L1 is advertised to peers beside the main L1: a peer
+    lookup gets a tail's address in its region, and the unlock releases each
+    key on the L1 that holds it."""
+    region = 7
+    channel = MagicMock()
+    channel.advertise_memory_region.return_value = region
+    channel.get_transfer_channel_address.side_effect = lambda addresses, region=None: [
+        TransferChannelAddress(offset=(1 << 40) + offset, size=size)
+        for offset, size in addresses
+    ]
+    controller, _init = _start_controller(unfull_storage_manager, channel, load_mode)
+    tail_desc = unfull_storage_manager.l1_managers()[1].get_l1_memory_desc()
+    assert tail_desc is not None
+    channel.advertise_memory_region.assert_called_once_with(
+        tail_desc.ptr, tail_desc.size
+    )
+
+    full, tail = _make_key(0), _make_tail_key(1)
+    _write_temporary(unfull_storage_manager, [full, tail])
+    layouts = {0: _make_layout_desc()}
+    task_id = controller.p2p_lookup_and_lock([full, tail], layouts)
+    addresses = controller.p2p_query_lookup_results(task_id)
+    assert addresses is not None
+    full_address, tail_address = addresses
+    assert full_address.is_valid() and full_address.offset < 1 << 40
+    assert tail_address.is_valid() and tail_address.offset >= 1 << 40
+    assert channel.get_transfer_channel_address.call_args.kwargs == {"region": region}
+
+    controller.p2p_unlock_objects([full, tail])
+    # Read once: releasing each key's lock on its own L1 deleted both.
+    task_id = controller.p2p_lookup_and_lock([full, tail], layouts)
+    assert controller.p2p_query_lookup_results(task_id) == [_INVALID, _INVALID]
+    controller.close()
+
+
+def test_a_channel_without_extra_regions_serves_the_main_l1_only(
+    unfull_storage_manager: StorageManager,
+) -> None:
+    """A transfer channel that advertises only L1 still serves full chunks;
+    tails get an invalid address."""
+    channel = MagicMock()
+    channel.advertise_memory_region.side_effect = NotImplementedError
+    controller, _init = _start_controller(unfull_storage_manager, channel)
+
+    full, tail = _make_key(0), _make_tail_key(1)
+    _write_temporary(unfull_storage_manager, [full, tail])
+    task_id = controller.p2p_lookup_and_lock([full, tail], {0: _make_layout_desc()})
+    addresses = controller.p2p_query_lookup_results(task_id)
+    assert addresses is not None
+    full_address, tail_address = addresses
+    assert full_address.is_valid()
+    assert tail_address == _INVALID
+    controller.close()
 
 
 def test_p2p_uses_the_first_local_dram_l1_in_placement_order():
