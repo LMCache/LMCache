@@ -503,7 +503,7 @@ class LMCacheDrivenTransferModule(
         self._device_host_func_dispatcher.register(
             "complete_bound_write",
             self._complete_bound_write,
-            payload_type=tuple[dict[ObjectKey, int], str, bool],
+            payload_type=tuple[dict[ObjectKey, L1ManagerId], str, bool],
         )
         self._device_host_func_dispatcher.start()
 
@@ -567,7 +567,7 @@ class LMCacheDrivenTransferModule(
         )
 
     def _complete_bound_write(
-        self, payload: tuple[dict[ObjectKey, int], str, bool]
+        self, payload: tuple[dict[ObjectKey, L1ManagerId], str, bool]
     ) -> None:
         """Release this transfer's binding after its L1 reservations settle."""
         owners, transfer, succeeded = payload
