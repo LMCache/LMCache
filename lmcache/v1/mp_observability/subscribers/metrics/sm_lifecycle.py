@@ -52,7 +52,7 @@ class SMLifecycleSubscriber(EventSubscriber):
       volume.  Emitted on read events for sampled chunks.
 
     Sources are caller-facing StorageManager events
-    (``SM_READ_PREFETCHED_FINISHED``, ``SM_WRITE_FINISHED``) so
+    (``SM_READ_FINISHED``, ``SM_WRITE_FINISHED``) so
     internal lock releases from the store and prefetch controllers do
     not pollute the signal.
 
@@ -92,7 +92,7 @@ class SMLifecycleSubscriber(EventSubscriber):
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         return {
-            EventType.SM_READ_PREFETCHED_FINISHED: self._on_sm_read_finished,
+            EventType.SM_READ_FINISHED: self._on_sm_read_finished,
             EventType.SM_WRITE_FINISHED: self._on_sm_write_finished,
         }
 

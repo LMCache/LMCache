@@ -1634,13 +1634,13 @@ chunk's keys removes the whole chunk, not one rank's share. When a non-force
 delete touches L2, a pin protects all ranks and groups with the same full set
 of tags. Other tag variants can still be deleted. The expanded keys are sent to
 the server in batches of at most 10,000, the most it accepts per request.
-``affected`` and
-``skipped`` are **totals across the tiers acted on**: ``affected`` counts L1 keys
-removed by the node plus L2 keys removed by the coordinator, and ``skipped``
-counts L1 keys the node refused plus L2 keys held back for an L2 pin (non-force
-only). A chunk resident in both tiers (``tier=all``) contributes to both counts,
-so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
-``status`` ``"noop"``.
+``affected`` counts the keys the server accepted for deletion, and ``skipped``
+counts the L2 keys held back for an L2 pin (non-force only). Neither says which
+keys were removed: the server does not report that in its reply (a key that is
+absent, or kept because it is locked in L1, is still counted in ``affected``),
+and removals reach the coordinator as delete events. A chunk expands to one key
+per object group and kv rank, so ``affected`` can exceed ``requested``. A
+sub-chunk sequence returns ``status`` ``"noop"``.
 
 **HTTP status codes:**
 
@@ -1651,7 +1651,7 @@ so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
   tokens form, carries more than 10,000 keys, or supplies ``optional_tags``
   with ``keys`` or with an invalid tag name.
 - ``502``: the target server was unreachable or rejected a batch. Earlier
-  batches stay deleted, and ``detail`` says how many keys were removed.
+  batches stay accepted, and ``detail`` says how many keys they carried.
 - ``503``: a forced delete removed the keys, but dropping their pins could not
   be written to the metadata file; the pins are kept.
 

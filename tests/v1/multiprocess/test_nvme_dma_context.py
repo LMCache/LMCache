@@ -20,7 +20,12 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector.gds_context import GdsIOError
@@ -50,7 +55,7 @@ import lmcache.lmcache_native as lmcache_native
 
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
-OWNER = 31
+OWNER = L1ManagerId(31)
 CHUNK = 16
 CHUNK_BYTES = 5000  # not a whole page: the aligned path pads it
 PAGE = 4096
