@@ -99,6 +99,7 @@ def test_register_inserts_effective_chunk_size(monkeypatch) -> None:
     assert module.tracked_instance_count() == 1
     entry = module.get_and_touch_context_entry(1)
     assert entry is not None and entry.chunk_size == 512
+    assert module.report_status()["q_context_meta"]["1"]["chunk_size"] == 512
 
 
 def test_duplicate_register_refreshes_without_rebuilding(monkeypatch) -> None:

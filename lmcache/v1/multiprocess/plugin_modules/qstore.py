@@ -393,6 +393,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             q_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
+                "chunk_size": entry.chunk_size,
                 "q_ring_layout": ctx.report_status(),
                 "engine_id": entry.engine_id,
             }
