@@ -199,7 +199,9 @@ def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
     obj_key = key(1)
     initial = l1.get_memory_usage()[0]
     for _ in range(3):
-        assert l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+        assert (
+            l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+        )
         assert l1.get_memory_usage()[0] > initial
         assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
         assert l1.get_memory_usage()[0] == initial

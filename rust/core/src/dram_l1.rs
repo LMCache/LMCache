@@ -65,7 +65,10 @@ impl Entry {
             }
             Op::Release(_) if self.readers == 0 => return Err("KEY_IN_WRONG_STATE"),
             Op::Release(count) => {
-                self.readers = self.readers.checked_sub(count).ok_or("KEY_IN_WRONG_STATE")?;
+                self.readers = self
+                    .readers
+                    .checked_sub(count)
+                    .ok_or("KEY_IN_WRONG_STATE")?;
                 if self.readers == 0 {
                     self.prefetched = false;
                     return Ok(self.temporary);
@@ -116,7 +119,11 @@ impl RustDramL1Manager {
         index.values().filter(|e| filter(e)).map(|e| e.size).sum()
     }
 
-    fn with_listener_lock<T>(&self, py: Python<'_>, f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    fn with_listener_lock<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
         self.listener_lock.call_method0(py, "acquire")?;
         let result = f();
         self.listener_lock.call_method0(py, "release")?;
