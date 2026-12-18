@@ -221,6 +221,39 @@ replays against a fresh manager and against a multi-L1 target alike.
 owner-grouped completion, independent same-key copies, recycled
 ownership, and serialized completion.
 
+## Deleting keys
+
+`delete_keys(keys, *, l1_memory_tags, l2_memory_tags, force=False)` is the one
+delete entry point, for external controllers (the MP coordinator, the HTTP
+cache-control service). Each tier is selected by memory tags (see
+[`memory_tags.md`](memory_tags.md), "Delete targeting"); `None` or an empty set
+selects nothing on that tier, and both arguments are required so a caller
+always states both tiers.
+
+```
+delete_keys(keys, l1_memory_tags, l2_memory_tags, force)
+  -> each L1 manager whose tags are selected: delete(keys, force)   (in the call)
+  -> each L2 adapter whose tags are selected: delete(keys)          (submitted)
+```
+
+The call is thread-safe and synchronous. The L1 delete happens in the call;
+`force` has the meaning it has on the L1 manager's `delete` (it also deletes
+read-locked keys and keys with a live write reservation) and does not apply to
+L2. The L2 delete is handed to the adapters and its completion is not tracked.
+An adapter whose `delete` raises is logged and skipped, so one failing backend
+does not stop the delete on the others or undo the L1 delete.
+Nothing is returned: what was deleted is reported only by the events the
+managers and adapters already publish (`L1_KEYS_EVICTED`, `L2_KEYS_DELETED`,
+and the L1 / L2 listeners), so there is one source of truth for deletions.
+
+A write that reserved objects and did not fill them is not a delete: release
+it with `abort_write(keys, l1_owners)`, which discards the reservations without
+admitting them. The inline engine-driven store does this for the reserved keys
+whose chunk was missing or mis-shaped.
+
+`test_storage_manager_delete_keys.py` covers the tier selection and `force`;
+`test_multi_l1.py` covers selection among several L1 managers.
+
 ## Configured peer L1 serving
 
 `StorageManagerConfig.l1_manager_configs` lists tagged DRAM, Device-DAX, GDS

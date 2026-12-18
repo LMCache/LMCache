@@ -42,6 +42,7 @@ from tests.v1.distributed.utils import (
     ROUND_ROBIN_WRITE_POLICY,
     SCRIPTED_WRITE_POLICY,
     ScriptedWritePolicy,
+    delete_l1_keys,
     single_row_spec,
 )
 import lmcache.v1.memory_management as memory_management
@@ -519,7 +520,7 @@ def test_combined_read_completion_keeps_duplicate_key_owners(
 
 
 @pytest.mark.parametrize("locked_index", [0, 1])
-def test_delete_reports_a_key_as_skipped_while_any_copy_is_locked(
+def test_delete_keeps_a_key_while_any_copy_is_locked(
     storage_factory: StorageFactory, locked_index: int
 ) -> None:
     store, managers = storage_factory((4096, 4096))
@@ -528,6 +529,21 @@ def test_delete_reports_a_key_as_skipped_while_any_copy_is_locked(
         manager.reserve_write(keys, [False], LAYOUT)
         manager.finish_write(keys)
     managers[locked_index].reserve_read(keys)
-    assert store.delete_l1_keys(keys) == (0, 1)
+    assert delete_l1_keys(store, keys) == (0, 1)
     managers[locked_index].finish_read(keys)
-    assert store.delete_l1_keys(keys) == (1, 0)
+    assert delete_l1_keys(store, keys) == (1, 0)
+
+
+def test_delete_keys_reaches_only_the_l1s_with_the_selected_tags(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, other) = storage_factory((4096, 4096))
+    cxl_local = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+    monkeypatch.setattr(other, "get_memory_tags", lambda: cxl_local)
+    keys = [key(1)]
+    for manager in (dram, other):
+        manager.reserve_write(keys, [False], LAYOUT)
+        manager.finish_write(keys)
+    store.delete_keys(keys, l1_memory_tags=frozenset({cxl_local}), l2_memory_tags=None)
+    assert dram.get_object_state(key(1)) is not None
+    assert other.get_object_state(key(1)) is None

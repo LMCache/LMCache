@@ -687,33 +687,61 @@ class StorageManager:
         for _adapter_id, _desc, adapter in self._snapshot_adapters():
             adapter.submit_touch(keys)
 
-    def delete_l1_keys(
-        self, keys: list[ObjectKey], force: bool = False
-    ) -> tuple[int, int]:
-        """Delete the given keys from L1.
+    def delete_keys(
+        self,
+        keys: list[ObjectKey],
+        *,
+        l1_memory_tags: frozenset[MemoryTags] | None,
+        l2_memory_tags: frozenset[MemoryTags] | None,
+        force: bool = False,
+    ) -> None:
+        """Idempotent call to delete the given keys from the selected L1
+        managers and L2 adapters.
+
+        Meant for external controllers (the MP coordinator, the HTTP
+        cache-control service). Both tiers must be stated on every call.
+
+        The call is thread-safe and synchronous. The L1 delete happens in the
+        call. The L2 delete is only submitted to each selected adapter: the
+        storage manager does no I/O itself, does not wait for the adapters and
+        does not track their completion. Missing keys are a no-op. An L2
+        adapter whose delete raises is logged and skipped, and the other
+        selected adapters still get the delete.
+
+        Nothing is returned. What was deleted is reported only through the
+        key-deleted notifications the L1 managers and L2 adapters already
+        publish (``EventType.L1_KEYS_EVICTED``, ``EventType.L2_KEYS_DELETED``
+        and the registered listeners).
 
         Args:
-            keys (list[ObjectKey]): List of object keys to delete.
-            force (bool): When True, delete even read/write-locked keys; else
-                skip them.
-
-        Returns:
-            tuple[int, int]: ``(deleted, skipped)`` -- the number of keys removed
-                and the number refused because they were locked (non-force only).
-                A key is skipped if any L1 copy remains locked.
-                Missing keys are a no-op, so the operation is idempotent.
+            keys: Object keys to delete.
+            l1_memory_tags: Delete from every L1 manager whose
+                ``get_memory_tags()`` is in this set. ``None`` or an empty
+                set selects no L1 manager.
+            l2_memory_tags: Submit the delete to every L2 adapter whose
+                ``get_memory_tags()`` is in this set. ``None`` or an empty
+                set selects no L2 adapter.
+            force: As on the L1 manager's ``delete``: when True, also delete
+                keys that are read-locked or have a live write reservation;
+                when False, such keys are kept. Does not apply to L2.
         """
-        results: dict[ObjectKey, L1Error] = {}
-        for manager in self._l1_managers:
-            for key, error in manager.delete(keys, force=force).items():
-                if error == L1Error.KEY_IS_LOCKED or (
-                    error != L1Error.KEY_NOT_EXIST
-                    and results.get(key) != L1Error.KEY_IS_LOCKED
-                ):
-                    results[key] = error
-        deleted = sum(1 for err in results.values() if err == L1Error.SUCCESS)
-        skipped = sum(1 for err in results.values() if err == L1Error.KEY_IS_LOCKED)
-        return deleted, skipped
+        if l1_memory_tags:
+            for manager in self._l1_managers:
+                if manager.get_memory_tags() in l1_memory_tags:
+                    manager.delete(keys, force=force)
+        if l2_memory_tags:
+            for _adapter_id, desc, adapter in self._snapshot_adapters():
+                if adapter.get_memory_tags() not in l2_memory_tags:
+                    continue
+                try:
+                    adapter.delete(keys)
+                except Exception:
+                    # One failing backend must not keep the others serving
+                    # keys the caller asked to delete.
+                    logger.exception(
+                        "L2 adapter %s delete() failed; skipping it",
+                        desc.type_name,
+                    )
 
     def unsafe_read(
         self,
