@@ -363,8 +363,9 @@ sequenceDiagram
   after it.
 - **Close** waits for reads and kernels, then deregisters; a retrieve in
   progress reports `FAILED`. It does not wait for a read past its lease: those
-  bytes land only in this context's staging, which then stays registered, and
-  are never scattered. Store is not supported.
+  bytes land only in this context's staging, which stays registered until the
+  read stops (until the process exits if a wave's end cannot be told), and are
+  never scattered. Store is not supported.
 
 ## Problem
 

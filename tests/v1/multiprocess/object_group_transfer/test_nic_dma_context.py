@@ -604,10 +604,10 @@ def test_close_on_the_watcher_thread_is_refused(nic) -> None:
 
 def test_close_keeps_the_slots_of_a_read_that_never_stops(nic) -> None:
     """Past the leases close stops waiting, and the region stays registered:
-    late bytes may still land in it."""
+    late bytes may still land in it. Once the read stops, it is released."""
     objs = [nic.transport.borrowed() for _ in range(2)]
     nic.retrieve(chunk_step(objs, nic.log))
-    nic.transport.wait_for_reads(1)
+    (read,) = nic.transport.wait_for_reads(1)
     for obj in objs:
         nic.transport.end_lease(obj)
     closing = threading.Thread(target=nic.context.close)
@@ -615,3 +615,7 @@ def test_close_keeps_the_slots_of_a_read_that_never_stops(nic) -> None:
     closing.join(5)
     assert not closing.is_alive()
     assert nic.transport.deregistered == [] and len(nic.transport.regions) == 1
+
+    read.finish(False)
+    wait_until(lambda: bool(nic.transport.deregistered))
+    assert nic.transport.regions == {}

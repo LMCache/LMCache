@@ -371,8 +371,9 @@ class NicDmaContext(DMAContext):
     def close(self) -> None:
         """Wait for reads and queued kernels, then deregister the staging.
 
-        A read that never stopped, or a wave in an unknown state, keeps the
-        staging registered, since bytes may still land in it.
+        A read that has not stopped keeps the staging registered, since bytes
+        may still land in it, until it stops; a wave in an unknown state keeps
+        it until the process exits.
 
         Raises:
             RuntimeError: On the watcher thread, which the wait needs.
@@ -400,8 +401,26 @@ class NicDmaContext(DMAContext):
         if not stopped:
             logger.error("A peer read did not stop: NIC staging stays registered")
             _UNRELEASED_STAGING.append(self._slots)
+            if not any(wave.retired for wave in waves):
+                self._watcher.watch(
+                    lambda: all(wave.reads_stopped() for wave in waves),
+                    partial(self._release_after_close, waves),
+                )
             return
         self._transfer_channel.deregister_memory_region(self._region_id)
+
+    def _release_after_close(self, waves: list[_Wave]) -> None:
+        """Deregister and free the staging once the reads close left
+        running stopped."""
+        try:
+            stopped = all(wave.reads_stopped() for wave in waves)
+        except Exception:
+            # The check raised; whether a read still lands is unknown.
+            logger.exception("Cannot tell whether the peer reads stopped")
+            return
+        if stopped:
+            self._transfer_channel.deregister_memory_region(self._region_id)
+            _UNRELEASED_STAGING.remove(self._slots)
 
     def _start_waves(self) -> None:
         """Start waves of the current flush while a half is free."""
