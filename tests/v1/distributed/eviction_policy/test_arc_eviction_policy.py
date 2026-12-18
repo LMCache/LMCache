@@ -222,6 +222,76 @@ class TestARCGhostFeedback:
         assert policy.get_num_tracked_keys() == 1
         assert policy.get_debug_state()["b1"] == []
 
+    def test_failed_eviction_then_explicit_removal_does_not_create_ghost_feedback(
+        self,
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        key1, key2 = _key(1), _key(2)
+        policy.on_keys_created([key1])
+        policy.on_keys_created([key2])
+
+        # Multi-key selection where key1 fails deletion (e.g. KEY_IS_LOCKED)
+        # while key2 is evicted normally.
+        assert policy.get_eviction_actions(1.0)[0].keys == [key1, key2]
+        policy.on_keys_removed([key2])
+        policy.on_eviction_failed([key1])
+        assert policy.get_debug_state()["b1"] == [key2]
+
+        # Explicit removal of key1 (e.g. clear()) must not retire key1 into B1.
+        policy.on_keys_removed([key1])
+        assert policy.get_debug_state()["b1"] == [key2]
+        policy.on_keys_created([key1])
+
+        state = policy.get_debug_state()
+        assert state["target_t1_size"] == 0.0
+        assert state["t1"] == [key1]
+        assert state["t2"] == []
+
+    def test_superseded_decision_clears_stale_pending_eviction(self) -> None:
+        policy = ARCEvictionPolicy()
+        key1, key2 = _key(1), _key(2)
+        policy.on_keys_created([key1])
+        policy.on_keys_created([key2])
+
+        # key1 is selected in decision 1, but its deletion never completes.
+        assert policy.get_eviction_actions(0.5)[0].keys == [key1]
+
+        # Decision 2 skips locked key1 and selects key2 instead.
+        actions = policy.get_eviction_actions(
+            0.5, key_eligible_filter=lambda key: key != key1
+        )
+        assert actions[0].keys == [key2]
+        policy.on_keys_removed([key2])
+
+        # Subsequent explicit removal of key1 must not create ghost feedback.
+        policy.on_keys_removed([key1])
+        policy.on_keys_created([key1])
+
+        state = policy.get_debug_state()
+        assert state["b1"] == [key2]
+        assert state["target_t1_size"] == 0.0
+        assert state["t1"] == [key1]
+        assert state["t2"] == []
+
+    def test_all_ineligible_decision_clears_stale_pending_eviction(self) -> None:
+        policy = ARCEvictionPolicy()
+        key1, key2 = _key(1), _key(2)
+        policy.on_keys_created([key1])
+        policy.on_keys_created([key2])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [key1]
+        assert (
+            policy.get_eviction_actions(0.5, key_eligible_filter=lambda _: False) == []
+        )
+
+        policy.on_keys_removed([key1])
+        policy.on_keys_created([key1])
+
+        state = policy.get_debug_state()
+        assert state["b1"] == []
+        assert state["target_t1_size"] == 0.0
+        assert key1 in state["t1"]
+
 
 class TestARCConfiguration:
     def test_factory_creates_arc_policy(self) -> None:
