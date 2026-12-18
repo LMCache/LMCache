@@ -697,8 +697,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._defer_kv_registration = hasattr(KVConnectorBase_V1, "on_kv_cache_ready")
         if role == KVConnectorRole.WORKER and not self._defer_kv_registration:
             logger.warning(
-                "vLLM lacks on_kv_cache_ready; keeping legacy KV registration "
-                "and lazy heartbeat startup. Upgrade vLLM to a version with "
+                "vLLM lacks on_kv_cache_ready; registering KV caches before "
+                "engine warmup. Upgrade vLLM to a version with "
                 "vllm-project/vllm#66574 to enable startup-ready registration."
             )
         self._connector_stats = LMCacheMPConnectorStats()
@@ -920,9 +920,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "(enable_prefix_caching=True)"
             )
 
-        engine_id = None
-        if not self.transfer_intermediate_tensors:
-            engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
+        engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
 
         if self.role == KVConnectorRole.SCHEDULER:
             # Banner from the scheduler role only, so tensor-parallel
@@ -1152,6 +1150,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._defer_kv_registration:
             self._register_kv_caches(kv_caches)
+            # Ping now so the server soon frees a worker that dies in warmup.
+            self.worker_adapter.start_heartbeat(warming_up=True)
             return
         if self._kv_cache_ready:
             raise RuntimeError(
@@ -1669,6 +1669,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ):
                 tracker.lookup_started_at = time.monotonic()
             return None, True
+
+        if self._boundary_state_groups:
+            # LMCache holds attention data past the reusable prefix but no
+            # recurrent state there. Have vLLM save one, so later prompts can
+            # reuse it. vLLM resets the field on every poll, so set it on each.
+            boundary = self.scheduler_adapter.get_full_hit_tokens(request.request_id)
+            engine_boundary = getattr(request, "shared_prefix_boundary", 0)
+            if boundary > max(ret, num_computed_tokens, engine_boundary):
+                request.shared_prefix_boundary = boundary
 
         if ret == 0:
             return 0, False

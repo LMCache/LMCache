@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the ``WAIT_PREFETCH_STATUS`` request handler path.
 
-The prefetch-controller tests cover the condition-variable wait in isolation;
+The prefetch-controller tests cover the completion callbacks in isolation;
 these cover the ``LookupModule`` handler that ``WAIT_PREFETCH_STATUS`` dispatches
-to, i.e. the ``wait_prefetch_status -> query_prefetch_status`` path: count
-computation, event emission, and exactly-once job consumption. The storage
-manager is mocked, so no GPU or native bitmap is needed.
+to, i.e. the ``wait_prefetch_status -> query_prefetch_status`` path: waiting
+for the job to finish, count computation, event emission, and exactly-once
+job consumption. The storage manager is mocked, so no GPU is needed.
 """
 
 # Standard
 from unittest import mock
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -30,9 +31,18 @@ def _result(found):
     )
 
 
-def _make_ctx(wait_result=True, found=None):
-    storage_manager = mock.Mock()
-    storage_manager.wait_prefetch_status.return_value = wait_result
+def _finished_event(finished: bool) -> threading.Event:
+    """The event a job's prefetch sets on completion, set or still pending."""
+    event = threading.Event()
+    if finished:
+        event.set()
+    return event
+
+
+def _make_ctx(found=None):
+    # No wait method on the storage manager: the handler must wait on the
+    # job's own completion event.
+    storage_manager = mock.Mock(spec=["query_prefetch_status"])
     storage_manager.query_prefetch_status.return_value = _result(found)
     ctx = mock.Mock()
     ctx.storage_manager = storage_manager
@@ -63,7 +73,7 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
         submit_time=0.0,
         sliding_windows=(-1,) * world_size,
     )
-    ctx = _make_ctx(wait_result=True, found=found)
+    ctx = _make_ctx(found=found)
     module = _make_module(ctx)
     token_hasher = TokenHasher(chunk_size=ctx.default_chunk_size)
     module._prefetch_jobs["req"] = _PrefetchJob(
@@ -72,10 +82,11 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
         request_id="req",
         requested_tokens=512,
         token_hasher=token_hasher,
+        finished=_finished_event(True),
     )
 
     assert module.wait_prefetch_status("req", timeout=1.0) == 4 * ctx.default_chunk_size
-    ctx.storage_manager.wait_prefetch_status.assert_called_once_with(handle, 1.0)
+    ctx.storage_manager.query_prefetch_status.assert_called_once_with(handle)
     ctx.event_bus.publish.assert_called_once()
     # Exactly-once: the job is removed after a non-None result.
     assert "req" not in module._prefetch_jobs
@@ -87,7 +98,7 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
 
 
 def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
-    ctx = _make_ctx(wait_result=False)
+    ctx = _make_ctx()
     module = _make_module(ctx)
     job = _PrefetchJob(
         handle=mock.sentinel.handle,
@@ -95,10 +106,13 @@ def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
         request_id="req",
         requested_tokens=0,
         token_hasher=TokenHasher(chunk_size=ctx.default_chunk_size),
+        finished=_finished_event(False),
     )
     module._prefetch_jobs["req"] = job
 
-    assert module.wait_prefetch_status("req", timeout=0.5) is None
+    start = time.monotonic()
+    assert module.wait_prefetch_status("req", timeout=0.2) is None
+    assert time.monotonic() - start >= 0.2
     ctx.storage_manager.query_prefetch_status.assert_not_called()
     # Job is kept so a later wait/query can still resolve it.
     assert module._prefetch_jobs["req"] is job

@@ -22,6 +22,7 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -463,22 +464,22 @@ class LMCacheDrivenTransferModule(
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
 
-        # Route finish_write / finish_read_prefetched through a C++ host
+        # Route finish_write / finish_read through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
         self._device_host_func_dispatcher = DeviceHostFuncDispatcher()
         self._device_host_func_dispatcher.register(
             "finish_write",
             self._finish_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "abort_write",
             self._abort_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
-            "finish_read_prefetched",
-            self._ctx.storage_manager.finish_read_prefetched,
+            "finish_read",
+            self._ctx.storage_manager.finish_read,
             payload_type=list[ObjectKey],
         )
         self._device_host_func_dispatcher.register(
@@ -525,7 +526,7 @@ class LMCacheDrivenTransferModule(
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
 
-    def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _finish_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Admit a store's reserved objects once their device copies landed.
 
         Args:
@@ -535,7 +536,7 @@ class LMCacheDrivenTransferModule(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
 
-    def _abort_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
 
         Args:
@@ -705,6 +706,7 @@ class LMCacheDrivenTransferModule(
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }
@@ -878,7 +880,11 @@ class LMCacheDrivenTransferModule(
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+                cache_context,
+                {
+                    manager.l1_manager_id: manager.get_memory_tags()
+                    for manager in self._ctx.storage_manager.l1_managers()
+                },
             )
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -1209,7 +1215,7 @@ class LMCacheDrivenTransferModule(
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
             # Captured before any copy runs, so a failed store aborts per owner.
-            l1_owners: dict[ObjectKey, int] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -1793,7 +1799,7 @@ class LMCacheDrivenTransferModule(
         key: IPCCacheServerKey,
         obj_keys: list[ObjectKey],
         block_ids: list[list[int]],
-        l1_owners: dict[ObjectKey, int],
+        l1_owners: dict[ObjectKey, L1ManagerId],
         chunk_size: int,
     ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.

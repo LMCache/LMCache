@@ -241,7 +241,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--worker-registration-grace-seconds``
      - ``3600.0``
      - Silence budget (seconds) for a worker that registered but has never
-       sent a PING (still warming up, or died before its first request).
+       sent a PING. vLLM workers ping right after they register; this covers
+       a death before that first PING and clients that start pinging later.
        Must be >= ``--worker-reap-timeout-seconds``. Generous by default so
        slow model warmup is never mistaken for a dead worker.
    * - ``--kv-load-policy``
@@ -437,6 +438,13 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
+   * - ``--p2p-load-mode``
+     - ``l1``
+     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup. ``gdr``
+       borrows it (the owner keeps its read lock) and reads it into GPU
+       memory at retrieve, without using local L1 capacity. ``gdr`` requires
+       ``--p2p-transfer-engine nixl`` and excludes ``--enable-p2p-write`` and
+       ``--grpc-server-mode sync``. See :ref:`p2p-gpu-direct-borrowing`.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than

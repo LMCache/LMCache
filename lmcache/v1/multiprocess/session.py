@@ -23,7 +23,7 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 
 if TYPE_CHECKING:
     # First Party
@@ -57,7 +57,9 @@ class Session:
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
-    _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    _prefetch_owners: dict[ObjectKey, L1ManagerId] = field(
+        default_factory=dict, repr=False
+    )
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     lookup_layout: "LayoutDescEntry | None" = None
@@ -252,7 +254,7 @@ class Session:
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
@@ -260,7 +262,7 @@ class Session:
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
 
-    def get_prefetch_owners(self) -> dict[ObjectKey, int]:
+    def get_prefetch_owners(self) -> dict[ObjectKey, L1ManagerId]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()

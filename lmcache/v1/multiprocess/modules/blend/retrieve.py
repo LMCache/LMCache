@@ -28,7 +28,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
@@ -39,6 +39,7 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
+    _VIEW_SCALAR_ITEMSIZE,
     _cb_group_rope_geometry,
     _CBRopeState,
 )
@@ -266,14 +267,16 @@ class RetrieveMixin:
                     )
                 )
                 continue
-            # uint8 K planes are rope-able only with a declared fp8 flavor;
-            # the kernel then dequant-rotates-requants, scale-free (rotation
-            # commutes with the per-tensor scale).
-            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
-                _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
-                if buf0.dtype == torch.uint8
-                else None
-            )
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
+            rope_itemsize = buf0.element_size()
+            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            if buf0.dtype == torch.uint8:
+                at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
+                if at_scalar is not None:
+                    rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                else:
+                    at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
             if at_scalar is None:
                 return None
             try:
@@ -282,7 +285,7 @@ class RetrieveMixin:
                 _fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
                     group,
                     int(buf0.shape[0]),
-                    hidden_dim,
+                    hidden_dim * buf0.element_size() // rope_itemsize,
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
@@ -314,7 +317,7 @@ class RetrieveMixin:
                     rope_head_stride=per_head,
                     key_scalar_type=at_scalar,
                     cache_scalar_type=cache_at_scalar,
-                    rope_base_offset=rot_offset * buf0.element_size(),
+                    rope_base_offset=rot_offset * rope_itemsize,
                     **spec_common,
                 )
             )
@@ -553,7 +556,7 @@ class RetrieveMixin:
         all_obj_keys: list[ObjectKey],
         n_read: int,
         stream: Any,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> int:
         """Release the sparse-prefetch read locks of the scattered matches.
 
@@ -575,11 +578,9 @@ class RetrieveMixin:
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                submit_callback_to_stream(
-                    stream, "finish_read_prefetched", release_keys
-                )
+                submit_callback_to_stream(stream, "finish_read", release_keys)
             else:
-                groups: dict[int, list[ObjectKey]] = {}
+                groups: dict[L1ManagerId, list[ObjectKey]] = {}
                 for key in release_keys:
                     groups.setdefault(l1_owners[key], []).append(key)
                 submit_callback_to_stream(

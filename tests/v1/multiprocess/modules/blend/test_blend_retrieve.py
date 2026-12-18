@@ -220,6 +220,35 @@ def test_native_plan_specs_stamped_and_cached():
     assert keepalive2[0][0, :4].tolist() == [44, 45, 46, 47]
 
 
+def test_plan_spec_rotates_a_packed_record_through_its_bf16_view(monkeypatch):
+    """``fp8_ds_mla``: the latent rotates in bf16 units and scatters in bytes;
+    the index row is only copied."""
+    # Third Party
+    import torch
+
+    eng, gpu_context, rope_state, _ = _build_plan_engine_and_context(head_size=64)
+    buffers = [torch.zeros(1, 2, 4, w, dtype=torch.uint8) for w in (656, 132)]
+    gpu_context.get_temp_kernel_group_buffer.side_effect = lambda s, g: buffers[g]
+    rope_state.group_rot = [(264, 64, 15)]
+    rope_state.group_head_size = [656]
+    monkeypatch.setattr(
+        retrieve_mod,
+        "device_ops",
+        SimpleNamespace(CBGroupSpec=lambda **kw: SimpleNamespace(**kw)),
+    )
+
+    resolved = eng._resolve_cb_plan_invariants(gpu_context, rope_state, 2)
+
+    assert resolved is not None
+    latent, index = resolved[0]
+    assert (latent.hidden_elems, latent.element_size) == (656, 1)
+    assert latent.key_scalar_type == 15
+    assert (latent.rope_num_kv_heads, latent.rope_head_stride) == (1, 328)
+    assert (latent.rope_base_offset, latent.rot_dim) == (528, 64)
+    assert latent.cos_sin_cache != 0
+    assert index.cos_sin_cache == 0
+
+
 @native_retrieve_plan_required
 def test_flat_plan_tables_encode_every_work_item():
     """The flat tables encode one staging row per chunk (dest = its wave
@@ -585,7 +614,7 @@ def _release_applied(matches, applied, n_read, stream):
 
 def test_release_applied_read_locks_all_keys_on_retrieve_stream():
     """Every applied match releases its n_read keys, chunk-major, via a
-    ``finish_read_prefetched`` callback ordered on the retrieve stream."""
+    ``finish_read`` callback ordered on the retrieve stream."""
     stream = MagicMock(name="retrieve_cupy_stream")
     matches = [_release_match(i) for i in range(3)]
     n, keys, cb = _release_applied(matches, matches, 2, stream)
@@ -594,7 +623,7 @@ def test_release_applied_read_locks_all_keys_on_retrieve_stream():
     cb.assert_called_once()
     got_stream, kind, payload = cb.call_args.args
     assert got_stream is stream
-    assert kind == "finish_read_prefetched"
+    assert kind == "finish_read"
     assert payload == keys
 
 
@@ -710,7 +739,7 @@ _UNRETRIEVED_TTL_NEVER = 3600.0
 
 class _LockCountingStorageManager:
     """Counts read locks per key: the sparse prefetch locks every submitted
-    key; ``finish_read_prefetched`` is the only release. Over-release raises.
+    key; ``finish_read`` is the only release. Over-release raises.
     """
 
     def __init__(self) -> None:
@@ -742,7 +771,7 @@ class _LockCountingStorageManager:
             l2_hit_cells=rows(),
         )
 
-    def finish_read_prefetched(self, keys, read_locks: int = 1, l1_owners=None) -> None:
+    def finish_read(self, keys, read_locks: int = 1, l1_owners=None) -> None:
         for key in keys:
             held = self.locks.get(key, 0)
             if held < read_locks:
@@ -909,7 +938,7 @@ def test_retrieve_take_prevents_double_release_at_session_end():
     assert session is not None
     stash = session.extras.pop(BlendModule.UNRETRIEVED_KEYS_EXTRA, None)
     assert stash is not None and len(stash["per_hash"]) == _UNRETRIEVED_N_CHUNKS
-    storage.finish_read_prefetched(
+    storage.finish_read(
         [key for keys in stash["per_hash"].values() for key in keys], read_locks=1
     )
     assert storage.outstanding() == 0
@@ -1054,7 +1083,7 @@ def test_sparse_classify_partial_column_releases_and_takes_no_strike(l1_owners):
 
     assert [r.hash for r in found] == [b"whole"]
     # The partial chunk's landed key released the whole reservation, now.
-    eng._ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    eng._ctx.storage_manager.finish_read.assert_called_once_with(
         ["k-partial-r0"], read_locks=8, l1_owners=l1_owners
     )
     # No strike and no matcher eviction for the partial chunk.
@@ -1081,7 +1110,7 @@ def test_sparse_classify_fully_missing_chunk_still_strikes():
     )
     assert eng._stale_strike == {b"gone": 1}
     eng._token_range_matcher.remove_chunks.assert_not_called()
-    eng._ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    eng._ctx.storage_manager.finish_read.assert_not_called()
 
     assert (
         eng._sparse_classify(key, matches, empty_rows, per_hash_obj_keys, hash_to_col)
@@ -1119,7 +1148,7 @@ def test_sparse_classify_unstaged_but_found_chunk_takes_no_strike():
 
     assert found == []
     # "unstaged" exists -> skipped without a strike or a release.
-    eng._ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    eng._ctx.storage_manager.finish_read.assert_not_called()
     # "gone" is absent from every tier -> the stale path, unchanged.
     assert eng._stale_strike == {b"gone": 1}
 

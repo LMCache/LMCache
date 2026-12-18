@@ -133,7 +133,7 @@ StorageManager Real-Reuse Metrics
 
 Workload-level reuse histograms emitted by ``SMLifecycleSubscriber``,
 driven by caller-facing StorageManager events
-(``SM_READ_PREFETCHED_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
+(``SM_READ_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
 read-lock releases by the store/prefetch controllers are excluded so
 the signal reflects user-driven access only.
 

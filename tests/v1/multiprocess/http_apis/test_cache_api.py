@@ -23,6 +23,9 @@ from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDe
 from lmcache.v1.distributed.api import (
     KeyEntry,
     KeyListPage,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
     ObjectKey,
     PrefetchResult,
     ShardReplicationDesc,
@@ -50,21 +53,31 @@ class _FakeDescriptor:
     config: _FakeConfig = field(default_factory=_FakeConfig)
 
 
+L1_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+LOCAL_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
+REMOTE_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+
+
+@dataclass
+class _FakeL1Manager:
+    """Only its memory tags are read (delete)."""
+
+    def get_memory_tags(self) -> MemoryTags:
+        return L1_TAGS
+
+
 @dataclass
 class _FakeAdapter:
-    """Records calls and serves canned responses for adapter methods."""
+    """Reports its memory tags and serves canned listing responses."""
 
-    delete_calls: list[list[ObjectKey]] = field(default_factory=list)
-    delete_raises: Optional[BaseException] = None
+    memory_tags: MemoryTags = REMOTE_STORAGE
 
     list_page: Optional[KeyListPage] = None
     list_raises: Optional[BaseException] = None
     last_list_kwargs: dict[str, object] = field(default_factory=dict)
 
-    def delete(self, keys: list[ObjectKey]) -> None:
-        self.delete_calls.append(list(keys))
-        if self.delete_raises is not None:
-            raise self.delete_raises
+    def get_memory_tags(self) -> MemoryTags:
+        return self.memory_tags
 
     def list_l2_keys(
         self,
@@ -84,22 +97,31 @@ class _FakeAdapter:
 
 @dataclass
 class _FakeStorageManager:
-    """Implements ``l2_adapters()`` and ``delete_l1_keys()``. An empty adapter
-    list reproduces the "no L2 adapters configured" condition."""
+    """Implements ``l1_managers()``, ``l2_adapters()`` and ``delete_keys()``.
+    An empty adapter list reproduces the "no L2 adapters configured" condition."""
 
     adapters: list[tuple[str, _FakeAdapter]] = field(default_factory=list)
-    # Number of L1 keys the next delete_l1_keys call reports as locked/skipped.
-    l1_skip: int = 0
-    # Records (keys, force) for each delete_l1_keys call.
-    l1_delete_calls: list[tuple[list, bool]] = field(default_factory=list)
+    # Records (keys, l1_memory_tags, l2_memory_tags, force) per delete_keys call.
+    delete_calls: list[tuple[list, object, object, bool]] = field(default_factory=list)
+    delete_raises: Optional[BaseException] = None
+
+    def l1_managers(self) -> list[_FakeL1Manager]:
+        return [_FakeL1Manager()]
 
     def l2_adapters(self) -> list[tuple[_FakeDescriptor, _FakeAdapter]]:
         return [(_FakeDescriptor(type_name=n), a) for n, a in self.adapters]
 
-    def delete_l1_keys(self, keys: list, force: bool = False) -> tuple[int, int]:
-        self.l1_delete_calls.append((list(keys), force))
-        deleted = max(0, len(keys) - self.l1_skip)
-        return deleted, min(self.l1_skip, len(keys))
+    def delete_keys(
+        self,
+        keys: list,
+        *,
+        l1_memory_tags: frozenset[MemoryTags] | None,
+        l2_memory_tags: frozenset[MemoryTags] | None,
+        force: bool = False,
+    ) -> None:
+        self.delete_calls.append((list(keys), l1_memory_tags, l2_memory_tags, force))
+        if self.delete_raises is not None:
+            raise self.delete_raises
 
 
 class _FakeEngine:
@@ -134,7 +156,7 @@ def _sm_with(*entries: tuple[str, _FakeAdapter]) -> _FakeStorageManager:
 class TestDeleteObjectsEndpoint:
     def test_happy_path_defaults_to_primary(self):
         primary = _FakeAdapter()
-        secondary = _FakeAdapter()
+        secondary = _FakeAdapter(memory_tags=LOCAL_STORAGE)
         sm = _sm_with(("s3", primary), ("fs", secondary))
         client = TestClient(_make_app(sm))
 
@@ -154,12 +176,12 @@ class TestDeleteObjectsEndpoint:
             },
         )
         assert resp.status_code == 200, resp.text
-        # Default tier is l2: 2 keys deleted from the primary adapter, no L1.
-        assert resp.json() == {"deleted": 2, "skipped": 0, "ok": True}
-        assert sm.l1_delete_calls == []
-        assert len(primary.delete_calls) == 1
-        assert secondary.delete_calls == []
-        forwarded = primary.delete_calls[0]
+        # Default tier is l2: 2 keys accepted for the primary adapter's
+        # medium, no L1. The reply carries no deleted/skipped counts.
+        assert resp.json() == {"accepted": 2, "ok": True}
+        assert len(sm.delete_calls) == 1
+        forwarded, l1_tags, l2_tags, force = sm.delete_calls[0]
+        assert (l1_tags, l2_tags, force) == (None, frozenset({REMOTE_STORAGE}), False)
         assert forwarded[0] == ObjectKey(
             chunk_hash=b"\x00\x00\x00\x01",
             model_name="llama",
@@ -170,7 +192,7 @@ class TestDeleteObjectsEndpoint:
 
     def test_adapter_in_body_selects_non_primary(self):
         primary = _FakeAdapter()
-        secondary = _FakeAdapter()
+        secondary = _FakeAdapter(memory_tags=LOCAL_STORAGE)
         sm = _sm_with(("s3", primary), ("fs", secondary))
         client = TestClient(_make_app(sm))
 
@@ -183,9 +205,8 @@ class TestDeleteObjectsEndpoint:
             },
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["deleted"] == 1
-        assert primary.delete_calls == []
-        assert len(secondary.delete_calls) == 1
+        assert resp.json()["accepted"] == 1
+        assert sm.delete_calls[0][1:3] == (None, frozenset({LOCAL_STORAGE}))
 
     def test_404_when_adapter_no_match(self):
         client = TestClient(_make_app(_sm_with(("s3", _FakeAdapter()))))
@@ -195,13 +216,15 @@ class TestDeleteObjectsEndpoint:
         assert resp.status_code == 404
         assert "nope" in resp.json()["detail"]
 
-    def test_propagates_adapter_failure_in_body(self):
-        adapter = _FakeAdapter(delete_raises=RuntimeError("s3 down"))
-        client = TestClient(_make_app(_sm_with(("s3", adapter))))
+    def test_propagates_delete_failure_in_body(self):
+        sm = _sm_with(("s3", _FakeAdapter()))
+        sm.delete_raises = RuntimeError("s3 down")
+        client = TestClient(_make_app(sm))
         resp = client.request("DELETE", "/cache/objects", json={"keys": []})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["ok"] is False
+        assert body["accepted"] == 0
         assert "s3 down" in body["error"]
 
     def test_tier_l1_deletes_l1_only(self):
@@ -218,9 +241,9 @@ class TestDeleteObjectsEndpoint:
             },
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json() == {"deleted": 1, "skipped": 0, "ok": True}
-        assert len(sm.l1_delete_calls) == 1
-        assert adapter.delete_calls == []  # L2 untouched
+        assert resp.json() == {"accepted": 1, "ok": True}
+        # Every L1 is named; L2 is untouched.
+        assert sm.delete_calls[0][1:] == (frozenset({L1_TAGS}), None, False)
 
     def test_tier_all_deletes_both_and_force_plumbs(self):
         """tier=all deletes L1 + L2 and forwards ``force`` to the L1 delete."""
@@ -237,10 +260,13 @@ class TestDeleteObjectsEndpoint:
             },
         )
         assert resp.status_code == 200, resp.text
-        # 1 L1 key + 1 L2 key removed.
-        assert resp.json() == {"deleted": 2, "skipped": 0, "ok": True}
-        assert sm.l1_delete_calls[0][1] is True  # force forwarded
-        assert len(adapter.delete_calls) == 1
+        # One key accepted, whatever the number of tiers; force forwarded.
+        assert resp.json() == {"accepted": 1, "ok": True}
+        assert sm.delete_calls[0][1:] == (
+            frozenset({L1_TAGS}),
+            frozenset({REMOTE_STORAGE}),
+            True,
+        )
 
     def test_tier_l1_needs_no_l2_adapter(self):
         """A pure L1 delete works on a server with no L2 adapters."""
@@ -255,7 +281,7 @@ class TestDeleteObjectsEndpoint:
             },
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["deleted"] == 1
+        assert resp.json()["accepted"] == 1
 
     def test_503_when_no_adapters_configured(self):
         """A delete that touches L2 needs an adapter (default tier is l2)."""
@@ -282,8 +308,8 @@ class TestDeleteObjectsEndpoint:
         ],
     )
     def test_422_on_validation_failure(self, body):
-        adapter = _FakeAdapter()
-        client = TestClient(_make_app(_sm_with(("s3", adapter))))
+        sm = _sm_with(("s3", _FakeAdapter()))
+        client = TestClient(_make_app(sm))
         if isinstance(body, str):
             resp = client.request(
                 "DELETE",
@@ -294,7 +320,7 @@ class TestDeleteObjectsEndpoint:
         else:
             resp = client.request("DELETE", "/cache/objects", json=body)
         assert resp.status_code == 422, resp.text
-        assert adapter.delete_calls == []
+        assert sm.delete_calls == []
 
     @pytest.mark.parametrize(
         "body",
@@ -308,15 +334,15 @@ class TestDeleteObjectsEndpoint:
         ],
     )
     def test_400_on_object_key_invariant_violation(self, body):
-        adapter = _FakeAdapter()
-        client = TestClient(_make_app(_sm_with(("s3", adapter))))
+        sm = _sm_with(("s3", _FakeAdapter()))
+        client = TestClient(_make_app(sm))
         resp = client.request("DELETE", "/cache/objects", json=body)
         assert resp.status_code == 400, resp.text
-        assert adapter.delete_calls == []
+        assert sm.delete_calls == []
 
     def test_400_when_batch_exceeds_cap(self):
-        adapter = _FakeAdapter()
-        client = TestClient(_make_app(_sm_with(("s3", adapter))))
+        sm = _sm_with(("s3", _FakeAdapter()))
+        client = TestClient(_make_app(sm))
         oversized = [
             {"chunk_hash_hex": _hex(i), "model_name": "m", "kv_rank": 0}
             for i in range(MAX_DELETE_BATCH + 1)
@@ -324,7 +350,7 @@ class TestDeleteObjectsEndpoint:
         resp = client.request("DELETE", "/cache/objects", json={"keys": oversized})
         assert resp.status_code == 400, resp.text
         assert "too many keys" in resp.json()["detail"]
-        assert adapter.delete_calls == []
+        assert sm.delete_calls == []
 
 
 # =============================================================================

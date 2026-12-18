@@ -447,7 +447,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
         call(cache_context.cupy_stream, "release_imported_event", (1, 7)),
         call(cache_context.cupy_stream, "finish_read_by_owner", completion),
     ]
-    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+    module.context.storage_manager.finish_read.assert_not_called()
 
 
 def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):

@@ -35,6 +35,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventRecord,
+    PrefetchStatus,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -157,6 +158,15 @@ def grpc_client(
             self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
         ) -> None:
             calls.lookup = (key, tp_size, engine_id)
+
+        @request_handler(HandlerType.BLOCKING)
+        def query_prefetch_status(self, request_id: str) -> PrefetchStatus:
+            return {
+                "pending": PrefetchStatus(),
+                "full-only": PrefetchStatus(0, 1024),
+                "joint": PrefetchStatus(512, 1024),
+                "legacy": PrefetchStatus(512),
+            }[request_id]
 
         @request_handler(
             HandlerType.BLOCKING,
@@ -297,6 +307,17 @@ def grpc_client(
         server.close()
 
 
+def test_query_prefetch_status_returns_restorable_and_full_coverage(
+    grpc_client: tuple[RequestClient, _Calls],
+) -> None:
+    client, _ = grpc_client
+    query = client.query_prefetch_status
+    assert query("pending").result(5) == PrefetchStatus()
+    assert query("full-only").result(5) == PrefetchStatus(0, 1024)
+    assert query("joint").result(5) == PrefetchStatus(512, 1024)
+    assert query("legacy").result(5) == PrefetchStatus(512)
+
+
 def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
     """Every generated RPC has one codec derived from its gRPC service."""
     bindings = get_service_bindings()
@@ -321,6 +342,15 @@ def test_rpc_surface_is_derived_from_split_service_descriptors() -> None:
         bytes,
     )
     assert store_codec.response_type == tuple[bytes, bool]
+
+    ring = registry.by_full_name["lmcache.mp.QStoreService.GetQRing"]
+    legacy = ("model##query", 1)
+    assert ring.request_decoder(ring.request_encoder(legacy, {})) == (
+        *legacy,
+        None,
+    )
+    scoped = (*legacy, "replica")
+    assert ring.request_decoder(ring.request_encoder(scoped, {})) == scoped
 
     clear_codec = registry.by_full_name["lmcache.mp.ManagementService.Clear"]
     assert clear_codec.operation == "clear"
