@@ -30,7 +30,12 @@ from lmcache.v1.common.periodic_thread import (
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext, ShmPoolInfo
 from lmcache.v1.multiprocess.engine_module import (
@@ -127,7 +132,7 @@ class EngineDrivenTransferModule(
         # with _pending_shm_lock.
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
-        self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
+        self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]] = {}
         self._pending_shm_reads: dict[TransferKey, list[ObjectKey]] = {}
         self._pending_shm_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
@@ -333,7 +338,7 @@ class EngineDrivenTransferModule(
                 )
         for obj_keys in read_obj_keys:
             if obj_keys:
-                self._ctx.storage_manager.finish_read_prefetched(obj_keys)
+                self._ctx.storage_manager.finish_read(obj_keys)
 
         self._ctx.layout_desc_registry.unregister(
             entry.model_name, entry.world_size, entry.engine_id
@@ -983,7 +988,7 @@ class EngineDrivenTransferModule(
                 for obj_key in g_keys[max(end, first) - first :]
             ]
         if remaining:
-            self._ctx.storage_manager.finish_read_prefetched(
+            self._ctx.storage_manager.finish_read(
                 remaining, l1_owners=self._ctx.get_read_owners(key.request_id)
             )
 

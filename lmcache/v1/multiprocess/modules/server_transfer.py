@@ -23,7 +23,7 @@ from lmcache.v1.common.transfer_context import (
     EngineDrivenContextMetadata,
     ShmSlotDescriptor,
 )
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
@@ -49,10 +49,11 @@ def _dtype_to_name(dtype: torch.dtype) -> str:
 def create_transfer_strategy(
     storage_manager: "StorageManager",
     *,
-    read_owner_resolver: Callable[[str], dict[ObjectKey, int] | None] | None = None,
+    read_owner_resolver: Callable[[str], dict[ObjectKey, L1ManagerId] | None]
+    | None = None,
     shm_name: str,
     pool_size: int,
-    pending_writes: dict[TransferKey, dict[ObjectKey, int]],
+    pending_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]],
     pending_reads: dict[TransferKey, list[ObjectKey]],
     pending_lock: LockType,
     transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
@@ -216,7 +217,8 @@ class InlineTransferStrategy(TransferStrategy):
     def __init__(
         self,
         storage_manager: "StorageManager",
-        read_owner_resolver: Callable[[str], dict[ObjectKey, int] | None] | None = None,
+        read_owner_resolver: Callable[[str], dict[ObjectKey, L1ManagerId] | None]
+        | None = None,
     ) -> None:
         """Initialize the safe inline transfer strategy.
 
@@ -304,17 +306,16 @@ class InlineTransferStrategy(TransferStrategy):
                     written_keys,
                     l1_owners=l1_owners_of({k: reserved_dict[k] for k in written_keys}),
                 )
-            # Release reservations that were never written so their write
-            # locks don't wedge later operations on the same keys, then drop
-            # the unwritten objects so they can never surface as cache hits.
+            # Abort reservations that were never written so their write
+            # locks don't wedge later operations on the same keys and the
+            # unwritten objects can never surface as cache hits.
             written = set(written_keys)
             leftover = [k for k in reserved_dict if k not in written]
             if leftover:
-                self._storage_manager.finish_write(
+                self._storage_manager.abort_write(
                     leftover,
-                    l1_owners=l1_owners_of({k: reserved_dict[k] for k in leftover}),
+                    l1_owners_of({k: reserved_dict[k] for k in leftover}),
                 )
-                self._storage_manager.delete_l1_keys(leftover)
 
         success = len(written_keys) == len(reserved_dict)
         if not success:
@@ -450,7 +451,7 @@ class InlineTransferStrategy(TransferStrategy):
     def _read_groups(
         self,
         group_keys: list[list[ObjectKey]],
-        owners: "dict[ObjectKey, int] | None",
+        owners: "dict[ObjectKey, L1ManagerId] | None",
     ) -> Iterator[list[list[torch.Tensor]] | None]:
         """Yield every group's prefetched chunks, or None if any is missing.
 
@@ -479,9 +480,7 @@ class InlineTransferStrategy(TransferStrategy):
         finally:
             release_keys += [k for g_keys in group_keys[gid + 1 :] for k in g_keys]
             if release_keys:
-                self._storage_manager.finish_read_prefetched(
-                    release_keys, l1_owners=owners
-                )
+                self._storage_manager.finish_read(release_keys, l1_owners=owners)
 
     def commit_retrieve(
         self,
@@ -504,7 +503,7 @@ class ShmTransferStrategy(TransferStrategy):
     def __init__(
         self,
         storage_manager: "StorageManager",
-        pending_writes: dict[TransferKey, dict[ObjectKey, int]],
+        pending_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]],
         pending_reads: dict[TransferKey, list[ObjectKey]],
         pending_lock: LockType,
         transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
@@ -563,7 +562,7 @@ class ShmTransferStrategy(TransferStrategy):
         chunk_indices: list[int] = []
         group_ids: list[int] = []
         reserved_keys: list[ObjectKey] = []
-        owners: dict[ObjectKey, int] = {}
+        owners: dict[ObjectKey, L1ManagerId] = {}
         for gid, (g_keys, g_layout) in enumerate(
             zip(group_keys, group_layouts, strict=True)
         ):
@@ -687,7 +686,7 @@ class ShmTransferStrategy(TransferStrategy):
 
         def _miss() -> PrepareRetrieveResponse:
             if all_prefetched:
-                self._storage_manager.finish_read_prefetched(all_prefetched)
+                self._storage_manager.finish_read(all_prefetched)
             return PrepareRetrieveResponse(success=False, data=b"", context={})
 
         for gid, g_keys in enumerate(group_keys):
@@ -732,5 +731,5 @@ class ShmTransferStrategy(TransferStrategy):
         with self._pending_lock:
             prefetched_keys = self._pending_reads.pop(transfer_key, [])
         if prefetched_keys:
-            self._storage_manager.finish_read_prefetched(prefetched_keys)
+            self._storage_manager.finish_read(prefetched_keys)
         return True
