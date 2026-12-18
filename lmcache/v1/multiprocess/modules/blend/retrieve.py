@@ -578,14 +578,13 @@ class RetrieveMixin:
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                submit_callback_to_stream(stream, "finish_read", release_keys)
+                # A single L1 holds every read lock.
+                storage_manager = self._ctx.storage_manager
+                only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+                release_owners = dict.fromkeys(release_keys, only_l1)
             else:
-                groups: dict[L1ManagerId, list[ObjectKey]] = {}
-                for key in release_keys:
-                    groups.setdefault(l1_owners[key], []).append(key)
-                submit_callback_to_stream(
-                    stream, "finish_read_by_owner", list(groups.items())
-                )
+                release_owners = {k: l1_owners[k] for k in release_keys}
+            submit_callback_to_stream(stream, "finish_read", release_owners)
         return len(release_keys)
 
     @request_handler(

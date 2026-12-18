@@ -516,12 +516,10 @@ def test_overlapping_reads_preserve_each_selected_owner(
     assert first is not None and second is not None
     assert first.l1_owners == {key(1): fallback.l1_manager_id}
     assert second.l1_owners == {key(1): primary.l1_manager_id}
-    store.finish_read_by_owner(
-        store.prepare_read_completion([key(1)], second.l1_owners)
-    )
+    store.finish_read([key(1)], l1_owners=second.l1_owners)
     assert primary.report_status()["read_locked_count"] == 0
     assert fallback.report_status()["read_locked_count"] == 1
-    store.finish_read_by_owner(store.prepare_read_completion([key(1)], first.l1_owners))
+    store.finish_read([key(1)], l1_owners=first.l1_owners)
     assert fallback.report_status()["read_locked_count"] == 0
 
 
@@ -541,20 +539,30 @@ def test_failed_peer_lookup_releases_earlier_locks(
     assert store.memcheck()
 
 
-def test_combined_read_completion_keeps_duplicate_key_owners(
+def test_finish_read_with_prefetch_owners_releases_every_l1(
     storage_factory: StorageFactory,
 ) -> None:
-    store, managers = storage_factory((4096, 4096))
-    completion = []
-    for manager in managers:
-        manager.reserve_write([key(1)], [False], LAYOUT)
-        manager.finish_write([key(1)])
-        manager.reserve_read([key(1)])
-        completion.append((manager.l1_manager_id, [key(1)]))
-    store.finish_read_by_owner(completion)
-    assert all(
-        manager.report_status()["read_locked_count"] == 0 for manager in managers
+    """One finish_read with the prefetch owners releases keys split across L1s."""
+    store, (primary, fallback) = storage_factory((8192, 8192), ROUND_ROBIN_WRITE_POLICY)
+    keys = [key(1), key(2), key(3), key(4)]
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    store.finish_write(list(objects), owners)
+    result = store.query_prefetch_status(
+        store.submit_prefetch_task(
+            single_row_spec(keys, LAYOUT, allowed_l2_memory_tags=frozenset())
+        )
     )
+    assert result is not None and result.hit_cells[0].popcount() == len(keys)
+    assert set(result.l1_owners.values()) == {
+        primary.l1_manager_id,
+        fallback.l1_manager_id,
+    }
+    assert primary.report_status()["read_locked_count"] == 2
+    assert fallback.report_status()["read_locked_count"] == 2
+    store.finish_read(keys, l1_owners=result.l1_owners)
+    assert primary.report_status()["read_locked_count"] == 0
+    assert fallback.report_status()["read_locked_count"] == 0
+    assert store.memcheck()
 
 
 @pytest.mark.parametrize("locked_index", [0, 1])

@@ -201,10 +201,27 @@ copy, inside its failure boundary. A copy failure skips admission and reports
 `MP_STORE_END` with zero stored objects. The stream queues `abort_write` for
 the reservations, releasing them only after queued GPU writes drain.
 
-`prepare_read_completion` and `finish_read_by_owner` (typed with
-`L1WriteCompletion`) are the read-side pair from before this design. They
-still work but are deprecated (`@deprecated_interface`, one warning per process):
-new callers pass `l1_owners` to `finish_read` themselves.
+Reads are released with `finish_read(keys, l1_owners=...)`, where
+`l1_owners` is the prefetch result's owner map (None when a single L1 serves
+every key). The retrieve paths in `lmcache_driven_transfer`, `qstore` and the
+blend retrieve take, when the retrieve starts, the owner of each key it will
+release and queue kind `"finish_read"` with that `{key: l1_manager_id}` map
+behind the device copies. On a single L1 every key maps to that L1. The
+callback then releases each key in the L1 where the prefetch locked it, even if
+another L1 has gained a copy of the same key in the meantime:
+
+```python
+retained = [...]                                   # keys the prefetch read-locked
+owners = ctx.get_read_owners(request_id)           # None on a single L1
+if owners is None:
+    only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+    release = dict.fromkeys(retained, only_l1)
+else:
+    release = {k: owners[k] for k in retained}
+submit_callback_to_stream(stream, "finish_read", release)
+# later, on the dispatcher thread:
+storage_manager.finish_read(list(release), l1_owners=release)
+```
 
 When tracing is enabled, `finish_write` and `finish_read` redact
 `l1_owners` and record key-only calls, so process-local owner ids never reach
