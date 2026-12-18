@@ -386,6 +386,52 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     assert harness.order.count("finish_read") == 1
 
 
+def test_a_store_whose_entry_closed_before_its_device_work_is_refused(
+    harness,
+) -> None:
+    """Unregistered while store still resolves its keys: it neither enters
+    the closed cache context's stream nor touches DMA/IPC handles."""
+    harness.state.resolving = harness.entry.close
+    result = harness.module.store_with_chunk_mask(harness.key, 1, [[0, 1]], b"producer")
+    assert result == (b"", False, [])
+    assert harness.order == ["close_dma", "close"]
+
+
+def test_closing_an_entry_waits_for_a_running_store(harness) -> None:
+    """Unregistered while store transfers: close blocks until store finishes
+    device work, callbacks, and event export before tearing down the context."""
+    transferring, proceed = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        transferring.set()
+        assert proceed.wait(5)
+
+    harness.state.in_transfer = hold
+    replies: list[Any] = []
+    handler = threading.Thread(
+        target=lambda: replies.append(
+            harness.module.store_with_chunk_mask(harness.key, 1, [[0, 1]], b"producer")
+        )
+    )
+    handler.start()
+    assert transferring.wait(5)
+    closer = threading.Thread(target=harness.entry.close)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive()
+    proceed.set()
+    handler.join(5)
+    closer.join(5)
+    assert replies == [(b"completion-handle", True, [True, True])]
+    assert harness.order[-5:] == [
+        "record",
+        "finish_write",
+        EventType.MP_STORE_END,
+        "close_dma",
+        "close",
+    ]
+
+
 def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> None:
     """A context reports late and its completion is still queuing work when
     the entry closes: the cache context closes only after that work."""

@@ -1151,3 +1151,69 @@ def test_l1_eviction_event_removes_the_fingerprint(
     matched = module._token_range_matcher.match_sub_sequence(tokens)
     assert bool(matched) is still_matched
     assert evicted_counts == ([] if still_matched else [1])
+
+
+def test_blend_store_guards_fingerprint_enqueue_against_closing_entry(
+    monkeypatch,
+) -> None:
+    """BlendModule.store guards stream callback submission with running_transfer:
+    a closed entry falls back to the plain queue, and an in-flight submission
+    blocks ContextEntry.close until it returns."""
+    from lmcache.v1.common.token_hasher import TokenHasher
+    from lmcache.v1.multiprocess.modules.blend import store as blend_store_mod
+    from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
+
+    # Case 1: closed entry falls back to _fingerprint_queue without stream submit.
+    eng = _store_hook_engine([True])
+    cache_ctx = MagicMock()
+    cache_ctx.cupy_stream = object()
+    entry = ContextEntry(cache_ctx, "m", 1, TokenHasher(256))
+    entry.close()
+    eng._transfer_module.get_and_touch_context_entry.return_value = entry
+    submitted: list[object] = []
+    monkeypatch.setattr(
+        blend_store_mod,
+        "submit_callback_to_stream",
+        lambda s, kind, job: submitted.append((s, kind, job)),
+    )
+    eng.store(
+        _store_hook_key(1), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
+    )
+    assert submitted == []
+    assert not eng._fingerprint_queue.empty()
+
+    # Case 2: active stream submit blocks concurrent entry.close().
+    eng2 = _store_hook_engine([True])
+    cache_ctx2 = MagicMock()
+    cache_ctx2.cupy_stream = object()
+    entry2 = ContextEntry(cache_ctx2, "m", 1, TokenHasher(256))
+    eng2._transfer_module.get_and_touch_context_entry.return_value = entry2
+    entered, proceed = threading.Event(), threading.Event()
+    events: list[str] = []
+    cache_ctx2.close.side_effect = lambda: events.append("close")
+
+    def slow_submit(s, kind, job):
+        events.append("submit_start")
+        entered.set()
+        assert proceed.wait(5)
+        events.append("submit_end")
+
+    monkeypatch.setattr(blend_store_mod, "submit_callback_to_stream", slow_submit)
+    worker = threading.Thread(
+        target=lambda: eng2.store(
+            _store_hook_key(1),
+            instance_id=1,
+            gpu_block_ids=[[0]],
+            event_ipc_handle=b"",
+        )
+    )
+    worker.start()
+    assert entered.wait(5)
+    closer = threading.Thread(target=entry2.close)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive()
+    proceed.set()
+    worker.join(5)
+    closer.join(5)
+    assert events == ["submit_start", "submit_end", "close"]

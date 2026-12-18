@@ -187,13 +187,18 @@ class StoreMixin:
                 for _, hashes, _, _ in jobs:
                     self._pending_fp_hashes.update(hashes)
             entry = self._transfer_module.get_and_touch_context_entry(instance_id)
-            gpu_ctx = entry.cache_context if entry is not None else None
-            for job in jobs:
-                if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
-                    submit_callback_to_stream(
-                        gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
-                    )
-                else:
+            if entry is not None:
+                with entry.running_transfer() as admitted:
+                    gpu_ctx = entry.cache_context if admitted else None
+                    for job in jobs:
+                        if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
+                            submit_callback_to_stream(
+                                gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
+                            )
+                        else:
+                            self._fingerprint_queue.put_nowait(job)
+            else:
+                for job in jobs:
                     self._fingerprint_queue.put_nowait(job)
         except Exception:
             logger.exception(
