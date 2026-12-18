@@ -114,6 +114,10 @@ These are judgment calls and should be reported, not auto-fixed:
 27. **Middle-layer backend coupling** (Section 4.6): Orchestration code branches on concrete accelerator, storage-backend, or transport names instead of using the corresponding platform, storage, or transfer contract.
 28. **Closed extension points** (Section 4.6): Independently maintained implementations require edits to a central vendor list when a bounded registry, entry point, plugin, or subclass discovery boundary is appropriate.
 29. **Unnecessary indirection** (Section 4.6): Opaque data structures, reflection, metaprogramming, or inheritance on a non-critical path without a demonstrated extension or performance requirement.
+30. **Unapproved public interface change** (Section 4.7): The diff adds a public function to a public class, adds a public class, or changes the arguments of an existing public function, and no issue or design doc approved by a CODEOWNER of that path covers it. Error. List each changed signature and ask the developer for the approval link, or for a way to do the task inside the existing interface.
+31. **Interface shaped by another module** (Section 4.7): A parameter, flag, field, or return value that exists only for one caller's special case or to work around a bug in another module; a docstring that cannot be understood without naming another module. Error.
+32. **Type branch in a general workflow** (Section 4.7): A new `isinstance` against a concrete L1 manager, L2 adapter, module, or config subclass, a type-name comparison, or `getattr` probing in the storage manager, a controller, or the server request path. Error. The specialized logic belongs in a policy class. Selection at the registration or config-parsing boundary and dispatch over the workflow's own command types are fine.
+33. **Catch-all data class** (Section 4.7): A new or widened class that carries fields for several unrelated modules, or a field added to a shared data class for a single consumer. Warning.
 
 ### Step 4 -- Apply fixes
 

@@ -378,6 +378,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass
@@ -553,3 +554,12 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+@dataclass(frozen=True)
+class PrefetchStatus:
+    """Restorable and advisory FULL coverage in tokens for a prefetch job."""
+
+    # None while prefetch is pending.
+    restorable_hit_tokens: int | None = None
+    full_hit_tokens: int | None = None
