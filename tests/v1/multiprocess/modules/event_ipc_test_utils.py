@@ -76,7 +76,7 @@ class FakeStorageManager:
     def finish_read(self, keys: list[object]) -> None:
         return None
 
-    def reserve_write(
+    def reserve_write_with_status(
         self,
         keys: list[object],
         layout: object,
