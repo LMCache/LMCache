@@ -16,6 +16,7 @@ type Rows = PyResult<Py<PyDict>>;
 struct Index {
     entries: HashMap<ObjectKeyIdentity, Entry>,
     closed: bool,
+    close_result: Option<PyResult<()>>,
 }
 
 struct Entry {
@@ -102,6 +103,7 @@ pub(super) struct RustDramL1Manager {
     index: Mutex<Index>,
     pending_frees: Mutex<usize>,
     frees_finished: Condvar,
+    close_finished: Condvar,
 }
 
 fn count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -287,6 +289,7 @@ impl RustDramL1Manager {
             index: Mutex::default(),
             pending_frees: Mutex::default(),
             frees_finished: Condvar::new(),
+            close_finished: Condvar::new(),
         })
     }
 
@@ -525,7 +528,16 @@ impl RustDramL1Manager {
         let entries = {
             let mut index = self.index.lock_py_attached(py).unwrap();
             if index.closed {
-                return Ok(());
+                drop(index);
+                py.detach(|| {
+                    let index = self.index.lock().unwrap();
+                    drop(self.close_finished.wait_while(index, |i| i.close_result.is_none()).unwrap());
+                });
+                let index = self.index.lock_py_attached(py).unwrap();
+                return match index.close_result.as_ref().unwrap() {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(err.clone_ref(py)),
+                };
             }
             index.closed = true;
             std::mem::take(&mut index.entries)
@@ -535,12 +547,18 @@ impl RustDramL1Manager {
             let pending = self.pending_frees.lock().unwrap();
             drop(self.frees_finished.wait_while(pending, |n| *n != 0).unwrap());
         });
-        let buffers: Vec<_> = entries.into_values().map(|entry| entry.buffer).collect();
-        if !buffers.is_empty() {
-            self.pool.call_method1(py, "free", (buffers,))?;
-        }
-        self.pool.call_method0(py, "close")?;
-        Ok(())
+        let result = (|| -> PyResult<()> {
+            let buffers: Vec<_> = entries.into_values().map(|entry| entry.buffer).collect();
+            if !buffers.is_empty() {
+                self.pool.call_method1(py, "free", (buffers,))?;
+            }
+            self.pool.call_method0(py, "close")?;
+            Ok(())
+        })();
+        let saved = result.as_ref().map(|_| ()).map_err(|err| err.clone_ref(py));
+        self.index.lock_py_attached(py).unwrap().close_result = Some(saved);
+        self.close_finished.notify_all();
+        result
     }
 }
 
