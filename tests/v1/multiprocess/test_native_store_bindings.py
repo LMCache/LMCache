@@ -212,3 +212,26 @@ def test_malformed_bindings_reject_the_store_without_binding(
 def test_invalid_binding_values_fail_at_construction(build: Any) -> None:
     with pytest.raises(ValueError):
         build()
+
+
+def test_child_binding_survives_parent_eviction() -> None:
+    module, bus = _event_module()
+    first, child = _event_key(1), _event_key(2)
+    a = EventBinding(PROFILE, (10, 11), None)
+    b = EventBinding(PROFILE, (22, 23), 11)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, tuple(range(8)), start=0, end=8, request_id="pair"
+    )
+    key = replace(key, event_bindings=(a, b))
+    _bind_kv(bus, [first, child])
+    module.bind_store(key, [first, child], PROFILE, 4, "pair")
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[first, child])
+    _publish_kv(bus, EventType.MP_STORE_BINDINGS_RELEASED, transfer_key="pair")
+    assert module.get_store_binding(first) == (a, key.token_bytes[:16])
+    assert module.get_store_binding(child) == (b, key.token_bytes[16:])
+
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[first])
+    assert module.get_store_binding(first) is None
+    assert module.get_store_binding(child) == (b, key.token_bytes[16:])
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[child])
+    assert module.get_store_binding(child) is None
