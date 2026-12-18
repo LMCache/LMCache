@@ -96,11 +96,11 @@ fused  [L,T,H]  : 25 + 12*S + 4*native_layers + ceil(L*T*H*qbit/8)
 `S` is the scale count of the scaling in use. The tests assert the estimate
 equals the bytes actually written, on CPU and XPU. Because the size can differ
 between groups that share a shape, the wrapper sizes each temp buffer through
-`estimate_serialized_size_for_key` (see the wrapper doc).
+`estimate_serialized_size(layout_desc, key)` (see the wrapper doc).
 
 ## Decision per chunk
 
-`gha_l2._PlanResolver` decides once per `(group spec, part shape, dtype)` and
+`gha_serde._PlanResolver` decides once per `(group spec, part shape, dtype)` and
 caches the result. A chunk is copied through (never quantized) when its group is
 MLA/unclassified, its rank does not match the declared layout, the
 dtype is unsupported (a uint8 fp8 cache needs the fused layout and
@@ -121,8 +121,8 @@ are not interchangeable.
 ```
 serde/gha/
   gha_config.py   # AttentionPlaneLayout, GHACodecConfig
-  gha_serde.py    # GHACodec: the native-kernel attention codec
-  gha_l2.py       # per-group routing, Serializer/Deserializer, factory registration
+  gha_codec.py    # GHACodec: LMCache-agnostic tensor <-> bytes codec (native kernels)
+  gha_serde.py    # LMCache-aware: per-group routing, Serializer/Deserializer, factory registration
 csrc/sycl/gha/
   cpu/                # CPU fallback native kernels/bindings
   xpu/                # SYCL/XPU native kernels/bindings
@@ -145,7 +145,7 @@ the shared sources, so the two builds get distinct object files, and
 `GHA_QUANT_MODULE_NAME` names each module. Each module exposes `isa`
 (`"avx2"` / `"avx512"`).
 
-`gha_serde.py` picks the module once, at import time: the AVX-512 build when
+`gha_codec.py` picks the module once, at import time: the AVX-512 build when
 `/proc/cpuinfo` lists `avx512f`, `avx512bw`, `avx512dq` and `avx512vl` (Linux
 only reports them when the kernel saves the ZMM state), else the AVX2 build.
 The AVX-512 module is never imported on other CPUs, because loading it there

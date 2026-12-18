@@ -1,997 +1,513 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GHA attention codec for LMCache L2 quantization."""
+"""GHA L2 serde: quantize L1 chunks while they are written to L2.
+
+The L1 pool keeps full-precision KV. When the store controller moves a chunk
+to an L2 adapter wrapped by :class:`SerdeL2AdapterWrapper`, this serde encodes
+it with the GHA codec (4/8-bit, on CPU or XPU); the load path decodes it
+back into the L1 destination chunk. Because only L2 is lossy, the double-lossy
+guard of L1 quantization does not apply.
+
+What a chunk *is* depends on the object group it belongs to, so every key is
+routed through a per-group :class:`GHAGroupSpec`:
+
+* ``attention`` + ``split_kv``: ``[2, L, T, H]``, K and V as separate planes.
+* ``attention`` + ``fused_kv``: ``[L, T, H]``, K and V packed on the last axis.
+* ``attention`` + ``auto`` (the default for unconfigured groups): split or
+  fused, read from the chunk's shape. MLA / indexer-cache groups share the
+  fused shape and must be declared explicitly.
+* anything else (MLA, unclassified, or not worth quantizing): the bytes are
+  copied through unchanged.
+
+Group facts come from the serde's JSON kwargs (``"groups"`` /
+``"default_group"``).
+
+The scaling granularity never depends on the engine's head geometry, so no
+head counts are configured: with ``per_tensor`` false (the default) split
+chunks are quantized per token and fused chunks per channel; with
+``per_tensor`` true both use a single scale per plane.
+
+Example::
+
+    {"type": "fs", "base_path": "/cache",
+     "serde": {"type": "gha", "qbit": 4, "device": "xpu"}}
+"""
 
 # Future
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass
-from typing import Any, Optional, cast
-import os
-import struct
+from dataclasses import dataclass, replace
+from typing import Any, Mapping, Sequence
+import threading
 
 # Third Party
 import torch
 
 # First Party
-from lmcache import torch_dev, torch_device_type
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
+from lmcache.v1.distributed.serde.base import (
+    Deserializer,
+    SerdeProcessor,
+    Serializer,
+)
+from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.gha.gha_config import (
     AttentionPlaneLayout,
     GHACodecConfig,
 )
+from lmcache.v1.distributed.serde.gha.gha_codec import GHACodec
+from lmcache.v1.memory_management import MemoryObj
 
 logger = init_logger(__name__)
 
-# Environment variable forcing the CPU kernel variant: auto (default) | avx2 |
-# avx512. ``avx512`` on a CPU without AVX-512 is refused rather than loaded,
-# since importing that module there would crash with an illegal instruction.
-_CPU_ISA_ENV = "LMCACHE_GHA_CPU_ISA"
-# AVX-512 subsets the AVX-512 build is compiled for (see build_profiles/sycl.py).
-_AVX512_FLAGS = frozenset({"avx512f", "avx512bw", "avx512dq", "avx512vl"})
+_SUPPORTED_DTYPES = frozenset(GHACodecConfig.DTYPE_TO_CODE) | {torch.uint8}
+
+# Length prefix of each part of a multi-part chunk (int32).
+_FRAME_BYTES = 4
+
+# Every key the serde config accepts (``type`` is consumed by the factory).
+_CONFIG_KEYS = frozenset(
+    {
+        "qbit",
+        "per_tensor",
+        "rh",
+        "asym",
+        "precond",
+        "device",
+        "num_threads",
+        "kv_fp8_dtype",
+        "groups",
+        "default_group",
+        "max_workers",
+    }
+)
 
 
-def _cpu_flags() -> frozenset[str]:
-    """The host CPU's feature flags from /proc/cpuinfo (empty if unreadable).
+# ============================================================================
+# Per-group metadata
+# ============================================================================
 
-    Linux only reports a flag when the kernel has also enabled its register
-    state, so the AVX-512 flags imply the OS saves ZMM registers.
+
+@dataclass(frozen=True)
+class GHAGroupSpec:
+    """What the codec needs to know about one object group.
+
+    Attributes:
+        cache_category: ``"attention"`` or ``"unknown"``
+            (``"unknown"`` groups are copied through unquantized).
+        attention_plane_layout: K/V plane layout of an attention group.
     """
-    try:
-        with open("/proc/cpuinfo", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("flags"):
-                    return frozenset(line.split(":", 1)[1].split())
-    except OSError:
-        pass
-    return frozenset()
 
+    cache_category: str = "unknown"
+    attention_plane_layout: AttentionPlaneLayout = AttentionPlaneLayout.UNKNOWN
 
-def _select_cpu_isa() -> str:
-    """Pick the CPU kernel variant ("avx512" or "avx2") for this host."""
-    has_avx512 = _AVX512_FLAGS <= _cpu_flags()
-    requested = (os.environ.get(_CPU_ISA_ENV) or "auto").strip().lower()
-    if requested == "avx2":
-        return "avx2"
-    if requested == "avx512":
-        if has_avx512:
-            return "avx512"
-        logger.warning(
-            "%s=avx512 but this CPU lacks %s; using the AVX2 GHA kernels",
-            _CPU_ISA_ENV,
-            "/".join(sorted(_AVX512_FLAGS)),
-        )
-        return "avx2"
-    if requested != "auto":
-        logger.warning(
-            "%s=%r is not one of auto/avx2/avx512; using auto", _CPU_ISA_ENV, requested
-        )
-    return "avx512" if has_avx512 else "avx2"
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "GHAGroupSpec":
+        """Build a spec from a JSON-config dict.
 
+        Keys: ``cache_category`` and ``attention_plane_layout``.
 
-def _load_cpu_module() -> Any:
-    """Import the GHA CPU kernels built for this host's ISA.
-
-    Falls back to the AVX2 module when the AVX-512 one was not built.
-    """
-    if _select_cpu_isa() == "avx512":
-        try:
-            # First Party
-            import lmcache.gha_quant_avx512 as module
-
-            return module
-        except ImportError:  # pragma: no cover
-            logger.warning(
-                "CPU supports AVX-512 but lmcache.gha_quant_avx512 is not built; "
-                "using the AVX2 GHA kernels"
+        Raises:
+            ValueError: On any other key.
+        """
+        unknown = set(raw) - {"cache_category", "attention_plane_layout"}
+        if unknown:
+            raise ValueError(
+                f"gha serde: unsupported group keys {sorted(unknown)}; a group "
+                "takes only cache_category and attention_plane_layout"
             )
-    try:
-        # First Party
-        import lmcache.gha_quant as module
-
-        return module
-    except ImportError:  # pragma: no cover
-        return None
-
-
-gha_quant = _load_cpu_module()
-if gha_quant is not None:
-    logger.debug("GHA CPU kernels: %s (%s)", gha_quant.__name__, gha_quant.isa)
-
-try:
-    # First Party
-    import lmcache.gha_quant_xpu as gha_quant_xpu
-except ImportError:  # pragma: no cover
-    gha_quant_xpu = None
-
-_BytesLike = bytes | memoryview
-
-
-def _cpu_thread_kwargs(device: str, num_threads: int) -> dict:
-    """``num_threads`` kwarg for the CPU (OpenMP) native module only.
-
-    Without it the CPU kernels use ``omp_get_max_threads()`` (torch's thread
-    count), which oversubscribes against torch's own pool; the SYCL module
-    has no such argument.
-    """
-    return {"num_threads": num_threads} if device == "cpu" and num_threads > 0 else {}
-
-
-def _resolve_native(device: str):
-    """Return the native quantization module for ``device`` ('cpu' or 'xpu').
-
-    Single canonical native-module resolver used everywhere in this file --
-    both modules expose identical gha_serialize_chunk*/
-    gha_dequantize_chunk* signatures (the XPU ones added a native
-    ``num_layers`` axis and fused K/V entry points in the SYCL kernels,
-    mirroring the CPU wrapper's fused chunk entry points -- see
-    quant_sycl.cpp / gha_quant_xpu_wrapper.cpp), so every call site here
-    just picks a module and calls the same function name/arguments
-    regardless of device.
-    """
-    if device == "xpu":
-        if gha_quant_xpu is None:
-            raise RuntimeError(
-                "GHA native XPU quantization extension is unavailable; "
-                "GHA is only built for Intel (SYCL) with BUILD_GHA=1"
-            )
-        return gha_quant_xpu
-    if gha_quant is None:
-        raise RuntimeError(
-            "GHA native quantization extension is unavailable; "
-            "GHA is only built for Intel (SYCL, x86-64) with BUILD_GHA=1"
+        return cls(
+            cache_category=str(raw.get("cache_category", "unknown")),
+            attention_plane_layout=AttentionPlaneLayout(
+                str(raw.get("attention_plane_layout", "unknown"))
+            ),
         )
-    return gha_quant
 
 
-@dataclass
-class _KVShape:
-    tensor4d: torch.Tensor
-    header_shape: tuple[int, ...]
-    num_layers: int
-    chunk_tokens: int
-    hidden_dim: int
-    original_ndim: int
+# ============================================================================
+# Per-(group, shape) plan
+# ============================================================================
 
 
-class _GHACodec:
-    """Self-describing attention GHA codec."""
+@dataclass(frozen=True)
+class _Plan:
+    """How one chunk of a given group/shape/dtype is (de)serialized."""
 
-    def __init__(self, kwargs: dict[str, Any] | None = None):
-        kwargs = kwargs or {}
-        config = GHACodecConfig(
-            qbit=int(kwargs.get("qbit", 4)),
-            scaling_method=str(kwargs.get("scaling_method", "per_channel")),
+    mode: str  # "raw" | "split" | "fused"
+    size: int  # exact upper bound of the serialized bytes
+    codec: GHACodec | None = None
+    spec: GHAGroupSpec | None = None
+
+
+def _raw_nbytes(shape: Sequence[int], dtype: torch.dtype) -> int:
+    n = 1
+    for dim in shape:
+        n *= int(dim)
+    return n * torch.empty((), dtype=dtype).element_size()
+
+
+def _transform_length_ok(length: int) -> bool:
+    return length > 0 and not length & (length - 1)
+
+
+def _plane_layout(mode: str, spec: GHAGroupSpec) -> AttentionPlaneLayout | None:
+    return spec.attention_plane_layout if mode in ("split", "fused") else None
+
+
+def encode_chunk_into_with_plan(
+    plan: "_Plan", raw: torch.Tensor, destination: torch.Tensor
+) -> int:
+    """Encode ``raw`` per ``plan`` straight into ``destination``.
+
+    Args:
+        plan: A quantizing plan (``split`` or ``fused``).
+        raw: The CPU chunk tensor.
+        destination: Flat contiguous ``uint8`` buffer of at least ``plan.size``.
+
+    Returns:
+        Bytes written into ``destination``.
+    """
+    assert plan.codec is not None and plan.spec is not None
+    return plan.codec.encode_chunk_into(
+        raw,
+        destination,
+        attention_plane_layout=_plane_layout(plan.mode, plan.spec),
+    )
+
+
+class _PlanResolver:
+    """Resolves and caches the :class:`_Plan` of every (group, shape, dtype)."""
+
+    def __init__(self, kwargs: Mapping[str, Any]) -> None:
+        self._codec_kwargs = self._build_codec_kwargs(kwargs)
+        # Static groups from the JSON config: ``object_group_id -> spec`` or
+        # ``-> [spec per part]``.
+        self._static: dict[int, tuple[GHAGroupSpec, ...]] = {
+            int(group_id): tuple(
+                GHAGroupSpec.from_dict(part)
+                for part in (raw if isinstance(raw, list) else [raw])
+            )
+            for group_id, raw in dict(kwargs.get("groups", {})).items()
+        }
+        # Spec of any group the config does not describe: attention whose
+        # split / fused layout is read from each chunk's shape.
+        default_raw = dict(kwargs.get("default_group", {}))
+        default_raw.setdefault("cache_category", "attention")
+        default_raw.setdefault("attention_plane_layout", "auto")
+        self._default_spec = GHAGroupSpec.from_dict(default_raw)
+        self._per_tensor = bool(kwargs.get("per_tensor", False))
+        self._codecs: dict[tuple[str, bool], GHACodec] = {}
+        self._plans: dict[tuple, _Plan] = {}
+        self._lock = threading.Lock()
+        self._warned: set[tuple] = set()
+
+    @staticmethod
+    def _build_codec_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+        unknown = set(kwargs) - _CONFIG_KEYS
+        if unknown:
+            raise ValueError(
+                f"gha serde: unknown config keys {sorted(unknown)}; "
+                f"supported keys are {sorted(_CONFIG_KEYS)}"
+            )
+        qbit = int(kwargs.get("qbit", 4))
+        if qbit not in (4, 8):
+            raise ValueError(f"gha serde: qbit={qbit} is not one of [4, 8]")
+        fp8 = kwargs.get("kv_fp8_dtype")
+        if isinstance(fp8, str):
+            fp8 = getattr(torch, fp8, None)
+            if fp8 not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(
+                    f"gha serde: kv_fp8_dtype={kwargs['kv_fp8_dtype']!r} "
+                    "is not float8_e4m3fn / float8_e5m2"
+                )
+        return dict(
+            qbit=qbit,
             rh=bool(kwargs.get("rh", True)),
             asym=bool(kwargs.get("asym", True)),
-            precond=bool(kwargs.get("precond", False)),
-            num_threads=int(kwargs.get("num_threads", 8)),
+            precond=bool(kwargs.get("precond", True)),
+            num_threads=int(kwargs.get("num_threads", 4)),
+            device=str(kwargs.get("device", "cpu")),
+            kv_fp8_dtype=fp8,
         )
-        self._config = config
-        self.qbit = config.qbit
-        self.scaling_method = config.scaling_method
-        self.rh = config.rh
-        self.asym = config.asym
-        self.precond = config.precond
-        self.num_threads = config.num_threads
-        self.device = str(kwargs.get("device", "cpu")).strip().lower()
-        if self.device not in {"cpu", "xpu"}:
-            raise ValueError(f"device={self.device!r} is not one of ['cpu', 'xpu']")
-        if self.device == "xpu" and not (
-            torch_device_type == "xpu" and torch_dev.is_available()
-        ):
-            raise RuntimeError("device='xpu' but no XPU device is available")
-        self.native = _resolve_native(self.device)
-        # fp8 KV cache: the engine hands over uint8 tensors; this says which fp8
-        # format they hold.
-        self.kv_fp8_dtype: torch.dtype | None = kwargs.get("kv_fp8_dtype")  # type: ignore[assignment]
 
-    def supports_fp8_attention(self) -> bool:
-        """Whether this codec can quantize an fp8 KV cache (fused-K/V attention).
+    # ----- codec cache -----
 
-        Both the XPU and the CPU kernels read and write fp8 natively.
+    def _scaling_method(self, mode: str) -> str:
+        """Scaling of a ``split`` / ``fused`` chunk: per_tensor when configured,
+        else per_token (split) or per_channel (fused) -- the granularities that
+        do not depend on the head geometry."""
+        if self._per_tensor:
+            return "per_tensor"
+        return "per_token" if mode == "split" else "per_channel"
+
+    def _codec(self, mode: str, rh: bool) -> GHACodec:
+        ident = (mode, rh)
+        with self._lock:
+            codec = self._codecs.get(ident)
+            if codec is None:
+                kwargs = dict(self._codec_kwargs)
+                kwargs.update(scaling_method=self._scaling_method(mode), rh=rh)
+                codec = GHACodec(kwargs)
+                self._codecs[ident] = codec
+            return codec
+
+    # ----- resolution -----
+
+    def spec_for(self, key: ObjectKey | None, part: int) -> GHAGroupSpec:
+        """The spec of part ``part`` of ``key``'s object group.
+
+        Falls back to the serde-level default when the group is unknown.
         """
-        return self.kv_fp8_dtype is not None and self.scaling_method in {
-            "per_channel",
-            "per_token",
-        }
+        if key is None:
+            return self._default_spec
+        static = self._static.get(key.object_group_id)
+        if static is not None and part < len(static):
+            return static[part]
+        return self._default_spec
 
-    def _kv_dtype(self, dtype: torch.dtype) -> torch.dtype:
-        """Map the engine's uint8 fp8-KV storage dtype to the configured fp8 format."""
-        if dtype == torch.uint8 and self.kv_fp8_dtype is not None:
-            return self.kv_fp8_dtype
-        return dtype
+    def plan(
+        self,
+        key: ObjectKey | None,
+        part: int,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+    ) -> _Plan:
+        """Return the (cached) plan for one part of ``shape``/``dtype``."""
+        spec = self.spec_for(key, part)
+        ident = (spec, tuple(int(d) for d in shape), dtype)
+        with self._lock:
+            plan = self._plans.get(ident)
+        if plan is None:
+            plan = self._build_plan(spec, ident[1], dtype)
+            with self._lock:
+                self._plans[ident] = plan
+        return plan
 
-    def _kv_view(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Reinterpret a uint8 fp8-KV tensor as the fp8 dtype (same memory)."""
-        if tensor.dtype == torch.uint8 and self.kv_fp8_dtype is not None:
-            return tensor.view(self.kv_fp8_dtype)
-        return tensor
+    def _raw(self, shape: tuple[int, ...], dtype: torch.dtype, why: str) -> _Plan:
+        ident = (why, shape, dtype)
+        if ident not in self._warned:
+            self._warned.add(ident)
+            logger.info(
+                "gha serde: copying shape=%s dtype=%s through unquantized (%s)",
+                shape,
+                dtype,
+                why,
+            )
+        return _Plan(mode="raw", size=_raw_nbytes(shape, dtype))
 
-    def supports_fused_direct_quant(self) -> bool:
-        """Whether fused-K/V attention quantizes without a separate head split."""
-        return self.scaling_method == "per_channel"
+    def _build_plan(
+        self, spec: GHAGroupSpec, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> _Plan:
+        if dtype not in _SUPPORTED_DTYPES:
+            return self._raw(shape, dtype, f"unsupported dtype {dtype}")
+        if spec.cache_category == "attention":
+            return self._build_attention_plan(spec, shape, dtype)
+        return self._raw(shape, dtype, f"category {spec.cache_category}")
 
-    def fused_quant_uses_direct(
-        self, hidden: int, scaling_method: str | None = None
-    ) -> bool:
-        """Whether ``serialize_fused_tensor`` takes the direct kernel for this
-        hidden size, in which case the heads are never split on the host."""
-        method = scaling_method or self.scaling_method
-        per_head_scales = method != "per_tensor" and self._fused_head_num(hidden) > 1
-        return per_head_scales and self.supports_fused_direct_quant()
-
-    def supports_fused_direct_dequant(self) -> bool:
-        """Whether fused-K/V attention decodes straight into the fused layout."""
-        # CPU only: on XPU the wide-stride fused writes measured ~15-20% slower
-        # than dequantizing to the split layout and merging heads on the device.
-        return self.device == "cpu"
-
-    @staticmethod
-    def _payload_u8(tensor: torch.Tensor) -> torch.Tensor:
-        payload = tensor.detach()
-        if payload.dtype != torch.uint8:
-            raise ValueError("GHA payload tensor must have dtype torch.uint8")
-        if payload.device.type != "cpu":
-            payload = payload.cpu()
-        if not payload.is_contiguous():
-            payload = payload.contiguous()
-        return payload.view(torch.uint8)
-
-    @staticmethod
-    def _payload_buffer(payload: torch.Tensor) -> memoryview:
-        return memoryview(payload.numpy())
-
-    @staticmethod
-    def _payload_tail(
-        payload: torch.Tensor, offset: int, dtype: torch.dtype
-    ) -> torch.Tensor:
-        if dtype == torch.int8:
-            return payload[offset:].view(torch.int8)
-        if dtype == torch.uint8:
-            return payload[offset:]
-        if dtype == torch.int16:
-            if offset % 2:
-                raise ValueError("GHA int16 q_data is not 2-byte aligned")
-            return payload[offset:].view(torch.int16)
-        if dtype in {
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
-        }:
-            itemsize = dtype.itemsize
-            tail = payload[offset:]
-            if offset % itemsize:
-                return torch.frombuffer(
-                    bytearray(tail.contiguous().numpy().tobytes()), dtype=dtype
+    def _build_attention_plan(
+        self, spec: GHAGroupSpec, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> _Plan:
+        layout = spec.attention_plane_layout
+        if layout == AttentionPlaneLayout.AUTO:
+            if len(shape) == 4 and shape[0] == 2:
+                layout = AttentionPlaneLayout.SPLIT_KV
+            elif len(shape) == 3:
+                layout = AttentionPlaneLayout.FUSED_KV
+            else:
+                return self._raw(
+                    shape, dtype, "shape is neither split [2,L,T,H] nor fused [L,T,H]"
                 )
-            return tail.view(dtype)
-        raise ValueError(f"unsupported GHA payload view dtype: {dtype}")
+            # The plan's spec drives the codec's plane layout, so it must carry
+            # the resolved layout, not AUTO.
+            spec = replace(spec, attention_plane_layout=layout)
+        if layout == AttentionPlaneLayout.SPLIT_KV:
+            if len(shape) != 4 or shape[0] != 2:
+                return self._raw(shape, dtype, "shape is not split-K/V [2,L,T,H]")
+            mode = "split"
+        elif layout == AttentionPlaneLayout.FUSED_KV:
+            if len(shape) != 3:
+                return self._raw(shape, dtype, "shape is not fused-K/V [L,T,H]")
+            mode = "fused"
+        else:
+            return self._raw(shape, dtype, f"attention layout {layout.value}")
+        codec = self._codec(mode, self._codec_kwargs["rh"])
+        if dtype == torch.uint8 and not (
+            mode == "fused" and codec.supports_fp8_attention()
+        ):
+            return self._raw(
+                shape, dtype, "uint8 (fp8) KV needs fused layout + kv_fp8_dtype"
+            )
+        try:
+            if mode == "split":
+                size = codec.estimate_serialized_size([shape], [dtype])
+            else:
+                size = codec.estimate_fused_serialized_size([shape], [dtype])
+        except ValueError as exc:
+            return self._raw(shape, dtype, f"size estimate rejected shape: {exc}")
+        if size >= _raw_nbytes(shape, dtype):
+            return self._raw(shape, dtype, "quantized chunk is not smaller")
+        codec = self._probe_rh(codec, spec, mode, shape, dtype)
+        return _Plan(mode=mode, size=size, codec=codec, spec=spec)
+
+    def _probe_rh(
+        self,
+        codec: GHACodec,
+        spec: GHAGroupSpec,
+        mode: str,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> GHACodec:
+        """Return a codec whose RH setting this chunk shape can actually run.
+
+        The native RH kernel needs a power-of-two transform length, which
+        depends on shape and scaling method. Encode a zero chunk once; when the
+        kernel rejects it, fall back to the same codec without RH (the payload
+        size does not depend on RH, and the header records the choice).
+        """
+        if not codec.rh or codec.scaling_method == "per_tensor":
+            return codec
+        probe = torch.zeros(shape, dtype=dtype)
+        try:
+            codec.encode_chunk(
+                probe,
+                attention_plane_layout=_plane_layout(mode, spec),
+            )
+            return codec
+        except ValueError as exc:
+            if "power of 2" not in str(exc):
+                raise
+        logger.info(
+            "gha serde: shape %s cannot run RH (transform length is not a "
+            "power of 2); using no-RH codec for it",
+            shape,
+        )
+        return self._codec(mode, False)
+
+
+# ============================================================================
+# Serializer / Deserializer
+# ============================================================================
+
+
+def _flat_u8(obj: MemoryObj) -> torch.Tensor:
+    tensor = obj.tensor
+    if tensor is None:
+        raise ValueError("gha serde requires MemoryObjs that hold a tensor")
+    return tensor.view(torch.uint8).view(-1)
+
+
+def _part_tensor(obj: MemoryObj, part: int) -> torch.Tensor:
+    tensor = obj.get_tensor(part)
+    if tensor is None:
+        raise ValueError("gha serde requires MemoryObjs that hold a tensor")
+    return tensor
+
+
+class GHASerializer(Serializer):
+    """Quantize an L1 chunk into the L2 byte buffer (see module docstring).
+
+    A chunk with several parts (one tensor per kernel group) is stored as
+    ``[u32 length | payload]`` per part; a single-part chunk is the bare
+    payload.
+    """
+
+    def __init__(self, resolver: _PlanResolver) -> None:
+        self._resolver = resolver
 
     def estimate_serialized_size(
-        self, layout_desc: MemoryLayoutDesc, scaling_method: Optional[str] = None
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
     ) -> int:
-        """Estimate the upper bound needed for one serialized KV buffer."""
-        return sum(
-            self._estimate_shape(
-                tuple(int(dim) for dim in shape), dtype, scaling_method
-            )
-            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
-        )
+        """Exact size of the serialized chunk of ``key``'s object group."""
+        total = 0
+        parts = list(zip(layout_desc.shapes, layout_desc.dtypes, strict=True))
+        for part, (shape, dtype) in enumerate(parts):
+            total += self._resolver.plan(key, part, shape, dtype).size
+        return total + (_FRAME_BYTES * len(parts) if len(parts) > 1 else 0)
 
-    def estimate_fused_serialized_size(
-        self, layout_desc: MemoryLayoutDesc, scaling_method: Optional[str] = None
-    ) -> int:
-        """Estimate the upper bound for one serialized fused-K/V KV buffer."""
-        return sum(
-            self._estimate_fused_shape(
-                tuple(int(dim) for dim in shape), dtype, scaling_method
-            )
-            for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
-        )
-
-    def _estimate_fused_shape(
-        self, shape: tuple[int, ...], dtype: torch.dtype, method: str | None
-    ) -> int:
-        """Exact serialized size of one fused-K/V ``[L, T, H]`` chunk.
-
-        Layout: ``magic(4) + 5 flag bytes + 4*ndim shape + 4 scale_len``, then
-        the scale blob (``12`` bytes per scale plus ``4`` per native layer),
-        then the packed q data. Independent of ``rh``/``asym``/``precond``.
-        """
-        if len(shape) != 3:
-            raise ValueError(f"GHA fused-K/V estimate expects [L, T, H], got {shape}")
-        layers, tokens, hidden = (int(dim) for dim in shape)
-        method = method or self.scaling_method
-        elements = layers * tokens * hidden
-        scales = self._fused_scale_count(tokens, hidden, layers, method)
-        fused_heads = self._fused_head_num(hidden)
-        native_layers = (
-            layers * fused_heads
-            if method != "per_tensor" and fused_heads > 1
-            else layers
-        )
-        header = 4 + 5 + 4 * len(shape) + 4
-        return (
-            header
-            + scales * 12
-            + 4 * native_layers
-            + GHACodecConfig.quantized_bytes(elements, self.qbit)
-        )
-
-    def _estimate_shape(
-        self, shape: tuple[int, ...], dtype: torch.dtype, method: str | None
-    ) -> int:
-        """Exact serialized size of one split-K/V ``[2, L, T, H]`` chunk.
-
-        Layout: ``magic(4) + 8 flag bytes + 4*ndim shape``, then two scale
-        blobs (``4`` length + ``12`` per scale + ``4`` per layer each), then
-        the packed q data of both planes. Independent of ``rh``/``asym``.
-        """
-        if len(shape) == 3:
-            tokens, kv_size, hidden = shape
-            layers = 1
-        elif len(shape) == 4:
-            kv_size, layers, tokens, hidden = shape
-        else:
-            return 64 + dtype.itemsize * int(torch.tensor(shape).prod().item())
-        if kv_size != 2:
-            raise ValueError(f"GHA expects K/V dimension 2, got {shape}")
-        method = method or self.scaling_method
-        elements = int(layers) * int(tokens) * int(hidden)
-        scales = self._scale_count(tokens, hidden, layers, method)
-        header = 4 + 8 + 4 * len(shape)
-        return (
-            header
-            + 2 * (4 + scales * 12 + 4 * int(layers))
-            + 2 * GHACodecConfig.quantized_bytes(elements, self.qbit)
-        )
-
-    def serialize_tensor(
-        self,
-        tensor: torch.Tensor,
-        scaling_method: str | None = None,
-        out: torch.Tensor | None = None,
-    ) -> bytes | int:
-        """Normalize a split-K/V tensor and serialize its quantized payload.
-
-        With ``out`` (CPU codec only) the payload is written into it and its
-        length returned instead of a ``bytes`` object.
-        """
-        work = self._kv_view(tensor.detach().to("cpu").contiguous())
-        shape = self._normalize(work)
-        method = scaling_method or self.scaling_method
-        if shape.hidden_dim <= 0:
-            raise ValueError("GHA attention quantization needs a non-empty hidden axis")
-        rh, asym, precond = (
-            (False, False, False)
-            if method == "per_tensor"
-            else (self.rh, self.asym, self.precond)
-        )
-        header = self._quant_header(shape, work.dtype, method, rh, asym, precond)
-        ids = GHACodecConfig.next_scale_ids(2)
-        signs, perm = self._attention_precond(
-            method, rh, precond, shape.chunk_tokens, shape.hidden_dim
-        )
-        out_kwargs = {"out": out} if out is not None else {}
-        payload = self.native.gha_serialize_chunk(
-            shape.tensor4d,
-            header,
-            ids[0],
-            ids[1],
-            qbit=self.qbit,
-            blocks_num=1,
-            block_size=shape.chunk_tokens,
-            head_num=self._head_num(shape.hidden_dim),
-            head_dim=self._head_dim(shape.hidden_dim),
-            num_layers=shape.num_layers,
-            rh=rh,
-            asym=asym,
-            scaling_method=method,
-            signs=signs,
-            perm=perm,
-            num_threads=self.num_threads,
-            **out_kwargs,
-        )
-        payload_bytes = payload if isinstance(payload, int) else len(payload)
-        raw_bytes = work.numel() * work.element_size()
-        logger.debug(
-            "GHA quantize store shape=%s dtype=%s qbit=%d scaling=%s "
-            "raw_bytes=%d payload_bytes=%d ratio=%.4f",
-            tuple(work.shape),
-            work.dtype,
-            self.qbit,
-            method,
-            raw_bytes,
-            payload_bytes,
-            payload_bytes / raw_bytes if raw_bytes else 0.0,
-        )
-        return payload
-
-    def deserialize_tensor(self, src: torch.Tensor, dst: torch.Tensor) -> None:
-        """Decode a payload and restore it into the destination KV tensor."""
-        dst = self._kv_view(dst)
-        payload = self._payload_u8(src)
-        parsed = self._read_header(payload)
-        shape = parsed["shape4d"]
-        q_dtype = torch.int8 if parsed["qbit"] <= 8 else torch.int16
-        q = self._payload_tail(payload, parsed["q_offset"], q_dtype)
-        signs, perm = self._attention_precond(
-            parsed["scaling"], parsed["rh"], parsed["precond"], shape[2], shape[3]
-        )
-        kwargs = dict(
-            qbit=parsed["qbit"],
-            blocks_num=1,
-            block_size=parsed["tokens"],
-            head_num=parsed["head_num"],
-            head_dim=parsed["head_dim"],
-            rh=parsed["rh"],
-            asym=parsed["asym"],
-            scaling_method=parsed["scaling"],
-            output_dtype=dst.dtype,
-            signs=signs,
-            perm=perm,
-            num_threads=self.num_threads,
-        )
-        if dst.dim() == 4 and dst.device.type == "cpu":
-            self.native.gha_dequantize_chunk_into_4d(
-                q,
-                parsed["k_scales"],
-                parsed["v_scales"],
-                dst,
-                shape[1],
-                shape[2],
-                shape[3],
-                **kwargs,
-            )
-            return
-        restored = self.native.gha_dequantize_chunk(
-            q,
-            parsed["k_scales"],
-            parsed["v_scales"],
-            shape[1],
-            shape[2],
-            shape[3],
-            **kwargs,
-        )
-        if dst.dim() == 3:
-            restored = restored.squeeze(1).permute(1, 0, 2)
-        dst.copy_(restored.to(dtype=dst.dtype, device=dst.device))
-
-    def _fused_quant_params(
-        self,
-        dtype: torch.dtype,
-        shape: tuple[int, ...],
-        method: str,
-        per_head_scales: bool,
-    ) -> tuple[bytes, bool, bool, torch.Tensor | None, torch.Tensor | None]:
-        """Header and RH/asym/precond parameters for quantizing a fused chunk.
-
-        Returns:
-            ``(header, rh, asym, signs, perm)``; ``signs``/``perm`` are ``None``
-            unless preconditioning is on. Shared by every fused encode entry so
-            their payloads cannot drift apart.
-        """
-        _, tokens, hidden = shape
-        rh, asym = (False, False) if method == "per_tensor" else (self.rh, self.asym)
-        precond = rh and self.precond
-        flags = (
-            (1 if rh else 0)
-            | (2 if asym else 0)
-            | (4 if precond else 0)
-            | (8 if per_head_scales else 0)
-        )
-        header = self._config.MAGIC_QUANT_FUSED + struct.pack(
-            ">BBBBB" + "i" * len(shape),
-            self.qbit,
-            self._config.DTYPE_TO_CODE.get(dtype, 0),
-            flags,
-            self._config.SCALING_TO_CODE.get(method, 1),
-            len(shape),
-            *shape,
-        )
-        signs = perm = None
-        if precond:
-            transform_size = self._fused_rh_transform_size(
-                tokens, hidden, self._fused_head_dim(hidden), method, per_head_scales
-            )
-            signs, perm = self._config.rh_precond_tensors(transform_size)
-        return header, rh, asym, signs, perm
-
-    def serialize_fused_tensor(
-        self,
-        tensor: torch.Tensor,
-        scaling_method: str | None = None,
-        out: torch.Tensor | None = None,
-    ) -> bytes | int:
-        """Serialize a fused-K/V attention chunk (no leading K/V axis).
-
-        Returns the payload as ``bytes``. If ``out`` (a contiguous ``uint8``
-        CPU tensor) is given and the native module can write in place (the
-        direct CPU kernel, or ``gha_serialize_chunk_state_into`` on XPU),
-        the payload is written straight into ``out`` and its length returned.
-        """
-        if tensor.dim() != 3:
-            raise ValueError(
-                f"GHA fused-K/V tensor expects [L, T, H], got {tuple(tensor.shape)}"
-            )
-        work = self._kv_view(tensor.detach().to("cpu").contiguous())
-        shape = tuple(int(dim) for dim in work.shape)
-        layers, tokens, hidden = shape
-        method = scaling_method or self.scaling_method
-        head_num = self._fused_head_num(hidden)
-        head_dim = self._fused_head_dim(hidden)
-        per_head_scales = method != "per_tensor" and head_num > 1
-        header, rh, asym, signs, perm = self._fused_quant_params(
-            work.dtype, shape, method, per_head_scales
-        )
-        if self.fused_quant_uses_direct(hidden, method):
-            result = self.native.gha_serialize_fused_chunk_direct(
-                work,
-                header,
-                self.qbit,
-                head_num,
-                head_dim,
-                rh=rh,
-                asym=asym,
-                scaling_method=method,
-                signs=signs,
-                perm=perm,
-                num_threads=self.num_threads,
-                out=out,
-            )
-            return result if out is not None else bytes(result)
-        native_src = work
-        native_layers = layers
-        if per_head_scales:
-            native_src = self.split_fused_attention_heads(work, head_num, head_dim)
-            native_layers *= head_num
-        native_kwargs = dict(
-            qbit=self.qbit,
-            blocks_num=1,
-            block_size=tokens,
-            head_num=head_num,
-            head_dim=head_dim,
-            num_layers=native_layers,
-            rh=rh,
-            asym=asym,
-            scaling_method=method,
-            signs=signs,
-            perm=perm,
-            num_threads=self.num_threads,
-        )
-        if out is not None and self.device == "xpu":
-            return int(
-                self.native.gha_serialize_chunk_state_into(
-                    native_src.view(-1),
-                    out.view(-1),
-                    header,
-                    GHACodecConfig.next_scale_id(),
-                    **native_kwargs,
+    def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
+        """Encode every part of ``src`` into ``dst``; return the bytes written."""
+        out = _flat_u8(dst)
+        num_parts = len(src.get_shapes())
+        offset = 0
+        for part in range(num_parts):
+            raw = _part_tensor(src, part)
+            plan = self._resolver.plan(key, part, raw.shape, raw.dtype)
+            if num_parts > 1:
+                offset += _FRAME_BYTES
+            written = self._serialize_part(plan, raw, out[offset:])
+            if num_parts > 1:
+                out[offset - _FRAME_BYTES : offset].copy_(
+                    torch.tensor([written], dtype=torch.int32).view(torch.uint8)
                 )
-            )
-        return bytes(
-            self.native.gha_serialize_chunk_state(
-                native_src.view(-1),
-                header,
-                GHACodecConfig.next_scale_id(),
-                **native_kwargs,
-            )
-        )
+            offset += written
+        return offset
 
     @staticmethod
-    def split_fused_attention_heads(
-        source: torch.Tensor,
-        head_num: int,
-        head_dim: int,
-        num_threads: int = 0,
-    ) -> torch.Tensor:
-        """Reorder fused ``[L,T,H*D]`` attention into contiguous head rows."""
-        layers, tokens, hidden = map(int, source.shape)
-        if hidden != head_num * head_dim:
-            raise ValueError("fused hidden size does not match head layout")
-        if gha_quant is not None:
-            return gha_quant.gha_split_fused_heads(
-                source.contiguous(), head_num, head_dim, num_threads, None
+    def _serialize_part(plan: _Plan, raw: torch.Tensor, out: torch.Tensor) -> int:
+        if plan.mode == "raw":
+            n = raw.numel() * raw.element_size()
+            out[:n].copy_(raw.contiguous().view(torch.uint8).view(-1))
+            return n
+        raw_cpu = raw if raw.device.type == "cpu" else raw.cpu()
+        written = encode_chunk_into_with_plan(plan, raw_cpu, out[: plan.size])
+        if written > plan.size:
+            raise RuntimeError(
+                f"gha payload ({written} B) exceeds its estimate ({plan.size} B)"
             )
-        return (
-            source.reshape(layers, tokens, head_num, head_dim)
-            .permute(0, 2, 1, 3)
-            .reshape(layers * head_num, tokens, head_dim)
-            .contiguous()
-        )
+        return int(written)
 
-    def deserialize_fused_tensor(self, src: torch.Tensor, dst: torch.Tensor) -> None:
-        """Decode a fused-K/V payload and restore it into the destination tensor."""
-        dst = self._kv_view(dst)
-        payload = self._payload_u8(src)
-        parsed = self._read_fused_header(payload)
-        layers, tokens, hidden = parsed["shape"]
-        q_dtype = torch.int8 if parsed["qbit"] <= 8 else torch.int16
-        q = self._payload_tail(payload, parsed["q_offset"], q_dtype)
-        signs = perm = None
-        if parsed["precond"]:
-            transform_size = self._fused_rh_transform_size(
-                tokens,
-                hidden,
-                parsed["head_dim"],
-                parsed["scaling"],
-                parsed["per_head_scales"],
-            )
-            signs, perm = self._config.rh_precond_tensors(transform_size)
-        native_layers = (
-            layers * parsed["head_num"] if parsed["per_head_scales"] else layers
-        )
-        native_hidden = parsed["head_dim"] if parsed["per_head_scales"] else hidden
-        if (
-            parsed["per_head_scales"]
-            and parsed["scaling"] == "per_channel"
-            and parsed["qbit"] <= 8
-            and dst.device.type == "cpu"
-            and dst.is_contiguous()
-            and self.supports_fused_direct_dequant()
-        ):
-            self.native.gha_dequantize_fused_chunk_direct(
-                q,
-                parsed["scales"],
-                dst,
-                layers,
-                tokens,
-                parsed["head_num"],
-                parsed["head_dim"],
-                parsed["qbit"],
-                rh=parsed["rh"],
-                asym=parsed["asym"],
-                scaling_method=parsed["scaling"],
-                signs=signs,
-                perm=perm,
-                num_threads=self.num_threads,
-            )
-            return
-        native_kwargs = dict(
-            qbit=parsed["qbit"],
-            blocks_num=1,
-            block_size=tokens,
-            head_num=parsed["head_num"],
-            head_dim=parsed["head_dim"],
-            rh=parsed["rh"],
-            asym=parsed["asym"],
-            scaling_method=parsed["scaling"],
-            output_dtype=dst.dtype,
-            signs=signs,
-            perm=perm,
-            num_threads=self.num_threads,
-        )
-        if self.device == "xpu" and dst.device.type == "cpu" and dst.is_contiguous():
-            # XPU module: DMA straight into dst, head merge done on the device.
-            self.native.gha_dequantize_chunk_state_into(
-                q,
-                parsed["scales"],
-                dst.view(-1),
-                native_layers,
-                tokens,
-                native_hidden,
-                merge_head_num=parsed["head_num"] if parsed["per_head_scales"] else 0,
-                **native_kwargs,
-            )
-            return
-        restored = self.native.gha_dequantize_chunk_state(
-            q,
-            parsed["scales"],
-            native_layers,
-            tokens,
-            native_hidden,
-            **native_kwargs,
-        )
-        if parsed["per_head_scales"]:
-            if gha_quant is not None:
-                gha_quant.gha_merge_fused_heads(
-                    restored,
-                    layers,
-                    parsed["head_num"],
-                    native_hidden,
-                    self.num_threads,
-                    dst.reshape(layers, tokens, hidden),
-                )
-                return
+
+class GHADeserializer(Deserializer):
+    """Decode an L2 byte buffer back into the L1 chunk."""
+
+    def __init__(self, resolver: _PlanResolver) -> None:
+        self._resolver = resolver
+
+    def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
+        """Decode every part of the stored buffer into ``dst``'s tensors."""
+        payload = _flat_u8(src)
+        num_parts = len(dst.get_shapes())
+        offset = 0
+        for part in range(num_parts):
+            out = _part_tensor(dst, part)
+            plan = self._resolver.plan(key, part, out.shape, out.dtype)
+            if num_parts > 1:
+                length = int(payload[offset : offset + _FRAME_BYTES].view(torch.int32))
+                offset += _FRAME_BYTES
             else:
-                restored = (
-                    restored.reshape(layers, parsed["head_num"], tokens, native_hidden)
-                    .permute(0, 2, 1, 3)
-                    .reshape(layers, tokens, hidden)
-                    .contiguous()
-                )
-        dst.copy_(restored.reshape(dst.shape).to(dtype=dst.dtype, device=dst.device))
-
-    def _read_fused_header(self, payload: torch.Tensor) -> dict[str, Any]:
-        """Read a fused-K/V header without copying the quantized payload."""
-        raw = self._payload_buffer(payload)
-        magic = bytes(raw[:4])
-        if magic != self._config.MAGIC_QUANT_FUSED:
-            raise ValueError(f"invalid GHA fused payload magic: {magic!r}")
-        offset = 4
-        qbit, dtype_code, flags, scaling_code, ndim = struct.unpack_from(
-            ">BBBBB", raw, offset
-        )
-        offset += 5
-        shape = tuple(struct.unpack_from(">" + "i" * ndim, raw, offset))
-        offset += 4 * ndim
-        if len(shape) != 3:
-            raise ValueError(f"GHA fused payload expects 3-D shape, got {shape}")
-        (scale_len,) = struct.unpack_from(">I", raw, offset)
-        offset += 4
-        scales = bytes(raw[offset : offset + scale_len])
-        offset += scale_len
-        method = {
-            value: key for key, value in self._config.SCALING_TO_CODE.items()
-        }.get(scaling_code, self.scaling_method)
-        hidden = shape[2]
-        return {
-            "shape": shape,
-            "qbit": qbit,
-            "rh": bool(flags & 1),
-            "asym": bool(flags & 2),
-            "precond": bool(flags & 4),
-            "per_head_scales": bool(flags & 8),
-            "scaling": method,
-            "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16),
-            "scales": scales,
-            "q_offset": offset,
-            "head_num": self._fused_head_num(hidden),
-            "head_dim": self._fused_head_dim(hidden),
-        }
+                length = payload.numel()
+            self._deserialize_part(plan, payload[offset : offset + length], out)
+            offset += length
 
     @staticmethod
-    def _fused_rh_transform_size(
-        tokens: int,
-        hidden: int,
-        head_dim: int,
-        method: str,
-        per_head_scales: bool = False,
-    ) -> int:
-        """Length of the RH transform the native kernels run for this chunk.
-
-        per_channel rotates every token row along the channel axis (one native
-        unit of ``head_dim``), as per_token does with per-unit scales; per_token
-        without per-unit scales rotates the whole row and per_tensor the whole
-        plane.
-        """
-        if method == "per_channel" or (per_head_scales and method == "per_token"):
-            return head_dim
-        if method == "per_token":
-            return hidden
-        return tokens * hidden
-
-    def _normalize(self, tensor: torch.Tensor) -> _KVShape:
-        """Convert supported 3D/4D KV layouts to canonical 4D metadata."""
-        if tensor.dim() == 3:
-            tokens, kv_size, hidden = map(int, tensor.shape)
-            if kv_size != 2:
-                raise ValueError("GHA expects [T, 2, H]")
-            return _KVShape(
-                tensor.permute(1, 0, 2).unsqueeze(1).contiguous(),
-                tuple(tensor.shape),
-                1,
-                tokens,
-                hidden,
-                3,
-            )
-        if tensor.dim() == 4:
-            kv_size, layers, tokens, hidden = map(int, tensor.shape)
-            if kv_size != 2:
-                raise ValueError("GHA expects [2, L, T, H]")
-            return _KVShape(tensor, tuple(tensor.shape), layers, tokens, hidden, 4)
-        raise ValueError(f"unsupported GHA tensor shape: {tuple(tensor.shape)}")
-
-    def _quant_header(
-        self,
-        shape: _KVShape,
-        dtype: torch.dtype,
-        method: str,
-        rh: bool,
-        asym: bool,
-        precond: bool,
-    ) -> bytes:
-        return struct.pack(
-            ">4sBBBBBBBB" + "i" * shape.original_ndim,
-            self._config.MAGIC_QUANT,
-            self.qbit,
-            int(rh),
-            int(asym),
-            int(precond),
-            shape.original_ndim,
-            1,
-            self._config.SCALING_TO_CODE.get(method, 1),
-            self._config.DTYPE_TO_CODE.get(dtype, 0),
-            *shape.header_shape,
+    def _deserialize_part(
+        plan: _Plan, payload: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        if plan.mode == "raw":
+            n = out.numel() * out.element_size()
+            out.view(torch.uint8).view(-1).copy_(payload[:n])
+            return
+        assert plan.codec is not None and plan.spec is not None
+        spec = plan.spec
+        plane = spec.attention_plane_layout if plan.mode in ("split", "fused") else None
+        plan.codec.decode_chunk(
+            out.shape,
+            out.dtype,
+            payload,
+            attention_plane_layout=plane,
+            out=out,
         )
 
-    def _read_header(self, payload: torch.Tensor) -> dict[str, Any]:
-        """Read the attention payload header without copying q_data."""
-        raw = self._payload_buffer(payload)
-        magic = bytes(raw[:4])
-        offset = 4
-        if magic != self._config.MAGIC_QUANT:
-            raise ValueError(f"invalid GHA payload magic: {magic!r}")
-        qbit, rh, asym, precond, ndim, _, scaling_code, dtype_code = struct.unpack_from(
-            ">BBBBBBBB", raw, offset
-        )
-        offset += 8
-        shape = tuple(struct.unpack_from(">" + "i" * ndim, raw, offset))
-        offset += 4 * ndim
-        shape4d = (shape[1], 1, shape[0], shape[2]) if ndim == 3 else shape
-        scales = []
-        for _ in range(2):
-            size = struct.unpack_from(">I", raw, offset)[0]
-            offset += 4
-            scales.append(bytes(raw[offset : offset + size]))
-            offset += size
-        method = {
-            value: key for key, value in self._config.SCALING_TO_CODE.items()
-        }.get(scaling_code, self.scaling_method)
-        return {
-            "shape4d": shape4d,
-            "qbit": qbit,
-            "rh": bool(rh),
-            "asym": bool(asym),
-            "precond": bool(precond),
-            "scaling": method,
-            "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16),
-            "k_scales": scales[0],
-            "v_scales": scales[1],
-            "q_offset": offset,
-            "tokens": shape4d[2],
-            "head_num": self._head_num(shape4d[3]),
-            "head_dim": self._head_dim(shape4d[3]),
-        }
 
-    def _attention_precond(
-        self, method: str, rh: bool, precond: bool, tokens: int, hidden: int
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Return the (signs, perm) P/D pair for the attention path, if any.
-
-        The transform length follows the fused-K/V rule (per_channel: one
-        native unit row of ``head_dim``; per_token: the token row). Serialize
-        and deserialize must derive it identically; the header's precond flag
-        is only set when this applies.
-        """
-        if not (rh and precond):
-            return None, None
-        size = self._fused_rh_transform_size(
-            tokens, hidden, self._head_dim(hidden), method
-        )
-        return self._config.rh_precond_tensors(size)
-
-    # The codec never needs the engine's head geometry. A split-K/V plane is
-    # quantized as one unit spanning the whole hidden axis (per_token: one scale
-    # per token; per_tensor: one scale), and a fused chunk as two halves
-    # (per_channel: one scale per hidden column; per_tensor: one scale). Neither
-    # grouping depends on how ``hidden`` splits into heads.
-
-    def _head_num(self, hidden: int) -> int:
-        return 1
-
-    def _head_dim(self, hidden: int) -> int:
-        return hidden
-
-    def _fused_head_dim(self, hidden: int) -> int:
-        """Width of one K or V plane in a fused ``[K|V]`` content axis."""
-        return hidden // self._fused_head_num(hidden)
-
-    def _fused_head_num(self, hidden: int) -> int:
-        """Native units of a fused chunk: its two halves (one when ``hidden`` is odd).
-
-        Only per_channel and per_tensor are used on fused chunks, and their
-        scales do not depend on the unit width; two units keep the chunk on the
-        direct (no host head split) kernels.
-        """
-        return 2 if hidden % 2 == 0 else 1
-
-    def _fused_scale_count(
-        self, tokens: int, hidden: int, layers: int, method: str
-    ) -> int:
-        base = (
-            tokens
-            if method == "per_token"
-            else self._fused_head_dim(hidden)
-            if method == "per_channel"
-            else 1
-        )
-        if method != "per_tensor":
-            layers *= self._fused_head_num(hidden)
-        return max(1, base * layers if layers > 1 else base)
-
-    def _scale_count(self, tokens: int, hidden: int, layers: int, method: str) -> int:
-        base = (
-            tokens
-            if method == "per_token"
-            else self._head_dim(hidden)
-            if method == "per_channel"
-            else 1
-        )
-        return max(1, base * layers if layers > 1 else base)
-
-    def encode_chunk(
-        self,
-        raw_chunk: torch.Tensor,
-        attention_plane_layout: AttentionPlaneLayout | None = None,
-    ) -> bytes:
-        """Encode one gathered raw attention chunk into its quantized payload.
-
-        Chunks are quantized via ``self.serialize_fused_tensor`` when
-        ``attention_plane_layout`` is ``AttentionPlaneLayout.FUSED_KV`` (K/V
-        packed into one tensor, no leading K/V axis), or
-        ``self.serialize_tensor`` otherwise.
-        """
-        if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            return cast(bytes, self.serialize_fused_tensor(raw_chunk))
-        return cast(bytes, self.serialize_tensor(raw_chunk))
-
-    def encode_chunk_into(
-        self,
-        raw_chunk: torch.Tensor,
-        destination: torch.Tensor,
-        attention_plane_layout: AttentionPlaneLayout | None = None,
-    ) -> int:
-        """Encode a chunk and copy its payload directly into ``destination``.
-
-        Fused-K/V chunks (direct CPU kernel or XPU) and split chunks on the CPU
-        are written straight into ``destination`` with no intermediate
-        ``bytes`` object; split chunks on the XPU are built as ``bytes`` and
-        copied in. Returns the number of payload bytes written.
-        """
-        if destination.dtype != torch.uint8 or not destination.is_contiguous():
-            raise ValueError("destination must be a contiguous torch.uint8 tensor")
-        if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            written = self.serialize_fused_tensor(raw_chunk, out=destination.view(-1))
-            if isinstance(written, int):
-                return written
-            return self._copy_payload_into(written, destination)
-        if self.device == "cpu":
-            # The CPU module writes split chunks straight into destination.
-            return int(self.serialize_tensor(raw_chunk, out=destination.view(-1)))
-        payload = self.encode_chunk(raw_chunk, attention_plane_layout)
-        return self._copy_payload_into(payload, destination)
-
-    @staticmethod
-    def _copy_payload_into(payload: _BytesLike, destination: torch.Tensor) -> int:
-        if len(payload) > destination.numel():
-            raise ValueError(
-                f"encoded payload ({len(payload)} bytes) exceeds destination "
-                f"capacity ({destination.numel()} bytes)"
-            )
-        destination.view(-1)[: len(payload)].copy_(
-            torch.frombuffer(memoryview(payload), dtype=torch.uint8)
-        )
-        return len(payload)
-
-    def decode_chunk(
-        self,
-        raw_shape: torch.Size,
-        raw_dtype: torch.dtype,
-        chunk: torch.Tensor,
-        attention_plane_layout: AttentionPlaneLayout | None = None,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Decode one retrieved quantized byte chunk back to its raw shape.
-
-        Mirrors :meth:`encode_chunk`. When ``out`` is supplied, the decoded raw
-        chunk is written there; otherwise a fresh tensor is allocated.
-        """
-        destination = (
-            out if out is not None else torch.empty(raw_shape, dtype=raw_dtype)
-        )
-        if destination.shape != raw_shape or destination.dtype != raw_dtype:
-            raise ValueError("out must match raw_shape and raw_dtype")
-        if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            self.deserialize_fused_tensor(chunk, destination)
-        else:
-            self.deserialize_tensor(chunk, destination)
-        return destination
+def _create_gha_serde(kwargs: dict[str, object]) -> SerdeProcessor:
+    resolver = _PlanResolver(kwargs)
+    return AsyncSerdeProcessor(
+        GHASerializer(resolver),
+        GHADeserializer(resolver),
+        max_workers=int(kwargs.get("max_workers", 1)),  # type: ignore[call-overload]
+    )
 
 
-GHACodec = _GHACodec
+register_serde_factory("gha", _create_gha_serde)

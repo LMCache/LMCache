@@ -25,7 +25,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.v1.distributed.serde.gha.gha_serde import _AVX512_FLAGS, _cpu_flags
+from lmcache.v1.distributed.serde.gha.gha_codec import _AVX512_FLAGS, _cpu_flags
 
 gha_quant = pytest.importorskip("lmcache.gha_quant")
 

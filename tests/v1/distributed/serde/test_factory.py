@@ -96,7 +96,7 @@ def test_register_serde_factory_dispatch() -> None:
         def query_deserialize_result(self, task_id):  # type: ignore[no-untyped-def]
             return True
 
-        def estimate_serialized_size(self, layout_desc) -> int:  # type: ignore[no-untyped-def]
+        def estimate_serialized_size(self, layout_desc, key=None) -> int:  # type: ignore[no-untyped-def]
             return 1
 
         def close(self) -> None:

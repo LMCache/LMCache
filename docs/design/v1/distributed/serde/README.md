@@ -105,9 +105,9 @@ classes and register a factory.
 - Must only depend on `layout_desc` (shapes + dtypes), not on the data:
   the buffer is allocated before serializing.
 - A serde whose output size depends on which object group a key belongs
-  to (e.g. GHA) overrides `estimate_serialized_size_for_key(layout,
-  key)`; the wrapper sizes every temp buffer through it. The default
-  ignores the key.
+  to (e.g. GHA) uses the optional `key` of `estimate_serialized_size(layout, key=None)`;
+  the wrapper passes each object's key when sizing its temp buffer.
+  Group-agnostic serdes ignore it.
 
 ### `Deserializer.deserialize(src, dst, key) -> None`
 

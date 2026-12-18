@@ -663,7 +663,9 @@ class TurboQuantSerializer(Serializer):
 
         return n_bytes
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         total = 0
         for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=False):
             total += _serialized_nbytes_for_shape(shape, dtype, self._cfg)

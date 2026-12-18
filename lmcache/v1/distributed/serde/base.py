@@ -68,7 +68,9 @@ class Serializer(abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return the byte size to allocate for the serialized temp buffer.
 
         Called BEFORE serialization to allocate the temp buffer. The
@@ -78,29 +80,15 @@ class Serializer(abc.ABC):
 
         Args:
             layout_desc: Memory layout of the source KV data.
+            key: Optional object key the buffer is being allocated for.
+                Serdes whose output size depends on the key's object group
+                (e.g. per-group codecs) use it; content- and group-agnostic
+                serdes ignore it, and callers that have no key may omit it.
 
         Returns:
             Number of bytes to allocate for the temp buffer.
         """
         raise NotImplementedError
-
-    def estimate_serialized_size_for_key(
-        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
-    ) -> int:
-        """Key-aware variant of :meth:`estimate_serialized_size`.
-
-        Serdes whose output size depends on which object group a key belongs
-        to (e.g. per-group codecs) override this. The default ignores the key,
-        which is correct for every content- and group-agnostic serde.
-
-        Args:
-            layout_desc: Memory layout of the source KV data.
-            key: Object key the buffer is being allocated for.
-
-        Returns:
-            Number of bytes to allocate for the temp buffer.
-        """
-        return self.estimate_serialized_size(layout_desc)
 
 
 class Deserializer(abc.ABC):
@@ -227,23 +215,15 @@ class SerdeProcessor(abc.ABC):
     # ----- Size estimation -----
 
     @abc.abstractmethod
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return the byte size to allocate for the serialized temp buffer.
 
         The returned value is used directly as the buffer size — include
         any safety margin. See :meth:`Serializer.estimate_serialized_size`.
         """
         raise NotImplementedError
-
-    def estimate_serialized_size_for_key(
-        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
-    ) -> int:
-        """Key-aware variant of :meth:`estimate_serialized_size`.
-
-        The L2 serde wrapper sizes each key's temp buffer with this. The
-        default ignores the key.
-        """
-        return self.estimate_serialized_size(layout_desc)
 
     # ----- Lifecycle -----
 

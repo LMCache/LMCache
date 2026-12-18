@@ -84,7 +84,7 @@ def _round_trip(processor, src: _Obj, group: int) -> tuple[_Obj, _Obj]:
     """Serialize ``src`` then deserialize into a fresh object; return both."""
     key = _key(group)
     layout = MemoryLayoutDesc(shapes=src.get_shapes(), dtypes=src.get_dtypes())
-    size = processor.estimate_serialized_size_for_key(layout, key)
+    size = processor.estimate_serialized_size(layout, key)
     stored = _Obj([torch.zeros(size, dtype=torch.uint8)])
     assert _wait(
         processor, "serialize", processor.submit_serialize([src], [stored], [key])
@@ -242,8 +242,8 @@ def test_estimate_depends_on_the_objects_group() -> None:
         layout = MemoryLayoutDesc(
             shapes=[torch.Size([2, 4, 128, _HIDDEN])], dtypes=[torch.float16]
         )
-        quantized = processor.estimate_serialized_size_for_key(layout, _key(0))
-        raw = processor.estimate_serialized_size_for_key(layout, _key(1))
+        quantized = processor.estimate_serialized_size(layout, _key(0))
+        raw = processor.estimate_serialized_size(layout, _key(1))
         assert raw == 2 * 4 * 128 * _HIDDEN * 2
         assert quantized < raw
     finally:
@@ -256,7 +256,7 @@ def test_corrupt_payload_fails_instead_of_returning_garbage() -> None:
     try:
         x = torch.randn(2, 4, 128, _HIDDEN).half()
         layout = MemoryLayoutDesc(shapes=[x.shape], dtypes=[x.dtype])
-        size = processor.estimate_serialized_size_for_key(layout, _key(0))
+        size = processor.estimate_serialized_size(layout, _key(0))
         junk = _Obj([torch.full((size,), 0x5A, dtype=torch.uint8)])
         out = _Obj([torch.zeros_like(x)])
         task = processor.submit_deserialize([junk], [out], [_key(0)])
@@ -274,9 +274,7 @@ def test_per_tensor_uses_one_scale_per_plane() -> None:
     for per_tensor in (False, True):
         processor = _processor("cpu", per_tensor=per_tensor, groups={0: [_SPLIT]})
         try:
-            sizes[per_tensor] = processor.estimate_serialized_size_for_key(
-                layout, _key(0)
-            )
+            sizes[per_tensor] = processor.estimate_serialized_size(layout, _key(0))
         finally:
             processor.close()
     assert sizes[True] < sizes[False]
@@ -324,20 +322,20 @@ def test_cpu_isa_selection(monkeypatch, flags, env, expected) -> None:
     subset they are built for; the env var can force AVX2 but never AVX-512
     on a CPU without it."""
     # First Party
-    from lmcache.v1.distributed.serde.gha import gha_serde
+    from lmcache.v1.distributed.serde.gha import gha_codec
 
-    monkeypatch.setattr(gha_serde, "_cpu_flags", lambda: flags)
+    monkeypatch.setattr(gha_codec, "_cpu_flags", lambda: flags)
     if env is None:
-        monkeypatch.delenv(gha_serde._CPU_ISA_ENV, raising=False)
+        monkeypatch.delenv(gha_codec._CPU_ISA_ENV, raising=False)
     else:
-        monkeypatch.setenv(gha_serde._CPU_ISA_ENV, env)
-    assert gha_serde._select_cpu_isa() == expected
+        monkeypatch.setenv(gha_codec._CPU_ISA_ENV, env)
+    assert gha_codec._select_cpu_isa() == expected
 
 
 def test_loaded_cpu_module_matches_host() -> None:
     """The serde loads the variant this host supports."""
     # First Party
-    from lmcache.v1.distributed.serde.gha import gha_serde
+    from lmcache.v1.distributed.serde.gha import gha_codec
 
-    assert gha_serde.gha_quant is not None
-    assert gha_serde.gha_quant.isa == gha_serde._select_cpu_isa()
+    assert gha_codec.gha_quant is not None
+    assert gha_codec.gha_quant.isa == gha_codec._select_cpu_isa()

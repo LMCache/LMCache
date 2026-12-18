@@ -210,7 +210,7 @@ sees the temp keys.
 1. `reserve_write(temp_keys, is_temporary=True, layout=ser_layout, mode="new")`
    — temps are write-locked and marked temporary so
    `finish_read` will auto-delete them later. Each temp is sized from its
-   own object's layout and key (`estimate_serialized_size_for_key`), and
+   own object's layout and key (`estimate_serialized_size(layout, key)`), and
    keys with the same size share one `reserve_write` call, so a store
    batch may mix object groups of different shapes.
 2. Serialize runs, filling temps.
