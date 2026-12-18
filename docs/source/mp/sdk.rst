@@ -152,12 +152,14 @@ groups, specify an ``engine_id``. Workers without an ID count as one group.
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
+        # engine_id="your-engine-id",  # Required for multiple engine groups
     )
     q_ctx = lmc_sdk.qcache.connect(
         url="grpc://localhost:6555",
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
+        # engine_id="your-engine-id",  # Required for multiple engine groups
     )
     ...
     kv_ctx.close()
