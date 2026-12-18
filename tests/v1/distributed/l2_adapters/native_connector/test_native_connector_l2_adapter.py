@@ -1646,6 +1646,43 @@ def adapter_with_capacity():
     adp.close()
 
 
+def _strs(keys: list[ObjectKey]) -> list[str]:
+    return [_object_key_to_string(k) for k in keys]
+
+
+class _HeldDeleteConnector(MockNativeConnector):
+    """Runs each delete only when the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held: list[tuple[int, list[str]]] = []
+        self.fail_next = False
+
+    def submit_batch_delete(self, keys: list[str]) -> int:
+        with self._lock:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("submit failed")
+            fid = self._next_id
+            self._next_id += 1
+            self.held.append((fid, list(keys)))
+        return fid
+
+    def wait_held(self) -> list[str]:
+        """Keys of the one held delete."""
+        deadline = time.monotonic() + 5.0
+        while not self.held and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(self.held) == 1, self.held
+        return self.held[0][1]
+
+    def release(self) -> None:
+        with self._lock:
+            fid, keys = self.held.pop(0)
+        results = [self._store.pop(key, None) is not None for key in keys]
+        self._push_completion(fid, True, "", results)
+
+
 class TestUsageTracking:
     def test_get_usage_without_capacity(self, adapter):
         """Without max_capacity_bytes, usage_fraction == -1 (sentinel)."""
@@ -1780,6 +1817,56 @@ class TestUsageTracking:
             while adp.get_usage().total_bytes_used and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert adp.get_usage().total_bytes_used == 0
+        finally:
+            adp.close()
+
+    def test_large_delete_is_submitted_one_chunk_at_a_time(self):
+        """Only one chunk of a large delete is in the backend at a time, so
+        ops submitted meanwhile are not queued behind the whole delete. A key
+        a lookup locks while its chunk is queued is not deleted, and a chunk
+        that fails to submit does not hold back the next one."""
+        client = _HeldDeleteConnector()
+        adp = NativeConnectorL2Adapter(client, _MEMORY_TAGS, max_capacity_gb=1 / 1024)
+        adp._DELETE_CHUNK_KEYS = 2
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            keys = [create_object_key(i) for i in range(7)]
+            adp.submit_store_task(keys, [create_memory_obj(size=100)] * 7)
+            assert wait_for_event_fd(adp.get_store_event_fd())
+            adp.pop_completed_store_tasks()
+            left = 3 * adp.get_usage().total_bytes_used // 7  # keys 2, 4 and 5
+
+            adp.delete(keys)  # stops waiting; chunks [0,1] [2,3] [4,5] [6]
+            assert client.wait_held() == _strs(keys[0:2])
+            adp._locked_keys[keys[2]] += 1  # a lookup hit on key 2
+            client.release()
+            assert client.wait_held() == _strs(keys[3:4])
+            client.fail_next = True  # chunk [4,5] fails to submit
+            client.release()
+            assert client.wait_held() == _strs(keys[6:7])
+            client.release()
+
+            deadline = time.monotonic() + 5.0
+            while adp.get_usage().total_bytes_used > left:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            assert adp.get_usage().total_bytes_used == left
+        finally:
+            adp.close()
+
+    def test_backend_with_delete_workers_gets_one_delete(self):
+        """chunk_deletes=False (a backend with its own delete workers)
+        submits a large delete in one op."""
+        client = _HeldDeleteConnector()
+        adp = NativeConnectorL2Adapter(client, _MEMORY_TAGS, chunk_deletes=False)
+        adp._DELETE_CHUNK_KEYS = 2
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            keys = [create_object_key(i) for i in range(5)]
+            adp.delete(keys)
+            assert client.wait_held() == _strs(keys)
+            client.release()
         finally:
             adp.close()
 
