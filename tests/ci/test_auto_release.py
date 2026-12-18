@@ -549,9 +549,9 @@ def test_partial_publish_reconciliation_and_docker_and_pypi_isolation() -> None:
             "c.whl": {"sha256": "44" * 32, "version": "0.6.0"},
         },
     )
-    actions = {item["filename"]: item["action"] for item in rec["actions"]}
+    actions = {item.filename: item.action for item in rec.actions}
     assert actions == {"a.whl": "SKIP", "b.whl": "RETRY", "c.whl": "HARD_FAIL"}
-    assert rec["hard_fail"] is True
+    assert rec.hard_fail is True
 
     docker_ok = gates.verify_docker_manifest(
         {
@@ -613,6 +613,81 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
     )
     assert real_res.passed is True, real_res.blockers
 
+    # Unset FROM ${MISSING_BASE} must fail closed on stable.
+    unset_from = (
+        "ARG CUDA_VERSION=13.2\n"
+        "FROM ${MISSING_BASE} AS image-release\n"
+        "ARG CUDA_VERSION\n"
+    )
+    assert (
+        gates.inspect_dockerfile_pins(
+            {"docker/Dockerfile": unset_from},
+            is_stable=True,
+            target_stage="image-release",
+        ).passed
+        is False
+    )
+
+    # select_release_anchors ignores variant tags and historical RCs <= latest_stable.
+    anchors = sv.select_release_anchors(
+        releases=[
+            {"tag_name": "v0.6.0-rocm", "draft": False, "prerelease": False},
+            {"tag_name": "v0.6.0rc2", "draft": False, "prerelease": True},
+            {"tag_name": "v0.6.0", "draft": False, "prerelease": False},
+        ],
+        tags={
+            "v0.5.9": SHA_C,
+            "v0.6.0rc2": SHA_A,
+            "v0.6.0": SHA_A,
+        },
+    )
+    assert anchors.latest_stable == "v0.6.0"
+    assert anchors.active_rc_tag is None
+    assert anchors.baseline_sha == SHA_A
+
+    # Immediately after v0.6.0 release at SHA_A, zero new commits on dev must skip.
+    post_stable_plan = sv.plan_rc_cycle(
+        latest_stable=anchors.latest_stable,
+        dev_head_sha=SHA_A,
+        active_rc_tag=anchors.active_rc_tag,
+        active_rc_sha=None,
+        cumulative_prs=[],
+        tags={"v0.5.9": SHA_C, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    assert post_stable_plan.decision == "SKIP_NO_CHANGES"
+    assert post_stable_plan.should_cut_rc is False
+
+    # Orphan stable tag v0.6.0 (while published is v0.5.9) triggers HOLD + resume.
+    orphan_anchors = sv.select_release_anchors(
+        releases=[{"tag_name": "v0.5.9", "draft": False, "prerelease": False}],
+        tags={"v0.5.9": SHA_C, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    assert orphan_anchors.latest_stable == "v0.5.9"
+    assert orphan_anchors.active_rc_tag == "v0.6.0rc2"
+    orphan_plan = sv.plan_rc_cycle(
+        latest_stable=orphan_anchors.latest_stable,
+        dev_head_sha=SHA_B,
+        active_rc_tag=orphan_anchors.active_rc_tag,
+        active_rc_sha=SHA_A,
+        cumulative_prs=[],
+        tags={"v0.5.9": SHA_C, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    assert orphan_plan.decision == "HOLD_STABLE_RECOVERY"
+    assert (
+        sv.validate_promotion_candidate(
+            action="resume_stable",
+            candidate_rc_tag="v0.6.0rc2",
+            approved_sha=SHA_A,
+            rc_tag_sha=SHA_A,
+            draft_target_version="0.6.0",
+            latest_stable="v0.5.9",
+            trusted_branch_contains_sha=True,
+            existing_stable_tag_sha=SHA_A,
+            manifest=None,
+        ).valid
+        is True
+    )
+
     bad_pin = gates.verify_stable_sha_pin(
         approved_sha=SHA_A,
         rc_tag_sha=SHA_A,
@@ -648,6 +723,7 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
         "publication": {
             "stable_tag": True,
             "github_release": True,
+            "pypi": True,
             "docker_latest": False,
         },
     }
@@ -698,9 +774,25 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
     )
     assert (
         sv.verify_stable_completion(
-            {"stable_tag": True, "github_release": True, "docker_latest": True}
+            {
+                "stable_tag": True,
+                "github_release": True,
+                "pypi": True,
+                "docker_latest": True,
+            }
         )
         == sv.ReleaseState.STABLE_RELEASED.value
+    )
+    assert (
+        sv.verify_stable_completion(
+            {
+                "stable_tag": True,
+                "github_release": True,
+                "pypi": False,
+                "docker_latest": True,
+            }
+        )
+        == sv.ReleaseState.STABLE_PARTIAL.value
     )
 
     df_nightly = "FROM nvidia/cuda:latest\nARG TORCH_VERSION=nightly\n"
@@ -795,6 +887,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
 
     jobs = wf["jobs"]
     assert "AUTO_RELEASE_ENABLED" in jobs["plan"]["if"]
+    assert "actions" not in jobs["plan"]["permissions"]
     assert "resume_stable" in jobs["generate-notes"]["if"]
     assert jobs["generate-notes"]["permissions"] == {
         "contents": "read",
@@ -803,6 +896,9 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert jobs["rc-publish"]["environment"] == "rc-release"
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
+    rc_script = "\n".join(s.get("run", "") for s in jobs["rc-publish"]["steps"])
+    assert "/status" in rc_script
+    assert '"tag_name": f"v{target_ver}"' in rc_script
 
     # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
@@ -813,7 +909,13 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert "/collaborators/" not in approve_script
 
     assert "stable-approve" in jobs["stable-promote"]["needs"]
+    assert jobs["stable-promote"]["permissions"]["actions"] == "write"
     assert jobs["stable-promote"]["concurrency"]["cancel-in-progress"] is False
+    promote_script = "\n".join(
+        s.get("run", "") for s in jobs["stable-promote"]["steps"]
+    )
+    assert "git config user.name" in promote_script
+    assert '"rerun"' in promote_script
     promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
     rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))
     assert "RELEASE_BOT_TOKEN" in promote_env

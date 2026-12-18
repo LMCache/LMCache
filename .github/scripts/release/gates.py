@@ -55,6 +55,43 @@ class WheelVerificationResult:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class ArtifactReconcileAction:
+    """Per-artifact decision returned by partial-publish reconciliation."""
+
+    filename: str
+    action: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class PartialPublishReconciliation:
+    """Typed result summarizing SKIP, RETRY, and HARD_FAIL artifact checks."""
+
+    hard_fail: bool
+    actions: list[ArtifactReconcileAction] = field(default_factory=list)
+
+
+def _select_target_stages(
+    stages: list[dict[str, Any]],
+    stage_by_alias: dict[str, dict[str, Any]],
+    target_stage: str | None,
+) -> list[dict[str, Any]]:
+    """Return the ancestor stage chain for target_stage, or all stages."""
+    if not target_stage or target_stage.lower() not in stage_by_alias:
+        return stages
+    selected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    cur: dict[str, Any] | None = stage_by_alias[target_stage.lower()]
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        selected.append(cur)
+        base_alias = str(cur["base"]).lower()
+        cur = stage_by_alias.get(base_alias)
+    selected.reverse()
+    return selected
+
+
 def normalize_package_name(name: str) -> str:
     """Normalize a Python distribution name according to PEP 503.
 
@@ -190,26 +227,6 @@ def verify_stable_sha_pin(
     )
 
 
-def _select_target_stages(
-    stages: list[dict[str, Any]],
-    stage_by_alias: dict[str, dict[str, Any]],
-    target_stage: str | None,
-) -> list[dict[str, Any]]:
-    """Return the ancestor stage chain for target_stage, or all stages."""
-    if not target_stage or target_stage.lower() not in stage_by_alias:
-        return stages
-    selected: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    cur: dict[str, Any] | None = stage_by_alias[target_stage.lower()]
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        selected.append(cur)
-        base_alias = str(cur["base"]).lower()
-        cur = stage_by_alias.get(base_alias)
-    selected.reverse()
-    return selected
-
-
 def inspect_dockerfile_pins(
     dockerfiles_map: dict[str, str],
     *,
@@ -295,9 +312,10 @@ def inspect_dockerfile_pins(
             if base_img.startswith("$"):
                 var_name = base_img.lstrip("$").strip("{}").upper()
                 resolved_base = (global_args.get(var_name) or "").lower()
-                if resolved_base and (
-                    resolved_base.endswith((":nightly", ":latest"))
-                    or ":" not in resolved_base
+                if not resolved_base:
+                    culprits.append(f"{rel_path} (FROM {base_img}=<unset>)")
+                elif resolved_base.endswith((":nightly", ":latest")) or (
+                    ":" not in resolved_base
                 ):
                     culprits.append(f"{rel_path} (FROM {resolved_base})")
                 continue
@@ -432,7 +450,7 @@ def verify_wheel_metadata(
 def reconcile_partial_publish(
     expected_artifacts: list[dict[str, str]],
     registry_artifacts: dict[str, dict[str, str]],
-) -> dict[str, Any]:
+) -> PartialPublishReconciliation:
     """Classify each artifact as SKIP, RETRY, or HARD_FAIL using SHA-256.
 
     Args:
@@ -440,9 +458,9 @@ def reconcile_partial_publish(
         registry_artifacts: Live registry mapping ``filename -> {sha256, version}``.
 
     Returns:
-        Dict with ``hard_fail`` boolean and per-file ``actions`` entries.
+        ``PartialPublishReconciliation`` with ``hard_fail`` and typed actions.
     """
-    actions: list[dict[str, str]] = []
+    actions: list[ArtifactReconcileAction] = []
     has_hard_fail = False
     for art in expected_artifacts:
         fn = art["filename"]
@@ -451,11 +469,11 @@ def reconcile_partial_publish(
         remote = registry_artifacts.get(fn)
         if remote is None:
             actions.append(
-                {
-                    "filename": fn,
-                    "action": "RETRY",
-                    "reason": "Missing from target registry",
-                }
+                ArtifactReconcileAction(
+                    filename=fn,
+                    action="RETRY",
+                    reason="Missing from target registry",
+                )
             )
             continue
         rem_sha = str(remote.get("sha256", "")).lower()
@@ -463,25 +481,25 @@ def reconcile_partial_publish(
         if rem_ver != exp_ver or rem_sha != exp_sha:
             has_hard_fail = True
             actions.append(
-                {
-                    "filename": fn,
-                    "action": "HARD_FAIL",
-                    "reason": (
+                ArtifactReconcileAction(
+                    filename=fn,
+                    action="HARD_FAIL",
+                    reason=(
                         f"Registry mismatch for {fn}: remote=(ver={rem_ver}, "
                         f"sha256={rem_sha[:12]}), expected=(ver={exp_ver}, "
                         f"sha256={exp_sha[:12]})"
                     ),
-                }
+                )
             )
         else:
             actions.append(
-                {
-                    "filename": fn,
-                    "action": "SKIP",
-                    "reason": "SHA256 and version match remote registry",
-                }
+                ArtifactReconcileAction(
+                    filename=fn,
+                    action="SKIP",
+                    reason="SHA256 and version match remote registry",
+                )
             )
-    return {"hard_fail": has_hard_fail, "actions": actions}
+    return PartialPublishReconciliation(hard_fail=has_hard_fail, actions=actions)
 
 
 def verify_docker_manifest(
@@ -636,8 +654,8 @@ def main(argv: list[str] | None = None) -> int:
         out = reconcile_partial_publish(
             data["expected_artifacts"], data["registry_artifacts"]
         )
-        print(json.dumps(out, indent=2))
-        return 1 if out["hard_fail"] else 0
+        print(json.dumps(asdict(out), indent=2))
+        return 1 if out.hard_fail else 0
 
     if args.cmd == "verify-docker-manifest":
         payload = json.loads(args.input.read_text(encoding="utf-8"))

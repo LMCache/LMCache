@@ -124,11 +124,14 @@ RC vs. Stable Quality Gates
   3. Enforce 4-way SHA parity:
      ``approved_sha == rc_tag_sha == build_source_sha == stable_tag_sha``.
   4. Reject ``nightly``, ``latest``, or unset build pins in ``docker/Dockerfile``
-     along the ``image-release`` stage chain.
+     along the ``image-release`` stage chain (variant Dockerfiles such as
+     ``Dockerfile.lightweight``, ``Dockerfile.standalone``, and
+     ``Dockerfile.sglang`` keep upstream base tags per ``publish.yml``).
   5. Persist ``STABLE_PUBLISHING`` before creating the immutable stable tag,
-     publish via ``RELEASE_BOT_TOKEN`` so ``publish.yml`` runs, and mark
-     ``STABLE_RELEASED`` only once Docker ``latest`` parity is verified
-     (otherwise ``STABLE_PARTIAL`` for ``resume_stable`` recovery).
+     publish via ``RELEASE_BOT_TOKEN`` so ``publish.yml`` runs, poll
+     ``publish.yml`` completion, and mark ``STABLE_RELEASED`` only once PyPI and
+     Docker ``latest`` parity are verified (otherwise ``STABLE_PARTIAL`` so
+     ``resume_stable`` can rerun failed ``publish.yml`` jobs and recover).
 
 Artifact Integrity and Registry Isolation
 -----------------------------------------

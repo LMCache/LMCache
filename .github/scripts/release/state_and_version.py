@@ -26,6 +26,28 @@ HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MINOR_LABELS = frozenset({"breaking", "release:minor"})
 
 
+def _pr_triggers_minor(pr: dict[str, Any]) -> str | None:
+    """Return a concise reason string if a PR requires a minor version bump."""
+    labels = {
+        str(lbl).strip().lower() for lbl in pr.get("labels", []) if str(lbl).strip()
+    }
+    matched_labels = sorted(labels & MINOR_LABELS)
+    if matched_labels:
+        return f"PR #{pr.get('number', '?')} label={','.join(matched_labels)}"
+    title = str(pr.get("title", ""))
+    if BREAKING_TITLE_RE.match(title):
+        return f"PR #{pr.get('number', '?')} breaking-title"
+    body = str(pr.get("body", ""))
+    if BREAKING_BODY_RE.search(body):
+        return f"PR #{pr.get('number', '?')} BREAKING CHANGE footer"
+    return None
+
+
+def _load_json_file(path: Path) -> dict[str, Any]:
+    """Read and parse a UTF-8 JSON object from disk."""
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 class ReleaseState(str, Enum):
     """Lifecycle states for an automated RC and manual stable release cycle."""
 
@@ -48,7 +70,17 @@ class ReleaseTag:
 
     @classmethod
     def parse(cls, raw: str) -> "ReleaseTag":
-        """Parse an immutable vX.Y.Z or vX.Y.ZrcN git tag."""
+        """Parse an immutable ``vX.Y.Z`` or ``vX.Y.ZrcN`` git tag.
+
+        Args:
+            raw: Tag name starting with ``v``.
+
+        Returns:
+            Parsed ``ReleaseTag`` instance.
+
+        Raises:
+            ValueError: If the tag does not match ``vX.Y.Z`` or ``vX.Y.ZrcN``.
+        """
         text = raw.strip()
         match = TAG_RE.fullmatch(text)
         if not match:
@@ -65,7 +97,17 @@ class ReleaseTag:
 
     @classmethod
     def parse_base_version(cls, raw: str) -> "ReleaseTag":
-        """Parse a stable target version X.Y.Z or vX.Y.Z (no rc, dev, or local)."""
+        """Parse a stable target version ``X.Y.Z`` or ``vX.Y.Z``.
+
+        Args:
+            raw: Version string without ``rc``, ``.dev``, or ``+local``.
+
+        Returns:
+            Parsed stable ``ReleaseTag`` with ``rc=None``.
+
+        Raises:
+            ValueError: If the input is not a clean ``X.Y.Z`` stable version.
+        """
         text = raw.strip()
         match = BASE_RE.fullmatch(text)
         if not match:
@@ -90,11 +132,11 @@ class ReleaseTag:
         return self.rc is None
 
     def base_tuple(self) -> tuple[int, int, int]:
-        """Return the (major, minor, patch) tuple."""
+        """Return the ``(major, minor, patch)`` integer tuple."""
         return (self.major, self.minor, self.patch)
 
     def sort_key(self) -> tuple[int, int, int, int, int]:
-        """Return PEP 440 order key where X.Y.ZrcN precedes X.Y.Z."""
+        """Return PEP 440 order key where ``X.Y.ZrcN`` precedes ``X.Y.Z``."""
         return (
             self.major,
             self.minor,
@@ -104,17 +146,17 @@ class ReleaseTag:
         )
 
     def base_str(self) -> str:
-        """Return X.Y.Z without leading v or rc suffix."""
+        """Return ``X.Y.Z`` without leading ``v`` or ``rc`` suffix."""
         return f"{self.major}.{self.minor}.{self.patch}"
 
     def version_str(self) -> str:
-        """Return PEP 440 version string without leading v."""
+        """Return PEP 440 version string without leading ``v``."""
         if self.rc is None:
             return self.base_str()
         return f"{self.base_str()}rc{self.rc}"
 
     def tag_name(self) -> str:
-        """Return git tag name prefixed with v."""
+        """Return git tag name prefixed with ``v``."""
         return f"v{self.version_str()}"
 
     def to_stable(self) -> "ReleaseTag":
@@ -122,7 +164,17 @@ class ReleaseTag:
         return ReleaseTag(self.major, self.minor, self.patch, rc=None)
 
     def with_rc(self, rc_num: int) -> "ReleaseTag":
-        """Return an RC tag for this base version."""
+        """Return an RC tag for this base version.
+
+        Args:
+            rc_num: Positive release candidate counter (>= 1).
+
+        Returns:
+            ``ReleaseTag`` with ``rc=rc_num``.
+
+        Raises:
+            ValueError: If ``rc_num < 1``.
+        """
         if rc_num < 1:
             raise ValueError(f"RC number must be >= 1, got {rc_num}")
         return ReleaseTag(self.major, self.minor, self.patch, rc=rc_num)
@@ -146,6 +198,15 @@ class ReleaseTag:
         if not isinstance(other, ReleaseTag):
             return NotImplemented
         return self.sort_key() >= other.sort_key()
+
+
+@dataclass(frozen=True)
+class ReleaseAnchors:
+    """Resolved stable release anchor, active RC tag, and baseline commit SHA."""
+
+    latest_stable: str
+    active_rc_tag: str | None
+    baseline_sha: str | None
 
 
 @dataclass(frozen=True)
@@ -203,7 +264,7 @@ class CyclePlan:
 
 @dataclass(frozen=True)
 class CandidateValidationResult:
-    """Validation result for promote_stable and resume_stable."""
+    """Validation result for ``promote_stable`` and ``resume_stable``."""
 
     valid: bool
     action: str
@@ -213,21 +274,58 @@ class CandidateValidationResult:
     errors: list[str] = field(default_factory=list)
 
 
-def _pr_triggers_minor(pr: dict[str, Any]) -> str | None:
-    """Return a concise reason string if a PR requires a minor bump."""
-    labels = {
-        str(lbl).strip().lower() for lbl in pr.get("labels", []) if str(lbl).strip()
-    }
-    matched_labels = sorted(labels & MINOR_LABELS)
-    if matched_labels:
-        return f"PR #{pr.get('number', '?')} label={','.join(matched_labels)}"
-    title = str(pr.get("title", ""))
-    if BREAKING_TITLE_RE.match(title):
-        return f"PR #{pr.get('number', '?')} breaking-title"
-    body = str(pr.get("body", ""))
-    if BREAKING_BODY_RE.search(body):
-        return f"PR #{pr.get('number', '?')} BREAKING CHANGE footer"
-    return None
+def select_release_anchors(
+    releases: list[dict[str, Any]],
+    tags: dict[str, str],
+) -> ReleaseAnchors:
+    """Compute latest published stable release, active RC, and baseline SHA.
+
+    Derives ``latest_stable`` strictly from published non-draft, non-prerelease
+    GitHub releases so orphan git tags are detected rather than treated as live,
+    and ignores historical RC tags from already-released stable versions.
+
+    Args:
+        releases: List of GitHub release dicts with ``tag_name``, ``draft``,
+            and ``prerelease``.
+        tags: Mapping of git tag name to peeled commit SHA.
+
+    Returns:
+        ``ReleaseAnchors`` containing ``latest_stable``, ``active_rc_tag``,
+        and ``baseline_sha``.
+    """
+    stable_rels: list[ReleaseTag] = []
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        raw_tag = str(rel.get("tag_name") or "").strip()
+        try:
+            parsed = ReleaseTag.parse(raw_tag)
+        except ValueError:
+            continue
+        if parsed.is_stable:
+            stable_rels.append(parsed)
+
+    latest_tag = max(stable_rels) if stable_rels else ReleaseTag(0, 0, 0)
+    latest_stable = latest_tag.tag_name()
+
+    active_rc_candidates: list[ReleaseTag] = []
+    for tag_name in tags:
+        try:
+            parsed = ReleaseTag.parse(tag_name)
+        except ValueError:
+            continue
+        if parsed.is_rc and parsed.to_stable() > latest_tag:
+            active_rc_candidates.append(parsed)
+
+    active_rc_tag = (
+        max(active_rc_candidates).tag_name() if active_rc_candidates else None
+    )
+    baseline_sha = tags.get(active_rc_tag) if active_rc_tag else tags.get(latest_stable)
+    return ReleaseAnchors(
+        latest_stable=latest_stable,
+        active_rc_tag=active_rc_tag,
+        baseline_sha=baseline_sha,
+    )
 
 
 def resolve_target_version(
@@ -238,7 +336,25 @@ def resolve_target_version(
     confirm_downgrade: bool = False,
     existing_rc_tags: list[str] | None = None,
 ) -> VersionResolution:
-    """Resolve the next target version monotonically from cumulative changes."""
+    """Resolve the next target version monotonically from cumulative changes.
+
+    Args:
+        latest_stable: Latest published stable release tag (e.g. ``v0.5.9``).
+        active_rc_tag: Current active RC tag strictly newer than
+            ``latest_stable``, or None.
+        cumulative_prs: Merged PR dicts since ``latest_stable`` containing
+            ``number``, ``title``, ``labels``, and optional ``body``.
+        draft_override: Optional explicit target stable override (``X.Y.Z``).
+        confirm_downgrade: Explicit confirmation required when ``draft_override``
+            is lower than ``active_rc_tag`` base version.
+        existing_rc_tags: Known RC tag names to prevent RC counter collisions.
+
+    Returns:
+        ``VersionResolution`` with computed/resolved version and next RC tag.
+
+    Raises:
+        ValueError: If inputs contain invalid versions or unconfirmed downgrades.
+    """
     stable_tag = ReleaseTag.parse(latest_stable)
     if not stable_tag.is_stable:
         raise ValueError(f"latest_stable must be a stable tag, got {latest_stable!r}")
@@ -255,7 +371,7 @@ def resolve_target_version(
             minor_reasons.append(reason)
 
     if minor_reasons:
-        # Never auto-jump 0.x -> 1.0.0; minor bumps increment the minor component.
+        # Never auto-jump 0.x -> 1.0.0; minor bumps increment minor component.
         computed_tag = ReleaseTag(stable_tag.major, stable_tag.minor + 1, 0)
     else:
         computed_tag = ReleaseTag(
@@ -316,7 +432,17 @@ def resolve_target_version(
 
 
 def parse_manifest(text: str | None) -> dict[str, Any] | None:
-    """Extract and validate the embedded release manifest JSON, if present."""
+    """Extract and validate the embedded release manifest JSON if present.
+
+    Args:
+        text: Release Markdown body potentially containing manifest markers.
+
+    Returns:
+        Parsed manifest dict (schema_version == 1), or None when absent.
+
+    Raises:
+        ValueError: If manifest markers are malformed or state is invalid.
+    """
     if not text:
         return None
     start_idx = text.find(MANIFEST_START)
@@ -342,7 +468,17 @@ def parse_manifest(text: str | None) -> dict[str, Any] | None:
 
 
 def render_manifest(manifest: dict[str, Any]) -> str:
-    """Render a schema v1 release manifest wrapped in hidden HTML markers."""
+    """Render a schema v1 release manifest wrapped in hidden HTML markers.
+
+    Args:
+        manifest: Manifest dictionary containing at least ``state``.
+
+    Returns:
+        HTML-comment wrapped JSON string bounded by ``RELEASE_MANIFEST`` markers.
+
+    Raises:
+        ValueError: If ``manifest["state"]`` is not a valid ``ReleaseState``.
+    """
     payload = dict(manifest)
     payload.setdefault("schema_version", 1)
     state = payload.get("state")
@@ -352,6 +488,30 @@ def render_manifest(manifest: dict[str, Any]) -> str:
     return f"{MANIFEST_START}\n<!--\n{encoded}\n-->\n{MANIFEST_END}"
 
 
+def verify_stable_completion(publication_flags: dict[str, Any]) -> str:
+    """Return ``STABLE_RELEASED`` iff all required publication steps completed.
+
+    Args:
+        publication_flags: Mapping with ``stable_tag``, ``github_release``,
+            ``pypi``, and ``docker_latest`` booleans.
+
+    Returns:
+        ``ReleaseState.STABLE_RELEASED.value`` when complete, otherwise
+        ``ReleaseState.STABLE_PARTIAL.value``.
+    """
+    complete = bool(
+        publication_flags.get("stable_tag")
+        and publication_flags.get("github_release")
+        and publication_flags.get("pypi")
+        and publication_flags.get("docker_latest")
+    )
+    return (
+        ReleaseState.STABLE_RELEASED.value
+        if complete
+        else ReleaseState.STABLE_PARTIAL.value
+    )
+
+
 def detect_unfinished_stable(
     draft_release: dict[str, Any] | None,
     published_stable: dict[str, Any] | None,
@@ -359,7 +519,18 @@ def detect_unfinished_stable(
     latest_stable: str,
     registries: dict[str, Any] | None = None,
 ) -> UnfinishedStableReport:
-    """Detect unfinished stable publications across Draft, Published, tags, and PyPI."""
+    """Detect unfinished stable publications across Draft, Published, tags, and PyPI.
+
+    Args:
+        draft_release: Active Draft release dict, or None.
+        published_stable: Latest published stable release dict, or None.
+        tags: Mapping of git tag name to commit SHA.
+        latest_stable: Latest published stable release tag name.
+        registries: Optional mapping of registry name to published version lists.
+
+    Returns:
+        ``UnfinishedStableReport`` describing any unfinished or orphan stable state.
+    """
     latest_tag = ReleaseTag.parse(latest_stable)
 
     for rel_label, rel in (
@@ -391,6 +562,7 @@ def detect_unfinished_stable(
         if state == ReleaseState.STABLE_RELEASED.value and not (
             pub.get("stable_tag")
             and pub.get("github_release")
+            and pub.get("pypi", True)
             and pub.get("docker_latest")
         ):
             return UnfinishedStableReport(
@@ -468,7 +640,23 @@ def reconcile_active_rc(
     retry_count: int = 0,
     max_retries: int = 3,
 ) -> ReconcilePlan:
-    """Inspect only the active RC for missing targets; older RCs stay superseded."""
+    """Inspect only the active RC for missing targets; older RCs stay superseded.
+
+    Args:
+        active_rc_tag: Active RC tag name, or None.
+        active_rc_sha: Expected commit SHA recorded for the active RC.
+        rc_tag_sha: Resolved git commit SHA for ``active_rc_tag``.
+        pre_release_exists: Whether the GitHub pre-release exists.
+        pypi_published: Whether PyPI has the active RC artifacts.
+        docker_published: Whether Docker Hub has the active RC manifest.
+        older_rc_tags: Older RC tag names marked superseded.
+        retry_count: Number of prior reconcile attempts for ``active_rc_tag``.
+        max_retries: Threshold at which to alert rather than retry.
+
+    Returns:
+        ``ReconcilePlan`` indicating ``NONE``, ``RETRY_ACTIVE_RC``,
+        ``ALERT_MAX_RETRIES``, or ``HARD_FAIL_SHA_CONFLICT``.
+    """
     superseded = sorted(older_rc_tags or [])
     if not active_rc_tag:
         return ReconcilePlan(
@@ -548,7 +736,35 @@ def plan_rc_cycle(
     max_retries: int = 3,
     explicit_regeneration: bool = False,
 ) -> CyclePlan:
-    """Compute the deterministic action plan for an automated RC cycle."""
+    """Compute the deterministic action plan for an automated RC cycle.
+
+    When ``active_rc_tag`` is None (start of a new cycle right after a stable
+    release), compares ``dev_head_sha`` against ``tags.get(latest_stable)`` so
+    zero-commit cycles are skipped cleanly.
+
+    Args:
+        latest_stable: Latest published stable release tag.
+        dev_head_sha: Commit SHA at ``origin/dev``.
+        active_rc_tag: Active RC tag strictly newer than ``latest_stable``, or None.
+        active_rc_sha: Commit SHA of ``active_rc_tag``, or None.
+        cumulative_prs: Merged PR dicts since ``latest_stable``.
+        tags: Mapping of git tag name to peeled commit SHA.
+        draft_release: Active Draft release dict, or None.
+        published_stable: Latest published stable release dict, or None.
+        registries: Optional registry version lists.
+        draft_override: Optional explicit version override.
+        confirm_downgrade: Explicit confirmation for downgrading active RC base.
+        frozen: True when Draft ``RELEASE_CONTROL`` has freeze enabled.
+        pre_release_exists: Whether active RC pre-release exists on GitHub.
+        pypi_published: Whether active RC artifacts exist on PyPI.
+        docker_published: Whether active RC image manifest exists on Docker Hub.
+        retry_count: Prior reconcile retry count for active RC.
+        max_retries: Retry alert threshold.
+        explicit_regeneration: Force RC creation when True.
+
+    Returns:
+        ``CyclePlan`` describing whether to hold, skip, freeze, or cut RC.
+    """
     unfinished = detect_unfinished_stable(
         draft_release=draft_release,
         published_stable=published_stable,
@@ -620,6 +836,7 @@ def plan_rc_cycle(
         existing_rc_tags=all_rc_tags,
     )
 
+    baseline_sha = active_rc_sha or tags.get(latest_stable)
     if frozen:
         return CyclePlan(
             decision="FROZEN",
@@ -627,7 +844,7 @@ def plan_rc_cycle(
             latest_stable=latest_stable,
             target_version=ver.resolved,
             next_rc_tag=None,
-            target_sha=active_rc_sha or dev_head_sha,
+            target_sha=baseline_sha or dev_head_sha,
             prev_rc_tag=active_rc_tag,
             version_resolution=ver,
             reconcile=reconcile,
@@ -635,9 +852,7 @@ def plan_rc_cycle(
             reason="Draft RELEASE_CONTROL has Freeze automatic RC generation enabled.",
         )
 
-    new_commits = active_rc_sha is None or (
-        dev_head_sha.lower() != active_rc_sha.lower()
-    )
+    new_commits = baseline_sha is None or (dev_head_sha.lower() != baseline_sha.lower())
     if not (new_commits or ver.target_changed or explicit_regeneration):
         return CyclePlan(
             decision="SKIP_NO_CHANGES",
@@ -650,7 +865,9 @@ def plan_rc_cycle(
             version_resolution=ver,
             reconcile=reconcile,
             unfinished_stable=unfinished,
-            reason=("No new commits since active RC and target version is unchanged."),
+            reason=(
+                "No new commits since active baseline and target version is unchanged."
+            ),
         )
 
     return CyclePlan(
@@ -684,7 +901,23 @@ def validate_promotion_candidate(
     manifest: dict[str, Any] | None = None,
     revoked_candidates: list[str] | None = None,
 ) -> CandidateValidationResult:
-    """Validate candidate RC tag, Draft match, branch ancestry, and SHA integrity."""
+    """Validate candidate RC tag, Draft match, branch ancestry, and SHA integrity.
+
+    Args:
+        action: ``promote_stable`` or ``resume_stable``.
+        candidate_rc_tag: Candidate RC tag name (``vX.Y.ZrcN``).
+        approved_sha: 40-char hex commit SHA approved by the maintainer.
+        rc_tag_sha: Resolved git commit SHA for ``candidate_rc_tag``.
+        draft_target_version: Target version on Draft/Published release, or None.
+        latest_stable: Latest published stable release tag name.
+        trusted_branch_contains_sha: Whether ``approved_sha`` descends into dev.
+        existing_stable_tag_sha: Commit SHA if stable tag already exists.
+        manifest: Existing release manifest dict, or None.
+        revoked_candidates: List of revoked RC tag names.
+
+    Returns:
+        ``CandidateValidationResult`` with ``valid`` flag and any ``errors``.
+    """
     errors: list[str] = []
     if action not in {"promote_stable", "resume_stable"}:
         errors.append(f"Unsupported promotion action {action!r}")
@@ -757,13 +990,23 @@ def validate_promotion_candidate(
             )
     elif action == "resume_stable":
         if not manifest:
-            errors.append("resume_stable requires an existing release manifest")
+            orphan_recovery = (
+                existing_stable_tag_sha is not None
+                and existing_stable_tag_sha.strip().lower() == approved_norm
+                and rc_tag.to_stable() > stable_latest
+            )
+            if not orphan_recovery:
+                errors.append(
+                    "resume_stable requires an existing release manifest or "
+                    "matching orphan stable tag at approved_sha"
+                )
         else:
             state = manifest.get("state")
             pub = manifest.get("publication", {})
             incomplete_released = state == ReleaseState.STABLE_RELEASED.value and not (
                 pub.get("stable_tag")
                 and pub.get("github_release")
+                and pub.get("pypi", True)
                 and pub.get("docker_latest")
             )
             if (
@@ -803,34 +1046,6 @@ def validate_promotion_candidate(
         approved_sha=approved_norm,
         errors=errors,
     )
-
-
-def verify_stable_completion(publication_flags: dict[str, Any]) -> str:
-    """Return STABLE_RELEASED iff all required publication steps completed.
-
-    Args:
-        publication_flags: Mapping containing ``stable_tag``, ``github_release``,
-            and ``docker_latest`` booleans.
-
-    Returns:
-        ``ReleaseState.STABLE_RELEASED.value`` when complete, otherwise
-        ``ReleaseState.STABLE_PARTIAL.value``.
-    """
-    complete = bool(
-        publication_flags.get("stable_tag")
-        and publication_flags.get("github_release")
-        and publication_flags.get("docker_latest")
-    )
-    return (
-        ReleaseState.STABLE_RELEASED.value
-        if complete
-        else ReleaseState.STABLE_PARTIAL.value
-    )
-
-
-def _load_json_file(path: Path) -> dict[str, Any]:
-    """Read and parse a UTF-8 JSON object from disk."""
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
