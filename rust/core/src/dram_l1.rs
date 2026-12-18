@@ -12,6 +12,12 @@ type Obj = Py<PyAny>;
 type Keys = Vec<Obj>;
 type Rows = PyResult<Py<PyDict>>;
 
+#[derive(Default)]
+struct Index {
+    entries: HashMap<ObjectKeyIdentity, Entry>,
+    closed: bool,
+}
+
 struct Entry {
     key: Obj,
     buffer: Obj,
@@ -93,7 +99,7 @@ pub(super) struct RustDramL1Manager {
     listener_lock: Obj,
     events: Mutex<VecDeque<(&'static str, Keys)>>,
     dispatching: Mutex<()>,
-    index: Mutex<HashMap<ObjectKeyIdentity, Entry>>,
+    index: Mutex<Index>,
 }
 
 fn count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -118,7 +124,7 @@ fn identity(key: &Bound<'_, PyAny>) -> PyResult<ObjectKeyIdentity> {
 impl RustDramL1Manager {
     fn bytes(&self, py: Python<'_>, filter: fn(&Entry) -> bool) -> usize {
         let index = self.index.lock_py_attached(py).unwrap();
-        index.values().filter(|e| filter(e)).map(|e| e.size).sum()
+        index.entries.values().filter(|e| filter(e)).map(|e| e.size).sum()
     }
 
     fn with_listener_lock<T>(
@@ -182,7 +188,7 @@ impl RustDramL1Manager {
         let mut changes = Vec::with_capacity(validated.len());
         for (id, key) in validated {
             let mut buffer = None;
-            let result = index.get(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
+            let result = index.entries.get(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
                 let mut staged = Entry {
                     key: entry.key.clone_ref(py),
                     buffer: entry.buffer.clone_ref(py),
@@ -217,9 +223,9 @@ impl RustDramL1Manager {
         }
         for (id, change) in changes {
             if let Some(entry) = change {
-                index.insert(id, entry);
+                index.entries.insert(id, entry);
             } else {
-                let old = index.remove(&id).unwrap();
+                let old = index.entries.remove(&id).unwrap();
                 deleted.push(old.key);
                 free.push(old.buffer);
             }
@@ -286,9 +292,16 @@ impl RustDramL1Manager {
         let mut seen = std::collections::HashSet::new();
         let rejected = self.errors.getattr(py, "KEY_NOT_WRITABLE")?;
         let mut index = self.index.lock_py_attached(py).unwrap();
+        if index.closed {
+            drop(index);
+            for key in keys {
+                rows.set_item(key, (&rejected, py.None()))?;
+            }
+            return Ok(rows.unbind());
+        }
         for (key, temporary) in keys.into_iter().zip(is_temporary) {
             let id = identity(key.bind(py))?;
-            if index.contains_key(&id) {
+            if index.entries.contains_key(&id) {
                 rows.set_item(key, (&rejected, py.None()))?;
             } else if seen.insert(id.clone()) {
                 pending.push((id, key, temporary));
@@ -334,7 +347,7 @@ impl RustDramL1Manager {
             }
             return Err(err);
         }
-        index.extend(staged);
+        index.entries.extend(staged);
         self.enqueue("on_l1_keys_reserved_write", wrote);
         drop(index);
         self.dispatch(py)?;
@@ -394,7 +407,7 @@ impl RustDramL1Manager {
     #[pyo3(signature=(force=false))]
     fn clear(&self, py: Python<'_>, force: bool) -> PyResult<()> {
         let index = self.index.lock_py_attached(py).unwrap();
-        let keys = index.values().map(|e| e.key.clone_ref(py)).collect();
+        let keys = index.entries.values().map(|e| e.key.clone_ref(py)).collect();
         drop(index);
         self.delete(py, keys, force)?;
         Ok(())
@@ -404,6 +417,7 @@ impl RustDramL1Manager {
         let id = identity(key)?;
         let index = self.index.lock_py_attached(key.py()).unwrap();
         Ok(index
+            .entries
             .get(&id)
             .is_some_and(|e| e.writer.is_none() && e.readers == 0))
     }
@@ -411,7 +425,7 @@ impl RustDramL1Manager {
     fn track_prefetch_locked(&self, py: Python<'_>, keys: Keys) -> PyResult<()> {
         let mut index = self.index.lock_py_attached(py).unwrap();
         for key in keys {
-            if let Some(e) = index.get_mut(&identity(key.bind(py))?) {
+            if let Some(e) = index.entries.get_mut(&identity(key.bind(py))?) {
                 e.prefetched = e.readers > 0;
             }
         }
@@ -476,15 +490,15 @@ impl RustDramL1Manager {
         let status = PyDict::new(py);
         let (used, total) = self.get_memory_usage(py)?;
         let index = self.index.lock_py_attached(py).unwrap();
-        let writes = index.values().filter(|e| e.writer.is_some()).count();
-        let reads = index.values().filter(|e| e.readers > 0).count();
+        let writes = index.entries.values().filter(|e| e.writer.is_some()).count();
+        let reads = index.entries.values().filter(|e| e.readers > 0).count();
         status.set_item("implementation", "rust")?;
         status.set_item("rust_core_loaded", true)?;
         status.set_item("backend", "dram")?;
         status.set_item("is_healthy", self.memcheck(py)?)?;
         status.set_item("memory_used_bytes", used)?;
         status.set_item("memory_total_bytes", total)?;
-        status.set_item("total_object_count", index.len())?;
+        status.set_item("total_object_count", index.entries.len())?;
         status.set_item("write_locked_count", writes)?;
         status.set_item("staging_object_count", writes)?;
         status.set_item("read_locked_count", reads)?;
@@ -493,7 +507,18 @@ impl RustDramL1Manager {
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.with_listener_lock(py, || self.listeners.call_method0(py, "clear"))?;
-        self.clear(py, true)?;
+        let entries = {
+            let mut index = self.index.lock_py_attached(py).unwrap();
+            if index.closed {
+                return Ok(());
+            }
+            index.closed = true;
+            std::mem::take(&mut index.entries)
+        };
+        let buffers: Vec<_> = entries.into_values().map(|entry| entry.buffer).collect();
+        if !buffers.is_empty() {
+            self.pool.call_method1(py, "free", (buffers,))?;
+        }
         self.pool.call_method0(py, "close")?;
         Ok(())
     }

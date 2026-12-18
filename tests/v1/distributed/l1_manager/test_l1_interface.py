@@ -16,6 +16,7 @@ from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.distributed.memory_manager import L1MemoryManager
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -226,6 +227,42 @@ def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
         assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
         assert l1.get_memory_usage()[0] == initial
         assert l1.reserve_read([obj_key])[obj_key] == (L1Error.KEY_NOT_EXIST, None)
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_close_rejects_concurrent_write(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert l1.reserve_write([key(1)], [False], LAYOUT)[key(1)][0] is L1Error.SUCCESS
+    draining = Event()
+    resume = Event()
+    original_free = L1MemoryManager.free
+
+    def blocking_free(
+        manager: L1MemoryManager, buffers: list[memory_management.MemoryObj]
+    ) -> None:
+        draining.set()
+        assert resume.wait(timeout=5)
+        original_free(manager, buffers)
+
+    monkeypatch.setattr(L1MemoryManager, "free", blocking_free)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        closing = pool.submit(l1.close)
+        try:
+            assert draining.wait(timeout=5)
+            assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)] == (
+                L1Error.KEY_NOT_WRITABLE,
+                None,
+            )
+        finally:
+            resume.set()
+        closing.result(timeout=5)
+
+    assert l1.get_staging_memory_usage() == 0
+    assert l1.reserve_write([key(3)], [False], LAYOUT)[key(3)] == (
+        L1Error.KEY_NOT_WRITABLE,
+        None,
+    )
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
