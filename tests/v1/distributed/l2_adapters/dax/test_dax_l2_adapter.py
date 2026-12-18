@@ -30,7 +30,6 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L2AdapterListener
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -60,9 +59,20 @@ from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
 )
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec, wait_for_prefetch_result
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    record_l1_managers,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
 
 _DEFAULT_SHAPE = torch.Size([2, 4, 8])
 
@@ -1367,10 +1377,12 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
             assert torch.all(results[0].tensor == 11)
 
         assert adapter.report_status()["locked_key_count"] == 0
-        assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_IS_LOCKED
+        # Still read-locked: the delete keeps it.
+        assert delete_l1_keys(sm, [key]) == (0, 1)
 
         sm.finish_read([key])
-        assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_NOT_EXIST
+        # After the last release the key is no longer in L1.
+        assert delete_l1_keys(sm, [key]) == (0, 0)
     finally:
         sm.close()
 

@@ -37,6 +37,8 @@ from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 from tests.v1.distributed.utils import (
     delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
     should_use_lazy_alloc,
     single_row_spec,
     wait_until,
@@ -61,6 +63,11 @@ except ImportError:
 # =============================================================================
 # Fixtures
 # =============================================================================
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -202,7 +209,7 @@ def write_keys_and_wait_for_l2(
     ok = wait_for_condition(
         lambda: all(
             adapter.debug_has_key(key)  # type: ignore[attr-defined]
-            and sm.l1_managers()[0].is_key_evictable(key)
+            and l1_managers_of(sm)[0].is_key_evictable(key)
             for key in keys
         ),
         timeout=10.0,
@@ -863,7 +870,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, keys, basic_layout)
 
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0, f"L1 should be empty after clear, but {used} bytes used"
 
         # Prefetch — L1 has 0 hits, L2 should have all 5
@@ -893,7 +900,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete only keys 2, 3, 4 from L1 so they must come from L2
-        sm.l1_managers()[0].delete(l2_only_keys)
+        assert delete_l1_keys(sm, l2_only_keys) == (len(l2_only_keys), 0)
 
         # Prefetch all 5 keys: first 2 from L1, next 3 from L2
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -941,8 +948,7 @@ class TestStorageManagerL2Prefetch:
         assert wait_for_prefetch_status(sm, handle) == 3
         sm.finish_read(keys)
 
-        l1 = sm.l1_managers()[0]
-        freed = wait_for_condition(lambda: l1.get_memory_usage()[0] == 0, timeout=1.0)
+        freed = wait_for_condition(lambda: sm.get_l1_usage()[0] == 0, timeout=1.0)
         assert freed is not stays_in_l1
         sm.close()
 
@@ -1068,7 +1074,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, keys_to_write, basic_layout)
 
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0, f"L1 should be empty after clear, but {used} bytes used"
 
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -1099,7 +1105,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete keys {2,3,4} from L1 only, keeping them in L2
-        sm.l1_managers()[0].delete(all_keys[2:])
+        assert delete_l1_keys(sm, all_keys[2:]) == (3, 0)
 
         # Prefetch: L1 prefix hits = 2 (keys 0,1), L2 loads {2,3,4} → total = 5
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -1183,7 +1189,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete chunks 2-3 of both groups from L1, keeping them in L2
-        sm.l1_managers()[0].delete(full_keys[2:] + sw_keys[2:])
+        assert delete_l1_keys(sm, full_keys[2:] + sw_keys[2:]) == (4, 0)
 
         # Prefetch: L1 has chunks 0-1, L2 should provide chunks 2-3
         handle = sm.submit_prefetch_task(
@@ -1323,7 +1329,7 @@ class TestFailureEventProduction:
             # ``delete`` enforces. This simulates the exact TOCTOU
             # anomaly the metric is designed to catch: reserve_read acquired
             # a lock, but the key vanished before unsafe_read.
-            del sm.l1_managers()[0]._objects[keys[1]]
+            del l1_managers_of(sm)[0]._objects[keys[1]]
 
             # Now attempt to read — unsafe_read should find the middle key
             # missing, emitting L1_READ_FAILED(during=l1_retrieve,
@@ -1501,7 +1507,7 @@ class TestStorageManagerSparsePrefetch:
         existing = [all_keys[i] for i in (0, 1, 3, 4)]
         write_keys_and_wait_for_l2(sm, existing, basic_layout)
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0
 
         handle = sm.submit_prefetch_task(

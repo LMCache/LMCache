@@ -4,7 +4,7 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, cast
 import threading
 import time
@@ -33,7 +33,11 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import (
+    L1ManagerId,
+    L1ManagerInterface,
+    L1MemoryInfo,
+)
 from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
@@ -54,6 +58,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+    from lmcache.v1.distributed.storage_manager import StorageManager
 
 logger = init_logger(__name__)
 
@@ -68,6 +73,31 @@ _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.
 
 # L1 writer tag of objects a peer writes into this instance.
 _P2P_WRITE_TAG = "p2p"
+
+
+def _find_p2p_l1(storage_manager: "StorageManager") -> tuple[L1ManagerId, L1MemoryInfo]:
+    """Find the L1 that peers read: the one local DRAM L1.
+
+    Args:
+        storage_manager: The storage manager whose L1s are searched.
+
+    Returns:
+        The owner id and description of that L1.
+
+    Raises:
+        ValueError: The storage manager does not have exactly one local
+            DRAM L1.
+    """
+    matches = [
+        (owner, info)
+        for owner, info in storage_manager.describe_l1_memory().items()
+        if info.memory_tags == _P2P_L1_TAGS
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"P2P requires exactly one local DRAM L1, found {len(matches)}"
+        )
+    return matches[0]
 
 
 def _group_keys_by_object_group_and_rank(
@@ -249,15 +279,11 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         # Peers read the L1 registered with the transfer channel: the one
         # local DRAM L1.
-        try:
-            l1_manager = self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
-        except ValueError as e:
-            raise ValueError(f"P2P requires exactly one local DRAM L1: {e}") from e
-        l1_memory_desc = l1_manager.get_l1_memory_desc()
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
+        l1_memory_desc = l1_info.memory_desc
         if l1_memory_desc is None:
             raise ValueError(
-                f"P2P requires a registerable L1 buffer; L1 "
-                f"{l1_manager.config.tag!r} exposes none"
+                "P2P requires a registerable L1 buffer; the local DRAM L1 exposes none"
             )
         initialize_transfer_channel_context(
             self._p2p_config.transfer_engine,
@@ -267,7 +293,7 @@ class P2PController(DiscoverableModule, EngineModule):
         )
         try:
             self._peer_config_type().check_timeouts(
-                l1_manager.config.read_ttl_seconds, self._p2p_config.load_timeout
+                self._p2p_l1().config.read_ttl_seconds, self._p2p_config.load_timeout
             )
         except ValueError:
             delete_transfer_channel_context()
@@ -451,7 +477,7 @@ class P2PController(DiscoverableModule, EngineModule):
         if not keys:
             return
         self._ctx.storage_manager.finish_read(
-            keys, l1_owners=dict.fromkeys(keys, self._p2p_l1().l1_manager_id)
+            keys, l1_owners=dict.fromkeys(keys, self._p2p_l1_id)
         )
 
     @request_handler(HandlerType.BLOCKING)
@@ -553,6 +579,17 @@ class P2PController(DiscoverableModule, EngineModule):
         # it, and report per-key commit results.
         return self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
 
+    @cached_property
+    def _p2p_l1_id(self) -> L1ManagerId:
+        """The owner id of the local DRAM L1, read once: L1 ids are fixed for
+        the storage manager's lifetime.
+
+        Raises:
+            ValueError: There is not exactly one local DRAM L1.
+        """
+        owner, _ = _find_p2p_l1(self._ctx.storage_manager)
+        return owner
+
     def _drop_abandoned_jobs(self, now: float) -> None:
         """Drop finished jobs older than the lookup timeout, draining results.
 
@@ -611,7 +648,7 @@ class P2PController(DiscoverableModule, EngineModule):
 
         good_keys, good_objs = self._ctx.storage_manager.unsafe_read(
             found_keys,
-            l1_owners=dict.fromkeys(found_keys, self._p2p_l1().l1_manager_id),
+            l1_owners=dict.fromkeys(found_keys, self._p2p_l1_id),
         )
         obj_by_key = dict(zip(good_keys, good_objs, strict=True))
 

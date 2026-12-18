@@ -184,7 +184,9 @@ class ObjectService:
         l1_tags: frozenset[MemoryTags] | None = None
         l2_tags: frozenset[MemoryTags] | None = None
         if tier in (Tier.L1, Tier.ALL):
-            l1_tags = frozenset(m.get_memory_tags() for m in sm.l1_managers())
+            l1_tags = frozenset(
+                info.memory_tags for info in sm.describe_l1_memory().values()
+            )
         if tier in (Tier.L2, Tier.ALL):
             _, adapter = self._resolve_adapter(adapter_selector)
             l2_tags = frozenset({adapter.get_memory_tags()})

@@ -41,6 +41,7 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
+    L1MemoryInfo,
     L1OperationResult,
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
@@ -814,33 +815,27 @@ class StorageManager:
         """
         return self._quota_manager
 
-    def l1_managers(self) -> list[L1ManagerInterface]:
-        """Return the L1 managers in write-placement order.
-
-        The topology is fixed at startup, so the list never changes; the
-        managers are live objects owned by this storage manager.
+    def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo]:
+        """Describe every L1 memory this storage manager manages.
 
         Returns:
-            A new list of the L1 managers, first placement target first.
+            A new dict with one entry per L1, in write-placement order,
+            keyed by the L1 owner id that ``reserve_write``,
+            ``PrefetchResult.l1_owners`` and ``MemoryObj.get_l1_manager``
+            report for objects in that L1.
+
+        Note:
+            The ids and memory tags are the same on every call for the
+            lifetime of this storage manager. Each ``memory_desc`` is read
+            at call time: the ``stable_registration_size`` of an L1 that
+            grows lazily can be larger on a later call.
         """
-        return list(self._l1_managers)
-
-    def get_l1_memory_tags(self, l1_manager_id: L1ManagerId) -> MemoryTags:
-        """Return the memory tags of the L1 manager with the given id.
-
-        Args:
-            l1_manager_id: The owner id on a memory object
-                (``MemoryObj.get_l1_manager``).
-
-        Returns:
-            The L1 manager's memory tags.
-
-        Raises:
-            LookupError: No L1 manager of this storage manager has that id.
-        """
-        if l1_manager_id not in self._l1_managers_by_id:
-            raise LookupError(f"No L1 manager has id {l1_manager_id}")
-        return self._l1_managers_by_id[l1_manager_id].get_memory_tags()
+        return {
+            m.l1_manager_id: L1MemoryInfo(
+                memory_tags=m.get_memory_tags(), memory_desc=m.get_l1_memory_desc()
+            )
+            for m in self._l1_managers
+        }
 
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
         """Return the one L1 manager with the given memory tags.
@@ -1428,15 +1423,6 @@ class StorageManager:
         for manager in self._l1_managers:
             manager.close()
 
-    @property
-    def is_multi_l1(self) -> bool:
-        """Whether more than one L1 is configured.
-
-        Gates the per-tag status shape, owner-routed read completion and the
-        ``L1[tag]`` device-owner names; reads without owners still resolve.
-        """
-        return len(self._l1_managers) > 1
-
     def report_status(self) -> dict:
         """Return per-L1 status and aggregate health; retain single-L1 field names."""
         managers = self._l1_managers
@@ -1478,7 +1464,7 @@ class StorageManager:
             "l1_usage": self.get_l1_usage(),
             "l1_capacity_bytes_by_backend": dict(capacities),
         }
-        if not self.is_multi_l1:
+        if len(managers) == 1:
             result.update(
                 l1_manager=l1s[tags[0]],
                 store_controller=stores[tags[0]],
@@ -1759,7 +1745,7 @@ class StorageManager:
     ) -> list[str]:
         """Return other L1/L2 owners while the caller holds the lifecycle lock."""
         owners = [
-            f"L1[{manager.config.tag}]" if self.is_multi_l1 else "L1"
+            f"L1[{manager.config.tag}]" if len(self._l1_managers) > 1 else "L1"
             for manager in self._l1_managers
             if isinstance(manager, DevDaxL1Manager)
             and manager.owns_range(device_path, offset_in_bytes, size_in_bytes)

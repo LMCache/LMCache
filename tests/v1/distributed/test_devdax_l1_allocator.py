@@ -68,7 +68,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
-from tests.v1.distributed.utils import delete_l1_keys
+from tests.v1.distributed.utils import delete_l1_keys, record_l1_managers
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
@@ -514,6 +514,11 @@ class _WarningCapture(logging.Handler):
         self.messages.append(record.getMessage())
 
 
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 @pytest.fixture
 def devdax_warnings() -> Iterator[list[str]]:
     """Warnings from the Device-DAX L1 manager, whose logger does not propagate."""
@@ -834,8 +839,8 @@ def test_runtime_arenas_register_primary_region_only_with_a_warning(
         removed = storage_manager.remove_l1_devdax_device(extra, DevDaxRemoveMode.DRAIN)
         assert removed.state == DevDaxArenaState.REMOVED
         devdax_warnings.clear()
-        desc = storage_manager.l1_managers()[0].get_l1_memory_desc()
-        assert desc is not None and desc.size == 4096
+        (only_l1,) = storage_manager.describe_l1_memory().values()
+        assert only_l1.memory_desc is not None and only_l1.memory_desc.size == 4096
         assert not any("memory regions" in m for m in devdax_warnings)
     finally:
         storage_manager.close()
@@ -887,7 +892,7 @@ def test_draining_arena_still_counts_as_a_region(
         assert draining.state == DevDaxArenaState.DRAINING
         assert draining.active_allocations == 1
 
-        storage_manager.l1_managers()[0].get_l1_memory_desc()
+        storage_manager.describe_l1_memory()
         assert any("spans 2 memory regions" in m for m in devdax_warnings)
 
         storage_manager.finish_write(list(pending), pending_owners)
@@ -897,7 +902,7 @@ def test_draining_arena_still_counts_as_a_region(
         statuses = storage_manager.get_l1_devdax_arena_statuses()
         assert [s.device_path for s in statuses] == [primary]
         devdax_warnings.clear()
-        storage_manager.l1_managers()[0].get_l1_memory_desc()
+        storage_manager.describe_l1_memory()
         assert not any("memory regions" in m for m in devdax_warnings)
     finally:
         storage_manager.close()

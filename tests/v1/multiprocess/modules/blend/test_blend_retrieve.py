@@ -22,6 +22,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed import config as cfg
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
@@ -600,13 +601,23 @@ def _release_match(i: int):
     )
 
 
+def _single_l1_module() -> MagicMock:
+    """A bare mock ``self`` whose storage manager has one L1, so a release
+    without prefetch owners goes to it."""
+    module = MagicMock()
+    module._ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(0): MagicMock()
+    }
+    return module
+
+
 def _release_applied(matches, applied, n_read, stream):
     """Call the helper unbound on a bare mock ``self``; return (n, keys, cb)."""
 
     keys = [f"k{i}g{g}" for i in range(len(matches)) for g in range(n_read)]
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
         n = BlendModule._release_applied_read_locks(
-            MagicMock(), matches, applied, keys, n_read, stream
+            _single_l1_module(), matches, applied, keys, n_read, stream
         )
     return n, keys, cb
 
@@ -660,9 +671,9 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
     keys = ["k0", "k1", "k0"]
     release = BlendModule._release_applied_read_locks
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
-        assert release(MagicMock(), [a, b, c], [a, b, c], keys, 1, None) == 2
+        assert release(_single_l1_module(), [a, b, c], [a, b, c], keys, 1, None) == 2
         assert list(cb.call_args.args[2]) == ["k0", "k1"]
-        assert release(MagicMock(), [a, b, c], [a, b], keys, 1, None) == 1
+        assert release(_single_l1_module(), [a, b, c], [a, b], keys, 1, None) == 1
         assert list(cb.call_args.args[2]) == ["k1"]
 
 

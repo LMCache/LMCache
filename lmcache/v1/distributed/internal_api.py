@@ -51,6 +51,21 @@ class L1MemoryDesc:
     use_hugepages: bool = False
 
 
+@frozen_interface
+@dataclass(frozen=True)
+class L1MemoryInfo:
+    """Read-only description of one L1 memory a storage manager manages.
+
+    Attributes:
+        memory_tags: The memory tags of this L1 (see ``memory_tags.md``).
+        memory_desc: The registerable buffer of this L1, or ``None`` when
+            this L1 has no buffer that can be registered.
+    """
+
+    memory_tags: MemoryTags
+    memory_desc: L1MemoryDesc | None
+
+
 @dataclass(frozen=True)
 class L1ObjectMeta:
     """Per-object metadata published alongside keys in L1 cache events.
