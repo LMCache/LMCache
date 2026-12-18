@@ -141,10 +141,6 @@ ones), with matching CLI flags. Keep the timeout `>= 3 x` the client's
 `lmcache.mp.heartbeat_interval` so a few missed pings never reap a live worker;
 the worker adapter warns at startup when `3 x interval` exceeds the 30 s floor.
 
-`GET /worker-sets` and `DELETE /worker-sets/{id}` use the existing local gRPC
-services. This keeps unregister ordered with registration. In `auto` mode,
-the two unregister calls are independent and safe to retry.
-
 ## 6. Adapter Side
 
 ### 6.1 Start policy
