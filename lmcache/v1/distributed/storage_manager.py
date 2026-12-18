@@ -97,10 +97,6 @@ logger = init_logger(__name__)
 # tag makes concurrent stores of the same key exclude each other.
 _L1_WRITE_TAG = "storage_manager"
 
-# Owner/key groups of the deprecated read-completion API (see
-# ``prepare_read_completion``). No MemoryObj or device pointer crosses msgpack.
-L1WriteCompletion = list[tuple[L1ManagerId, list[ObjectKey]]]
-
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
 
@@ -1487,49 +1483,6 @@ class StorageManager:
         """
         checks = [m.memcheck() for m in self._l1_managers]
         return all(checks)
-
-    # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read with l1_owners")
-    def prepare_read_completion(
-        self,
-        keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
-    ) -> L1WriteCompletion:
-        """Capture exact read owners for stream-ordered completion.
-
-        Args:
-            keys: Keys whose read locks the caller owns from prefetch.
-            l1_owners: Owners retained by that prefetch; ``None`` resolves
-                the owners by probing the L1s.
-
-        Returns:
-            Serializable owner/key groups.
-
-        Raises:
-            ValueError: ``l1_owners`` omits a key or names an unregistered
-                L1 manager.
-        """
-        return list(self._read_groups(keys, l1_owners).items())
-
-    # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read with l1_owners")
-    def finish_read_by_owner(self, completion: L1WriteCompletion) -> None:
-        """Release one read lock per key on its captured owner after device use.
-
-        Args:
-            completion: Groups produced by prepare_read_completion.
-
-        Raises:
-            ValueError: An owner is not registered.
-        """
-        if any(owner not in self._l1_managers_by_id for owner, _ in completion):
-            raise ValueError("Read completion requires a registered L1 owner")
-        if not self.is_multi_l1:
-            # Keep single-L1 traces portable across process-local owner IDs.
-            self.finish_read([key for _, keys in completion for key in keys])
-            return
-        for owner, keys in completion:
-            self.finish_read(keys, l1_owners=dict.fromkeys(keys, owner))
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]
