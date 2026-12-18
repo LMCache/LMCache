@@ -34,6 +34,14 @@ logger = init_logger(__name__)
 T = TypeVar("T", bound="L2AdapterConfigBase")
 
 
+def _json_bool(d: dict, name: str, default: bool) -> bool:
+    """Read a JSON boolean without coercing strings or numbers."""
+    value = d.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
 @dataclass(frozen=True)
 class L2DeviceRange:
     """A device byte range an L2 adapter config will map."""
@@ -258,6 +266,10 @@ class L2AdapterConfigBase(ABC):
         eviction_dict = d.get("eviction")
         if eviction_dict is None:
             return None
+        if not isinstance(eviction_dict, dict):
+            raise ValueError(
+                f"'eviction' must be a dict, got {type(eviction_dict).__name__}"
+            )
 
         # Lazy import to avoid circular dependency:
         # l2_adapters/config.py <- config.py <- l2_adapters/config.py
@@ -291,8 +303,7 @@ class L2AdapterConfigBase(ABC):
                 "persist_enabled": true
             }
         """
-        persist_enabled = bool(d.get("persist_enabled", True))
-        return PersistConfig(persist_enabled=persist_enabled)
+        return PersistConfig(persist_enabled=_json_bool(d, "persist_enabled", True))
 
     @staticmethod
     def _validate_num_workers(raw: object) -> int:
@@ -540,7 +551,7 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
                     "affinity_tag was removed; L1 affinity is resolved from memory tags"
                 )
             adapter_cfg = config_cls.from_dict(d)
-            adapter_cfg.shared = bool(d.get("shared", False))
+            adapter_cfg.shared = _json_bool(d, "shared", False)
             adapter_cfg.eviction_config = L2AdapterConfigBase._parse_eviction_config(d)
             adapter_cfg.persist_config = L2AdapterConfigBase._parse_persist_config(d)
             adapter_cfg.serde_config = L2AdapterConfigBase._parse_serde_config(d)
