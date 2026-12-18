@@ -226,43 +226,33 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         raise NotImplementedError
 
     def register_memory_region(
-        self, ptr: int, size: int, device_id: int | None = None
+        self,
+        ptr: int,
+        size: int,
+        device_id: int | None = None,
+        *,
+        peer_readable: bool = False,
     ) -> int:
         """Register a local memory region (e.g. GPU memory) to read into.
 
-        Peers never see it; only L1 is advertised.
+        Peers see only L1 and peer-readable regions.
 
         Args:
             ptr: Base address.
             size: Size in bytes, a multiple of the L1 alignment.
             device_id: GPU index; None means host memory.
+            peer_readable: Let peers that connect afterwards read this host
+                region. get_transfer_channel_address(..., region=id) then
+                returns the addresses a peer reads it at, so it is not a
+                local read target.
 
         Returns:
             The region id, to pass as ``region`` / ``local_region``.
 
         Raises:
             NotImplementedError: If only L1 is supported.
-            ValueError: If the size is not a multiple of the L1 alignment.
-        """
-        raise NotImplementedError
-
-    def advertise_memory_region(self, ptr: int, size: int) -> int:
-        """Make a local host region readable by peers that connect afterwards.
-
-        Peers see its pages after L1's and earlier advertised regions'.
-
-        Args:
-            ptr: Base address.
-            size: Size in bytes, a positive multiple of the L1 alignment.
-
-        Returns:
-            The region id. get_transfer_channel_address(..., region=id)
-            returns the addresses a peer reads it at.
-
-        Raises:
-            NotImplementedError: If peers can read only L1.
-            ValueError: If the size is not a positive multiple of the L1
-                alignment.
+            ValueError: If the size is not a multiple of the L1 alignment,
+                or a peer-readable region is not host memory.
         """
         raise NotImplementedError
 

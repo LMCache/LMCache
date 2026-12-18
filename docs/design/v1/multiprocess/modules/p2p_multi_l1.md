@@ -1,9 +1,10 @@
 # P2P with several L1s per server
 
-Status: proposed. It needs approval from a CODEOWNER of
-`lmcache/v1/distributed/transfer_channel/` and `lmcache/v1/multiprocess/`
-before implementation, because it adds one public method to
-`TransferChannelContext` (see [Interface changes](#interface-changes)).
+Status: implemented, pending approval from a CODEOWNER of
+`lmcache/v1/distributed/transfer_channel/` and `lmcache/v1/multiprocess/`,
+because it adds a keyword argument to the public
+`TransferChannelContext.register_memory_region` (see
+[Interface changes](#interface-changes)).
 
 ## Summary
 
@@ -73,7 +74,8 @@ At startup, after the transfer channel is initialized:
 
 1. Register the main L1 as today (the first local DRAM L1 in placement order).
 2. For each other L1 whose `get_l1_memory_desc()` is not None, call
-   `advertise_memory_region`. Record `l1_manager_id -> region`.
+   `register_memory_region(..., peer_readable=True)`. Record
+   `l1_manager_id -> region`.
 3. If the context raises `NotImplementedError` (Mooncake), log once and keep
    serving the main L1 only.
 
@@ -152,36 +154,32 @@ these objects from the owner's L1.
 
 ## Interface changes
 
-1. A new method on `TransferChannelContext`
+1. A keyword-only argument on `TransferChannelContext.register_memory_region`
    (`lmcache/v1/distributed/transfer_channel/abstract.py`):
 
    ```python
-   def advertise_memory_region(self, ptr: int, size: int) -> int:
-       """Make a local host region readable by peers that connect afterwards.
-
-       Its pages follow those of L1 and of earlier advertised regions in the
-       handshake's descriptor list.
-       get_transfer_channel_address(..., region=id) returns peer-facing
-       addresses for it.
-
-       Args:
-           ptr: Base address.
-           size: Size in bytes, a positive multiple of the L1 alignment.
-
-       Returns:
-           The region id.
-
-       Raises:
-           NotImplementedError: If the channel advertises only L1.
-           ValueError: If size is not a positive multiple of the L1
-               alignment.
-       """
+   def register_memory_region(
+       self,
+       ptr: int,
+       size: int,
+       device_id: int | None = None,
+       *,
+       peer_readable: bool = False,
+   ) -> int:
    ```
 
-   - The default raises `NotImplementedError`, as `register_memory_region`
-     does. NIXL implements it; Mooncake does not.
-   - An advertised region is not a `local_region` read target. Borrowers read
-     into their main L1 or GPU staging.
+   - `peer_readable=True` lets peers that connect afterwards read the host
+     region; its pages follow L1's and earlier peer-readable regions' in the
+     handshake's descriptor list.
+   - `get_transfer_channel_address(..., region=id)` then returns the
+     addresses a peer reads it at, so it is not a `local_region` read target.
+     Borrowers read into their main L1 or GPU staging.
+   - A peer-readable region must be host memory (`ValueError` otherwise), and
+     `deregister_memory_region` refuses it, as it refuses L1.
+   - Why an argument and not a new method: L1 is already registered through
+     this method and is the first peer-readable region, so readability is a
+     property of a registration. Mooncake keeps raising `NotImplementedError`
+     for any extra region.
 
 2. No other public change:
    - no `StorageManager` method (owners come from `PrefetchResult.l1_owners`);
@@ -190,8 +188,8 @@ these objects from the owner's L1.
 
 ## PR plan
 
-1. **Transfer channel:** `advertise_memory_region` and the advertised-space
-   handshake for NIXL. CPU tests use a NIXL fake: the descriptor list order,
+1. **Transfer channel:** `register_memory_region(..., peer_readable=True)`
+   and the advertised-space handshake for NIXL. CPU tests use a NIXL fake: the descriptor list order,
    offsets for the second region, main-L1 offsets unchanged.
 2. **Owner:** the P2P controller advertises extra L1s and builds addresses by
    owner. An end-to-end CPU test uses a real `StorageManager` with an

@@ -1076,7 +1076,7 @@ def test_p2p_serves_a_tail_from_the_unfull_chunk_l1(
     key on the L1 that holds it."""
     region = 7
     channel = MagicMock()
-    channel.advertise_memory_region.return_value = region
+    channel.register_memory_region.return_value = region
     channel.get_transfer_channel_address.side_effect = lambda addresses, region=None: [
         TransferChannelAddress(offset=(1 << 40) + offset, size=size)
         for offset, size in addresses
@@ -1084,8 +1084,8 @@ def test_p2p_serves_a_tail_from_the_unfull_chunk_l1(
     controller, _init = _start_controller(unfull_storage_manager, channel, load_mode)
     tail_desc = unfull_storage_manager.l1_managers()[1].get_l1_memory_desc()
     assert tail_desc is not None
-    channel.advertise_memory_region.assert_called_once_with(
-        tail_desc.ptr, tail_desc.size
+    channel.register_memory_region.assert_called_once_with(
+        tail_desc.ptr, tail_desc.size, peer_readable=True
     )
 
     full, tail = _make_key(0), _make_tail_key(1)
@@ -1112,7 +1112,7 @@ def test_a_channel_without_extra_regions_serves_the_main_l1_only(
     """A transfer channel that advertises only L1 still serves full chunks;
     tails get an invalid address."""
     channel = MagicMock()
-    channel.advertise_memory_region.side_effect = NotImplementedError
+    channel.register_memory_region.side_effect = NotImplementedError
     controller, _init = _start_controller(unfull_storage_manager, channel)
 
     full, tail = _make_key(0), _make_tail_key(1)

@@ -481,7 +481,12 @@ class NixlTransferChannelContext(TransferChannelContext):
         return self._align
 
     def register_memory_region(
-        self, ptr: int, size: int, device_id: int | None = None
+        self,
+        ptr: int,
+        size: int,
+        device_id: int | None = None,
+        *,
+        peer_readable: bool = False,
     ) -> int:
         """Register a local memory region to read into.
 
@@ -489,12 +494,15 @@ class NixlTransferChannelContext(TransferChannelContext):
             ptr: Base address.
             size: Size in bytes, a multiple of the L1 alignment.
             device_id: GPU index; None means host memory.
+            peer_readable: Append its pages to those peers that connect
+                afterwards can read.
 
         Returns:
             The region id.
 
         Raises:
-            ValueError: If the size is not a multiple of the L1 alignment.
+            ValueError: If the size is not a multiple of the L1 alignment,
+                or a peer-readable region is not host memory.
         """
         is_l1 = not self.local_handles  # the constructor registers L1 first
         # L1 is not checked, as before.
@@ -502,6 +510,8 @@ class NixlTransferChannelContext(TransferChannelContext):
             raise ValueError(
                 f"Region size {size} is not a positive multiple of {self._align}"
             )
+        if peer_readable and device_id is not None:
+            raise ValueError("A peer-readable region must be host memory")
         mem_type, dev_id = ("cpu", 0) if device_id is None else ("VRAM", device_id)
         reg_descs = self.agent.get_reg_descs([(ptr, size, dev_id, "")], mem_type)
         self.agent.register_memory(reg_descs)
@@ -510,33 +520,12 @@ class NixlTransferChannelContext(TransferChannelContext):
         ]
         xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
         region = next(self._region_ids)
-        if is_l1:
+        if is_l1 or peer_readable:
             self._advertise(region, xfer_list)
         self._region_sizes[region] = size
         self._reg_descs[region] = reg_descs
         self.local_handles[region] = self.agent.prep_xfer_dlist(
             "", xfer_descs, mem_type
-        )
-        return region
-
-    def advertise_memory_region(self, ptr: int, size: int) -> int:
-        """Make a local host region readable by peers that connect afterwards.
-
-        Args:
-            ptr: Base address.
-            size: Size in bytes, a positive multiple of the L1 alignment.
-
-        Returns:
-            The region id.
-
-        Raises:
-            ValueError: If the size is not a positive multiple of the L1
-                alignment.
-        """
-        region = self.register_memory_region(ptr, size)
-        self._advertise(
-            region,
-            [(addr, self._align, 0) for addr in range(ptr, ptr + size, self._align)],
         )
         return region
 
@@ -547,7 +536,7 @@ class NixlTransferChannelContext(TransferChannelContext):
             region: The id from ``register_memory_region``.
 
         Raises:
-            KeyError: If ``region`` is advertised (L1 included) or unknown.
+            KeyError: If ``region`` is peer-readable (L1 included) or unknown.
         """
         if region in self._advertised_bases:
             raise KeyError(region)

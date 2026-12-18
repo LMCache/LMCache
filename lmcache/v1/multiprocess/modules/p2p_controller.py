@@ -677,7 +677,9 @@ class P2PController(DiscoverableModule, EngineModule):
             ):
                 continue
             try:
-                region = self._channel.advertise_memory_region(desc.ptr, desc.size)
+                region = self._channel.register_memory_region(
+                    desc.ptr, desc.size, peer_readable=True
+                )
             except NotImplementedError:
                 logger.warning(
                     "Transfer engine %r lets peers read only the main L1",
