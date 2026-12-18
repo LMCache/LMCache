@@ -19,6 +19,7 @@ import pytest
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -98,6 +99,7 @@ def test_register_inserts_effective_chunk_size(monkeypatch) -> None:
     assert module.tracked_instance_count() == 1
     entry = module.get_and_touch_context_entry(1)
     assert entry is not None and entry.chunk_size == 512
+    assert module.report_status()["q_context_meta"]["1"]["chunk_size"] == 512
 
 
 def test_duplicate_register_refreshes_without_rebuilding(monkeypatch) -> None:
@@ -148,7 +150,7 @@ def test_reap_uses_two_tier_windows() -> None:
     assert module.tracked_instance_count() == 2
     cast(
         MagicMock, module.context.layout_desc_registry.unregister
-    ).assert_called_once_with(*REGISTER_ARGS)
+    ).assert_called_once_with(*REGISTER_ARGS, None)
 
 
 def test_unregister_releases_context_and_layout(monkeypatch) -> None:
@@ -178,7 +180,7 @@ def test_unregister_releases_context_and_layout(monkeypatch) -> None:
     assert calls == ["close", "empty_cache", "ipc_collect"]
     cast(
         MagicMock, module.context.layout_desc_registry.unregister
-    ).assert_called_once_with(*REGISTER_ARGS)
+    ).assert_called_once_with(*REGISTER_ARGS, None)
 
     module.unregister_q_cache(1)  # already gone -> no exception
 
@@ -485,6 +487,15 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
     assert [(r.instance_id, r.worker_id) for r in rings] == [(7, 0), (3, 1)]
     assert rings[0].q_caches == module._q_rings[7].q_caches
 
+    module._q_rings[7].engine_id = "replica"
+    rings = module.get_q_ring(*REGISTER_ARGS)
+    # A pre-engine-ID SDK still gets legacy workers first.
+    assert [r.instance_id for r in rings] == [3, 7]
+    assert [r.instance_id for r in module.get_q_ring(*REGISTER_ARGS, "replica")] == [7]
+    assert module.get_q_ring(*REGISTER_ARGS, "missing") == []
+    del module._q_rings[3]
+    assert module.get_q_ring(*REGISTER_ARGS)[0].instance_id == 7
+
 
 def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> None:
     ctx = _ctx()
@@ -570,7 +581,7 @@ def _sdk_module(stub_device, monkeypatch):
     # The lookup's owners cover more keys than one retrieve releases.
     ctx.get_read_owners.return_value = {"a0": 3, "a1": 4, "a2": 3, "q0": 4, "x": 3}
     keys = {0: ["a0", "a1", "a2"]}
-    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [
+    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher, engine_id: [
         keys[g] for g in groups
     ]
     kv_context = MagicMock(name="kv_context")
@@ -703,6 +714,7 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     stub_device, monkeypatch, pieces
 ) -> None:
     module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
+    ctx.layout_desc_registry.register("m", 1, MemoryLayoutDesc([], []), 4, "blake3")
     module._q_rings[1].used_blocks = {3}
     storage = ctx.storage_manager
 
@@ -711,6 +723,31 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
         ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
     )
     storage.unsafe_read.assert_not_called()
+
+
+def test_rejected_retrieve_without_a_ring_uses_unambiguous_layout(
+    stub_device, monkeypatch
+) -> None:
+    """A missing ring can still use an unambiguous registered layout."""
+    module, ctx, _, _ = _sdk_module(stub_device, monkeypatch)
+    registry = ctx.layout_desc_registry
+    registry.register("m", 1, MemoryLayoutDesc([], []), 4, "blake3", engine_id="a")
+
+    assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
+    storage = ctx.storage_manager
+    storage.finish_read.assert_called_once_with(
+        ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
+    )
+
+    registry.register("m", 1, MemoryLayoutDesc([], []), 8, "blake3", engine_id="b")
+    storage.finish_read.reset_mock()
+    assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
+    storage.finish_read.assert_not_called()
+
+    module._q_contexts[1].engine_id = "a"
+    assert module.sdk_retrieve(_sdk_key(), 1, [0], [], b"h") == (b"", False)
+    assert ctx.resolve_obj_keys.call_args.args[-1] == "a"
+    storage.finish_read.assert_called_once()
 
 
 def test_sdk_retrieve_without_the_kv_registration_is_rejected(
@@ -826,8 +863,9 @@ def test_lazy_l1_objects_copy_through_the_boundary_splitting_helper(
         assert alignment == LazyMemoryAllocator.PIN_CHUNK_SIZE
 
 
+@pytest.mark.parametrize("engine_id", [None, "replica"])
 def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
-    stub_device, monkeypatch
+    stub_device, monkeypatch, engine_id
 ) -> None:
     """Query objects were stored by STORE_Q with the Q ring's registration, so
     a raw retrieve of ``<model>##query`` takes its layout from it."""
@@ -835,6 +873,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     import torch
 
     module, ctx, ring_context, callbacks = _sdk_module(stub_device, monkeypatch)
+    module._q_contexts[1].engine_id = engine_id
     ring_context.kv_layer_groups_manager.num_object_groups = 1
     ring_context.kv_layer_groups_manager.get_attn_desc.return_value = AttnWindowDesc(
         num_chunks_in_sw=[-1], group_kinds=("attention",)
@@ -846,7 +885,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
         return SimpleNamespace(shapes=[torch.Size([8])], dtypes=[torch.float32])
 
     monkeypatch.setattr(qstore_mod, "get_layout_desc", layout_desc)
-    ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [["q0"]]
+    ctx.resolve_obj_keys.side_effect = lambda *_: [["q0"]]
     objects = {"q0": _Obj(torch.full((8,), 7.0))}
     ctx.storage_manager.unsafe_read.side_effect = lambda keys, l1_owners: (
         keys,
@@ -855,6 +894,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     key = SimpleNamespace(model_name="model##query", world_size=2, request_id="r")
 
     assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
+    assert ctx.resolve_obj_keys.call_args.args[-1] == engine_id
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
     assert callbacks[-1] == ("finish_read", {"q0": 4})
@@ -865,9 +905,6 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
     the engine's KV model and the Q ring."""
     # Third Party
     import torch
-
-    # First Party
-    from lmcache.v1.distributed.api import MemoryLayoutDesc
 
     ctx = _ctx()
     ctx.layout_desc_registry = LayoutDescRegistry()
@@ -906,6 +943,7 @@ def test_status_reports_object_layouts_from_the_layout_registry() -> None:
         {
             "model_name": name,
             "world_size": 1,
+            "engine_id": None,
             "object_groups": [
                 {
                     "object_group_idx": 0,

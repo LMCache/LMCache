@@ -711,7 +711,9 @@ class LMCacheDrivenTransferModule(
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
                 "world_size": entry.world_size,
+                "chunk_size": entry.chunk_size,
                 "kv_cache_layout": ctx.report_status(),
             }
 
@@ -884,7 +886,11 @@ class LMCacheDrivenTransferModule(
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+                cache_context,
+                {
+                    manager.l1_manager_id: manager.get_memory_tags()
+                    for manager in self._ctx.storage_manager.l1_managers()
+                },
             )
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager

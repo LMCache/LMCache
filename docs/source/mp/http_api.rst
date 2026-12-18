@@ -184,6 +184,15 @@ server.
      - Path
      - Purpose
    * - GET
+     - ``/worker-sets``
+     - List registered sets, e.g. ``{"worker_set_ids":["p1","p2"]}``.
+   * - DELETE
+     - ``/worker-sets/{worker_set_id}``
+     - Unregister a set across enabled transfer modes **only after all
+       its workers have stopped** (see :doc:`request_transport`). URL-encode
+       the ID. Returns ``204`` even if the set is already absent. Retry if a
+       pending registration makes the set reappear.
+   * - GET
      - ``/cache/objects``
      - Paginate objects resident in a tier/adapter (query: ``tier``,
        ``adapter``, ``model_name``, ``page_size``, ``page_token``).
