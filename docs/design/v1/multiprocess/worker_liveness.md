@@ -141,17 +141,9 @@ ones), with matching CLI flags. Keep the timeout `>= 3 x` the client's
 `lmcache.mp.heartbeat_interval` so a few missed pings never reap a live worker;
 the worker adapter warns at startup when `3 x interval` exceeds the 30 s floor.
 
-### 5.5 HTTP worker-set cleanup
-
-An orchestrator can use the MP HTTP frontend without a generated RPC client.
-`GET /worker-sets` returns the sorted union of registered worker-set IDs
-(`{"worker_set_ids": ["p1", "p2"]}`) without refreshing heartbeats.
-After confirming every worker in a set has stopped, the caller can send
-`DELETE /worker-sets/p1`. The server calls each enabled transfer module's
-existing set unregister operation, including both in `auto` mode. Each module
-removes matching registrations under its own lock. There is no cross-module
-transaction or tombstone. A retry is safe and returns 204 even for an absent
-set. Late registrations remain visible to reconciliation and the reaper.
+The HTTP frontend forwards `GET /worker-sets` and `DELETE /worker-sets/{id}`
+to the local gRPC server. This keeps unregister ordered with registration.
+In `auto` mode the two unregister calls are independent and safe to retry.
 
 ## 6. Adapter Side
 

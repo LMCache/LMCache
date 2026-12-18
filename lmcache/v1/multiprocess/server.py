@@ -68,9 +68,6 @@ from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     load_server_module_classes,
 )
-from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
-    EngineDrivenTransferModule,
-)
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -110,14 +107,6 @@ class MPCacheServer:
     ) -> None:
         self._context = context
         self._modules = modules
-        # In auto mode both primary KV registries can own the same worker set.
-        self.worker_set_owners = tuple(
-            module
-            for module in modules
-            if isinstance(
-                module, (LMCacheDrivenTransferModule, EngineDrivenTransferModule)
-            )
-        )
         self._p2p_server = p2p_server
 
     @property
