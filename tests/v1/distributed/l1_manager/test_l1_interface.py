@@ -230,6 +230,54 @@ def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_close_waits_for_delete_free(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    obj_key = key(1)
+    assert l1.reserve_write([obj_key], [False], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+    assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
+    freeing = Event()
+    resume = Event()
+    closing = Event()
+    pool_closed = Event()
+    original_free = L1MemoryManager.free
+    original_close = L1MemoryManager.close
+
+    def blocking_free(
+        manager: L1MemoryManager, buffers: list[memory_management.MemoryObj]
+    ) -> None:
+        freeing.set()
+        assert resume.wait(timeout=5)
+        assert not pool_closed.is_set()
+        original_free(manager, buffers)
+
+    def record_close(manager: L1MemoryManager) -> None:
+        pool_closed.set()
+        original_close(manager)
+
+    def close() -> None:
+        closing.set()
+        l1.close()
+
+    monkeypatch.setattr(L1MemoryManager, "free", blocking_free)
+    monkeypatch.setattr(L1MemoryManager, "close", record_close)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deletion = pool.submit(l1.delete, [obj_key])
+        try:
+            assert freeing.wait(timeout=5)
+            shutdown = pool.submit(close)
+            assert closing.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                shutdown.result(timeout=0.1)
+            assert not pool_closed.is_set()
+        finally:
+            resume.set()
+        assert deletion.result(timeout=5) == {obj_key: L1Error.SUCCESS}
+        shutdown.result(timeout=5)
+    assert pool_closed.is_set()
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
 def test_close_rejects_concurrent_write(
     l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
 ) -> None:

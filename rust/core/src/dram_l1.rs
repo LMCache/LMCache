@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyDict, PyList};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 type Obj = Py<PyAny>;
 type Keys = Vec<Obj>;
@@ -100,6 +100,8 @@ pub(super) struct RustDramL1Manager {
     events: Mutex<VecDeque<(&'static str, Keys)>>,
     dispatching: Mutex<()>,
     index: Mutex<Index>,
+    pending_frees: Mutex<usize>,
+    frees_finished: Condvar,
 }
 
 fn count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -167,6 +169,23 @@ impl RustDramL1Manager {
                 }
             }
         })
+    }
+
+    fn free_buffers(&self, py: Python<'_>, index: MutexGuard<'_, Index>, buffers: Keys) -> PyResult<()> {
+        if buffers.is_empty() {
+            return Ok(());
+        }
+        // Register the free before close can observe the updated index.
+        *self.pending_frees.lock().unwrap() += 1;
+        drop(index);
+        let result = self.pool.call_method1(py, "free", (buffers,));
+        let mut pending = self.pending_frees.lock().unwrap();
+        *pending -= 1;
+        if *pending == 0 {
+            self.frees_finished.notify_all();
+        }
+        drop(pending);
+        result.map(|_| ())
     }
 
     fn run(&self, py: Python<'_>, keys: Keys, op: Op<'_>) -> Rows {
@@ -240,10 +259,7 @@ impl RustDramL1Manager {
             Op::Read(_) => self.enqueue("on_l1_keys_reserved_read", done),
             Op::Release(_) => self.enqueue("on_l1_keys_read_finished", done),
         }
-        drop(index);
-        if !free.is_empty() {
-            self.pool.call_method1(py, "free", (free,))?;
-        }
+        self.free_buffers(py, index, free)?;
         self.dispatch(py)?;
         Ok(rows.unbind())
     }
@@ -269,6 +285,8 @@ impl RustDramL1Manager {
             events: Mutex::default(),
             dispatching: Mutex::default(),
             index: Mutex::default(),
+            pending_frees: Mutex::default(),
+            frees_finished: Condvar::new(),
         })
     }
 
@@ -339,12 +357,9 @@ impl RustDramL1Manager {
             Ok(())
         })();
         if let Err(err) = result {
-            drop(index);
             drop(staged);
             drop(rows);
-            if !buffers.is_empty() {
-                self.pool.call_method1(py, "free", (buffers,))?;
-            }
+            self.free_buffers(py, index, buffers)?;
             return Err(err);
         }
         index.entries.extend(staged);
@@ -515,6 +530,11 @@ impl RustDramL1Manager {
             index.closed = true;
             std::mem::take(&mut index.entries)
         };
+        // Allow Python free calls on other threads to finish while we wait.
+        py.detach(|| {
+            let pending = self.pending_frees.lock().unwrap();
+            drop(self.frees_finished.wait_while(pending, |n| *n != 0).unwrap());
+        });
         let buffers: Vec<_> = entries.into_values().map(|entry| entry.buffer).collect();
         if !buffers.is_empty() {
             self.pool.call_method1(py, "free", (buffers,))?;
