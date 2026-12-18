@@ -1,7 +1,7 @@
 # Memory Tags for L1 Managers and L2 Adapters
 
 > **Scope — read before using these types.**
-> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly four
+> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly five
 > purposes:
 >
 > 1. **L1-L2 affinity**: choosing the L1 manager whose buffers an L2 adapter
@@ -18,6 +18,8 @@
 >    (`ENGINE_BY_MEMORY_TAGS` in
 >    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
 >    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
+> 5. **Delete targeting**: `StorageManager.delete_keys` deletes from the L1
+>    managers and L2 adapters whose tags the caller names.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
@@ -213,3 +215,29 @@ already holds in its DRAM L1, the L1 registered with the transfer channel, and
 never recurses into this node's L2 adapters (including its own P2P adapters). Serving peers from local L2 is a
 follow-up: it moves P2P lookups onto the asynchronous L2 path, which interacts
 with the requester-side lookup timeouts.
+
+## Delete targeting
+
+`StorageManager.delete_keys` takes one tag set per tier, for the same reason
+the prefetch filters are separate:
+
+```python
+sm.delete_keys(
+    keys,
+    l1_memory_tags=frozenset({MemoryTags(DRAM, LOCAL)}),  # delete from DRAM L1s
+    l2_memory_tags=None,                                  # leave L2 alone
+)
+```
+
+| Value | Meaning |
+|---|---|
+| `None` or empty `frozenset()` | no L1 manager / L2 adapter is selected |
+| non-empty set | every manager / adapter whose tags are in the set |
+
+Unlike the prefetch filters, `None` selects nothing here: a delete must name
+what it removes, and both arguments are required. Adapters with equal tags
+cannot be told apart, so a delete reaches all of them: on a node with S3 and
+Valkey, both `(STORAGE, REMOTE)`, a delete aimed at S3 also deletes from
+Valkey. This is intended for now. The tag system is planned to grow, for
+example with custom extra tags, so that a delete can select one adapter
+exactly.

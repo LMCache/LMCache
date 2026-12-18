@@ -213,7 +213,7 @@ class TestFp8SerdeFsRoundTrip:
                 )[0, 1].item()
                 assert corr > 0.95, f"fp8 round-trip correlation too low: {corr:.4f}"
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         # ---- Step 6: verify no memory leak ----
         ok = wait_for_condition(

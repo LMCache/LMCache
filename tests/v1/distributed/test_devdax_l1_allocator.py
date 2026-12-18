@@ -68,6 +68,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
+from tests.v1.distributed.utils import delete_l1_keys
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
@@ -891,7 +892,7 @@ def test_draining_arena_still_counts_as_a_region(
 
         storage_manager.finish_write(list(pending), l1_owners_of(pending))
         del pending
-        storage_manager.delete_l1_keys([key_b])
+        delete_l1_keys(storage_manager, [key_b])
         gc.collect()
         statuses = storage_manager.get_l1_devdax_arena_statuses()
         assert [s.device_path for s in statuses] == [primary]

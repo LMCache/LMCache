@@ -49,6 +49,7 @@ from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.distributed.utils import delete_l1_keys
 
 MODEL = "model"
 CHUNK = 16
@@ -258,7 +259,7 @@ def test_load_into_retained_l1_is_announced_without_a_local_store(
 
     # Losing the server's only local copies withdraws exactly those chunks.
     keys = _object_keys(tokens)
-    assert server.ctx.storage_manager.delete_l1_keys(keys) == (len(loaded), 0)
+    assert delete_l1_keys(server.ctx.storage_manager, keys) == (len(loaded), 0)
     _flush(harness.bus)
     assert [(r.kind, r.block_hashes) for r in server.records()[len(loaded) :]] == [
         ("removed", [hashes[index]]) for index in loaded

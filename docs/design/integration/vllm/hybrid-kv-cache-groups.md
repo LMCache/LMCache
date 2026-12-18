@@ -219,6 +219,17 @@ logical-block granularity. See
 limits (notably: edited groups are byte-opaque — no content-aware processing,
 no cross-backend cache sharing).
 
+### Shared prefixes without a saved state
+
+vLLM saves a recurrent state only where a prefill chunk ends. Two prompts that
+share a document and then differ leave states inside their own text, so LMCache
+can hold the document's attention data with no state at its end, and the hit
+is 0. The lookup reply also reports how far the attention data reaches
+(`PrefetchStatus.full_hit_tokens`), and the connector raises
+`request.shared_prefix_boundary` to it. vLLM then saves a state there while it
+computes the prompt, and the next prompt with the document hits. vLLM does the
+same on its own for prefixes in its GPU cache.
+
 ### MTP and the last prompt block
 
 With MTP, vLLM's scheduler runs the prompt's last full block and its tail in
