@@ -18,6 +18,7 @@ from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_inte
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
+    GroupedObjectKeys,
     L1BackendType,
     L1ManagerId,
     MemoryLayoutDesc,
@@ -27,6 +28,7 @@ from lmcache.v1.distributed.api import (
     ModuleMemoryCapacity,
     ObjectKey,
     PrefetchHandle,
+    PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
     Tier,
@@ -267,6 +269,11 @@ class StorageManager:
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
+            # Key rows of each LOCK task whose result is neither queried nor
+            # abandoned yet: an abandon releases the read locks each row
+            # declared, which the controller's owner map does not carry.
+            self._unclaimed_prefetch_rows: dict[int, list[GroupedObjectKeys]] = {}
+            self._unclaimed_prefetch_rows_lock = threading.Lock()
 
             # L2 usage gauge — one observation per adapter, tagged by
             # ``l2_name``.  Parallel to the L1 ``l1_memory_usage_bytes`` gauge.
@@ -585,6 +592,9 @@ class StorageManager:
             is available as soon as this returns.
         """
         prefetch_request_id = self._prefetch_controller.submit_prefetch_request(spec)
+        if spec.lock_mode == PrefetchLockMode.LOCK:
+            with self._unclaimed_prefetch_rows_lock:
+                self._unclaimed_prefetch_rows[prefetch_request_id] = spec.key_groups
         logger.debug(
             "Prefetch request submitted: %d keys in %d groups "
             "(external_request_id=%s, prefetch_request_id=%d, "
@@ -626,6 +636,8 @@ class StorageManager:
         )
         if result is None:
             return None
+        with self._unclaimed_prefetch_rows_lock:
+            self._unclaimed_prefetch_rows.pop(handle.prefetch_request_id, None)
         total_hits = sum(row.popcount() for row in result.hit_cells)
         if total_hits > 0:
             elapsed_ms = (time.monotonic() - handle.submit_time) * 1000
@@ -643,35 +655,48 @@ class StorageManager:
             )
         return result
 
-    def abandon_prefetch_task(
-        self, handle: PrefetchHandle
-    ) -> dict[ObjectKey, L1ManagerId]:
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> None:
         """
         Give up a prefetch task whose status nobody will query.
+
+        The caller owes nothing for the task afterwards. Every L1 read lock
+        and L2 lock the task holds, or still takes while it settles, is
+        released, its result is never returned by query_prefetch_status, and
+        no read is reported (no ``SM_READ_FINISHED`` event).
+
+        Abandoning a task whose result was already queried changes nothing:
+        its read locks belong to the caller. Abandoning a task twice, or a
+        handle no task has, is a no-op.
 
         Args:
             handle (PrefetchHandle): The handle of the prefetch task.
 
-        Returns:
-            The read locks the caller must release (e.g. with
-            finish_read), as key to the id of the L1 manager
-            holding it. Empty while the task is in progress, which then
-            releases them itself, and after its result was queried.
-
         Note:
-            Keys of a task older than their L1 manager's read-lock TTL are
-            left out: the lock has expired or been extended by other
-            readers, and releasing it could take a later reader's lock.
+            Read locks of a task older than their L1 manager's read-lock TTL
+            are left alone: they have expired, or other readers extended them,
+            and releasing them could take a later reader's lock.
         """
+        with self._unclaimed_prefetch_rows_lock:
+            rows = self._unclaimed_prefetch_rows.pop(handle.prefetch_request_id, [])
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
         )
+        if not l1_owners:
+            return
         task_age = time.monotonic() - handle.submit_time
-        return {
-            key: owner
-            for key, owner in l1_owners.items()
-            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
-        }
+        by_owner_and_locks: dict[tuple[L1ManagerId, int], list[ObjectKey]] = (
+            defaultdict(list)
+        )
+        for row in rows:
+            for key in row.keys:
+                owner = l1_owners.get(key)
+                # A key outside the hit holds no lock.
+                if owner is None:
+                    continue
+                if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds:
+                    by_owner_and_locks[(owner, row.num_kv_readers)].append(key)
+        for (owner, read_locks), keys in by_owner_and_locks.items():
+            self._l1_managers_by_id[owner].finish_read(keys, read_locks=read_locks)
 
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None:
         """Refresh eviction recency in L1 *and* L2, without I/O.
