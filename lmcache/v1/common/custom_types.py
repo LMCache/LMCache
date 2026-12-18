@@ -102,6 +102,12 @@ class IPCCacheServerKey:
     # instead of token_bytes. Defaulted, so payloads without it decode to b"".
     chunk_hashes: bytes = b""
 
+    # Global parallel geometry for multi-server TP deployments where one vLLM
+    # world is split across multiple LMCache servers.  Both default to 0 so
+    # single-server keys and older wire payloads stay unchanged.
+    global_world_size: int = 0
+    global_rank_offset: int = 0
+
     # Duplicated from ObjectKey — cannot import ObjectKey here due to
     # circular dependency (api.py imports IPCCacheServerKey).
     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
@@ -130,6 +136,29 @@ class IPCCacheServerKey:
                 f"cache_salt exceeds max length {self._SALT_MAX_LEN} "
                 f"(got {len(self.cache_salt)})"
             )
+        if self.global_world_size < 0:
+            raise ValueError(
+                f"global_world_size must be >= 0 (got {self.global_world_size})"
+            )
+        if self.global_rank_offset < 0:
+            raise ValueError(
+                f"global_rank_offset must be >= 0 (got {self.global_rank_offset})"
+            )
+        if self.global_world_size and self.global_world_size < self.world_size:
+            raise ValueError(
+                f"global_world_size ({self.global_world_size}) must be >= "
+                f"world_size ({self.world_size})"
+            )
+        effective_global_world_size = self.global_world_size or self.world_size
+        if (
+            self.global_rank_offset
+            and self.global_rank_offset + self.world_size > effective_global_world_size
+        ):
+            raise ValueError(
+                f"global_rank_offset ({self.global_rank_offset}) + world_size "
+                f"({self.world_size}) exceeds global_world_size "
+                f"({effective_global_world_size})"
+            )
 
     @classmethod
     def from_token_ids(
@@ -143,6 +172,8 @@ class IPCCacheServerKey:
         request_id: str = "",
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
+        global_world_size: int = 0,
+        global_rank_offset: int = 0,
     ) -> "IPCCacheServerKey":
         """Create a key from unpacked token ids.
 
@@ -173,6 +204,8 @@ class IPCCacheServerKey:
             request_id=request_id,
             cache_salt=cache_salt,
             request_configs=request_configs,
+            global_world_size=global_world_size,
+            global_rank_offset=global_rank_offset,
         )
 
     @classmethod
@@ -187,6 +220,8 @@ class IPCCacheServerKey:
         request_id: str = "",
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
+        global_world_size: int = 0,
+        global_rank_offset: int = 0,
     ) -> "IPCCacheServerKey":
         """Create a key from client-computed chunk hashes.
 
@@ -217,6 +252,8 @@ class IPCCacheServerKey:
             cache_salt=cache_salt,
             request_configs=request_configs,
             chunk_hashes=b"".join(chunk_hashes),
+            global_world_size=global_world_size,
+            global_rank_offset=global_rank_offset,
         )
 
     @property
@@ -276,6 +313,8 @@ class IPCCacheServerKey:
             cache_salt=self.cache_salt,
             request_configs=self.request_configs,
             chunk_hashes=self.chunk_hashes,
+            global_world_size=self.global_world_size,
+            global_rank_offset=self.global_rank_offset,
         )
 
     def has_unfull_chunk(self, chunk_size: int) -> bool:

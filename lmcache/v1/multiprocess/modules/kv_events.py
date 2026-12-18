@@ -104,20 +104,28 @@ class CommittedKVResidency:
             Different L1 tags may supply different required objects.
         """
         world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
-        if not world_size or geometry is None:
+        local_world_size = ObjectKey.LocalWorldSizeFromKVRank(key.kv_rank) or world_size
+        rank_offset = ObjectKey.GlobalRankFromKVRank(
+            key.kv_rank
+        ) - ObjectKey.LocalRankFromKVRank(key.kv_rank)
+        geometry = self._layouts.find_group_shard_geometry(
+            key.model_name, local_world_size
+        )
+        if not world_size or not local_world_size or geometry is None:
             return False
         groups, replication = geometry
         return all(
             ObjectKey(
                 identity=key.identity,
-                kv_rank=ObjectKey.ComputeKVRank(world_size, rank, world_size, rank),
+                kv_rank=ObjectKey.ComputeKVRank(
+                    world_size, rank_offset + rank, local_world_size, rank
+                ),
                 object_group_id=group,
             )
             in self._owners
             for group in groups
             for rank in get_kv_worker_ids(
-                world_size,
+                local_world_size,
                 replication.tp_replicas(group),
                 replication.dcp_shards(group),
             )

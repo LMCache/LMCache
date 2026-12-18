@@ -84,17 +84,17 @@ def _lookup_kv_ranks(
     per-rank layout.
     """
     if ipc_key.worker_id is None:
-        # For look up request, we want to expand to all workers
-        # TODO (ApostaC): include local world size/rank info
-        # in the future once it's in IPCCacheServerKey
+        # For look up request, we want to expand to all workers on this server.
         worker_ids = get_kv_worker_ids(ipc_key.world_size, tp_replicas, dcp_shards)
     else:
         w = ipc_key.worker_id
         worker_ids = [w - w % tp_replicas + w % dcp_shards]
+    global_world_size = ipc_key.global_world_size or ipc_key.world_size
+    rank_offset = ipc_key.global_rank_offset
     return [
         ObjectKey.ComputeKVRank(
-            world_size=ipc_key.world_size,
-            global_rank=worker_id,
+            world_size=global_world_size,
+            global_rank=rank_offset + worker_id,
             local_world_size=ipc_key.world_size,
             local_rank=worker_id,
         )
@@ -579,6 +579,21 @@ class ObjectKey:
             The parallel setup's world size (TP x PP).
         """
         return (kv_rank >> 24) & 0xFF
+
+    @staticmethod
+    def GlobalRankFromKVRank(kv_rank: int) -> int:
+        """Recover the global rank :meth:`ComputeKVRank` packed into a rank."""
+        return (kv_rank >> 16) & 0xFF
+
+    @staticmethod
+    def LocalWorldSizeFromKVRank(kv_rank: int) -> int:
+        """Recover the local world size :meth:`ComputeKVRank` packed into a rank."""
+        return (kv_rank >> 8) & 0xFF
+
+    @staticmethod
+    def LocalRankFromKVRank(kv_rank: int) -> int:
+        """Recover the local rank :meth:`ComputeKVRank` packed into a rank."""
+        return kv_rank & 0xFF
 
 
 @dataclass(frozen=True)
