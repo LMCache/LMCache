@@ -33,13 +33,13 @@ _PARTITION_ENV = "VLLM_PP_LAYER_PARTITION"
 
 def _layout_tag(tp: int, pp: int, num_layers: int = 28) -> str:
     """Resolve the layout tag of an engine serving a ``num_layers`` model."""
-    # Third Party
-    from vllm.config import ParallelConfig
-
     # First Party
     from lmcache.integration.vllm.lmcache_mp_connector import _pp_layout_tag
 
-    parallel_config = ParallelConfig(tensor_parallel_size=tp, pipeline_parallel_size=pp)
+    # A real ParallelConfig rejects a world size above the node's GPU count.
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp, pipeline_parallel_size=pp
+    )
     model_config = SimpleNamespace(get_total_num_hidden_layers=lambda: num_layers)
     config = SimpleNamespace(parallel_config=parallel_config, model_config=model_config)
     return _pp_layout_tag(config)  # type: ignore[arg-type]
