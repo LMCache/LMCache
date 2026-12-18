@@ -204,10 +204,21 @@ reservations whose owners were captured, releasing them only after queued GPU
 writes drain. If `l1_owners_of` raises, reservations without captured owners
 retain their write-TTL lifetime; they cannot be safely routed for an abort.
 
-`prepare_read_completion` and `finish_read_by_owner` (typed with
-`L1WriteCompletion`) are the read-side pair from before this design. They
-still work but are deprecated (`@deprecated_interface`, one warning per process):
-new callers pass `l1_owners` to `finish_read` themselves.
+Reads are released with `finish_read(keys, l1_owners=...)`, where
+`l1_owners` is the prefetch result's owner map (None when a single L1 serves
+every key). The retrieve paths in `lmcache_driven_transfer`, `qstore` and the
+blend retrieve take the keys and that map when the retrieve starts and queue
+kind `"finish_read"` with the payload `(keys, l1_owners)` behind the device
+copies. The callback then releases each key in the L1 where the prefetch locked
+it, even if another L1 has gained a copy of the same key in the meantime:
+
+```python
+retained = [...]                                   # keys the prefetch read-locked
+owners = ctx.get_read_owners(request_id)           # None on a single L1
+submit_callback_to_stream(stream, "finish_read", (retained, owners))
+# later, on the dispatcher thread:
+storage_manager.finish_read(retained, l1_owners=owners)
+```
 
 When tracing is enabled, `finish_write` and `finish_read` redact
 `l1_owners` and record key-only calls, so process-local owner ids never reach

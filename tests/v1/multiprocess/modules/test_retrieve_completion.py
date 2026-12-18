@@ -41,7 +41,7 @@ from tests.v1.multiprocess.modules.event_ipc_test_utils import (
 )
 
 _CHUNK_SIZE = 256
-_COMPLETION = ["record", "finish_read_by_owner", EventType.MP_RETRIEVE_END]
+_COMPLETION = ["record", "finish_read", EventType.MP_RETRIEVE_END]
 
 
 class _Storage(FakeStorageManager):
@@ -238,7 +238,7 @@ def test_a_retrieve_that_fails_at_the_flush_completes_once(harness, flush) -> No
     response = harness.retrieve()
     assert response.result() == (b"completion-handle", False)
     assert harness.order[-3:] == _COMPLETION
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read") == 1
     assert harness.ended[-1]["num_tokens"] == 0
 
 
@@ -270,7 +270,7 @@ def test_an_error_while_completing_a_retrieve_becomes_the_reply(harness) -> None
     response = harness.retrieve()
     with pytest.raises(RuntimeError, match="record failed"):
         response.result()
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read") == 1
     assert harness.ended[-1]["num_tokens"] == 0
 
 
@@ -385,7 +385,7 @@ def test_closing_an_entry_waits_for_a_running_retrieve(harness, late) -> None:
     assert completed[-4:] == [*_COMPLETION, "close"]
     for report in reports:
         report(DMAFlushResult.OK)
-    assert harness.order.count("finish_read_by_owner") == 1
+    assert harness.order.count("finish_read") == 1
 
 
 def test_closing_an_entry_waits_for_a_late_report_being_completed(harness) -> None:
@@ -429,7 +429,7 @@ def test_a_retrieve_whose_copy_may_still_run_keeps_its_read_locks(harness) -> No
     late[0](DMAFlushResult.UNCONFIRMED)
     with pytest.raises(UnconfirmedDMAError):
         response.result()
-    assert "finish_read_by_owner" not in harness.order
+    assert "finish_read" not in harness.order
     assert harness.ended[-1]["num_tokens"] == 0
 
 

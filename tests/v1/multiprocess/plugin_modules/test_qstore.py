@@ -682,14 +682,13 @@ def test_sdk_retrieve_copies_objects_into_pieces_in_chunk_order(
             [_piece(ring_context, p) for p in pieces[2 * chunk : 2 * chunk + 2]]
         )
         assert torch.equal(got, torch.arange(16.0) + 100 * chunk)
-    assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == [
-        "a0",
-        "a1",
-        "a2",
-    ]
+    assert callbacks[-1] == (
+        "finish_read",
+        (["a0", "a1", "a2"], ctx.get_read_owners.return_value),
+    )
     assert [kind for kind, _ in callbacks] == [
         "release_imported_event",
-        "finish_read_by_owner",
+        "finish_read",
     ]
 
 
@@ -709,9 +708,8 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage = ctx.storage_manager
 
     assert module.sdk_retrieve(_sdk_key(), 1, [0], pieces, b"h") == (b"", False)
-    assert storage.prepare_read_completion.call_args.args[0] == ["a0", "a1", "a2"]
-    storage.finish_read_by_owner.assert_called_once_with(
-        storage.prepare_read_completion.return_value
+    storage.finish_read.assert_called_once_with(
+        ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
     )
     storage.unsafe_read.assert_not_called()
 
@@ -728,7 +726,7 @@ def test_sdk_retrieve_without_the_kv_registration_is_rejected(
         b"",
         False,
     )
-    ctx.storage_manager.finish_read_by_owner.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def test_sdk_transfers_reject_unknown_groups(stub_device, monkeypatch) -> None:
@@ -860,7 +858,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
-    assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == ["q0"]
+    assert callbacks[-1] == ("finish_read", (["q0"], ctx.get_read_owners.return_value))
 
 
 def test_status_reports_object_layouts_from_the_layout_registry() -> None:

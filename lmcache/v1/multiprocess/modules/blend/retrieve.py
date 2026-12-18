@@ -577,15 +577,7 @@ class RetrieveMixin:
                 done[k] = done.get(k, True) and id(r) in applied_ids
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
-            if l1_owners is None:
-                submit_callback_to_stream(stream, "finish_read", release_keys)
-            else:
-                groups: dict[L1ManagerId, list[ObjectKey]] = {}
-                for key in release_keys:
-                    groups.setdefault(l1_owners[key], []).append(key)
-                submit_callback_to_stream(
-                    stream, "finish_read_by_owner", list(groups.items())
-                )
+            submit_callback_to_stream(stream, "finish_read", (release_keys, l1_owners))
         return len(release_keys)
 
     @request_handler(

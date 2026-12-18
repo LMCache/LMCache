@@ -1093,11 +1093,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             for group_keys in self._ctx.resolve_obj_keys(key, groups, kv.token_hasher)
             for obj_key in group_keys
         ]
-        storage_manager = self._ctx.storage_manager
-        storage_manager.finish_read_by_owner(
-            storage_manager.prepare_read_completion(
-                keys, self._ctx.get_read_owners(key.request_id)
-            )
+        self._ctx.storage_manager.finish_read(
+            keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
 
     def _wait_for_sdk_gpu_copy(
@@ -1183,7 +1180,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         storage_manager = self._ctx.storage_manager
         read_owners = self._ctx.get_read_owners(key.request_id)
         retained = [obj_key for group in plan for obj_key in group.keys]
-        read_completion = storage_manager.prepare_read_completion(retained, read_owners)
         succeeded = False
         with (
             torch_dev.device(cache_context.device),
@@ -1224,8 +1220,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 if retained:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
-                        "finish_read_by_owner",
-                        read_completion,
+                        "finish_read",
+                        (retained, read_owners),
                     )
         if succeeded:
             logger.info(

@@ -624,7 +624,7 @@ def test_release_applied_read_locks_all_keys_on_retrieve_stream():
     got_stream, kind, payload = cb.call_args.args
     assert got_stream is stream
     assert kind == "finish_read"
-    assert payload == keys
+    assert payload == (keys, None)
 
 
 def test_release_applied_read_locks_keeps_dropped_matches_locked():
@@ -634,7 +634,7 @@ def test_release_applied_read_locks_keeps_dropped_matches_locked():
     n, keys, cb = _release_applied(matches, applied, 1, MagicMock())
 
     assert n == 2
-    assert cb.call_args.args[2] == [keys[0], keys[2]]
+    assert cb.call_args.args[2] == ([keys[0], keys[2]], None)
 
 
 def test_release_applied_read_locks_nothing_applied():
@@ -651,7 +651,7 @@ def test_release_applied_read_locks_selects_by_identity():
     n, keys, cb = _release_applied([a, b], [b], 1, MagicMock())
 
     assert n == 1
-    assert cb.call_args.args[2] == [keys[1]]
+    assert cb.call_args.args[2] == ([keys[1]], None)
 
 
 def test_release_applied_read_locks_releases_a_shared_key_once():
@@ -662,9 +662,22 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
     release = BlendModule._release_applied_read_locks
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
         assert release(MagicMock(), [a, b, c], [a, b, c], keys, 1, None) == 2
-        assert cb.call_args.args[2] == ["k0", "k1"]
+        assert cb.call_args.args[2] == (["k0", "k1"], None)
         assert release(MagicMock(), [a, b, c], [a, b], keys, 1, None) == 1
-        assert cb.call_args.args[2] == ["k1"]
+        assert cb.call_args.args[2] == (["k1"], None)
+
+
+def test_release_applied_read_locks_passes_the_prefetch_owners():
+    """With prefetch owners, the release names them so each key is released in
+    the L1 that holds its read lock."""
+    a, b = _release_match(0), _release_match(1)
+    owners = {"k0": 1, "k1": 2}
+    with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
+        released = BlendModule._release_applied_read_locks(
+            MagicMock(), [a, b], [a], ["k0", "k1"], 1, None, owners
+        )
+    assert released == 1
+    assert cb.call_args.args[2] == (["k0"], owners)
 
 
 @pytest.mark.parametrize("unregister", [False, True])

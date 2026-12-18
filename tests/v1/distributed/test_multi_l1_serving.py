@@ -133,8 +133,7 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
                     assert obj.tensor is not None and bool(
                         torch.all(obj.tensor == index + 1)
                     )
-                completion = storage.prepare_read_completion(keys, result.l1_owners)
-            storage.finish_read_by_owner(completion)
+            storage.finish_read(keys, l1_owners=result.l1_owners)
         assert storage.get_l1_usage() == (12288, 16384)
         assert storage.memcheck()
         statuses = storage.report_status()["l1_managers"]

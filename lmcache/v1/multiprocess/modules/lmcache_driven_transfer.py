@@ -27,7 +27,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -208,8 +208,9 @@ class _RetrieveCompletion:
             finished, so a late caller does not keep it alive.
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
-        read_completion: Releases the retrieve's read locks; None if it
-            holds none.
+        read_completion: The retrieve's read-locked keys and their prefetch
+            owners (None on a single L1), released with ``finish_read``; None
+            if it holds no read lock.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -220,7 +221,7 @@ class _RetrieveCompletion:
     cache_context: BaseCacheContext | None
     event_backend: EventIPCBackend
     event: object
-    read_completion: L1WriteCompletion | None
+    read_completion: tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None] | None
     event_bus: EventBus
     end_event: Event
     tokens_if_succeeded: int
@@ -277,7 +278,7 @@ class _RetrieveCompletion:
                     ):
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
-                            "finish_read_by_owner",
+                            "finish_read",
                             self.read_completion,
                         )
                     if succeeded and failure is None:
@@ -479,13 +480,8 @@ class LMCacheDrivenTransferModule(
         )
         self._device_host_func_dispatcher.register(
             "finish_read",
-            self._ctx.storage_manager.finish_read,
-            payload_type=list[ObjectKey],
-        )
-        self._device_host_func_dispatcher.register(
-            "finish_read_by_owner",
-            self._ctx.storage_manager.finish_read_by_owner,
-            payload_type=L1WriteCompletion,
+            self._finish_read,
+            payload_type=tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None],
         )
         self._device_host_func_dispatcher.register(
             "release_imported_event",
@@ -535,6 +531,20 @@ class LMCacheDrivenTransferModule(
         self._ctx.storage_manager.finish_write(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
+
+    def _finish_read(
+        self,
+        payload: tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None],
+    ) -> None:
+        """Release a retrieve's read locks once its device copies landed.
+
+        Args:
+            payload: ``(keys, l1_owners)``: the read-locked keys and the
+                prefetch result's owner map, None when a single L1 serves
+                every key.
+        """
+        keys, l1_owners = payload
+        self._ctx.storage_manager.finish_read(keys, l1_owners=l1_owners)
 
     def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
@@ -1608,11 +1618,9 @@ class LMCacheDrivenTransferModule(
                 if group not in skipped_groups
                 for obj_key in keys[group_skips[group] :]
             ] + unfull_retained_keys
-            # Capture every retained lock before enqueuing GPU work, including
-            # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
-            )
+            # Release every retained lock, including groups that a later
+            # transfer failure may leave unvisited.
+            read_completion = (retained_keys, read_owners)
             total_bytes = 0
             handler_outcome = DMAFlushResult.OK
             try:
