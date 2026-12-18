@@ -207,6 +207,31 @@ def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_write_hash_error_releases_batch(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = [key(1), key(2), key(3)]
+    initial = l1.get_memory_usage()[0]
+    original_hash = ObjectKey.__hash__
+
+    def failing_hash(obj: ObjectKey) -> int:
+        if obj is keys[1]:
+            raise RuntimeError("key hash failed")
+        return original_hash(obj)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ObjectKey, "__hash__", failing_hash)
+        with pytest.raises(RuntimeError, match="key hash failed"):
+            l1.reserve_write(keys, [False] * len(keys), LAYOUT)
+
+    assert l1.get_staging_memory_usage() == 0
+    assert l1.get_memory_usage()[0] == initial
+    retry = l1.reserve_write(keys, [False] * len(keys), LAYOUT)
+    assert all(retry[k][0] is L1Error.SUCCESS for k in keys)
+    assert l1.finish_write_and_delete(keys) == {k: L1Error.SUCCESS for k in keys}
+
+
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
 def test_read_hash_error_leaves_batch_unlocked(
     l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
 ) -> None:

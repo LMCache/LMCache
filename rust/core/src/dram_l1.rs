@@ -277,27 +277,39 @@ impl RustDramL1Manager {
             .call_method1(py, "allocate", (layout_desc, pending.len()))?
             .extract(py)?;
         let mut wrote = Vec::new();
-        let mut buffers = buffers.into_iter();
-        for (id, key, temporary) in pending {
-            let buffer = buffers.next();
-            rows.set_item(&key, (&code, &buffer))?;
-            if let Some(buffer) = buffer {
-                buffer.call_method1(py, "set_l1_manager", (&self.l1_manager_id,))?;
-                let size = buffer.call_method0(py, "get_size")?.extract(py)?;
-                wrote.push(key.clone_ref(py));
-                let writer = Some(tag.into());
-                let entry = Entry {
-                    key,
-                    buffer,
-                    writer,
-                    readers: 0,
-                    temporary,
-                    prefetched: false,
-                    size,
-                };
-                index.insert(id, entry);
+        let mut staged = Vec::with_capacity(buffers.len());
+        let result = (|| -> PyResult<()> {
+            for (i, (id, key, temporary)) in pending.into_iter().enumerate() {
+                let buffer = buffers.get(i);
+                rows.set_item(&key, (&code, buffer))?;
+                if let Some(buffer) = buffer {
+                    buffer.call_method1(py, "set_l1_manager", (&self.l1_manager_id,))?;
+                    let size = buffer.call_method0(py, "get_size")?.extract(py)?;
+                    wrote.push(key.clone_ref(py));
+                    let entry = Entry {
+                        key,
+                        buffer: buffer.clone_ref(py),
+                        writer: Some(tag.into()),
+                        readers: 0,
+                        temporary,
+                        prefetched: false,
+                        size,
+                    };
+                    staged.push((id, entry));
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            drop(index);
+            drop(staged);
+            drop(rows);
+            if !buffers.is_empty() {
+                self.pool.call_method1(py, "free", (buffers,))?;
+            }
+            return Err(err);
         }
+        index.extend(staged);
         drop(index);
         self.notify(py, "on_l1_keys_reserved_write", wrote)?;
         Ok(rows.unbind())
