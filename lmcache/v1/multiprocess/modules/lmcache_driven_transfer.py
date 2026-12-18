@@ -22,6 +22,7 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -59,6 +60,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     trim_unfull_chunk_block_ids,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    DMAFlushResult,
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
@@ -207,7 +209,7 @@ class _RetrieveCompletion:
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
         read_completion: Releases the retrieve's read locks; None if it
-            holds none or must keep them.
+            holds none.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -228,7 +230,7 @@ class _RetrieveCompletion:
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    def finish(self, succeeded: bool) -> None:
+    def finish(self, outcome: DMAFlushResult) -> None:
         """Complete the retrieve: record the event behind the last kernel,
         release the read locks, publish the end event and answer.
 
@@ -238,9 +240,12 @@ class _RetrieveCompletion:
         reply, and the read locks are released even if the event cannot be
         recorded.
 
+        UNCONFIRMED keeps the read locks and answers UnconfirmedDMAError.
+
         Args:
-            succeeded: Whether the blocks will hold the cached bytes.
+            outcome: OK if the blocks will hold the cached bytes.
         """
+        succeeded = outcome is DMAFlushResult.OK
         # The lock covers the work queued on the stream, so a second caller
         # (close failing the retrieve) returns only once that work is queued.
         # The reply is set after it, so the Deferred's callbacks run unlocked.
@@ -266,7 +271,10 @@ class _RetrieveCompletion:
                     except Exception as error:
                         logger.exception("Cannot record the completion event")
                         failure = error
-                    if self.read_completion is not None:
+                    if (
+                        self.read_completion is not None
+                        and outcome is not DMAFlushResult.UNCONFIRMED
+                    ):
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
                             "finish_read_by_owner",
@@ -282,6 +290,8 @@ class _RetrieveCompletion:
                 # Unanswered, the client's later requests would wait.
                 logger.exception("Cannot complete the retrieve")
                 failure = error
+        if outcome is DMAFlushResult.UNCONFIRMED:
+            failure = UnconfirmedDMAError("A retrieve's DMA may still be running")
         if failure is not None:
             self.response.set_exception(failure)
             return
@@ -381,8 +391,9 @@ class ContextEntry:
             self._pending_retrieves.append(completion)
 
     def close(self) -> None:
-        """Wait for running retrieve handlers, fail the retrieves still
-        pending, then close the cache context.
+        """Wait for running retrieve handlers, close the DMA contexts (each
+        reports what it had in flight), fail the retrieves still pending,
+        then close the cache context.
 
         Their replies are (event handle, False) and their read locks are
         released before the context goes away.
@@ -396,9 +407,11 @@ class ContextEntry:
                     "Closing a cache context waits for %d retrieve handler(s)",
                     self._running_retrieves,
                 )
+        self.cache_context.close_dma_contexts()
+        with self._retrieves_changed:
             pending, self._pending_retrieves = self._pending_retrieves, []
         for completion in pending:
-            completion.finish(False)
+            completion.finish(DMAFlushResult.FAILED)
         self.cache_context.close()
 
     @property
@@ -451,22 +464,22 @@ class LMCacheDrivenTransferModule(
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
 
-        # Route finish_write / finish_read_prefetched through a C++ host
+        # Route finish_write / finish_read through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
         self._device_host_func_dispatcher = DeviceHostFuncDispatcher()
         self._device_host_func_dispatcher.register(
             "finish_write",
             self._finish_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "abort_write",
             self._abort_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
-            "finish_read_prefetched",
-            self._ctx.storage_manager.finish_read_prefetched,
+            "finish_read",
+            self._ctx.storage_manager.finish_read,
             payload_type=list[ObjectKey],
         )
         self._device_host_func_dispatcher.register(
@@ -513,7 +526,7 @@ class LMCacheDrivenTransferModule(
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
 
-    def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _finish_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Admit a store's reserved objects once their device copies landed.
 
         Args:
@@ -523,7 +536,7 @@ class LMCacheDrivenTransferModule(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
 
-    def _abort_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
 
         Args:
@@ -693,6 +706,7 @@ class LMCacheDrivenTransferModule(
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
                 "world_size": entry.world_size,
                 "kv_cache_layout": ctx.report_status(),
             }
@@ -866,7 +880,11 @@ class LMCacheDrivenTransferModule(
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
             build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
+                cache_context,
+                {
+                    manager.l1_manager_id: manager.get_memory_tags()
+                    for manager in self._ctx.storage_manager.l1_managers()
+                },
             )
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
@@ -1197,7 +1215,7 @@ class LMCacheDrivenTransferModule(
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
             # Captured before any copy runs, so a failed store aborts per owner.
-            l1_owners: dict[ObjectKey, int] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -1601,7 +1619,7 @@ class LMCacheDrivenTransferModule(
                 retained_keys, read_owners
             )
             total_bytes = 0
-            retrieve_succeeded = True
+            handler_outcome = DMAFlushResult.OK
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1616,7 +1634,7 @@ class LMCacheDrivenTransferModule(
                     )
                     if not window_objs or found_keys != in_window_keys:
                         logger.error("Some keys not found during retrieve!")
-                        retrieve_succeeded = False
+                        handler_outcome = DMAFlushResult.FAILED
                         break
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
@@ -1633,7 +1651,16 @@ class LMCacheDrivenTransferModule(
                         block_ids_host=gpu_block_ids,
                     )
                     prefetched_keys.extend(in_window_keys)
-                if retrieve_succeeded and unfull_retained_keys:
+                if handler_outcome is DMAFlushResult.OK and unfull_retained_keys:
+                    # A full chunk's later scatter would overwrite a block
+                    # the unfull chunk shares with it.
+                    if any(
+                        not set(full).isdisjoint(unfull)
+                        for full, unfull in zip(
+                            gpu_block_ids, unfull_block_ids, strict=True
+                        )
+                    ):
+                        dma_contexts.settle()
                     total_bytes += self._retrieve_unfull_chunk_objects(
                         cache_context,
                         key,
@@ -1649,14 +1676,13 @@ class LMCacheDrivenTransferModule(
                     )
                     prefetched_keys.extend(unfull_retained_keys)
             except UnconfirmedDMAError:
-                # The copy may still run: keep the read locks, and raise so
-                # the engine gets an error, not the completion event.
-                retained_keys = []
-                retrieve_succeeded = False
-                raise
+                # The copy may still run: the read locks are kept and the
+                # engine gets an error, not the completion event.
+                logger.exception("A retrieve's DMA may still be running")
+                handler_outcome = DMAFlushResult.UNCONFIRMED
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
-                retrieve_succeeded = False
+                handler_outcome = DMAFlushResult.FAILED
             finally:
                 completion = _RetrieveCompletion(
                     cache_context=cache_context,
@@ -1689,11 +1715,13 @@ class LMCacheDrivenTransferModule(
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
                 try:
-                    dma_contexts.flush(retrieve_succeeded, completion.finish)
+                    dma_contexts.flush(handler_outcome, completion.finish)
                 except Exception:
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
-                    completion.finish(False)
+                    completion.finish(DMAFlushResult.FAILED)
+        if not completion.response.query() and dma_contexts.requests_may_overlap():
+            completion.response.allow_overlap()
         return completion.response
 
     def _publish_token_bindings(
@@ -1771,7 +1799,7 @@ class LMCacheDrivenTransferModule(
         key: IPCCacheServerKey,
         obj_keys: list[ObjectKey],
         block_ids: list[list[int]],
-        l1_owners: dict[ObjectKey, int],
+        l1_owners: dict[ObjectKey, L1ManagerId],
         chunk_size: int,
     ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.

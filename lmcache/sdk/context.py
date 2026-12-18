@@ -147,6 +147,8 @@ class LMCacheSDKContext:
         model_name: str,
         kind: LMCacheSDKCacheKind = LMCacheSDKCacheKind.KV,
         timeout: float = 60.0,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         """
         Fetch the server configuration and status before opening the gRPC client.
@@ -161,6 +163,7 @@ class LMCacheSDKContext:
             model_name: Model name used by the running LMCache server instance.
             kind: The type of cache.
             timeout: Timeout in seconds for blocking server calls. Defaults to 60.
+            engine_id: Select a specific engine registration for this model.
 
         Returns:
             LMCacheSDKContext instance.
@@ -174,6 +177,7 @@ class LMCacheSDKContext:
         self._kind = kind
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
+        self._engine_id = engine_id
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._http_url = http_url
 
@@ -273,19 +277,24 @@ class LMCacheSDKContext:
                 the model, the layout is unsupported, or no Q ring is
                 registered.
         """
-        entry = next(
-            (
-                e
-                for e in self._engine_meta_conf.values()
-                if e.get("model_name") == self._model_name
-            ),
-            None,
-        )
+        by_engine: dict[str | None, dict[str, Any]] = {}
+        for registration in self._engine_meta_conf.values():
+            if registration.get("model_name") == self._model_name:
+                by_engine.setdefault(registration.get("engine_id"), registration)
+        available = [eid for eid in by_engine if eid is not None]
+        if self._engine_id is None:
+            if len(by_engine) > 1:
+                raise LMCacheSDKError(
+                    f"Multiple engines for {self._model_name!r}; specify engine_id. "
+                    f"Available engine_ids: {available}"
+                )
+            self._engine_id = next(iter(by_engine), None)
+        entry = by_engine.get(self._engine_id)
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}; start the inference engine "
-                "with query transfer enabled first."
+                f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
+                f"Available engine_ids: {available}"
             )
         try:
             self._world_size = int(entry.get("world_size", 1))
@@ -337,6 +346,7 @@ class LMCacheSDKContext:
                 for entry in self._object_layouts
                 if entry.get("model_name") == self._model_name
                 and int(entry.get("world_size", 0)) == self._world_size
+                and entry.get("engine_id") == self._engine_id
             ),
             None,
         )
@@ -436,6 +446,7 @@ class LMCacheSDKContext:
             ),
             self._world_size,
             self._mq_timeout,
+            engine_id=self._engine_id,
         )
         try:
             ring.connect()
@@ -531,7 +542,7 @@ class LMCacheSDKContext:
             request_configs=request_configs,
         ).no_worker_id_version()
 
-        future = self._req_client.lookup(key, self._world_size)
+        future = self._req_client.lookup(key, self._world_size, self._engine_id)
         try:
             future.result(timeout=self._mq_timeout)
         except TimeoutError:
@@ -565,7 +576,7 @@ class LMCacheSDKContext:
             return self._finished_lookups[request_id]
 
         try:
-            result = self._req_client.query_prefetch_status(request_id).result(
+            status = self._req_client.query_prefetch_status(request_id).result(
                 timeout=self._mq_timeout
             )
         except TimeoutError:
@@ -575,10 +586,10 @@ class LMCacheSDKContext:
             )
             return 0
 
-        if result is None:
+        token_count = status.restorable_hit_tokens
+        if token_count is None:
             return None
 
-        token_count = int(result)
         self._finished_lookups[request_id] = token_count
         return token_count
 

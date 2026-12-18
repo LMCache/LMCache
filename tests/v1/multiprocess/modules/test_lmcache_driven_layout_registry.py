@@ -40,6 +40,9 @@ class _FakeGPUContext:
     num_layers: int = 2
     kv_layer_groups_manager: _FakeKVLayerGroupsManager = _FakeKVLayerGroupsManager()
 
+    def close_dma_contexts(self) -> None:
+        """No DMA contexts to close."""
+
     def close(self) -> None:
         """No-op teardown (real GPUCacheContext.close deregisters its GDS buffer)."""
 

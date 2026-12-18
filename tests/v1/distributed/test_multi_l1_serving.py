@@ -21,7 +21,11 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY, single_row_spec
+from tests.v1.distributed.utils import (
+    ROUND_ROBIN_WRITE_POLICY,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 import lmcache.v1.distributed.storage_manager as storage_module
 
 LAYOUT = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
@@ -118,8 +122,7 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
         handle = storage.submit_prefetch_task(
             single_row_spec(keys, LAYOUT, num_kv_readers=2)
         )
-        assert storage.wait_prefetch_status(handle, 5)
-        result = storage.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
         assert result is not None and result.hit_cells[0].popcount() == 3
         for _ in range(2):
             with storage.read_prefetched_results(
@@ -202,8 +205,7 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
         assert len(list(archive.glob("*.data"))) == 1
         storage.clear()
         handle = storage.submit_prefetch_task(single_row_spec([keys[1]], LAYOUT))
-        assert storage.wait_prefetch_status(handle, 5)
-        result = storage.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
         assert result is not None and result.l2_hit_count == 1
         status = storage.report_status()["l1_managers"]
         assert status["dax"]["memory_used_bytes"] == 0
@@ -213,7 +215,7 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
         ) as read_objects:
             assert read_objects is not None and read_objects[0].tensor is not None
             assert bool(torch.all(read_objects[0].tensor == 9))
-        storage.finish_read_prefetched([keys[1]], l1_owners=result.l1_owners)
+        storage.finish_read([keys[1]], l1_owners=result.l1_owners)
         assert storage.get_l1_usage()[0] == 0
         storage.delete_l2_adapter(0)
         assert storage.report_status()["num_l2_adapters"] == 0
