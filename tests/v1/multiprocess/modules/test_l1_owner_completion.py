@@ -285,13 +285,12 @@ def test_read_release_callback_round_trip(
     layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
     keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
     try:
+        _, owners = storage.reserve_write(keys, layout)
         # The round-robin policy places the keys on the L1s in turn.
-        owners = {
+        assert owners == {
             key: managers[index % owner_count].l1_manager_id
             for index, key in enumerate(keys)
         }
-        objects = storage.reserve_write(keys, layout)
-        assert {key: obj.get_l1_manager() for key, obj in objects.items()} == owners
         storage.finish_write(keys, l1_owners=owners)
         for manager in managers:
             held = [key for key in keys if owners[key] == manager.l1_manager_id]

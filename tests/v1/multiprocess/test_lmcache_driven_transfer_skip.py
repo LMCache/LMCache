@@ -232,9 +232,10 @@ def _make_checkpoint_module(
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
-    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
-        key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
-    }
+    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: (
+        {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys},
+        dict.fromkeys(keys, 0),
+    )
     monkeypatch.setattr(
         mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
     )
@@ -589,7 +590,8 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     def reserve_write(keys, layout, is_temporary=False):
         reserved.append((list(keys), is_temporary))
-        return {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        objects = {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        return objects, dict.fromkeys(keys, 0)
 
     module.context.storage_manager.reserve_write.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []

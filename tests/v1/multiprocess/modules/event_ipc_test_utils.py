@@ -83,8 +83,8 @@ class FakeStorageManager:
         self,
         keys: list[object],
         layout: object,
-    ) -> dict[object, object]:
-        return {}
+    ) -> tuple[dict[object, object], dict[object, int]]:
+        return {}, {}
 
     def unsafe_read(self, keys, l1_owners=None):
         return [], []

@@ -49,10 +49,8 @@ class _Storage(FakeStorageManager):
         return list(keys), [SimpleNamespace(get_size=lambda: 64) for _ in keys]
 
     def reserve_write(self, keys, layout):
-        return {
-            key: SimpleNamespace(get_size=lambda: 64, get_l1_manager=lambda: 7)
-            for key in keys
-        }
+        objects = {key: SimpleNamespace(get_size=lambda: 64) for key in keys}
+        return objects, dict.fromkeys(keys, 7)
 
 
 @pytest.fixture

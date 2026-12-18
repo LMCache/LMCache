@@ -51,7 +51,7 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
@@ -361,8 +361,8 @@ class TestStorageManagerRuntimeAdapters:
 
             layout = make_layout()
             keys = [make_object_key(i) for i in range(4)]
-            ret = sm.reserve_write(keys, layout)
-            sm.finish_write(list(ret), l1_owners_of(ret))
+            ret, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(list(ret), owners)
 
             assert wait_for_condition(
                 lambda: all(adapter.debug_has_key(k) for k in keys),  # type: ignore
@@ -486,8 +486,8 @@ class TestStorageManagerRuntimeAdapters:
 
             layout = make_layout()
             keys = [make_object_key(i) for i in range(3)]
-            ret = sm.reserve_write(keys, layout)
-            sm.finish_write(list(ret), l1_owners_of(ret))
+            ret, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(list(ret), owners)
 
             assert wait_for_condition(
                 lambda: all(adapter.debug_has_key(k) for k in keys),  # type: ignore

@@ -32,7 +32,7 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.trace import codecs
 from lmcache.v1.mp_observability.trace import decorator as trace_decorator
@@ -115,10 +115,10 @@ def test_default_policy_places_every_key_in_the_first_l1(
 ) -> None:
     store, (primary, fallback) = storage_factory((8192, 8192))
     _, fallback_attempt = _wrap_reserve_write(monkeypatch, (primary, fallback))
-    objects = store.reserve_write([key(1), key(2)], LAYOUT)
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
     assert set(objects) == {key(1), key(2)}
     assert all(o.get_l1_manager() == primary.l1_manager_id for o in objects.values())
-    store.finish_write(list(objects), l1_owners_of(objects))
+    store.finish_write(list(objects), owners)
     assert primary.get_object_state(key(1)) is not None
     assert fallback.get_object_state(key(1)) is None
     fallback_attempt.assert_not_called()
@@ -148,16 +148,15 @@ def test_split_policy_routes_each_key_to_its_selected_l1(
 ) -> None:
     store, (primary, fallback) = storage_factory((8192, 8192), ROUND_ROBIN_WRITE_POLICY)
     keys = [key(1), key(2), key(3), key(4)]
-    objects = store.reserve_write(keys, LAYOUT)
+    objects, owners = store.reserve_write(keys, LAYOUT)
     assert list(objects) == keys
-    owners = [objects[k].get_l1_manager() for k in keys]
-    assert owners == [
+    assert [owners[k] for k in keys] == [
         primary.l1_manager_id,
         fallback.l1_manager_id,
         primary.l1_manager_id,
         fallback.l1_manager_id,
     ]
-    store.finish_write(list(objects), l1_owners_of(objects))
+    store.finish_write(list(objects), owners)
     assert [primary.get_object_state(k) is not None for k in keys] == [
         True,
         False,
@@ -173,6 +172,49 @@ def test_split_policy_routes_each_key_to_its_selected_l1(
     assert primary.get_memory_usage()[0] == fallback.get_memory_usage()[0] == 8192
 
 
+@pytest.mark.parametrize("completion", ["finish_write", "abort_write"])
+@pytest.mark.parametrize(
+    ("sizes", "write_policy"),
+    [((8192,), "default"), ((8192, 8192), ROUND_ROBIN_WRITE_POLICY)],
+    ids=["single_l1", "multi_l1"],
+)
+def test_returned_owners_complete_or_release_every_reservation(
+    storage_factory: StorageFactory,
+    sizes: tuple[int, ...],
+    write_policy: str,
+    completion: str,
+) -> None:
+    """The owners ``reserve_write`` returns are the ``l1_owners`` completion takes."""
+    store, managers = storage_factory(sizes, write_policy)
+    by_id = {m.l1_manager_id: m for m in managers}
+    keys = [key(1), key(2)]
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert set(objects) == set(owners) == set(keys)
+    getattr(store, completion)(keys, owners)
+    for k in keys:
+        holder = by_id[owners[k]]
+        assert (holder.get_object_state(k) is not None) == (
+            completion == "finish_write"
+        )
+    assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
+    if completion == "abort_write":
+        assert all(m.get_memory_usage()[0] == 0 for m in managers)
+
+
+@pytest.mark.parametrize("sizes", [(8192,), (8192, 8192)], ids=["single", "multi"])
+def test_unreserved_keys_are_in_neither_returned_mapping(
+    storage_factory: StorageFactory, sizes: tuple[int, ...]
+) -> None:
+    store, managers = storage_factory(sizes)
+    objects, owners = store.reserve_write([key(1)], LAYOUT)
+    store.finish_write(list(objects), owners)
+    # key(1) is already resident, so only key(2) is reserved.
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
+    assert set(objects) == set(owners) == {key(2)}
+    store.finish_write(list(objects), owners)
+    assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
+
+
 def test_oom_on_the_selected_l1_does_not_fall_back(
     storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -182,7 +224,7 @@ def test_oom_on_the_selected_l1_does_not_fall_back(
     )
     keys = [key(1), key(2)]
     # The batch does not fit the selected L1 even though the other one is idle.
-    assert store.reserve_write(keys, LAYOUT) == {}
+    assert store.reserve_write(keys, LAYOUT) == ({}, {})
     primary_attempt.assert_called_once()
     assert primary_attempt.call_args.kwargs["keys"] == keys
     fallback_attempt.assert_not_called()
@@ -246,11 +288,10 @@ def test_same_key_copies_finish_only_the_selected_owner(
     assert primary.report_status()["write_locked_count"] == 1
 
 
-def test_unknown_or_unset_owner_is_not_guessed(storage_factory: StorageFactory) -> None:
+def test_unknown_or_missing_owner_is_not_guessed(
+    storage_factory: StorageFactory,
+) -> None:
     store, _ = storage_factory((4096, 4096))
-    obj = memory_management.BytesBufferMemoryObj(b"test")
-    with pytest.raises(ValueError, match="no L1 owner"):
-        l1_owners_of({key(1): obj})
     with pytest.raises(ValueError, match="registered L1 owner"):
         store.finish_write([key(1)], {key(1): UNREGISTERED_L1})
     with pytest.raises(ValueError, match="registered L1 owner"):
@@ -302,9 +343,9 @@ def test_reads_without_owners_fan_out_with_a_warning(
 ) -> None:
     """A read that names no owners finds the key on whichever L1 holds it."""
     store, (primary, fallback) = storage_factory((4096, 4096), ROUND_ROBIN_WRITE_POLICY)
-    objects = store.reserve_write([key(1), key(2)], LAYOUT)
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
     assert objects[key(2)].get_l1_manager() == fallback.l1_manager_id
-    store.finish_write(list(objects), l1_owners_of(objects))
+    store.finish_write(list(objects), owners)
     handle = store.submit_prefetch_task(
         single_row_spec([key(1), key(2)], LAYOUT, allowed_l2_memory_tags=frozenset())
     )
@@ -337,11 +378,11 @@ def test_single_manager_write_prefetch_and_read(
     storage_factory: StorageFactory,
 ) -> None:
     store, (manager,) = storage_factory((4096,))
-    objects = store.reserve_write([key(1)], LAYOUT)
+    objects, owners = store.reserve_write([key(1)], LAYOUT)
     tensor = objects[key(1)].tensor
     assert tensor is not None
     tensor.fill_(7)
-    store.finish_write(list(objects), l1_owners_of(objects))
+    store.finish_write(list(objects), owners)
     handle = store.submit_prefetch_task(
         single_row_spec([key(1)], LAYOUT, allowed_l2_memory_tags=frozenset())
     )
@@ -372,8 +413,8 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
     monkeypatch.setattr(trace_decorator, "get_event_bus", lambda: bus)
     trace_decorator.set_tracing_enabled(True)
     try:
-        objects = source.reserve_write([key(1)], LAYOUT)
-        source.finish_write(list(objects), l1_owners_of(objects))
+        objects, owners = source.reserve_write([key(1)], LAYOUT)
+        source.finish_write(list(objects), owners)
     finally:
         trace_decorator.set_tracing_enabled(False)
 
@@ -409,8 +450,8 @@ def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     target, (target_l1,) = storage_factory((4096,))
     keys = [key(1)]
     for store, manager in ((source, source_l1), (target, target_l1)):
-        objects = store.reserve_write(keys, LAYOUT)
-        store.finish_write(list(objects), l1_owners_of(objects))
+        objects, owners = store.reserve_write(keys, LAYOUT)
+        store.finish_write(list(objects), owners)
         assert manager.reserve_read(keys, read_locks=2)[keys[0]][0] == L1Error.SUCCESS
         assert manager.report_status()["read_locked_count"] == 1
     assert target_l1.l1_manager_id != source_l1.l1_manager_id
@@ -490,8 +531,8 @@ def test_failed_peer_lookup_releases_earlier_locks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, (primary, fallback) = storage_factory((4096, 4096))
-    objects = store.reserve_write([key(1)], LAYOUT)
-    store.finish_write(list(objects), l1_owners_of(objects))
+    objects, owners = store.reserve_write([key(1)], LAYOUT)
+    store.finish_write(list(objects), owners)
     monkeypatch.setattr(
         fallback, "reserve_read", Mock(side_effect=RuntimeError("lookup failed"))
     )
@@ -507,8 +548,8 @@ def test_finish_read_with_prefetch_owners_releases_every_l1(
     """One finish_read with the prefetch owners releases keys split across L1s."""
     store, (primary, fallback) = storage_factory((8192, 8192), ROUND_ROBIN_WRITE_POLICY)
     keys = [key(1), key(2), key(3), key(4)]
-    objects = store.reserve_write(keys, LAYOUT)
-    store.finish_write(list(objects), l1_owners_of(objects))
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    store.finish_write(list(objects), owners)
     result = store.query_prefetch_status(
         store.submit_prefetch_task(
             single_row_spec(keys, LAYOUT, allowed_l2_memory_tags=frozenset())

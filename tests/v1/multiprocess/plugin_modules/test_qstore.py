@@ -500,7 +500,7 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
 def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> None:
     ctx = _ctx()
     ctx.resolve_obj_keys.return_value = [["obj-0"]]
-    ctx.storage_manager.reserve_write.return_value = {}
+    ctx.storage_manager.reserve_write.return_value = ({}, {})
     monkeypatch.setattr(
         qstore_mod, "downsample_and_stage_block_ids", lambda _c, ids: ids
     )
@@ -787,10 +787,9 @@ def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
     def reserve(keys, layout):
         objs = {k: _Obj(torch.zeros(layout.shapes[0])) for k in keys}
         reserved.update(objs)
-        return objs
+        return objs, dict.fromkeys(objs, 0)
 
     ctx.storage_manager.reserve_write.side_effect = reserve
-    monkeypatch.setattr(qstore_mod, "l1_owners_of", lambda d: {k: 0 for k in d})
     pieces = [6, 0, 1, 2, 3, 4]
     for index, piece_id in enumerate(pieces):
         _piece(ring_context, piece_id)[:] = index

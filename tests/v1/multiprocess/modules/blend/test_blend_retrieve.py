@@ -26,7 +26,6 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.multiprocess import engine_context
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
@@ -699,9 +698,9 @@ def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
         key = IPCCacheServerKey.from_token_ids("m", 1, None, range(8), 0, 8, "req")
         hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(key.token_bytes)
         keys = ipc_key_to_object_keys(key, hashes, [0], ShardReplicationDesc())[0]
-        reserved = ctx.storage_manager.reserve_write(keys, layout)
+        reserved, owners = ctx.storage_manager.reserve_write(keys, layout)
         assert len(reserved) == 2
-        ctx.storage_manager.finish_write(keys, l1_owners_of(reserved))
+        ctx.storage_manager.finish_write(keys, owners)
 
         resolve = registry.get_registration
 
