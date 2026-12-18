@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyDict, PyList};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 type Obj = Py<PyAny>;
@@ -91,6 +91,8 @@ pub(super) struct RustDramL1Manager {
     errors: Obj,
     listeners: Py<PyList>,
     listener_lock: Obj,
+    events: Mutex<VecDeque<(&'static str, Keys)>>,
+    dispatching: Mutex<()>,
     index: Mutex<HashMap<ObjectKeyIdentity, Entry>>,
 }
 
@@ -130,22 +132,34 @@ impl RustDramL1Manager {
         result
     }
 
-    fn notify(&self, py: Python<'_>, method: &str, keys: Keys) -> PyResult<()> {
-        if keys.is_empty() {
-            return Ok(());
+    fn enqueue(&self, method: &'static str, keys: Keys) {
+        if !keys.is_empty() {
+            self.events.lock().unwrap().push_back((method, keys));
         }
-        let keys = PyList::new(py, keys)?;
+    }
+
+    fn dispatch(&self, py: Python<'_>) -> PyResult<()> {
         self.with_listener_lock(py, || {
+            // A reentrant callback leaves its events for the outer dispatcher.
+            let Ok(_guard) = self.dispatching.try_lock() else {
+                return Ok(());
+            };
             let listeners = self.listeners.bind(py);
-            for listener in listeners.to_tuple().iter() {
-                // An earlier callback may have unregistered this listener.
-                if listeners.iter().any(|current| current.is(&listener)) {
-                    if let Err(err) = listener.call_method1(method, (&keys,)) {
-                        err.write_unraisable(py, Some(&listener));
+            loop {
+                let event = self.events.lock().unwrap().pop_front();
+                let Some((method, keys)) = event else {
+                    return Ok(());
+                };
+                let keys = PyList::new(py, keys)?;
+                for listener in listeners.to_tuple().iter() {
+                    // An earlier callback may have unregistered this listener.
+                    if listeners.iter().any(|current| current.is(&listener)) {
+                        if let Err(err) = listener.call_method1(method, (&keys,)) {
+                            err.write_unraisable(py, Some(&listener));
+                        }
                     }
                 }
             }
-            Ok(())
         })
     }
 
@@ -210,19 +224,21 @@ impl RustDramL1Manager {
                 free.push(old.buffer);
             }
         }
+        self.enqueue("on_l1_keys_deleted_by_manager", deleted);
+        match op {
+            Op::Read(0) | Op::Abort(_) | Op::Delete(_) => {}
+            Op::Publish(_, 0) => self.enqueue("on_l1_keys_write_finished", done),
+            Op::Publish(_, _) => {
+                self.enqueue("on_l1_keys_finish_write_and_reserve_read", done)
+            }
+            Op::Read(_) => self.enqueue("on_l1_keys_reserved_read", done),
+            Op::Release(_) => self.enqueue("on_l1_keys_read_finished", done),
+        }
         drop(index);
         if !free.is_empty() {
             self.pool.call_method1(py, "free", (free,))?;
-            self.notify(py, "on_l1_keys_deleted_by_manager", deleted)?;
         }
-        let event = match op {
-            Op::Read(0) | Op::Abort(_) | Op::Delete(_) => return Ok(rows.unbind()),
-            Op::Publish(_, 0) => "on_l1_keys_write_finished",
-            Op::Publish(_, _) => "on_l1_keys_finish_write_and_reserve_read",
-            Op::Read(_) => "on_l1_keys_reserved_read",
-            Op::Release(_) => "on_l1_keys_read_finished",
-        };
-        self.notify(py, event, done)?;
+        self.dispatch(py)?;
         Ok(rows.unbind())
     }
 }
@@ -244,6 +260,8 @@ impl RustDramL1Manager {
             backend_type: api.getattr("L1BackendType")?.getattr("DRAM")?.unbind(),
             listeners: PyList::empty(py).unbind(),
             listener_lock: py.import("threading")?.call_method0("RLock")?.unbind(),
+            events: Mutex::default(),
+            dispatching: Mutex::default(),
             index: Mutex::default(),
         })
     }
@@ -317,8 +335,9 @@ impl RustDramL1Manager {
             return Err(err);
         }
         index.extend(staged);
+        self.enqueue("on_l1_keys_reserved_write", wrote);
         drop(index);
-        self.notify(py, "on_l1_keys_reserved_write", wrote)?;
+        self.dispatch(py)?;
         Ok(rows.unbind())
     }
 
@@ -421,7 +440,10 @@ impl RustDramL1Manager {
     }
 
     fn touch_keys(&self, py: Python<'_>, keys: Keys) -> PyResult<()> {
-        self.notify(py, "on_l1_keys_accessed", keys)
+        let index = self.index.lock_py_attached(py).unwrap();
+        self.enqueue("on_l1_keys_accessed", keys);
+        drop(index);
+        self.dispatch(py)
     }
 
     fn get_memory_tags(&self, py: Python<'_>) -> PyResult<Obj> {
