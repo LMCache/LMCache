@@ -1784,7 +1784,7 @@ def test_server_store_and_retrieve_cpu_chunks(
     target_tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj = MagicMock()
     mock_memory_obj.tensor = target_tensor
-    mock_storage.reserve_write.return_value = {"obj": mock_memory_obj}
+    mock_storage.reserve_write.return_value = ({"obj": mock_memory_obj}, {"obj": 0})
 
     @contextmanager
     def _read_prefetched_results(_keys: Any, l1_owners: Any = None) -> Any:
@@ -1837,7 +1837,10 @@ def test_server_publishes_transfer_events(
         objects.append(memory_obj)
     keys = ["obj0", "obj1"]
     storage = MagicMock()
-    storage.reserve_write.return_value = dict(zip(keys, objects, strict=True))
+    storage.reserve_write.return_value = (
+        dict(zip(keys, objects, strict=True)),
+        dict.fromkeys(keys, 0),
+    )
     storage.unsafe_read.return_value = (keys, objects)
 
     @contextmanager
@@ -1898,9 +1901,10 @@ def test_server_pages_inline_store_and_retrieve(
         memory_obj.tensor = torch.zeros(2, 2, 8, 16)
         objects[key_name] = memory_obj
     storage = MagicMock()
-    storage.reserve_write.side_effect = lambda obj_keys, _layout: {
-        k: objects[k] for k in obj_keys
-    }
+    storage.reserve_write.side_effect = lambda obj_keys, _layout: (
+        {k: objects[k] for k in obj_keys},
+        dict.fromkeys(obj_keys, 0),
+    )
 
     @contextmanager
     def read_prefetched(
@@ -1985,7 +1989,7 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     strategy = server_transfer.InlineTransferStrategy(storage)
 
     def encode(_tensors: list[torch.Tensor]) -> bytes:
-        storage.finish_read_prefetched.assert_not_called()
+        storage.finish_read.assert_not_called()
         if fails:
             raise ValueError("encode failed")
         return b"data"
@@ -1996,7 +2000,7 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
                 _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
             )
 
-    storage.finish_read_prefetched.assert_called_once_with([obj_key], l1_owners=None)
+    storage.finish_read.assert_called_once_with([obj_key], l1_owners=None)
 
 
 @pytest.mark.parametrize("failure", ["miss", "raise"])
@@ -2037,7 +2041,7 @@ def test_server_failed_retrieve_page_releases_later_pages(
                 module.prepare_retrieve(key, 2, 1, 1)
         else:
             assert not module.prepare_retrieve(key, 2, 1, 1).success
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     assert released == [["obj0"], ["obj2"]]
     assert [event.event_type for event in events] == [
         EventType.MP_RETRIEVE_SUBMITTED,
@@ -2065,7 +2069,7 @@ def test_server_page_without_inline_data_releases_later_pages(
     shm_answer = PrepareRetrieveResponse(success=True, data=b"", context={})
     with patch.object(strategy, "prepare_retrieve", return_value=shm_answer):
         module.prepare_retrieve(_default_key(tokens=24), 2, 0, 1)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     assert released == [["obj1", "obj2"]]
 
 
@@ -2100,7 +2104,7 @@ def test_server_commit_after_failed_retrieve_records_failure(
         for page in range(pages_read):
             assert module.prepare_retrieve(key, 2, page, 1 if page < 2 else 0).success
         assert not module.commit_retrieve(key, 2, True)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     if pages_read == 1:
         assert released == [["obj0"], ["obj1", "obj2"]]
     else:
@@ -2188,7 +2192,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         patches.enter_context(
             patch.object(ctx.event_bus, "publish", side_effect=events.append)
         )
-        storage.reserve_write.return_value = {"obj": memory_obj}
+        storage.reserve_write.return_value = ({"obj": memory_obj}, {"obj": 0})
         storage.unsafe_read.return_value = (["obj"], [memory_obj])
         storage.read_prefetched_results.side_effect = read_prefetched
         clock.monotonic.return_value = 1000.0
@@ -2243,7 +2247,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             )
             storage.finish_write.assert_not_called()
             if use_shm:
-                storage.finish_read_prefetched.assert_not_called()
+                storage.finish_read.assert_not_called()
 
             if operation == "store":
                 data = b"" if use_shm else encode_tensors([tensor])
@@ -2254,10 +2258,10 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             if use_shm:
                 if operation == "store":
                     storage.finish_write.assert_called_once_with(
-                        ["obj"], l1_owners={"obj": memory_obj.get_l1_manager()}
+                        ["obj"], l1_owners={"obj": 0}
                     )
                 else:
-                    storage.finish_read_prefetched.assert_called_once_with(["obj"])
+                    storage.finish_read.assert_called_once_with(["obj"])
         finally:
             management.close()
             module.close()
@@ -2269,7 +2273,7 @@ def test_server_pairs_interleaved_worker_transfers(
 ) -> None:
     """Workers sharing a request retain distinct transfer keys through commit."""
     storage = MagicMock()
-    storage.reserve_write.return_value = {}
+    storage.reserve_write.return_value = ({}, {})
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         mock_storage=storage,
@@ -2329,7 +2333,7 @@ def test_server_shm_commit_store_allows_noop_when_all_keys_exist(
     """
     mock_storage = MagicMock()
     # Empty reserve_write indicates all object keys already exist in cache.
-    mock_storage.reserve_write.return_value = {}
+    mock_storage.reserve_write.return_value = ({}, {})
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2366,9 +2370,10 @@ def test_server_prepare_store_releases_unused_reserved_write_locks(
     mock_storage = MagicMock()
     memory_obj = MagicMock()
     memory_obj.tensor = None
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2389,7 +2394,7 @@ def test_server_prepare_store_releases_unused_reserved_write_locks(
     reserved_keys = mock_storage.reserve_write.call_args[0][0]
     mock_storage.finish_write.assert_called_once_with(
         reserved_keys,
-        l1_owners={k: memory_obj.get_l1_manager() for k in reserved_keys},
+        l1_owners=dict.fromkeys(reserved_keys, 0),
     )
 
 
@@ -2403,9 +2408,10 @@ def test_server_shm_transport_uses_engine_level_config(
     mock_memory_obj.tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: mock_memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, mock_memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2468,9 +2474,10 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
     mock_memory_obj.tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: mock_memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, mock_memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_storage.unsafe_read.side_effect = lambda obj_keys: (
         obj_keys,
         [mock_memory_obj for _ in obj_keys],
@@ -2495,7 +2502,7 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
     module.unregister_kv_cache(4)
 
     mock_storage.finish_write.assert_called_once()
-    mock_storage.finish_read_prefetched.assert_called_once()
+    mock_storage.finish_read.assert_called_once()
 
 
 def test_gather_paged_kv_with_chunk_indices_subset() -> None:
@@ -2567,7 +2574,7 @@ def test_server_prepare_store_includes_chunk_indices(
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
     # Only obj2 (index 1) is reserved; obj1 (index 0) already exists in cache.
-    mock_storage.reserve_write.return_value = {obj2: mock_memory_obj}
+    mock_storage.reserve_write.return_value = ({obj2: mock_memory_obj}, {obj2: 0})
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h1", b"h2"]
 

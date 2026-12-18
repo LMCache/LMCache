@@ -17,6 +17,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.frozen_interface import deprecated_interface
 from lmcache.v1.common.kv_format import (
     concrete_shape,
     describe_shape,
@@ -26,7 +27,7 @@ from lmcache.v1.common.kv_format import (
     get_spec_class,
 )
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache, LayoutHints
-from lmcache.v1.common.logging import init_logger, lmcache_deprecate
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 import lmcache.lmcache_native as lmcache_native
 
@@ -355,14 +356,16 @@ def get_block_size(
     return get_spec(kv_caches, engine_kv_format).block_size(layer_idx)
 
 
-@lmcache_deprecate(
-    "page_buffer_size is only used by the legacy non-MP (in-process) connectors; "
-    "the MP transfer path reads geometry from a per-group PageBufferShapeDesc instead"
-)
+@deprecated_interface("PageBufferShapeDesc")
 def get_page_buffer_size(
     kv_caches: DiscoverableKVCache, engine_kv_format: "lmcache_native.EngineKVFormat"
 ) -> int:
-    """Return the page buffer size (num_blocks * block_size) from ``kv_caches``."""
+    """Return the page buffer size (num_blocks * block_size) from ``kv_caches``.
+
+    Deprecated: only the legacy non-MP (in-process) connectors use the page
+    buffer size; the MP transfer path reads the geometry from a per-group
+    ``PageBufferShapeDesc`` instead.
+    """
     return get_spec(kv_caches, engine_kv_format).page_buffer_size()
 
 

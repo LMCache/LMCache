@@ -2,7 +2,11 @@
 """Tests for descriptor-driven multiprocess RPC discovery."""
 
 # First Party
-from lmcache.v1.common.custom_types import IPCCacheServerKey, KVEventBatch
+from lmcache.v1.common.custom_types import (
+    IPCCacheServerKey,
+    KVEventBatch,
+    PrefetchStatus,
+)
 from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
     iter_methods,
@@ -30,7 +34,8 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
 
     query = get_rpc_spec("query_prefetch_status")
     assert query.payload_types == (str,)
-    assert query.response_type == int | None
+    assert query.response_type is PrefetchStatus
+    assert "query_prefetch_status_detail" not in get_rpc_specs()
 
     clear = get_rpc_spec("clear")
     assert clear.payload_types == (bool,)

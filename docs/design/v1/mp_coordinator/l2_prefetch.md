@@ -99,7 +99,7 @@ loops) so request handlers can issue outbound calls.
 
 The coordinator only routes submit + status; it does not track which keys a
 node already holds or retry. Completion is observed via the status endpoint
-(the warm acquires no read-lock, so it emits no `SM_READ_PREFETCHED_FINISHED`;
+(the warm acquires no read-lock, so it emits no `SM_READ_FINISHED`;
 the load itself still surfaces through the controller's
 `L2_PREFETCH_LOAD_COMPLETED` event).
 

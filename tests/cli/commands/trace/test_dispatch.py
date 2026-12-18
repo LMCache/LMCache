@@ -36,11 +36,12 @@ class _FakeSM:
         self.events: list[str] = []
         self._owner = owner
 
-    def reserve_write(self, **kw: Any) -> dict[Any, Any]:
+    def reserve_write(self, **kw: Any) -> tuple[dict[Any, Any], dict[Any, int]]:
         self.calls.append(("reserve_write", kw))
         if self._owner is None:
-            return {}
-        return {key: _FakeObj(self._owner) for key in kw["keys"]}
+            return {}, {}
+        keys = kw["keys"]
+        return {key: object() for key in keys}, {key: self._owner for key in keys}
 
     def finish_write(self, **kw: Any) -> None:
         self.calls.append(("finish_write", kw))
@@ -48,19 +49,11 @@ class _FakeSM:
     def submit_prefetch_task(self, **kw: Any) -> None:
         self.calls.append(("submit_prefetch_task", kw))
 
-    def finish_read_prefetched(self, **kw: Any) -> None:
-        self.calls.append(("finish_read_prefetched", kw))
+    def finish_read(self, **kw: Any) -> None:
+        self.calls.append(("finish_read", kw))
 
     def read_prefetched_results(self, keys: list[ObjectKey]) -> "_FakeCM":
         return _FakeCM(self, keys)
-
-
-class _FakeObj:
-    def __init__(self, owner: int) -> None:
-        self._owner = owner
-
-    def get_l1_manager(self) -> int:
-        return self._owner
 
 
 class _FakeCM:
@@ -112,11 +105,22 @@ class TestDefaultDispatcher:
             f"{_SM_PREFIX}.reserve_write",
             f"{_SM_PREFIX}.finish_write",
             f"{_SM_PREFIX}.submit_prefetch_task",
+            f"{_SM_PREFIX}.finish_read",
             f"{_SM_PREFIX}.finish_read_prefetched",
             f"{_SM_PREFIX}.read_prefetched_results.__enter__",
             f"{_SM_PREFIX}.read_prefetched_results.__exit__",
         }
         assert set(d.registered_qualnames()) == expected
+
+    def test_legacy_finish_read_qualname_replays_as_finish_read(self):
+        sm = _FakeSM()
+        d = build_default_dispatcher()
+        d.dispatch(
+            f"{_SM_PREFIX}.finish_read_prefetched",
+            ReplayContext(sm=sm),
+            {"keys": ["k"], "read_locks": 1},
+        )
+        assert sm.calls == [("finish_read", {"keys": ["k"], "read_locks": 1})]
 
     def test_simple_method_forwarded_with_kwargs(self):
         sm = _FakeSM()
