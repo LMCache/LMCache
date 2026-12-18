@@ -92,9 +92,11 @@ one row per registered `(object group, kv rank)` from the distinct chunk
 hashes. So one key per chunk warms the whole chunk, and every row has the same
 length, which the `full` fetch needs. Every row gets no sliding window: the
 named chunks need not be a contiguous prefix, so there is no trailing window
-to keep, and `full` refuses windowed rows. The tokens form keeps the windows
-and so plans nothing for a sliding-window model; making it load the
-in-window chunks is left as a follow-up.
+to keep, and `full` refuses windowed rows. The tokens form keeps the windows,
+so for a model with a windowed group it submits a `prefix` fetch instead: the
+fold over the windows loads the chunks a lookup of the same tokens would use,
+which for a windowed group is the trailing window of the found prefix. A model
+with only full-attention groups still uses `full`.
 
 ## Wiring (`app.py`)
 

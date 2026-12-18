@@ -3,7 +3,8 @@
 
 A *warm* prefetch loads a caller-supplied set of keys from L2 into L1 and leaves
 them resident, retained, and unpinned, so a subsequent real lookup hits L1. It
-loads every requested key not already in L1, and pins nothing -- there is no
+loads every requested key not already in L1 (only the in-window keys of the
+found prefix when a row has a window), and pins nothing -- there is no
 downstream reader to pin for.
 
 The table tracks in-flight warm prefetches: ``submit`` starts one and returns an
@@ -22,6 +23,7 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
+    FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
     PrefetchHandle,
     PrefetchLockMode,
@@ -85,11 +87,21 @@ class WarmPrefetchJobs:
 
         Returns:
             An opaque request id to pass to :meth:`poll`.
+
+        Note:
+            Rows without a window load every found key. If any row has a
+            window, the keys are a prefix and each row loads the keys a lookup
+            of that prefix would use.
         """
+        # The full fetch refuses windowed rows; the prefix fetch folds them.
+        windowed = any(
+            row.sliding_window_size != FULL_ATTENTION_WINDOW_CHUNKS
+            for row in key_groups
+        )
         handle = storage_manager.submit_prefetch_task(
             PrefetchTaskSpec(
                 key_groups=key_groups,
-                fetching_policy="full",
+                fetching_policy="prefix" if windowed else "full",
                 lock_mode=PrefetchLockMode.NO_LOCK,
             )
         )
