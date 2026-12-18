@@ -146,7 +146,7 @@ def _parse_l1_common(
             "eviction must contain policy, watermark and ratio settings only"
         )
     policy = raw.get("eviction_policy", defaults.eviction_policy if defaults else None)
-    if policy not in ("LRU", "ARC", "IsolatedLRU", "noop"):
+    if policy not in ("LRU", "ARC", "ComputeAware", "IsolatedLRU", "noop"):
         raise ValueError("An eviction policy is required for each L1")
     eviction = replace(defaults or EvictionConfig(policy), **raw)
     for name in ("trigger_watermark", "eviction_ratio"):
@@ -574,7 +574,9 @@ class EvictionConfig:
     The configuration for eviction policies (L1 and optionally L2).
     """
 
-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
+    eviction_policy: Literal[
+        "LRU", "ARC", "ComputeAware", "IsolatedLRU", "noop", "FIFO"
+    ]
     """ The eviction policy to use. """
 
     trigger_watermark: float = field(default=0.8)
@@ -1243,10 +1245,13 @@ def add_storage_manager_args(
     eviction_group.add_argument(
         "--eviction-policy",
         type=str,
-        choices=["LRU", "ARC", "IsolatedLRU", "noop"],
+        choices=["LRU", "ARC", "ComputeAware", "IsolatedLRU", "noop"],
         default=None,
-        help="The eviction policy to use ('LRU', 'ARC', 'IsolatedLRU', or 'noop'). "
+        help="The eviction policy to use ('LRU', 'ARC', 'ComputeAware', "
+        "'IsolatedLRU', or 'noop'). "
         "'ARC' balances recent and frequently reused keys adaptively. "
+        "'ComputeAware' evicts resident prefix leaves by recomputation cost "
+        "over age without punching holes in prefixes. "
         "'IsolatedLRU' maintains one LRU list per cache_salt and requires "
         "quotas keyed by cache_salt to be configured via the HTTP API.",
     )
