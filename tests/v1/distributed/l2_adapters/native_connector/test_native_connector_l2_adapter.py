@@ -1783,6 +1783,59 @@ class TestUsageTracking:
         finally:
             adp.close()
 
+    def test_large_delete_is_submitted_one_chunk_at_a_time(self):
+        """Only one chunk of a large delete is in the backend at a time, so
+        ops submitted meanwhile are not queued behind the whole delete."""
+
+        class HeldDeleteConnector(MockNativeConnector):
+            """Runs each delete only when the test releases it."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.held: list[tuple[int, list[str]]] = []
+
+            def submit_batch_delete(self, keys: list[str]) -> int:
+                with self._lock:
+                    fid = self._next_id
+                    self._next_id += 1
+                    self.held.append((fid, list(keys)))
+                return fid
+
+            def release(self) -> None:
+                with self._lock:
+                    fid, keys = self.held.pop(0)
+                results = [self._store.pop(key, None) is not None for key in keys]
+                self._push_completion(fid, True, "", results)
+
+        client = HeldDeleteConnector()
+        adp = NativeConnectorL2Adapter(
+            client, _MEMORY_TAGS, max_capacity_gb=2000 / (1024**3)
+        )
+        adp._DELETE_CHUNK_KEYS = 2
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            keys = [create_object_key(i) for i in range(5)]
+            adp.submit_store_task(keys, [create_memory_obj(size=100)] * 5)
+            assert wait_for_event_fd(adp.get_store_event_fd())
+            adp.pop_completed_store_tasks()
+
+            adp.delete(keys)  # stops waiting; the backend holds chunk 1 of 3
+            for i in (0, 2, 4):
+                deadline = time.monotonic() + 5.0
+                while not client.held and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert [k for _, k in client.held] == [
+                    [_object_key_to_string(k) for k in keys[i : i + 2]]
+                ]
+                client.release()
+
+            deadline = time.monotonic() + 5.0
+            while adp.get_usage().total_bytes_used and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert adp.get_usage().total_bytes_used == 0
+        finally:
+            adp.close()
+
     def test_get_usage_store_delete_cycle(self, adapter_with_capacity):
         adp = adapter_with_capacity
         store_fd = adp.get_store_event_fd()
