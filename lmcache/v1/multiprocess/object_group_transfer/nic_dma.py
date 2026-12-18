@@ -43,6 +43,9 @@ NIC_STAGING_BYTES = 512 << 20
 # Poll pause, doubling while nothing completes; short, since it adds to TTFT.
 _POLL_MIN_S = 50e-6
 _POLL_MAX_S = 200e-6
+# Staging that a closed context could not release: a read or kernel may still
+# use it, so it is never freed.
+_UNRELEASED_STAGING: list[SlotStaging] = []
 
 
 class NicDmaEngine(DMAEngine):
@@ -396,6 +399,7 @@ class NicDmaContext(DMAContext):
             stopped = False
         if not stopped:
             logger.error("A peer read did not stop: NIC staging stays registered")
+            _UNRELEASED_STAGING.append(self._slots)
             return
         self._transfer_channel.deregister_memory_region(self._region_id)
 
@@ -512,12 +516,20 @@ class NicDmaContext(DMAContext):
         def free() -> None:
             with self._lock:
                 try:
-                    if wave.reads_stopped() and wave.kernels_finished():
-                        self._free_half(wave)
-                        return
+                    ended = wave.reads_stopped() and wave.kernels_finished()
                 except Exception:
                     logger.exception("Cannot tell whether a failed NIC DMA wave ended")
-                wave.retired = True
+                    ended = False
+                if not ended:
+                    wave.retired = True
+                    return
+                try:
+                    self._free_half(wave)
+                except Exception:
+                    # The freed half started the current flush's next wave.
+                    logger.exception("A NIC DMA wave failed")
+                    if self._retrieve is not None:
+                        self._fail(self._retrieve)
 
         try:
             with (

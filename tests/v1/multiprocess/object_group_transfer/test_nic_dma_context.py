@@ -7,8 +7,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
+import gc
 import threading
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -274,6 +276,76 @@ def test_a_wave_whose_end_cannot_be_told_retires_its_half_for_good(
 
     nic.context.close()
     assert nic.transport.regions
+
+
+def test_an_error_starting_the_next_wave_after_a_retired_one_fails_it(
+    nic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A half freed once a failed wave ended starts the waiting retrieve's
+    wave; if that raises, the waiting retrieve reports FAILED."""
+    record = nic_dma.record_completion_event
+    failures = [ZeroDivisionError("record failed")]
+
+    def record_once_failing(device: object, stream: object) -> Any:
+        if failures:
+            raise failures.pop()
+        return record(device, stream)
+
+    monkeypatch.setattr(nic_dma, "record_completion_event", record_once_failing)
+    nic.retrieve(chunk_step([nic.transport.borrowed()], nic.log))
+    nic.transport.wait_for_reads(1)[0].finish(True)
+    wait_until(lambda: bool(nic.events))
+    nic.retrieve(chunk_step([nic.transport.borrowed()], nic.log))
+    nic.transport.wait_for_reads(2)
+    broken = chunk_step([nic.transport.borrowed()], nic.log)
+    calls: list[int] = []
+
+    def regions_once(staging: Any) -> Any:
+        # run_step checks the regions; the wave's start then fails.
+        calls.append(1)
+        if len(calls) > 1:
+            raise ZeroDivisionError("no regions")
+        return broken.staging_regions(staging)
+
+    waiting = nic.retrieve(replace(broken, staging_regions=regions_once))
+    assert waiting == []
+    nic.events[0].complete = True
+    wait_until(lambda: bool(waiting))
+    assert waiting == [(FAILED, _WATCHER)]
+
+
+def test_close_keeps_the_staging_of_a_retired_wave_alive(
+    nic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kernels may still read it, so dropping the context does not free it."""
+    monkeypatch.setattr(
+        nic_dma, "record_completion_event", lambda device, stream: 1 / 0
+    )
+    # A captured traceback would keep the wave, and so the staging, alive.
+    monkeypatch.setattr(nic_dma.logger, "exception", lambda *args: None)
+    cache_context = FakeCacheContext(max_batch_size=2)
+    # Held only here, so dropping it leaves the staging to the context.
+    box = {"context": NicDmaContext(nic.engine, cache_context)}  # type: ignore[arg-type]
+
+    def task() -> None:
+        with retrieve_dma_contexts() as contexts:
+            contexts.get(TransferEngine.NIC_DMA, lambda: box["context"]).run_step(
+                chunk_step([nic.transport.borrowed()], nic.log)
+            )
+            contexts.flush(OK, lambda result: None)
+
+    nic.on_worker(task)
+    nic.transport.wait_for_reads(1)[0].finish(True)
+    time.sleep(_SETTLE_S)
+    staging = weakref.ref(cache_context.allocated.pop())
+    box["context"].close()
+    box.clear()
+    # The watcher's last jobs stay in its locals until it runs another.
+    ran = threading.Event()
+    nic.engine.watch(lambda: True, ran.set)
+    assert ran.wait(5)
+    gc.collect()
+    assert staging() is not None
 
 
 def test_settle_returns_once_the_kept_steps_are_scattered(nic) -> None:

@@ -716,7 +716,7 @@ def test_p2p_config_rejects_invalid_write_settings(
 )
 def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
     with pytest.raises(ValueError, match="gdr"):
-        P2PConfig(load_mode="gdr", **kwargs)
+        P2PConfig(advertise_url="me:1", load_mode="gdr", **kwargs)
 
 
 def test_reconcile_no_op_when_peer_unchanged():

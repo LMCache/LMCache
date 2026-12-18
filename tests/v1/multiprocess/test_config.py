@@ -443,9 +443,15 @@ def test_kv_load_policy_default_and_flag():
     )
 
 
+def test_gdr_is_refused_without_p2p():
+    """Without an advertise URL there is no transfer channel to read over."""
+    with pytest.raises(ValueError, match="advertise-url"):
+        P2PConfig(load_mode="gdr")
+
+
 def test_gdr_is_refused_with_the_sync_grpc_server():
     """A pending GDR retrieve would block a sync gRPC worker thread."""
-    gdr = P2PConfig(load_mode="gdr")
+    gdr = P2PConfig(advertise_url="me:1", load_mode="gdr")
     with pytest.raises(ValueError, match="sync"):
         MPServerConfig(grpc_server_mode="sync", p2p_config=gdr)
     assert MPServerConfig(grpc_server_mode="aio", p2p_config=gdr).p2p_config is gdr

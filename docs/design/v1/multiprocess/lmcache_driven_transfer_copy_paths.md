@@ -348,7 +348,7 @@ sequenceDiagram
     N->>N: last wave landed: queue its kernels, on_done(OK)
 ```
 
-- **Slots.** Two halves of `max(2 * max_batch_size, 512 MiB / chunk bytes)`
+- **Slots.** Two halves of `max(max_batch_size, 512 MiB / chunk bytes / 2)`
   slots, registered when the engine registers its KV cache. A wave fills one
   half; a half is reused once the event after its kernels completes.
 - **Threads.** A watcher thread polls reads, leases and events; when a wave

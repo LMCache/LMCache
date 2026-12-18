@@ -283,9 +283,11 @@ class P2PConfig:
 
         Raises:
             ValueError: If the store timeout is not positive, the usage
-                threshold is outside (0, 1], or gdr is combined with a
-                transfer engine other than nixl or with writes.
+                threshold is outside (0, 1], or gdr is set without P2P,
+                with a transfer engine other than nixl or with writes.
         """
+        if self.is_borrowing and not self.enabled:
+            raise ValueError("--p2p-load-mode gdr needs --p2p-advertise-url")
         if self.is_borrowing and self.transfer_engine != "nixl":
             raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
         if self.is_borrowing and self.enable_write:
