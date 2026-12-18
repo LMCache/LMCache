@@ -29,7 +29,9 @@ FROM_RE = re.compile(
 TRACKED_PIN_ARGS = frozenset({"VLLM_VERSION", "TORCH_VERSION", "CUDA_VERSION"})
 
 
-def _expand_base_image(raw_val: str, global_args: dict[str, str | None]) -> str:
+def _expand_base_image(
+    raw_val: str, global_args: dict[str, str | None]
+) -> tuple[str, list[str]]:
     """Expand ``$VAR`` / ``${VAR}`` references using global Dockerfile ARGs.
 
     Args:
@@ -37,11 +39,17 @@ def _expand_base_image(raw_val: str, global_args: dict[str, str | None]) -> str:
         global_args: Mapping of uppercase global ``ARG`` names to values.
 
     Returns:
-        Expanded image string after bounded substitution.
+        Tuple of ``(expanded_string, missing_var_names)``.
     """
+    missing: list[str] = []
 
     def _sub(match: re.Match[str]) -> str:
-        return global_args.get(match.group(1).upper()) or ""
+        key = match.group(1).upper()
+        val = global_args.get(key)
+        if not val:
+            missing.append(key)
+            return ""
+        return val
 
     resolved = raw_val
     for _ in range(5):
@@ -49,7 +57,17 @@ def _expand_base_image(raw_val: str, global_args: dict[str, str | None]) -> str:
         resolved = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", _sub, resolved)
         if resolved == prev:
             break
-    return resolved
+    return resolved, missing
+
+
+def _has_unpinned_tag(image_ref: str, *, digest: str) -> bool:
+    """Return True if a Docker image reference lacks a pinned version tag."""
+    if ":" not in image_ref:
+        return not digest
+    _, tag_part = image_ref.rsplit(":", 1)
+    if not tag_part:
+        return True
+    return "nightly" in tag_part or "latest" in tag_part
 
 
 def _select_target_stages(
@@ -344,19 +362,14 @@ def inspect_dockerfile_pins(
             if base_lower == "scratch" or base_lower in stage_by_alias:
                 continue
             if "$" in base_img:
-                resolved_lower = (
-                    _expand_base_image(base_img, global_args).strip().lower()
-                )
-                if not resolved_lower:
+                resolved, missing_vars = _expand_base_image(base_img, global_args)
+                resolved_lower = resolved.strip().lower()
+                if missing_vars or not resolved_lower:
                     culprits.append(f"{rel_path} (FROM {base_img}=<unset>)")
-                elif resolved_lower.endswith((":nightly", ":latest")) or (
-                    ":" not in resolved_lower and not digest
-                ):
+                elif _has_unpinned_tag(resolved_lower, digest=digest):
                     culprits.append(f"{rel_path} (FROM {resolved_lower})")
                 continue
-            if base_lower.endswith((":nightly", ":latest")) or (
-                ":" not in base_lower and not digest
-            ):
+            if _has_unpinned_tag(base_lower, digest=digest):
                 culprits.append(f"{rel_path} (FROM {base_lower})")
 
     if checked_args == 0:
@@ -473,6 +486,9 @@ def verify_wheel_metadata(
 
     Returns:
         ``WheelVerificationResult`` for the inspected wheel archive.
+
+    Raises:
+        OSError: If ``wheel_path`` cannot be read.
     """
     data = wheel_path.read_bytes()
     return verify_wheel_bytes(
@@ -496,6 +512,9 @@ def reconcile_partial_publish(
 
     Returns:
         ``PartialPublishReconciliation`` with ``hard_fail`` and typed actions.
+
+    Raises:
+        KeyError: If an entry in ``expected_artifacts`` lacks required keys.
     """
     actions: list[ArtifactReconcileAction] = []
     has_hard_fail = False

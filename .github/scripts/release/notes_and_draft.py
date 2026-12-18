@@ -224,10 +224,6 @@ def _replace_marker_interior(
     return f"{body[:start_idx]}\n{content.strip()}\n{body[end_idx:]}"
 
 
-class DraftStructureError(ValueError):
-    """Raised when Draft Dashboard markers are missing, duplicated, or corrupted."""
-
-
 def _validate_draft_markers(body: str) -> None:
     """Require every reserved marker pair to appear once in valid order.
 
@@ -251,6 +247,10 @@ def _validate_draft_markers(body: str) -> None:
         if end_idx <= start_idx or start_idx <= last_end:
             raise DraftStructureError(f"Invalid marker ordering around {start_marker}")
         last_end = end_idx
+
+
+class DraftStructureError(ValueError):
+    """Raised when Draft Dashboard markers are missing, duplicated, or corrupted."""
 
 
 @dataclass(frozen=True)

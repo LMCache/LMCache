@@ -1004,6 +1004,9 @@ def validate_promotion_candidate(
 
     Returns:
         ``CandidateValidationResult`` with ``valid`` flag and any ``errors``.
+
+    Raises:
+        ValueError: If ``latest_stable`` is not a valid release tag.
     """
     errors: list[str] = []
     if action not in {"promote_stable", "resume_stable"}:
@@ -1143,6 +1146,10 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Zero on valid plan/candidate, non-zero on validation or SHA conflict.
+
+    Raises:
+        OSError: If the JSON input file cannot be read.
+        json.JSONDecodeError: If the JSON input file is malformed.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)

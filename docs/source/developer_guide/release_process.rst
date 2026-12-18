@@ -30,10 +30,11 @@ Roles and Responsibilities
      - Responsibilities
    * - **GH Admin**
      - Configures GitHub Environments (``rc-release``, ``stable-release`` with
-       required reviewers), ``RELEASE_BOT_TOKEN`` (GitHub App / bot token so
-       created tags and releases trigger ``publish.yml``), PyPI OIDC Trusted
-       Publishers, Docker credentials, tag protection rules, and repository
-       permissions (``admin`` / ``maintain``).
+       required reviewers), **repository-level** secret ``RELEASE_BOT_TOKEN``
+       (GitHub App / bot token shared by ``rc-publish`` and
+       ``stable-promote`` so created tags and releases trigger ``publish.yml``),
+       PyPI OIDC Trusted Publishers, Docker credentials, tag protection rules,
+       and repository permissions (``admin`` / ``maintain``).
    * - **Maintainer (Release Management)**
      - Reviews the Draft Release Dashboard, edits manual release notes outside
        auto markers, freezes RC generation (``[x] Freeze automatic RC generation``)

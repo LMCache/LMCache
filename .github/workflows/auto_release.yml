@@ -614,6 +614,8 @@ jobs:
           import os
           import subprocess
           import sys
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
@@ -765,6 +767,7 @@ jobs:
           NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
           RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
         run: |
           set -euo pipefail
@@ -784,6 +787,8 @@ jobs:
           import os
           import subprocess
           import sys
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
@@ -839,6 +844,7 @@ jobs:
           releases = [r for page in pages for r in page]
           anchors = select_release_anchors(releases, tags)
           latest_stable = anchors.latest_stable
+          confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "false") == "true"
           next_rc_parsed = ReleaseTag.parse(next_rc)
           latest_parsed = ReleaseTag.parse(latest_stable)
           if next_rc_parsed.to_stable() <= latest_parsed:
@@ -847,7 +853,11 @@ jobs:
                   file=sys.stderr,
               )
               sys.exit(0)
-          if anchors.active_rc_tag and ReleaseTag.parse(anchors.active_rc_tag) >= next_rc_parsed:
+          if (
+              not confirm_dg
+              and anchors.active_rc_tag
+              and ReleaseTag.parse(anchors.active_rc_tag) >= next_rc_parsed
+          ):
               print(
                   f"Active RC {anchors.active_rc_tag} is already >= {next_rc}; aborting.",
                   file=sys.stderr,
@@ -865,11 +875,28 @@ jobs:
               None,
           )
 
+          pypi_versions: list[str] = []
+          try:
+              req = urllib.request.Request(
+                  "https://pypi.org/pypi/lmcache/json",
+                  headers={"User-Agent": "lmcache-release-guard"},
+              )
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  pypi_data = json.loads(r.read())
+                  pypi_versions = [
+                      v
+                      for v, files in pypi_data.get("releases", {}).items()
+                      if files
+                  ]
+          except (OSError, urllib.error.URLError, urllib.error.HTTPError, ValueError):
+              pypi_versions = []
+
           unfinished = detect_unfinished_stable(
               draft_release=draft,
               published_stable=published_stable,
               tags=tags,
               latest_stable=latest_stable,
+              registries={"pypi": pypi_versions} if pypi_versions else None,
           )
           if unfinished.unfinished:
               print(f"Unfinished stable detected under lock: {unfinished.reason}", file=sys.stderr)
@@ -1470,6 +1497,7 @@ jobs:
           # Poll downstream publish.yml run before verifying PyPI & Docker :latest.
           poll_start = time.monotonic()
           publish_still_running = False
+          missing_run_polls = 0
           while True:
               run_obj = _latest_publish_run(stable_tag)
               if (
@@ -1478,6 +1506,10 @@ jobs:
                   and int(run_obj.get("run_attempt") or 1) >= min_attempt
               ):
                   break
+              if run_obj is None:
+                  missing_run_polls += 1
+                  if mode == "resume_stable" and not published_in_this_run and missing_run_polls >= 2:
+                      break
               if int(time.monotonic() - poll_start) >= publish_wait_sec:
                   publish_still_running = True
                   break

@@ -643,6 +643,34 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
         is True
     )
 
+    # Partially unset FROM nvcr.io/...:${MISSING_TAG} and suffixed tags must fail.
+    partial_unset_df = (
+        "ARG CUDA_VERSION=13.2\n"
+        "FROM nvcr.io/nvidia/cuda-dl-base:${MISSING_TAG} AS image-release\n"
+        "ARG CUDA_VERSION\n"
+    )
+    assert (
+        gates.inspect_dockerfile_pins(
+            {"docker/Dockerfile": partial_unset_df},
+            is_stable=True,
+            target_stage="image-release",
+        ).passed
+        is False
+    )
+    suffixed_df = (
+        "ARG CUDA_VERSION=13.2\n"
+        "FROM nvcr.io/nvidia/cuda:nightly-20260101 AS image-release\n"
+        "ARG CUDA_VERSION\n"
+    )
+    assert (
+        gates.inspect_dockerfile_pins(
+            {"docker/Dockerfile": suffixed_df},
+            is_stable=True,
+            target_stage="image-release",
+        ).passed
+        is False
+    )
+
     # find_lmcache_draft ignores unrelated drafts (e.g. operator-v*).
     op_draft = {
         "id": 1,
@@ -938,6 +966,8 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert '"tag_name": f"v{target_ver}"' in rc_script
     assert "find_lmcache_draft" in rc_script
     assert "next_rc_parsed.to_stable() <= latest_parsed" in rc_script
+    assert "INPUT_CONFIRM_DOWNGRADE" in rc_script
+    assert "not confirm_dg" in rc_script
 
     # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
