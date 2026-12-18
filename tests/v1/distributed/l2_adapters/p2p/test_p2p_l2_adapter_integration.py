@@ -91,7 +91,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
-from tests.v1.distributed.utils import single_row_spec  # noqa: E402
+from tests.v1.distributed.utils import (  # noqa: E402
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 _PAGE = 4096
 _NUM_KEYS = 3
@@ -378,6 +381,9 @@ def test_p2p_adapter_end_to_end() -> None:
             assert torch.all(page == expected_values[key]), (
                 f"page {i} did not receive the peer's bytes"
             )
+        status = adapter.report_status()
+        assert status["loaded_objects"] == _NUM_KEYS
+        assert status["loaded_bytes"] == sum(o.shm_byte_length for o in local_objs)
 
         # Unlock: releases the peer locks and clears the stashed addresses.
         adapter.submit_unlock(keys)
@@ -543,8 +549,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
             handle = main_sm.submit_prefetch_task(
                 single_row_spec(spilled, _LAYOUT, fetching_policy="full")
             )
-            assert main_sm.wait_prefetch_status(handle, timeout=10.0)
-            result = main_sm.query_prefetch_status(handle)
+            result = wait_for_prefetch_result(main_sm, handle, timeout=10.0)
             assert result is not None
             assert result.l2_hit_cells[0].popcount() == len(spilled)
             with main_sm.read_prefetched_results(spilled) as objects:
@@ -554,7 +559,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
                     assert tensor is not None
                     assert torch.all(tensor == value)
             del objects
-            main_sm.finish_read_prefetched(spilled)
+            main_sm.finish_read(spilled)
         finally:
             # As the P2P controller does: the peer adapter goes away before
             # the storage manager closes.

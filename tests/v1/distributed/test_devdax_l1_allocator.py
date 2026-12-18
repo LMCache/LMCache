@@ -68,6 +68,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
+from tests.v1.distributed.utils import delete_l1_keys
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
@@ -846,18 +847,18 @@ def _wrapped_in_fault_inject(inner: L2AdapterConfigBase) -> FaultInjectL2Adapter
     )
 
 
-@pytest.mark.parametrize(
-    ("setup_config", "expected"),
-    [
-        ({"protocol": "rdma"}, "mooncake_store"),
-        ({"protocol": "tcp"}, None),
-        ({}, None),
-    ],
-)
+@pytest.mark.parametrize("requires_registration", [True, False])
 def test_single_region_predicate_sees_through_wrapper_configs(
-    setup_config: dict[str, str], expected: str | None
+    monkeypatch: pytest.MonkeyPatch, requires_registration: bool
 ) -> None:
-    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig(setup_config))
+    requirements = SimpleNamespace(requires_registration=requires_registration)
+    monkeypatch.setattr(
+        MooncakeStoreL2AdapterConfig,
+        "l1_requirements",
+        property(lambda _: requirements),
+    )
+    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig({}))
+    expected = "mooncake_store" if requires_registration else None
     assert requires_single_l1_memory_region(wrapper) == expected
 
 
@@ -891,7 +892,7 @@ def test_draining_arena_still_counts_as_a_region(
 
         storage_manager.finish_write(list(pending), l1_owners_of(pending))
         del pending
-        storage_manager.delete_l1_keys([key_b])
+        delete_l1_keys(storage_manager, [key_b])
         gc.collect()
         statuses = storage_manager.get_l1_devdax_arena_statuses()
         assert [s.device_path for s in statuses] == [primary]

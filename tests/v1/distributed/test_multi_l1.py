@@ -16,6 +16,7 @@ import torch
 # First Party
 from lmcache.cli.commands.trace._dispatch import ReplayContext, build_default_dispatcher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -41,12 +42,15 @@ from tests.v1.distributed.utils import (
     ROUND_ROBIN_WRITE_POLICY,
     SCRIPTED_WRITE_POLICY,
     ScriptedWritePolicy,
+    delete_l1_keys,
     single_row_spec,
 )
 import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+# An id no L1 manager in these tests was given.
+UNREGISTERED_L1 = L1ManagerId(2**62)
 StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
 
 
@@ -128,7 +132,7 @@ def test_policy_sees_the_request_keys_and_manager_ids_on_every_call(
 
     def answer(
         keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         calls.append((list(keys), [m.l1_manager_id for m in l1_managers]))
         return {l1_managers[0].l1_manager_id: keys}
 
@@ -196,9 +200,9 @@ def test_invalid_policy_answers_raise_before_any_reservation(
 
     def answer(
         keys: list[ObjectKey], _l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         if bad == "unregistered":
-            return {primary_id: [keys[0]], 2**62: [keys[1]]}
+            return {primary_id: [keys[0]], UNREGISTERED_L1: [keys[1]]}
         if bad == "duplicate":
             return {primary_id: keys, fallback_id: [keys[1]]}
         return {primary_id: keys[:1]}
@@ -248,7 +252,7 @@ def test_unknown_or_unset_owner_is_not_guessed(storage_factory: StorageFactory) 
     with pytest.raises(ValueError, match="no L1 owner"):
         l1_owners_of({key(1): obj})
     with pytest.raises(ValueError, match="registered L1 owner"):
-        store.finish_write([key(1)], {key(1): 2**62})
+        store.finish_write([key(1)], {key(1): UNREGISTERED_L1})
     with pytest.raises(ValueError, match="registered L1 owner"):
         store.finish_write([key(1)], {})
 
@@ -262,9 +266,9 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     with store.read_prefetched_results([key(1)]) as read:
         assert read is None
     # An owner id that is not a registered L1, or a missing owner, is an error.
-    for operation in (store.finish_read_prefetched, store.unsafe_read):
+    for operation in (store.finish_read, store.unsafe_read):
         with pytest.raises(ValueError, match="registered L1 owner"):
-            operation([key(1)], l1_owners={key(1): 2**62})
+            operation([key(1)], l1_owners={key(1): UNREGISTERED_L1})
         with pytest.raises(ValueError, match="registered L1 owner"):
             operation([key(1)], l1_owners={})
     assert store.l1_managers() == list(managers)
@@ -272,7 +276,7 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     for manager in managers:
         assert store.get_l1_memory_tags(manager.l1_manager_id) == DRAM_LOCAL
     with pytest.raises(LookupError):
-        store.get_l1_memory_tags(2**62)
+        store.get_l1_memory_tags(UNREGISTERED_L1)
     # Two DRAM L1s are ambiguous for a tag lookup; no L1 is CXL.
     with pytest.raises(ValueError, match="found 2"):
         store.get_l1_manager_by_tags(DRAM_LOCAL)
@@ -319,7 +323,7 @@ def test_reads_without_owners_fan_out_with_a_warning(
     try:
         found, read = store.unsafe_read([key(2)])
         assert found == [key(2)] and read[0].get_l1_manager() == fallback.l1_manager_id
-        store.finish_read_prefetched([key(1), key(2)])
+        store.finish_read([key(1), key(2)])
     finally:
         sm_logger.removeHandler(handler)
     # Every owner-less call on several L1s is announced.
@@ -348,7 +352,7 @@ def test_single_manager_write_prefetch_and_read(
         assert read is not None
         tensor = read[0].tensor
         assert tensor is not None and torch.all(tensor == 7)
-    store.finish_read_prefetched([key(1)], l1_owners=result.l1_owners)
+    store.finish_read([key(1)], l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 0
     assert store.memcheck()
     assert store.get_l1_usage() == (4096, 4096)
@@ -424,7 +428,7 @@ def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     try:
         with monkeypatch.context() as capture:
             capture.setattr(trace_decorator, "get_event_bus", lambda: bus)
-            source.finish_read_prefetched(keys, read_locks=2, l1_owners=owners)
+            source.finish_read(keys, read_locks=2, l1_owners=owners)
     finally:
         recorder.close()
         trace_decorator.set_tracing_enabled(saved_gate)
@@ -435,9 +439,7 @@ def test_read_release_trace_redacts_owners_and_replays_on_single_l1(
     assert source_l1.report_status()["read_locked_count"] == 0
     with TraceReader(path) as reader:
         records = list(reader.records())
-    qualname = (
-        "lmcache.v1.distributed.storage_manager.StorageManager.finish_read_prefetched"
-    )
+    qualname = "lmcache.v1.distributed.storage_manager.StorageManager.finish_read"
     assert [record.qualname for record in records] == [qualname]
     bus.publish.assert_called_once()
     event = bus.publish.call_args.args[0]
@@ -518,7 +520,7 @@ def test_combined_read_completion_keeps_duplicate_key_owners(
 
 
 @pytest.mark.parametrize("locked_index", [0, 1])
-def test_delete_reports_a_key_as_skipped_while_any_copy_is_locked(
+def test_delete_keeps_a_key_while_any_copy_is_locked(
     storage_factory: StorageFactory, locked_index: int
 ) -> None:
     store, managers = storage_factory((4096, 4096))
@@ -527,6 +529,21 @@ def test_delete_reports_a_key_as_skipped_while_any_copy_is_locked(
         manager.reserve_write(keys, [False], LAYOUT)
         manager.finish_write(keys)
     managers[locked_index].reserve_read(keys)
-    assert store.delete_l1_keys(keys) == (0, 1)
+    assert delete_l1_keys(store, keys) == (0, 1)
     managers[locked_index].finish_read(keys)
-    assert store.delete_l1_keys(keys) == (1, 0)
+    assert delete_l1_keys(store, keys) == (1, 0)
+
+
+def test_delete_keys_reaches_only_the_l1s_with_the_selected_tags(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, other) = storage_factory((4096, 4096))
+    cxl_local = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+    monkeypatch.setattr(other, "get_memory_tags", lambda: cxl_local)
+    keys = [key(1)]
+    for manager in (dram, other):
+        manager.reserve_write(keys, [False], LAYOUT)
+        manager.finish_write(keys)
+    store.delete_keys(keys, l1_memory_tags=frozenset({cxl_local}), l2_memory_tags=None)
+    assert dram.get_object_state(key(1)) is not None
+    assert other.get_object_state(key(1)) is None

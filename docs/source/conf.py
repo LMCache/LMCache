@@ -43,6 +43,9 @@ extensions = [
 copybutton_prompt_text = r"^(\$ |>>> |\# )"
 copybutton_prompt_is_regexp = True
 autosectionlabel_prefix_document = True
+# Limit auto-generated section labels to depth 2 so repeated subcommand
+# subsections (e.g., "Options", "Quick start") at depth >= 3 do not collide.
+autosectionlabel_maxdepth = 2
 
 
 class MockedClassDocumenter(autodoc.ClassDocumenter):

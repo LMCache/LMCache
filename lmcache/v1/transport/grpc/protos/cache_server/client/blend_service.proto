@@ -46,6 +46,7 @@ message CbRetrievePreComputedResponse {
 message CbUnifiedLookupRequest {
   IpcCacheServerKey key = 1;
   int64 tp_size = 2;
+  optional string engine_id = 3;
 }
 
 message CbUnifiedLookupPayload {

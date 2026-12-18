@@ -49,21 +49,15 @@ def _captured_lookup_key_groups(
     _sess.take_prefetch_release.return_value = None
     ctx.default_chunk_size = 16
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = MagicMock()  # non-None layout
+    registration = ctx.layout_desc_registry.get_registration.return_value
     # lookup() requires a registered per-group layout map (it error-returns
     # without one); one entry per object group, keyed by object_group_id.
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {
-        gid: MagicMock() for gid in range(num_groups)
-    }
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1] * num_groups
-    )
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {gid: MagicMock() for gid in range(num_groups)}
+    registration.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1] * num_groups)
     token_hasher = MagicMock(chunk_size=16)
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
 
     module = LookupModule(ctx)
     module.lookup(_lookup_key(world_size=world_size), tp_size=1)
@@ -122,10 +116,10 @@ def test_lookup_hashing_stops_at_key_end() -> None:
     _sess.take_prefetch_release.return_value = None
     ctx.default_chunk_size = 16
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = MagicMock()
+    registration = ctx.layout_desc_registry.get_registration.return_value
     token_hasher = MagicMock(chunk_size=16)
     token_hasher.compute_packed_chunk_hashes.return_value = []
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
     key = IPCCacheServerKey(
         model_name="m",
         world_size=1,

@@ -77,6 +77,11 @@ needs:
 
 The SDK and the vLLM connector both use the gRPC listener.
 
+To connect to an authenticated server, set either ``LMCACHE_API_KEY`` or
+``LMCACHE_API_KEY_FILE`` in the SDK process. During ``connect()``, the SDK reads
+the key once and uses it for the HTTP requests to ``/config`` and ``/status``.
+Only after both requests succeed does it open the gRPC client with the same key.
+
 .. code-block:: bash
 
     lmcache server \
@@ -134,6 +139,9 @@ generated token. The example gets these ids straight from vLLM by passing
 
 Here's an example of creating a context and connecting to the LMCache server.
 Each type of tensor (KV, query intermediate) has its own context.
+To target a specific replica, pass the same optional ``engine_id`` to both connections.
+The SDK selects a single engine group automatically. If the model has multiple
+groups, specify an ``engine_id``. Workers without an ID count as one group.
 
 .. code-block:: python
 
@@ -144,12 +152,14 @@ Each type of tensor (KV, query intermediate) has its own context.
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
+        # engine_id="your-engine-id",  # Required for multiple engine groups
     )
     q_ctx = lmc_sdk.qcache.connect(
         url="grpc://localhost:6555",
         http_url="http://localhost:8080",   # must match --http-port
         model_name="Qwen/Qwen3-8B",
         timeout=60,
+        # engine_id="your-engine-id",  # Required for multiple engine groups
     )
     ...
     kv_ctx.close()

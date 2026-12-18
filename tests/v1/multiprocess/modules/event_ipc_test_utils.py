@@ -73,7 +73,7 @@ class FakeStorageManager:
     def finish_read_by_owner(self, batch: list[tuple[int, list[object]]]) -> None:
         return None
 
-    def finish_read_prefetched(self, keys: list[object]) -> None:
+    def finish_read(self, keys: list[object]) -> None:
         return None
 
     def reserve_write(
