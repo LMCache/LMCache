@@ -29,7 +29,6 @@ from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
-from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -737,6 +736,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -747,10 +747,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        obj_keys, layout_desc
-                    )
+                    (
+                        reserved_dict,
+                        reserved_owners,
+                    ) = self._ctx.storage_manager.reserve_write(obj_keys, layout_desc)
                     all_dict.update(reserved_dict)
+                    l1_owners.update(reserved_owners)
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -773,7 +775,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         transfer_key=transfer_key,
                     )
 
-                l1_owners = l1_owners_of(all_dict)
                 store_succeeded = True
             except Exception:
                 logger.exception("Cannot store Q keys due to exception")
@@ -1291,8 +1292,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         kv.chunk_size,
                         object_group_id=group.object_group_id,
                     )
-                    reserved = storage_manager.reserve_write(group.keys, layout_desc)
+                    reserved, reserved_owners = storage_manager.reserve_write(
+                        group.keys, layout_desc
+                    )
                     all_dict.update(reserved)
+                    l1_owners.update(reserved_owners)
                     for obj_key in group.keys:
                         # Keys the storage manager skipped (e.g. already
                         # stored) leave their pieces unread.
@@ -1305,7 +1309,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                                 to_ring=False,
                             )
                         cursor += group.num_pieces
-                l1_owners = l1_owners_of(all_dict)
                 succeeded = True
             except Exception:
                 logger.exception("Cannot store raw objects due to exception")
