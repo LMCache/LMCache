@@ -63,8 +63,7 @@ _INVALID_ADDRESS = TransferChannelAddress(offset=-1, size=0)
 # Consecutive missed polls a peer may be absent before its adapter is removed.
 _MAX_MISSES = 3
 
-# Tags of the L1 registered with the transfer channel, the one peers read and
-# write: the first L1 with these tags in placement order.
+# The L1 peers read and write: the first L1 with these tags.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
 # L1 writer tag of objects a peer writes into this instance.
@@ -244,7 +243,7 @@ class P2PController(DiscoverableModule, EngineModule):
             coordinator_config: Coordinator connection used for peer discovery.
 
         Raises:
-            ValueError: There is no local DRAM L1, the first one exposes no
+            ValueError: There is no local DRAM L1, it exposes no
                 registerable memory buffer, or the L1 read TTL does not
                 exceed the load timeout enough.
         """
@@ -356,8 +355,7 @@ class P2PController(DiscoverableModule, EngineModule):
         if key_groups:
             # NOTE: only objects already resident in a local DRAM L1 are
             # locked, from no L2; "full" keeps every resident key, gaps
-            # allowed. Peers never ask for the unfull-chunk L1's keys: they
-            # are L1-only, so its buffer needs no registration.
+            # allowed. Peers never ask for L1-only (unfull-chunk) keys.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
@@ -540,10 +538,7 @@ class P2PController(DiscoverableModule, EngineModule):
     # -----------------------------------------------------------------
 
     def _p2p_l1(self) -> L1ManagerInterface:
-        """Return the L1 peers read and write: the first local DRAM L1.
-
-        Later local DRAM L1s, such as the unfull-chunk L1 appended after the
-        main L1, are not registered with the transfer channel.
+        """Return the first local DRAM L1, the one peers read and write.
 
         Raises:
             ValueError: There is no local DRAM L1.

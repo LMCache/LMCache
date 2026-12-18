@@ -500,9 +500,7 @@ multiple of `T`.)
   are routed by the L1 owners the lookup recorded, `report_status` lists the
   L1s by tag, and the engine-driven SHM transfer pool is off, as for any
   multi-L1 configuration (tails need the `lmcache_driven` transfer mode,
-  which does not use it). P2P (`--p2p-load-mode` `l1` or `gdr`) serves
-  peers from the first local DRAM L1, the main L1; the unfull-chunk L1 is
-  not registered with the transfer channel, so tails stay local (see
+  which does not use it). P2P serves peers from the main L1 only (see
   Limits).
 - Tail keys are L1-only (`is_l1_only`), and its store controller never
   queues such a key, so tails never reach L2 under any store policy, and its own eviction frees them, so tails also
@@ -605,11 +603,7 @@ throughput from 208,962 to 214,109 tokens a second (+2.5%).
   are not read by the tail lookup; only L2 eviction, where configured,
   removes them. Looking tails up in L2, and P2P lookup of tails for
   LMCache-native PD, are follow-ups.
-- P2P serves full chunks only: it registers and writes the first local DRAM
-  L1, so a peer neither reads nor writes the unfull-chunk L1, and a borrower
-  recomputes a tail it does not hold itself. Sharing tails needs the
-  unfull-chunk L1's buffer registered with the transfer channel and a tail
-  lookup that may wait on a peer; both are follow-ups.
+- P2P serves peers from the main L1 only, so tails are not shared over P2P.
 - A tail reserves the lead blocks of its narrow-window groups even when the
   engine already holds them and they are not written; not reserving them
   would let the same unfull-chunk L1 hold more tails. A follow-up.
