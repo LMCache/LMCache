@@ -4,8 +4,8 @@
 :class:`GcuIPCWrapper` mirrors :class:`~lmcache.v1.platform.devices.cuda.
 ipc_wrapper.CudaIPCWrapper` but uses the torch_gcu interprocess storage
 primitives (``UntypedStorage._share_gcu_`` / ``_new_shared_gcu``) instead of
-the CUDA ones. Subclassing :class:`DeviceIPCWrapper` keeps the single msgspec
-ext code shared across all wrappers; the data-only descriptor preserves the
+the CUDA ones. Subclassing :class:`DeviceIPCWrapper` keeps the single message
+codec shared across all wrappers; the data-only descriptor preserves the
 concrete class so the server's ``to_tensor`` reconstructs a GCU tensor.
 
 vLLM allocates the KV cache as one large contiguous allocation and exposes

@@ -2,8 +2,8 @@ HTTP API
 ========
 
 When the MP server is started via ``lmcache server`` (the recommended entry
-point), a FastAPI-based HTTP frontend is exposed alongside the selected ZMQ or
-gRPC request endpoint used by vLLM. This HTTP API is intended for operators,
+point), a FastAPI-based HTTP frontend is exposed alongside the gRPC request
+endpoint used by vLLM. This HTTP API is intended for operators,
 orchestrators (e.g. Kubernetes), and debugging tools — it is **not** on the
 inference data path.
 
@@ -745,7 +745,8 @@ parameter on ``GET /cache/objects`` (``?adapter=<type_name>``) and a body
 field on ``DELETE /cache/objects``. Omit it to target the **primary**
 (first-configured) adapter. When multiple adapters share a ``type_name``,
 the first match wins. Use ``GET /config/adapters`` to learn the valid
-selectors.
+selectors. A delete is addressed by the adapter's medium rather than by the
+adapter itself: see ``DELETE /cache/objects`` below.
 
 Both are intended for operator / admin workflows ("purge this
 user's keys", "show me what's resident", "garbage-collect orphans
@@ -767,6 +768,20 @@ in-flight store/load tasks so an active transfer is never corrupted; L1 deletes
 skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
 off the event loop. When the tier includes L2 the primary (or selected) L2
 adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
+
+An L1 delete covers every L1 manager. An L2 delete is addressed by the memory
+tags (segment and residency, for example local storage or remote storage) of
+the primary or selected adapter, and reaches **every** configured adapter that
+reports the same tags. With one adapter per medium this is the selected
+adapter only; two adapters on the same kind of medium both receive the delete.
+For example, on a node with S3 and Valkey (both remote storage), a delete with
+``"adapter": "s3"`` also deletes the keys from Valkey. A later release is
+planned to extend memory tags, for example with custom extra tags, so that a
+delete can select one adapter exactly. An adapter whose delete fails is logged
+and skipped; the others still receive the delete.
+
+The call only accepts the delete: it does not report which keys were removed.
+Read the outcome from the delete events described below.
 
 Deletion is best effort. It does not wait for or cancel store or write-back
 tasks already in flight for these keys, so such a task can make a key resident
@@ -828,19 +843,24 @@ values must be strings.
 .. code-block:: json
 
     {
-      "deleted": 4,
-      "skipped": 0,
+      "accepted": 4,
       "ok": true
     }
 
-``deleted`` is the total keys removed across the requested tiers (L1 removals
-plus the L2 batch size); ``skipped`` is the L1 keys refused because they were
-locked (non-force only). On an L2 adapter failure the response is still ``200``
-with ``ok=false`` and an ``error`` field carrying the reason.
+``accepted`` is the number of keys handed to the storage for deletion. It is
+not a count of removed keys: a key that is absent, or kept because it is
+locked, is still counted. If the delete raises, the response is still ``200``
+with ``ok=false``, ``accepted`` ``0`` and an ``error`` field carrying the
+reason.
+
+.. note::
+
+   Earlier releases returned ``deleted`` and ``skipped`` counts here. They are
+   gone: deletions are reported only by the delete events.
 
 **HTTP status codes:**
 
-- ``200``: request processed (check ``ok`` for the L2 adapter outcome).
+- ``200``: request accepted (check ``ok``; ``false`` means the delete raised).
 - ``400``: batch exceeds the limit, or a key payload violates an
   ``ObjectKey`` invariant (bad hex, ``@`` in ``model_name``, forbidden
   ``cache_salt`` character).
@@ -864,7 +884,7 @@ with ``ok=false`` and an ``error`` field carrying the reason.
                "tags": {"adapter_revision": "abc123"}}
             ]
         }'
-    # -> {"deleted": 2, "skipped": 0, "ok": true}
+    # -> {"accepted": 1, "ok": true}
 
 ``GET /cache/objects``
 ~~~~~~~~~~~~~~~~~~~~~~

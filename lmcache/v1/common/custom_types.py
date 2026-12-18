@@ -51,7 +51,7 @@ class KVEventProfile:
 class IPCCacheServerKey:
     """Cache key for the IPC (multiprocess) protocol.
 
-    This key type is sent by the client over ZMQ (serialized via msgspec).
+    The request client sends this key when accessing cached KV data.
 
     The client sends token_bytes, start, end, and request_id (all required).
     The server computes chunk hashes via TokenHasher and converts to
@@ -378,6 +378,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass
@@ -553,3 +554,12 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+@dataclass(frozen=True)
+class PrefetchStatus:
+    """Restorable and advisory FULL coverage in tokens for a prefetch job."""
+
+    # None while prefetch is pending.
+    restorable_hit_tokens: int | None = None
+    full_hit_tokens: int | None = None

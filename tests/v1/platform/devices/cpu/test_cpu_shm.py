@@ -14,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.cpu.shm import (
     CpuShmTensorWrapper,
     migrate_to_shm_and_wrap,
@@ -401,3 +402,14 @@ def test_migrate_ignores_stale_entry_from_id_reuse():
         assert w.shm_name != stale_name
     finally:
         shm_unlink(w.shm_name)
+
+
+def test_cpu_shm_wire_preserves_shared_storage() -> None:
+    """The new descriptor still reconstructs the actual shared tensor view."""
+    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    wrapper = CpuShmTensorWrapper.wrap(tensor)
+    restored = DeviceIPCWrapper.Deserialize(DeviceIPCWrapper.Serialize(wrapper))
+    view = restored.to_tensor()
+    torch.testing.assert_close(view, tensor)
+    view[0, 0] = 42
+    assert tensor[0, 0].item() == 42

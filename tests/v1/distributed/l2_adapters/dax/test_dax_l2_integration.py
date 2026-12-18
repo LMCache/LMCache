@@ -39,7 +39,7 @@ from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import (
     wait_for_condition,
     wait_for_event_fd,
 )
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import single_row_spec, wait_for_prefetch_result
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_DAX_L2_INTEGRATION") != "1",
@@ -125,8 +125,7 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
             )
         )
         handle = manager.submit_prefetch_task(single_row_spec([key], layout))
-        assert manager.wait_prefetch_status(handle, timeout=5.0)
-        result = manager.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(manager, handle, timeout=5.0)
         assert result is not None
         assert result.hit_cells[0].count_leading_ones() == 1
         assert result.l2_hit_cells[0].count_leading_ones() == 1
@@ -134,7 +133,7 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
             assert objects is not None and len(objects) == 1
             _check(objects[0], slot, 73)
         del objects
-        manager.finish_read_prefetched([key])
+        manager.finish_read([key])
     finally:
         manager.close()
 

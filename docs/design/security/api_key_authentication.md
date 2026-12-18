@@ -39,14 +39,10 @@ common error messages, and comparisons use UTF-8 bytes so non-ASCII input
 does not raise a comparison error.
 
 `lmcache.v1.transport.auth` supplies request-transport key loading
-for ZMQ and gRPC adapters. Accepted server keys are cumulative, while a client
+for the gRPC adapters. Accepted server keys are cumulative, while a client
 sends one explicit key or one environment-supplied key. This helper does not
-enable authentication on any transport by itself.
-ZMQ carries a credential in a dedicated, versioned frame before the request
-UID and operation. The server removes and verifies this frame before decoding
-request payloads or dispatching a handler. Streaming control frames carry the
-same envelope, so acknowledgements and cancellations are authenticated too.
-Authentication remains disabled when the server has no keys.
+enable authentication on any transport by itself. Authentication remains
+disabled when the server has no keys.
 
 gRPC carries a credential as Bearer metadata. A server interceptor rejects
 invalid metadata before protobuf deserialization and handler dispatch; a
@@ -59,8 +55,7 @@ before the method lookup. Calls the native front forwards to its out-of-tree
 gRPC server are therefore authenticated too, and a call to an unknown method
 without a valid key gets UNAUTHENTICATED rather than UNIMPLEMENTED.
 
-Neither adapter encrypts the token: ZMQ sends it in clear, and the default
-insecure gRPC channel does not encrypt the token or the payload. Use a trusted
-network or an encrypted tunnel. TLS or mTLS can add transport encryption and
-certificate-based peer identity independently of the API-key verifier, and a
-future CURVE adapter can do the same for ZMQ.
+The default insecure gRPC channel does not encrypt the token or the payload.
+Use a trusted network or an encrypted tunnel. TLS or mTLS can add transport
+encryption and certificate-based peer identity independently of the API-key
+verifier.

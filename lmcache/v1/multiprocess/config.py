@@ -40,8 +40,8 @@ class _DeprecatedStoreTrue(argparse.Action):
 class MPServerConfig:
     """Configuration for the multiprocess cache server."""
 
-    transport: Literal["zmq", "grpc"] = "grpc"
-    """Request transport exposed by the cache server. ZMQ is deprecated."""
+    transport: Literal["grpc"] = "grpc"
+    """Request transport exposed by the cache server."""
 
     host: str = "localhost"
     """Request server host."""
@@ -195,8 +195,8 @@ class MPServerConfig:
         Raises:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
-                below the 30 s floor, or the registration grace is below the
-                reap timeout.
+                below the 30 s floor, the registration grace is below the
+                reap timeout, or gdr is combined with the sync gRPC server.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
@@ -217,6 +217,9 @@ class MPServerConfig:
                 "worker registration grace must be >= the worker reap timeout "
                 f"({reap}s); got {grace}"
             )
+        if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
+            # A pending GDR retrieve would hold a sync gRPC worker thread.
+            raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
 
 
 @dataclass
@@ -261,6 +264,10 @@ class P2PConfig:
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
+    load_mode: Literal["l1", "gdr"] = "l1"
+    """l1: copy peer objects into the DRAM L1 at lookup. gdr: borrow them
+    and read them into GPU memory at retrieve."""
+
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
@@ -275,9 +282,16 @@ class P2PConfig:
         """Validate the write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout is not positive, the usage
+                threshold is outside (0, 1], or gdr is set without P2P,
+                with a transfer engine other than nixl or with writes.
         """
+        if self.is_borrowing and not self.enabled:
+            raise ValueError("--p2p-load-mode gdr needs --p2p-advertise-url")
+        if self.is_borrowing and self.transfer_engine != "nixl":
+            raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
+        if self.is_borrowing and self.enable_write:
+            raise ValueError("--p2p-load-mode gdr excludes --enable-p2p-write")
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -285,6 +299,11 @@ class P2PConfig:
                 "P2P write L1 usage threshold must be in (0, 1], got "
                 f"{self.write_l1_usage_threshold}"
             )
+
+    @property
+    def is_borrowing(self) -> bool:
+        """Whether peer objects stay on the peer (gdr)."""
+        return self.load_mode == "gdr"
 
     @property
     def enabled(self) -> bool:
@@ -437,10 +456,9 @@ def add_mp_server_args(
     )
     mp_group.add_argument(
         "--transport",
-        choices=("zmq", "grpc"),
+        choices=("grpc",),
         default="grpc",
-        help="Request transport exposed by the cache server. Default is grpc. "
-        "zmq is deprecated and will be removed in a future release.",
+        help="Request transport exposed by the cache server. Only grpc is supported.",
     )
     mp_group.add_argument(
         "--host",
@@ -820,6 +838,18 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-load-mode",
+        type=str,
+        choices=["l1", "gdr"],
+        default="l1",
+        help=(
+            "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
+            "gdr: borrow them and read each into GPU memory at retrieve; "
+            "requires --p2p-transfer-engine nixl, excludes --enable-p2p-write "
+            "and --grpc-server-mode sync."
+        ),
+    )
     return parser
 
 
@@ -844,6 +874,7 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        load_mode=getattr(args, "p2p_load_mode", "l1"),
     )
 
 

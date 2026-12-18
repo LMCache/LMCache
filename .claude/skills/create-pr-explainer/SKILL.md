@@ -1,14 +1,12 @@
 ---
 name: create-pr-explainer
-description: Generate, validate, and publish the required self-contained bilingual HTML reviewer guide for an AI-assisted LMCache pull request. Use when creating an AI-assisted PR or updating its code, title, description, validation evidence, or explainer for a new head.
+description: Decide whether to skip, reuse, or generate a bilingual HTML explainer when opening or updating an AI-assisted LMCache PR.
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, Agent
 ---
 
 # Create PR Explainer
 
-Create one reviewer-facing HTML artifact that lets a maintainer understand and
-review an AI-assisted change without prior project context. Keep it tied to one
-exact PR head; an earlier artifact never covers later AI-generated changes.
+Record the base and head SHAs in each guide so its PR diff can be reconstructed.
 
 ## 1. Gather exact evidence
 
@@ -20,7 +18,24 @@ review state, unresolved threads, and validation status.
 Do not infer call chains from filenames alone. Trace real symbols, inputs,
 outputs, state transitions, ownership, extension points, and failure paths.
 
-## 2. Build a detailed technical narrative
+## 2. Decide from the full PR diff
+
+- **Skip** documentation-only PRs. For other PRs, skip localized edits such as
+  an internal rename or a test fixture correction when none of the generation
+  criteria below apply. Remove any obsolete guide link.
+- **Reuse** a guide if it still applies after all changes since the head it
+  explains. Compare the old and current PR diffs against their respective bases.
+- **Generate** a guide if the PR changes a public API or CLI contract, changes
+  control or data flow in core paths such as cache lookup or KV transfer, or
+  exceeds 100 additions plus deletions in non-test code. Also generate when
+  understanding the impact requires tracing multiple components. Follow
+  sections 3–7 if there is no accurate guide to reuse.
+
+In **AI-generated PR explainer**, record the current head SHA and the specific
+reason for skipping or reusing the guide. For reuse, also keep the attachment
+link and its original explained SHA.
+
+## 3. Build a detailed technical narrative
 
 The explainer is a technical review article, not a decorative summary. Cover:
 
@@ -38,7 +53,7 @@ The explainer is a technical review article, not a decorative summary. Cover:
 Avoid invented detail and say when evidence is unavailable. Do not expose
 secrets, credentials, machine-local paths, or links reviewers cannot access.
 
-## 3. Make the explanation visual
+## 4. Make the explanation visual
 
 For a non-trivial change, normally include at least three substantive visuals:
 
@@ -47,8 +62,8 @@ For a non-trivial change, normally include at least three substantive visuals:
 3. a responsibility/extension-boundary, test-coverage, or risk view.
 
 Tie every visual to real code and review decisions. Screenshots, stock art, and
-decorative graphics do not count. A small or documentation-only change may use
-fewer diagrams only when the artifact explains why that is sufficient.
+decorative graphics do not count. For a small change that needs a guide, use
+the diagrams that clarify it.
 
 Start with a concrete input from the pinned diff, a test or a recorded trace.
 Work out the expected result and the failure a reviewer should be able to
@@ -71,7 +86,7 @@ step controls. Provide a complete static fallback, respect
 `prefers-reduced-motion`, avoid distracting auto-looping, and keep every
 essential fact available without animation.
 
-## 4. Put both languages in one offline file
+## 5. Put both languages in one offline file
 
 The same HTML file must contain complete English and Chinese explanations with
 a visible one-click language switch. Keep both views semantically synchronized
@@ -95,7 +110,7 @@ review_dir=$(mktemp -d)
 cp .agents/skills/create-pr-explainer/assets/guide.html "$review_dir/review.html"
 ```
 
-## 5. Validate before publication
+## 6. Validate before publication
 
 At minimum:
 
@@ -122,9 +137,10 @@ Inspect arrow endpoints, text overlap and the actual value in each state.
 The checker exercises language and scenario controls, offline loading and
 static fallbacks. Verify the visual's meaning against the source separately.
 
-Treat a stale or incomplete explainer as a review blocker.
+Resolve any material mismatch between a linked explainer and the current PR
+before requesting review.
 
-## 6. Publish without extra resources
+## 7. Publish without extra resources
 
 Keep the generated file outside the repository unless the user explicitly asks
 to commit it. Upload the single `.html` file and put its attachment link directly
@@ -133,15 +149,15 @@ in the PR description. A download-for-local-viewing attachment is acceptable.
 Do not post a separate comment, zip a single HTML file, or create or enable
 Pages, another repository, a branch, a gist, or any other hosting resource.
 
-For every later AI-assisted code update:
+## 8. Update an existing PR
 
-1. move the PR back to Draft before presenting the new code to reviewers;
-2. regenerate and validate the explainer for the new head;
-3. replace the PR's title, description, explainer link, and validation evidence;
-4. leave the human line-by-line review checkbox incomplete; only the submitting
-   human may mark that revision Ready for review.
+Move the PR back to Draft before presenting AI-assisted code changes. Apply
+section 2 and refresh the title, description, and validation evidence for the
+new head. Leave the line-by-line review checkbox for the submitting human, who
+marks the revision Ready for review after reviewing it.
 
-## 7. Report
+## 9. Report
 
-Return the exact explained SHA, local artifact path, published attachment URL,
-validation performed, known gaps, and confirmation that the PR remains Draft.
+Report the current head, explainer decision, validation, gaps, and Draft status.
+For a linked guide, include the explained SHA and attachment URL. For new HTML,
+include its local path.

@@ -85,10 +85,11 @@ async def delete_cache_objects(
     """Delete a caller-supplied list of object keys from L1, L2, or both.
 
     ``tier`` selects the tier(s) (``l1`` / ``l2`` / ``all``); ``force`` deletes
-    L1 keys even if locked.
+    L1 keys even if locked. The reply says the keys were accepted, not which
+    were removed: outcomes are reported by the key-deleted events.
 
     Responses:
-        200: ``{"deleted", "skipped", "ok"[, "error"]}``.
+        200: ``{"accepted", "ok"[, "error"]}``.
         400: batch too large or an ``ObjectKey`` invariant violation.
             404: adapter matches none. 422: body validation.
         503: server not initialized, or no L2 adapters configured (tier

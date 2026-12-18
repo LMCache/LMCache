@@ -13,7 +13,7 @@ import threading
 import time
 
 # First Party
-from lmcache.cli.commands.bench.server_bench.cases.base import BenchResult
+from lmcache.cli.commands.bench.server_bench.cases.base import BenchCase, BenchResult
 from lmcache.cli.commands.bench.server_bench.client import (
     LookupResult,
     RequestContext,
@@ -68,7 +68,7 @@ class _RequestOutcome:
 
 
 @dataclass(frozen=True)
-class BaselineBenchCase:
+class BaselineBenchCase(BenchCase):
     """Run the existing cold-store and warm-retrieve baseline."""
 
     sequence_count: int | None

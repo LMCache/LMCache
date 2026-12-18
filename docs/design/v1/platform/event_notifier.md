@@ -9,8 +9,6 @@ LMCache's multiprocess / distributed runtime uses a large number of
 **pollable file descriptors** to wake background loops from other
 threads:
 
-- The ZMQ `MessageQueueServer` output notifier — notify the poller that a
-  response frame is ready on the thread-pool output queue.
 - `StoreListener._event_fd` — notify the store-controller loop that
   L1 has finished writing new keys.
 - `PrefetchController._submission_efd` — notify the prefetch loop of
@@ -185,7 +183,7 @@ change.
 
 ## Testing
 
-Unit tests live in `tests/v1/test_event_notifier.py`. They cover:
+Unit tests live in `tests/v1/platform/test_event_notifier.py`. They cover:
 
 - **`TestEventNotifierAPI`** — platform-agnostic contract:
   factory returns an `EventNotifier` subclass; `fileno()` returns a

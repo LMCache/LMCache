@@ -28,7 +28,6 @@ from lmcache.v1.multiprocess.ext_server_module import (
     load_server_module_classes,
     parse_server_module_specs,
     register_grpc_services,
-    register_zmq_services,
     server_module_handler,
 )
 from lmcache.v1.multiprocess.modules import lookup as lookup_mod
@@ -104,13 +103,9 @@ class _FakePluginTransportServiceModule(_FakePluginModule):
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
         self.grpc_server: object | None = None
-        self.zmq_server: object | None = None
 
     def register_grpc_services(self, server: object) -> None:
         self.grpc_server = server
-
-    def register_zmq_services(self, server: object) -> None:
-        self.zmq_server = server
 
 
 class _FakeTransferReplacement(LMCacheDrivenTransferModule):
@@ -305,13 +300,10 @@ def test_build_server_module_router_returns_none_without_handlers() -> None:
 def test_transport_service_registrars_are_called() -> None:
     module = _FakePluginTransportServiceModule(MagicMock(name="ctx"))
     grpc_server = object()
-    zmq_server = object()
 
     register_grpc_services([module], grpc_server)
-    register_zmq_services([module], zmq_server)
 
     assert module.grpc_server is grpc_server
-    assert module.zmq_server is zmq_server
 
 
 def test_transport_service_registrars_must_be_callable() -> None:

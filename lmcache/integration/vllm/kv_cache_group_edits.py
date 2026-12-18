@@ -61,6 +61,8 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_layer_specs,
     group_mamba_cache_mode,
     group_specs,
+    model_has_mamba_layers,
+    model_kv_cache_groups,
 )
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
@@ -175,7 +177,7 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
     if kv_cache_config is None:
         return
     unsupported: list[str] = []
-    for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
+    for group_idx, group in enumerate(model_kv_cache_groups(kv_cache_config)):
         for spec in group_specs(group):
             kind = _layer_kind(group, spec)
             mamba_cache_mode = group_mamba_cache_mode(group, spec)
@@ -227,13 +229,16 @@ def _synthetic_attention_page_view(
     num_blocks: int,
     block_size: int,
     page_size_bytes: int,
+    layout_hints: LayoutHints,
 ) -> torch.Tensor:
     """Re-view ``base`` as one opaque logical page per block.
 
     The result is ``(num_blocks, 2, block_size, 1, head_size)`` in ``base``'s
     dtype, starting at ``base``'s storage offset. Axis 1 holds two equal byte
     slabs of the page, not semantic K and V. A list of these tensors detects
-    as ``NL_X_NB_TWO_BS_NH_HS`` (format 2).
+    as ``NL_X_NB_TWO_BS_NH_HS`` (format 2). Under an HND or BLHNC hint the
+    block_size and head axes swap, so the detector reads them right. With one
+    head both orders cover the same bytes.
 
     Raises:
         ValueError: If the page does not factor into the synthetic shape.
@@ -245,6 +250,8 @@ def _synthetic_attention_page_view(
         (elems_per_page, 1),
         storage_offset=int(base.storage_offset()),
     )
+    if layout_hints.get("kv_layout") in ("HND", "BLHNC"):
+        return flat.view(num_blocks, 2, num_heads, block_size, head_size)
     return flat.reshape(num_blocks, 2, block_size, num_heads, head_size)
 
 
@@ -333,7 +340,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         # vLLM lays out one padded page per block as (conv | ssm | pad). The
         # conv state's leading dim is the block count and its per-block stride
@@ -357,6 +364,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
             int(conv_state.shape[0]),
             int(spec.block_size),
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -519,7 +527,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         """Re-view ``kv_cache`` at logical-block granularity.
 
@@ -597,13 +605,9 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                     f"count {num_kernel_pages}"
                 )
         else:
-            # Rank 5 deliberately keeps the stricter logical-order guard.
-            # Extending the rank-4 memory-order normalization to rank 5 would
-            # let a permuted tensor (vLLM <= 0.25.x under HND) re-view
-            # successfully and then be misread downstream: the edited view is
-            # NHD-shaped, so the HND detector branch reads its block size from
-            # the synthetic ``num_heads`` axis and resolves 1. Failing loudly
-            # here is strictly better than that silent corruption.
+            # Rank 5 keeps the stricter logical-order guard: a permuted rank-5
+            # tensor (vLLM <= 0.25.x under HND) fails loudly, not re-viewed
+            # without coverage.
             ordered = kv_cache
             if not ordered.is_contiguous():
                 raise ValueError(
@@ -616,6 +620,7 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
             num_kernel_pages // ratio,
             logical_block_size,
             int(spec.page_size_bytes),
+            layout_hints,
         )
 
 
@@ -1004,7 +1009,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         """Re-view interleaved kernel pages at logical-block granularity.
 
@@ -1045,6 +1050,7 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
             num_kernel_pages // ratio,
             logical_block_size,
             page_size_bytes,
+            layout_hints,
         )
 
 
@@ -1176,7 +1182,7 @@ def apply_kv_cache_group_edits(
     """
     # Backstop for connectors initialized without a kv_cache_config.
     validate_kv_cache_groups(kv_cache_config)
-    if kv_cache_config is None or not kv_cache_config.has_mamba_layers:
+    if kv_cache_config is None or not model_has_mamba_layers(kv_cache_config):
         return dict(kv_caches)
 
     edited = dict(kv_caches)
