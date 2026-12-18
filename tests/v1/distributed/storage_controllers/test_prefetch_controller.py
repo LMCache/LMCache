@@ -1952,17 +1952,18 @@ class TestReservationFailures:
     @pytest.mark.parametrize(
         ("fetching_policy", "expected_rows"),
         [
-            ("full", [[0, 1, 2], []]),
-            ("whole_chunk", [[], []]),
-            ("prefix", [[], []]),
+            ("full", [[0, 1, 2], [0]]),
+            ("whole_chunk", [[0], [0]]),
+            ("prefix", [[0], [0]]),
         ],
     )
-    def test_out_of_memory_row_is_dropped(self, fetching_policy, expected_rows):
-        """An L1 with room for one row's buffers but not two leaks nothing.
-        Under "prefix" the unreserved row empties the servable prefix; under
-        "full" rows are independent, so the reserved row is still a hit; under
-        "whole_chunk" a chunk counts only when every row loads, so the
-        whole-column trim releases the reserved row too."""
+    def test_out_of_memory_keeps_the_cells_that_fit(
+        self, fetching_policy, expected_rows
+    ):
+        """An L1 with room for four of the six buffers leaks nothing. Row 0
+        reserves all three cells and row 1 only its first. Under "full" rows
+        are independent, so each row keeps what it reserved; under "prefix"
+        and "whole_chunk" only chunk 0 is complete in both rows."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
@@ -2007,9 +2008,9 @@ class TestReservationFailures:
 
     def test_out_of_memory_trims_to_whole_columns(self):
         """Under ``"whole_chunk"`` the shortfall keeps only columns
-        complete in every row. Batched reservation is all-or-nothing per
-        row, so a row that cannot fully reserve empties the whole-column
-        set; the released chunks stay loadable (found, no locks held)."""
+        complete in every row. Row 1 reserves only its first cell, so only
+        chunk 0 is kept; the released chunks stay loadable (found, no locks
+        held)."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
@@ -2030,7 +2031,7 @@ class TestReservationFailures:
             )
             result = wait_for_result(ctrl, req_id, timeout=10.0)
 
-            assert [row_bits(result, 0), row_bits(result, 1)] == [[], []]
+            assert [row_bits(result, 0), row_bits(result, 1)] == [[0], [0]]
             # Capacity-dropped columns are still reported found -- absent
             # would mean evicted.
             assert result is not None and result.found_cells is not None
@@ -2038,19 +2039,23 @@ class TestReservationFailures:
                 [0, 1, 2],
                 [0, 1, 2],
             ]
-            assert_absent(l1_manager, all_keys)
+            held = [rows[0].keys[0], rows[1].keys[0]]
+            assert_read_locked(l1_manager, held)
+            assert_absent(l1_manager, [k for k in all_keys if k not in held])
             assert l1_manager.get_staging_memory_usage() == 0
             assert_l2_unlocked(adapter)
+            l1_manager.finish_read(held)
         finally:
             ctrl.stop()
             adapter.close()
             l1_manager.close()
 
     def test_out_of_memory_reports_released_l1_cells_as_found(self):
-        """Row 0 is in L1 and row 1 only in L2, and row 1 cannot reserve.
-        Under ``"whole_chunk"`` no chunk is whole, so row 0's L1 locks are
-        released before the request finishes; its cells are still reported
-        found, because the chunks exist and only did not fit."""
+        """Row 0 is in L1 and row 1 only in L2, and row 1 reserves only its
+        first cell. Under ``"whole_chunk"`` only chunk 0 is whole, so row 0's
+        other L1 locks are released before the request finishes; their cells
+        are still reported found, because the chunks exist and only did not
+        fit."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
@@ -2071,17 +2076,20 @@ class TestReservationFailures:
             )
             result = wait_for_result(ctrl, req_id, timeout=10.0)
 
-            assert [row_bits(result, 0), row_bits(result, 1)] == [[], []]
+            assert [row_bits(result, 0), row_bits(result, 1)] == [[0], [0]]
             assert result is not None and result.found_cells is not None
             assert [row.get_indices_list() for row in result.found_cells] == [
                 [0, 1, 2],
                 [0, 1, 2],
             ]
-            for key in rows[0].keys:
+            held = [rows[0].keys[0], rows[1].keys[0]]
+            assert_read_locked(l1_manager, held)
+            for key in rows[0].keys[1:]:
                 assert l1_manager.is_key_evictable(key)
-            assert_absent(l1_manager, rows[1].keys)
+            assert_absent(l1_manager, rows[1].keys[1:])
             assert l1_manager.get_staging_memory_usage() == 0
             assert_l2_unlocked(adapter)
+            l1_manager.finish_read(held)
         finally:
             ctrl.stop()
             adapter.close()
