@@ -57,9 +57,11 @@ jobs:
       contents: read
       checks: read
       actions: read
+      pull-requests: read
     outputs:
       mode: ${{ steps.compute.outputs.mode }}
       decision: ${{ steps.compute.outputs.decision }}
+      rc_gate_verdict: ${{ steps.compute.outputs.rc_gate_verdict }}
       target_version: ${{ steps.compute.outputs.target_version }}
       next_rc_tag: ${{ steps.compute.outputs.next_rc_tag }}
       target_sha: ${{ steps.compute.outputs.target_sha }}
@@ -85,15 +87,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Scan release state and compute plan
+      - name: Scan release state, evaluate RC gate, and compute plan
         id: compute
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ACTION: ${{ inputs.action }}
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           INPUT_OVERRIDE: ${{ inputs.target_version_override }}
           INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
+          RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
         run: |
           set -euo pipefail
           mode="run_rc"
@@ -113,25 +117,38 @@ jobs:
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
+          from gates import evaluate_rc_gate
           from notes_and_draft import parse_release_control
           from state_and_version import ReleaseTag, plan_rc_cycle
 
           repo = os.environ["GITHUB_REPOSITORY"]
+          mode = "run_rc"
+          if os.environ["EVENT_NAME"] == "workflow_dispatch":
+              mode = os.environ.get("INPUT_ACTION") or "dry_run"
+
           dev_sha = subprocess.check_output(
               ["git", "rev-parse", "origin/dev"], text=True
           ).strip()
           raw_tags = subprocess.check_output(
-              ["git", "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/tags"],
+              [
+                  "git",
+                  "for-each-ref",
+                  "--format=%(refname:short) %(*objectname) %(objectname)",
+                  "refs/tags",
+              ],
               text=True,
           )
           tags = {}
           stable_tags = []
           rc_tags = []
           for line in raw_tags.splitlines():
-              if not line.strip():
+              parts = line.split()
+              if len(parts) < 2:
                   continue
-              name, sha = line.split(" ", 1)
-              tags[name] = sha.strip()
+              name = parts[0]
+              # Annotated tags expose peeled commit SHA in parts[1].
+              sha = parts[1] if len(parts) == 3 and parts[1] else parts[-1]
+              tags[name] = sha.strip().lower()
               try:
                   parsed = ReleaseTag.parse(name)
               except ValueError:
@@ -141,21 +158,18 @@ jobs:
               else:
                   rc_tags.append(parsed)
 
-          latest_stable = (
-              max(stable_tags).tag_name() if stable_tags else "v0.0.0"
-          )
+          latest_stable = max(stable_tags).tag_name() if stable_tags else "v0.0.0"
           active_rc = max(rc_tags).tag_name() if rc_tags else None
           active_rc_sha = tags.get(active_rc) if active_rc else None
 
-          releases_json = json.loads(
+          pages = json.loads(
               subprocess.check_output(
-                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+                  ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+                  text=True,
               )
           )
-          draft_rel = next(
-              (r for r in releases_json if r.get("draft")),
-              None,
-          )
+          releases_json = [r for page in pages for r in page]
+          draft_rel = next((r for r in releases_json if r.get("draft")), None)
           published_stable = next(
               (
                   r
@@ -164,6 +178,56 @@ jobs:
               ),
               None,
           )
+
+          def _merged_prs_between(base_ref: str, head_ref: str) -> list[dict]:
+              if not base_ref or not head_ref or base_ref not in tags:
+                  return []
+              shas = set(
+                  subprocess.check_output(
+                      ["git", "rev-list", f"{base_ref}..{head_ref}"], text=True
+                  ).splitlines()
+              )
+              if not shas:
+                  return []
+              raw_prs = json.loads(
+                  subprocess.check_output(
+                      [
+                          "gh",
+                          "pr",
+                          "list",
+                          "--repo",
+                          repo,
+                          "--state",
+                          "merged",
+                          "--base",
+                          "dev",
+                          "--limit",
+                          "200",
+                          "--json",
+                          "number,title,labels,author,body,mergeCommit",
+                      ],
+                      text=True,
+                  )
+              )
+              out = []
+              for pr in raw_prs:
+                  mc = (pr.get("mergeCommit") or {}).get("oid", "")
+                  if mc in shas:
+                      out.append(
+                          {
+                              "number": pr.get("number"),
+                              "title": pr.get("title", ""),
+                              "labels": [
+                                  lbl.get("name", "")
+                                  for lbl in pr.get("labels", [])
+                              ],
+                              "author": (pr.get("author") or {}).get("login", ""),
+                              "body": pr.get("body", ""),
+                          }
+                      )
+              return out
+
+          cum_prs = _merged_prs_between(latest_stable, dev_sha)
           ctrl = parse_release_control((draft_rel or {}).get("body"))
           override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
           confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "false") == "true"
@@ -173,7 +237,7 @@ jobs:
               dev_head_sha=dev_sha,
               active_rc_tag=active_rc,
               active_rc_sha=active_rc_sha,
-              cumulative_prs=[],
+              cumulative_prs=cum_prs,
               tags=tags,
               draft_release=draft_rel,
               published_stable=published_stable,
@@ -181,15 +245,72 @@ jobs:
               confirm_downgrade=confirm_dg,
               frozen=ctrl.freeze_rc,
           )
+
+          # Query check-runs and commit statuses on target_sha for Minimum RC Gate.
+          gate_sha = plan.target_sha
+          if mode in ("promote_stable", "resume_stable"):
+              approved = os.environ.get("INPUT_APPROVED_SHA", "").strip().lower()
+              if approved:
+                  gate_sha = approved
+
+          ci_results: dict[str, dict[str, str]] = {}
+          cr_pages = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      "--slurp",
+                      f"repos/{repo}/commits/{gate_sha}/check-runs?per_page=100",
+                  ],
+                  text=True,
+              )
+          )
+          for page in cr_pages:
+              for cr in page.get("check_runs", []):
+                  st = cr.get("conclusion") or cr.get("status") or "pending"
+                  ci_results[cr["name"]] = {
+                      "status": st,
+                      "sha": cr.get("head_sha", gate_sha),
+                  }
+          st_obj = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/commits/{gate_sha}/status"], text=True
+              )
+          )
+          for cs in st_obj.get("statuses", []):
+              ci_results[cs["context"]] = {
+                  "status": cs.get("state", "pending"),
+                  "sha": gate_sha,
+              }
+
+          raw_req = os.environ.get("RC_REQUIRED_CHECKS", "").strip()
+          if raw_req.startswith("["):
+              req_checks = [str(x) for x in json.loads(raw_req)]
+          elif raw_req:
+              req_checks = [x.strip() for x in raw_req.split(",") if x.strip()]
+          else:
+              req_checks = [
+                  "Build main / Build artifacts (amd64)",
+                  "Run code quality checks / Check code quality",
+              ]
+          rc_gate = evaluate_rc_gate(
+              ci_results=ci_results,
+              required_checks=req_checks,
+              expected_sha=gate_sha,
+          )
+
           Path("/tmp/release_plan.json").write_text(
               json.dumps(
                   {
                       "decision": plan.decision,
                       "should_cut_rc": plan.should_cut_rc,
+                      "rc_gate_verdict": rc_gate.verdict,
+                      "rc_gate_blockers": rc_gate.blockers,
                       "latest_stable": plan.latest_stable,
                       "target_version": plan.target_version,
                       "next_rc_tag": plan.next_rc_tag or "",
-                      "target_sha": plan.target_sha,
+                      "target_sha": gate_sha,
                       "prev_rc_tag": plan.prev_rc_tag or "",
                       "draft_release_id": str((draft_rel or {}).get("id") or ""),
                       "reason": plan.reason,
@@ -200,10 +321,11 @@ jobs:
           )
           print(f"decision={plan.decision}")
           print(f"should_cut_rc={'true' if plan.should_cut_rc else 'false'}")
+          print(f"rc_gate_verdict={rc_gate.verdict}")
           print(f"latest_stable={plan.latest_stable}")
           print(f"target_version={plan.target_version}")
           print(f"next_rc_tag={plan.next_rc_tag or ''}")
-          print(f"target_sha={plan.target_sha}")
+          print(f"target_sha={gate_sha}")
           print(f"prev_rc_tag={plan.prev_rc_tag or ''}")
           print(f"draft_release_id={(draft_rel or {}).get('id') or ''}")
           PY
@@ -233,6 +355,7 @@ jobs:
     if: >-
       needs.plan.outputs.should_cut_rc == 'true' ||
       needs.plan.outputs.mode == 'promote_stable' ||
+      needs.plan.outputs.mode == 'resume_stable' ||
       needs.plan.outputs.is_dry_run == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -255,14 +378,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Collect PRs and render sanitized notes
+      - name: Collect merged PRs and render sanitized notes
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          MODE: ${{ needs.plan.outputs.mode }}
           LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
           PREV_RC_TAG: ${{ needs.plan.outputs.prev_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
-          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          PLAN_TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           AI_ENABLED: ${{ vars.RELEASE_AI_ENABLED }}
           AI_ENDPOINT: ${{ vars.RELEASE_AI_ENDPOINT }}
           AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
@@ -279,33 +404,67 @@ jobs:
           from notes_and_draft import generate_release_notes
 
           repo = os.environ["GITHUB_REPOSITORY"]
+          mode = os.environ["MODE"]
           latest_stable = os.environ["LATEST_STABLE"]
           prev_rc = os.environ["PREV_RC_TAG"] or None
           target_version = os.environ["TARGET_VERSION"]
-          target_sha = os.environ["TARGET_SHA"]
+          target_sha = os.environ["PLAN_TARGET_SHA"]
+          if mode in ("promote_stable", "resume_stable"):
+              approved = os.environ.get("INPUT_APPROVED_SHA", "").strip()
+              if approved:
+                  target_sha = approved
 
-          def _prs_between(base_ref: str, head_ref: str) -> list[dict]:
+          all_prs = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "pr",
+                      "list",
+                      "--repo",
+                      repo,
+                      "--state",
+                      "merged",
+                      "--base",
+                      "dev",
+                      "--limit",
+                      "250",
+                      "--json",
+                      "number,title,labels,author,body,mergeCommit",
+                  ],
+                  text=True,
+              )
+          )
+
+          def _prs_between(base_ref: str | None, head_ref: str) -> list[dict]:
               if not base_ref or not head_ref:
                   return []
               proc = subprocess.run(
-                  ["gh", "api", f"repos/{repo}/compare/{base_ref}...{head_ref}"],
+                  ["git", "rev-list", f"{base_ref}..{head_ref}"],
                   capture_output=True,
                   text=True,
                   check=False,
               )
               if proc.returncode != 0:
                   return []
-              commits = json.loads(proc.stdout).get("commits", [])
-              seen = set()
+              shas = set(proc.stdout.splitlines())
+              if not shas:
+                  return []
               out = []
-              for c in commits:
-                  msg = str(c.get("commit", {}).get("message", "")).splitlines()[0]
-                  sha = c.get("sha", "")
-                  if sha in seen:
-                      continue
-                  seen.add(sha)
-                  author = (c.get("author") or {}).get("login", "")
-                  out.append({"number": sha[:7], "title": msg, "author": author, "labels": []})
+              for pr in all_prs:
+                  mc = (pr.get("mergeCommit") or {}).get("oid", "")
+                  if mc in shas:
+                      out.append(
+                          {
+                              "number": pr.get("number"),
+                              "title": pr.get("title", ""),
+                              "labels": [
+                                  lbl.get("name", "")
+                                  for lbl in pr.get("labels", [])
+                              ],
+                              "author": (pr.get("author") or {}).get("login", ""),
+                              "body": pr.get("body", ""),
+                          }
+                      )
               return out
 
           inc_prs = _prs_between(prev_rc or latest_stable, target_sha)
@@ -324,6 +483,7 @@ jobs:
           Path("/tmp/release_notes.json").write_text(
               json.dumps(
                   {
+                      "target_sha": target_sha,
                       "rc_notes": res.rc_notes,
                       "stable_notes": res.stable_notes,
                       "breaking_advisories": res.breaking_advisories,
@@ -348,6 +508,7 @@ jobs:
     if: >-
       needs.plan.outputs.is_dry_run != 'true' &&
       needs.plan.outputs.should_cut_rc == 'true' &&
+      needs.plan.outputs.rc_gate_verdict == 'PASS' &&
       github.repository == 'LMCache/LMCache' &&
       vars.AUTO_RELEASE_ENABLED == 'true'
     environment: rc-release
@@ -368,6 +529,7 @@ jobs:
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
 
       - name: Set up Python
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -380,19 +542,27 @@ jobs:
           name: release-notes-plan
           path: /tmp/notes
 
-      - name: Verify RC gate, re-check freeze, and publish Pre-release
+      - name: Revalidate under lock, verify RC gate, and publish Pre-release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
           LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
+          RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
         run: |
           set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::secrets.RELEASE_BOT_TOKEN is required so created RC releases trigger publish.yml"
+            exit 1
+          fi
+
           python3 .github/scripts/release/gates.py verify-pypi-target \
             --mode rc \
             --repository-url https://upload.pypi.org/legacy/
+
+          git fetch origin dev --tags
 
           python3 - <<'PY'
           import json
@@ -402,8 +572,14 @@ jobs:
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
+          from gates import evaluate_rc_gate
           from notes_and_draft import merge_draft_dashboard, parse_release_control
-          from state_and_version import ReleaseState, render_manifest
+          from state_and_version import (
+              ReleaseState,
+              ReleaseTag,
+              detect_unfinished_stable,
+              render_manifest,
+          )
 
           repo = os.environ["GITHUB_REPOSITORY"]
           next_rc = os.environ["NEXT_RC_TAG"]
@@ -411,42 +587,105 @@ jobs:
           target_sha = os.environ["TARGET_SHA"]
           latest_stable = os.environ["LATEST_STABLE"]
 
-          releases = json.loads(
+          raw_tags = subprocess.check_output(
+              [
+                  "git",
+                  "for-each-ref",
+                  "--format=%(refname:short) %(*objectname) %(objectname)",
+                  "refs/tags",
+              ],
+              text=True,
+          )
+          tags = {}
+          for line in raw_tags.splitlines():
+              parts = line.split()
+              if len(parts) < 2:
+                  continue
+              sha = parts[1] if len(parts) == 3 and parts[1] else parts[-1]
+              tags[parts[0]] = sha.strip().lower()
+
+          if next_rc in tags:
+              print(f"Tag {next_rc} already exists; aborting to preserve immutability.", file=sys.stderr)
+              sys.exit(0)
+
+          pages = json.loads(
               subprocess.check_output(
-                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+                  ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+                  text=True,
               )
           )
+          releases = [r for page in pages for r in page]
           draft = next((r for r in releases if r.get("draft")), None)
+          published_stable = next(
+              (
+                  r
+                  for r in releases
+                  if not r.get("draft") and r.get("tag_name") == latest_stable
+              ),
+              None,
+          )
+
+          unfinished = detect_unfinished_stable(
+              draft_release=draft,
+              published_stable=published_stable,
+              tags=tags,
+              latest_stable=latest_stable,
+          )
+          if unfinished.unfinished:
+              print(f"Unfinished stable detected under lock: {unfinished.reason}", file=sys.stderr)
+              sys.exit(1)
+
           ctrl = parse_release_control((draft or {}).get("body"))
           if ctrl.freeze_rc:
               print("Draft became frozen before RC tag creation; aborting.", file=sys.stderr)
               sys.exit(0)
 
+          # Re-verify Minimum RC Gate under lock before creating tag.
+          ci_results: dict[str, dict[str, str]] = {}
+          cr_pages = json.loads(
+              subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      "--slurp",
+                      f"repos/{repo}/commits/{target_sha}/check-runs?per_page=100",
+                  ],
+                  text=True,
+              )
+          )
+          for page in cr_pages:
+              for cr in page.get("check_runs", []):
+                  st = cr.get("conclusion") or cr.get("status") or "pending"
+                  ci_results[cr["name"]] = {
+                      "status": st,
+                      "sha": cr.get("head_sha", target_sha),
+                  }
+          raw_req = os.environ.get("RC_REQUIRED_CHECKS", "").strip()
+          if raw_req.startswith("["):
+              req_checks = [str(x) for x in json.loads(raw_req)]
+          elif raw_req:
+              req_checks = [x.strip() for x in raw_req.split(",") if x.strip()]
+          else:
+              req_checks = [
+                  "Build main / Build artifacts (amd64)",
+                  "Run code quality checks / Check code quality",
+              ]
+          rc_gate = evaluate_rc_gate(
+              ci_results=ci_results,
+              required_checks=req_checks,
+              expected_sha=target_sha,
+          )
+          if not rc_gate.passed:
+              print(f"RC gate no longer PASS ({rc_gate.verdict}): {rc_gate.blockers}", file=sys.stderr)
+              sys.exit(1)
+
           notes_data = json.loads(
               Path("/tmp/notes/release_notes.json").read_text(encoding="utf-8")
           )
-          subprocess.check_call(
-              [
-                  "gh",
-                  "release",
-                  "create",
-                  next_rc,
-                  "--repo",
-                  repo,
-                  "--target",
-                  target_sha,
-                  "--title",
-                  next_rc,
-                  "--prerelease",
-                  "--latest=false",
-                  "--notes",
-                  notes_data["rc_notes"],
-              ]
-          )
-
           manifest = {
               "schema_version": 1,
-              "release_id": str((draft or {}).get("id") or "pending"),
+              "release_id": str((draft or {}).get("id") or ""),
               "state": ReleaseState.RC_ACTIVE.value,
               "version": target_ver,
               "previous_stable": latest_stable.lstrip("v"),
@@ -467,8 +706,11 @@ jobs:
               f"## Release Status\n"
               f"- **Active Candidate:** `{next_rc}` (`{target_sha[:12]}`)\n"
               f"- **Latest Stable:** `{latest_stable}`\n"
+              f"- **Minimum RC Gate:** `{rc_gate.verdict}`\n"
               f"- **State:** `{ReleaseState.RC_ACTIVE.value}`"
           )
+
+          # Pre-validate Draft merge BEFORE publishing any external tag/release.
           merged = merge_draft_dashboard(
               existing_body=(draft or {}).get("body"),
               target_version=target_ver,
@@ -477,17 +719,40 @@ jobs:
               manifest_block=render_manifest(manifest),
               release_control=ctrl,
           )
+
+          subprocess.check_call(
+              [
+                  "gh",
+                  "release",
+                  "create",
+                  next_rc,
+                  "--repo",
+                  repo,
+                  "--target",
+                  target_sha,
+                  "--title",
+                  next_rc,
+                  "--prerelease",
+                  "--latest=false",
+                  "--notes",
+                  notes_data["rc_notes"],
+              ]
+          )
+
           if draft:
-              subprocess.check_call(
+              subprocess.run(
                   [
                       "gh",
                       "api",
                       "-X",
                       "PATCH",
                       f"repos/{repo}/releases/{draft['id']}",
-                      "-f",
-                      f"body={merged}",
-                  ]
+                      "--input",
+                      "-",
+                  ],
+                  input=json.dumps({"body": merged}),
+                  text=True,
+                  check=True,
               )
           else:
               subprocess.check_call(
@@ -510,7 +775,7 @@ jobs:
           PY
 
   stable-approve:
-    name: Verify maintainer role and Environment approval
+    name: Environment approval for Stable promotion
     needs: [plan]
     if: >-
       needs.plan.outputs.is_dry_run != 'true' &&
@@ -528,19 +793,15 @@ jobs:
           disable-sudo-and-containers: true
           egress-policy: audit
 
-      - name: Verify actor repository permission
+      - name: Record Environment approval checkpoint
         env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
         run: |
           set -euo pipefail
-          perm="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission')"
-          echo "Actor ${ACTOR} permission: ${perm}"
-          if [[ "${perm}" != "admin" && "${perm}" != "maintain" ]]; then
-            echo "::error::Actor ${ACTOR} lacks admin/maintain permission"
-            exit 1
-          fi
+          echo "Environment approval granted for actor=${ACTOR} mode=${MODE} candidate=${CANDIDATE_RC_TAG} sha=${APPROVED_SHA}"
 
   stable-promote:
     name: Validate, persist manifest, tag, and promote Stable
@@ -567,6 +828,7 @@ jobs:
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
 
       - name: Set up Python
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -579,42 +841,63 @@ jobs:
           name: release-notes-plan
           path: /tmp/notes
 
-      - name: Validate candidate, persist manifest, tag, and promote Stable
+      - name: Validate actor, candidate, persist manifest, tag, and verify completion
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
           MODE: ${{ needs.plan.outputs.mode }}
           CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
           APPROVED_SHA: ${{ inputs.approved_sha }}
-          LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
         run: |
           set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::secrets.RELEASE_BOT_TOKEN is required for collaborator verification and triggering publish.yml"
+            exit 1
+          fi
+
+          perm="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission')"
+          echo "Actor ${ACTOR} permission: ${perm}"
+          if [[ "${perm}" != "admin" && "${perm}" != "maintain" ]]; then
+            echo "::error::Actor ${ACTOR} lacks admin/maintain permission"
+            exit 1
+          fi
+
           python3 .github/scripts/release/gates.py verify-pypi-target \
             --mode "${MODE}" \
             --repository-url https://upload.pypi.org/legacy/
+
+          git fetch origin dev --tags
 
           python3 - <<'PY'
           import json
           import os
           import subprocess
           import sys
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
-          from gates import inspect_dockerfile_pins, verify_stable_sha_pin
+          from gates import (
+              inspect_dockerfile_pins,
+              verify_docker_manifest,
+              verify_stable_sha_pin,
+          )
           from notes_and_draft import merge_draft_dashboard
           from state_and_version import (
               ReleaseState,
+              ReleaseTag,
               parse_manifest,
               render_manifest,
               validate_promotion_candidate,
+              verify_stable_completion,
           )
 
           repo = os.environ["GITHUB_REPOSITORY"]
           mode = os.environ["MODE"]
           rc_tag = os.environ["CANDIDATE_RC_TAG"].strip()
           approved_sha = os.environ["APPROVED_SHA"].strip().lower()
-          latest_stable = os.environ["LATEST_STABLE"]
 
           def _tag_sha(tag: str) -> str | None:
               proc = subprocess.run(
@@ -625,6 +908,28 @@ jobs:
               )
               return proc.stdout.strip().lower() if proc.returncode == 0 else None
 
+          raw_tags = subprocess.check_output(
+              [
+                  "git",
+                  "for-each-ref",
+                  "--format=%(refname:short) %(*objectname) %(objectname)",
+                  "refs/tags",
+              ],
+              text=True,
+          )
+          stable_tags = []
+          for line in raw_tags.splitlines():
+              parts = line.split()
+              if not parts:
+                  continue
+              try:
+                  parsed = ReleaseTag.parse(parts[0])
+              except ValueError:
+                  continue
+              if parsed.is_stable:
+                  stable_tags.append(parsed)
+          latest_stable = max(stable_tags).tag_name() if stable_tags else "v0.0.0"
+
           rc_sha = _tag_sha(rc_tag)
           on_trusted_branch = (
               subprocess.run(
@@ -634,11 +939,13 @@ jobs:
               == 0
           )
 
-          releases = json.loads(
+          pages = json.loads(
               subprocess.check_output(
-                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+                  ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+                  text=True,
               )
           )
+          releases = [r for page in pages for r in page]
           draft = next((r for r in releases if r.get("draft")), None)
           target_rel = draft
           if target_rel is None and mode == "resume_stable":
@@ -648,11 +955,14 @@ jobs:
                       for r in releases
                       if not r.get("draft")
                       and not r.get("prerelease")
-                      and (parse_manifest(r.get("body")) or {}).get("candidate", {}).get("tag")
+                      and (parse_manifest(r.get("body")) or {})
+                      .get("candidate", {})
+                      .get("tag")
                       == rc_tag
                   ),
                   None,
               )
+
           manifest = parse_manifest((target_rel or {}).get("body"))
           draft_target = (target_rel or {}).get("tag_name") or (
               f"v{manifest['version']}" if manifest else None
@@ -679,7 +989,9 @@ jobs:
               ["git", "show", f"{approved_sha}:docker/Dockerfile"], text=True
           )
           df_gate = inspect_dockerfile_pins(
-              {"docker/Dockerfile": dockerfile_text}, is_stable=True
+              {"docker/Dockerfile": dockerfile_text},
+              is_stable=True,
+              target_stage="image-release",
           )
           if not df_gate.passed:
               print("Stable Dockerfile gate failed:", df_gate.blockers, file=sys.stderr)
@@ -688,6 +1000,13 @@ jobs:
           notes_data = json.loads(
               Path("/tmp/notes/release_notes.json").read_text(encoding="utf-8")
           )
+          if notes_data.get("target_sha", "").lower() != approved_sha:
+              print(
+                  f"Release notes target SHA mismatch: {notes_data.get('target_sha')} != {approved_sha}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
           stable_tag = f"v{val.target_version}"
           rel_id = str((target_rel or {}).get("id") or "")
 
@@ -726,16 +1045,19 @@ jobs:
                   ),
                   manifest_block=render_manifest(pub_manifest),
               )
-              subprocess.check_call(
+              subprocess.run(
                   [
                       "gh",
                       "api",
                       "-X",
                       "PATCH",
                       f"repos/{repo}/releases/{rel_id}",
-                      "-f",
-                      f"body={publishing_body}",
-                  ]
+                      "--input",
+                      "-",
+                  ],
+                  input=json.dumps({"body": publishing_body}),
+                  text=True,
+                  check=True,
               )
 
           if existing_stable_sha is None:
@@ -754,50 +1076,88 @@ jobs:
               print("4-way SHA pin failed:", sha_gate.blockers, file=sys.stderr)
               sys.exit(1)
 
-          # Step A: Publish GitHub Stable Release (idempotent across Draft and Published).
           pub_manifest["publication"]["stable_tag"] = True
           if target_rel and target_rel.get("draft"):
-              subprocess.check_call(
+              subprocess.run(
                   [
                       "gh",
                       "api",
                       "-X",
                       "PATCH",
                       f"repos/{repo}/releases/{rel_id}",
-                      "-f",
-                      f"tag_name={stable_tag}",
-                      "-F",
-                      "draft=false",
-                      "-F",
-                      "prerelease=false",
-                  ]
+                      "--input",
+                      "-",
+                  ],
+                  input=json.dumps(
+                      {
+                          "tag_name": stable_tag,
+                          "draft": False,
+                          "prerelease": False,
+                      }
+                  ),
+                  text=True,
+                  check=True,
               )
           pub_manifest["publication"]["github_release"] = True
 
-          # Step B & C: Record completion by release_id (Docker latest handled by publish.yml).
-          pub_manifest["state"] = ReleaseState.STABLE_RELEASED.value
+          # Check whether live PyPI & Docker Hub :latest already match this release.
+          def _check_docker_latest(ver_tag: str) -> bool:
+              try:
+                  tok_req = urllib.request.Request(
+                      "https://auth.docker.io/token?service=registry.docker.io"
+                      "&scope=repository:lmcache/vllm-openai:pull",
+                      headers={"User-Agent": "lmcache-release-verifier"},
+                  )
+                  with urllib.request.urlopen(tok_req, timeout=15) as r:
+                      token = json.loads(r.read())["token"]
+                  accept = (
+                      "application/vnd.oci.image.index.v1+json, "
+                      "application/vnd.docker.distribution.manifest.list.v2+json"
+                  )
+                  digests = {}
+                  for tag in (ver_tag, "latest"):
+                      req = urllib.request.Request(
+                          f"https://registry-1.docker.io/v2/lmcache/vllm-openai/manifests/{tag}",
+                          headers={"Authorization": f"Bearer {token}", "Accept": accept},
+                      )
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          payload = json.loads(r.read())
+                          if not verify_docker_manifest(payload).passed:
+                              return False
+                          digests[tag] = r.headers.get("Docker-Content-Digest", "")
+                  return bool(digests.get(ver_tag)) and digests[ver_tag] == digests["latest"]
+              except (OSError, urllib.error.URLError, urllib.error.HTTPError, ValueError):
+                  return False
+
+          pub_manifest["publication"]["docker_latest"] = _check_docker_latest(stable_tag)
+          final_state = verify_stable_completion(pub_manifest["publication"])
+          pub_manifest["state"] = final_state
+
           if target_rel:
               final_body = merge_draft_dashboard(
                   existing_body=target_rel.get("body"),
                   target_version=val.target_version,
                   auto_notes=notes_data["stable_notes"],
                   auto_status=(
-                      f"## Release Status\n- **State:** "
-                      f"`{ReleaseState.STABLE_RELEASED.value}`\n"
-                      f"- **Stable Tag:** `{stable_tag}` (`{final_stable_sha[:12]}`)"
+                      f"## Release Status\n- **State:** `{final_state}`\n"
+                      f"- **Stable Tag:** `{stable_tag}` (`{final_stable_sha[:12]}`)\n"
+                      f"- **Docker Latest Verified:** `{pub_manifest['publication']['docker_latest']}`"
                   ),
                   manifest_block=render_manifest(pub_manifest),
               )
-              subprocess.check_call(
+              subprocess.run(
                   [
                       "gh",
                       "api",
                       "-X",
                       "PATCH",
                       f"repos/{repo}/releases/{rel_id}",
-                      "-f",
-                      f"body={final_body}",
-                  ]
+                      "--input",
+                      "-",
+                  ],
+                  input=json.dumps({"body": final_body}),
+                  text=True,
+                  check=True,
               )
-          print(f"Promoted {stable_tag} at {final_stable_sha} (release_id={rel_id})")
+          print(f"Release {stable_tag} at {final_stable_sha} state={final_state}")
           PY

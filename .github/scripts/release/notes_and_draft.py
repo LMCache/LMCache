@@ -5,6 +5,7 @@
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 import argparse
 import json
 import re
@@ -35,6 +36,10 @@ RESERVED_MARKER_RE = re.compile(
 )
 INTERNAL_TICKET_RE = re.compile(
     r"\b(?:LM|LCM|TMOP|JIRA)-\d+\b",
+    re.IGNORECASE,
+)
+WRAPPED_TICKET_RE = re.compile(
+    r"\s*[\(\[]\s*\b(?:LM|LCM|TMOP|JIRA)-\d+\b\s*[\)\]]",
     re.IGNORECASE,
 )
 CONTROL_LINE_RE = re.compile(
@@ -75,7 +80,18 @@ class GeneratedNotesResult:
 
 
 def parse_release_control(draft_body: str | None) -> ReleaseControlState:
-    """Parse checkboxes strictly within RELEASE_CONTROL_START..END markers."""
+    """Parse release checkboxes strictly inside RELEASE_CONTROL_START..END.
+
+    Args:
+        draft_body: Raw Markdown body of the Draft GitHub release.
+
+    Returns:
+        Parsed ``ReleaseControlState`` ignoring any checkboxes outside markers.
+
+    Raises:
+        DraftStructureError: If control markers are duplicated, unmatched, or
+            inverted.
+    """
     if not draft_body:
         return ReleaseControlState()
     start_count = draft_body.count(RELEASE_CONTROL_START)
@@ -118,7 +134,14 @@ def parse_release_control(draft_body: str | None) -> ReleaseControlState:
 
 
 def render_release_control(state: ReleaseControlState) -> str:
-    """Render the RELEASE_CONTROL block inside its reserved markers."""
+    """Render the RELEASE_CONTROL block inside its reserved markers.
+
+    Args:
+        state: Current boolean release control flags.
+
+    Returns:
+        Formatted Markdown block enclosed in ``RELEASE_CONTROL`` markers.
+    """
 
     def box(val: bool) -> str:
         return "x" if val else " "
@@ -137,12 +160,20 @@ def render_release_control(state: ReleaseControlState) -> str:
 
 
 def sanitize_notes(text: str) -> str:
-    """Strip internal tracking IDs, reserved markers, and raw control checkboxes."""
+    """Strip internal tracking IDs, reserved markers, and raw control checkboxes.
+
+    Preserves legitimate code notation such as ``func()`` and ``pkg[extra]``.
+
+    Args:
+        text: Unsanitized AI or fallback release note text.
+
+    Returns:
+        Cleaned Markdown safe for public release publication.
+    """
     cleaned = RESERVED_MARKER_RE.sub("", text)
     cleaned = CONTROL_LINE_RE.sub("", cleaned)
+    cleaned = WRAPPED_TICKET_RE.sub("", cleaned)
     cleaned = INTERNAL_TICKET_RE.sub("", cleaned)
-    cleaned = re.sub(r"\(\s*\)", "", cleaned)
-    cleaned = re.sub(r"\[\s*\]", "", cleaned)
     lines = [re.sub(r"[ \t]{2,}", " ", line).rstrip() for line in cleaned.splitlines()]
     collapsed: list[str] = []
     for line in lines:
@@ -155,7 +186,14 @@ def sanitize_notes(text: str) -> str:
 def detect_unlabeled_breaking_advisories(
     prs: list[dict[str, Any]],
 ) -> list[str]:
-    """Flag PRs whose title or summary suggests breaking changes without labels."""
+    """Flag PRs whose title or summary suggests breaking changes without labels.
+
+    Args:
+        prs: List of PR dicts with ``number``, ``title``, ``labels``, ``body``.
+
+    Returns:
+        Human-readable advisory bullet strings for unlabeled breaking candidates.
+    """
     advisories: list[str] = []
     for pr in prs:
         labels = {str(lbl).strip().lower() for lbl in pr.get("labels", [])}
@@ -222,9 +260,9 @@ def _deterministic_notes(
 
 def _ai_cites_unknown_prs(text: str, valid_pr_numbers: set[str]) -> bool:
     """Return True if AI output cites a PR number absent from the input set."""
-    if not valid_pr_numbers:
-        return False
     cited = set(PR_REF_RE.findall(text))
+    if not cited:
+        return False
     return bool(cited - valid_pr_numbers)
 
 
@@ -236,7 +274,10 @@ def _call_ai_summarizer(
     prompt: str,
     timeout_sec: int,
 ) -> str:
-    """Call an OpenAI-compatible chat endpoint using stdlib urllib only."""
+    """Call an HTTPS OpenAI-compatible chat endpoint using stdlib urllib only."""
+    parsed = urlparse(endpoint.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"AI endpoint must use https with a valid host: {endpoint!r}")
     payload = json.dumps(
         {
             "model": model,
@@ -288,7 +329,22 @@ def generate_release_notes(
     ai_model: str = "gpt-4o-mini",
     timeout_sec: int = 30,
 ) -> GeneratedNotesResult:
-    """Generate sanitized release notes with optional AI summary and fallback."""
+    """Generate sanitized release notes with optional AI summary and fallback.
+
+    Args:
+        incremental_prs: Merged PRs since ``prev_rc`` (or ``latest_stable``).
+        cumulative_prs: Merged PRs since ``latest_stable``.
+        prev_rc: Previous RC tag name, if any.
+        latest_stable: Latest published stable tag name.
+        target_version: Target stable version string without leading ``v``.
+        ai_endpoint: Optional HTTPS chat-completions endpoint URL.
+        ai_api_key: Optional API bearer token for ``ai_endpoint``.
+        ai_model: Model name passed to ``ai_endpoint``.
+        timeout_sec: Request timeout in seconds before falling back.
+
+    Returns:
+        ``GeneratedNotesResult`` with sanitized RC/stable Markdown notes.
+    """
     advisories = detect_unlabeled_breaking_advisories(cumulative_prs)
     fallback_rc, fallback_stable = _deterministic_notes(
         incremental_prs=incremental_prs,
@@ -414,7 +470,23 @@ def merge_draft_dashboard(
     manifest_block: str,
     release_control: ReleaseControlState | None = None,
 ) -> str:
-    """Create or safely merge automation sections into the Draft Dashboard."""
+    """Create or safely merge automation sections into the Draft Dashboard.
+
+    Args:
+        existing_body: Existing Draft or Published release body, or None.
+        target_version: Target version string without leading ``v``.
+        auto_notes: Sanitized release notes for ``AUTO_NOTES`` block.
+        auto_status: Sanitized status dashboard for ``AUTO_STATUS`` block.
+        manifest_block: Rendered manifest block enclosed in ``RELEASE_MANIFEST``.
+        release_control: Control checkbox state used only when initializing a
+            new Draft body.
+
+    Returns:
+        Updated release body preserving ``RELEASE_CONTROL`` and manual notes.
+
+    Raises:
+        DraftStructureError: If an existing body is missing or duplicates markers.
+    """
     clean_notes = sanitize_notes(auto_notes)
     clean_status = sanitize_notes(auto_status)
 
@@ -446,7 +518,14 @@ def merge_draft_dashboard(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for rendering notes and merging Draft Dashboard."""
+    """CLI entry point for rendering notes and merging Draft Dashboard.
+
+    Args:
+        argv: Optional argument list overriding ``sys.argv[1:]``.
+
+    Returns:
+        Zero on success.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 

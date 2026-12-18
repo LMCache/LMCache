@@ -29,9 +29,11 @@ Roles and Responsibilities
    * - Role
      - Responsibilities
    * - **GH Admin**
-     - Configures GitHub Environments (``rc-release``, ``stable-release``),
-       PyPI OIDC Trusted Publishers, Docker credentials, tag protection rules,
-       and repository permissions (``admin`` / ``maintain``).
+     - Configures GitHub Environments (``rc-release``, ``stable-release`` with
+       required reviewers), ``RELEASE_BOT_TOKEN`` (GitHub App / bot token so
+       created tags and releases trigger ``publish.yml``), PyPI OIDC Trusted
+       Publishers, Docker credentials, tag protection rules, and repository
+       permissions (``admin`` / ``maintain``).
    * - **Maintainer (Release Management)**
      - Reviews the Draft Release Dashboard, edits manual release notes outside
        auto markers, freezes RC generation (``[x] Freeze automatic RC generation``)
@@ -113,13 +115,20 @@ RC vs. Stable Quality Gates
   (``promote_stable`` / ``resume_stable``) **before** making any GitHub Stable
   Release public:
 
-  1. Role check (``admin`` or ``maintain``) and ``stable-release`` Environment
-     approval execute **before** acquiring the shared release concurrency lock.
-  2. Revalidate candidate RC tag, Draft target match, branch ancestry, and
-     monotonic version rules after acquiring the lock.
+  1. ``stable-approve`` waits for ``stable-release`` Environment approval
+     **before** acquiring the shared release concurrency lock.
+  2. ``stable-promote`` acquires the shared release lock, verifies the caller's
+     ``admin`` or ``maintain`` role with ``RELEASE_BOT_TOKEN``, and revalidates
+     the candidate RC tag, Draft target match, branch ancestry, and monotonic
+     version rules.
   3. Enforce 4-way SHA parity:
      ``approved_sha == rc_tag_sha == build_source_sha == stable_tag_sha``.
-  4. Reject ``nightly``, ``latest``, or unset build pins in ``docker/Dockerfile``.
+  4. Reject ``nightly``, ``latest``, or unset build pins in ``docker/Dockerfile``
+     along the ``image-release`` stage chain.
+  5. Persist ``STABLE_PUBLISHING`` before creating the immutable stable tag,
+     publish via ``RELEASE_BOT_TOKEN`` so ``publish.yml`` runs, and mark
+     ``STABLE_RELEASED`` only once Docker ``latest`` parity is verified
+     (otherwise ``STABLE_PARTIAL`` for ``resume_stable`` recovery).
 
 Artifact Integrity and Registry Isolation
 -----------------------------------------

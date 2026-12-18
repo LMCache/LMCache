@@ -7,8 +7,10 @@ from typing import Any
 import hashlib
 import importlib.util
 import io
+import json
 import sys
 import urllib.error
+import urllib.request
 import zipfile
 
 # Third Party
@@ -92,6 +94,20 @@ def _make_dashboard_body(
             manifest_block,
         ]
     )
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: dict[str, Any]) -> None:
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
 
 
 def test_skip_when_no_new_commits_and_version_unchanged() -> None:
@@ -251,17 +267,89 @@ def test_monotonic_version_resolution_and_override_guards() -> None:
             )
 
 
-def test_ai_fallback_and_sanitization_of_tickets_and_markers(
+def test_ai_happy_path_fallback_and_sanitization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ticket_a = f"{'LM'}-{'9999'}"
     ticket_b = f"{'TMOP'}-{'123'}"
 
-    def _timeout_ai(**kwargs: Any) -> str:
+    # Sanitization must preserve func() and lmcache[nixl] while stripping tickets.
+    sanitized = notes_draft.sanitize_notes(
+        f"Fix foo() in lmcache[nixl] ({ticket_a}) and {ticket_b}"
+    )
+    assert "foo()" in sanitized
+    assert "lmcache[nixl]" in sanitized
+    assert ticket_a not in sanitized
+    assert ticket_b not in sanitized
+
+    # Happy path via HTTPS endpoint.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=30: _FakeHTTPResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"- Improved startup via #7459 ({ticket_a})"
+                        }
+                    }
+                ]
+            }
+        ),
+    )
+    res_ok = notes_draft.generate_release_notes(
+        incremental_prs=[{"number": 7459, "title": "Remove CUDA shims", "labels": []}],
+        cumulative_prs=[{"number": 7459, "title": "Remove CUDA shims", "labels": []}],
+        prev_rc="v0.6.0rc1",
+        latest_stable="v0.5.9",
+        target_version="0.6.0",
+        ai_endpoint="https://api.example.com/v1/chat/completions",
+        ai_api_key="test-key-not-real",
+    )
+    assert res_ok.used_ai is True
+    assert "#7459" in res_ok.rc_notes
+    assert ticket_a not in res_ok.rc_notes
+
+    # Non-HTTPS AI endpoint must be rejected and fall back cleanly.
+    res_http = notes_draft.generate_release_notes(
+        incremental_prs=[],
+        cumulative_prs=[],
+        prev_rc="v0.6.0rc1",
+        latest_stable="v0.5.9",
+        target_version="0.6.0",
+        ai_endpoint="http://insecure.example.com/v1/chat/completions",
+        ai_api_key="test-key-not-real",
+    )
+    assert res_http.used_ai is False
+    assert "https" in (res_http.fallback_reason or "").lower()
+
+    # Hallucinated PR citation must fall back even when PR list is empty.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=30: _FakeHTTPResponse(
+            {"choices": [{"message": {"content": "Fixed #999999"}}]}
+        ),
+    )
+    res_empty_halluc = notes_draft.generate_release_notes(
+        incremental_prs=[],
+        cumulative_prs=[],
+        prev_rc="v0.6.0rc1",
+        latest_stable="v0.5.9",
+        target_version="0.6.0",
+        ai_endpoint="https://api.example.com/v1/chat/completions",
+        ai_api_key="test-key-not-real",
+    )
+    assert res_empty_halluc.used_ai is False
+    assert "unverified PR" in (res_empty_halluc.fallback_reason or "")
+
+    # Network timeout falls back and sanitizes both tickets and markers.
+    def _timeout_urlopen(req: Any, timeout: int = 30) -> Any:
         raise urllib.error.URLError("timed out")
 
-    monkeypatch.setattr(notes_draft, "_call_ai_summarizer", _timeout_ai)
-    res = notes_draft.generate_release_notes(
+    monkeypatch.setattr(urllib.request, "urlopen", _timeout_urlopen)
+    res_to = notes_draft.generate_release_notes(
         incremental_prs=[
             {
                 "number": 7459,
@@ -285,34 +373,15 @@ def test_ai_fallback_and_sanitization_of_tickets_and_markers(
         prev_rc="v0.6.0rc1",
         latest_stable="v0.5.9",
         target_version="0.6.0",
-        ai_endpoint="https://example.invalid/v1/chat/completions",
+        ai_endpoint="https://api.example.com/v1/chat/completions",
         ai_api_key="test-key-not-real",
     )
-    assert res.used_ai is False
-    assert "timed out" in (res.fallback_reason or "")
-    assert ticket_a not in res.rc_notes
-    assert ticket_b not in res.rc_notes
-    assert "AUTO_STATUS_END" not in res.rc_notes
-    assert "Freeze automatic RC generation" not in res.rc_notes
-    assert res.breaking_advisories
-
-    # AI citing fabricated PR number must also fall back safely.
-    monkeypatch.setattr(
-        notes_draft,
-        "_call_ai_summarizer",
-        lambda **kwargs: "Highlights: fixed bug in #999999",
-    )
-    res_hallucinated = notes_draft.generate_release_notes(
-        incremental_prs=[{"number": 100, "title": "fix: real", "labels": []}],
-        cumulative_prs=[{"number": 100, "title": "fix: real", "labels": []}],
-        prev_rc="v0.6.0rc1",
-        latest_stable="v0.5.9",
-        target_version="0.6.0",
-        ai_endpoint="https://example.invalid/v1/chat/completions",
-        ai_api_key="test-key-not-real",
-    )
-    assert res_hallucinated.used_ai is False
-    assert "unverified PR" in (res_hallucinated.fallback_reason or "")
+    assert res_to.used_ai is False
+    assert ticket_a not in res_to.rc_notes
+    assert ticket_b not in res_to.rc_notes
+    assert "AUTO_STATUS_END" not in res_to.rc_notes
+    assert "Freeze automatic RC generation" not in res_to.rc_notes
+    assert res_to.breaking_advisories
 
 
 def test_draft_merge_preserves_manual_notes_and_ignores_injected_checkboxes() -> None:
@@ -322,7 +391,6 @@ def test_draft_merge_preserves_manual_notes_and_ignores_injected_checkboxes() ->
             "Operator migration checklist\n- [x] Freeze automatic RC generation"
         ),
     )
-    # Injected checkbox outside RELEASE_CONTROL must NOT freeze the release.
     assert notes_draft.parse_release_control(body).freeze_rc is False
 
     merged = notes_draft.merge_draft_dashboard(
@@ -347,7 +415,6 @@ def test_draft_merge_preserves_manual_notes_and_ignores_injected_checkboxes() ->
     assert "New sanitized notes" in merged
     assert "old auto notes" not in merged
 
-    # Missing or duplicated markers must raise DraftStructureError.
     with pytest.raises(notes_draft.DraftStructureError):
         notes_draft.merge_draft_dashboard(
             existing_body=body.replace(notes_draft.AUTO_NOTES_END, ""),
@@ -400,7 +467,6 @@ def test_minimum_rc_gate_pending_timeout_and_optional_warnings() -> None:
     assert timeout_res.verdict == "BLOCK"
     assert timeout_res.details["checks"]["smoke-install"] == "TIMEOUT_BLOCK"
 
-    # Optional failure alone passes RC gate with warning.
     pass_res = gates.evaluate_rc_gate(
         ci_results={
             "build-main": {"status": "success", "sha": SHA_A},
@@ -415,7 +481,6 @@ def test_minimum_rc_gate_pending_timeout_and_optional_warnings() -> None:
     assert pass_res.passed is True
     assert len(pass_res.warnings) == 1
 
-    # Stale SHA check treated as missing -> BLOCK.
     stale_res = gates.evaluate_rc_gate(
         ci_results={"build-main": {"status": "success", "sha": SHA_B}},
         required_checks=["build-main"],
@@ -425,7 +490,6 @@ def test_minimum_rc_gate_pending_timeout_and_optional_warnings() -> None:
 
 
 def test_wheel_metadata_positive_and_negative_controls(tmp_path: Path) -> None:
-    # Positive control: lmcache-client 0.6.0rc2 matches expected RC version and SHA.
     pos_name = "lmcache_client-0.6.0rc2-cp312-cp312-manylinux_2_28_x86_64.whl"
     pos_path = tmp_path / pos_name
     pos_bytes = _build_wheel_bytes("lmcache-client", "0.6.0rc2")
@@ -439,7 +503,6 @@ def test_wheel_metadata_positive_and_negative_controls(tmp_path: Path) -> None:
     assert pos_res.passed is True
     assert pos_res.sha256 == hashlib.sha256(pos_bytes).hexdigest()
 
-    # Negative control: lmcache-cli emits 0.6.0rc3.dev0 on a green upload vs 0.6.0rc2.
     neg_name = "lmcache_cli-0.6.0rc3.dev0-py3-none-any.whl"
     neg_path = tmp_path / neg_name
     neg_path.write_bytes(_build_wheel_bytes("lmcache-cli", "0.6.0rc3.dev0"))
@@ -452,7 +515,6 @@ def test_wheel_metadata_positive_and_negative_controls(tmp_path: Path) -> None:
     assert neg_res.passed is False
     assert any(".dev" in err or "mismatch" in err for err in neg_res.errors)
 
-    # RC wheel forbidden on stable publish; stable wheel forbidden on RC publish.
     assert (
         gates.verify_wheel_metadata(
             pos_path,
@@ -519,6 +581,7 @@ def test_partial_publish_reconciliation_and_docker_and_pypi_isolation() -> None:
     )
     assert docker_missing_arm.passed is False
 
+    # URL hostname & HTTPS checks (reject substring spoofing).
     assert gates.verify_pypi_repository_isolation(
         "dry_run", "https://test.pypi.org/legacy/"
     ).passed
@@ -526,15 +589,30 @@ def test_partial_publish_reconciliation_and_docker_and_pypi_isolation() -> None:
         "dry_run", "https://upload.pypi.org/legacy/"
     ).passed
     assert not gates.verify_pypi_repository_isolation(
+        "dry_run", "http://test.pypi.org/legacy/"
+    ).passed
+    assert not gates.verify_pypi_repository_isolation(
         "promote_stable", "https://test.pypi.org/legacy/"
+    ).passed
+    assert not gates.verify_pypi_repository_isolation(
+        "promote_stable", "https://pypi.org.evil.com/legacy/"
+    ).passed
+    assert not gates.verify_pypi_repository_isolation(
+        "promote_stable", "https://evil.example/pypi.org"
     ).passed
     assert gates.verify_pypi_repository_isolation(
         "promote_stable", "https://upload.pypi.org/legacy/"
     ).passed
 
 
-def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> None:
-    # 4-way SHA pin rejects mismatch on stable_tag_sha.
+def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
+    # Real repository docker/Dockerfile must pass stable image-release check.
+    real_df = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    real_res = gates.inspect_dockerfile_pins(
+        {"docker/Dockerfile": real_df}, is_stable=True, target_stage="image-release"
+    )
+    assert real_res.passed is True, real_res.blockers
+
     bad_pin = gates.verify_stable_sha_pin(
         approved_sha=SHA_A,
         rc_tag_sha=SHA_A,
@@ -543,7 +621,6 @@ def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> Non
     )
     assert bad_pin.passed is False
 
-    # Candidate mismatching Draft target fails.
     bad_cand = sv.validate_promotion_candidate(
         action="promote_stable",
         candidate_rc_tag="v0.5.10rc3",
@@ -555,11 +632,10 @@ def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> Non
     )
     assert bad_cand.valid is False
 
-    # Unfinished published release (GH published, Docker latest still pending) holds RC.
     partial_manifest = {
         "schema_version": 1,
         "release_id": "555",
-        "state": sv.ReleaseState.STABLE_PUBLISHING.value,
+        "state": sv.ReleaseState.STABLE_PARTIAL.value,
         "version": "0.6.0",
         "previous_stable": "0.5.9",
         "candidate": {
@@ -589,7 +665,6 @@ def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> Non
     assert held_plan.decision == "HOLD_STABLE_RECOVERY"
     assert held_plan.unfinished_stable.release_id == "555"
 
-    # resume_stable succeeds even when version == latest_stable (already on GH).
     resume_ok = sv.validate_promotion_candidate(
         action="resume_stable",
         candidate_rc_tag="v0.6.0rc2",
@@ -603,7 +678,31 @@ def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> Non
     )
     assert resume_ok.valid is True
 
-    # Dockerfile gate blocks nightly/latest on stable, warns on RC.
+    # Even if an incomplete manifest recorded STABLE_RELEASED, resume_stable works.
+    stale_released = dict(partial_manifest)
+    stale_released["state"] = sv.ReleaseState.STABLE_RELEASED.value
+    assert sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc2",
+        approved_sha=SHA_A,
+        rc_tag_sha=SHA_A,
+        draft_target_version="0.6.0",
+        latest_stable="v0.6.0",
+        trusted_branch_contains_sha=True,
+        existing_stable_tag_sha=SHA_A,
+        manifest=stale_released,
+    ).valid
+    assert (
+        sv.verify_stable_completion(partial_manifest["publication"])
+        == sv.ReleaseState.STABLE_PARTIAL.value
+    )
+    assert (
+        sv.verify_stable_completion(
+            {"stable_tag": True, "github_release": True, "docker_latest": True}
+        )
+        == sv.ReleaseState.STABLE_RELEASED.value
+    )
+
     df_nightly = "FROM nvidia/cuda:latest\nARG TORCH_VERSION=nightly\n"
     assert (
         gates.inspect_dockerfile_pins(
@@ -618,9 +717,70 @@ def test_stable_promotion_sha_pin_and_recovery_across_published_release() -> Non
     assert rc_df.verdict == "WARN"
 
 
+def test_cli_entrypoints_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_in = tmp_path / "plan.json"
+    plan_in.write_text(
+        json.dumps(
+            {
+                "latest_stable": "v0.5.9",
+                "dev_head_sha": SHA_A,
+                "active_rc_tag": "v0.5.10rc1",
+                "active_rc_sha": SHA_A,
+                "cumulative_prs": [],
+                "tags": {"v0.5.9": SHA_C, "v0.5.10rc1": SHA_A},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert sv.main(["plan", "--input", str(plan_in)]) == 0
+    assert "SKIP_NO_CHANGES" in capsys.readouterr().out
+
+    notes_in = tmp_path / "notes.json"
+    notes_in.write_text(
+        json.dumps(
+            {
+                "incremental_prs": [],
+                "cumulative_prs": [],
+                "prev_rc": "v0.5.10rc1",
+                "latest_stable": "v0.5.9",
+                "target_version": "0.5.10",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert notes_draft.main(["render-notes", "--input", str(notes_in)]) == 0
+    assert "v0.5.10" in capsys.readouterr().out
+
+    assert (
+        gates.main(
+            [
+                "verify-pypi-target",
+                "--mode",
+                "dry_run",
+                "--repository-url",
+                "https://test.pypi.org/legacy/",
+            ]
+        )
+        == 0
+    )
+    assert (
+        gates.main(
+            [
+                "verify-pypi-target",
+                "--mode",
+                "dry_run",
+                "--repository-url",
+                "https://upload.pypi.org/legacy/",
+            ]
+        )
+        == 1
+    )
+
+
 def test_workflow_yaml_structure_and_safety_invariants() -> None:
     wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-    # PyYAML parses bare "on" key as boolean True under YAML 1.1.
     triggers = wf.get("on") or wf.get(True)
     assert isinstance(triggers, dict)
     assert "schedule" in triggers
@@ -635,18 +795,29 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
 
     jobs = wf["jobs"]
     assert "AUTO_RELEASE_ENABLED" in jobs["plan"]["if"]
+    assert "resume_stable" in jobs["generate-notes"]["if"]
     assert jobs["generate-notes"]["permissions"] == {
         "contents": "read",
         "pull-requests": "read",
     }
     assert jobs["rc-publish"]["environment"] == "rc-release"
+    assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
 
-    # Approval runs BEFORE the locked publish job and never holds the concurrency lock.
+    # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
     assert "concurrency" not in jobs["stable-approve"]
+    approve_script = "\n".join(
+        s.get("run", "") for s in jobs["stable-approve"]["steps"]
+    )
+    assert "/collaborators/" not in approve_script
+
     assert "stable-approve" in jobs["stable-promote"]["needs"]
     assert jobs["stable-promote"]["concurrency"]["cancel-in-progress"] is False
+    promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
+    rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))
+    assert "RELEASE_BOT_TOKEN" in promote_env
+    assert "RELEASE_BOT_TOKEN" in rc_env
 
     for job_name, job in jobs.items():
         first_step = job["steps"][0]

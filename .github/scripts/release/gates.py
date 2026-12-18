@@ -5,6 +5,7 @@
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 import argparse
 import hashlib
 import io
@@ -17,13 +18,15 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 RC_VER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)rc([1-9]\d*)$")
 STABLE_VER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 PIN_ARG_RE = re.compile(
-    r"^\s*ARG\s+(VLLM_VERSION|TORCH_VERSION|CUDA_VERSION)(?:\s*=\s*([^\s\n]+))?",
-    re.MULTILINE | re.IGNORECASE,
+    r"^\s*ARG\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(?P<val>[^\s#]+))?",
+    re.IGNORECASE,
 )
 FROM_RE = re.compile(
-    r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s@]+)",
-    re.MULTILINE | re.IGNORECASE,
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<image>[^\s@]+)"
+    r"(?:@\S+)?(?:\s+AS\s+(?P<alias>\S+))?",
+    re.IGNORECASE,
 )
+TRACKED_PIN_ARGS = frozenset({"VLLM_VERSION", "TORCH_VERSION", "CUDA_VERSION"})
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,14 @@ class WheelVerificationResult:
 
 
 def normalize_package_name(name: str) -> str:
-    """Normalize a Python distribution name according to PEP 503."""
+    """Normalize a Python distribution name according to PEP 503.
+
+    Args:
+        name: Raw package distribution name.
+
+    Returns:
+        Canonicalized lowercase hyphen-separated distribution name.
+    """
     return re.sub(r"[-_.]+", "-", name).strip().lower()
 
 
@@ -66,7 +76,19 @@ def evaluate_rc_gate(
     wait_elapsed_sec: int = 0,
     wait_timeout_sec: int = 900,
 ) -> GateResult:
-    """Evaluate Minimum RC Gate with explicit PENDING timeout and SHA matching."""
+    """Evaluate Minimum RC Gate with bounded PENDING wait and SHA matching.
+
+    Args:
+        ci_results: Mapping of check name to status string or ``{"status", "sha"}``.
+        required_checks: Checks that must reach ``success`` before RC cut.
+        optional_checks: Checks that emit warnings rather than blocking RC cuts.
+        expected_sha: Commit SHA required on check entries when provided.
+        wait_elapsed_sec: Seconds elapsed while waiting for pending checks.
+        wait_timeout_sec: Maximum seconds to wait before blocking on timeout.
+
+    Returns:
+        A ``GateResult`` with verdict ``PASS``, ``WAIT``, or ``BLOCK``.
+    """
     blockers: list[str] = []
     warnings: list[str] = []
     pending_required: list[str] = []
@@ -136,7 +158,17 @@ def verify_stable_sha_pin(
     build_source_sha: str,
     stable_tag_sha: str,
 ) -> GateResult:
-    """Enforce exact 4-way SHA parity before publishing stable artifacts."""
+    """Enforce exact 4-way SHA parity before publishing stable artifacts.
+
+    Args:
+        approved_sha: SHA explicitly approved by the release maintainer.
+        rc_tag_sha: Commit SHA resolved from the candidate RC tag.
+        build_source_sha: Commit SHA used to build stable artifacts.
+        stable_tag_sha: Commit SHA resolved from the immutable stable tag.
+
+    Returns:
+        ``GateResult`` passing only when all four are valid identical 40-char SHAs.
+    """
     shas = {
         "approved_sha": approved_sha.strip().lower(),
         "rc_tag_sha": rc_tag_sha.strip().lower(),
@@ -158,12 +190,47 @@ def verify_stable_sha_pin(
     )
 
 
+def _select_target_stages(
+    stages: list[dict[str, Any]],
+    stage_by_alias: dict[str, dict[str, Any]],
+    target_stage: str | None,
+) -> list[dict[str, Any]]:
+    """Return the ancestor stage chain for target_stage, or all stages."""
+    if not target_stage or target_stage.lower() not in stage_by_alias:
+        return stages
+    selected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    cur: dict[str, Any] | None = stage_by_alias[target_stage.lower()]
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        selected.append(cur)
+        base_alias = str(cur["base"]).lower()
+        cur = stage_by_alias.get(base_alias)
+    selected.reverse()
+    return selected
+
+
 def inspect_dockerfile_pins(
     dockerfiles_map: dict[str, str],
     *,
     is_stable: bool,
+    target_stage: str | None = "image-release",
 ) -> GateResult:
-    """Check Dockerfiles for unpinned nightly/latest base images or build ARGs."""
+    """Check Dockerfile stages for unpinned nightly/latest base images or ARGs.
+
+    Resolves global ``ARG`` defaults inherited by stage re-declarations and
+    follows ``FROM <stage> AS <alias>`` chains so dev-only stages (such as
+    ``image-build``) do not trigger false positives when ``target_stage`` is
+    present.
+
+    Args:
+        dockerfiles_map: Mapping of relative Dockerfile path to file contents.
+        is_stable: Whether strict stable fail-closed enforcement applies.
+        target_stage: Release stage name to trace when present in a Dockerfile.
+
+    Returns:
+        ``GateResult`` reporting ``PASS``, ``WARN`` (RC), or ``BLOCK`` (stable).
+    """
     if not dockerfiles_map:
         return GateResult(
             verdict="BLOCK",
@@ -175,22 +242,67 @@ def inspect_dockerfile_pins(
     checked_args = 0
     for rel_path, raw in sorted(dockerfiles_map.items()):
         content = re.sub(r"\\\r?\n", " ", raw)
-        for match in PIN_ARG_RE.finditer(content):
-            checked_args += 1
-            arg_name = match.group(1).upper()
-            raw_val = match.group(2)
-            if not raw_val:
-                culprits.append(f"{rel_path} (ARG {arg_name}=<unset>)")
+        global_args: dict[str, str | None] = {}
+        stages: list[dict[str, Any]] = []
+        stage_by_alias: dict[str, dict[str, Any]] = {}
+        current_stage: dict[str, Any] | None = None
+
+        for line in content.splitlines():
+            from_match = FROM_RE.match(line)
+            if from_match:
+                base_img = from_match.group("image").strip()
+                alias = from_match.group("alias")
+                current_stage = {
+                    "base": base_img,
+                    "alias": alias,
+                    "args": {},
+                }
+                stages.append(current_stage)
+                if alias:
+                    stage_by_alias[alias.lower()] = current_stage
                 continue
-            val = raw_val.strip("\"'").lower()
-            if "nightly" in val or "latest" in val:
-                culprits.append(f"{rel_path} (ARG {arg_name}={val})")
-        for match in FROM_RE.finditer(content):
-            base_img = match.group(1).lower()
-            if base_img == "scratch" or base_img.startswith("$"):
+
+            arg_match = PIN_ARG_RE.match(line)
+            if arg_match:
+                arg_name = arg_match.group("name").upper()
+                raw_val = arg_match.group("val")
+                clean_val = raw_val.strip("\"'") if raw_val else None
+                if current_stage is None:
+                    global_args[arg_name] = clean_val
+                else:
+                    resolved = (
+                        clean_val
+                        if clean_val is not None
+                        else global_args.get(arg_name)
+                    )
+                    current_stage["args"][arg_name] = resolved
+
+        inspected = _select_target_stages(stages, stage_by_alias, target_stage)
+        for stage in inspected:
+            for arg_name, arg_val in stage["args"].items():
+                if arg_name not in TRACKED_PIN_ARGS:
+                    continue
+                checked_args += 1
+                if arg_val is None:
+                    culprits.append(f"{rel_path} (ARG {arg_name}=<unset>)")
+                elif "nightly" in arg_val.lower() or "latest" in arg_val.lower():
+                    culprits.append(f"{rel_path} (ARG {arg_name}={arg_val})")
+
+            base_img = str(stage["base"])
+            base_lower = base_img.lower()
+            if base_lower == "scratch" or base_lower in stage_by_alias:
                 continue
-            if base_img.endswith((":nightly", ":latest")) or ":" not in base_img:
-                culprits.append(f"{rel_path} (FROM {base_img})")
+            if base_img.startswith("$"):
+                var_name = base_img.lstrip("$").strip("{}").upper()
+                resolved_base = (global_args.get(var_name) or "").lower()
+                if resolved_base and (
+                    resolved_base.endswith((":nightly", ":latest"))
+                    or ":" not in resolved_base
+                ):
+                    culprits.append(f"{rel_path} (FROM {resolved_base})")
+                continue
+            if base_lower.endswith((":nightly", ":latest")) or ":" not in base_lower:
+                culprits.append(f"{rel_path} (FROM {base_lower})")
 
     if checked_args == 0:
         msg = "Checked 0 pinned ARG version declarations across Dockerfiles"
@@ -219,7 +331,18 @@ def verify_wheel_bytes(
     expected_version: str,
     is_stable: bool,
 ) -> WheelVerificationResult:
-    """Verify wheel byte digest and *.dist-info/METADATA Name/Version policy."""
+    """Verify wheel byte digest and ``*.dist-info/METADATA`` Name/Version policy.
+
+    Args:
+        filename: Wheel archive filename.
+        wheel_bytes: Raw bytes of the wheel archive.
+        expected_name: Expected PEP 503 distribution name.
+        expected_version: Expected PEP 440 version string.
+        is_stable: True for stable releases (forbids ``rc``), False for RC jobs.
+
+    Returns:
+        ``WheelVerificationResult`` containing computed SHA-256 and errors.
+    """
     sha256 = hashlib.sha256(wheel_bytes).hexdigest()
     meta_name: str | None = None
     meta_ver: str | None = None
@@ -285,7 +408,17 @@ def verify_wheel_metadata(
     expected_version: str,
     is_stable: bool,
 ) -> WheelVerificationResult:
-    """Read wheel bytes from disk and validate hash + METADATA equality."""
+    """Read wheel bytes from disk and validate hash and METADATA equality.
+
+    Args:
+        wheel_path: Path to the ``.whl`` file on disk.
+        expected_name: Expected PEP 503 distribution name.
+        expected_version: Expected PEP 440 version string.
+        is_stable: True for stable releases, False for RC jobs.
+
+    Returns:
+        ``WheelVerificationResult`` for the inspected wheel archive.
+    """
     data = wheel_path.read_bytes()
     return verify_wheel_bytes(
         filename=wheel_path.name,
@@ -300,7 +433,15 @@ def reconcile_partial_publish(
     expected_artifacts: list[dict[str, str]],
     registry_artifacts: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
-    """Classify each artifact as SKIP, RETRY, or HARD_FAIL using SHA256."""
+    """Classify each artifact as SKIP, RETRY, or HARD_FAIL using SHA-256.
+
+    Args:
+        expected_artifacts: List of dicts with ``filename``, ``sha256``, ``version``.
+        registry_artifacts: Live registry mapping ``filename -> {sha256, version}``.
+
+    Returns:
+        Dict with ``hard_fail`` boolean and per-file ``actions`` entries.
+    """
     actions: list[dict[str, str]] = []
     has_hard_fail = False
     for art in expected_artifacts:
@@ -348,7 +489,15 @@ def verify_docker_manifest(
     *,
     required_platforms: tuple[str, ...] = ("linux/amd64", "linux/arm64"),
 ) -> GateResult:
-    """Validate that a Docker manifest list / OCI index contains all platforms."""
+    """Validate that a Docker manifest list or OCI index covers all platforms.
+
+    Args:
+        manifest_payload: Parsed OCI index / Docker manifest list JSON object.
+        required_platforms: Required ``os/architecture`` strings.
+
+    Returns:
+        ``GateResult`` passing when all required platforms have sha256 digests.
+    """
     manifests = manifest_payload.get("manifests", [])
     found: dict[str, str] = {}
     for item in manifests:
@@ -374,39 +523,59 @@ def verify_docker_manifest(
 
 
 def verify_pypi_repository_isolation(mode: str, repository_url: str) -> GateResult:
-    """Prevent dry_run/dev traffic from hitting production PyPI and vice versa."""
+    """Prevent dry_run/dev traffic from hitting production PyPI and vice versa.
+
+    Validates HTTPS scheme and exact hostname via ``urllib.parse.urlparse`` so
+    substring spoofing (e.g. ``pypi.org.evil.com``) is rejected.
+
+    Args:
+        mode: Publish mode (``dry_run``, ``dev``, ``rc``, ``promote_stable``,
+            or ``resume_stable``).
+        repository_url: Target PyPI upload endpoint URL.
+
+    Returns:
+        ``GateResult`` indicating whether the endpoint is allowed for ``mode``.
+    """
     norm_mode = mode.strip().lower()
-    url = repository_url.strip().lower()
-    is_test_pypi = "test.pypi.org" in url
-    is_prod_pypi = ("pypi.org" in url) and not is_test_pypi
+    raw_url = repository_url.strip()
+    parsed = urlparse(raw_url)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+
+    if scheme != "https" or not hostname:
+        return GateResult(
+            verdict="BLOCK",
+            passed=False,
+            blockers=[
+                f"PyPI repository URL must use https with a valid host: {raw_url!r}"
+            ],
+        )
+
+    is_test_pypi = hostname == "test.pypi.org"
+    is_prod_pypi = hostname in {"upload.pypi.org", "pypi.org"}
 
     if norm_mode in {"dry_run", "dev"}:
-        if is_prod_pypi:
+        if not is_test_pypi:
             return GateResult(
                 verdict="BLOCK",
                 passed=False,
                 blockers=[
-                    f"Mode {mode!r} is forbidden from targeting production PyPI ({url})"
+                    f"Mode {mode!r} is restricted to test.pypi.org, got {raw_url!r}"
                 ],
             )
-        return GateResult(verdict="PASS", passed=True, details={"target": url})
+        return GateResult(verdict="PASS", passed=True, details={"target": raw_url})
 
     if norm_mode in {"rc", "stable", "promote_stable", "resume_stable"}:
-        if is_test_pypi:
-            return GateResult(
-                verdict="BLOCK",
-                passed=False,
-                blockers=[
-                    f"Release mode {mode!r} must target production PyPI, not {url}"
-                ],
-            )
         if not is_prod_pypi:
             return GateResult(
                 verdict="BLOCK",
                 passed=False,
-                blockers=[f"Unrecognized PyPI repository URL {url!r}"],
+                blockers=[
+                    f"Release mode {mode!r} must target production PyPI, "
+                    f"got {raw_url!r}"
+                ],
             )
-        return GateResult(verdict="PASS", passed=True, details={"target": url})
+        return GateResult(verdict="PASS", passed=True, details={"target": raw_url})
 
     return GateResult(
         verdict="BLOCK",
@@ -416,7 +585,14 @@ def verify_pypi_repository_isolation(mode: str, repository_url: str) -> GateResu
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for release gate subcommands."""
+    """CLI entry point for release gate subcommands.
+
+    Args:
+        argv: Optional argument list overriding ``sys.argv[1:]``.
+
+    Returns:
+        Zero on pass, non-zero on gate failure.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 

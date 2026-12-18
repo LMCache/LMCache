@@ -760,13 +760,23 @@ def validate_promotion_candidate(
             errors.append("resume_stable requires an existing release manifest")
         else:
             state = manifest.get("state")
-            if state not in {
-                ReleaseState.STABLE_PUBLISHING.value,
-                ReleaseState.STABLE_PARTIAL.value,
-            }:
+            pub = manifest.get("publication", {})
+            incomplete_released = state == ReleaseState.STABLE_RELEASED.value and not (
+                pub.get("stable_tag")
+                and pub.get("github_release")
+                and pub.get("docker_latest")
+            )
+            if (
+                state
+                not in {
+                    ReleaseState.STABLE_PUBLISHING.value,
+                    ReleaseState.STABLE_PARTIAL.value,
+                }
+                and not incomplete_released
+            ):
                 errors.append(
-                    f"resume_stable requires STABLE_PUBLISHING or STABLE_PARTIAL, "
-                    f"got {state!r}"
+                    f"resume_stable requires STABLE_PUBLISHING, STABLE_PARTIAL, "
+                    f"or incomplete STABLE_RELEASED, got {state!r}"
                 )
             if manifest.get("version") != target_ver:
                 errors.append(
@@ -795,12 +805,43 @@ def validate_promotion_candidate(
     )
 
 
+def verify_stable_completion(publication_flags: dict[str, Any]) -> str:
+    """Return STABLE_RELEASED iff all required publication steps completed.
+
+    Args:
+        publication_flags: Mapping containing ``stable_tag``, ``github_release``,
+            and ``docker_latest`` booleans.
+
+    Returns:
+        ``ReleaseState.STABLE_RELEASED.value`` when complete, otherwise
+        ``ReleaseState.STABLE_PARTIAL.value``.
+    """
+    complete = bool(
+        publication_flags.get("stable_tag")
+        and publication_flags.get("github_release")
+        and publication_flags.get("docker_latest")
+    )
+    return (
+        ReleaseState.STABLE_RELEASED.value
+        if complete
+        else ReleaseState.STABLE_PARTIAL.value
+    )
+
+
 def _load_json_file(path: Path) -> dict[str, Any]:
+    """Read and parse a UTF-8 JSON object from disk."""
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for release cycle planning and candidate validation."""
+    """CLI entry point for release cycle planning and candidate validation.
+
+    Args:
+        argv: Optional argument list overriding ``sys.argv[1:]``.
+
+    Returns:
+        Zero on valid plan/candidate, non-zero on validation or SHA conflict.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
