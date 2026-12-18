@@ -1156,14 +1156,18 @@ def test_l1_eviction_event_removes_the_fingerprint(
 def test_blend_store_guards_fingerprint_enqueue_against_closing_entry(
     monkeypatch,
 ) -> None:
-    """BlendModule.store guards stream callback submission with running_transfer:
-    a closed entry falls back to the plain queue, and an in-flight submission
-    blocks ContextEntry.close until it returns."""
+    """BlendModule.store holds running_transfer across store_with_chunk_mask and
+    stream callback submission:
+    1) an already-closed entry skips unordered _fingerprint_queue fallback and
+       leaves _pending_fp_hashes clean;
+    2) a concurrent entry.close() starting while store_with_chunk_mask runs (even
+       after unregister clears get_and_touch_context_entry) stays blocked until
+       CB_FINGERPRINTS is submitted on cupy_stream in stream order."""
     from lmcache.v1.common.token_hasher import TokenHasher
     from lmcache.v1.multiprocess.modules.blend import store as blend_store_mod
     from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
 
-    # Case 1: closed entry falls back to _fingerprint_queue without stream submit.
+    # Case 1: closed entry neither submits to stream nor falls back unordered.
     eng = _store_hook_engine([True])
     cache_ctx = MagicMock()
     cache_ctx.cupy_stream = object()
@@ -1180,22 +1184,55 @@ def test_blend_store_guards_fingerprint_enqueue_against_closing_entry(
         _store_hook_key(1), instance_id=1, gpu_block_ids=[[0]], event_ipc_handle=b""
     )
     assert submitted == []
-    assert not eng._fingerprint_queue.empty()
+    assert eng._fingerprint_queue.empty()
+    assert eng._pending_fp_hashes == set()
 
-    # Case 2: active stream submit blocks concurrent entry.close().
+    # Case 2: concurrent entry.close() initiated during store_with_chunk_mask
+    # (simulating unregister + close before BlendModule.store enqueues
+    # fingerprints) stays blocked until stream submission completes, preserving
+    # stream ordering with no unordered _fingerprint_queue fallback.
     eng2 = _store_hook_engine([True])
     cache_ctx2 = MagicMock()
     cache_ctx2.cupy_stream = object()
     entry2 = ContextEntry(cache_ctx2, "m", 1, TokenHasher(256))
     eng2._transfer_module.get_and_touch_context_entry.return_value = entry2
-    entered, proceed = threading.Event(), threading.Event()
+    close_started = threading.Event()
+    submit_entered, proceed_submit = threading.Event(), threading.Event()
     events: list[str] = []
     cache_ctx2.close.side_effect = lambda: events.append("close")
+    closer_holder: list[threading.Thread] = []
+
+    def fake_store_with_chunk_mask(*args, **kwargs):
+        events.append("store_start")
+        with entry2.running_transfer() as inner_admitted:
+            assert inner_admitted
+            # Simulate unregister + entry.close() racing right before
+            # store_with_chunk_mask returns.
+            eng2._transfer_module.get_and_touch_context_entry.return_value = None
+
+            def run_close():
+                close_started.set()
+                entry2.close()
+
+            closer = threading.Thread(target=run_close)
+            closer_holder.append(closer)
+            closer.start()
+            assert close_started.wait(5)
+            # Wait until close() has marked entry2._closed = True.
+            deadline = time.monotonic() + 5.0
+            while not entry2._closed and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert entry2._closed
+        events.append("store_end")
+        return b"evt", True, [True]
+
+    eng2._transfer_module.store_with_chunk_mask.side_effect = fake_store_with_chunk_mask
 
     def slow_submit(s, kind, job):
+        assert s is cache_ctx2.cupy_stream
         events.append("submit_start")
-        entered.set()
-        assert proceed.wait(5)
+        submit_entered.set()
+        assert proceed_submit.wait(5)
         events.append("submit_end")
 
     monkeypatch.setattr(blend_store_mod, "submit_callback_to_stream", slow_submit)
@@ -1208,12 +1245,12 @@ def test_blend_store_guards_fingerprint_enqueue_against_closing_entry(
         )
     )
     worker.start()
-    assert entered.wait(5)
-    closer = threading.Thread(target=entry2.close)
-    closer.start()
-    closer.join(0.2)
-    assert closer.is_alive()
-    proceed.set()
+    assert submit_entered.wait(5)
+    assert len(closer_holder) == 1
+    closer_holder[0].join(0.2)
+    assert closer_holder[0].is_alive()
+    proceed_submit.set()
     worker.join(5)
-    closer.join(5)
-    assert events == ["submit_start", "submit_end", "close"]
+    closer_holder[0].join(5)
+    assert eng2._fingerprint_queue.empty()
+    assert events == ["store_start", "store_end", "submit_start", "submit_end", "close"]

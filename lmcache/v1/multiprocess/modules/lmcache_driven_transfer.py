@@ -1210,7 +1210,9 @@ class LMCacheDrivenTransferModule(
                 if key.worker_id == 0 and self._ctx.event_bus.has_subscribers(
                     EventType.MP_TOKENS
                 ):
-                    self._publish_token_bindings(key, obj_keys_per_obj_group[0], chunk_size)
+                    self._publish_token_bindings(
+                        key, obj_keys_per_obj_group[0], chunk_size
+                    )
 
                 transfer_key = next_transfer_key(key.request_id)
                 self._ctx.event_bus.publish_on_stream(

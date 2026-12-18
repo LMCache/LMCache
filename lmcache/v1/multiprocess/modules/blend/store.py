@@ -2,6 +2,7 @@
 """Blend STORE hook: async chunk-fingerprint registration + drainers."""
 
 # Standard
+from contextlib import ExitStack
 from queue import Empty as QueueEmpty
 from typing import TYPE_CHECKING, Any
 
@@ -93,121 +94,158 @@ class StoreMixin:
                 extra["skip_chunks"] = [
                     i in covered for i in range(key.start // cs, key.end // cs)
                 ]
-        # A blend reuses only the attention and aux groups, so check just those
-        # and skip the recurrent-state check. Of those, check only the groups
-        # this worker writes alone: an object shared by several TP ranks is
-        # written by whichever of them reserves it first, so this worker's mask
-        # cannot vouch for it (a lookup still checks that it exists). If the
-        # groups to check are unknown, check every group.
+        # Hold running_transfer across both store_with_chunk_mask and the
+        # subsequent CB_FINGERPRINTS stream callback so ContextEntry.close()
+        # cannot interleave between them and force an unordered fallback while
+        # D2H copies and finish_write are still draining on cupy_stream.
+        entry = None
         try:
             entry = self._transfer_module.get_and_touch_context_entry(instance_id)
-            if entry is not None:
-                attn_desc = entry.cache_context.kv_layer_groups_manager.get_attn_desc()
-                extra["mask_object_groups"] = _per_rank_read_groups(
-                    _classify_cb_read_groups(
-                        attn_desc.num_object_groups, attn_desc.group_kinds
-                    ).blend_gids,
-                    self._ctx.layout_desc_registry.find_shard_replication_desc(
-                        key.model_name, key.world_size, entry.engine_id
-                    ),
-                )
         except Exception:
             logger.debug(
                 "CB fingerprint groups unresolved for instance %d", instance_id
             )
-        handle, store_ok, stored_mask = self._transfer_module.store_with_chunk_mask(
-            key, instance_id, gpu_block_ids, event_ipc_handle, **extra
-        )
-        result = (handle, store_ok)
-        skip = extra.get("skip_chunks")
-        if skip:
-            # A skipped chunk was not stored by this request. The mask says so
-            # only when it checks some group; with every read group shared
-            # across ranks it checks none.
-            stored_mask = [
-                m and not (i < len(skip) and skip[i]) for i, m in enumerate(stored_mask)
-            ]
 
-        # The matcher is engine-shared; only worker 0 registers.
-        if key.worker_id not in (0, None):
-            return result
-
-        # Stream-ordered enqueue via the device host-func dispatcher: the
-        # completion fires at this stream position (after the L1-commit
-        # callback, else lookups drop the whole group as stale) without
-        # acquiring the GIL on the driver thread.
-        chunk_hashes: list[bytes] = []
-        tokens_in_range: list[int] = []
-        try:
-            session = self._ctx.session_manager.get_or_create(key.request_id)
-            # Request-end cleanup may have replaced the session; re-set tokens
-            # (idempotent if it survived, corrective if not).
-            session.set_tokens(key.token_bytes)
-            chunk_hashes = [
-                TokenHasher.hash_to_bytes(h)
-                for h in session.get_hashes(key.start, key.end)
-            ]
-            if not chunk_hashes:
-                return result
-            # Record prompts whose KV was stored, for the reorder planner.
-            if getattr(self, "_prompt_store", None) is not None and any(stored_mask):
-                self._record_prompt(key, session)
-            tokens_in_range = unpack_token_ids(
-                key.token_bytes[key.start * TOKEN_STRIDE : key.end * TOKEN_STRIDE]
-            )
-
-            # Register only committed chunks: a fingerprint for a skipped
-            # chunk would advertise content that was never persisted.
-            def _stored(i: int) -> bool:
-                return stored_mask[i] if i < len(stored_mask) else False
-
-            jobs: list[FpJob] = []
-            chunk_size = self._ctx.default_chunk_size
-            run_start: int | None = None
-            for i in range(len(chunk_hashes) + 1):
-                if i < len(chunk_hashes) and _stored(i):
-                    if run_start is None:
-                        run_start = i
-                    continue
-                if run_start is None:
-                    continue
-                jobs.append(
-                    (
-                        tokens_in_range[run_start * chunk_size : i * chunk_size],
-                        chunk_hashes[run_start:i],
-                        key.start + run_start * chunk_size,
-                        key.request_id,
-                    )
-                )
-                run_start = None
-            if not jobs:
-                return result
-
-            with self._pending_fp_lock:
-                for _, hashes, _, _ in jobs:
-                    self._pending_fp_hashes.update(hashes)
-            entry = self._transfer_module.get_and_touch_context_entry(instance_id)
+        with ExitStack() as stack:
+            admitted = False
             if entry is not None:
-                with entry.running_transfer() as admitted:
-                    gpu_ctx = entry.cache_context if admitted else None
-                    for job in jobs:
-                        if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
-                            submit_callback_to_stream(
-                                gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
-                            )
-                        else:
-                            self._fingerprint_queue.put_nowait(job)
-            else:
-                for job in jobs:
-                    self._fingerprint_queue.put_nowait(job)
-        except Exception:
-            logger.exception(
-                "CB fingerprint enqueue failed for request %s "
-                "(does not affect store correctness)",
-                key.request_id,
-            )
+                admitted = stack.enter_context(entry.running_transfer())
+                if admitted:
+                    # A blend reuses only the attention and aux groups, so check
+                    # just those and skip the recurrent-state check. Of those,
+                    # check only the groups this worker writes alone: an object
+                    # shared by several TP ranks is written by whichever of them
+                    # reserves it first, so this worker's mask cannot vouch for
+                    # it (a lookup still checks that it exists). If the groups to
+                    # check are unknown, check every group.
+                    try:
+                        attn_desc = (
+                            entry.cache_context.kv_layer_groups_manager.get_attn_desc()
+                        )
+                        extra["mask_object_groups"] = _per_rank_read_groups(
+                            _classify_cb_read_groups(
+                                attn_desc.num_object_groups, attn_desc.group_kinds
+                            ).blend_gids,
+                            self._ctx.layout_desc_registry.find_shard_replication_desc(
+                                key.model_name, key.world_size, entry.engine_id
+                            ),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "CB fingerprint groups unresolved for instance %d",
+                            instance_id,
+                        )
 
-        return result
+            handle, store_ok, stored_mask = self._transfer_module.store_with_chunk_mask(
+                key, instance_id, gpu_block_ids, event_ipc_handle, **extra
+            )
+            result = (handle, store_ok)
+            skip = extra.get("skip_chunks")
+            if skip:
+                # A skipped chunk was not stored by this request. The mask says
+                # so only when it checks some group; with every read group shared
+                # across ranks it checks none.
+                stored_mask = [
+                    m and not (i < len(skip) and skip[i])
+                    for i, m in enumerate(stored_mask)
+                ]
+
+            # The matcher is engine-shared; only worker 0 registers.
+            if key.worker_id not in (0, None):
+                return result
+
+            # Stream-ordered enqueue via the device host-func dispatcher: the
+            # completion fires at this stream position (after the L1-commit
+            # callback, else lookups drop the whole group as stale) without
+            # acquiring the GIL on the driver thread.
+            chunk_hashes: list[bytes] = []
+            tokens_in_range: list[int] = []
+            try:
+                session = self._ctx.session_manager.get_or_create(key.request_id)
+                # Request-end cleanup may have replaced the session; re-set
+                # tokens (idempotent if it survived, corrective if not).
+                session.set_tokens(key.token_bytes)
+                chunk_hashes = [
+                    TokenHasher.hash_to_bytes(h)
+                    for h in session.get_hashes(key.start, key.end)
+                ]
+                if not chunk_hashes:
+                    return result
+                # Record prompts whose KV was stored, for the reorder planner.
+                if getattr(self, "_prompt_store", None) is not None and any(
+                    stored_mask
+                ):
+                    self._record_prompt(key, session)
+                tokens_in_range = unpack_token_ids(
+                    key.token_bytes[key.start * TOKEN_STRIDE : key.end * TOKEN_STRIDE]
+                )
+
+                # Register only committed chunks: a fingerprint for a skipped
+                # chunk would advertise content that was never persisted.
+                def _stored(i: int) -> bool:
+                    return stored_mask[i] if i < len(stored_mask) else False
+
+                jobs: list[FpJob] = []
+                chunk_size = self._ctx.default_chunk_size
+                run_start: int | None = None
+                for i in range(len(chunk_hashes) + 1):
+                    if i < len(chunk_hashes) and _stored(i):
+                        if run_start is None:
+                            run_start = i
+                        continue
+                    if run_start is None:
+                        continue
+                    jobs.append(
+                        (
+                            tokens_in_range[run_start * chunk_size : i * chunk_size],
+                            chunk_hashes[run_start:i],
+                            key.start + run_start * chunk_size,
+                            key.request_id,
+                        )
+                    )
+                    run_start = None
+                if not jobs:
+                    return result
+
+                active_entry = entry
+                active_admitted = admitted
+                if active_entry is not None:
+                    current_entry = self._transfer_module.get_and_touch_context_entry(
+                        instance_id
+                    )
+                    if current_entry is not None and current_entry is not active_entry:
+                        active_entry = current_entry
+                        active_admitted = stack.enter_context(
+                            active_entry.running_transfer()
+                        )
+
+                if active_entry is not None and not active_admitted:
+                    # Context entry is already closing/closed; skip unordered
+                    # fallback so fingerprints cannot race ahead of an in-flight
+                    # stream drain / finish_write commit.
+                    return result
+
+                with self._pending_fp_lock:
+                    for _, hashes, _, _ in jobs:
+                        self._pending_fp_hashes.update(hashes)
+                gpu_ctx = (
+                    active_entry.cache_context if active_entry is not None else None
+                )
+                for job in jobs:
+                    if gpu_ctx is not None and gpu_ctx.cupy_stream is not None:
+                        submit_callback_to_stream(
+                            gpu_ctx.cupy_stream, CB_FINGERPRINTS_KIND, job
+                        )
+                    else:
+                        self._fingerprint_queue.put_nowait(job)
+            except Exception:
+                logger.exception(
+                    "CB fingerprint enqueue failed for request %s "
+                    "(does not affect store correctness)",
+                    key.request_id,
+                )
+
+            return result
 
     def _record_prompt(self, key: IPCCacheServerKey, session: Any) -> None:
         """Remember a stored prompt for the reorder planner. The chain starts
