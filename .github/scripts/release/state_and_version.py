@@ -27,7 +27,15 @@ MINOR_LABELS = frozenset({"breaking", "release:minor"})
 
 
 def _pr_triggers_minor(pr: dict[str, Any]) -> str | None:
-    """Return a concise reason string if a PR requires a minor version bump."""
+    """Return a concise reason string if a PR requires a minor version bump.
+
+    Args:
+        pr: Pull request dictionary with ``number``, ``title``, ``labels``,
+            and optional ``body`` keys.
+
+    Returns:
+        Human-readable trigger explanation, or None when patch bump suffices.
+    """
     labels = {
         str(lbl).strip().lower() for lbl in pr.get("labels", []) if str(lbl).strip()
     }
@@ -44,7 +52,18 @@ def _pr_triggers_minor(pr: dict[str, Any]) -> str | None:
 
 
 def _load_json_file(path: Path) -> dict[str, Any]:
-    """Read and parse a UTF-8 JSON object from disk."""
+    """Read and parse a UTF-8 JSON object from disk.
+
+    Args:
+        path: Path to the JSON file.
+
+    Returns:
+        Decoded dictionary from ``path``.
+
+    Raises:
+        OSError: If the file cannot be read.
+        json.JSONDecodeError: If the file does not contain valid JSON.
+    """
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -272,6 +291,40 @@ class CandidateValidationResult:
     target_version: str
     approved_sha: str
     errors: list[str] = field(default_factory=list)
+
+
+def find_lmcache_draft(
+    releases: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the active LMCache release Draft, ignoring unrelated drafts.
+
+    Matches Draft releases whose body contains ``RELEASE_MANIFEST_START`` or
+    whose ``tag_name`` or ``name`` parses as a clean ``vX.Y.Z`` stable tag,
+    preventing collisions with sub-project drafts such as ``operator-v*``.
+
+    Args:
+        releases: List of GitHub release dictionaries.
+
+    Returns:
+        Matching Draft release dictionary, or None if no LMCache draft exists.
+    """
+    for rel in releases:
+        if not rel.get("draft"):
+            continue
+        body = str(rel.get("body") or "")
+        if MANIFEST_START in body:
+            return rel
+        for candidate in (rel.get("tag_name"), rel.get("name")):
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            try:
+                parsed = ReleaseTag.parse(text)
+            except ValueError:
+                continue
+            if parsed.is_stable:
+                return rel
+    return None
 
 
 def select_release_anchors(
@@ -530,6 +583,9 @@ def detect_unfinished_stable(
 
     Returns:
         ``UnfinishedStableReport`` describing any unfinished or orphan stable state.
+
+    Raises:
+        ValueError: If ``latest_stable`` or an embedded manifest is malformed.
     """
     latest_tag = ReleaseTag.parse(latest_stable)
 
@@ -764,6 +820,9 @@ def plan_rc_cycle(
 
     Returns:
         ``CyclePlan`` describing whether to hold, skip, freeze, or cut RC.
+
+    Raises:
+        ValueError: If version resolution inputs or manifest JSON are invalid.
     """
     unfinished = detect_unfinished_stable(
         draft_release=draft_release,

@@ -29,6 +29,35 @@ FROM_RE = re.compile(
 TRACKED_PIN_ARGS = frozenset({"VLLM_VERSION", "TORCH_VERSION", "CUDA_VERSION"})
 
 
+def _select_target_stages(
+    stages: list[dict[str, Any]],
+    stage_by_alias: dict[str, dict[str, Any]],
+    target_stage: str | None,
+) -> list[dict[str, Any]]:
+    """Return the ancestor stage chain for ``target_stage``, or all stages.
+
+    Args:
+        stages: Ordered stage dictionaries parsed from a Dockerfile.
+        stage_by_alias: Mapping of lowercase stage alias to stage dictionary.
+        target_stage: Desired release stage name, or None to inspect all stages.
+
+    Returns:
+        Ordered list of stages contributing to ``target_stage``.
+    """
+    if not target_stage or target_stage.lower() not in stage_by_alias:
+        return stages
+    selected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    cur: dict[str, Any] | None = stage_by_alias[target_stage.lower()]
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        selected.append(cur)
+        base_alias = str(cur["base"]).lower()
+        cur = stage_by_alias.get(base_alias)
+    selected.reverse()
+    return selected
+
+
 @dataclass(frozen=True)
 class GateResult:
     """Result returned by RC, Stable, Dockerfile, Docker manifest, or PyPI gates."""
@@ -70,26 +99,6 @@ class PartialPublishReconciliation:
 
     hard_fail: bool
     actions: list[ArtifactReconcileAction] = field(default_factory=list)
-
-
-def _select_target_stages(
-    stages: list[dict[str, Any]],
-    stage_by_alias: dict[str, dict[str, Any]],
-    target_stage: str | None,
-) -> list[dict[str, Any]]:
-    """Return the ancestor stage chain for target_stage, or all stages."""
-    if not target_stage or target_stage.lower() not in stage_by_alias:
-        return stages
-    selected: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    cur: dict[str, Any] | None = stage_by_alias[target_stage.lower()]
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        selected.append(cur)
-        base_alias = str(cur["base"]).lower()
-        cur = stage_by_alias.get(base_alias)
-    selected.reverse()
-    return selected
 
 
 def normalize_package_name(name: str) -> str:

@@ -628,6 +628,24 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
         is False
     )
 
+    # find_lmcache_draft ignores unrelated drafts (e.g. operator-v*).
+    op_draft = {
+        "id": 1,
+        "draft": True,
+        "tag_name": "operator-v0.6.0",
+        "name": "operator-v0.6.0",
+        "body": "Operator notes",
+    }
+    lm_draft = {
+        "id": 2,
+        "draft": True,
+        "tag_name": "v0.6.0",
+        "name": "v0.6.0",
+        "body": "Draft",
+    }
+    assert sv.find_lmcache_draft([op_draft, lm_draft]) == lm_draft
+    assert sv.find_lmcache_draft([op_draft]) is None
+
     # select_release_anchors ignores variant tags and historical RCs <= latest_stable.
     anchors = sv.select_release_anchors(
         releases=[
@@ -887,7 +905,11 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
 
     jobs = wf["jobs"]
     assert "AUTO_RELEASE_ENABLED" in jobs["plan"]["if"]
+    assert jobs["plan"]["permissions"]["contents"] == "write"
     assert "actions" not in jobs["plan"]["permissions"]
+    plan_script = "\n".join(s.get("run", "") for s in jobs["plan"]["steps"])
+    assert "find_lmcache_draft" in plan_script
+    assert 'cand_rc.split("rc", 1)[0]' in plan_script
     assert "resume_stable" in jobs["generate-notes"]["if"]
     assert jobs["generate-notes"]["permissions"] == {
         "contents": "read",
@@ -899,6 +921,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     rc_script = "\n".join(s.get("run", "") for s in jobs["rc-publish"]["steps"])
     assert "/status" in rc_script
     assert '"tag_name": f"v{target_ver}"' in rc_script
+    assert "find_lmcache_draft" in rc_script
 
     # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
@@ -916,6 +939,8 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     )
     assert "git config user.name" in promote_script
     assert '"rerun"' in promote_script
+    assert "min_attempt" in promote_script
+    assert "find_lmcache_draft" in promote_script
     promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
     rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))
     assert "RELEASE_BOT_TOKEN" in promote_env

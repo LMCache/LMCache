@@ -210,7 +210,15 @@ def detect_unlabeled_breaking_advisories(
 
 
 def _format_pr_list(prs: list[dict[str, Any]]) -> str:
-    """Format PRs deterministically as markdown bullets."""
+    """Format merged PR dictionaries deterministically as Markdown bullets.
+
+    Args:
+        prs: List of PR dictionaries containing ``number``, ``title``, and
+            optional ``author``.
+
+    Returns:
+        Newline-joined Markdown bullet list.
+    """
     if not prs:
         return "- No new merged PRs in this range."
     lines: list[str] = []
@@ -232,7 +240,19 @@ def _deterministic_notes(
     target_version: str,
     advisories: list[str],
 ) -> tuple[str, str]:
-    """Build deterministic fallback notes when AI is disabled or unavailable."""
+    """Build deterministic fallback notes when AI is disabled or unavailable.
+
+    Args:
+        incremental_prs: PRs merged since ``prev_rc`` or ``latest_stable``.
+        cumulative_prs: PRs merged since ``latest_stable``.
+        prev_rc: Previous RC tag name, or None.
+        latest_stable: Baseline stable tag name.
+        target_version: Target stable version string without leading ``v``.
+        advisories: Unlabeled breaking-change advisory strings.
+
+    Returns:
+        Tuple of ``(rc_notes, stable_notes)`` Markdown strings.
+    """
     inc_base = prev_rc or latest_stable
     rc_lines = [
         f"### What's Changed (since `{inc_base}`)",
@@ -259,7 +279,15 @@ def _deterministic_notes(
 
 
 def _ai_cites_unknown_prs(text: str, valid_pr_numbers: set[str]) -> bool:
-    """Return True if AI output cites a PR number absent from the input set."""
+    """Return True if AI output cites a PR number absent from the input set.
+
+    Args:
+        text: Generated AI summary text.
+        valid_pr_numbers: Set of string PR numbers present in prompt input.
+
+    Returns:
+        True when any cited ``#<num>`` is outside ``valid_pr_numbers``.
+    """
     cited = set(PR_REF_RE.findall(text))
     if not cited:
         return False
@@ -274,7 +302,22 @@ def _call_ai_summarizer(
     prompt: str,
     timeout_sec: int,
 ) -> str:
-    """Call an HTTPS OpenAI-compatible chat endpoint using stdlib urllib only."""
+    """Call an HTTPS OpenAI-compatible chat endpoint using stdlib urllib only.
+
+    Args:
+        endpoint: HTTPS chat-completions URL.
+        api_key: Bearer token for the endpoint.
+        model: Model identifier string.
+        prompt: JSON-serialized PR context payload.
+        timeout_sec: HTTP timeout in seconds.
+
+    Returns:
+        Non-empty assistant message content string.
+
+    Raises:
+        ValueError: If ``endpoint`` is not HTTPS or the response is empty.
+        urllib.error.URLError: On network or HTTP failures.
+    """
     parsed = urlparse(endpoint.strip())
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError(f"AI endpoint must use https with a valid host: {endpoint!r}")
@@ -435,7 +478,14 @@ def generate_release_notes(
 
 
 def _validate_draft_markers(body: str) -> None:
-    """Require every reserved marker pair to appear once in valid order."""
+    """Require every reserved marker pair to appear once in valid order.
+
+    Args:
+        body: Existing Draft or Published release Markdown body.
+
+    Raises:
+        DraftStructureError: If any marker is missing, duplicated, or inverted.
+    """
     last_end = -1
     for start_marker, end_marker in ALL_MARKER_PAIRS:
         start_count = body.count(start_marker)
@@ -455,7 +505,17 @@ def _validate_draft_markers(body: str) -> None:
 def _replace_marker_interior(
     body: str, start_marker: str, end_marker: str, content: str
 ) -> str:
-    """Replace text strictly between start_marker and end_marker."""
+    """Replace text strictly between ``start_marker`` and ``end_marker``.
+
+    Args:
+        body: Validated Markdown body containing both markers.
+        start_marker: Opening HTML comment marker.
+        end_marker: Closing HTML comment marker.
+        content: Sanitized replacement text.
+
+    Returns:
+        Updated Markdown body with surrounding text preserved.
+    """
     start_idx = body.index(start_marker) + len(start_marker)
     end_idx = body.index(end_marker)
     return f"{body[:start_idx]}\n{content.strip()}\n{body[end_idx:]}"
@@ -525,6 +585,9 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Zero on success.
+
+    Raises:
+        DraftStructureError: If ``merge-draft`` receives malformed markers.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)

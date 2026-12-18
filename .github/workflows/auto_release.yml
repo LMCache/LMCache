@@ -54,7 +54,8 @@ jobs:
       (github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true')
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      # GitHub REST API requires contents:write to return draft releases.
+      contents: write
       checks: read
       pull-requests: read
     outputs:
@@ -124,6 +125,7 @@ jobs:
           from notes_and_draft import parse_release_control
           from state_and_version import (
               ReleaseTag,
+              find_lmcache_draft,
               parse_manifest,
               plan_rc_cycle,
               select_release_anchors,
@@ -174,7 +176,7 @@ jobs:
           active_rc = anchors.active_rc_tag
           active_rc_sha = tags.get(active_rc) if active_rc else None
 
-          draft_rel = next((r for r in releases_json if r.get("draft")), None)
+          draft_rel = find_lmcache_draft(releases_json)
           published_stable = next(
               (
                   r
@@ -263,6 +265,8 @@ jobs:
               draft_target = (target_rel or {}).get("tag_name") or (
                   f"v{manifest['version']}" if manifest else None
               )
+              if not draft_target and mode == "resume_stable":
+                  draft_target = cand_rc.split("rc", 1)[0]
               stable_ver = draft_target.lstrip("v") if draft_target else ""
               existing_stable_sha = tags.get(f"v{stable_ver}") if stable_ver else None
               on_trusted = (
@@ -367,13 +371,26 @@ jobs:
                       text=True,
                   )
               )
-              for page in cr_pages:
-                  for cr in page.get("check_runs", []):
-                      st = cr.get("conclusion") or cr.get("status") or "pending"
-                      ci_map[cr["name"]] = {
-                          "status": st,
-                          "sha": cr.get("head_sha", sha),
-                      }
+              all_crs = sorted(
+                  (cr for page in cr_pages for cr in page.get("check_runs", [])),
+                  key=lambda c: int(c.get("id") or 0),
+              )
+              for cr in all_crs:
+                  name = cr["name"]
+                  st = cr.get("conclusion") or cr.get("status") or "pending"
+                  head_sha = cr.get("head_sha", sha)
+                  prev = ci_map.get(name)
+                  if (
+                      prev
+                      and prev.get("sha") == head_sha
+                      and prev.get("status") == "success"
+                      and st in ("skipped", "cancelled")
+                  ):
+                      continue
+                  ci_map[name] = {
+                      "status": st,
+                      "sha": head_sha,
+                  }
               st_obj = json.loads(
                   subprocess.check_output(
                       ["gh", "api", f"repos/{repo}/commits/{sha}/status"], text=True
@@ -697,6 +714,7 @@ jobs:
           from state_and_version import (
               ReleaseState,
               detect_unfinished_stable,
+              find_lmcache_draft,
               render_manifest,
               select_release_anchors,
           )
@@ -742,7 +760,7 @@ jobs:
           releases = [r for page in pages for r in page]
           anchors = select_release_anchors(releases, tags)
           latest_stable = anchors.latest_stable
-          draft = next((r for r in releases if r.get("draft")), None)
+          draft = find_lmcache_draft(releases)
           published_stable = next(
               (
                   r
@@ -783,13 +801,26 @@ jobs:
                   text=True,
               )
           )
-          for page in cr_pages:
-              for cr in page.get("check_runs", []):
-                  st = cr.get("conclusion") or cr.get("status") or "pending"
-                  ci_results[cr["name"]] = {
-                      "status": st,
-                      "sha": cr.get("head_sha", target_sha),
-                  }
+          all_crs = sorted(
+              (cr for page in cr_pages for cr in page.get("check_runs", [])),
+              key=lambda c: int(c.get("id") or 0),
+          )
+          for cr in all_crs:
+              name = cr["name"]
+              st = cr.get("conclusion") or cr.get("status") or "pending"
+              head_sha = cr.get("head_sha", target_sha)
+              prev = ci_results.get(name)
+              if (
+                  prev
+                  and prev.get("sha") == head_sha
+                  and prev.get("status") == "success"
+                  and st in ("skipped", "cancelled")
+              ):
+                  continue
+              ci_results[name] = {
+                  "status": st,
+                  "sha": head_sha,
+              }
           st_obj = json.loads(
               subprocess.check_output(
                   ["gh", "api", f"repos/{repo}/commits/{target_sha}/status"], text=True
@@ -1040,6 +1071,7 @@ jobs:
           from notes_and_draft import merge_draft_dashboard
           from state_and_version import (
               ReleaseState,
+              find_lmcache_draft,
               parse_manifest,
               render_manifest,
               select_release_anchors,
@@ -1104,7 +1136,7 @@ jobs:
               == 0
           )
 
-          draft = next((r for r in releases if r.get("draft")), None)
+          draft = find_lmcache_draft(releases)
           target_rel = draft
           if target_rel is None and mode == "resume_stable":
               target_rel = next(
@@ -1320,6 +1352,7 @@ jobs:
                   None,
               )
 
+          min_attempt = 1
           if mode == "resume_stable":
               existing_run = _latest_publish_run(stable_tag)
               if (
@@ -1327,6 +1360,7 @@ jobs:
                   and existing_run.get("status") == "completed"
                   and existing_run.get("conclusion") != "success"
               ):
+                  min_attempt = int(existing_run.get("run_attempt") or 1) + 1
                   subprocess.check_call(
                       ["gh", "run", "rerun", str(existing_run["id"]), "--failed", "--repo", repo]
                   )
@@ -1336,7 +1370,11 @@ jobs:
           publish_still_running = False
           while True:
               run_obj = _latest_publish_run(stable_tag)
-              if run_obj and run_obj.get("status") == "completed":
+              if (
+                  run_obj
+                  and run_obj.get("status") == "completed"
+                  and int(run_obj.get("run_attempt") or 1) >= min_attempt
+              ):
                   break
               if int(time.monotonic() - poll_start) >= publish_wait_sec:
                   publish_still_running = True

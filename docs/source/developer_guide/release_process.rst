@@ -129,8 +129,10 @@ RC vs. Stable Quality Gates
      ``Dockerfile.sglang`` keep upstream base tags per ``publish.yml``).
   5. Persist ``STABLE_PUBLISHING`` before creating the immutable stable tag,
      publish via ``RELEASE_BOT_TOKEN`` so ``publish.yml`` runs, poll
-     ``publish.yml`` completion, and mark ``STABLE_RELEASED`` only once PyPI and
-     Docker ``latest`` parity are verified (otherwise ``STABLE_PARTIAL`` so
+     ``publish.yml`` completion (bounded by ``STABLE_PUBLISH_WAIT_SEC``,
+     default ``3600`` s; tune or follow up with ``resume_stable`` for longer
+     multi-arch runs), and mark ``STABLE_RELEASED`` only once PyPI and Docker
+     ``latest`` parity are verified (otherwise ``STABLE_PARTIAL`` so
      ``resume_stable`` can rerun failed ``publish.yml`` jobs and recover).
 
 Artifact Integrity and Registry Isolation
