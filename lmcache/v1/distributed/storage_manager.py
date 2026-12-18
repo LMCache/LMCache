@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Iterator, Optional, cast
+import os
 import threading
 import time
 
@@ -34,6 +35,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
+    default_devdax_root,
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
@@ -102,6 +104,47 @@ _L1_WRITE_TAG = "storage_manager"
 L1WriteCompletion = list[tuple[L1ManagerId, list[ObjectKey]]]
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
+
+
+def resolve_devdax_path(device_path: str, allowed_root: str) -> str:
+    """Resolve ``device_path`` and ensure it lies strictly within ``allowed_root``.
+
+    Args:
+        device_path: Candidate Device-DAX character device or mmap file path.
+        allowed_root: Directory constraining runtime Device-DAX L1 operations.
+
+    Returns:
+        Canonical real path of ``device_path``.
+
+    Raises:
+        L1ReconfigureError: 400 when ``device_path`` is empty, malformed, equals
+            ``allowed_root``, or resolves outside ``allowed_root``.
+    """
+    if not device_path.strip():
+        raise L1ReconfigureError(400, "device_path must be a non-empty string")
+    try:
+        root = os.path.realpath(allowed_root)
+        candidate = os.path.realpath(device_path)
+        outside = os.path.commonpath([root, candidate]) != root or candidate == root
+    except (ValueError, OSError) as exc:
+        raise L1ReconfigureError(
+            400, f"invalid Device-DAX path {device_path!r}: {exc}"
+        ) from None
+    if outside:
+        raise L1ReconfigureError(
+            400, f"{device_path} is outside Device-DAX root {allowed_root}"
+        )
+    return candidate
+
+
+def _resolve_l1_devdax_path(devdax_l1: object, device_path: str) -> str:
+    """Validate ``device_path`` against a real ``DevDaxL1Manager``'s allowed root."""
+    if not isinstance(devdax_l1, DevDaxL1Manager):
+        return device_path
+    mem_cfg = devdax_l1.config.memory_config
+    assert mem_cfg.devdax_path is not None
+    allowed_root = mem_cfg.devdax_root or default_devdax_root(mem_cfg.devdax_path)
+    return resolve_devdax_path(device_path, allowed_root)
 
 
 def _validate_write_targets(
@@ -990,8 +1033,9 @@ class StorageManager:
                 applied.
         """
         with self._lifecycle_lock:
-            # Report the L1 backing error before adapter compatibility.
+            # Report the L1 backing error before path or adapter compatibility.
             devdax_l1 = self._devdax_l1()
+            resolved_path = _resolve_l1_devdax_path(devdax_l1, device_path)
             incompatible = self._single_region_adapter_names()
             if incompatible:
                 raise L1ReconfigureError(
@@ -1002,7 +1046,7 @@ class StorageManager:
                     "only the primary arena",
                 )
             device_owners = self._l2_device_owner_names(
-                device_path, offset_in_bytes, size_in_bytes
+                resolved_path, offset_in_bytes, size_in_bytes
             )
             if device_owners:
                 raise L1ReconfigureError(
@@ -1012,7 +1056,7 @@ class StorageManager:
                     f"({', '.join(device_owners)})",
                 )
             status = devdax_l1.add_devdax_device(
-                device_path, size_in_bytes, offset_in_bytes
+                resolved_path, size_in_bytes, offset_in_bytes
             )
         self._publish_capacity_changed()
         return status
@@ -1039,26 +1083,30 @@ class StorageManager:
             Status of the arena after the removal request.
 
         Raises:
-            L1ReconfigureError: There is not exactly one Device-DAX L1, or
-                the request cannot be applied.
+            L1ReconfigureError: There is not exactly one Device-DAX L1 (409),
+                ``device_path`` resolves outside the configured Device-DAX root
+                (400), or the request cannot be applied.
             RuntimeError: If device synchronization or cleanup fails after the
                 drain transition.
             OSError: If unmapping or closing the device fails after the drain
                 transition.
         """
         devdax_l1 = self._devdax_l1()
+        resolved_path = _resolve_l1_devdax_path(devdax_l1, device_path)
         target_was_active = self._l1_devdax_arena_is_active(
-            device_path, offset_in_bytes
+            resolved_path, offset_in_bytes
         )
         try:
-            status = devdax_l1.remove_devdax_device(device_path, mode, offset_in_bytes)
+            status = devdax_l1.remove_devdax_device(
+                resolved_path, mode, offset_in_bytes
+            )
         except Exception:
             # Draining begins before an empty arena is synchronized and
             # unmapped. If that cleanup raises, usable capacity has still
             # changed and the coordinator must not retain the old topology.
             try:
                 if target_was_active and not self._l1_devdax_arena_is_active(
-                    device_path, offset_in_bytes
+                    resolved_path, offset_in_bytes
                 ):
                     self._publish_capacity_changed()
             except Exception:
