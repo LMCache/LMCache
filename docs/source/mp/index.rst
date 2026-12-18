@@ -466,11 +466,11 @@ RETRIEVE Flow
     vLLM                MPCacheServer          StorageManager         L1Manager
      |                       |                       |                    |
      |---RETRIEVE(key)------>|                       |                    |
-     |                       |--read_prefetched------>|                    |
+     |                       |--unsafe_read---------->|                    |
      |                       |                       |--unsafe_read------>|
-     |                       |                       |<--memory_objs------|
+     |                       |<--read keys, objs-----|<--memory_objs------|
      |                       |  (CPU->GPU copy)      |                    |
-     |                       |--finish_read_prefetch->|                    |
+     |                       |--finish_read---------->|                    |
      |                       |                       |--finish_read------>|
      |<--event_handle--------|                       |                    |
 

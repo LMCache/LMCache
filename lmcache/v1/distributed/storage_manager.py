@@ -672,6 +672,7 @@ class StorageManager:
         for key in keys:
             err, obj = read_results.get(key, (L1Error.KEY_NOT_EXIST, None))
             if err != L1Error.SUCCESS or obj is None:
+                # An L1 read fails only with KEY_NOT_EXIST or KEY_NOT_READABLE.
                 reason = (
                     "write_locked" if err == L1Error.KEY_NOT_READABLE else "not_found"
                 )

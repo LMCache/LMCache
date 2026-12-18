@@ -252,8 +252,10 @@ Prometheus ``/metrics`` endpoint.
      - Counter
      - L1 read failures after a successful lookup. Tagged by ``during``
        ∈ {``l2_store`` (the L2 store path's ``reserve_read``),
-       ``l1_retrieve`` (``StorageManager.unsafe_read`` on the retrieve
-       path)}, ``reason`` ∈ {``not_found``, ``write_locked``}, plus
+       ``l1_retrieve`` (every ``StorageManager.unsafe_read``: the
+       engine-driven, LMCache-driven and CacheBlend retrieves, the qstore
+       plugin and the P2P owner's address build)}, ``reason`` ∈
+       {``not_found``, ``write_locked``}, plus
        ``model_name``. **Post-lookup anomaly counter**, not a cache-miss
        counter — both reads only run on keys a lookup found, so any
        non-zero value indicates a lookup/reserve race or unexpected

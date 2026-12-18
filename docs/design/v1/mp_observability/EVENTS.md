@@ -81,7 +81,12 @@ post-lookup anomaly, not a cache miss: the caller already holds read locks
 on every key it reads. It is a StorageManager event rather than an
 `L1_READ_FAILED(during=l1_retrieve)` because the storage manager, not its
 caller, routes the read to an L1. The L1 failure metrics count it as
-`during=l1_retrieve`.
+`during=l1_retrieve` and `SMLoggingSubscriber` logs it as a warning with
+its keys. Every `unsafe_read` caller produces it: the engine-driven
+inline and SHM retrieves, the LMCache-driven retrieve, the CacheBlend
+retrieve, the qstore plugin, and the P2P controller's owner-side address
+build. The P2P caller tolerates the failure (the peer skips that key), but
+it is the same lock or eviction race, so it is counted the same way.
 
 `SM_CAPACITY_CHANGED` carries a whole L1/L2 capacity snapshot, not a delta, and
 is emitted on registration and capacity-changing reconfiguration.

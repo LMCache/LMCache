@@ -1992,11 +1992,23 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     storage.finish_read.assert_called_once_with([obj_key], l1_owners=None)
 
 
-@pytest.mark.parametrize("failure", ["miss", "raise"])
+@pytest.mark.parametrize(
+    ("failure", "expected_released"),
+    [
+        ("miss", [["obj0"], ["obj2"]]),
+        ("raise", [["obj0"], ["obj2"]]),
+        # The failing page covers obj1 and obj2 but only obj1 is still
+        # readable: exactly the read subset is released.
+        ("partial", [["obj0"], ["obj1"]]),
+    ],
+)
 def test_server_failed_retrieve_page_releases_later_pages(
-    server_module_factory: ServerModuleFactory, failure: str
+    server_module_factory: ServerModuleFactory,
+    failure: str,
+    expected_released: list[list[str]],
 ) -> None:
-    """A failed page ends the retrieve and releases the pages the worker skips."""
+    """A failed page ends the retrieve and releases the pages the worker
+    skips, plus the keys of the failed page that were read."""
     keys = ["obj0", "obj1", "obj2"]
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
@@ -2008,6 +2020,8 @@ def test_server_failed_retrieve_page_releases_later_pages(
             if failure == "raise":
                 raise RuntimeError("read failed")
             return [], []
+        if obj_keys == ["obj1", "obj2"]:
+            return ["obj1"], [objects["obj1"]]
         return list(obj_keys), [objects[k] for k in obj_keys]
 
     storage.unsafe_read.side_effect = read
@@ -2027,9 +2041,10 @@ def test_server_failed_retrieve_page_releases_later_pages(
             with pytest.raises(RuntimeError):
                 module.prepare_retrieve(key, 2, 1, 1)
         else:
-            assert not module.prepare_retrieve(key, 2, 1, 1).success
+            count = 2 if failure == "partial" else 1
+            assert not module.prepare_retrieve(key, 2, 1, count).success
     released = [c.args[0] for c in storage.finish_read.call_args_list]
-    assert released == [["obj0"], ["obj2"]]
+    assert released == expected_released
     assert [event.event_type for event in events] == [
         EventType.MP_RETRIEVE_SUBMITTED,
         EventType.MP_RETRIEVE_START,

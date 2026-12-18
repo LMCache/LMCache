@@ -135,7 +135,7 @@ require a cross-cutting API change out of scope for this PR.
 
 **What it answers:**
 - `l1_allocation_failure` — how often is L1 rejecting writes for lack of memory, split by whether the pressure is user stores or L2 prefetch?
-- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode.
+- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode. `during=l1_retrieve` counts every `StorageManager.unsafe_read` caller: the engine-driven inline and SHM retrieves, the LMCache-driven retrieve, the CacheBlend retrieve, the qstore plugin and the P2P controller's owner-side address build (which tolerates the failure, but it is the same race).
 
 ---
 

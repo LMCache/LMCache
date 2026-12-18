@@ -1074,9 +1074,6 @@ class RetrieveMixin:
 
                 applied_now = {(r.hash, r.cur_st, r.cur_ed, _dest(r)) for r, _ in pairs}
 
-                # From here the applied matches' release is queued and the
-                # rest stay locked for vLLM's full-alloc follow-up retrieve.
-                held_keys = []
                 self._release_applied_read_locks(
                     cb_match_result,
                     [r for r, _ in pairs],
@@ -1085,6 +1082,10 @@ class RetrieveMixin:
                     retrieve_cupy_stream,
                     l1_owners,
                 )
+                # The applied matches' release is queued and the rest stay
+                # locked for vLLM's full-alloc follow-up retrieve, so a later
+                # failure must not release them again.
+                held_keys = []
 
                 # Record this retrieve's device work for the next
                 # request's scoped barrier.
