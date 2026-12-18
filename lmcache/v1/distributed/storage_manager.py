@@ -720,7 +720,33 @@ class StorageManager:
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> tuple[list[ObjectKey], list[MemoryObj]]:
-        """Read already read-locked objects without acquiring new read locks."""
+        """Read already read-locked objects without acquiring new read locks.
+
+        Takes no lock and releases none: the caller must already hold read
+        locks on the keys from a prefetch.
+
+        Args:
+            keys: Object keys to read.
+            l1_owners: The prefetch result's map from key to the id of the
+                L1 manager holding it. ``None`` lets the storage manager
+                find the L1 manager of each key.
+
+        Returns:
+            ``(good_keys, good_objs)``: the readable subset of ``keys`` and
+            their objects, both in the order of ``keys``. A key that is
+            missing from L1 is left out, never raised for.
+
+        Raises:
+            ValueError: ``l1_owners`` is given and names no L1 manager of
+                this storage manager for one of ``keys``.
+
+        Note:
+            A key absent from ``good_keys`` is one the caller holds no
+            usable read lock on, and the caller must not release it.
+
+            The caller should later release exactly ``good_keys``, with
+            ``finish_read``.
+        """
         read_results = self._read_objects(keys, l1_owners)
         good_keys: list[ObjectKey] = []
         good_objs: list[MemoryObj] = []
@@ -894,6 +920,7 @@ class StorageManager:
         return sum(u for u, _ in usages), sum(t for _, t in usages)
 
     # L1 reconfiguration APIs
+    @deprecated_interface()
     def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus]:
         """Return runtime status for every arena of the Device-DAX L1.
 
@@ -905,6 +932,7 @@ class StorageManager:
         """
         return self._devdax_l1().get_devdax_arena_statuses()
 
+    @deprecated_interface()
     def add_l1_devdax_device(
         self,
         device_path: str,
@@ -961,6 +989,7 @@ class StorageManager:
         self._publish_capacity_changed()
         return status
 
+    @deprecated_interface()
     def remove_l1_devdax_device(
         self,
         device_path: str,
@@ -1058,6 +1087,7 @@ class StorageManager:
         return totals
 
     # L2 APIs
+    @deprecated_interface()
     def get_l2_adapter_reconfigure_status(self) -> dict:
         """Return status for all runtime-reconfigurable L2 adapters.
 
@@ -1087,6 +1117,7 @@ class StorageManager:
             "adapters": adapters,
         }
 
+    @deprecated_interface()
     def reconfigurable_l2_backends(self) -> set[str]:
         """Return the ``type_name`` of every L2 adapter that supports runtime
         reconfiguration.
@@ -1123,6 +1154,7 @@ class StorageManager:
                 )
             )
 
+    @deprecated_interface()
     def reconfigure_l2_adapter(
         self,
         adapter_index: int,

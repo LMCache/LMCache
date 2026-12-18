@@ -666,6 +666,10 @@ class L2AdapterInterface(ABC):
         """
         Delete a batch of objects from L2 storage.
 
+        Synchronous, non-blocking, submit-only function that submits a
+        delete request. Deletion is best-effort and whether the keys are
+        deleted is indicated by cache events.
+
         Args:
             keys (list[ObjectKey]): The keys of the objects to delete.
 
