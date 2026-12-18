@@ -27,6 +27,7 @@ from lmcache.v1.distributed.api import (
     ModuleMemoryCapacity,
     ObjectKey,
     PrefetchHandle,
+    PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
     Tier,
@@ -607,6 +608,12 @@ class StorageManager:
             total_requested_keys=len(spec.key_groups) * spec.group_size,
             submit_time=time.monotonic(),
             sliding_windows=tuple(row.sliding_window_size for row in spec.key_groups),
+            # Under NO_LOCK the task keeps no lock to release on abandon.
+            _key_groups=(
+                tuple(spec.key_groups)
+                if spec.lock_mode == PrefetchLockMode.LOCK
+                else ()
+            ),
         )
 
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
@@ -648,35 +655,41 @@ class StorageManager:
             )
         return result
 
-    def abandon_prefetch_task(
-        self, handle: PrefetchHandle
-    ) -> dict[ObjectKey, L1ManagerId]:
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> None:
         """
         Give up a prefetch task whose status nobody will query.
+
+        This function will release and clean up all the pending read/write
+        locks of the task.
 
         Args:
             handle (PrefetchHandle): The handle of the prefetch task.
 
-        Returns:
-            The read locks the caller must release (e.g. with
-            finish_read), as key to the id of the L1 manager
-            holding it. Empty while the task is in progress, which then
-            releases them itself, and after its result was queried.
-
         Note:
-            Keys of a task older than their L1 manager's read-lock TTL are
-            left out: the lock has expired or been extended by other
-            readers, and releasing it could take a later reader's lock.
+            Read locks of a task older than their L1 manager's read-lock TTL
+            are left alone: they have expired, or other readers extended them,
+            and releasing them could take a later reader's lock.
         """
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
         )
+        if not l1_owners:
+            return
         task_age = time.monotonic() - handle.submit_time
-        return {
-            key: owner
-            for key, owner in l1_owners.items()
-            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
-        }
+        by_owner_and_locks: dict[tuple[L1ManagerId, int], list[ObjectKey]] = (
+            defaultdict(list)
+        )
+        # The owner map has no lock count, the rows the handle carries do.
+        for row in handle._key_groups:  # noqa: SLF001
+            for key in row.keys:
+                owner = l1_owners.get(key)
+                # A key outside the hit holds no lock.
+                if owner is None:
+                    continue
+                if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds:
+                    by_owner_and_locks[(owner, row.num_kv_readers)].append(key)
+        for (owner, read_locks), keys in by_owner_and_locks.items():
+            self._l1_managers_by_id[owner].finish_read(keys, read_locks=read_locks)
 
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None:
         """Refresh eviction recency in L1 *and* L2, without I/O.
