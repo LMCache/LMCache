@@ -27,7 +27,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
+from lmcache.v1.distributed.storage_manager import L1WriteCompletion
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -1057,13 +1057,12 @@ class LMCacheDrivenTransferModule(
         Notes:
             All-or-nothing. If ``gpu_block_ids`` do not fully cover every chunk
             ``key`` resolves to for every LMCache group (e.g. a caller/protocol
-            bug), a copy fails, or completion ownership is invalid, the whole
-            store is skipped and nothing is committed; a subsequent retrieve misses
-            and the engine recomputes. The boolean result reports whether the
-            store completed without such a failure.
-            On failure, reservations whose owners were captured are aborted
-            on the copy stream after queued GPU writes drain. If owner capture
-            fails, uncaptured reservations retain their write-TTL lifetime.
+            bug) or a copy fails, the whole store is skipped and nothing is
+            committed; a subsequent retrieve misses and the engine recomputes.
+            The boolean result reports whether the store completed without
+            such a failure.
+            On failure, the reservations are aborted on the copy stream after
+            queued GPU writes drain.
             A key addressing an unfull chunk (``key.has_unfull_chunk``) also
             stores that chunk in the same transaction; its block IDs follow
             the full chunks' in every group, and its mask entry comes last.
@@ -1236,11 +1235,14 @@ class LMCacheDrivenTransferModule(
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
+                    (
+                        reserved_dict,
+                        reserved_owners,
+                    ) = self._ctx.storage_manager.reserve_write(
                         keys_to_reserve, layout_desc
                     )
                     all_dict.update(reserved_dict)
-                    l1_owners.update(l1_owners_of(reserved_dict))
+                    l1_owners.update(reserved_owners)
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -1818,8 +1820,9 @@ class LMCacheDrivenTransferModule(
             key: The store key; it addresses the unfull chunk.
             obj_keys: The unfull chunk's object key per object group.
             block_ids: The unfull chunk's block IDs per kernel group.
-            l1_owners: Transaction owners, captured before each copy for abort
-                after the stream drains. Uncaptured reservations retain write TTL.
+            l1_owners: Receives the owner of each reserved key, recorded
+                before its copy so a failed store can abort it after the
+                stream drains.
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
@@ -1866,13 +1869,13 @@ class LMCacheDrivenTransferModule(
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
-            group_reserved = self._ctx.storage_manager.reserve_write(
+            group_reserved, group_owners = self._ctx.storage_manager.reserve_write(
                 [obj_key],
                 get_unfull_chunk_layout_desc(cache_context, obj_group_id),
                 is_temporary=is_temporary,
             )
             reserved.update(group_reserved)
-            l1_owners.update(l1_owners_of(group_reserved))
+            l1_owners.update(group_owners)
             memory_obj = reserved.get(obj_key)
             # Unreserved: already resident or out of memory.
             if memory_obj is None:

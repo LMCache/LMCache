@@ -24,7 +24,6 @@ from lmcache.v1.common.transfer_context import (
     ShmSlotDescriptor,
 )
 from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
-from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
@@ -259,7 +258,9 @@ class InlineTransferStrategy(TransferStrategy):
         Returns:
             ``True`` when every reserved object was written.
         """
-        reserved_dict = self._storage_manager.reserve_write(obj_keys, layout_desc)
+        reserved_dict, owners = self._storage_manager.reserve_write(
+            obj_keys, layout_desc
+        )
         written_keys: list[ObjectKey] = []
         try:
             for idx, obj_key in enumerate(obj_keys):
@@ -304,7 +305,7 @@ class InlineTransferStrategy(TransferStrategy):
             if written_keys:
                 self._storage_manager.finish_write(
                     written_keys,
-                    l1_owners=l1_owners_of({k: reserved_dict[k] for k in written_keys}),
+                    l1_owners={k: owners[k] for k in written_keys},
                 )
             # Abort reservations that were never written so their write
             # locks don't wedge later operations on the same keys and the
@@ -314,7 +315,7 @@ class InlineTransferStrategy(TransferStrategy):
             if leftover:
                 self._storage_manager.abort_write(
                     leftover,
-                    l1_owners_of({k: reserved_dict[k] for k in leftover}),
+                    {k: owners[k] for k in leftover},
                 )
 
         success = len(written_keys) == len(reserved_dict)
@@ -569,10 +570,9 @@ class ShmTransferStrategy(TransferStrategy):
             # Never reserve chunks the worker will not store (all-null engine
             # blocks): an unwritten slot would be committed as garbage.
             skip = set(skipped_chunks[gid]) if skipped_chunks else set()
-            reserved = self._storage_manager.reserve_write(
+            reserved, g_owners = self._storage_manager.reserve_write(
                 [k for idx, k in enumerate(g_keys) if idx not in skip], g_layout
             )
-            g_owners = l1_owners_of(reserved)
             g_reserved: list[ObjectKey] = []
             try:
                 for idx, obj_key in enumerate(g_keys):
