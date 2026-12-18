@@ -18,7 +18,6 @@ from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_inte
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
-    GroupedObjectKeys,
     L1BackendType,
     L1ManagerId,
     MemoryLayoutDesc,
@@ -269,11 +268,6 @@ class StorageManager:
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
-            # Key rows of each LOCK task whose result is neither queried nor
-            # abandoned yet: an abandon releases the read locks each row
-            # declared, which the controller's owner map does not carry.
-            self._unclaimed_prefetch_rows: dict[int, list[GroupedObjectKeys]] = {}
-            self._unclaimed_prefetch_rows_lock = threading.Lock()
 
             # L2 usage gauge — one observation per adapter, tagged by
             # ``l2_name``.  Parallel to the L1 ``l1_memory_usage_bytes`` gauge.
@@ -592,9 +586,6 @@ class StorageManager:
             is available as soon as this returns.
         """
         prefetch_request_id = self._prefetch_controller.submit_prefetch_request(spec)
-        if spec.lock_mode == PrefetchLockMode.LOCK:
-            with self._unclaimed_prefetch_rows_lock:
-                self._unclaimed_prefetch_rows[prefetch_request_id] = spec.key_groups
         logger.debug(
             "Prefetch request submitted: %d keys in %d groups "
             "(external_request_id=%s, prefetch_request_id=%d, "
@@ -612,6 +603,12 @@ class StorageManager:
             total_requested_keys=len(spec.key_groups) * spec.group_size,
             submit_time=time.monotonic(),
             sliding_windows=tuple(row.sliding_window_size for row in spec.key_groups),
+            # Under NO_LOCK the task keeps no lock to release on abandon.
+            _key_groups=(
+                tuple(spec.key_groups)
+                if spec.lock_mode == PrefetchLockMode.LOCK
+                else ()
+            ),
         )
 
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
@@ -636,8 +633,6 @@ class StorageManager:
         )
         if result is None:
             return None
-        with self._unclaimed_prefetch_rows_lock:
-            self._unclaimed_prefetch_rows.pop(handle.prefetch_request_id, None)
         total_hits = sum(row.popcount() for row in result.hit_cells)
         if total_hits > 0:
             elapsed_ms = (time.monotonic() - handle.submit_time) * 1000
@@ -676,8 +671,6 @@ class StorageManager:
             are left alone: they have expired, or other readers extended them,
             and releasing them could take a later reader's lock.
         """
-        with self._unclaimed_prefetch_rows_lock:
-            rows = self._unclaimed_prefetch_rows.pop(handle.prefetch_request_id, [])
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
         )
@@ -687,7 +680,8 @@ class StorageManager:
         by_owner_and_locks: dict[tuple[L1ManagerId, int], list[ObjectKey]] = (
             defaultdict(list)
         )
-        for row in rows:
+        # The owner map has no lock count, the rows the handle carries do.
+        for row in handle._key_groups:  # noqa: SLF001
             for key in row.keys:
                 owner = l1_owners.get(key)
                 # A key outside the hit holds no lock.

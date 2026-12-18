@@ -103,9 +103,10 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 
   A finished task older than its L1 manager's read-lock TTL releases nothing:
   that lock has expired or been extended by other readers, and releasing it
-  could take a later reader's lock. To release a finished task, the
-  StorageManager keeps each `LOCK` task's key rows from submit until the
-  result is queried or the task is abandoned.
+  could take a later reader's lock. The controller's owner map carries no
+  lock count, so the handle of a `LOCK` task carries the task's key rows in a
+  private field, which only the StorageManager reads. The rows live as long
+  as the caller's handle, and the StorageManager keeps no per-task state.
 - Validation happens in `PrefetchTaskSpec.__post_init__` and raises
   `ValueError`: empty `key_groups`, key groups of different sizes, and an
   unknown `fetching_policy`. `GroupedObjectKeys.__post_init__` rejects an
