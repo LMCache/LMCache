@@ -37,11 +37,12 @@ class _FakeSM:
         self._owner = owner
         self._missing = set(missing)
 
-    def reserve_write(self, **kw: Any) -> dict[Any, Any]:
+    def reserve_write(self, **kw: Any) -> tuple[dict[Any, Any], dict[Any, int]]:
         self.calls.append(("reserve_write", kw))
         if self._owner is None:
-            return {}
-        return {key: _FakeObj(self._owner) for key in kw["keys"]}
+            return {}, {}
+        keys = kw["keys"]
+        return {key: object() for key in keys}, {key: self._owner for key in keys}
 
     def finish_write(self, **kw: Any) -> None:
         self.calls.append(("finish_write", kw))
@@ -58,14 +59,6 @@ class _FakeSM:
         self.calls.append(("unsafe_read", {"keys": keys}))
         found = [k for k in keys if k not in self._missing]
         return found, [object() for _ in found]
-
-
-class _FakeObj:
-    def __init__(self, owner: int) -> None:
-        self._owner = owner
-
-    def get_l1_manager(self) -> int:
-        return self._owner
 
 
 def _key(i: int) -> ObjectKey:

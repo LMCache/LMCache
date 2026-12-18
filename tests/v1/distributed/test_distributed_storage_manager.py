@@ -49,7 +49,7 @@ if not torch_dev.is_available():
 
 try:
     # First Party
-    from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+    from lmcache.v1.distributed.storage_manager import StorageManager
 except ImportError:
     # Skip tests if L1Manager cannot be imported
     pytest.skip(
@@ -193,9 +193,9 @@ def write_keys_and_wait_for_l2(
     layout: MemoryLayoutDesc,
 ) -> None:
     """Write keys to L1 and wait for the L2 store to release its L1 locks."""
-    ret = sm.reserve_write(keys, layout)
+    ret, owners = sm.reserve_write(keys, layout)
     assert len(ret) == len(keys)
-    sm.finish_write(list(ret), l1_owners_of(ret))
+    sm.finish_write(list(ret), owners)
 
     adapter = sm._l2_adapters[0]
     ok = wait_for_condition(
@@ -244,12 +244,12 @@ class TestStorageManagerBasic:
         object_key = make_object_key(chunk_hash=12345)
 
         # Reserve space for the object
-        ret = storage_manager.reserve_write([object_key], basic_layout)
+        ret, owners = storage_manager.reserve_write([object_key], basic_layout)
         assert object_key in ret
         assert ret[object_key] is not None
 
         # Should not have any error
-        storage_manager.finish_write(list(ret), l1_owners_of(ret))
+        storage_manager.finish_write(list(ret), owners)
 
         storage_manager.close()
 
@@ -261,7 +261,7 @@ class TestStorageManagerBasic:
 
         keys = [make_object_key(i) for i in range(5)]
 
-        ret = storage_manager.reserve_write(keys, basic_layout)
+        ret, _ = storage_manager.reserve_write(keys, basic_layout)
 
         # All keys should be allocated
         assert len(ret) == len(keys)
@@ -277,7 +277,7 @@ class TestStorageManagerBasic:
 
         keys = [make_object_key(i) for i in range(20)]
 
-        ret = storage_manager.reserve_write(keys, large_layout)
+        ret, owners = storage_manager.reserve_write(keys, large_layout)
 
         # At least some of the keys could be allocated
         assert len(ret) < len(keys)
@@ -295,11 +295,11 @@ class TestStorageManagerBasic:
         object_keys = [make_object_key(i) for i in range(5)]
 
         # Write keys into storage manager
-        ret = storage_manager.reserve_write(object_keys, basic_layout)
+        ret, owners = storage_manager.reserve_write(object_keys, basic_layout)
         for key in object_keys:
             assert key in ret
             assert ret[key] is not None
-        storage_manager.finish_write(list(ret), l1_owners_of(ret))
+        storage_manager.finish_write(list(ret), owners)
 
         # Prefetch all the objects
         handle = storage_manager.submit_prefetch_task(
@@ -327,11 +327,11 @@ class TestStorageManagerBasic:
 
         # Write only some keys into storage manager
         keys_to_write = [object_keys[0], object_keys[1], object_keys[3], object_keys[4]]
-        ret = storage_manager.reserve_write(keys_to_write, basic_layout)
+        ret, owners = storage_manager.reserve_write(keys_to_write, basic_layout)
         for key in keys_to_write:
             assert key in ret
             assert ret[key] is not None
-        storage_manager.finish_write(list(ret), l1_owners_of(ret))
+        storage_manager.finish_write(list(ret), owners)
 
         # Prefetch all the objects
         handle = storage_manager.submit_prefetch_task(
@@ -358,11 +358,11 @@ class TestStorageManagerBasic:
         object_keys = [make_object_key(i) for i in range(3)]
 
         # Write keys into storage manager
-        ret = storage_manager.reserve_write(object_keys, basic_layout)
+        ret, owners = storage_manager.reserve_write(object_keys, basic_layout)
         for key in object_keys:
             assert key in ret
             assert ret[key] is not None
-        storage_manager.finish_write(list(ret), l1_owners_of(ret))
+        storage_manager.finish_write(list(ret), owners)
 
         # Prefetch all the objects
         handle = storage_manager.submit_prefetch_task(
@@ -399,11 +399,11 @@ class TestStorageManagerBasic:
         object_keys = [make_object_key(i) for i in range(5)]
 
         # Write all objects into storage manager
-        ret = storage_manager.reserve_write(object_keys, basic_layout)
+        ret, owners = storage_manager.reserve_write(object_keys, basic_layout)
         for key in object_keys:
             assert key in ret
             assert ret[key] is not None
-        storage_manager.finish_write(list(ret), l1_owners_of(ret))
+        storage_manager.finish_write(list(ret), owners)
 
         # Prefetch objects except the first one
         handle = storage_manager.submit_prefetch_task(
@@ -437,8 +437,8 @@ def test_abandon_prefetch_task_hands_over_unexpired_locks(
     belong to a later reader."""
     sm = StorageManager(basic_storage_manager_config)
     keys = [make_object_key(i) for i in range(3)]
-    ret = sm.reserve_write(keys, basic_layout)
-    sm.finish_write(list(ret), l1_owners_of(ret))
+    ret, owners = sm.reserve_write(keys, basic_layout)
+    sm.finish_write(list(ret), owners)
     handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
     task_age = task_age_ttls * basic_l1_config.read_ttl_seconds
 
@@ -473,9 +473,9 @@ class TestStorageManagerMultiReader:
         keys = [make_object_key(i) for i in range(3)]
 
         # Write keys
-        ret = sm.reserve_write(keys, basic_layout)
+        ret, owners = sm.reserve_write(keys, basic_layout)
         assert len(ret) == len(keys)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        sm.finish_write(list(ret), owners)
 
         num_kv_readers = 3
         handle = sm.submit_prefetch_task(
@@ -499,8 +499,8 @@ class TestStorageManagerMultiReader:
         sm = StorageManager(basic_storage_manager_config)
         keys = [make_object_key(i) for i in range(2)]
 
-        ret = sm.reserve_write(keys, basic_layout)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        ret, owners = sm.reserve_write(keys, basic_layout)
+        sm.finish_write(list(ret), owners)
 
         num_kv_readers = 4
         handle = sm.submit_prefetch_task(
@@ -536,8 +536,8 @@ class TestStorageManagerMultiReader:
         all_keys = [make_object_key(i) for i in range(5)]
         existing = [all_keys[i] for i in [0, 1, 3, 4]]
 
-        ret = sm.reserve_write(existing, basic_layout)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        ret, owners = sm.reserve_write(existing, basic_layout)
+        sm.finish_write(list(ret), owners)
 
         num_kv_readers = 2
         handle = sm.submit_prefetch_task(
@@ -563,8 +563,8 @@ class TestStorageManagerMultiReader:
         sm = StorageManager(basic_storage_manager_config)
         keys = [make_object_key(i) for i in range(3)]
 
-        ret = sm.reserve_write(keys, basic_layout)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        ret, owners = sm.reserve_write(keys, basic_layout)
+        sm.finish_write(list(ret), owners)
 
         handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
         hit = sm.query_prefetch_status(handle).hit_cells[0].count_leading_ones()
@@ -622,8 +622,8 @@ def test_rows_declare_their_own_reader_count(
         )
         for i in range(2)
     ]
-    ret = sm.reserve_write(shared + sharded, basic_layout)
-    sm.finish_write(list(ret), l1_owners_of(ret))
+    ret, owners = sm.reserve_write(shared + sharded, basic_layout)
+    sm.finish_write(list(ret), owners)
 
     handle = sm.submit_prefetch_task(
         PrefetchTaskSpec(
@@ -1115,9 +1115,9 @@ class TestFailureEventProduction:
             # not_found: the last key was never stored. write_locked: it is
             # stored but the caller holds no read lock on it.
             stored = keys if reason == "write_locked" else keys[:2]
-            ret = sm.reserve_write(stored, basic_layout)
+            ret, owners = sm.reserve_write(stored, basic_layout)
             assert len(ret) == len(stored)
-            sm.finish_write(list(ret), l1_owners_of(ret))
+            sm.finish_write(list(ret), owners)
             handle = sm.submit_prefetch_task(single_row_spec(keys[:2], basic_layout))
             assert wait_for_prefetch_status(sm, handle) == 2
 
@@ -1163,9 +1163,9 @@ class TestStorageManagerGroupedRows:
         }
         resident = [k for keys in rows_keys.values() for k in keys]
         resident.remove(rows_keys[(1, 1)][2])
-        ret = sm.reserve_write(resident, basic_layout)
+        ret, owners = sm.reserve_write(resident, basic_layout)
         assert len(ret) == len(resident)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        sm.finish_write(list(ret), owners)
 
         spec = PrefetchTaskSpec(
             key_groups=[
@@ -1220,8 +1220,8 @@ class TestStorageManagerGroupedRows:
         g1_keys = [make_object_key(10 + c) for c in range(3)]
         # Resident: group 0 chunk 1; group 1 chunks 0 and 2.
         resident = [g0_keys[1], g1_keys[0], g1_keys[2]]
-        ret = sm.reserve_write(resident, basic_layout)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        ret, owners = sm.reserve_write(resident, basic_layout)
+        sm.finish_write(list(ret), owners)
 
         handle = sm.submit_prefetch_task(
             PrefetchTaskSpec(
@@ -1263,8 +1263,8 @@ class TestStorageManagerSparsePrefetch:
         all_keys = [make_object_key(i) for i in range(5)]
         # Write {0,1,3,4}; key 2 is the gap.
         existing = [all_keys[i] for i in (0, 1, 3, 4)]
-        ret = sm.reserve_write(existing, basic_layout)
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        ret, owners = sm.reserve_write(existing, basic_layout)
+        sm.finish_write(list(ret), owners)
 
         handle = sm.submit_prefetch_task(
             single_row_spec(all_keys, basic_layout, fetching_policy="full")

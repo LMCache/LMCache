@@ -149,8 +149,9 @@ include every configured manager, a shadow L1 of borrowed views among them
 (`StorageManagerConfig.write_policy`, default `"default"`; there is no CLI
 flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
-group in its selected manager. A key its L1 cannot allocate is omitted from
-the result: there is no overflow to another L1. The default policy sends every
+group in its selected manager. It returns two dicts with the same keys: the
+reserved objects and the L1 manager that holds each reservation. A key its L1
+cannot allocate is omitted from both: there is no overflow to another L1. The default policy sends every
 key to the first L1 in placement order, except unfull-chunk keys
 (`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
 `StorageManagerConfig` appends that L1 to `l1_manager_configs` when
@@ -171,9 +172,8 @@ a writer tag, key field, or serialized `MemoryObjMetadata` field. The manager
 registry is O(managers); there is no second object-to-owner table.
 
 ```text
-reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
+reserve_write(keys, layout) -> ({key: MemoryObj}, l1_owners {key: l1_manager_id})
                 |
-                | l1_owners = l1_owners_of(objects)   {key: l1_manager_id}
                 v
    GPU copy completes on stream; the callback (kind "finish_write")
    carries the owners dict as its msgpack payload, never a MemoryObj
@@ -185,24 +185,21 @@ reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
 
 `finish_write(keys, l1_owners)` takes the owners the way
 `finish_read` does, but requires them: every caller holds the
-objects `reserve_write` returned, so there is no owner-less completion. The
-caller builds `l1_owners` from those objects with the module-level
-`l1_owners_of(objects)` (it reads `MemoryObj.get_l1_manager()` and raises
-`ValueError` for an unowned object), so completion never re-runs the policy
-and the storage manager keeps no per-key state. A key whose owner is missing
-or unregistered raises `ValueError`. The stream callbacks in
+owners `reserve_write` returned with the objects, so there is no owner-less
+completion. `reserve_write` takes them from the policy's placement, so
+completion never re-runs the policy, callers never derive owners from the
+objects, and the storage manager keeps no per-key state. A key whose owner is
+missing or unregistered raises `ValueError`. The stream callbacks in
 `lmcache_driven_transfer` and `qstore`
 submit kind `"finish_write"` with the owners dict; the shared-memory store
 path keeps the same dict in its pending-write table. Existing staging and
 stream ordering retain allocations. The owner tag is neither a lifetime pin
 nor a write generation and adds no stale-callback or crash-recovery guarantee.
 
-The LMCache-driven store captures owners after each reservation, inside its
-failure boundary. A copy or ownership failure skips admission and reports
+The LMCache-driven store records the owners of each reservation before its
+copy, inside its failure boundary. A copy failure skips admission and reports
 `MP_STORE_END` with zero stored objects. The stream queues `abort_write` for
-reservations whose owners were captured, releasing them only after queued GPU
-writes drain. If `l1_owners_of` raises, reservations without captured owners
-retain their write-TTL lifetime; they cannot be safely routed for an abort.
+the reservations, releasing them only after queued GPU writes drain.
 
 `prepare_read_completion` and `finish_read_by_owner` (typed with
 `L1WriteCompletion`) are the read-side pair from before this design. They

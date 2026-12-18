@@ -42,7 +42,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability import event_bus as event_bus_module
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
@@ -163,13 +163,13 @@ class _Harness:
         self.bus.subscribe(EventType.L2_KEYS_STORED, on_l2_stored)
         writer = StorageManager(_storage_config(self.l2_dir))
         try:
-            reserved = writer.reserve_write(keys, LAYOUT)
+            reserved, owners = writer.reserve_write(keys, LAYOUT)
             assert set(reserved) == set(keys)
             for memory in reserved.values():
                 tensor = memory.get_tensor(0)
                 assert tensor is not None
                 tensor.fill_(1)
-            writer.finish_write(keys, l1_owners_of(reserved))
+            writer.finish_write(keys, owners)
             assert all_in_l2.wait(WAIT_SECONDS), "the writer never reached the L2"
         finally:
             writer.close()

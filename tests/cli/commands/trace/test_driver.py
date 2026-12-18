@@ -39,7 +39,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.mp_observability.trace.decorator import (
     publish_call_event,
@@ -184,8 +184,8 @@ class TestRecordReplayRoundtrip:
 
         def script(sm: StorageManager) -> None:
             """Record a complete read cycle."""
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             sm.submit_prefetch_task(single_row_spec(keys, layout))
             _legacy_read(sm, keys)
             sm.finish_read(keys)
@@ -228,9 +228,9 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             assert len(reserved) == 3
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -251,8 +251,8 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
             assert handle is not None
             assert _legacy_read(sm, keys) == 3
@@ -285,8 +285,8 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -384,9 +384,9 @@ class TestPacing:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             time.sleep(0.05)  # force a gap
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
