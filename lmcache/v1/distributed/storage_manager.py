@@ -300,10 +300,13 @@ class StorageManager:
                 when its last read lock is released, and never offloads it
                 to L2.
         Returns:
-            A pair of dictionaries with the same keys. The first maps each
-            reserved key to its memory object, the second to the L1 manager
-            that holds the reservation, which is the ``l1_owners`` that
-            :meth:`finish_write` and :meth:`abort_write` take for the key.
+            A pair of dictionaries with the same keys:
+
+            - The first maps each reserved key to its memory object.
+            - The second maps each reserved key to the L1 manager that holds
+              the reservation, which is the ``l1_owners`` that
+              :meth:`finish_write` and :meth:`abort_write` take for the key.
+
             Keys that could not be reserved (e.g., out of memory or write
             conflict) are in neither dictionary.
 
