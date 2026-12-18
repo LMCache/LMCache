@@ -323,8 +323,22 @@ def test_finish_write_and_reserve_read_hands_back_a_locked_object(
     assert l1.finish_read([key(3)]) == {key(3): L1Error.SUCCESS}
 
 
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_rust_rejects_competing_tagged_writer(l1: L1ManagerInterface) -> None:
+    obj_key = key(4)
+    first = l1.reserve_write([obj_key], [False], LAYOUT, tag="a")
+    assert first[obj_key][0] is L1Error.SUCCESS
+    second = l1.reserve_write([obj_key], [False], LAYOUT, tag="b")
+    assert second[obj_key] == (L1Error.KEY_NOT_WRITABLE, None)
+    assert l1.finish_write([obj_key], tag="a") == {obj_key: L1Error.SUCCESS}
+    resident = l1.reserve_write(
+        [obj_key], [False], LAYOUT, tag="b", allow_resident=True
+    )
+    assert resident[obj_key] == (L1Error.KEY_NOT_WRITABLE, None)
+
+
 @both
-def test_tags_are_independent_writers(l1: L1ManagerInterface) -> None:
+def test_only_reserving_tag_can_finish_write(l1: L1ManagerInterface) -> None:
     assert l1.reserve_write([key(4)], [False], LAYOUT, tag="a")[key(4)][0] is (
         L1Error.SUCCESS
     )
