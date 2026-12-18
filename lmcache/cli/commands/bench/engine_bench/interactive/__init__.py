@@ -16,6 +16,7 @@ from lmcache.cli.commands.bench.engine_bench.interactive.schema import (
     ConfigItem,
 )
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
+    CLI_CARRYOVER_ATTRS,
     InteractiveState,
 )
 from lmcache.cli.commands.bench.engine_bench.interactive.terminal import (
@@ -29,6 +30,7 @@ from lmcache.cli.commands.bench.engine_bench.interactive.terminal import (
     prompt_number,
     prompt_text,
 )
+from lmcache.cli.http import lmcache_auth_headers
 
 __all__ = ["run_interactive"]
 
@@ -167,12 +169,15 @@ def _prompt_action(allow_back: bool) -> object:
     )
 
 
-def _resolve_before_export(state: InteractiveState) -> None:
+def _resolve_before_export(state: InteractiveState, args: argparse.Namespace) -> None:
     """Resolve tokens_per_gb_kvcache and model before exporting.
 
     If the user provided an LMCache URL, query the server to get
     ``tokens_per_gb_kvcache`` so the exported config is standalone.
     If the model is empty and an engine URL is available, auto-detect it.
+    The LMCache key named by *args* is loaded only for that query, so
+    setup never needs a usable key when it does not contact LMCache, and
+    the key is never exported.
     """
     # First Party
     from lmcache.cli.commands.bench.engine_bench.config import (
@@ -195,7 +200,9 @@ def _resolve_before_export(state: InteractiveState) -> None:
     lmcache_url = state.get("lmcache_url", "")
     if lmcache_url and not state.is_set("tokens_per_gb_kvcache"):
         try:
-            tokens = resolve_tokens_per_gb(lmcache_url, model)
+            tokens = resolve_tokens_per_gb(
+                lmcache_url, model, lmcache_auth_headers(args)
+            )
             state.set("tokens_per_gb_kvcache", tokens)
         except RuntimeError as e:
             print(
@@ -204,9 +211,9 @@ def _resolve_before_export(state: InteractiveState) -> None:
             )
 
 
-def _handle_export(state: InteractiveState) -> None:
+def _handle_export(state: InteractiveState, args: argparse.Namespace) -> None:
     """Prompt for filename, resolve values, save JSON, and exit."""
-    _resolve_before_export(state)
+    _resolve_before_export(state, args)
     # No allow_back here, so the return is always a plain string.
     filename = cast(
         str,
@@ -281,7 +288,7 @@ def _gate_text(section: str, state: InteractiveState) -> tuple[str, str]:
     return _GATE_TEXT[section]
 
 
-def _gather_config(state: InteractiveState) -> bool:
+def _gather_config(state: InteractiveState, args: argparse.Namespace) -> bool:
     """Drive the question loop until the user starts, exports, or quits.
 
     Walks required items, the general/workload gates, and the summary, while
@@ -289,7 +296,8 @@ def _gather_config(state: InteractiveState) -> bool:
     are tracked outside ``state`` so they never leak into the exported config.
 
     Returns True to start the benchmark, False to quit.  Exits the process
-    directly on export.
+    directly on export.  *args* are the command-line arguments, used to load
+    the LMCache key if an export queries the LMCache server.
     """
     gates: dict[str, str] = {}
     # Trail of committed answers, for stepping back.  Item keys are stored as
@@ -313,7 +321,7 @@ def _gather_config(state: InteractiveState) -> bool:
                 step_back()
                 continue
             if action == "export":
-                _handle_export(state)  # exits
+                _handle_export(state, args)  # exits
             return action == "start"
 
         if isinstance(question, ConfigItem):
@@ -360,7 +368,7 @@ def run_interactive(args: argparse.Namespace) -> argparse.Namespace:
     print(f"  {YELLOW}Type < to go back · Ctrl-C to exit{RESET}")
 
     try:
-        start = _gather_config(state)
+        start = _gather_config(state, args)
     except (KeyboardInterrupt, EOFError):
         print()
         print(f"  {YELLOW}Setup cancelled.{RESET}")
@@ -371,9 +379,8 @@ def run_interactive(args: argparse.Namespace) -> argparse.Namespace:
         print(f"  {YELLOW}Quit without running.{RESET}")
         sys.exit(0)
 
-    # Carry over output settings from original CLI args
     ns = state.to_namespace()
-    for attr in ("output_dir", "seed", "no_csv", "json", "quiet", "format", "output"):
+    for attr in CLI_CARRYOVER_ATTRS:
         cli_val = getattr(args, attr, None)
         if cli_val is not None:
             setattr(ns, attr, cli_val)

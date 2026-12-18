@@ -60,6 +60,16 @@ Requirements
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
   server refuses to start in those configurations.
+* **The same model name on every vLLM instance.** The model name is part of
+  every cache key, so vLLM instances share KV only when they report the same
+  model name.
+
+  To check, compare the ``model_name`` label on each server's ``/metrics``
+  endpoint:
+
+  .. code-block:: bash
+
+     curl -s http://<server>:<http-port>/metrics | grep -o 'model_name="[^"]*"' | sort -u
 
 Configuration
 -------------
@@ -285,6 +295,16 @@ example). You can also list the fleet from the coordinator:
 .. code-block:: bash
 
    curl -s http://127.0.0.1:9300/instances | python3 -m json.tool
+
+Each server's ``/status`` also lists one ``P2PL2Adapter`` per peer under
+``storage_manager.l2_adapters``, identified by ``peer_mq_server_url``. Its
+``loaded_objects`` and ``loaded_bytes`` count the objects whose load from that
+peer was reported successful, and their payload size (the transfer itself is
+rounded up to the transfer alignment). Comparing how much each adapter's
+counters grow over the same interval shows which peers serve this server's
+loads. They count from when the adapter was created, so they restart if the
+peer's adapter is removed and added again. Loads that time out or fail are not counted, and neither are reads
+through ``p2p_gdr`` adapters.
 
 With ``LMCACHE_LOG_LEVEL=DEBUG``, each server logs ``Added P2P adapter ... for
 peer <instance-id>`` when it connects to a peer, and ``Removed P2P adapter ...``

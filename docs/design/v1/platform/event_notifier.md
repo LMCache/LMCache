@@ -183,7 +183,7 @@ change.
 
 ## Testing
 
-Unit tests live in `tests/v1/test_event_notifier.py`. They cover:
+Unit tests live in `tests/v1/platform/test_event_notifier.py`. They cover:
 
 - **`TestEventNotifierAPI`** — platform-agnostic contract:
   factory returns an `EventNotifier` subclass; `fileno()` returns a

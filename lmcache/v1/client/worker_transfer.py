@@ -347,6 +347,7 @@ class TransferContext(ABC):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the server and wait for ACK.
 
@@ -609,6 +610,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register the worker KV cache with the LMCache server.
 
@@ -652,6 +654,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     None,
                     lmcache_chunk_tokens,
                     self._worker_set_id,
+                    engine_id,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -953,6 +956,7 @@ class EngineDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the engine-driven context server.
 
@@ -1131,6 +1135,7 @@ class EngineDrivenTransferContext(TransferContext):
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
                     worker_set_id=self._worker_set_id,
+                    engine_id=engine_id,
                 )
             )
         )

@@ -9,6 +9,9 @@ DTYPE_MAP in tests.
 # Standard
 import argparse
 
+# First Party
+from lmcache.cli.http import add_api_key_file_arg
+
 _DEFAULT_SHAPE_SPEC = "(2,1024,16,8,128):float16:32"
 
 
@@ -201,6 +204,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
             "empty disables it; engine_driven mode skips HTTP checks"
         ),
     )
+    add_api_key_file_arg(parser)
 
     prof = parser.add_argument_group(
         "server profiling",

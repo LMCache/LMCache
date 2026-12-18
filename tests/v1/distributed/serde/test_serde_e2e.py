@@ -257,7 +257,7 @@ class TestSerdeRoundTrip:
             assert objs is not None
             assert len(objs) == 5
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         sm.close()
 
     def test_no_memory_leak_after_full_cycle(self) -> None:
@@ -276,7 +276,7 @@ class TestSerdeRoundTrip:
         assert hits == 3
 
         # Release read locks
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         # L1 should have objects (temporary prefetch results auto-delete on
         # finish_read), so memory should be back to 0.
@@ -318,7 +318,7 @@ class TestSerdeDisabled:
             assert objs is not None
             assert len(objs) == 5
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         sm.close()
 
     def test_no_memory_leak_without_serde(self) -> None:
@@ -334,7 +334,7 @@ class TestSerdeDisabled:
         handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
         hits = wait_for_prefetch_status(sm, handle)
         assert hits == 3
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         ok = wait_for_condition(
             lambda: get_l1_memory_used(sm) == 0,
@@ -371,7 +371,7 @@ class TestSerdePartialPrefix:
         assert hits is not None
         assert hits == 2, f"Expected prefix of 2, got {hits}"
 
-        sm.finish_read_prefetched(all_keys[:hits])
+        sm.finish_read(all_keys[:hits])
         sm.close()
 
 
@@ -401,7 +401,7 @@ class TestSerdeMemoryStress:
             handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
             hits = wait_for_prefetch_status(sm, handle)
             assert hits == 3, f"Cycle {cycle}: expected 3 hits, got {hits}"
-            sm.finish_read_prefetched(keys)
+            sm.finish_read(keys)
 
             ok = wait_for_condition(
                 lambda: get_l1_memory_used(sm) == 0,
@@ -493,7 +493,7 @@ class TestSerdeBufferBounds:
             assert objs is not None
             assert len(objs) == num_keys
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         # Verify no memory leak (temp buffers fully cleaned up)
         ok = wait_for_condition(

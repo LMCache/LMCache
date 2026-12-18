@@ -18,6 +18,9 @@ SHA and explain why the cumulative changes did not require a new guide. -->
 
 - [ ] this PR contains user facing changes - docs added
 - [ ] this PR contains unit tests
+- [ ] this PR adds a public class or function, or changes the arguments of an
+      existing public function (coding standard Section 4.7) - approved issue or
+      design doc: <!-- link; the approver must be a CODEOWNER of the path -->
 
 **CI scope after "Ready for review"**:
 <!-- While the PR is a draft, CI runs only the CPU unit tests on Python 3.12.
