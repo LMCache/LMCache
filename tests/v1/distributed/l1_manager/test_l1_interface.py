@@ -265,6 +265,7 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
 def test_prefetch_budget_uses_logical_bytes_for_mixed_objects(
     l1: L1ManagerInterface,
 ) -> None:
+    assert isinstance(l1, DramL1Manager)
     keys = [key(6), key(7)]
     large = MemoryLayoutDesc([torch.Size([2 * ALIGN])], [torch.uint8])
     l1.reserve_write(keys[:1], [False], large)

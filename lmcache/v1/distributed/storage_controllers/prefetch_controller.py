@@ -85,6 +85,14 @@ PrefetchRequestId = int
 # Helper functions
 
 
+def _exceeds_prefetch_budget(manager: L1ManagerInterface, budget: float) -> bool:
+    """Use the optional allocation bound, or query the exact charge on other L1s."""
+    check = getattr(manager, "prefetch_locked_bytes_exceed", None)
+    if check is None:
+        return manager.get_prefetch_locked_bytes() > budget
+    return bool(check(budget))
+
+
 def _get_prefetch_write_tag(request_id: PrefetchRequestId) -> str:
     """Return the L1 write tag of one prefetch request.
 
@@ -1303,7 +1311,7 @@ class PrefetchController(StorageControllerInterface):
                 # On idle, an oversized request may start if all remaining
                 # prefetch locks belong to its own lookup.
                 locked_budget = 0
-            if l1_manager.prefetch_locked_bytes_exceed(locked_budget + spec.held_bytes):
+            if _exceeds_prefetch_budget(l1_manager, locked_budget + spec.held_bytes):
                 return False
         return True
 
