@@ -8,6 +8,7 @@ commands, and HTTP endpoints.
    :maxdepth: 1
 
    contributing
+   release_process
    integration
    extending_lmcache/storage_plugins
    usage/index

@@ -1,0 +1,803 @@
+name: Automated RC and Stable Release
+
+on:
+  schedule:
+    - cron: "0 2 */2 * *" # Every 2 days at 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Release operation to execute
+        required: true
+        type: choice
+        default: dry_run
+        options:
+          - dry_run
+          - run_rc
+          - promote_stable
+          - resume_stable
+      candidate_rc_tag:
+        description: Candidate RC tag for promote_stable or resume_stable (e.g. v0.6.0rc2)
+        required: false
+        type: string
+        default: ""
+      approved_sha:
+        description: Full 40-char commit SHA approved for promotion/resume
+        required: false
+        type: string
+        default: ""
+      target_version_override:
+        description: Explicit target stable version override (e.g. 0.6.0)
+        required: false
+        type: string
+        default: ""
+      confirm_downgrade:
+        description: Confirm explicit version downgrade below active RC base
+        required: false
+        type: boolean
+        default: false
+
+env:
+  LC_ALL: en_US.UTF-8
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan release cycle
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+    outputs:
+      mode: ${{ steps.compute.outputs.mode }}
+      decision: ${{ steps.compute.outputs.decision }}
+      target_version: ${{ steps.compute.outputs.target_version }}
+      next_rc_tag: ${{ steps.compute.outputs.next_rc_tag }}
+      target_sha: ${{ steps.compute.outputs.target_sha }}
+      latest_stable: ${{ steps.compute.outputs.latest_stable }}
+      prev_rc_tag: ${{ steps.compute.outputs.prev_rc_tag }}
+      should_cut_rc: ${{ steps.compute.outputs.should_cut_rc }}
+      is_dry_run: ${{ steps.compute.outputs.is_dry_run }}
+      draft_release_id: ${{ steps.compute.outputs.draft_release_id }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Scan release state and compute plan
+        id: compute
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_OVERRIDE: ${{ inputs.target_version_override }}
+          INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
+        run: |
+          set -euo pipefail
+          mode="run_rc"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            mode="${INPUT_ACTION:-dry_run}"
+          fi
+          is_dry_run="false"
+          if [[ "${mode}" == "dry_run" ]]; then
+            is_dry_run="true"
+          fi
+
+          python3 - <<'PY' > /tmp/plan_summary.env
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts/release")
+          from notes_and_draft import parse_release_control
+          from state_and_version import ReleaseTag, plan_rc_cycle
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dev_sha = subprocess.check_output(
+              ["git", "rev-parse", "origin/dev"], text=True
+          ).strip()
+          raw_tags = subprocess.check_output(
+              ["git", "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/tags"],
+              text=True,
+          )
+          tags = {}
+          stable_tags = []
+          rc_tags = []
+          for line in raw_tags.splitlines():
+              if not line.strip():
+                  continue
+              name, sha = line.split(" ", 1)
+              tags[name] = sha.strip()
+              try:
+                  parsed = ReleaseTag.parse(name)
+              except ValueError:
+                  continue
+              if parsed.is_stable:
+                  stable_tags.append(parsed)
+              else:
+                  rc_tags.append(parsed)
+
+          latest_stable = (
+              max(stable_tags).tag_name() if stable_tags else "v0.0.0"
+          )
+          active_rc = max(rc_tags).tag_name() if rc_tags else None
+          active_rc_sha = tags.get(active_rc) if active_rc else None
+
+          releases_json = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+              )
+          )
+          draft_rel = next(
+              (r for r in releases_json if r.get("draft")),
+              None,
+          )
+          published_stable = next(
+              (
+                  r
+                  for r in releases_json
+                  if not r.get("draft") and r.get("tag_name") == latest_stable
+              ),
+              None,
+          )
+          ctrl = parse_release_control((draft_rel or {}).get("body"))
+          override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
+          confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "false") == "true"
+
+          plan = plan_rc_cycle(
+              latest_stable=latest_stable,
+              dev_head_sha=dev_sha,
+              active_rc_tag=active_rc,
+              active_rc_sha=active_rc_sha,
+              cumulative_prs=[],
+              tags=tags,
+              draft_release=draft_rel,
+              published_stable=published_stable,
+              draft_override=override,
+              confirm_downgrade=confirm_dg,
+              frozen=ctrl.freeze_rc,
+          )
+          Path("/tmp/release_plan.json").write_text(
+              json.dumps(
+                  {
+                      "decision": plan.decision,
+                      "should_cut_rc": plan.should_cut_rc,
+                      "latest_stable": plan.latest_stable,
+                      "target_version": plan.target_version,
+                      "next_rc_tag": plan.next_rc_tag or "",
+                      "target_sha": plan.target_sha,
+                      "prev_rc_tag": plan.prev_rc_tag or "",
+                      "draft_release_id": str((draft_rel or {}).get("id") or ""),
+                      "reason": plan.reason,
+                  },
+                  indent=2,
+              ),
+              encoding="utf-8",
+          )
+          print(f"decision={plan.decision}")
+          print(f"should_cut_rc={'true' if plan.should_cut_rc else 'false'}")
+          print(f"latest_stable={plan.latest_stable}")
+          print(f"target_version={plan.target_version}")
+          print(f"next_rc_tag={plan.next_rc_tag or ''}")
+          print(f"target_sha={plan.target_sha}")
+          print(f"prev_rc_tag={plan.prev_rc_tag or ''}")
+          print(f"draft_release_id={(draft_rel or {}).get('id') or ''}")
+          PY
+
+          {
+            echo "mode=${mode}"
+            echo "is_dry_run=${is_dry_run}"
+            cat /tmp/plan_summary.env
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Release Cycle Plan (${mode})"
+            echo '```json'
+            cat /tmp/release_plan.json
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-plan
+          path: /tmp/release_plan.json
+
+  generate-notes:
+    name: Generate sanitized release notes
+    needs: [plan]
+    if: >-
+      needs.plan.outputs.should_cut_rc == 'true' ||
+      needs.plan.outputs.mode == 'promote_stable' ||
+      needs.plan.outputs.is_dry_run == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Collect PRs and render sanitized notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
+          PREV_RC_TAG: ${{ needs.plan.outputs.prev_rc_tag }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          AI_ENABLED: ${{ vars.RELEASE_AI_ENABLED }}
+          AI_ENDPOINT: ${{ vars.RELEASE_AI_ENDPOINT }}
+          AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts/release")
+          from notes_and_draft import generate_release_notes
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          latest_stable = os.environ["LATEST_STABLE"]
+          prev_rc = os.environ["PREV_RC_TAG"] or None
+          target_version = os.environ["TARGET_VERSION"]
+          target_sha = os.environ["TARGET_SHA"]
+
+          def _prs_between(base_ref: str, head_ref: str) -> list[dict]:
+              if not base_ref or not head_ref:
+                  return []
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/compare/{base_ref}...{head_ref}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  return []
+              commits = json.loads(proc.stdout).get("commits", [])
+              seen = set()
+              out = []
+              for c in commits:
+                  msg = str(c.get("commit", {}).get("message", "")).splitlines()[0]
+                  sha = c.get("sha", "")
+                  if sha in seen:
+                      continue
+                  seen.add(sha)
+                  author = (c.get("author") or {}).get("login", "")
+                  out.append({"number": sha[:7], "title": msg, "author": author, "labels": []})
+              return out
+
+          inc_prs = _prs_between(prev_rc or latest_stable, target_sha)
+          cum_prs = _prs_between(latest_stable, target_sha)
+
+          use_ai = os.environ.get("AI_ENABLED") == "true"
+          res = generate_release_notes(
+              incremental_prs=inc_prs,
+              cumulative_prs=cum_prs,
+              prev_rc=prev_rc,
+              latest_stable=latest_stable,
+              target_version=target_version,
+              ai_endpoint=os.environ.get("AI_ENDPOINT") if use_ai else None,
+              ai_api_key=os.environ.get("AI_API_KEY") if use_ai else None,
+          )
+          Path("/tmp/release_notes.json").write_text(
+              json.dumps(
+                  {
+                      "rc_notes": res.rc_notes,
+                      "stable_notes": res.stable_notes,
+                      "breaking_advisories": res.breaking_advisories,
+                      "used_ai": res.used_ai,
+                      "fallback_reason": res.fallback_reason,
+                  },
+                  indent=2,
+              ),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload sanitized release notes
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-notes-plan
+          path: /tmp/release_notes.json
+
+  rc-publish:
+    name: Create RC tag and update Draft Dashboard
+    needs: [plan, generate-notes]
+    if: >-
+      needs.plan.outputs.is_dry_run != 'true' &&
+      needs.plan.outputs.should_cut_rc == 'true' &&
+      github.repository == 'LMCache/LMCache' &&
+      vars.AUTO_RELEASE_ENABLED == 'true'
+    environment: rc-release
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download release notes plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-notes-plan
+          path: /tmp/notes
+
+      - name: Verify RC gate, re-check freeze, and publish Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
+          TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release/gates.py verify-pypi-target \
+            --mode rc \
+            --repository-url https://upload.pypi.org/legacy/
+
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts/release")
+          from notes_and_draft import merge_draft_dashboard, parse_release_control
+          from state_and_version import ReleaseState, render_manifest
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          next_rc = os.environ["NEXT_RC_TAG"]
+          target_ver = os.environ["TARGET_VERSION"]
+          target_sha = os.environ["TARGET_SHA"]
+          latest_stable = os.environ["LATEST_STABLE"]
+
+          releases = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+              )
+          )
+          draft = next((r for r in releases if r.get("draft")), None)
+          ctrl = parse_release_control((draft or {}).get("body"))
+          if ctrl.freeze_rc:
+              print("Draft became frozen before RC tag creation; aborting.", file=sys.stderr)
+              sys.exit(0)
+
+          notes_data = json.loads(
+              Path("/tmp/notes/release_notes.json").read_text(encoding="utf-8")
+          )
+          subprocess.check_call(
+              [
+                  "gh",
+                  "release",
+                  "create",
+                  next_rc,
+                  "--repo",
+                  repo,
+                  "--target",
+                  target_sha,
+                  "--title",
+                  next_rc,
+                  "--prerelease",
+                  "--latest=false",
+                  "--notes",
+                  notes_data["rc_notes"],
+              ]
+          )
+
+          manifest = {
+              "schema_version": 1,
+              "release_id": str((draft or {}).get("id") or "pending"),
+              "state": ReleaseState.RC_ACTIVE.value,
+              "version": target_ver,
+              "previous_stable": latest_stable.lstrip("v"),
+              "candidate": {
+                  "tag": next_rc,
+                  "source_sha": target_sha,
+                  "approved_sha": None,
+                  "frozen": False,
+              },
+              "artifacts": {},
+              "publication": {
+                  "stable_tag": False,
+                  "github_release": False,
+                  "docker_latest": False,
+              },
+          }
+          status_md = (
+              f"## Release Status\n"
+              f"- **Active Candidate:** `{next_rc}` (`{target_sha[:12]}`)\n"
+              f"- **Latest Stable:** `{latest_stable}`\n"
+              f"- **State:** `{ReleaseState.RC_ACTIVE.value}`"
+          )
+          merged = merge_draft_dashboard(
+              existing_body=(draft or {}).get("body"),
+              target_version=target_ver,
+              auto_notes=notes_data["stable_notes"],
+              auto_status=status_md,
+              manifest_block=render_manifest(manifest),
+              release_control=ctrl,
+          )
+          if draft:
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "PATCH",
+                      f"repos/{repo}/releases/{draft['id']}",
+                      "-f",
+                      f"body={merged}",
+                  ]
+              )
+          else:
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "release",
+                      "create",
+                      f"v{target_ver}",
+                      "--repo",
+                      repo,
+                      "--draft",
+                      "--target",
+                      target_sha,
+                      "--title",
+                      f"v{target_ver}",
+                      "--notes",
+                      merged,
+                  ]
+              )
+          PY
+
+  stable-approve:
+    name: Verify maintainer role and Environment approval
+    needs: [plan]
+    if: >-
+      needs.plan.outputs.is_dry_run != 'true' &&
+      (needs.plan.outputs.mode == 'promote_stable' ||
+      needs.plan.outputs.mode == 'resume_stable') &&
+      github.repository == 'LMCache/LMCache'
+    environment: stable-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Verify actor repository permission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          perm="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission')"
+          echo "Actor ${ACTOR} permission: ${perm}"
+          if [[ "${perm}" != "admin" && "${perm}" != "maintain" ]]; then
+            echo "::error::Actor ${ACTOR} lacks admin/maintain permission"
+            exit 1
+          fi
+
+  stable-promote:
+    name: Validate, persist manifest, tag, and promote Stable
+    needs: [plan, generate-notes, stable-approve]
+    if: >-
+      needs.plan.outputs.is_dry_run != 'true' &&
+      (needs.plan.outputs.mode == 'promote_stable' ||
+      needs.plan.outputs.mode == 'resume_stable') &&
+      github.repository == 'LMCache/LMCache'
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download release notes plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-notes-plan
+          path: /tmp/notes
+
+      - name: Validate candidate, persist manifest, tag, and promote Stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          LATEST_STABLE: ${{ needs.plan.outputs.latest_stable }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release/gates.py verify-pypi-target \
+            --mode "${MODE}" \
+            --repository-url https://upload.pypi.org/legacy/
+
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts/release")
+          from gates import inspect_dockerfile_pins, verify_stable_sha_pin
+          from notes_and_draft import merge_draft_dashboard
+          from state_and_version import (
+              ReleaseState,
+              parse_manifest,
+              render_manifest,
+              validate_promotion_candidate,
+          )
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          mode = os.environ["MODE"]
+          rc_tag = os.environ["CANDIDATE_RC_TAG"].strip()
+          approved_sha = os.environ["APPROVED_SHA"].strip().lower()
+          latest_stable = os.environ["LATEST_STABLE"]
+
+          def _tag_sha(tag: str) -> str | None:
+              proc = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              return proc.stdout.strip().lower() if proc.returncode == 0 else None
+
+          rc_sha = _tag_sha(rc_tag)
+          on_trusted_branch = (
+              subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", approved_sha, "origin/dev"],
+                  check=False,
+              ).returncode
+              == 0
+          )
+
+          releases = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=30"], text=True
+              )
+          )
+          draft = next((r for r in releases if r.get("draft")), None)
+          target_rel = draft
+          if target_rel is None and mode == "resume_stable":
+              target_rel = next(
+                  (
+                      r
+                      for r in releases
+                      if not r.get("draft")
+                      and not r.get("prerelease")
+                      and (parse_manifest(r.get("body")) or {}).get("candidate", {}).get("tag")
+                      == rc_tag
+                  ),
+                  None,
+              )
+          manifest = parse_manifest((target_rel or {}).get("body"))
+          draft_target = (target_rel or {}).get("tag_name") or (
+              f"v{manifest['version']}" if manifest else None
+          )
+          stable_ver = draft_target.lstrip("v") if draft_target else ""
+          existing_stable_sha = _tag_sha(f"v{stable_ver}") if stable_ver else None
+
+          val = validate_promotion_candidate(
+              action=mode,
+              candidate_rc_tag=rc_tag,
+              approved_sha=approved_sha,
+              rc_tag_sha=rc_sha,
+              draft_target_version=draft_target,
+              latest_stable=latest_stable,
+              trusted_branch_contains_sha=on_trusted_branch,
+              existing_stable_tag_sha=existing_stable_sha,
+              manifest=manifest,
+          )
+          if not val.valid:
+              print("Candidate validation failed:", val.errors, file=sys.stderr)
+              sys.exit(1)
+
+          dockerfile_text = subprocess.check_output(
+              ["git", "show", f"{approved_sha}:docker/Dockerfile"], text=True
+          )
+          df_gate = inspect_dockerfile_pins(
+              {"docker/Dockerfile": dockerfile_text}, is_stable=True
+          )
+          if not df_gate.passed:
+              print("Stable Dockerfile gate failed:", df_gate.blockers, file=sys.stderr)
+              sys.exit(1)
+
+          notes_data = json.loads(
+              Path("/tmp/notes/release_notes.json").read_text(encoding="utf-8")
+          )
+          stable_tag = f"v{val.target_version}"
+          rel_id = str((target_rel or {}).get("id") or "")
+
+          # Persist STABLE_PUBLISHING manifest BEFORE creating the immutable Stable tag.
+          pub_manifest = {
+              "schema_version": 1,
+              "release_id": rel_id,
+              "state": ReleaseState.STABLE_PUBLISHING.value,
+              "version": val.target_version,
+              "previous_stable": latest_stable.lstrip("v"),
+              "candidate": {
+                  "tag": rc_tag,
+                  "source_sha": rc_sha,
+                  "approved_sha": approved_sha,
+                  "frozen": True,
+              },
+              "artifacts": (manifest or {}).get("artifacts", {}),
+              "publication": {
+                  "stable_tag": existing_stable_sha is not None,
+                  "github_release": bool(
+                      target_rel and not target_rel.get("draft")
+                  ),
+                  "docker_latest": bool(
+                      (manifest or {}).get("publication", {}).get("docker_latest")
+                  ),
+              },
+          }
+          if target_rel:
+              publishing_body = merge_draft_dashboard(
+                  existing_body=target_rel.get("body"),
+                  target_version=val.target_version,
+                  auto_notes=notes_data["stable_notes"],
+                  auto_status=(
+                      f"## Release Status\n- **State:** "
+                      f"`{ReleaseState.STABLE_PUBLISHING.value}`"
+                  ),
+                  manifest_block=render_manifest(pub_manifest),
+              )
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "PATCH",
+                      f"repos/{repo}/releases/{rel_id}",
+                      "-f",
+                      f"body={publishing_body}",
+                  ]
+              )
+
+          if existing_stable_sha is None:
+              subprocess.check_call(
+                  ["git", "tag", "-a", stable_tag, approved_sha, "-m", stable_tag]
+              )
+              subprocess.check_call(["git", "push", "origin", f"refs/tags/{stable_tag}"])
+          final_stable_sha = _tag_sha(stable_tag) or ""
+          sha_gate = verify_stable_sha_pin(
+              approved_sha=approved_sha,
+              rc_tag_sha=rc_sha or "",
+              build_source_sha=approved_sha,
+              stable_tag_sha=final_stable_sha,
+          )
+          if not sha_gate.passed:
+              print("4-way SHA pin failed:", sha_gate.blockers, file=sys.stderr)
+              sys.exit(1)
+
+          # Step A: Publish GitHub Stable Release (idempotent across Draft and Published).
+          pub_manifest["publication"]["stable_tag"] = True
+          if target_rel and target_rel.get("draft"):
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "PATCH",
+                      f"repos/{repo}/releases/{rel_id}",
+                      "-f",
+                      f"tag_name={stable_tag}",
+                      "-F",
+                      "draft=false",
+                      "-F",
+                      "prerelease=false",
+                  ]
+              )
+          pub_manifest["publication"]["github_release"] = True
+
+          # Step B & C: Record completion by release_id (Docker latest handled by publish.yml).
+          pub_manifest["state"] = ReleaseState.STABLE_RELEASED.value
+          if target_rel:
+              final_body = merge_draft_dashboard(
+                  existing_body=target_rel.get("body"),
+                  target_version=val.target_version,
+                  auto_notes=notes_data["stable_notes"],
+                  auto_status=(
+                      f"## Release Status\n- **State:** "
+                      f"`{ReleaseState.STABLE_RELEASED.value}`\n"
+                      f"- **Stable Tag:** `{stable_tag}` (`{final_stable_sha[:12]}`)"
+                  ),
+                  manifest_block=render_manifest(pub_manifest),
+              )
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "PATCH",
+                      f"repos/{repo}/releases/{rel_id}",
+                      "-f",
+                      f"body={final_body}",
+                  ]
+              )
+          print(f"Promoted {stable_tag} at {final_stable_sha} (release_id={rel_id})")
+          PY
