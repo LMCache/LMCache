@@ -2,6 +2,8 @@
 """Tests for bench engine stats module."""
 
 # Standard
+from pathlib import Path
+from unittest.mock import patch
 import csv
 import json
 import threading
@@ -398,3 +400,93 @@ class TestStatsCollectorReset:
         stop_event.set()
         t.join()
         # No crash — that's the assertion
+
+
+class TestStatsCollectorTimingSnapshot:
+    def test_final_stats_and_export_json_use_frozen_snapshot(
+        self, tmp_path: Path
+    ) -> None:
+        with patch("time.monotonic", return_value=100.0):
+            c = StatsCollector()
+            c.reset()
+        c.on_request_finished(
+            _make_result(
+                request_id="r0",
+                num_input_tokens=1000,
+                num_output_tokens=100,
+            )
+        )
+        with patch("time.monotonic", return_value=101.0):
+            terminal = c.get_final_stats()
+
+        json_path = str(tmp_path / "summary.json")
+        with patch("time.monotonic", return_value=110.0):
+            c.export_json(json_path, _make_config())
+
+        exported = json.loads(Path(json_path).read_text())["results"]
+        assert terminal.elapsed_time == 1.0
+        assert exported["elapsed_time"] == 1.0
+        assert terminal.input_throughput == 1000.0
+        assert exported["input_throughput"] == 1000.0
+        assert terminal.output_throughput == 100.0
+        assert exported["output_throughput"] == 100.0
+
+    def test_stop_freezes_elapsed_time_and_reset_clears_it(self) -> None:
+        with patch("time.monotonic", return_value=100.0):
+            c = StatsCollector()
+        c.on_request_finished(
+            _make_result(
+                request_id="r0",
+                num_input_tokens=200,
+                num_output_tokens=50,
+            )
+        )
+        with patch("time.monotonic", return_value=102.0):
+            c.stop()
+        with patch("time.monotonic", return_value=110.0):
+            current = c.get_current_stats()
+            final = c.get_final_stats()
+
+        assert current.elapsed_time == 2.0
+        assert final.elapsed_time == 2.0
+        assert final.output_throughput == 25.0
+
+        # Subsequent run after reset restarts timing normally
+        with patch("time.monotonic", return_value=200.0):
+            c.reset()
+        c.on_request_finished(
+            _make_result(
+                request_id="r1",
+                num_input_tokens=300,
+                num_output_tokens=150,
+            )
+        )
+        with patch("time.monotonic", return_value=203.0):
+            next_final = c.get_final_stats()
+
+        assert next_final.elapsed_time == 3.0
+        assert next_final.output_throughput == 50.0
+
+    def test_stop_excludes_progress_monitor_shutdown_delay(self) -> None:
+        from lmcache.cli.commands.bench.engine_bench.progress import (
+            ProgressMonitor,
+        )
+
+        with patch("time.monotonic", return_value=100.0):
+            c = StatsCollector()
+        pm = ProgressMonitor(c, quiet=False)
+        pm.start()
+        c.on_request_finished(
+            _make_result(
+                request_id="r0",
+                num_input_tokens=100,
+                num_output_tokens=100,
+            )
+        )
+        with patch("time.monotonic", return_value=100.1):
+            c.stop()
+        # ProgressMonitor.stop() joins its 1s-sleep display thread
+        pm.stop()
+        final = c.get_final_stats()
+        assert abs(final.elapsed_time - 0.1) < 1e-9
+        assert abs(final.output_throughput - 1000.0) < 1e-6
