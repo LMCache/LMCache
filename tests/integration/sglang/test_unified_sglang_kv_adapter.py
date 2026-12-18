@@ -450,3 +450,552 @@ class TestSGLangUnifiedKVAdapter(unittest.TestCase):
                 )
             )
         )
+
+    def test_resolve_registered_groups_keeps_qsa_indexer_in_full_group(self) -> None:
+        """QSA compressed-K indexers stay in FULL with compressed row geometry."""
+        for indexer_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            with self.subTest(indexer_dtype=indexer_dtype):
+                full_k = [
+                    torch.zeros((32, 2, 16), dtype=torch.bfloat16) for _ in range(2)
+                ]
+                full_v = [
+                    torch.zeros((32, 2, 16), dtype=torch.bfloat16) for _ in range(2)
+                ]
+                qsa_k = [torch.zeros((8, 1, 16), dtype=indexer_dtype) for _ in range(2)]
+                conv = torch.zeros((5, 4, 8), dtype=torch.bfloat16)
+                kv_pool = SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=qsa_k,
+                    qsa_compress_ratio=4,
+                    qsa_compressed_page_size=4,
+                )
+                mamba_pool = SimpleNamespace(
+                    _unified_buffer=None,
+                    _sub_pool_name=None,
+                    _iter_transfer_state_entries=lambda conv=conv: iter(
+                        [("conv", conv, 1, 0)]
+                    ),
+                )
+                adapter = self._make_adapter(
+                    kv_pool=kv_pool,
+                    tree_components=(_ComponentType.FULL, _ComponentType.MAMBA),
+                    page_size=16,
+                    mamba_pool=mamba_pool,
+                    mamba_checkpoint_grid=16,
+                )
+
+                groups = adapter.resolve_registered_groups()
+
+                self.assertEqual([group.name for group in groups], ["full", "mamba"])
+                expected = (*full_k, *full_v, *qsa_k)
+                self.assertEqual(len(groups[0].kv_tensors), len(expected))
+                for actual, target in zip(groups[0].kv_tensors, expected, strict=True):
+                    self.assertIs(actual, target)
+                self.assertEqual(
+                    groups[0].tensor_rows_per_block, (16, 16, 16, 16, 4, 4)
+                )
+
+    def test_resolve_registered_groups_registers_mha_scale_buffers(self) -> None:
+        """FP4, NVFP4, and MXFP8 scale buffers fold into zero-copy page-native uint8."""
+        page_size = 16
+        token_rows = 32
+        num_blocks = token_rows // page_size
+
+        k_fp4 = [torch.zeros((token_rows, 2, 16), dtype=torch.uint8)]
+        v_fp4 = [torch.zeros((token_rows, 2, 16), dtype=torch.uint8)]
+        linear_3d_k = [torch.zeros((token_rows, 2, 2), dtype=torch.uint8)]
+        linear_3d_v = [torch.zeros((token_rows, 2, 2), dtype=torch.uint8)]
+        linear_2d_k = [torch.zeros((token_rows, 4), dtype=torch.uint8)]
+        linear_2d_v = [torch.zeros((token_rows, 4), dtype=torch.uint8)]
+        native_4d_k = [torch.zeros((num_blocks, 2, page_size, 2), dtype=torch.uint8)]
+        native_4d_v = [torch.zeros((num_blocks, 2, page_size, 2), dtype=torch.uint8)]
+        qsa_k = [torch.zeros((8, 1, 16), dtype=torch.bfloat16)]
+
+        cases: list[
+            tuple[
+                str,
+                object,
+                tuple[torch.Tensor, ...],
+                tuple[int, ...],
+                set[int],
+            ]
+        ] = [
+            (
+                "fp4_e4m3_block16",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=linear_3d_k,
+                    v_scale_buffer=linear_3d_v,
+                    native_k_scale_buffer=None,
+                    native_v_scale_buffer=None,
+                    kv_cache_layout="nhd",
+                ),
+                (*k_fp4, *v_fp4, *linear_3d_k, *linear_3d_v),
+                (page_size, page_size, 1, 1),
+                {2, 3},
+            ),
+            (
+                "fp4_mx_block16",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=linear_2d_k,
+                    v_scale_buffer=linear_2d_v,
+                    kv_cache_layout="nhd",
+                ),
+                (*k_fp4, *v_fp4, *linear_2d_k, *linear_2d_v),
+                (page_size, page_size, 1, 1),
+                {2, 3},
+            ),
+            (
+                "nvfp4_native_only",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=None,
+                    v_scale_buffer=None,
+                    native_k_scale_buffer=native_4d_k,
+                    native_v_scale_buffer=native_4d_v,
+                    kv_cache_layout="nhd",
+                ),
+                (*k_fp4, *v_fp4, *native_4d_k, *native_4d_v),
+                (page_size, page_size, 1, 1),
+                {2, 3},
+            ),
+            (
+                "nvfp4_mixed",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=linear_3d_k,
+                    v_scale_buffer=linear_3d_v,
+                    native_k_scale_buffer=native_4d_k,
+                    native_v_scale_buffer=native_4d_v,
+                    kv_cache_layout="nhd",
+                ),
+                (
+                    *k_fp4,
+                    *v_fp4,
+                    *linear_3d_k,
+                    *linear_3d_v,
+                    *native_4d_k,
+                    *native_4d_v,
+                ),
+                (page_size, page_size, 1, 1, 1, 1),
+                {2, 3, 4, 5},
+            ),
+            (
+                "qsa_with_fp4_e4m3_block16",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=k_fp4,
+                        v_buffer=v_fp4,
+                        k_scale_buffer=linear_3d_k,
+                        v_scale_buffer=linear_3d_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=qsa_k,
+                    qsa_compress_ratio=4,
+                    qsa_compressed_page_size=4,
+                ),
+                (*k_fp4, *v_fp4, *linear_3d_k, *linear_3d_v, *qsa_k),
+                (page_size, page_size, 1, 1, 4),
+                {2, 3},
+            ),
+        ]
+        if hasattr(torch, "float8_e8m0fnu"):
+            k_fp8 = [torch.zeros((token_rows, 2, 32), dtype=torch.float8_e4m3fn)]
+            v_fp8 = [torch.zeros((token_rows, 2, 32), dtype=torch.float8_e4m3fn)]
+            mxfp8_interleaved_k = [
+                torch.zeros((num_blocks, 2, 4, 4, 1), dtype=torch.float8_e8m0fnu)
+            ]
+            mxfp8_interleaved_v = [
+                torch.zeros((num_blocks, 2, 4, 4, 1), dtype=torch.float8_e8m0fnu)
+            ]
+            k_fp8_d96 = [torch.zeros((token_rows, 1, 96), dtype=torch.float8_e4m3fn)]
+            v_fp8_d96 = [torch.zeros((token_rows, 1, 96), dtype=torch.float8_e4m3fn)]
+            mxfp8_odd_k = [torch.zeros((token_rows, 1, 3), dtype=torch.float8_e8m0fnu)]
+            mxfp8_odd_v = [torch.zeros((token_rows, 1, 3), dtype=torch.float8_e8m0fnu)]
+            cases.extend(
+                [
+                    (
+                        "mxfp8_interleaved",
+                        SimpleNamespace(
+                            k_buffer=k_fp8,
+                            v_buffer=v_fp8,
+                            k_scale_buffer=mxfp8_interleaved_k,
+                            v_scale_buffer=mxfp8_interleaved_v,
+                            mxfp8_sf_interleaved=True,
+                            kv_cache_layout="nhd",
+                        ),
+                        (*k_fp8, *v_fp8, *mxfp8_interleaved_k, *mxfp8_interleaved_v),
+                        (page_size, page_size, 1, 1),
+                        {2, 3},
+                    ),
+                    (
+                        "mxfp8_odd_scale_dim_head_dim_96",
+                        SimpleNamespace(
+                            k_buffer=k_fp8_d96,
+                            v_buffer=v_fp8_d96,
+                            k_scale_buffer=mxfp8_odd_k,
+                            v_scale_buffer=mxfp8_odd_v,
+                            mxfp8_sf_interleaved=False,
+                            kv_cache_layout="nhd",
+                        ),
+                        (*k_fp8_d96, *v_fp8_d96, *mxfp8_odd_k, *mxfp8_odd_v),
+                        (page_size, page_size, 1, 1),
+                        {2, 3},
+                    ),
+                ]
+            )
+
+        for name, kv_pool, expected_tensors, expected_rows, folded_indices in cases:
+            with self.subTest(case=name):
+                adapter = self._make_adapter(
+                    kv_pool=kv_pool,
+                    tree_components=(_ComponentType.FULL,),
+                    page_size=page_size,
+                )
+                groups = adapter.resolve_registered_groups()
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(len(groups[0].kv_tensors), len(expected_tensors))
+                for idx, (actual, target) in enumerate(
+                    zip(groups[0].kv_tensors, expected_tensors, strict=True)
+                ):
+                    if idx in folded_indices:
+                        self.assertEqual(actual.dtype, torch.uint8)
+                        self.assertEqual(
+                            tuple(actual.shape),
+                            (num_blocks, target.nbytes // num_blocks),
+                        )
+                        self.assertEqual(actual.data_ptr(), target.data_ptr())
+                    else:
+                        self.assertIs(actual, target)
+                self.assertEqual(groups[0].tensor_rows_per_block, expected_rows)
+
+        with self.subTest(case="swa_with_native_and_linear_scales"):
+            swa_pool = SimpleNamespace(
+                k_buffer=k_fp4,
+                v_buffer=v_fp4,
+                k_scale_buffer=linear_3d_k,
+                v_scale_buffer=linear_3d_v,
+                native_k_scale_buffer=native_4d_k,
+                native_v_scale_buffer=native_4d_v,
+                kv_cache_layout="nhd",
+            )
+            kv_pool = SimpleNamespace(
+                full_kv_pool=SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    kv_cache_layout="nhd",
+                ),
+                swa_kv_pool=swa_pool,
+            )
+            adapter = self._make_adapter(
+                kv_pool=kv_pool,
+                tree_components=(_ComponentType.FULL, _ComponentType.SWA),
+                page_size=page_size,
+                sliding_window_size=20,
+            )
+            groups = adapter.resolve_registered_groups()
+            self.assertEqual([group.name for group in groups], ["full", "swa"])
+            self.assertEqual(
+                groups[1].tensor_rows_per_block,
+                (page_size, page_size, 1, 1, 1, 1),
+            )
+            self.assertEqual(len(groups[1].kv_tensors), 6)
+
+    def test_resolve_registered_groups_rejects_invalid_qsa_and_sharded_pools(
+        self,
+    ) -> None:
+        """Sharded pools and malformed QSA indexers fail closed."""
+        full_k = [torch.zeros((32, 2, 16), dtype=torch.bfloat16)]
+        full_v = [torch.zeros((32, 2, 16), dtype=torch.bfloat16)]
+        non_contig_qsa = torch.zeros((16, 1, 16), dtype=torch.bfloat16)[::2]
+
+        cases: tuple[tuple[str, object, int, type[Exception], str], ...] = (
+            (
+                "sharded_full_pool",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                        shard_size=2,
+                    ),
+                    qsa_compressed_k_buffer_pool=[
+                        torch.zeros((16, 1, 16), dtype=torch.bfloat16)
+                    ],
+                    qsa_compress_ratio=4,
+                    qsa_compressed_page_size=4,
+                ),
+                16,
+                NotImplementedError,
+                "page-interleaved sharded",
+            ),
+            (
+                "empty_qsa_buffers",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[],
+                    qsa_compress_ratio=4,
+                ),
+                16,
+                NotImplementedError,
+                "no compressed indexer buffers",
+            ),
+            (
+                "indivisible_compress_ratio",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=[torch.zeros((12, 2, 16), dtype=torch.bfloat16)],
+                        v_buffer=[torch.zeros((12, 2, 16), dtype=torch.bfloat16)],
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[
+                        torch.zeros((3, 1, 16), dtype=torch.bfloat16)
+                    ],
+                    qsa_compress_ratio=4,
+                ),
+                6,
+                ValueError,
+                "multiple of qsa_compress_ratio",
+            ),
+            (
+                "mismatched_compressed_page_size",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[
+                        torch.zeros((8, 1, 16), dtype=torch.bfloat16)
+                    ],
+                    qsa_compress_ratio=4,
+                    qsa_compressed_page_size=8,
+                ),
+                16,
+                ValueError,
+                "qsa_compressed_page_size",
+            ),
+            (
+                "wrong_qsa_dim",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[
+                        torch.zeros((8, 16), dtype=torch.bfloat16)
+                    ],
+                    qsa_compress_ratio=4,
+                ),
+                16,
+                NotImplementedError,
+                "3-D QSA compressed indexer",
+            ),
+            (
+                "non_contiguous_qsa",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[non_contig_qsa],
+                    qsa_compress_ratio=4,
+                ),
+                16,
+                NotImplementedError,
+                "contiguous QSA compressed indexer",
+            ),
+            (
+                "mismatched_qsa_capacity",
+                SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        k_buffer=full_k,
+                        v_buffer=full_v,
+                        kv_cache_layout="nhd",
+                    ),
+                    qsa_compressed_k_buffer_pool=[
+                        torch.zeros((12, 1, 16), dtype=torch.bfloat16)
+                    ],
+                    qsa_compress_ratio=4,
+                ),
+                16,
+                ValueError,
+                "capacity does not match FULL block count",
+            ),
+        )
+        for name, kv_pool, page_size, exc_type, message in cases:
+            with self.subTest(case=name):
+                adapter = self._make_adapter(
+                    kv_pool=kv_pool,
+                    tree_components=(_ComponentType.FULL,),
+                    page_size=page_size,
+                )
+                with self.assertRaisesRegex(exc_type, message):
+                    adapter.resolve_registered_groups()
+
+    def test_resolve_registered_groups_rejects_invalid_mha_scale_buffers(self) -> None:
+        """Malformed or unrecognized MHA scale buffer layouts fail closed."""
+        k_fp4 = [torch.zeros((32, 2, 16), dtype=torch.uint8)]
+        v_fp4 = [torch.zeros((32, 2, 16), dtype=torch.uint8)]
+        non_contig_scale = torch.zeros((64, 2, 2), dtype=torch.uint8)[::2]
+
+        cases: tuple[tuple[str, object, int, type[Exception], str], ...] = (
+            (
+                "unpaired_linear_scales",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=[torch.zeros((32, 2, 2), dtype=torch.uint8)],
+                    v_scale_buffer=None,
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "k_scale_buffer and v_scale_buffer together",
+            ),
+            (
+                "unpaired_native_scales",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    native_k_scale_buffer=[
+                        torch.zeros((2, 2, 16, 2), dtype=torch.uint8)
+                    ],
+                    native_v_scale_buffer=None,
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "native_k_scale_buffer and native_v_scale_buffer together",
+            ),
+            (
+                "layer_count_mismatch",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=[],
+                    v_scale_buffer=[],
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                ValueError,
+                "must match layer count",
+            ),
+            (
+                "non_contiguous_linear_scale",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=[non_contig_scale],
+                    v_scale_buffer=[torch.zeros((32, 2, 2), dtype=torch.uint8)],
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "contiguous MHA KV scale",
+            ),
+            (
+                "unexpected_linear_scale_rank",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=[torch.zeros((2, 2, 16, 2), dtype=torch.uint8)],
+                    v_scale_buffer=[torch.zeros((2, 2, 16, 2), dtype=torch.uint8)],
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "2-D or 3-D token-row MHA scale",
+            ),
+            (
+                "wrong_native_scale_page_count",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    native_k_scale_buffer=[
+                        torch.zeros((3, 2, 16, 2), dtype=torch.uint8)
+                    ],
+                    native_v_scale_buffer=[
+                        torch.zeros((3, 2, 16, 2), dtype=torch.uint8)
+                    ],
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "4-D page-native FP4 scale",
+            ),
+            (
+                "wrong_interleaved_mxfp8_rank",
+                SimpleNamespace(
+                    k_buffer=k_fp4,
+                    v_buffer=v_fp4,
+                    k_scale_buffer=[torch.zeros((2, 2, 16), dtype=torch.uint8)],
+                    v_scale_buffer=[torch.zeros((2, 2, 16), dtype=torch.uint8)],
+                    mxfp8_sf_interleaved=True,
+                    kv_cache_layout="nhd",
+                ),
+                16,
+                NotImplementedError,
+                "5-D page-native interleaved MXFP8",
+            ),
+            (
+                "unaligned_token_rows",
+                SimpleNamespace(
+                    k_buffer=[torch.zeros((10, 2, 16), dtype=torch.uint8)],
+                    v_buffer=[torch.zeros((10, 2, 16), dtype=torch.uint8)],
+                    k_scale_buffer=[torch.zeros((10, 2, 2), dtype=torch.uint8)],
+                    v_scale_buffer=[torch.zeros((10, 2, 2), dtype=torch.uint8)],
+                    kv_cache_layout="nhd",
+                ),
+                4,
+                ValueError,
+                "page-aligned",
+            ),
+            (
+                "odd_per_page_scale_bytes",
+                SimpleNamespace(
+                    k_buffer=[torch.zeros((4, 1, 48), dtype=torch.uint8)],
+                    v_buffer=[torch.zeros((4, 1, 48), dtype=torch.uint8)],
+                    k_scale_buffer=[torch.zeros((4, 1, 3), dtype=torch.uint8)],
+                    v_scale_buffer=[torch.zeros((4, 1, 3), dtype=torch.uint8)],
+                    kv_cache_layout="nhd",
+                ),
+                1,
+                NotImplementedError,
+                "even, non-empty per-page MHA scale byte widths",
+            ),
+            (
+                "scaled_mla_pool",
+                SimpleNamespace(
+                    kv_buffer=[torch.zeros((32, 1, 64), dtype=torch.uint8)],
+                    kv_scale_buffer=[torch.zeros((32, 1, 4), dtype=torch.uint8)],
+                ),
+                16,
+                NotImplementedError,
+                "scaled MLA pool",
+            ),
+        )
+        for name, kv_pool, page_size, exc_type, message in cases:
+            with self.subTest(case=name):
+                adapter = self._make_adapter(
+                    kv_pool=kv_pool,
+                    tree_components=(_ComponentType.FULL,),
+                    page_size=page_size,
+                )
+                with self.assertRaisesRegex(exc_type, message):
+                    adapter.resolve_registered_groups()

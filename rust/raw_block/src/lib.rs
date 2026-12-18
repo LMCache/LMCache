@@ -40,6 +40,15 @@ mod aligned_buf;
 
 use align::round_up;
 use aligned_buf::AlignedBuf;
+mod posix;
+mod sys;
+
+use posix::{fd_size_bytes, is_character_device, pread_into, pwrite_from_ptr, FdGuard};
+use sys::{
+    check_nvme_ioctl_result, os_err, NvmeIdNs, NvmeUringCmd, NVME_ADMIN_IDENTIFY,
+    NVME_IDENTIFY_CNS_NS, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID, NVME_IOCTL_IO_CMD,
+    NVME_IO_MGMT_RECV, NVME_IO_READ, NVME_IO_WRITE, NVME_URING_CMD_IO,
+};
 
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
@@ -122,111 +131,6 @@ impl IoUringWrapper {
         }
     }
 }
-
-// NVMe identify namespace data structure
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeIdNs {
-    nsze: u64,
-    ncap: u64,
-    nuse: u64,
-    nsfeat: u8,
-    nlbaf: u8,
-    flbas: u8,
-    mc: u8,
-    dpc: u8,
-    dps: u8,
-    nmic: u8,
-    rescap: u8,
-    fpi: u8,
-    dlfeat: u8,
-    nawun: u16,
-    nawupf: u16,
-    nacwu: u16,
-    nabsn: u16,
-    nabo: u16,
-    nabspf: u16,
-    noiob: u16,
-    nvmcap: [u8; 16],
-    npwg: u16,
-    npwa: u16,
-    npdg: u16,
-    npda: u16,
-    nows: u16,
-    mssrl: u16,
-    mcl: u32,
-    msrc: u8,
-    rsvd81: [u8; 11],
-    anagrpid: u32,
-    rsvd96: [u8; 3],
-    nsattr: u8,
-    nvmsetid: u16,
-    endgid: u16,
-    nguid: [u8; 16],
-    eui64: [u8; 8],
-    lbaf: [NvmeLbaf; 64],
-    vs: [u8; 3712],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeLbaf {
-    ms: u16,
-    ds: u8,
-    rp: u8,
-}
-
-// NVMe admin opcodes
-const NVME_ADMIN_IDENTIFY: u8 = 0x06;
-
-// NVMe identify CNS values
-const NVME_IDENTIFY_CNS_NS: u32 = 0x00;
-
-// NVMe I/O opcodes
-const NVME_IO_READ: u8 = 0x02;
-const NVME_IO_WRITE: u8 = 0x01;
-const NVME_IO_MGMT_RECV: u8 = 0x12;
-
-// NVMe uring command structure (80 bytes)
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeUringCmd {
-    opcode: u8,
-    flags: u8,
-    rsvd1: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    rsvd2: [u32; 4],
-}
-
-// Linux ioctl for NVMe admin command
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ADMIN_CMD _IOWR ('N', 0x41)
-const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xC048_4E41;
-
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_IO_CMD _IOWR ('N', 0x43)
-const NVME_IOCTL_IO_CMD: libc::c_ulong = 0xC048_4E43;
-
-// NVMe io_uring_cmd opcodes
-const NVME_URING_CMD_IO: u32 = 0xC048_4E80;
-
-// Linux ioctl for NVMe namespace ID
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ID _IO ('N', 0x40)
-const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
-
-// Linux ioctl for block device size in bytes.
-// Defined in <linux/fs.h>: BLKGETSIZE64 _IOR(0x12,114,size_t)
-const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
 
 // Buffer protocol flags (from CPython C-API).
 const PYBUF_WRITABLE: i32 = 0x0001; // buffer must be writable
@@ -361,135 +265,11 @@ fn submission_capacity(ring_size: usize, in_flight: usize, queued_sqes: usize) -
         .min(ring_size.saturating_sub(queued_sqes))
 }
 
-// Fetch errno for the last libc call on this thread.
-fn errno() -> i32 {
-    // SAFETY: libc call.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location()
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error()
-    }
-}
-
-// Convert errno to a Python OSError with a message.
-fn os_err(msg: &str) -> PyErr {
-    PyOSError::new_err((errno(), msg.to_string()))
-}
-
-// Convert an NVMe passthrough ioctl return value to a Python result.
-// Negative values are syscall errors reported through errno, while positive
-// values are NVMe command completion status codes returned by the kernel.
-fn check_nvme_ioctl_result(rc: libc::c_int, msg: &str) -> Result<(), PyErr> {
-    if rc < 0 {
-        return Err(os_err(msg));
-    }
-    if rc > 0 {
-        return Err(PyRuntimeError::new_err(format!(
-            "{msg}: NVMe status 0x{rc:x}"
-        )));
-    }
-    Ok(())
-}
-
-// Low-level write loop that retries until all bytes are written.
-// This isolates the raw syscalls from Python-facing logic.
-fn pwrite_from_ptr(
-    fd: RawFd,
-    mut offset: u64,
-    mut ptr: *const u8,
-    mut len: usize,
-) -> Result<(), PyErr> {
-    while len > 0 {
-        // SAFETY: caller guarantees ptr is valid for len bytes.
-        let chunk = unsafe { slice::from_raw_parts(ptr, len) };
-        let n = unsafe {
-            libc::pwrite(
-                fd,
-                chunk.as_ptr() as *const libc::c_void,
-                chunk.len(),
-                offset as libc::off_t,
-            )
-        };
-        if n < 0 {
-            return Err(os_err("pwrite failed"));
-        }
-        let n = n as usize;
-        offset += n as u64;
-        // SAFETY: advance ptr by n bytes.
-        unsafe {
-            ptr = ptr.add(n);
-        }
-        len -= n;
-    }
-    Ok(())
-}
-
-// Low-level read loop that retries until all bytes are read.
-// We treat EOF as an error because the caller expects a full read.
-fn pread_into(fd: RawFd, offset: u64, mut dst: *mut u8, mut size: usize) -> Result<(), PyErr> {
-    let mut off = offset;
-    while size > 0 {
-        // SAFETY: pread writes into dst for size bytes.
-        let n = unsafe { libc::pread(fd, dst as *mut libc::c_void, size, off as libc::off_t) };
-        if n < 0 {
-            return Err(os_err("pread failed"));
-        }
-        if n == 0 {
-            return Err(PyRuntimeError::new_err("unexpected EOF"));
-        }
-        let n = n as usize;
-        // SAFETY: advance dst by n bytes.
-        unsafe {
-            dst = dst.add(n);
-        }
-        off += n as u64;
-        size -= n;
-    }
-    Ok(())
-}
-
-// Determine file/device size in bytes (ioctl for block device, fstat fallback).
-fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
-    // Try ioctl first (block device / loop device).
-    let mut size: u64 = 0;
-    // SAFETY: ioctl expects pointer to u64 for BLKGETSIZE64.
-    let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut size as *mut u64) };
-    if rc == 0 {
-        return Ok(size);
-    }
-
-    // Fallback to fstat for regular files.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc2 = unsafe { libc::fstat(fd, &mut st as *mut libc::stat) };
-    if rc2 != 0 {
-        return Err(os_err("fstat failed"));
-    }
-    Ok(st.st_size as u64)
-}
-
 // NVMe helper functions for io_uring command support
 
 // Calculate NVMe namespace size in bytes from identify namespace data
 fn nvme_ns_size_bytes(id_ns: &NvmeIdNs, lba_size: u32) -> u64 {
     id_ns.nsze * lba_size as u64
-}
-
-/// Check if device path is a character device (e.g., /dev/ng0n1)
-fn is_character_device(path: &str) -> Result<bool, PyErr> {
-    let cpath = CString::new(path).map_err(|_| PyValueError::new_err("path contains NUL"))?;
-
-    // SAFETY: stat call
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st as *mut libc::stat) };
-
-    if rc != 0 {
-        return Err(os_err("stat failed"));
-    }
-
-    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFCHR)
 }
 
 /// Get namespace ID from NVMe device using ioctl.
@@ -1541,41 +1321,6 @@ struct RawBlockDevice {
 }
 
 /// RAII guard for a raw file descriptor
-struct FdGuard {
-    fd: RawFd,
-}
-
-impl FdGuard {
-    /// Takes ownership of an open file descriptor.
-    ///
-    /// Args:
-    /// - `fd`: a descriptor returned by a successful `open()`.
-    fn new(fd: RawFd) -> Self {
-        FdGuard { fd }
-    }
-
-    /// Releases ownership of the fd to the caller, disarming the guard so the
-    /// descriptor is not closed on drop.
-    ///
-    /// Returns the raw descriptor, now owned by the caller.
-    fn disarm(self) -> RawFd {
-        let fd = self.fd;
-        std::mem::forget(self);
-        fd
-    }
-}
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        // SAFETY: `fd` was returned by a successful `open()` and ownership has
-        // not been released via `disarm()`, so this is the only close of this
-        // descriptor.
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
 impl RawBlockDevice {
     /// Internal constructor performs all low level setup.
     #[allow(clippy::too_many_arguments)]

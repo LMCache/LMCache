@@ -215,6 +215,11 @@ block is a complete recurrent-state checkpoint and may represent a different
 number of tokens. The connector communicates these values explicitly in group
 metadata instead of inferring logical block size from tensor shape.
 
+Connector lookup and store accept the full prefix as a list of token IDs or as
+bytes containing one big-endian unsigned 32-bit word per token. The connector
+can pass prepacked tokens directly to the RPC key. Lookup, retrieve, store,
+and lock release express their ranges in tokens in both cases.
+
 ### Components and LMCache groups
 
 Each `UnifiedRadixCache` component maps to a separate LMCache engine group:

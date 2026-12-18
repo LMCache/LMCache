@@ -182,21 +182,18 @@ def test_resolve_obj_keys_hashes_the_key_tokens_in_one_lock_hold(
     """A message of the same request may replace the session's tokens between
     two lock holds; a store's or retrieve's keys stay those of its own key."""
     ctx = MagicMock()
-    ctx.layout_desc_registry.get_chunk_size.return_value = hasher.chunk_size
-    ctx.layout_desc_registry.get_token_hasher.return_value = hasher
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
+    registration = ctx.layout_desc_registry.require_registration.return_value
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
     key = IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(8)), 0, 8, "r")
     ctx.session_manager.get_or_create.return_value = Session("r", hasher)
-    expected = MPCacheServerContext.resolve_obj_keys(ctx, key, [0])
+    expected = MPCacheServerContext.resolve_obj_keys(ctx, key, [0], hasher)
 
     lock = _HandOffLock()
     session = Session("r", hasher, _lock=cast(threading.Lock, lock))
     lock.between = lambda: session.set_tokens(pack_token_ids([9] * 8))
     ctx.session_manager.get_or_create.return_value = session
 
-    assert MPCacheServerContext.resolve_obj_keys(ctx, key, [0]) == expected
+    assert MPCacheServerContext.resolve_obj_keys(ctx, key, [0], hasher) == expected
 
 
 class TestSessionManager:

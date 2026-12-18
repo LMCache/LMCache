@@ -9,21 +9,24 @@ import threading
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    L1_ONLY_ATTRIBUTE,
+    UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
+
+logger = init_logger(__name__)
 
 
 class ShmPoolInfo(TypedDict):
@@ -34,8 +37,8 @@ class ShmPoolInfo(TypedDict):
 
 
 @dataclass
-class _LayoutDescEntry:
-    """Stored layout descriptor and its active registration count."""
+class LayoutDescEntry:
+    """Re-registration replaces the entry. Only the registry updates ref_count."""
 
     chunk_size: int
     token_hasher: TokenHasher
@@ -47,8 +50,7 @@ class _LayoutDescEntry:
     group_layout_descs: dict[int, MemoryLayoutDesc] | None = None
     """Per-group layout descriptors, or ``None`` if all share ``layout_desc``."""
     group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None
-    """Per-group layouts of unfull-chunk objects, or ``None`` if they match
-    ``group_layout_descs``."""
+    """Per-group tail layouts, defaulting to the full-chunk layouts."""
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
@@ -95,6 +97,7 @@ def finish_lookup_read(
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
     l1_owners: dict[ObjectKey, int] | None = None,
+    desc: ShardReplicationDesc | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
     count its prefetch reserved (:meth:`ShardReplicationDesc.num_kv_readers`).
@@ -104,8 +107,9 @@ def finish_lookup_read(
         key: The lookup's IPC key, naming the registration.
         obj_keys: The object keys to release.
         l1_owners: The L1 manager that holds each key, when known.
+        desc: Shard counts captured by the original lookup, if available.
     """
-    desc = ctx.layout_desc_registry.find_shard_replication_desc(
+    desc = desc or ctx.layout_desc_registry.find_shard_replication_desc(
         key.model_name, key.world_size
     )
     by_read_locks: dict[int, list[ObjectKey]] = {}
@@ -155,7 +159,7 @@ class LayoutDescRegistry:
 
     def __init__(self) -> None:
         # Key: (model_name, world_size) -> layout descriptor entry
-        self._registry: dict[tuple[str, int], _LayoutDescEntry] = {}
+        self._registry: dict[tuple[str, int], LayoutDescEntry] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -224,10 +228,13 @@ class LayoutDescRegistry:
             group_layout_descs = {
                 gid: layout_desc for gid in range(attn_desc.num_object_groups)
             }
+        group_unfull_chunk_layout_descs = (
+            group_unfull_chunk_layout_descs or group_layout_descs
+        )
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
-                self._registry[key] = _LayoutDescEntry(
+                self._registry[key] = LayoutDescEntry(
                     chunk_size=chunk_size,
                     token_hasher=TokenHasher(
                         chunk_size=chunk_size, hash_algorithm=hash_algorithm
@@ -259,11 +266,14 @@ class LayoutDescRegistry:
                     "shard geometry"
                 )
 
-            entry.layout_desc = layout_desc
-            entry.attn_desc = attn_desc
-            entry.group_layout_descs = group_layout_descs
-            entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
-            entry.ref_count += 1
+            self._registry[key] = replace(
+                entry,
+                layout_desc=layout_desc,
+                attn_desc=attn_desc,
+                group_layout_descs=group_layout_descs,
+                group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
+                ref_count=entry.ref_count + 1,
+            )
 
     def unregister(self, model_name: str, world_size: int) -> None:
         """Unregister one layout descriptor registration for a pair.
@@ -287,6 +297,13 @@ class LayoutDescRegistry:
 
             entry.ref_count -= 1
 
+    def get_registration(
+        self, model_name: str, world_size: int
+    ) -> LayoutDescEntry | None:
+        """Return the current layout entry, or None if the pair is unregistered."""
+        with self._lock:
+            return self._registry.get((model_name, world_size))
+
     def find(self, model_name: str, world_size: int) -> MemoryLayoutDesc | None:
         """Look up a layout descriptor by (model_name, world_size).
 
@@ -297,11 +314,8 @@ class LayoutDescRegistry:
         Returns:
             The layout descriptor if found, otherwise None.
         """
-        with self._lock:
-            entry = self._registry.get((model_name, world_size))
-            if entry is None:
-                return None
-            return entry.layout_desc
+        entry = self.get_registration(model_name, world_size)
+        return entry.layout_desc if entry else None
 
     def get_chunk_size(self, model_name: str, world_size: int) -> int:
         """Return the effective chunk size registered for a model and world size.
@@ -316,8 +330,7 @@ class LayoutDescRegistry:
         Raises:
             ValueError: If the model and world size are not registered.
         """
-        with self._lock:
-            return self._registered_entry(model_name, world_size).chunk_size
+        return self.require_registration(model_name, world_size).chunk_size
 
     def get_token_hasher(self, model_name: str, world_size: int) -> TokenHasher:
         """Return the token hasher registered for a model and world size.
@@ -332,18 +345,15 @@ class LayoutDescRegistry:
         Raises:
             ValueError: If the model and world size are not registered.
         """
-        with self._lock:
-            return self._registered_entry(model_name, world_size).token_hasher
+        entry = self.require_registration(model_name, world_size)
+        return entry.token_hasher
 
     def find_group_layout_descs(
         self, model_name: str, world_size: int
     ) -> dict[int, MemoryLayoutDesc] | None:
         """Look up per-object-group layout descriptors, or ``None``."""
-        with self._lock:
-            entry = self._registry.get((model_name, world_size))
-            if entry is None:
-                return None
-            return entry.group_layout_descs
+        entry = self.get_registration(model_name, world_size)
+        return entry.group_layout_descs if entry else None
 
     def find_group_shard_geometry(
         self, model_name: str, world_size: int
@@ -377,11 +387,8 @@ class LayoutDescRegistry:
             The registered unfull-chunk layouts, the per-group layouts when
             none were registered, or ``None`` if the pair is not registered.
         """
-        with self._lock:
-            entry = self._registry.get((model_name, world_size))
-            if entry is None:
-                return None
-            return entry.group_unfull_chunk_layout_descs or entry.group_layout_descs
+        entry = self.get_registration(model_name, world_size)
+        return entry.group_unfull_chunk_layout_descs if entry else None
 
     def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
         """Look up the attention-window descriptor for a pair.
@@ -398,8 +405,7 @@ class LayoutDescRegistry:
                 must register the KV cache (which establishes the pair) before
                 looking up its windows.
         """
-        with self._lock:
-            return self._registered_entry(model_name, world_size).attn_desc
+        return self.require_registration(model_name, world_size).attn_desc
 
     def find_shard_replication_desc(
         self, model_name: str, world_size: int
@@ -417,13 +423,12 @@ class LayoutDescRegistry:
         Raises:
             ValueError: If no descriptor is registered for the pair.
         """
-        with self._lock:
-            return self._registered_entry(model_name, world_size).shard_replication_desc
+        entry = self.require_registration(model_name, world_size)
+        return entry.shard_replication_desc
 
-    def _registered_entry(self, model_name: str, world_size: int) -> _LayoutDescEntry:
-        """The pair's registration; ``ValueError`` if none. Call under
-        ``_lock``."""
-        entry = self._registry.get((model_name, world_size))
+    def require_registration(self, model_name: str, world_size: int) -> LayoutDescEntry:
+        """Return the selected registration or raise ValueError if unavailable."""
+        entry = self.get_registration(model_name, world_size)
         if entry is None:
             raise ValueError(
                 f"No KV cache registered for model {model_name!r} with world "
@@ -470,12 +475,20 @@ class MPCacheServerContext:
         self._requires_global_chunk_size = requires_global_chunk_size
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
-        self._stores_unfull_chunks = storage_manager_config.store_policy != "skip_l1"
 
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
         self._storage_manager = StorageManager(storage_manager_config)
+        self._stores_unfull_chunks = any(
+            m.config.tag == UNFULL_CHUNK_L1_TAG
+            for m in self._storage_manager.l1_managers()
+        )
+        if not self._stores_unfull_chunks:
+            logger.info(
+                "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
+                "unfull chunks are not stored"
+            )
         self._default_token_hasher = TokenHasher(
             chunk_size=chunk_size, hash_algorithm=hash_algorithm
         )
@@ -496,9 +509,9 @@ class MPCacheServerContext:
     def stores_unfull_chunks(self) -> bool:
         """Whether a STORE also writes the key's unfull chunk (its tail).
 
-        False under the ``skip_l1`` store policy: there L1 is only a write
-        buffer that the L2 store empties, and tails never go to L2, so nothing
-        would free them. The full chunks of the same STORE are still written.
+        True when the storage manager has an unfull-chunk L1
+        (``--unfull-chunk-l1-size-gb`` above 0), the only place tails are
+        kept. Without one the full chunks of the same STORE are still written.
         """
         return self._stores_unfull_chunks
 
@@ -593,7 +606,10 @@ class MPCacheServerContext:
         return self._layout_desc_registry
 
     def resolve_obj_keys(
-        self, key: IPCCacheServerKey, object_group_ids: list[int]
+        self,
+        key: IPCCacheServerKey,
+        object_group_ids: list[int],
+        token_hasher: TokenHasher,
     ) -> list[list[ObjectKey]]:
         """Resolve per-object-group object keys from an IPC cache key.
 
@@ -606,6 +622,7 @@ class MPCacheServerContext:
         Args:
             key: IPC cache key describing model/session/token range.
             object_group_ids: Object group ids to produce keys for.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             The i-th element is the list of ObjectKeys for
@@ -619,12 +636,11 @@ class MPCacheServerContext:
                 :func:`check_chunk_hash_key`).
         """
         check_chunk_hash_key(self, key)
-        chunk_size = self.layout_desc_registry.get_chunk_size(
+        registration = self.layout_desc_registry.require_registration(
             key.model_name, key.world_size
         )
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
+        shard_replication_desc = registration.shard_replication_desc
+        chunk_size = token_hasher.chunk_size
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
@@ -637,11 +653,9 @@ class MPCacheServerContext:
         ]
         if session.lookup_ipc_key is None:
             session.lookup_ipc_key = key.no_worker_id_version()
+            session.lookup_layout = registration
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        shard_replication_desc = self.layout_desc_registry.find_shard_replication_desc(
-            key.model_name, key.world_size
-        )
         return ipc_key_to_object_keys(
             key, chunk_hashes, object_group_ids, shard_replication_desc
         )
@@ -650,7 +664,7 @@ class MPCacheServerContext:
         self,
         key: IPCCacheServerKey,
         object_group_ids: list[int],
-        chunk_size: int,
+        token_hasher: TokenHasher,
     ) -> list[ObjectKey]:
         """Resolve the object key of the unfull chunk that ends ``key``'s range.
 
@@ -658,12 +672,13 @@ class MPCacheServerContext:
             key: IPC cache key whose ``end`` is not chunk-aligned (see
                 :meth:`IPCCacheServerKey.has_unfull_chunk`).
             object_group_ids: Object group ids to produce keys for.
-            chunk_size: Effective full chunk size of the registered context.
+            token_hasher: Hasher registered for the key's model and world size.
 
         Returns:
             One object key per entry of ``object_group_ids``, in order. Each
             key is tagged with the registration's effective full chunk size
-            and marked ``L1_ONLY_ATTRIBUTE`` so it is never stored to L2.
+            and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
+            the unfull-chunk L1, and it is never stored to L2.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -671,9 +686,6 @@ class MPCacheServerContext:
         """
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        token_hasher = self.layout_desc_registry.get_token_hasher(
-            key.model_name, key.world_size
-        )
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.set_tokens(key.token_bytes)
         unfull_hash = TokenHasher.hash_to_bytes(session.get_unfull_chunk_hash(key.end))
@@ -686,13 +698,12 @@ class MPCacheServerContext:
                 self.layout_desc_registry.find_shard_replication_desc(
                     key.model_name, key.world_size
                 ),
-                chunk_size,
+                token_hasher.chunk_size,
             )
         ]
-        # Lookups read tails from L1 only, so an L2 copy is never read
-        # (#6747). Each key owns its extra_attributes copy.
+        # Each key owns its extra_attributes copy.
         for unfull_key in unfull_keys:
-            unfull_key.extra_attributes[L1_ONLY_ATTRIBUTE] = True
+            unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
         return unfull_keys
 
     @staticmethod
