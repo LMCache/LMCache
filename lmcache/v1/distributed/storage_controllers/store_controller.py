@@ -21,7 +21,11 @@ import weakref
 # First Party
 from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey, is_l1_only
+from lmcache.v1.distributed.api import (
+    MAINTENANCE_TOUCH_ATTRIBUTE,
+    ObjectKey,
+    is_l1_only,
+)
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
@@ -30,6 +34,9 @@ from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.deferred_store_policy import (
+    DeferredStorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
@@ -87,6 +94,8 @@ class StoreListener(L1ManagerListener):
         self._deleted_keys: list[ObjectKey] = []
         self._lock = threading.Lock()
         self._event_fd = create_event_notifier()
+        # Guard against post-close callbacks from a still-live L1Manager.
+        self._closed: bool = False
 
     def get_event_fd(self) -> int:
         """
@@ -100,7 +109,9 @@ class StoreListener(L1ManagerListener):
 
     def notify(self) -> None:
         """Signal the notifier to wake any blocked poll() waiter."""
-        self._event_fd.notify()
+        with self._lock:
+            if not self._closed:
+                self._event_fd.notify()
 
     def pop_pending_changes(self) -> tuple[list[ObjectKey], list[ObjectKey]]:
         """
@@ -136,8 +147,10 @@ class StoreListener(L1ManagerListener):
             keys (list[ObjectKey]): Keys that finished writing.
         """
         with self._lock:
+            if self._closed:
+                return
             self._pending_keys.extend(keys)
-        self._event_fd.notify()
+            self._event_fd.notify()
 
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
         pass
@@ -153,6 +166,8 @@ class StoreListener(L1ManagerListener):
         if not keys:
             return
         with self._lock:
+            if self._closed:
+                return
             if self._pending_keys:
                 deleted = set(keys)
                 self._pending_keys = [k for k in self._pending_keys if k not in deleted]
@@ -168,7 +183,94 @@ class StoreListener(L1ManagerListener):
 
     def close(self) -> None:
         """Close the notifier."""
-        self._event_fd.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._event_fd.close()
+
+
+class _AccessTrackingStoreListener(StoreListener):
+    """
+    Internal ``StoreListener`` variant used only when ``StoreController``
+    runs a ``DeferredStorePolicy``.
+
+    Tracks non-maintenance L1 cache-hit accesses in an insertion-ordered
+    deduplicated map, discards pre-write accesses when a fresh write finishes,
+    and prunes deleted keys from both pending writes and accesses.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Insertion-ordered deduplicated set of L1-accessed keys since the
+        # last pop. Deduplication bounds memory during slow poll intervals.
+        self._accessed_keys: dict[ObjectKey, None] = {}
+
+    def pop_pending_changes(self) -> tuple[list[ObjectKey], list[ObjectKey]]:
+        """Pop written and deleted keys and discard pending accesses."""
+        with self._lock:
+            written, deleted = self._pending_keys, self._deleted_keys
+            self._pending_keys, self._deleted_keys = [], []
+            self._accessed_keys.clear()
+        return written, deleted
+
+    def pop_changes_with_accesses(
+        self,
+    ) -> tuple[list[ObjectKey], list[ObjectKey], list[ObjectKey]]:
+        """Atomically pop written, deleted, and non-maintenance accessed keys."""
+        with self._lock:
+            written = self._pending_keys
+            deleted = self._deleted_keys
+            accessed = list(self._accessed_keys)
+            self._pending_keys = []
+            self._deleted_keys = []
+            self._accessed_keys.clear()
+        return written, deleted, accessed
+
+    def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
+        """Enqueue written keys, drop any prior accesses of those keys from
+        the same poll round, and signal the notifier."""
+        with self._lock:
+            if self._closed:
+                return
+            if self._accessed_keys:
+                for key in keys:
+                    self._accessed_keys.pop(key, None)
+            self._pending_keys.extend(keys)
+            self._event_fd.notify()
+
+    def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
+        """Record deleted keys and prune them from pending writes and accesses."""
+        if not keys:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._pending_keys or self._accessed_keys:
+                deleted = set(keys)
+                if self._pending_keys:
+                    self._pending_keys = [
+                        k for k in self._pending_keys if k not in deleted
+                    ]
+                if self._accessed_keys:
+                    for key in deleted:
+                        self._accessed_keys.pop(key, None)
+            self._deleted_keys.extend(keys)
+
+    def on_l1_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        """Record non-maintenance cache-hit accesses and signal the notifier."""
+        real_hits = [
+            key
+            for key in keys
+            if not key.extra_attributes.get(MAINTENANCE_TOUCH_ATTRIBUTE)
+        ]
+        if not real_hits:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            for key in real_hits:
+                self._accessed_keys[key] = None
+            self._event_fd.notify()
 
 
 class StorePhase(enum.Enum):
@@ -264,6 +366,9 @@ class StoreController(StorageControllerInterface):
             desc.index: desc for desc in adapter_descriptors
         }
         self._policy = policy
+        self._deferred_policy: DeferredStorePolicy | None = (
+            policy if isinstance(policy, DeferredStorePolicy) else None
+        )
 
         # Adapters that are being drained and will be removed after all
         # the in-flight operations are done.
@@ -275,7 +380,14 @@ class StoreController(StorageControllerInterface):
         self._pending_adapter_ops: list[AddAdapterOp | RemoveAdapterOp] = []
         self._adapter_ctrl_efd = create_event_notifier()
 
-        self._listener = StoreListener()
+        if self._deferred_policy is not None:
+            self._access_listener: _AccessTrackingStoreListener | None = (
+                _AccessTrackingStoreListener()
+            )
+            self._listener: StoreListener = self._access_listener
+        else:
+            self._access_listener = None
+            self._listener = StoreListener()
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
 
@@ -291,10 +403,19 @@ class StoreController(StorageControllerInterface):
         # Shadow counter for status reporting (updated in background loop)
         self._status_in_flight_count: int = 0
 
-        # Same-shape key groups waiting for the budget.
-        self._queued: deque[list[ObjectKey]] = deque()
+        # Same-shape key groups waiting for the budget, paired with the set of
+        # eligible adapter IDs (``None`` means all active adapters).
+        self._queued: deque[tuple[list[ObjectKey], frozenset[int] | None]] = deque()
         # The keys in ``_queued``, so deletions needn't scan the queue.
         self._queued_keys: set[ObjectKey] = set()
+        # L1-resident keys declined by one or more active adapters -> the
+        # non-empty set of active adapter IDs not yet routed to during the
+        # key's current L1 residency. Stays empty when policies route to all
+        # adapters on initial write.
+        self._deferred_adapters: dict[ObjectKey, set[int]] = {}
+        # Keys that were accessed while waiting in ``_queued`` so the access
+        # triggers re-evaluation once their queued evaluation finishes.
+        self._accessed_while_queued: set[ObjectKey] = set()
         # Read-locked keys still counted against the budget -> (stores holding
         # it, physical L1 size). A key stored to several adapters counts once.
         self._locked_objects: dict[ObjectKey, tuple[int, int]] = {}
@@ -574,6 +695,9 @@ class StoreController(StorageControllerInterface):
                 efd = op.adapter.get_store_event_fd()
                 self._efd_to_adapter_index[efd] = op.adapter_id
                 poller.register(efd, select.POLLIN)
+                if self._deferred_policy is not None and self._deferred_adapters:
+                    for remaining in self._deferred_adapters.values():
+                        remaining.add(op.adapter_id)
                 logger.info("StoreController attached adapter %d", op.adapter_id)
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
@@ -585,6 +709,7 @@ class StoreController(StorageControllerInterface):
                 # Mark draining; routing skips it immediately. The adapter
                 # stays registered so in-flight completions still process.
                 self._draining[op.adapter_id] = op.done
+                self._discard_deferred_adapter(op.adapter_id)
                 logger.info(
                     "StoreController draining adapter %d (no new stores routed)",
                     op.adapter_id,
@@ -611,36 +736,63 @@ class StoreController(StorageControllerInterface):
             except (KeyError, OSError):
                 pass
             done = self._draining.pop(adapter_id)
+            self._discard_deferred_adapter(adapter_id)
             logger.info("StoreController detached adapter %d", adapter_id)
             done.set()
 
+    def _discard_deferred_adapter(self, adapter_id: int) -> None:
+        """Remove ``adapter_id`` from all deferred-adapter tracking entries."""
+        if not self._deferred_adapters:
+            return
+        empty_keys: list[ObjectKey] = []
+        for key, remaining in self._deferred_adapters.items():
+            remaining.discard(adapter_id)
+            if not remaining:
+                empty_keys.append(key)
+        for key in empty_keys:
+            del self._deferred_adapters[key]
+
     def _process_l1_changes(self) -> None:
-        """Drop keys deleted from L1 from the queue, then queue the newly
-        written keys, so the queue only holds keys still in L1."""
-        written, deleted = self._listener.pop_pending_changes()
-        gone = self._queued_keys.intersection(deleted)
-        if gone:
-            self._queued_keys -= gone
-            queued: deque[list[ObjectKey]] = deque()
-            for group in self._queued:
-                kept = [key for key in group if key not in gone]
-                if kept:
-                    queued.append(kept)
-            self._queued = queued
-            # These keys never reach L2. Report them as the reserve_read
-            # failure they would have hit when submitted.
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_READ_FAILED,
-                    metadata={
-                        "during": "l2_store",
-                        "reason": "not_found",
-                        "keys": list(gone),
-                    },
-                )
+        """Drop keys deleted from L1 from the queue and deferred tracking,
+        queue newly written keys, then re-evaluate accessed deferred keys."""
+        if self._access_listener is not None:
+            written, deleted, accessed = (
+                self._access_listener.pop_changes_with_accesses()
             )
+        else:
+            written, deleted = self._listener.pop_pending_changes()
+            accessed = []
+        if deleted:
+            gone = self._queued_keys.intersection(deleted)
+            if gone:
+                self._queued_keys -= gone
+                queued: deque[tuple[list[ObjectKey], frozenset[int] | None]] = deque()
+                for group, allowed_adapters in self._queued:
+                    kept = [key for key in group if key not in gone]
+                    if kept:
+                        queued.append((kept, allowed_adapters))
+                self._queued = queued
+                # These keys never reach L2. Report them as the reserve_read
+                # failure they would have hit when submitted.
+                self._event_bus.publish(
+                    Event(
+                        event_type=EventType.L1_READ_FAILED,
+                        metadata={
+                            "during": "l2_store",
+                            "reason": "not_found",
+                            "keys": list(gone),
+                        },
+                    )
+                )
+            if self._deferred_adapters:
+                for key in deleted:
+                    self._deferred_adapters.pop(key, None)
+            if self._accessed_while_queued:
+                self._accessed_while_queued.difference_update(deleted)
         if written:
             self._process_new_keys(written)
+        if accessed:
+            self._process_accessed_keys(accessed)
 
     def _process_new_keys(self, keys: list[ObjectKey]) -> None:
         """
@@ -653,24 +805,67 @@ class StoreController(StorageControllerInterface):
             keys (list[ObjectKey]): Keys that finished writing to L1.
         """
 
-        # A rewritten key is deleted again once its own store finishes.
+        # A rewritten key is deleted again once its own store finishes and
+        # starts a fresh L1 residency with no stale deferred state.
         self._deferred_l1_deletions.difference_update(keys)
+        for key in keys:
+            self._deferred_adapters.pop(key, None)
+        self._accessed_while_queued.difference_update(keys)
         # Lookups read unfull-chunk tails from L1 only, so an L2 copy would
         # never be read (#6747).
         keys = [key for key in keys if not is_l1_only(key)]
         for group in _group_keys_by_shape(keys).values():
-            self._queued.append(group)
+            self._queued.append((group, None))
             self._queued_keys.update(group)
         self._submit_queued()
+
+    def _process_accessed_keys(self, keys: list[ObjectKey]) -> None:
+        """Re-evaluate L1-accessed keys that still have unrouted active adapters."""
+        if not self._deferred_adapters and not self._queued_keys:
+            return
+        to_reevaluate: list[ObjectKey] = []
+        seen: set[ObjectKey] = set()
+        for key in keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in self._queued_keys:
+                self._accessed_while_queued.add(key)
+            elif key in self._deferred_adapters:
+                to_reevaluate.append(key)
+        if to_reevaluate:
+            self._queue_deferred_keys(to_reevaluate)
+            self._submit_queued()
+
+    def _queue_deferred_keys(self, keys: list[ObjectKey]) -> None:
+        """Group deferred ``keys`` by shape and remaining active adapter IDs
+        and append them to the budget queue."""
+        groups: dict[tuple[tuple, frozenset[int]], list[ObjectKey]] = defaultdict(list)
+        for key in keys:
+            remaining_ids = self._deferred_adapters.get(key)
+            if not remaining_ids:
+                continue
+            active_remaining = frozenset(
+                aid
+                for aid in remaining_ids
+                if aid in self._adapter_descriptors and aid not in self._draining
+            )
+            if not active_remaining:
+                self._deferred_adapters.pop(key, None)
+                continue
+            groups[((key.model_name, key.kv_rank), active_remaining)].append(key)
+        for (_shape, allowed_adapters), group in groups.items():
+            self._queued.append((group, allowed_adapters))
+            self._queued_keys.update(group)
 
     def _submit_queued(self) -> None:
         """Submit queued groups, oldest first, while under the budget. Keys
         deleted since the last round are skipped by ``reserve_read``."""
         self._release_lapsed_budget()
         while self._queued and not self._over_budget():
-            group = self._queued.popleft()
+            group, allowed_adapters = self._queued.popleft()
             self._queued_keys.difference_update(group)
-            self._submit_store_for_single_shape(group)
+            self._submit_store_for_single_shape(group, allowed_adapters)
 
     def _release_lapsed_budget(self) -> None:
         """Stop counting stores whose read locks have lapsed."""
@@ -701,8 +896,13 @@ class StoreController(StorageControllerInterface):
         budget = total_bytes * cfg.trigger_watermark * (1 - cfg.eviction_ratio)
         return self._in_flight_bytes >= budget
 
-    def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
+    def _submit_store_for_single_shape(
+        self,
+        keys: list[ObjectKey],
+        allowed_adapter_ids: frozenset[int] | None = None,
+    ) -> None:
         """Submit ``keys`` (all same shape) to their target adapters."""
+        is_access_reeval = allowed_adapter_ids is not None
         # Only route to adapters that are live (not draining). Descriptors
         # for draining adapters are kept for in-flight completion handling
         # but excluded here so no new task targets them.
@@ -710,8 +910,56 @@ class StoreController(StorageControllerInterface):
             desc
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
+            and (allowed_adapter_ids is None or adapter_id in allowed_adapter_ids)
         ]
-        plan = self._policy.select_store_targets(keys, routing_descriptors)
+        if is_access_reeval:
+            if not routing_descriptors or self._deferred_policy is None:
+                for key in keys:
+                    remaining = self._deferred_adapters.get(key)
+                    if remaining is not None:
+                        remaining.intersection_update(
+                            aid
+                            for aid in self._adapter_descriptors
+                            if aid not in self._draining
+                        )
+                        if not remaining:
+                            self._deferred_adapters.pop(key, None)
+                self._accessed_while_queued.difference_update(keys)
+                return
+            plan = self._deferred_policy.select_access_targets(
+                keys, routing_descriptors
+            )
+        else:
+            plan = self._policy.select_store_targets(keys, routing_descriptors)
+
+        if self._deferred_policy is not None:
+            active_ids = {desc.index for desc in routing_descriptors}
+            routed_by_key: dict[ObjectKey, set[int]] = defaultdict(set)
+            for adapter_index, target_keys in plan.items():
+                if adapter_index in active_ids and target_keys:
+                    for key in target_keys:
+                        routed_by_key[key].add(adapter_index)
+            if is_access_reeval:
+                live_ids = {
+                    aid
+                    for aid in self._adapter_descriptors
+                    if aid not in self._draining
+                }
+                for key in keys:
+                    remaining = self._deferred_adapters.get(key)
+                    if remaining is None:
+                        continue
+                    remaining.difference_update(routed_by_key.get(key, set()))
+                    remaining.intersection_update(live_ids)
+                    if not remaining:
+                        self._deferred_adapters.pop(key, None)
+            else:
+                for key in keys:
+                    unrouted = active_ids - routed_by_key.get(key, set())
+                    if unrouted:
+                        self._deferred_adapters[key] = unrouted
+                    else:
+                        self._deferred_adapters.pop(key, None)
 
         l1_mgr = self._l1_manager
 
@@ -758,6 +1006,9 @@ class StoreController(StorageControllerInterface):
             # L1_WRITE_FINISHED notification, so failing to reserve_read them
             # immediately after means an unexpected eviction or lock race.
             if not_found_keys:
+                for key in not_found_keys:
+                    self._deferred_adapters.pop(key, None)
+                self._accessed_while_queued.difference_update(not_found_keys)
                 self._event_bus.publish(
                     Event(
                         event_type=EventType.L1_READ_FAILED,
@@ -837,6 +1088,16 @@ class StoreController(StorageControllerInterface):
                 adapter_index,
                 len(successful_keys),
             )
+
+        if self._deferred_policy is not None and self._accessed_while_queued:
+            re_eval = [
+                key
+                for key in keys
+                if key in self._accessed_while_queued and key in self._deferred_adapters
+            ]
+            self._accessed_while_queued.difference_update(keys)
+            if re_eval:
+                self._queue_deferred_keys(re_eval)
 
     def _drain_l2_store_completions(self, signaled_adapters: set[int]) -> None:
         """Deposit each signaled adapter's L2 outcomes onto their in-flight
@@ -972,3 +1233,5 @@ class StoreController(StorageControllerInterface):
         self._budget_deadlines.clear()
         self._queued.clear()
         self._queued_keys.clear()
+        self._deferred_adapters.clear()
+        self._accessed_while_queued.clear()
