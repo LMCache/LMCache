@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the opt-in ROCm host event wait and its backend selection."""
+"""Tests for the ROCm event IPC backends and their selection."""
+
+# Standard
+import os
 
 # Third Party
 import pytest
@@ -14,8 +17,10 @@ from lmcache.v1.platform.devices.cuda.timeline_semaphore_event_ipc import (
 from lmcache.v1.platform.devices.rocm import RocmDeviceSpec
 from lmcache.v1.platform.devices.rocm.event_ipc import (
     ENV_ROCM_HOST_EVENT_WAIT,
+    RocmEventIPCBackend,
     RocmHostWaitEventIPCBackend,
     is_rocm_host_event_wait_enabled,
+    is_shared_signal_event_handle,
 )
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc, set_isolated_ipc
 import lmcache.v1.platform.devices.rocm as rocm
@@ -145,6 +150,94 @@ def test_host_event_wait_is_enabled_by_the_environment_variable(
     assert is_rocm_host_event_wait_enabled() is enabled
 
 
+def _hip_handle(kind: int, pid: int, payload: bytes = b"\x10\x20") -> bytes:
+    """A HIP interprocess event handle: type, creator pid, payload."""
+    head = kind.to_bytes(4, "little") + pid.to_bytes(4, "little", signed=True)
+    return (head + payload).ljust(64, b"\0")
+
+
+@pytest.mark.parametrize(
+    ("handle", "reusable"),
+    [
+        (_hip_handle(1, 4242), True),  # a ROCr signal this process created
+        (_hip_handle(0, 4242, b"/hip_4242_0"), False),  # emulated event
+        (_hip_handle(1, 1), False),  # not this process's event
+        (b"/hip_4242_0".ljust(64, b"\0"), False),  # ROCm 7.2: only a name
+        (b"", False),
+    ],
+)
+def test_only_a_shared_signal_event_of_this_process_can_be_reused(
+    handle: bytes, reusable: bool
+) -> None:
+    assert is_shared_signal_event_handle(handle, 4242) is reusable
+
+
+@pytest.mark.parametrize(
+    ("kind", "pooled"),
+    [(1, True), (0, False)],
+    ids=["shared-signal", "emulated"],
+)
+def test_rocm_backend_reuses_events_only_on_a_runtime_that_shares_them(
+    kind: int, pooled: bool
+) -> None:
+    class Event:
+        def __init__(self, interprocess: bool = False) -> None:
+            self.done = True
+
+        def record(self, stream: object) -> None:
+            pass
+
+        def query(self) -> bool:
+            return self.done
+
+        def ipc_handle(self) -> bytes:
+            return _hip_handle(kind, os.getpid())
+
+    backend = RocmEventIPCBackend(
+        event_module=type("Module", (), {"Event": Event}), device_type="cuda"
+    )
+    peer = backend.for_peer()
+    first = peer.create_event("cuda:0")
+    peer.record_event(first, "stream")
+    handle = peer.export_event(first, "cuda:0")
+    peer.reuse_event_after(first, lambda: True)  # its transfer has completed
+
+    assert (len(handle) > 64) is pooled
+    assert (peer.create_event("cuda:0") is first) is pooled
+
+
+def test_rocm_backend_does_not_reuse_an_event_the_runtime_emulates() -> None:
+    """HIP chooses the kind per event: it can fall back on a runtime that
+    shares its other events."""
+    kinds = [1, 1, 0, 1]  # the probe, then three events
+
+    class Event:
+        def __init__(self, interprocess: bool = False) -> None:
+            self.handle = _hip_handle(kinds.pop(0), os.getpid())
+
+        def record(self, stream: object) -> None:
+            pass
+
+        def query(self) -> bool:
+            return True
+
+        def ipc_handle(self) -> bytes:
+            return self.handle
+
+    backend = RocmEventIPCBackend(
+        event_module=type("Module", (), {"Event": Event}), device_type="cuda"
+    )
+    peer = backend.for_peer()
+    events = [peer.create_event("cuda:0") for _ in range(3)]
+    handles = [peer.export_event(event, "cuda:0") for event in events]
+    for event in events:
+        peer.reuse_event_after(event, lambda: True)
+
+    assert [len(handle) > 64 for handle in handles] == [True, False, True]
+    assert peer.create_event("cuda:0") is events[0]
+    assert peer.create_event("cuda:0") is events[2]
+
+
 def test_rocm_device_spec_reuses_events_by_default(
     monkeypatch: pytest.MonkeyPatch, restore_isolated_ipc
 ) -> None:
@@ -154,7 +247,8 @@ def test_rocm_device_spec_reuses_events_by_default(
 
     backend = spec.event_ipc_backend
 
-    assert type(backend) is ReusingEventIPCBackend
+    assert type(backend) is RocmEventIPCBackend
+    assert isinstance(backend, ReusingEventIPCBackend)
     assert spec.event_ipc_backend is backend
 
 

@@ -33,9 +33,9 @@ class RocmDeviceSpec(CudaDeviceSpec):
     def event_ipc_backend(self) -> EventIPCBackend:
         """Return the ROCm event IPC backend.
 
-        With isolated IPC off this is :class:`ReusingEventIPCBackend`, which
-        reuses interprocess events (see
-        ``lmcache.v1.platform.base.event_reuse``). With
+        With isolated IPC off this is :class:`RocmEventIPCBackend`, which
+        reuses interprocess events where the runtime and the peer allow it
+        (see ``lmcache.v1.platform.base.event_reuse``). With
         ``LMCACHE_ROCM_HOST_EVENT_WAIT`` set it is
         :class:`RocmHostWaitEventIPCBackend`, which reuses events too and whose
         ``wait_event`` waits on the host (see
@@ -51,9 +51,9 @@ class RocmDeviceSpec(CudaDeviceSpec):
         # ``DeviceSpec.ops_cls``): resolving a spec must not pull backends
         # into the platform package's import graph.
         # First Party
-        from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
         from lmcache.v1.platform.devices.rocm.event_ipc import (
             ENV_ROCM_HOST_EVENT_WAIT,
+            RocmEventIPCBackend,
             RocmHostWaitEventIPCBackend,
             is_rocm_host_event_wait_enabled,
         )
@@ -72,7 +72,7 @@ class RocmDeviceSpec(CudaDeviceSpec):
         import torch
 
         if not host_wait:
-            backend = ReusingEventIPCBackend(
+            backend = RocmEventIPCBackend(
                 event_module=torch.cuda, device_type=self.device_type
             )
             self._event_backend_cache = backend

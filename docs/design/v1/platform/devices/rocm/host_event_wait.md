@@ -48,7 +48,7 @@ enqueue copies                               queued on the stream
   under a second), so reaching it means the producer is stuck or gone. See
   [Limitation](#limitation-rocm-before-714) for ROCm before 7.14.
 
-Every other operation is inherited from `ReusingEventIPCBackend` over
+Every other operation is inherited from `RocmEventIPCBackend` over
 `torch.cuda`, so events are reused as without the host wait.
 
 ## Limitation: ROCm before 7.14

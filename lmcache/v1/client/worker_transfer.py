@@ -46,9 +46,12 @@ from lmcache.v1.platform import (
     synchronize_device,
 )
 from lmcache.v1.platform.base.event_ipc import (
+    REUSABLE_EVENT_HANDLES,
     EventIPCBackend,
     get_event_ipc_backend,
     peer_event_ipc_backend,
+    reuse_event_after,
+    reuses_events,
 )
 from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
 from lmcache.v1.platform.transfer_mode import MPTransferMode
@@ -661,10 +664,39 @@ class LMCacheDrivenTransferContext(TransferContext):
         if self._is_closed():
             return
         self._device = device
-        # Per registration: a server that restarted is a new peer.
-        self._event_backend = peer_event_ipc_backend(event_backend)
+        if self._server_keeps_events(event_backend, mq_timeout):
+            # Per registration: a server that restarted is a new peer.
+            event_backend = peer_event_ipc_backend(event_backend)
+        self._event_backend = event_backend
         self._mq_timeout = mq_timeout
         self._chunk_size = lmcache_chunk_tokens
+
+    def _server_keeps_events(
+        self, event_backend: EventIPCBackend, timeout: float
+    ) -> bool:
+        """Return whether events may be reused for this server.
+
+        Args:
+            event_backend: The device's event IPC backend.
+            timeout: Seconds to wait for the server's answer.
+
+        Returns:
+            True if the backend reuses events and the server advertises
+            ``REUSABLE_EVENT_HANDLES``. False if it does not, or cannot be
+            asked: the worker then sends one event per transfer.
+        """
+        if not reuses_events(event_backend):
+            return False
+        try:
+            features = self._req_client.get_experimental().result(timeout=timeout)
+        except Exception:
+            logger.warning(
+                "Cannot ask the LMCache server whether it keeps imported "
+                "events; using one event per transfer",
+                exc_info=True,
+            )
+            return False
+        return REUSABLE_EVENT_HANDLES in features
 
     def create_recorded_event(self) -> IPCEvent:
         """Create and record an exportable event for handle-based transfer.
@@ -760,6 +792,7 @@ class LMCacheDrivenTransferContext(TransferContext):
             device=self._device,
             event_backend=self._event_backend,
         )
+        reuse_event_after(self._event_backend, event, future.query)
         with self._inflight_lock:
             self._inflight_stores = [
                 f for f in self._inflight_stores if not self._store_settled(f)
@@ -782,12 +815,14 @@ class LMCacheDrivenTransferContext(TransferContext):
                 "Call register() before submit_q_store()."
             )
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        return self._req_client.store_q(
+        future = self._req_client.store_q(
             key, self._instance_id, block_ids, event_ipc_handle
         ).to_device_future(
             device=self._device,
             event_backend=self._event_backend,
         )
+        reuse_event_after(self._event_backend, event, future.query)
+        return future
 
     def submit_retrieve(
         self,
@@ -826,7 +861,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         if event is None:
             raise RuntimeError("LMCache-driven transfer requires an IPC event.")
         event_ipc_handle = self._event_backend.export_event(event, self._device)
-        return self._req_client.retrieve(
+        future = self._req_client.retrieve(
             key,
             self._instance_id,
             block_ids,
@@ -836,6 +871,8 @@ class LMCacheDrivenTransferContext(TransferContext):
             device=self._device,
             event_backend=self._event_backend,
         )
+        reuse_event_after(self._event_backend, event, future.query)
+        return future
 
     def close(self) -> None:
         """Mark the context closed and drop cached device and event-backend state."""

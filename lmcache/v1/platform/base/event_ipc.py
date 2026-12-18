@@ -17,7 +17,7 @@ from __future__ import annotations
 
 # Standard
 from collections import deque
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 import inspect
 
 # First Party
@@ -292,12 +292,22 @@ def get_event_ipc_backend(device: object) -> EventIPCBackend:
     return backend
 
 
-def peer_event_ipc_backend(backend: EventIPCBackend) -> EventIPCBackend:
-    """Return the backend to use for one registration of one peer process.
+# Experimental feature a server advertises when it keeps the events it imports
+# through reusable handles (see ``lmcache.v1.platform.base.event_reuse``).
+REUSABLE_EVENT_HANDLES = "reusable_event_handles"
 
-    A backend that keeps state per peer (ROCm keeps the events it imported
-    from it) returns a view that holds that state, so it is dropped with the
-    registration. Any other backend is returned as is.
+
+def reuses_events(backend: EventIPCBackend) -> bool:
+    """Return whether ``backend`` can reuse interprocess events with a peer."""
+    return getattr(backend, "for_peer", None) is not None
+
+
+def peer_event_ipc_backend(backend: EventIPCBackend) -> EventIPCBackend:
+    """Return the backend to use for one registration with a peer that keeps
+    the events it imports through reusable handles.
+
+    A backend that reuses events (ROCm) returns a view that pools the events
+    of that registration. Any other backend is returned as is.
 
     Args:
         backend: The device's event IPC backend.
@@ -305,5 +315,25 @@ def peer_event_ipc_backend(backend: EventIPCBackend) -> EventIPCBackend:
     Returns:
         The backend the registration should use for its event calls.
     """
-    for_peer = getattr(backend, "for_peer", None)
-    return backend if for_peer is None else for_peer()
+    if not reuses_events(backend):
+        return backend
+    return backend.for_peer()  # type: ignore[attr-defined]
+
+
+def reuse_event_after(
+    backend: EventIPCBackend, event: object, transfer_done: Callable[[], bool]
+) -> None:
+    """Let ``backend`` record ``event`` again once a transfer has completed.
+
+    Called for each transfer ``event`` was exported for. A backend that does
+    not pool its events ignores it.
+
+    Args:
+        backend: The backend that created ``event``.
+        event: An event that was exported for a transfer.
+        transfer_done: Returns whether the transfer has completed; raises if
+            it failed.
+    """
+    hook = getattr(backend, "reuse_event_after", None)
+    if hook is not None:
+        hook(event, transfer_done)
