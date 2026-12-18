@@ -8,6 +8,7 @@ import threading
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -150,6 +151,17 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
     return groups if any(group != (1, 1) for group in groups) else ()
 
 
+_LayoutKey = str | tuple[str, int] | tuple[str, LMCacheSDKCacheKind]
+
+
+def _layout_key(model: str, size: int, engine_id: str | None) -> _LayoutKey:
+    """A worker can register both KV and query tensors under one engine ID."""
+    if engine_id is None:
+        return model, size
+    query = LMCacheSDKCacheKind.QUERY
+    return (engine_id, query) if query.base_model_name(model) != model else engine_id
+
+
 class LayoutDescRegistry:
     """Layouts keyed by engine ID or a legacy (model, world size) pair.
 
@@ -164,7 +176,7 @@ class LayoutDescRegistry:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[str | tuple[str, int], LayoutDescEntry] = {}
+        self._registry: dict[_LayoutKey, LayoutDescEntry] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -211,7 +223,7 @@ class LayoutDescRegistry:
                 is invalid for the world size and object groups.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         attn_desc = replace(attn_desc, world_size=world_size)
         if (
             shard_replication_desc.num_object_groups
@@ -299,7 +311,7 @@ class LayoutDescRegistry:
             engine_id: The ID used at registration, if supplied.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         with self._lock:
             entry = self._registry.get(key)
             if entry is None or entry.model_key != model_key:
@@ -312,7 +324,7 @@ class LayoutDescRegistry:
             entry.ref_count -= 1
 
     def get_by_engine_id(self, engine_id: str) -> LayoutDescEntry | None:
-        """Return only the active registration for this engine."""
+        """Return the active KV registration for this engine."""
         with self._lock:
             return self._registry.get(engine_id)
 
@@ -481,7 +493,7 @@ class LayoutDescRegistry:
         self, model: str, size: int, engine_id: str | None
     ) -> LayoutDescEntry | None:
         if engine_id is not None:
-            entry = self._registry.get(engine_id)
+            entry = self._registry.get(_layout_key(model, size, engine_id))
             return (
                 entry
                 if entry is not None and entry.model_key == (model, size)
