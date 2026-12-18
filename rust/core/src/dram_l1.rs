@@ -432,8 +432,9 @@ impl RustDramL1Manager {
 
     fn unregister_listener(&self, py: Python<'_>, listener: Obj) -> PyResult<()> {
         self.with_listener_lock(py, || {
-            if self.listeners.bind(py).contains(&listener)? {
-                self.listeners.call_method1(py, "remove", (listener,))?;
+            let listeners = self.listeners.bind(py);
+            if let Some(index) = listeners.iter().position(|current| current.is(&listener)) {
+                listeners.del_item(index)?;
             }
             Ok(())
         })

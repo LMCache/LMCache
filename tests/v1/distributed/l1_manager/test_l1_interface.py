@@ -126,6 +126,26 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
     assert listener.read_finished == [key(1)]
 
 
+@pytest.mark.parametrize("l1", ["rust"], indirect=True)
+def test_unregister_removes_listener_by_identity(l1: L1ManagerInterface) -> None:
+    class EqualListener(RecordingListener):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, EqualListener)
+
+    first = EqualListener()
+    second = EqualListener()
+    assert first == second and first is not second
+    l1.register_listener(first)
+    l1.register_listener(second)
+    l1.unregister_listener(second)
+
+    obj_key = key(1)
+    assert l1.reserve_write([obj_key], [False], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+    assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert first.written == [obj_key]
+    assert second.written == []
+
+
 @both
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
     obj_key = key(1)
