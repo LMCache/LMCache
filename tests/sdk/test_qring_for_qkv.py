@@ -13,6 +13,7 @@ ring's instance ID, so every fake ring takes a fresh instance ID.
 # Standard
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 import itertools
 import math
 import threading
@@ -23,6 +24,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.sdk import LMCacheSDKCacheKind, connect, context
 from lmcache.sdk.wrapper import ring_mapping, ring_transfer
 from lmcache.sdk.wrapper.ring_mapping import (
     RingMapping,
@@ -374,7 +376,8 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
     ctx._chunk_size = CHUNK
     ctx._mq_timeout = 1.0
     ctx._mp_conf = {}
-    ctx._req_client = FakeServer()  # type: ignore[assignment]
+    server = FakeServer()
+    ctx._req_client = server  # type: ignore[assignment]
     ctx._transfer_ctx = None
     groups = [
         {
@@ -393,9 +396,19 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
             "object_groups": groups,
         }
     ]
-    ctx._connect_sdk(
-        [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}]
-    )
+    kernel = {"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}
+    entry = {
+        "model_name": ctx._model_name,
+        "world_size": world_size,
+        ctx.kind.status_layout_field(): {"kernel_groups": [kernel]},
+    }
+    ctx._engine_meta_conf = {str(server.instance_id): entry}
+    status = {
+        ctx.kind.status_meta_field(): ctx._engine_meta_conf,
+        "object_layouts": ctx._object_layouts,
+    }
+    with patch.object(ctx, "_metadata", return_value=status):
+        ctx.register_caches()
     return ctx
 
 
@@ -506,6 +519,54 @@ def test_the_attention_kernel_block_size_detects_sub_paging(heads, override, exp
             _attention_kernel_block_size(group, 2, 4, mp_conf)
     else:
         assert _attention_kernel_block_size(group, 2, 4, mp_conf) == expected
+
+
+def test_worker_restart_checks_layout_before_remapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow capacity changes but reject a same-size dtype change before mapping."""
+    bare = _connect()
+    layout = bare._object_layouts[0]
+    ring = FakeServer().info()
+    kernel = dict(
+        tokens_per_block=CHUNK,
+        slots_per_block=CHUNK,
+        engine_kv_concrete_shape=f"2 x [16, 2, {CHUNK}, 2, 4]",
+    )
+    meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
+    entries = {str(ring.instance_id): meta}
+    status = dict(cache_context_meta=entries, object_layouts=[layout])
+    client = SimpleNamespace(get_q_ring=lambda *_: _done([ring]))
+    monkeypatch.setattr(
+        context.RequestClientFactory, "create", lambda *_a, **_kw: client
+    )
+    monkeypatch.setenv("LMCACHE_API_KEY", "original")
+
+    def get(url: str, *, timeout: float, headers: dict[str, str]) -> SimpleNamespace:
+        assert headers == {"Authorization": "Bearer original"}
+        data = {"mp": {"chunk_size": CHUNK}} if url.endswith("/config") else status
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: data)
+
+    monkeypatch.setattr(context.requests, "get", get)
+    ctx = connect(LMCacheSDKCacheKind.KV, "test", "http://test", "m")
+    mapping = ctx.transfer_ctx._ring
+    monkeypatch.setenv("LMCACHE_API_KEY", "rotated")
+    ring = FakeServer().info()
+    grown = dict(kernel, engine_kv_concrete_shape=f"2 x [32, 2, {CHUNK}, 2, 4]")
+    entries[str(ring.instance_id)] = dict(
+        meta, kv_cache_layout={"kernel_groups": [grown], "num_blocks": 32}
+    )
+    mapping.connect()
+    accepted = ring.instance_id
+    assert mapping.ring.info.instance_id == accepted
+
+    ring = FakeServer().info()
+    entries[str(ring.instance_id)] = meta
+    changed = dict(layout["object_groups"][0], chunk_object_dtypes=["torch.bfloat16"])
+    status["object_layouts"] = [dict(layout, object_groups=[changed])]
+    with pytest.raises(RingStateError, match="reconnect"):
+        mapping.connect()
+    assert mapping.ring.info.instance_id == accepted
 
 
 def test_the_kv_context_takes_a_hybrid_layout(monkeypatch):
