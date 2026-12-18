@@ -1248,9 +1248,12 @@ def _retrieve_after_lookup(
     n_blocks = max(m.cur_ed for m in matches) // 4 + 1
     if plan_flat is not _REAL_PLAN:
         blend._build_cb_retrieve_plan_flat = MagicMock(return_value=plan_flat)
-    result = blend.cb_retrieve_pre_computed(
-        replace(key, worker_id=0), matches, [list(range(n_blocks))], 1, b""
-    )
+    # The fake context is on the CPU, which a GPU build's device and stream
+    # guards reject: stub them so the test runs on any host.
+    with patch.object(retrieve_mod, "torch_dev", MagicMock()):
+        result = blend.cb_retrieve_pre_computed(
+            replace(key, worker_id=0), matches, [list(range(n_blocks))], 1, b""
+        )
     return result, locked
 
 
