@@ -47,7 +47,7 @@ from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
 import lmcache.v1.mp_observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
@@ -165,7 +165,7 @@ class TestRecordReplayRoundtrip:
             sm.submit_prefetch_task(single_row_spec(keys, layout))
             with sm.read_prefetched_results(keys):
                 pass
-            sm.finish_read_prefetched(keys)
+            sm.finish_read(keys)
 
         def interrupt(qualname: str, latency_s: float, failed: bool) -> None:
             """Interrupt after entering the replayed read context."""
@@ -197,7 +197,7 @@ class TestRecordReplayRoundtrip:
                 # Retain the traceback so cleanup cannot rely on garbage collection.
                 with pytest.raises(error_type, match="stop replay") as _raised:
                     driver.run(on_record=interrupt)
-            assert driver.storage_manager.delete_l1_keys(keys) == (1, 0)
+            assert delete_l1_keys(driver.storage_manager, keys) == (1, 0)
 
     def test_reserve_and_finish_write_replay(self, trace_path):
         sm_config = _make_sm_config()

@@ -13,6 +13,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventProfile,
+    PrefetchStatus,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -32,7 +33,18 @@ from lmcache.v1.transport.server_module import (
 
 
 class RequestClient(Protocol):
-    """Typed, transport-neutral contract for multiprocess RPC clients."""
+    """Typed, transport-neutral contract for multiprocess RPC clients.
+
+    For ``store``, ``retrieve``, and the engine-driven prepare and commit
+    calls, the caller must set ``key.model_name`` and ``key.world_size`` to
+    match the KV cache registration selected by ``instance_id``. The server
+    relies on this match to reuse the registered token hasher for transfer.
+
+    For ``store_q``, the same fields must match the Q ring registration.
+    For ``sdk_store`` and ``sdk_retrieve``, the key identifies the target
+    cache registration and ``instance_id`` identifies the Q ring used for
+    the transfer.
+    """
 
     @rpc_method
     def register_kv_cache(
@@ -47,6 +59,7 @@ class RequestClient(Protocol):
         event_profile: KVEventProfile | None,
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
@@ -146,10 +159,14 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[tuple[bytes, bool]]: ...
 
     @rpc_method
-    def lookup(self, key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[None]: ...
+    def lookup(
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+    ) -> MessagingFuture[None]: ...
 
     @rpc_method
-    def query_prefetch_status(self, request_id: str) -> MessagingFuture[int | None]: ...
+    def query_prefetch_status(self, request_id: str) -> MessagingFuture[PrefetchStatus]:
+        """Poll restorable token coverage and optional advisory FULL coverage."""
+        ...
 
     @rpc_method
     def wait_prefetch_status(
@@ -281,7 +298,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def cb_unified_lookup(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> MessagingFuture[CBUnifiedLookupResult | None]: ...
 
     @rpc_method

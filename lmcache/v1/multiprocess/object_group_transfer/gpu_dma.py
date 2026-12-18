@@ -17,6 +17,7 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     UnfullChunkBulkyTransfer,
 )
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     batch_memcpy_available,
     direct_transfer_supported,
@@ -31,7 +32,7 @@ from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
 import lmcache.lmcache_native as lmcache_native
 
 
-class GpuDmaEngine:
+class GpuDmaEngine(DMAEngine):
     """Stages host-memory objects with host/GPU copies."""
 
     def stage(
