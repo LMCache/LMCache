@@ -442,11 +442,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     # group the failed transfer never reached.
     assert callback.call_args_list == [
         call(cache_context.cupy_stream, "release_imported_event", (1, 7)),
-        call(
-            cache_context.cupy_stream,
-            "finish_read",
-            (["g0c0", "g0c1", "g1c1"], owners),
-        ),
+        call(cache_context.cupy_stream, "finish_read", owners),
     ]
     module.context.storage_manager.finish_read.assert_not_called()
 

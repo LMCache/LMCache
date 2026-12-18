@@ -567,6 +567,8 @@ def _sdk_module(stub_device, monkeypatch):
 
     ctx = _ctx()
     ctx.default_chunk_size = 4
+    # The lookup's owners cover more keys than one retrieve releases.
+    ctx.get_read_owners.return_value = {"a0": 3, "a1": 4, "a2": 3, "q0": 4, "x": 3}
     keys = {0: ["a0", "a1", "a2"]}
     ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher: [
         keys[g] for g in groups
@@ -682,10 +684,7 @@ def test_sdk_retrieve_copies_objects_into_pieces_in_chunk_order(
             [_piece(ring_context, p) for p in pieces[2 * chunk : 2 * chunk + 2]]
         )
         assert torch.equal(got, torch.arange(16.0) + 100 * chunk)
-    assert callbacks[-1] == (
-        "finish_read",
-        (["a0", "a1", "a2"], ctx.get_read_owners.return_value),
-    )
+    assert callbacks[-1] == ("finish_read", {"a0": 3, "a1": 4, "a2": 3})
     assert [kind for kind, _ in callbacks] == [
         "release_imported_event",
         "finish_read",
@@ -858,7 +857,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     assert module.sdk_retrieve(key, 1, [0], [5], b"peer") == (b"event-handle", True)
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
-    assert callbacks[-1] == ("finish_read", (["q0"], ctx.get_read_owners.return_value))
+    assert callbacks[-1] == ("finish_read", {"q0": 4})
 
 
 def test_status_reports_object_layouts_from_the_layout_registry() -> None:

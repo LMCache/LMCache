@@ -300,12 +300,8 @@ def test_read_release_callback_round_trip(
                 for err, _ in manager.reserve_read(held, read_locks=2).values()
             )
         stream = SimpleNamespace(ptr=123)
-        # A single L1 releases without owners, several L1s with them.
-        release_owners = owners if owner_count > 1 else None
         for _ in range(2):
-            native_completion.submit_callback_to_stream(
-                stream, "finish_read", (keys, release_owners)
-            )
+            native_completion.submit_callback_to_stream(stream, "finish_read", owners)
         module.close()
         assert queued == []
         for manager in managers:

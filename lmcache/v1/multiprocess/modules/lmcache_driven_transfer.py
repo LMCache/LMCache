@@ -208,9 +208,8 @@ class _RetrieveCompletion:
             finished, so a late caller does not keep it alive.
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
-        read_completion: The retrieve's read-locked keys and their prefetch
-            owners (None on a single L1), released with ``finish_read``; None
-            if it holds no read lock.
+        read_completion: The L1 owner of each key the retrieve holds a read
+            lock on, released with ``finish_read``. Empty if it holds none.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -221,7 +220,7 @@ class _RetrieveCompletion:
     cache_context: BaseCacheContext | None
     event_backend: EventIPCBackend
     event: object
-    read_completion: tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None] | None
+    read_completion: dict[ObjectKey, L1ManagerId]
     event_bus: EventBus
     end_event: Event
     tokens_if_succeeded: int
@@ -273,7 +272,7 @@ class _RetrieveCompletion:
                         logger.exception("Cannot record the completion event")
                         failure = error
                     if (
-                        self.read_completion is not None
+                        self.read_completion
                         and outcome is not DMAFlushResult.UNCONFIRMED
                     ):
                         submit_callback_to_stream(
@@ -481,7 +480,7 @@ class LMCacheDrivenTransferModule(
         self._device_host_func_dispatcher.register(
             "finish_read",
             self._finish_read,
-            payload_type=tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "release_imported_event",
@@ -532,19 +531,15 @@ class LMCacheDrivenTransferModule(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
 
-    def _finish_read(
-        self,
-        payload: tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None],
-    ) -> None:
+    def _finish_read(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Release a retrieve's read locks once its device copies landed.
 
         Args:
-            payload: ``(keys, l1_owners)``: the read-locked keys and the
-                prefetch result's owner map, None when a single L1 serves
-                every key.
+            l1_owners: The L1 manager holding the read lock of each key.
         """
-        keys, l1_owners = payload
-        self._ctx.storage_manager.finish_read(keys, l1_owners=l1_owners)
+        self._ctx.storage_manager.finish_read(
+            list(l1_owners.keys()), l1_owners=l1_owners
+        )
 
     def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
@@ -1620,7 +1615,12 @@ class LMCacheDrivenTransferModule(
             ] + unfull_retained_keys
             # Release every retained lock, including groups that a later
             # transfer failure may leave unvisited.
-            read_completion = (retained_keys, read_owners)
+            if read_owners is None:
+                # A single L1 holds every read lock.
+                only_l1 = self._ctx.storage_manager.l1_managers()[0].l1_manager_id
+                read_completion = dict.fromkeys(retained_keys, only_l1)
+            else:
+                read_completion = {k: read_owners[k] for k in retained_keys}
             total_bytes = 0
             handler_outcome = DMAFlushResult.OK
             try:
@@ -1691,7 +1691,7 @@ class LMCacheDrivenTransferModule(
                     cache_context=cache_context,
                     event_backend=event_backend,
                     event=event,
-                    read_completion=read_completion if retained_keys else None,
+                    read_completion=read_completion,
                     event_bus=self._ctx.event_bus,
                     end_event=Event(
                         event_type=EventType.MP_RETRIEVE_END,
