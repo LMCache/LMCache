@@ -5,6 +5,7 @@
 from collections.abc import Iterator, Sequence
 from typing import cast
 from unittest.mock import MagicMock
+import argparse
 import time
 
 # Third Party
@@ -24,6 +25,9 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     ShadowL1ManagerConfig,
+    add_storage_manager_args,
+    parse_args_to_config,
+    with_shadow_l1,
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import (
@@ -227,6 +231,24 @@ def test_shadow_mirrors_its_local_medium_as_shadow(shadow: ShadowL1Manager) -> N
     assert shadow.get_capacity_bytes() == 0
     assert shadow.get_memory_usage() == (0, 0)
     assert shadow.get_l1_memory_desc() is None
+
+
+def test_a_borrowing_server_gets_one_shadow_l1_with_the_read_ttl() -> None:
+    """The server adds the shadow a borrowing load mode needs, after the L1
+    that owns memory and with its lock TTLs; a config that has one is kept."""
+    parser = add_storage_manager_args(argparse.ArgumentParser())
+    config = parse_args_to_config(
+        parser.parse_args(
+            ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
+            + ["--l1-read-ttl-seconds", "123"]
+        )
+    )
+    borrowing = with_shadow_l1(config, MemorySegment.DRAM)
+    owner, shadow = borrowing.l1_manager_configs
+    assert owner is config.l1_manager_configs[0]
+    assert isinstance(shadow, ShadowL1ManagerConfig)
+    assert (shadow.segment, shadow.read_ttl_seconds) == (MemorySegment.DRAM, 123)
+    assert with_shadow_l1(borrowing, MemorySegment.DRAM) is borrowing
 
 
 def test_a_segment_no_l1_backs_is_refused() -> None:

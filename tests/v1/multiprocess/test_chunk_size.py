@@ -140,7 +140,7 @@ def test_engine_driven_inline_transfer_uses_registered_token_hasher(
     ):
         mgr = storage_mgr.return_value
         mgr.is_multi_l1 = False
-        mgr.reserve_write.return_value = {}
+        mgr.reserve_write.return_value = ({}, {})
         mgr.read_prefetched_results.return_value.__enter__.return_value = []
         ctx = _context(chunk_size=256)
         module = EngineDrivenTransferModule(ctx)

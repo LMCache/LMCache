@@ -205,7 +205,7 @@ class Setup:
             -(-tokens // CHUNK)
         )
         gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-        attach_dma_contexts(context, lambda owner: gds)
+        attach_dma_contexts(context, {OWNER: gds})
         self.contexts.append(context)
         return context
 

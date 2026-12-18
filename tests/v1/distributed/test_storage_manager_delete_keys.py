@@ -28,7 +28,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     L2AdaptersConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from tests.v1.distributed.utils import single_row_spec
 import lmcache.v1.memory_management as memory_management
 
@@ -99,9 +99,9 @@ def _in_l2(sm: StorageManager, key: ObjectKey, index: int = 0) -> bool:
 
 
 def _write(sm: StorageManager, key: ObjectKey) -> None:
-    reserved = sm.reserve_write([key], LAYOUT)
+    reserved, owners = sm.reserve_write([key], LAYOUT)
     assert set(reserved) == {key}
-    sm.finish_write([key], l1_owners_of(reserved))
+    sm.finish_write([key], owners)
 
 
 def _write_to_both_tiers(sm: StorageManager, key: ObjectKey) -> None:
@@ -217,7 +217,8 @@ def test_live_reservation_stays_without_force_and_goes_with_force(
     def staged() -> int:
         return sm.report_status()["l1_manager"]["staging_object_count"]
 
-    assert set(sm.reserve_write([KEY], LAYOUT)) == {KEY}
+    objects, _ = sm.reserve_write([KEY], LAYOUT)
+    assert set(objects) == {KEY}
 
     sm.delete_keys([KEY], l1_memory_tags=L1_TAGS, l2_memory_tags=None)
     assert staged() == 1

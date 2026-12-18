@@ -11,7 +11,12 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, MemorySegment, ObjectKey
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    MemorySegment,
+    ObjectKey,
+)
 from lmcache.v1.distributed.config import (
     DevDaxL1ManagerConfig,
     DRAML1ManagerConfig,
@@ -20,7 +25,7 @@ from lmcache.v1.distributed.config import (
     parse_args,
 )
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from tests.v1.distributed.utils import (
     ROUND_ROBIN_WRITE_POLICY,
     single_row_spec,
@@ -109,16 +114,16 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
     storage = StorageManager(config)
     keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "multi-serving", 0) for i in range(3)]
     try:
-        owners = []
+        owners: dict[ObjectKey, L1ManagerId] = {}
         for index, key in enumerate(keys):
-            objects = storage.reserve_write([key], LAYOUT)
+            objects, key_owners = storage.reserve_write([key], LAYOUT)
             tensor = objects[key].tensor
             assert tensor is not None
             tensor.fill_(index + 1)
             del tensor
-            owners.append(objects[key].get_l1_manager())
-            storage.finish_write(list(objects), l1_owners_of(objects))
-        assert owners[0] == owners[2] and owners[0] != owners[1]
+            owners.update(key_owners)
+            storage.finish_write(list(objects), key_owners)
+        assert owners[keys[0]] == owners[keys[2]] != owners[keys[1]]
         handle = storage.submit_prefetch_task(
             single_row_spec(keys, LAYOUT, num_kv_readers=2)
         )
@@ -180,11 +185,11 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
     keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "affinity", 0) for i in range(3)]
     try:
         for key in keys:
-            objects = storage.reserve_write([key], LAYOUT)
+            objects, owners = storage.reserve_write([key], LAYOUT)
             tensor = objects[key].tensor
             assert tensor is not None
             tensor.fill_(9)
-            storage.finish_write(list(objects), l1_owners_of(objects))
+            storage.finish_write(list(objects), owners)
         # Drop the last Device-DAX view so the arena can be unmapped on close.
         del tensor, objects
         assert {

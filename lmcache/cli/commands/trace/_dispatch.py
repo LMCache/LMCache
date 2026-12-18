@@ -24,7 +24,7 @@ from typing import Any, Callable
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 
 logger = init_logger(__name__)
 
@@ -177,7 +177,8 @@ def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         ctx: Active replay context.
         args: Decoded record arguments, forwarded as keyword arguments.
     """
-    ctx.write_owners.update(l1_owners_of(ctx.sm.reserve_write(**args)))
+    _, owners = ctx.sm.reserve_write(**args)
+    ctx.write_owners.update(owners)
 
 
 def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:

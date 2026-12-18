@@ -289,7 +289,7 @@ class StorageManager:
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool = False,
-    ) -> dict[ObjectKey, MemoryObj]:
+    ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
 
@@ -301,9 +301,15 @@ class StorageManager:
                 when its last read lock is released, and never offloads it
                 to L2.
         Returns:
-            dict[ObjectKey, MemoryObj]: A dictionary mapping object keys to their
-                reserved memory objects. Note that not all requested keys could be
-                reserved (e.g., out of memory or write conflict)
+            A pair of dictionaries with the same keys:
+
+            - The first maps each reserved key to its memory object.
+            - The second maps each reserved key to the L1 manager that holds
+              the reservation, which is the ``l1_owners`` that
+              :meth:`finish_write` and :meth:`abort_write` take for the key.
+
+            Keys that could not be reserved (e.g., out of memory or write
+            conflict) are in neither dictionary.
 
         Raises:
             ValueError: The write policy selected an unregistered L1 manager
@@ -312,7 +318,9 @@ class StorageManager:
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
+        target_of: dict[ObjectKey, L1ManagerId] = {}
         for owner, group in targets.items():
+            target_of.update(dict.fromkeys(group, owner))
             reserve_result.update(
                 self._l1_managers_by_id[owner].reserve_write(
                     keys=group,
@@ -324,6 +332,7 @@ class StorageManager:
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
+        owners = {k: target_of[k] for k in result}
         successful_keys = list(result.keys())
         failed_keys = [k for k in keys if reserve_result[k][1] is None]
         self._event_bus.publish(
@@ -345,7 +354,7 @@ class StorageManager:
                 )
             )
 
-        return result
+        return result, owners
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
@@ -362,8 +371,8 @@ class StorageManager:
 
         Args:
             keys (list[ObjectKey]): List of object keys that have been written.
-            l1_owners: The L1 manager each key was reserved in, built from the
-                reserved objects with :func:`l1_owners_of`.
+            l1_owners: The L1 manager each key was reserved in, as returned
+                by :meth:`reserve_write`.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -400,8 +409,8 @@ class StorageManager:
 
         Args:
             keys: Keys reserved by :meth:`reserve_write`.
-            l1_owners: The L1 manager each key was reserved in, from
-                :func:`l1_owners_of`.
+            l1_owners: The L1 manager each key was reserved in, as returned
+                by :meth:`reserve_write`.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -1864,27 +1873,3 @@ class StorageManager:
         if adapter_index < 0 or adapter_index >= len(adapters):
             raise L2ReconfigureError(404, "L2 adapter not reconfigurable")
         return adapters[adapter_index][1]
-
-
-def l1_owners_of(
-    objects: Mapping[ObjectKey, MemoryObj],
-) -> dict[ObjectKey, L1ManagerId]:
-    """Return the L1 manager that reserved each object.
-
-    Args:
-        objects: Key/object pairs as returned by ``reserve_write``.
-
-    Returns:
-        The ``l1_manager_id`` per key, the ``l1_owners`` that
-        ``StorageManager.finish_write`` takes.
-
-    Raises:
-        ValueError: An object was not reserved through an L1 manager.
-    """
-    owners: dict[ObjectKey, L1ManagerId] = {}
-    for key, obj in objects.items():
-        owner = obj.get_l1_manager()
-        if owner is None:
-            raise ValueError(f"Memory object for key {key} has no L1 owner")
-        owners[key] = owner
-    return owners

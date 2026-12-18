@@ -30,7 +30,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_orchestrator.pooling import (
     MemoryAllocation,
     MemoryPoolController,
@@ -95,12 +95,12 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
             while not stop.is_set():
                 if not retired and resident < len(keys):
                     key = keys[resident]
-                    objects = manager.reserve_write([key], layout)
+                    objects, owners = manager.reserve_write([key], layout)
                     if key in objects:
                         tensor = objects[key].raw_tensor
                         assert tensor is not None
                         tensor.fill_(resident + 17)
-                        manager.finish_write([key], l1_owners_of(objects))
+                        manager.finish_write([key], owners)
                         del tensor, objects
                         resident += 1
                     else:
