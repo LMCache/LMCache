@@ -142,20 +142,28 @@ class ReleaseTag:
 
     @property
     def is_rc(self) -> bool:
-        """Return True if this tag represents a release candidate."""
+        """Return True when this tag represents a release candidate."""
         return self.rc is not None
 
     @property
     def is_stable(self) -> bool:
-        """Return True if this tag represents a final stable release."""
+        """Return True when this tag represents a final stable release."""
         return self.rc is None
 
     def base_tuple(self) -> tuple[int, int, int]:
-        """Return the ``(major, minor, patch)`` integer tuple."""
+        """Return the ``(major, minor, patch)`` integer tuple.
+
+        Returns:
+            Three-element integer tuple ``(major, minor, patch)``.
+        """
         return (self.major, self.minor, self.patch)
 
     def sort_key(self) -> tuple[int, int, int, int, int]:
-        """Return PEP 440 order key where ``X.Y.ZrcN`` precedes ``X.Y.Z``."""
+        """Return PEP 440 order key where ``X.Y.ZrcN`` precedes ``X.Y.Z``.
+
+        Returns:
+            Five-element comparison tuple matching PEP 440 ordering.
+        """
         return (
             self.major,
             self.minor,
@@ -165,21 +173,37 @@ class ReleaseTag:
         )
 
     def base_str(self) -> str:
-        """Return ``X.Y.Z`` without leading ``v`` or ``rc`` suffix."""
+        """Return ``X.Y.Z`` without leading ``v`` or ``rc`` suffix.
+
+        Returns:
+            Base version string.
+        """
         return f"{self.major}.{self.minor}.{self.patch}"
 
     def version_str(self) -> str:
-        """Return PEP 440 version string without leading ``v``."""
+        """Return PEP 440 version string without leading ``v``.
+
+        Returns:
+            Version string such as ``0.6.0`` or ``0.6.0rc2``.
+        """
         if self.rc is None:
             return self.base_str()
         return f"{self.base_str()}rc{self.rc}"
 
     def tag_name(self) -> str:
-        """Return git tag name prefixed with ``v``."""
+        """Return git tag name prefixed with ``v``.
+
+        Returns:
+            Tag name such as ``v0.6.0`` or ``v0.6.0rc2``.
+        """
         return f"v{self.version_str()}"
 
     def to_stable(self) -> "ReleaseTag":
-        """Return the stable version corresponding to this tag."""
+        """Return the stable version corresponding to this tag.
+
+        Returns:
+            New ``ReleaseTag`` with ``rc=None``.
+        """
         return ReleaseTag(self.major, self.minor, self.patch, rc=None)
 
     def with_rc(self, rc_num: int) -> "ReleaseTag":
@@ -199,21 +223,25 @@ class ReleaseTag:
         return ReleaseTag(self.major, self.minor, self.patch, rc=rc_num)
 
     def __lt__(self, other: object) -> bool:
+        """Compare PEP 440 ordering against another ``ReleaseTag``."""
         if not isinstance(other, ReleaseTag):
             return NotImplemented
         return self.sort_key() < other.sort_key()
 
     def __le__(self, other: object) -> bool:
+        """Compare PEP 440 ordering against another ``ReleaseTag``."""
         if not isinstance(other, ReleaseTag):
             return NotImplemented
         return self.sort_key() <= other.sort_key()
 
     def __gt__(self, other: object) -> bool:
+        """Compare PEP 440 ordering against another ``ReleaseTag``."""
         if not isinstance(other, ReleaseTag):
             return NotImplemented
         return self.sort_key() > other.sort_key()
 
     def __ge__(self, other: object) -> bool:
+        """Compare PEP 440 ordering against another ``ReleaseTag``."""
         if not isinstance(other, ReleaseTag):
             return NotImplemented
         return self.sort_key() >= other.sort_key()

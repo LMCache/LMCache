@@ -628,6 +628,21 @@ def test_real_dockerfile_pins_and_stable_promotion_recovery() -> None:
         is False
     )
 
+    # Tagless digest-pinned FROM ubuntu@sha256:... must pass stable check.
+    digest_df = (
+        "ARG CUDA_VERSION=13.2\n"
+        "FROM ubuntu@sha256:" + "a" * 64 + " AS image-release\n"
+        "ARG CUDA_VERSION\n"
+    )
+    assert (
+        gates.inspect_dockerfile_pins(
+            {"docker/Dockerfile": digest_df},
+            is_stable=True,
+            target_stage="image-release",
+        ).passed
+        is True
+    )
+
     # find_lmcache_draft ignores unrelated drafts (e.g. operator-v*).
     op_draft = {
         "id": 1,
@@ -922,6 +937,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert "/status" in rc_script
     assert '"tag_name": f"v{target_ver}"' in rc_script
     assert "find_lmcache_draft" in rc_script
+    assert "next_rc_parsed.to_stable() <= latest_parsed" in rc_script
 
     # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
@@ -940,6 +956,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert "git config user.name" in promote_script
     assert '"rerun"' in promote_script
     assert "min_attempt" in promote_script
+    assert "published_in_this_run" in promote_script
     assert "find_lmcache_draft" in promote_script
     promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
     rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))

@@ -23,10 +23,33 @@ PIN_ARG_RE = re.compile(
 )
 FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<image>[^\s@]+)"
-    r"(?:@\S+)?(?:\s+AS\s+(?P<alias>\S+))?",
+    r"(?P<digest>@\S+)?(?:\s+AS\s+(?P<alias>\S+))?",
     re.IGNORECASE,
 )
 TRACKED_PIN_ARGS = frozenset({"VLLM_VERSION", "TORCH_VERSION", "CUDA_VERSION"})
+
+
+def _expand_base_image(raw_val: str, global_args: dict[str, str | None]) -> str:
+    """Expand ``$VAR`` / ``${VAR}`` references using global Dockerfile ARGs.
+
+    Args:
+        raw_val: Raw ``FROM`` image string containing variable references.
+        global_args: Mapping of uppercase global ``ARG`` names to values.
+
+    Returns:
+        Expanded image string after bounded substitution.
+    """
+
+    def _sub(match: re.Match[str]) -> str:
+        return global_args.get(match.group(1).upper()) or ""
+
+    resolved = raw_val
+    for _ in range(5):
+        prev = resolved
+        resolved = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", _sub, resolved)
+        if resolved == prev:
+            break
+    return resolved
 
 
 def _select_target_stages(
@@ -280,6 +303,7 @@ def inspect_dockerfile_pins(
                 alias = from_match.group("alias")
                 current_stage = {
                     "base": base_img,
+                    "digest": (from_match.group("digest") or "").strip(),
                     "alias": alias,
                     "args": {},
                 }
@@ -316,19 +340,23 @@ def inspect_dockerfile_pins(
 
             base_img = str(stage["base"])
             base_lower = base_img.lower()
+            digest = str(stage.get("digest") or "")
             if base_lower == "scratch" or base_lower in stage_by_alias:
                 continue
-            if base_img.startswith("$"):
-                var_name = base_img.lstrip("$").strip("{}").upper()
-                resolved_base = (global_args.get(var_name) or "").lower()
-                if not resolved_base:
+            if "$" in base_img:
+                resolved_lower = (
+                    _expand_base_image(base_img, global_args).strip().lower()
+                )
+                if not resolved_lower:
                     culprits.append(f"{rel_path} (FROM {base_img}=<unset>)")
-                elif resolved_base.endswith((":nightly", ":latest")) or (
-                    ":" not in resolved_base
+                elif resolved_lower.endswith((":nightly", ":latest")) or (
+                    ":" not in resolved_lower and not digest
                 ):
-                    culprits.append(f"{rel_path} (FROM {resolved_base})")
+                    culprits.append(f"{rel_path} (FROM {resolved_lower})")
                 continue
-            if base_lower.endswith((":nightly", ":latest")) or ":" not in base_lower:
+            if base_lower.endswith((":nightly", ":latest")) or (
+                ":" not in base_lower and not digest
+            ):
                 culprits.append(f"{rel_path} (FROM {base_lower})")
 
     if checked_args == 0:
@@ -619,6 +647,10 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Zero on pass, non-zero on gate failure.
+
+    Raises:
+        OSError: If a JSON input or wheel file cannot be read.
+        json.JSONDecodeError: If a JSON input file is malformed.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)

@@ -107,6 +107,13 @@ jobs:
           if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
             mode="${INPUT_ACTION:-dry_run}"
           fi
+          case "${mode}" in
+            dry_run|run_rc|promote_stable|resume_stable) ;;
+            *)
+              echo "::error::Unsupported action '${mode}'"
+              exit 1
+              ;;
+          esac
           is_dry_run="false"
           if [[ "${mode}" == "dry_run" ]]; then
             is_dry_run="true"
@@ -118,10 +125,12 @@ jobs:
           import subprocess
           import sys
           import time
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts/release")
-          from gates import evaluate_rc_gate
+          from gates import evaluate_rc_gate, verify_docker_manifest
           from notes_and_draft import parse_release_control
           from state_and_version import (
               ReleaseTag,
@@ -132,10 +141,19 @@ jobs:
               validate_promotion_candidate,
           )
 
+          def _safe_parse_manifest(body: str | None) -> dict | None:
+              try:
+                  return parse_manifest(body)
+              except (ValueError, json.JSONDecodeError):
+                  return None
+
           repo = os.environ["GITHUB_REPOSITORY"]
           mode = "run_rc"
           if os.environ["EVENT_NAME"] == "workflow_dispatch":
               mode = os.environ.get("INPUT_ACTION") or "dry_run"
+          if mode not in {"dry_run", "run_rc", "promote_stable", "resume_stable"}:
+              print(f"Unsupported action {mode!r}", file=sys.stderr)
+              sys.exit(1)
           is_dry_run = mode == "dry_run"
 
           dev_sha = subprocess.check_output(
@@ -254,7 +272,7 @@ jobs:
                           for r in releases_json
                           if not r.get("draft")
                           and not r.get("prerelease")
-                          and (parse_manifest(r.get("body")) or {})
+                          and (_safe_parse_manifest(r.get("body")) or {})
                           .get("candidate", {})
                           .get("tag")
                           == cand_rc
@@ -329,6 +347,57 @@ jobs:
           override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
           confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "false") == "true"
 
+          pypi_versions: list[str] = []
+          try:
+              req = urllib.request.Request(
+                  "https://pypi.org/pypi/lmcache/json",
+                  headers={"User-Agent": "lmcache-release-planner"},
+              )
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  pypi_data = json.loads(r.read())
+                  pypi_versions = [
+                      v
+                      for v, files in pypi_data.get("releases", {}).items()
+                      if files
+                  ]
+          except (OSError, urllib.error.URLError, urllib.error.HTTPError, ValueError):
+              pypi_versions = []
+
+          pre_release_exists = True
+          pypi_published = True
+          docker_published = True
+          if active_rc:
+              pre_release_exists = any(
+                  not r.get("draft") and r.get("tag_name") == active_rc
+                  for r in releases_json
+              )
+              active_ver = ReleaseTag.parse(active_rc).version_str()
+              if pypi_versions:
+                  pypi_published = active_ver in set(pypi_versions)
+              try:
+                  tok_req = urllib.request.Request(
+                      "https://auth.docker.io/token?service=registry.docker.io"
+                      "&scope=repository:lmcache/vllm-openai:pull",
+                      headers={"User-Agent": "lmcache-release-planner"},
+                  )
+                  with urllib.request.urlopen(tok_req, timeout=10) as r:
+                      token = json.loads(r.read())["token"]
+                  accept = (
+                      "application/vnd.oci.image.index.v1+json, "
+                      "application/vnd.docker.distribution.manifest.list.v2+json"
+                  )
+                  m_req = urllib.request.Request(
+                      f"https://registry-1.docker.io/v2/lmcache/vllm-openai/manifests/{active_rc}",
+                      headers={"Authorization": f"Bearer {token}", "Accept": accept},
+                  )
+                  with urllib.request.urlopen(m_req, timeout=10) as r:
+                      docker_published = verify_docker_manifest(json.loads(r.read())).passed
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404:
+                      docker_published = False
+              except (OSError, urllib.error.URLError, ValueError):
+                  docker_published = True
+
           plan = plan_rc_cycle(
               latest_stable=latest_stable,
               dev_head_sha=dev_sha,
@@ -338,9 +407,13 @@ jobs:
               tags=tags,
               draft_release=draft_rel,
               published_stable=published_stable,
+              registries={"pypi": pypi_versions} if pypi_versions else None,
               draft_override=override,
               confirm_downgrade=confirm_dg,
               frozen=ctrl.freeze_rc,
+              pre_release_exists=pre_release_exists,
+              pypi_published=pypi_published,
+              docker_published=docker_published,
           )
 
           raw_req = os.environ.get("RC_REQUIRED_CHECKS", "").strip()
@@ -449,6 +522,11 @@ jobs:
                       "next_rc_tag": plan.next_rc_tag or "",
                       "target_sha": gate_sha,
                       "prev_rc_tag": plan.prev_rc_tag or "",
+                      "reconcile": {
+                          "action": plan.reconcile.action,
+                          "missing_targets": plan.reconcile.missing_targets,
+                          "superseded_tags": plan.reconcile.superseded_tags,
+                      },
                       "draft_release_id": str((draft_rel or {}).get("id") or ""),
                       "reason": plan.reason,
                   },
@@ -713,6 +791,7 @@ jobs:
           from notes_and_draft import merge_draft_dashboard, parse_release_control
           from state_and_version import (
               ReleaseState,
+              ReleaseTag,
               detect_unfinished_stable,
               find_lmcache_draft,
               render_manifest,
@@ -760,6 +839,20 @@ jobs:
           releases = [r for page in pages for r in page]
           anchors = select_release_anchors(releases, tags)
           latest_stable = anchors.latest_stable
+          next_rc_parsed = ReleaseTag.parse(next_rc)
+          latest_parsed = ReleaseTag.parse(latest_stable)
+          if next_rc_parsed.to_stable() <= latest_parsed:
+              print(
+                  f"Latest stable {latest_stable} already reached/passed {next_rc}; aborting.",
+                  file=sys.stderr,
+              )
+              sys.exit(0)
+          if anchors.active_rc_tag and ReleaseTag.parse(anchors.active_rc_tag) >= next_rc_parsed:
+              print(
+                  f"Active RC {anchors.active_rc_tag} is already >= {next_rc}; aborting.",
+                  file=sys.stderr,
+              )
+              sys.exit(0)
           draft = find_lmcache_draft(releases)
           published_stable = next(
               (
@@ -1136,6 +1229,12 @@ jobs:
               == 0
           )
 
+          def _safe_parse_manifest(body: str | None) -> dict | None:
+              try:
+                  return parse_manifest(body)
+              except (ValueError, json.JSONDecodeError):
+                  return None
+
           draft = find_lmcache_draft(releases)
           target_rel = draft
           if target_rel is None and mode == "resume_stable":
@@ -1145,7 +1244,7 @@ jobs:
                       for r in releases
                       if not r.get("draft")
                       and not r.get("prerelease")
-                      and (parse_manifest(r.get("body")) or {})
+                      and (_safe_parse_manifest(r.get("body")) or {})
                       .get("candidate", {})
                       .get("tag")
                       == rc_tag
@@ -1272,6 +1371,7 @@ jobs:
               sys.exit(1)
 
           pub_manifest["publication"]["stable_tag"] = True
+          published_in_this_run = False
           if target_rel and target_rel.get("draft"):
               subprocess.run(
                   [
@@ -1294,6 +1394,7 @@ jobs:
                   text=True,
                   check=True,
               )
+              published_in_this_run = True
           elif target_rel is None:
               # Orphan stable tag recovery: create the GitHub Stable Release cleanly.
               orphan_body = merge_draft_dashboard(
@@ -1334,6 +1435,7 @@ jobs:
               target_rel = created
               rel_id = str(created["id"])
               pub_manifest["release_id"] = rel_id
+              published_in_this_run = True
           pub_manifest["publication"]["github_release"] = True
 
           def _latest_publish_run(tag: str) -> dict | None:
@@ -1353,7 +1455,7 @@ jobs:
               )
 
           min_attempt = 1
-          if mode == "resume_stable":
+          if mode == "resume_stable" and not published_in_this_run:
               existing_run = _latest_publish_run(stable_tag)
               if (
                   existing_run
