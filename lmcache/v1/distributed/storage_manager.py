@@ -626,9 +626,8 @@ class StorageManager:
     ) -> tuple[list[ObjectKey], list[MemoryObj]]:
         """Read already read-locked objects without acquiring new read locks.
 
-        This is the only way to read locked L1 data. It takes no lock and
-        releases none: the caller must already hold read locks on the keys
-        from a prefetch, and the objects stay valid until it releases them.
+        Takes no lock and releases none: the caller must already hold read
+        locks on the keys from a prefetch.
 
         Args:
             keys: Object keys to read.
@@ -651,8 +650,7 @@ class StorageManager:
             usable read lock on, and the caller must not release it.
 
             The caller should later release exactly ``good_keys``, with
-            ``finish_read``, also when it gives up on the read because
-            some keys are missing.
+            ``finish_read``.
 
             Every key left out is reported as an ``SM_READ_FAILED`` event
             with reason ``not_found`` (not in L1) or ``write_locked``

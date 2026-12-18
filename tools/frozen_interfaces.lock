@@ -358,5 +358,5 @@ module lmcache/v1/distributed/storage_manager.py
     @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False) -> dict[ObjectKey, MemoryObj] doc=0057aecb809f
     @enable_tracing() def submit_prefetch_task(self, spec: PrefetchTaskSpec, external_request_id: str='') -> PrefetchHandle doc=e3d46430ce4f
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None doc=e42f6c128160
-    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=fc086e080f19
+    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=53127b54daa1
   non-frozen def l1_owners_of
