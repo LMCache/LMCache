@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, Protocol
@@ -1786,11 +1786,10 @@ def test_server_store_and_retrieve_cpu_chunks(
     mock_memory_obj.tensor = target_tensor
     mock_storage.reserve_write.return_value = {"obj": mock_memory_obj}
 
-    @contextmanager
-    def _read_prefetched_results(_keys: Any, l1_owners: Any = None) -> Any:
-        yield [mock_memory_obj]
-
-    mock_storage.read_prefetched_results.side_effect = _read_prefetched_results
+    mock_storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [mock_memory_obj],
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
     module, _, _, _ = server_module_factory(
@@ -1839,14 +1838,6 @@ def test_server_publishes_transfer_events(
     storage = MagicMock()
     storage.reserve_write.return_value = dict(zip(keys, objects, strict=True))
     storage.unsafe_read.return_value = (keys, objects)
-
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield objects
-
-    storage.read_prefetched_results.side_effect = read_prefetched
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(
             shm_name="events" if use_shm else "", pool_size=8192
@@ -1902,13 +1893,10 @@ def test_server_pages_inline_store_and_retrieve(
         k: objects[k] for k in obj_keys
     }
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -1979,9 +1967,10 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     """The chunks alias L1 memory, so their read locks outlive the encoding."""
     obj_key = _group_obj_key(0, 0)
     storage = MagicMock()
-    storage.read_prefetched_results.return_value.__enter__.return_value = [
-        MagicMock(tensor=torch.zeros(2, 2))
-    ]
+    storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [MagicMock(tensor=torch.zeros(2, 2))],
+    )
     strategy = server_transfer.InlineTransferStrategy(storage)
 
     def encode(_tensors: list[torch.Tensor]) -> bytes:
@@ -2008,18 +1997,16 @@ def test_server_failed_retrieve_page_releases_later_pages(
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
+    def read(
         obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock] | None]:
+    ) -> tuple[list[str], list[MagicMock]]:
         if obj_keys == ["obj1"]:
             if failure == "raise":
                 raise RuntimeError("read failed")
-            yield None
-            return
-        yield [objects[k] for k in obj_keys]
+            return [], []
+        return list(obj_keys), [objects[k] for k in obj_keys]
 
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = read
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2079,13 +2066,10 @@ def test_server_commit_after_failed_retrieve_records_failure(
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2160,12 +2144,6 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
     tensor = torch.ones(2, 2, 8, 16)
     memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
 
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [memory_obj]
-
     key = _default_key()
     with (
         ExitStack() as patches,
@@ -2190,7 +2168,6 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         )
         storage.reserve_write.return_value = {"obj": memory_obj}
         storage.unsafe_read.return_value = (["obj"], [memory_obj])
-        storage.read_prefetched_results.side_effect = read_prefetched
         clock.monotonic.return_value = 1000.0
         module.register_kv_cache_engine_driven_context(_default_register_payload())
         management = ManagementModule(

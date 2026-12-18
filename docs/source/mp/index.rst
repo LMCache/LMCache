@@ -333,8 +333,9 @@ methods:
   the prefetch controller's thread, or on the submitting thread for an
   L1-only prefetch. The ``WAIT_PREFETCH_STATUS`` RPC waits on
   ``on_prefetch_finished`` to avoid busy-polling on the load path.
-- ``read_prefetched_results()`` / ``finish_read()`` -- Read
-  prefetched data from L1 with automatic lock management.
+- ``unsafe_read()`` / ``finish_read()`` -- Read prefetched data from L1
+  under the read locks the prefetch took, then release exactly the keys
+  that were read.
 
 See :doc:`multi_l1` for the internal write-placement and ownership foundations.
 Normal serving still uses one L1.

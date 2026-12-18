@@ -48,7 +48,7 @@ counter increments.
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
 | `L1_ALLOCATION_FAILED` | `during`, `keys` | `str`, `list[ObjectKey]` | `during` ∈ {`l1_store`, `l2_prefetch`} |
-| `L1_READ_FAILED` | `during`, `reason`, `keys` | `str`, `str`, `list[ObjectKey]` | `during` ∈ {`l2_store`, `l1_retrieve`}; `reason` ∈ {`not_found`, `write_locked`} |
+| `L1_READ_FAILED` | `during`, `reason`, `keys` | `str`, `str`, `list[ObjectKey]` | `during` ∈ {`l2_store`}; `reason` ∈ {`not_found`, `write_locked`} |
 
 `L1_READ_FAILED` is a **post-lookup anomaly** event, not a cache-miss
 event: in MP mode every `reserve_read` / `unsafe_read` that raises one of
@@ -58,7 +58,6 @@ counter should stay near zero in healthy operation.
 Producers:
 - `L1_ALLOCATION_FAILED(during=l1_store)` — `StorageManager.reserve_write`, on `L1Error.OUT_OF_MEMORY`.
 - `L1_ALLOCATION_FAILED(during=l2_prefetch)` — `PrefetchController._transition_to_load_phase`, on `L1Error.OUT_OF_MEMORY` from L1 reservation.
-- `L1_READ_FAILED(during=l1_retrieve)` — `StorageManager.read_prefetched_results` (`unsafe_read` failure). `not_found` = `KEY_NOT_EXIST`, `write_locked` = `KEY_NOT_READABLE` (read lock lost).
 - `L1_READ_FAILED(during=l2_store)` — `StoreController._process_new_keys` (`reserve_read` failure on keys that just finished L1 write). `not_found` = `KEY_NOT_EXIST`, `write_locked` = `KEY_NOT_READABLE`.
 
 ---
@@ -68,9 +67,21 @@ Producers:
 | EventType | Metadata keys | Types |
 |---|---|---|
 | `SM_READ_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
+| `SM_READ_FAILED` | `reason`, `keys` | `str`, `list[ObjectKey]` |
 | `SM_WRITE_RESERVED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_WRITE_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_CAPACITY_CHANGED` | `snapshot` | `CapacitySnapshot` |
+
+`SM_READ_FAILED` is published by `StorageManager.unsafe_read`, the only
+way to read locked L1 data, once per non-empty `reason` bucket of the keys
+it could not return. `reason` is `not_found` (`KEY_NOT_EXIST`: the key is
+not in L1) or `write_locked` (`KEY_NOT_READABLE`: the key is in L1 but not
+read-locked, so the read lock was lost). Like `L1_READ_FAILED` it is a
+post-lookup anomaly, not a cache miss: the caller already holds read locks
+on every key it reads. It is a StorageManager event rather than an
+`L1_READ_FAILED(during=l1_retrieve)` because the storage manager, not its
+caller, routes the read to an L1. The L1 failure metrics count it as
+`during=l1_retrieve`.
 
 `SM_CAPACITY_CHANGED` carries a whole L1/L2 capacity snapshot, not a delta, and
 is emitted on registration and capacity-changing reconfiguration.

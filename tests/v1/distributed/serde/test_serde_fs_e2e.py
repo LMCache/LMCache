@@ -202,16 +202,15 @@ class TestFp8SerdeFsRoundTrip:
         )
 
         # ---- Step 5: verify fp8 round-trip ----
-        with sm.read_prefetched_results(keys) as mem_objs:
-            assert mem_objs is not None
-            assert len(mem_objs) == len(keys)
-            for orig, mem_obj in zip(originals, mem_objs, strict=True):
-                assert mem_obj.tensor is not None
-                got = mem_obj.tensor.view(kv_shape).view(kv_dtype)
-                corr = torch.corrcoef(
-                    torch.stack([got.float().flatten(), orig.float().flatten()])
-                )[0, 1].item()
-                assert corr > 0.95, f"fp8 round-trip correlation too low: {corr:.4f}"
+        _, mem_objs = sm.unsafe_read(keys)
+        assert len(mem_objs) == len(keys)
+        for orig, mem_obj in zip(originals, mem_objs, strict=True):
+            assert mem_obj.tensor is not None
+            got = mem_obj.tensor.view(kv_shape).view(kv_dtype)
+            corr = torch.corrcoef(
+                torch.stack([got.float().flatten(), orig.float().flatten()])
+            )[0, 1].item()
+            assert corr > 0.95, f"fp8 round-trip correlation too low: {corr:.4f}"
 
         sm.finish_read(keys)
 

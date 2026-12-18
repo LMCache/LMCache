@@ -6,8 +6,8 @@ Distributed multi-tier storage manager for MP mode
 # Standard
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Iterator, Optional, cast
+from contextlib import ExitStack, nullcontext
+from typing import Optional, cast
 import threading
 import time
 
@@ -37,7 +37,7 @@ from lmcache.v1.distributed.config import (
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
-from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
+from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
     L1OperationResult,
@@ -79,11 +79,7 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
-from lmcache.v1.mp_observability.trace.decorator import (
-    enable_tracing,
-    is_tracing_enabled,
-    publish_call_event,
-)
+from lmcache.v1.mp_observability.trace.decorator import enable_tracing
 from lmcache.v1.platform import HAS_EVENTFD
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
@@ -411,126 +407,6 @@ class StorageManager:
                 group, tag=_L1_WRITE_TAG
             )
 
-    @contextmanager
-    def read_prefetched_results(
-        self,
-        keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
-    ) -> Iterator[list[MemoryObj] | None]:
-        """
-        Read the memory objects from L1 storage that has been prefetched beforehand.
-        Yielding an optional list of memory objects corresponding to the requested
-        keys. If any the object is not found in L1, None is yielded.
-
-        Args:
-            keys (list[ObjectKey]): List of object keys to reserve for reading.
-
-        Returns:
-            Iterator[list[MemoryObj] | None]: An iterator yielding an optional list of
-                memory objects corresponding to the requested keys.
-
-        Note:
-            If any object is not found in L1 storage, None is yielded. In this case,
-            this function will release release the read lock of all successfully read
-            memory objects when exiting the context.
-
-            If the caller raised exception during the processing of the yielded memory
-            objects, this function will ensure that the read locks will be decreased.
-        """
-        # Manual TRACE_CALL emission for the context manager.  The
-        # ``@enable_tracing`` decorator cannot wrap a ``@contextmanager``
-        # generator function (it would publish the call to the wrapper
-        # rather than to ``__enter__``).  Emit enter/exit events
-        # directly, gated on the tracing flag for zero overhead when
-        # disabled.
-        if is_tracing_enabled():
-            publish_call_event(
-                "lmcache.v1.distributed.storage_manager."
-                "StorageManager.read_prefetched_results.__enter__",
-                {"keys": keys},
-            )
-        read_results = self._read_objects(keys, l1_owners)
-        good_keys: list[ObjectKey] = []
-        good_objs: list[MemoryObj] = []
-        bad_keys: list[ObjectKey] = []
-        not_found_keys: list[ObjectKey] = []
-        write_locked_keys: list[ObjectKey] = []
-        all_good = True
-        for k, (e, o) in read_results.items():
-            if o is None:
-                logger.error(
-                    "Failed to read prefetched object %s from L1 storage: %s",
-                    k,
-                    strerror(e),
-                )
-                bad_keys.append(k)
-                all_good = False
-                if e == L1Error.KEY_NOT_EXIST:
-                    not_found_keys.append(k)
-                elif e == L1Error.KEY_NOT_READABLE:
-                    write_locked_keys.append(k)
-                continue
-
-            good_keys.append(k)
-            good_objs.append(o)
-
-        # L1 read-failure anomaly reporting: unsafe_read is required to be
-        # called post-reserve_read, so any failure here is a lock/eviction
-        # race, not a normal cache miss.
-        if not_found_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_READ_FAILED,
-                    metadata={
-                        "during": "l1_retrieve",
-                        "reason": "not_found",
-                        "keys": not_found_keys,
-                    },
-                )
-            )
-        if write_locked_keys:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L1_READ_FAILED,
-                    metadata={
-                        "during": "l1_retrieve",
-                        "reason": "write_locked",
-                        "keys": write_locked_keys,
-                    },
-                )
-            )
-
-        successfully_yielded = False
-
-        try:
-            yield good_objs if all_good else None
-            successfully_yielded = True
-        except Exception:
-            logger.exception(
-                "Exception occurred while processing read prefetched results",
-            )
-            raise
-        finally:
-            # Decrease the read lock for all successfully read memory objects
-            # if None is yielded or exception occurs during caller's processing
-            if not all_good or not successfully_yielded:
-                self._finish_read_objects(good_keys, 1, l1_owners)
-                self._event_bus.publish(
-                    Event(
-                        event_type=EventType.SM_READ_FINISHED,
-                        metadata={
-                            "succeeded_keys": good_keys,
-                            "failed_keys": bad_keys,
-                        },
-                    )
-                )
-            if is_tracing_enabled():
-                publish_call_event(
-                    "lmcache.v1.distributed.storage_manager."
-                    "StorageManager.read_prefetched_results.__exit__",
-                    {"keys": keys},
-                )
-
     @enable_tracing(redact=("l1_owners",))
     def finish_read(
         self,
@@ -750,8 +626,9 @@ class StorageManager:
     ) -> tuple[list[ObjectKey], list[MemoryObj]]:
         """Read already read-locked objects without acquiring new read locks.
 
-        Takes no lock and releases none: the caller must already hold read
-        locks on the keys from a prefetch.
+        This is the only way to read locked L1 data. It takes no lock and
+        releases none: the caller must already hold read locks on the keys
+        from a prefetch, and the objects stay valid until it releases them.
 
         Args:
             keys: Object keys to read.
@@ -762,7 +639,8 @@ class StorageManager:
         Returns:
             ``(good_keys, good_objs)``: the readable subset of ``keys`` and
             their objects, both in the order of ``keys``. A key that is
-            missing from L1 is left out, never raised for.
+            missing from L1 or not read-locked is left out, never raised
+            for.
 
         Raises:
             ValueError: ``l1_owners`` is given and names no L1 manager of
@@ -773,17 +651,36 @@ class StorageManager:
             usable read lock on, and the caller must not release it.
 
             The caller should later release exactly ``good_keys``, with
-            ``finish_read``.
+            ``finish_read``, also when it gives up on the read because
+            some keys are missing.
+
+            Every key left out is reported as an ``SM_READ_FAILED`` event
+            with reason ``not_found`` (not in L1) or ``write_locked``
+            (in L1 but not read-locked).
         """
         read_results = self._read_objects(keys, l1_owners)
         good_keys: list[ObjectKey] = []
         good_objs: list[MemoryObj] = []
+        failed_keys: dict[str, list[ObjectKey]] = {}
         for key in keys:
             err, obj = read_results.get(key, (L1Error.KEY_NOT_EXIST, None))
             if err != L1Error.SUCCESS or obj is None:
+                reason = (
+                    "write_locked" if err == L1Error.KEY_NOT_READABLE else "not_found"
+                )
+                failed_keys.setdefault(reason, []).append(key)
                 continue
             good_keys.append(key)
             good_objs.append(obj)
+        # The caller holds read locks on every key, so a failure here is a
+        # lock or eviction race rather than a cache miss.
+        for reason, reason_keys in failed_keys.items():
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.SM_READ_FAILED,
+                    metadata={"reason": reason, "keys": reason_keys},
+                )
+            )
         return good_keys, good_objs
 
     @property

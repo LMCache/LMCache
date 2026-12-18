@@ -446,11 +446,11 @@ class TestStorageManagerTPStoreRetrieve:
         _ = storage_manager.query_prefetch_status(handle)
 
         # Both should be retrievable independently
-        with storage_manager.read_prefetched_results([key_w0]) as objs:
-            assert len(objs) == 1
+        _, objs = storage_manager.unsafe_read([key_w0])
+        assert len(objs) == 1
 
-        with storage_manager.read_prefetched_results([key_w1]) as objs:
-            assert len(objs) == 1
+        _, objs = storage_manager.unsafe_read([key_w1])
+        assert len(objs) == 1
 
     def test_tp2_retrieve_specific_worker(self, storage_manager, test_layout):
         """
@@ -484,16 +484,16 @@ class TestStorageManagerTPStoreRetrieve:
             create_object_key(chunk_hash=i, worker_id=0, world_size=world_size)
             for i in range(3)
         ]
-        with storage_manager.read_prefetched_results(keys_w0) as objs:
-            assert len(objs) == 3
+        _, objs = storage_manager.unsafe_read(keys_w0)
+        assert len(objs) == 3
 
         # Retrieve only worker 1's data
         keys_w1 = [
             create_object_key(chunk_hash=i, worker_id=1, world_size=world_size)
             for i in range(3)
         ]
-        with storage_manager.read_prefetched_results(keys_w1) as objs:
-            assert len(objs) == 3
+        _, objs = storage_manager.unsafe_read(keys_w1)
+        assert len(objs) == 3
 
 
 # ==============================================================================
@@ -536,8 +536,8 @@ class TestTPEdgeCases:
         assert found_count == num_chunks
 
         # Retrieve should work
-        with storage_manager.read_prefetched_results(storage_keys) as objs:
-            assert len(objs) == num_chunks
+        _, objs = storage_manager.unsafe_read(storage_keys)
+        assert len(objs) == num_chunks
 
     def test_large_world_size_tp8(self, storage_manager, test_layout):
         """
@@ -580,8 +580,8 @@ class TestTPEdgeCases:
                 )
                 for i in range(num_chunks)
             ]
-            with storage_manager.read_prefetched_results(worker_keys) as objs:
-                assert len(objs) == num_chunks
+            _, objs = storage_manager.unsafe_read(worker_keys)
+            assert len(objs) == num_chunks
 
     def test_all_workers_same_chunk_different_keys(self, storage_manager, test_layout):
         """
@@ -621,9 +621,9 @@ class TestTPEdgeCases:
             worker_key = create_object_key(
                 chunk_hash=chunk_hash, worker_id=worker_id, world_size=world_size
             )
-            with storage_manager.read_prefetched_results([worker_key]) as objs:
-                assert len(objs) == 1
-                assert objs[0] is not None
+            _, objs = storage_manager.unsafe_read([worker_key])
+            assert len(objs) == 1
+            assert objs[0] is not None
 
 
 # ==============================================================================
@@ -684,10 +684,10 @@ class TestTPIntegration:
                 )
                 for i in range(stored_chunks)
             ]
-            with storage_manager.read_prefetched_results(storage_keys) as objs:
-                assert len(objs) == stored_chunks
-                for obj in objs:
-                    assert obj is not None
+            _, objs = storage_manager.unsafe_read(storage_keys)
+            assert len(objs) == stored_chunks
+            for obj in objs:
+                assert obj is not None
 
     def test_concurrent_tp2_stores(self, storage_manager, test_layout):
         """

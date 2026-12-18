@@ -263,8 +263,6 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     store, managers = storage_factory((4096, 4096))
     # A key no L1 holds is simply not found, with or without owners.
     assert store.unsafe_read([key(1)]) == ([], [])
-    with store.read_prefetched_results([key(1)]) as read:
-        assert read is None
     # An owner id that is not a registered L1, or a missing owner, is an error.
     for operation in (store.finish_read, store.unsafe_read):
         with pytest.raises(ValueError, match="registered L1 owner"):
@@ -348,10 +346,9 @@ def test_single_manager_write_prefetch_and_read(
     result = store.query_prefetch_status(handle)
     assert result is not None and result.hit_cells[0].popcount() == 1
     assert result.l1_owners == {key(1): manager.l1_manager_id}
-    with store.read_prefetched_results([key(1)], result.l1_owners) as read:
-        assert read is not None
-        tensor = read[0].tensor
-        assert tensor is not None and torch.all(tensor == 7)
+    _, read = store.unsafe_read([key(1)], result.l1_owners)
+    tensor = read[0].tensor
+    assert tensor is not None and torch.all(tensor == 7)
     store.finish_read([key(1)], l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 0
     assert store.memcheck()
