@@ -27,11 +27,18 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
 )
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    StorageManagerConfig,
+)
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.modules import p2p_controller
@@ -41,11 +48,13 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _P2PState,
     _PeerInstance,
 )
+import lmcache.v1.memory_management as memory_management
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
 _READ_TTL = 300
 # Runtime id of the local DRAM L1, the L1 peers are served from.
 _L1_ID = 4
+_DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
 
 def _result(rows: list[Bitmap]) -> PrefetchResult:
@@ -89,14 +98,21 @@ def test_transfer_channel_address_validity():
 # ============================================================================
 
 
+def _mock_dram_l1(ctx: MagicMock) -> MagicMock:
+    """Give ctx's storage manager one local DRAM L1 and return it."""
+    l1_manager = MagicMock()
+    l1_manager.get_memory_tags.return_value = _DRAM_LOCAL
+    # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
+    l1_manager.config.read_ttl_seconds = _READ_TTL
+    l1_manager.l1_manager_id = _L1_ID
+    ctx.storage_manager.l1_managers.return_value = [l1_manager]
+    return l1_manager
+
+
 def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
-    # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
-    ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = (
-        _READ_TTL
-    )
-    ctx.storage_manager.get_l1_manager_by_tags.return_value.l1_manager_id = _L1_ID
+    _mock_dram_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(),
@@ -531,9 +547,7 @@ def test_unlock_objects_empty_is_noop():
 def _make_write_controller() -> tuple[P2PController, MagicMock, MagicMock]:
     """Build a controller whose storage manager exposes a mock L1 to write."""
     controller, ctx = _make_controller()
-    l1_manager = MagicMock()
-    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
-    return controller, ctx, l1_manager
+    return controller, ctx, ctx.storage_manager.l1_managers.return_value[0]
 
 
 def test_reserve_write_returns_one_address_per_key_in_request_order(
@@ -562,11 +576,7 @@ def test_reserve_write_returns_one_address_per_key_in_request_order(
         TransferChannelAddress(offset=8192, size=4096),
         _INVALID,
     ]
-    # Peers write into the L1 registered with the transfer channel, and the
-    # objects are ordinary (non-temporary) cache entries.
-    ctx.storage_manager.get_l1_manager_by_tags.assert_called_once_with(
-        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-    )
+    # Peers write ordinary (non-temporary) cache entries.
     reserve_call = l1_manager.reserve_write.call_args
     assert reserve_call.args[0] == keys
     assert reserve_call.kwargs["is_temporary"] == [False, False, False]
@@ -672,6 +682,7 @@ def test_reconcile_adds_new_peer(
 def test_new_peer_adapter_follows_the_p2p_write_settings():
     """The adapter created for a peer carries this server's write settings."""
     ctx = MagicMock()
+    _mock_dram_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(enable_write=True, store_timeout=12.0, write_l1_usage_threshold=0.5),
@@ -792,8 +803,7 @@ def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     """A lease must leave time for one read: the controller closes the
     transfer channel it opened and raises."""
     ctx = MagicMock()
-    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
-    l1_manager.config.read_ttl_seconds = 10.0
+    _mock_dram_l1(ctx).config.read_ttl_seconds = 10.0
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
     with (
         patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
@@ -941,3 +951,98 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 
     ctx.storage_manager.add_l2_adapter.assert_not_called()
     assert controller.report_status()["p2p_peers"] == []
+
+
+# ============================================================================
+# Serving with several local DRAM L1s (unfull-chunk L1)
+# ============================================================================
+
+
+@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
+def test_p2p_starts_and_serves_with_an_unfull_chunk_l1(
+    load_mode: Literal["l1", "gdr"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an unfull-chunk L1 next to the main DRAM L1, P2P starts on the
+    main L1's buffer: a peer's write lands there and a later peer lookup
+    serves it at the same address."""
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    main_l1 = L1ManagerConfig(
+        L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False, shm_name=""),
+        read_ttl_seconds=_READ_TTL,
+    )
+    storage_manager = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=main_l1,
+            eviction_config=EvictionConfig("LRU"),
+            unfull_chunk_l1_size_in_bytes=1 << 16,
+        )
+    )
+    ctx = MagicMock()
+    ctx.storage_manager = storage_manager
+    config = P2PConfig(advertise_url="me:1", load_mode=load_mode)
+    try:
+        with (
+            patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+            patch.object(p2p_controller, "create_periodic_thread"),
+        ):
+            controller = P2PController(
+                ctx, config, CoordinatorConfig(), instance_id="self"
+            )
+        first_l1 = storage_manager.l1_managers()[0]
+        assert init.call_args.args[1] == first_l1.get_l1_memory_desc()
+
+        key = _make_key(0)
+        layout = _make_layout_desc()
+        (written,) = controller.p2p_reserve_write([key], layout)
+        assert written.is_valid()
+        assert controller.p2p_finish_write([key], [True]) == [True]
+
+        task_id = controller.p2p_lookup_and_lock([key], {0: layout})
+        assert controller.p2p_query_lookup_results(task_id) == [written]
+        controller.p2p_unlock_objects([key])
+        controller.close()
+    finally:
+        storage_manager.close()
+
+
+def test_p2p_uses_the_first_local_dram_l1_in_placement_order():
+    """Peers write into the first L1 tagged local DRAM; L1s placed after it
+    (such as the unfull-chunk L1) and L1s with other tags are not used."""
+    controller, ctx = _make_controller()
+    other = MagicMock()
+    other.get_memory_tags.return_value = MemoryTags(
+        MemorySegment.GDS, MemoryResidency.LOCAL
+    )
+    first, second = MagicMock(), MagicMock()
+    for l1 in (first, second):
+        l1.get_memory_tags.return_value = _DRAM_LOCAL
+    ctx.storage_manager.l1_managers.return_value = [other, first, second]
+    first.reserve_write.return_value = {_make_key(0): (L1Error.OUT_OF_MEMORY, None)}
+
+    controller.p2p_reserve_write([_make_key(0)], _make_layout_desc())
+
+    first.reserve_write.assert_called_once()
+    second.reserve_write.assert_not_called()
+    other.reserve_write.assert_not_called()
+
+
+def test_p2p_without_a_local_dram_l1_refuses_to_start():
+    """Without any local DRAM L1 there is no buffer to serve peers from."""
+    ctx = MagicMock()
+    ctx.storage_manager.l1_managers.return_value = []
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        pytest.raises(ValueError, match="local DRAM L1"),
+    ):
+        P2PController(
+            ctx,
+            P2PConfig(advertise_url="me:1"),
+            CoordinatorConfig(),
+            instance_id="self",
+        )
+    init.assert_not_called()

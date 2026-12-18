@@ -63,7 +63,8 @@ _INVALID_ADDRESS = TransferChannelAddress(offset=-1, size=0)
 # Consecutive missed polls a peer may be absent before its adapter is removed.
 _MAX_MISSES = 3
 
-# The L1 registered with the transfer channel: the one peers read and write.
+# Tags of the L1 registered with the transfer channel, the one peers read and
+# write: the first L1 with these tags in placement order.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
 # L1 writer tag of objects a peer writes into this instance.
@@ -243,16 +244,11 @@ class P2PController(DiscoverableModule, EngineModule):
             coordinator_config: Coordinator connection used for peer discovery.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1, it exposes
-                no registerable memory buffer, or the L1 read TTL does not
+            ValueError: There is no local DRAM L1, the first one exposes no
+                registerable memory buffer, or the L1 read TTL does not
                 exceed the load timeout enough.
         """
-        # Peers read the L1 registered with the transfer channel: the one
-        # local DRAM L1.
-        try:
-            l1_manager = self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
-        except ValueError as e:
-            raise ValueError(f"P2P requires exactly one local DRAM L1: {e}") from e
+        l1_manager = self._p2p_l1()
         l1_memory_desc = l1_manager.get_l1_memory_desc()
         if l1_memory_desc is None:
             raise ValueError(
@@ -358,9 +354,10 @@ class P2PController(DiscoverableModule, EngineModule):
 
         key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
         if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
-            # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
+            # NOTE: only objects already resident in a local DRAM L1 are
+            # locked, from no L2; "full" keeps every resident key, gaps
+            # allowed. Peers never ask for the unfull-chunk L1's keys: they
+            # are L1-only, so its buffer needs no registration.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
@@ -543,15 +540,21 @@ class P2PController(DiscoverableModule, EngineModule):
     # -----------------------------------------------------------------
 
     def _p2p_l1(self) -> L1ManagerInterface:
-        """Return the local DRAM L1, the only L1 peers read and write.
+        """Return the L1 peers read and write: the first local DRAM L1.
+
+        Later local DRAM L1s, such as the unfull-chunk L1 appended after the
+        main L1, are not registered with the transfer channel.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1.
+            ValueError: There is no local DRAM L1.
         """
         # TODO(ApostaC): go through StorageManager once it can reserve in an
         # L1 chosen by memory tags, discard a reservation without admitting
         # it, and report per-key commit results.
-        return self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
+        for l1_manager in self._ctx.storage_manager.l1_managers():
+            if l1_manager.get_memory_tags() == _P2P_L1_TAGS:
+                return l1_manager
+        raise ValueError("P2P requires a local DRAM L1")
 
     def _drop_abandoned_jobs(self, now: float) -> None:
         """Drop finished jobs older than the lookup timeout, draining results.
