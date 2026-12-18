@@ -520,6 +520,8 @@ class BaseL1Manager(L1ManagerInterface):
             KEY_NOT_WRITABLE: The key already has a resident object (unless
                 ``allow_resident``), or ``tag`` already stages the key.
             OUT_OF_MEMORY: Not enough memory to allocate for the object.
+                When only some keys fit, the leading keys that fit are
+                reserved and the rest return this error.
 
         Note:
             A staging object is invisible to readers and to other tags until
@@ -570,28 +572,36 @@ class BaseL1Manager(L1ManagerInterface):
         )
 
         if err != L1Error.SUCCESS:
-            for key, _ in need_to_allocate:
-                ret[key] = (L1Error.OUT_OF_MEMORY, None)
-
             # Free the memory if partial allocation succeeded
             if allocated_objs:
                 self._memory_manager.free(allocated_objs)
+            # Not every key fits. Reserve the leading keys that do, one at a
+            # time, so a prefix of the request is still cached.
+            allocated_objs = []
+            for _ in need_to_allocate:
+                one_err, one_obj = self._memory_manager.allocate(layout_desc, 1)
+                if one_err != L1Error.SUCCESS:
+                    break
+                allocated_objs.extend(one_obj)
 
-        else:
-            for (key, is_temp), mem_obj in zip(
-                need_to_allocate, allocated_objs, strict=True
-            ):
-                mem_obj.set_l1_manager(self._l1_manager_id)
-                entry = L1ObjectState(
-                    memory_obj=mem_obj,
-                    write_lock=TTLLock(self._write_ttl_seconds),
-                    read_lock=TTLLock(self._read_ttl_seconds),
-                    is_temporary=is_temp,
-                )
-                entry.write_lock.lock()
-                self._put_staging(key, tag, entry)
-                ret[key] = (L1Error.SUCCESS, mem_obj)
-                successful_keys.append(key)
+        num_allocated = len(allocated_objs)
+        for (key, is_temp), mem_obj in zip(
+            need_to_allocate[:num_allocated], allocated_objs, strict=True
+        ):
+            mem_obj.set_l1_manager(self._l1_manager_id)
+            entry = L1ObjectState(
+                memory_obj=mem_obj,
+                write_lock=TTLLock(self._write_ttl_seconds),
+                read_lock=TTLLock(self._read_ttl_seconds),
+                is_temporary=is_temp,
+            )
+            entry.write_lock.lock()
+            self._put_staging(key, tag, entry)
+            ret[key] = (L1Error.SUCCESS, mem_obj)
+            successful_keys.append(key)
+
+        for key, _ in need_to_allocate[num_allocated:]:
+            ret[key] = (L1Error.OUT_OF_MEMORY, None)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_reserved_write(successful_keys)
