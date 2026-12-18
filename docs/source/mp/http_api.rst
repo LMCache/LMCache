@@ -184,6 +184,12 @@ server.
      - Path
      - Purpose
    * - GET
+     - ``/worker-sets``
+     - List worker sets registered on this server.
+   * - DELETE
+     - ``/worker-sets/{worker_set_id}``
+     - Unregister a stopped worker set across active transfer modes.
+   * - GET
      - ``/cache/objects``
      - Paginate objects resident in a tier/adapter (query: ``tier``,
        ``adapter``, ``model_name``, ``page_size``, ``page_token``).
@@ -601,6 +607,34 @@ All three are unconditional ``200 OK``.
     curl -s http://localhost:8080/version
     curl -s http://localhost:8080/lmc_version
     curl -s http://localhost:8080/commit_id
+
+Worker Set Cleanup
+------------------
+
+An orchestrator can use a unique ``LMCACHE_WORKER_SET_ID`` per group of workers
+that exit together, such as a Kubernetes Pod UID (see :doc:`request_transport`).
+Query the server that holds their registrations. The response lists distinct
+non-empty IDs in sorted order without refreshing heartbeats.
+
+.. code-block:: bash
+
+    curl -s http://localhost:8080/worker-sets
+    # {"worker_set_ids":["p1","p2"]}
+
+Only after confirming **all** workers in ``p1`` have stopped, unregister the set.
+A forced Pod deletion alone does not establish this. Unregistering live
+workers can interrupt transfers. Restrict access and enable API key
+authentication on shared servers.
+
+.. code-block:: bash
+
+    curl -i -X DELETE http://localhost:8080/worker-sets/p1
+
+URL-encode the ID. A successful delete returns ``204 No Content``, including
+when the set is already absent. It removes current primary KV registrations
+across all enabled transfer modes and their mirrored state. QStore rings retain
+their own lifecycle. If a container restarts within the same Pod, leave
+cleanup to the heartbeat reaper because the new workers share its UID.
 
 Cache Management
 ----------------

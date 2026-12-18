@@ -18,6 +18,8 @@ import time
 import weakref
 
 # Third Party
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 import torch
 
@@ -43,6 +45,8 @@ from lmcache.v1.multiprocess.engine_module import (
     InstanceLivenessTarget,
     ModuleBuildContext,
 )
+from lmcache.v1.multiprocess.http_api_registry import HTTPAPIRegistry
+from lmcache.v1.multiprocess.http_apis.dependencies import build_context
 from lmcache.v1.multiprocess.modules import engine_driven_transfer as non_gpu_mod
 from lmcache.v1.multiprocess.modules import kv_events as kv_events_mod
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as gpu_mod
@@ -55,6 +59,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
+from lmcache.v1.multiprocess.server import MPCacheServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.errors import MPRequestError
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
@@ -425,9 +430,12 @@ def test_liveness_target_view_does_not_retain_unowned_modules() -> None:
     assert list(targets) == [live]
 
 
+@pytest.mark.parametrize("cleanup", ["grpc", "http"])
 def test_worker_set_cleanup_preserves_other_registrations(
     monkeypatch: pytest.MonkeyPatch,
+    cleanup: str,
 ) -> None:
+    """Both frontends remove only the selected set of gRPC registrations."""
     config = MPServerConfig(
         transport="grpc",
         host="127.0.0.1",
@@ -463,8 +471,19 @@ def test_worker_set_cleanup_preserves_other_registrations(
                 unregister(instance_id=invalid_id, worker_set_id=set_id).result(5)
         assert client.list_worker_sets().result(5) == ["p1", "p2"]
 
-        unregister(worker_set_id="p1").result(5)
-        unregister(worker_set_id="p1").result(5)
+        if cleanup == "http":
+            app = FastAPI()
+            HTTPAPIRegistry(app).register_all_apis()
+            app.state.context = build_context(MPCacheServer(ctx, [engine, management]))
+            with TestClient(app) as http:
+                assert http.get("/worker-sets").json() == {
+                    "worker_set_ids": ["p1", "p2"]
+                }
+                for _ in range(2):
+                    assert http.delete("/worker-sets/p1").status_code == 204
+        else:
+            unregister(worker_set_id="p1").result(5)
+            unregister(worker_set_id="p1").result(5)
         assert client.list_worker_sets().result(5) == ["p2"]
         assert set(engine._strategies) == {3, 4}
         assert mirror.dropped == [1, 2]
