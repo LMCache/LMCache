@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
     L1ManagerId,
     MemoryResidency,
@@ -1324,8 +1325,14 @@ class LookupModule(DiscoverableModule, EngineModule):
         Returns:
             The submitted stage.
         """
+        # Each cell is a whole tail object, not a chunk of one prefix, so no
+        # row is windowed; "full" plans nothing for windowed rows.
         rows = [
-            replace(row, keys=[k for _b, groups in candidates for k in groups[i].keys])
+            replace(
+                row,
+                keys=[k for _b, groups in candidates for k in groups[i].keys],
+                sliding_window_size=FULL_ATTENTION_WINDOW_CHUNKS,
+            )
             for i, row in enumerate(candidates[0][1])
         ]
         finished = threading.Event()

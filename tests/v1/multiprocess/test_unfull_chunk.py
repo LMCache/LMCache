@@ -19,6 +19,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -1087,7 +1088,7 @@ def lookup_module(storage_manager):
 
 
 def _make_lookup_module(
-    storage_manager: StorageManager,
+    storage_manager: StorageManager, windows: tuple[int, ...] = (-1,)
 ) -> tuple[LookupModule, StorageManager, TokenHasher]:
     hasher = TokenHasher(chunk_size=CHUNK_SIZE)
     ctx = mock.Mock()
@@ -1103,7 +1104,13 @@ def _make_lookup_module(
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry = LayoutDescRegistry()
     ctx.layout_desc_registry.register(
-        MODEL, 1, LAYOUT, CHUNK_SIZE, hasher.hash_algorithm_name
+        MODEL,
+        1,
+        LAYOUT,
+        CHUNK_SIZE,
+        hasher.hash_algorithm_name,
+        attn_desc=AttnWindowDesc(num_chunks_in_sw=list(windows)),
+        group_layout_descs=dict.fromkeys(range(len(windows)), LAYOUT),
     )
     return LookupModule(ctx), storage_manager, hasher
 
@@ -1588,19 +1595,20 @@ def _key(
 
 
 def _chunk_keys(
-    hasher: TokenHasher, tokens: list[int], num_chunks: int
+    hasher: TokenHasher, tokens: list[int], num_chunks: int, groups: int = 1
 ) -> list[ObjectKey]:
     hashes = hasher.compute_chunk_hashes(tokens, end=num_chunks * CHUNK_SIZE)
-    return ipc_key_to_object_keys(
+    per_group = ipc_key_to_object_keys(
         _key(tokens, 0, num_chunks * CHUNK_SIZE, "writer"),
         hashes,
-        [0],
+        list(range(groups)),
         DEFAULT_SHARD_REPLICATION_DESC,
-    )[0]
+    )
+    return [key for keys in per_group for key in keys]
 
 
 def _unfull_keys(
-    hasher: TokenHasher, tokens: list[int], boundary: int
+    hasher: TokenHasher, tokens: list[int], boundary: int, groups: int = 1
 ) -> list[ObjectKey]:
     full = boundary - boundary % CHUNK_SIZE
     prefix = None
@@ -1609,13 +1617,14 @@ def _unfull_keys(
     unfull_hash = TokenHasher.hash_to_bytes(
         hasher.hash_tokens(tokens[full:boundary], prefix)
     )
-    keys = ipc_key_to_object_keys(
+    per_group = ipc_key_to_object_keys(
         _key(tokens, full, boundary, "writer"),
         [unfull_hash],
-        [0],
+        list(range(groups)),
         DEFAULT_SHARD_REPLICATION_DESC,
         chunk_size=CHUNK_SIZE,
-    )[0]
+    )
+    keys = [key for group_keys in per_group for key in group_keys]
     # Marked as the server marks the tails it stores.
     for key in keys:
         key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
@@ -1924,10 +1933,11 @@ def test_the_commit_payload_keeps_the_replaced_hash(server):
 _PEER_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
 
-@pytest.fixture
-def peer_lookup_module(monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture(params=[(-1,), (-1, 1)], ids=["full_attention", "sliding_window"])
+def peer_lookup_module(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """A lookup module whose storage manager has one peer: a mock L2 adapter
-    reporting a P2P peer's memory tags. It serves full chunks and tails."""
+    reporting a P2P peer's memory tags. It serves full chunks and tails.
+    Parametrized over the object groups' attention windows."""
     monkeypatch.setattr(MockL2Adapter, "get_memory_tags", lambda self: _PEER_TAGS)
     manager = StorageManager(
         replace(
@@ -1938,7 +1948,11 @@ def peer_lookup_module(monkeypatch: pytest.MonkeyPatch):
         )
     )
     ((_, peer),) = manager.l2_adapters()
-    yield (*_make_lookup_module(manager), cast(MockL2Adapter, peer))
+    yield (
+        *_make_lookup_module(manager, request.param),
+        cast(MockL2Adapter, peer),
+        len(request.param),
+    )
     manager.close()
 
 
@@ -1977,29 +1991,29 @@ def test_a_tail_missing_locally_is_fetched_from_a_peer(peer_lookup_module):
     """A tail the server misses is read from a peer through the same peer
     adapter as full chunks; it counts as an L2 hit, and the free releases
     its lock."""
-    module, storage_manager, hasher, peer = peer_lookup_module
+    module, storage_manager, hasher, peer, groups = peer_lookup_module
     tokens = list(range(2 * CHUNK_SIZE + 5))
-    chunks = _chunk_keys(hasher, tokens, 2)
+    chunks = _chunk_keys(hasher, tokens, 2, groups)
     _write(storage_manager, chunks, is_temporary=False)
-    tail = _unfull_keys(hasher, tokens, len(tokens))
+    tail = _unfull_keys(hasher, tokens, len(tokens), groups)
     _put_on_peer(peer, tail)
 
     assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
     meta = _end_metadata(module, "r1")
     assert meta["l1_hit_tokens"] == 2 * CHUNK_SIZE
     assert meta["l2_hit_tokens"] == 5
-    assert _locked(storage_manager, tail) == [True]
+    assert all(_locked(storage_manager, tail))
 
     module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
-    assert _locked(storage_manager, tail) == [False]
+    assert not any(_locked(storage_manager, tail))
 
 
 def test_a_local_tail_does_not_ask_the_peer(peer_lookup_module, monkeypatch):
     """The peer is asked for a tail only when the server misses it."""
-    module, storage_manager, hasher, peer = peer_lookup_module
+    module, storage_manager, hasher, peer, groups = peer_lookup_module
     tokens = list(range(2 * CHUNK_SIZE + 5))
-    _write(storage_manager, _chunk_keys(hasher, tokens, 2), is_temporary=False)
-    tail = _unfull_keys(hasher, tokens, len(tokens))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 2, groups), is_temporary=False)
+    tail = _unfull_keys(hasher, tokens, len(tokens), groups)
     _write(storage_manager, tail, is_temporary=False)
     _put_on_peer(peer, tail)
     asked: list[ObjectKey] = []
@@ -2021,11 +2035,11 @@ def test_ending_a_session_while_a_peer_tail_is_pending_releases_its_locks(
 ):
     """The full-chunk hit waits for the peer's tail; a session that ends
     meanwhile releases the full chunks it locked."""
-    module, storage_manager, hasher, peer = peer_lookup_module
+    module, storage_manager, hasher, peer, groups = peer_lookup_module
     tokens = list(range(2 * CHUNK_SIZE + 5))
-    chunks = _chunk_keys(hasher, tokens, 2)
+    chunks = _chunk_keys(hasher, tokens, 2, groups)
     _write(storage_manager, chunks, is_temporary=False)
-    tail = _unfull_keys(hasher, tokens, len(tokens))
+    tail = _unfull_keys(hasher, tokens, len(tokens), groups)
     _put_on_peer(peer, tail)
     lookup_and_lock = peer.submit_lookup_and_lock_task
 
@@ -2038,7 +2052,8 @@ def test_ending_a_session_while_a_peer_tail_is_pending_releases_its_locks(
 
     module.lookup(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
     assert module.wait_prefetch_status("r1", timeout=0.3) is None
-    assert _locked(storage_manager, chunks) == [True, True]
+    # A windowed group locks only its in-window chunks.
+    assert any(_locked(storage_manager, chunks))
 
     module.end_session("r1")
-    assert _locked(storage_manager, chunks) == [False, False]
+    assert not any(_locked(storage_manager, chunks))
