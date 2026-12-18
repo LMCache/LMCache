@@ -1267,9 +1267,8 @@ void quantize_block_rh_channel(kvtype* src, qtype* dst, int64_t element_count,
 }
 
 template <typename kvtype, typename qtype>
-void dequantize_block_rh_channel(qtype* src, kvtype* dst,
-                                 int64_t element_count, int64_t scale_id,
-                                 quantization_args& args) {
+void dequantize_block_rh_channel(qtype* src, kvtype* dst, int64_t element_count,
+                                 int64_t scale_id, quantization_args& args) {
   const int64_t hd = args.head_dim;
   const int64_t rows = element_count / hd;
   std::vector<float> rotated(static_cast<size_t>(element_count));
@@ -1286,8 +1285,8 @@ void dequantize_block_rh_channel(qtype* src, kvtype* dst,
   #pragma omp for schedule(static)
 #endif
     for (int64_t r = 0; r < rows; ++r) {
-      fast_walsh_hadamard_inverse_fused(rotated.data() + r * hd, row.data(),
-                                        hd, args.perm, args.signs);
+      fast_walsh_hadamard_inverse_fused(rotated.data() + r * hd, row.data(), hd,
+                                        args.perm, args.signs);
       for (int64_t i = 0; i < hd; ++i) {
         dst[r * hd + i] = static_cast<kvtype>(row[static_cast<size_t>(i)]);
       }
@@ -1314,8 +1313,7 @@ void dequantize_rh(qtype* src, kvtype* dst, int64_t element_count,
     dequantize_block_rh_channel<kvtype, qtype>(src, dst, element_count,
                                                scale_id, args);
   } else {
-    dequantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id,
-                                       args);
+    dequantize_block_rh<kvtype, qtype>(src, dst, element_count, scale_id, args);
   }
 }
 
@@ -1386,7 +1384,7 @@ void quantize_kvcache(kvtype* src, qtype* dst, int64_t element_count,
       std::vector<int8_t> logical(static_cast<size_t>(element_count));
       if (args.rh) {
         quantize_rh<kvtype, int8_t>(src, logical.data(), element_count,
-                                          scale_id, args);
+                                    scale_id, args);
       } else {
         quantize_block<kvtype, int8_t>(src, logical.data(), element_count,
                                        scale_id, args);

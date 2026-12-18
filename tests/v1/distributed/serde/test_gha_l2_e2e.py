@@ -152,6 +152,6 @@ def test_mixed_groups_round_trip_through_l2() -> None:
                             tensor.view(torch.uint8),
                             originals[key].view(torch.uint8),
                         )
-            sm.finish_read_prefetched(keys)
+            sm.finish_read(keys)
     finally:
         sm.close()

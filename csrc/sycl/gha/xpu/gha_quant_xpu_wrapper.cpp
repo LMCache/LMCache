@@ -1460,8 +1460,7 @@ PYBIND11_MODULE(gha_quant_xpu, m) {
         pybind11::arg("signs") = c10::nullopt,
         pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0);
 
-  m.def("gha_serialize_chunk_state_into",
-        &gha_serialize_chunk_state_into_xpu,
+  m.def("gha_serialize_chunk_state_into", &gha_serialize_chunk_state_into_xpu,
         "Like gha_serialize_chunk_state, but writes the payload directly "
         "into the caller-provided contiguous uint8 CPU tensor `dst` and "
         "returns the number of bytes written (raises if dst is too small).",
@@ -1494,22 +1493,21 @@ PYBIND11_MODULE(gha_quant_xpu, m) {
         pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0,
         pybind11::arg("out") = c10::nullopt);
 
-  m.def(
-      "gha_dequantize_fused_chunk_direct",
-      &gha_dequantize_fused_chunk_direct_xpu,
-      "Inverse of gha_serialize_fused_chunk_direct on XPU: dequantize the "
-      "per-(layer, head) q planes + scale blob straight into the contiguous "
-      "fused CPU dst [layers, tokens, head_num*head_dim] (no split plane, no "
-      "device head merge). Supports per_channel/per_token. Mirrors the CPU "
-      "module's signature.",
-      pybind11::arg("q_data"), pybind11::arg("scale_bytes"),
-      pybind11::arg("dst"), pybind11::arg("layers"), pybind11::arg("tokens"),
-      pybind11::arg("head_num"), pybind11::arg("head_dim"),
-      pybind11::arg("qbit"), pybind11::arg("rh") = false,
-      pybind11::arg("asym") = false,
-      pybind11::arg("scaling_method") = "per_channel",
-      pybind11::arg("signs") = c10::nullopt,
-      pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0);
+  m.def("gha_dequantize_fused_chunk_direct",
+        &gha_dequantize_fused_chunk_direct_xpu,
+        "Inverse of gha_serialize_fused_chunk_direct on XPU: dequantize the "
+        "per-(layer, head) q planes + scale blob straight into the contiguous "
+        "fused CPU dst [layers, tokens, head_num*head_dim] (no split plane, no "
+        "device head merge). Supports per_channel/per_token. Mirrors the CPU "
+        "module's signature.",
+        pybind11::arg("q_data"), pybind11::arg("scale_bytes"),
+        pybind11::arg("dst"), pybind11::arg("layers"), pybind11::arg("tokens"),
+        pybind11::arg("head_num"), pybind11::arg("head_dim"),
+        pybind11::arg("qbit"), pybind11::arg("rh") = false,
+        pybind11::arg("asym") = false,
+        pybind11::arg("scaling_method") = "per_channel",
+        pybind11::arg("signs") = c10::nullopt,
+        pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0);
 
   m.def("gha_dequantize_chunk_state", &gha_dequantize_chunk_state_xpu,
         "Dequantize a single-tensor (no K/V split) quant payload, on XPU. "
@@ -1524,8 +1522,7 @@ PYBIND11_MODULE(gha_quant_xpu, m) {
         pybind11::arg("output_dtype"), pybind11::arg("signs") = c10::nullopt,
         pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0);
 
-  m.def("gha_dequantize_chunk_state_into",
-        &gha_dequantize_chunk_state_into_xpu,
+  m.def("gha_dequantize_chunk_state_into", &gha_dequantize_chunk_state_into_xpu,
         "Like gha_dequantize_chunk_state, but writes the result into the "
         "caller-provided contiguous CPU tensor `dst` (exactly num_layers*"
         "chunk_tokens*h_merged elements of output_dtype). merge_head_num > 1 "
@@ -1573,8 +1570,7 @@ PYBIND11_MODULE(gha_quant_xpu, m) {
         pybind11::arg("output_dtype"), pybind11::arg("signs") = c10::nullopt,
         pybind11::arg("perm") = c10::nullopt, pybind11::arg("num_threads") = 0);
 
-  m.def("gha_dequantize_chunk_into_4d",
-        &gha_dequantize_chunk_into_4d_xpu,
+  m.def("gha_dequantize_chunk_into_4d", &gha_dequantize_chunk_into_4d_xpu,
         "Dequantize a fused K/V quant payload directly into a caller-provided "
         "[2, num_layers, chunk_tokens, h_merged] CPU tensor, on XPU. Mirrors "
         "the CPU module's gha_dequantize_chunk_into_4d signature "

@@ -2620,9 +2620,9 @@ class RotateRowsSgKernel;
 // the SLM kernel with one work-group per row.
 template <typename KVType, bool Inverse, int E>
 static sycl::event rotate_rows_sg(sycl::queue& q, const KVType* ext_src,
-                                  KVType* ext_dst, float* scratch,
-                                  int64_t rows, const RotateGeom& g,
-                                  const int32_t* perm, const float* signs,
+                                  KVType* ext_dst, float* scratch, int64_t rows,
+                                  const RotateGeom& g, const int32_t* perm,
+                                  const float* signs,
                                   const std::vector<sycl::event>& deps) {
   constexpr int kRowsPerGroup = 4;
   const int64_t hd = g.hd;
@@ -2691,8 +2691,9 @@ static sycl::event rotate_rows_sg(sycl::queue& q, const KVType* ext_src,
           } else {
 #pragma unroll
             for (int j = 0; j < E; ++j) {
-              ext[perm != nullptr ? perm[k0 + j] : k0 + j] = static_cast<KVType>(
-                  signs != nullptr ? x[j] * signs[k0 + j] : x[j]);
+              ext[perm != nullptr ? perm[k0 + j] : k0 + j] =
+                  static_cast<KVType>(signs != nullptr ? x[j] * signs[k0 + j]
+                                                       : x[j]);
             }
           }
         });
@@ -2729,8 +2730,7 @@ static sycl::event rotate_rows_slm(sycl::queue& q, const KVType* ext_src,
           for (int64_t i = tid; i < hd; i += wg) {
             if constexpr (!Inverse) {
               float v = static_cast<float>(ext[perm != nullptr ? perm[i] : i]);
-              slm[static_cast<size_t>(i)] =
-                  signs != nullptr ? v * signs[i] : v;
+              slm[static_cast<size_t>(i)] = signs != nullptr ? v * signs[i] : v;
             } else {
               slm[static_cast<size_t>(i)] = scratch[row * hd + i];
             }
@@ -2739,8 +2739,8 @@ static sycl::event rotate_rows_slm(sycl::queue& q, const KVType* ext_src,
           for (int s = 0; s < log_hd; ++s) {
             const int64_t lo_mask = (int64_t{1} << s) - 1;
             for (int64_t p = tid; p < hd / 2; p += wg) {
-              const size_t i0 = static_cast<size_t>(((p >> s) << (s + 1)) |
-                                                    (p & lo_mask));
+              const size_t i0 =
+                  static_cast<size_t>(((p >> s) << (s + 1)) | (p & lo_mask));
               const size_t i1 = i0 + (size_t{1} << s);
               const float a = slm[i0];
               const float b = slm[i1];
@@ -2793,8 +2793,8 @@ static sycl::event rotate_rows_sycl(sycl::queue& q, const KVType* ext_src,
         break;
     }
   }
-  return rotate_rows_slm<KVType, Inverse>(q, ext_src, ext_dst, scratch, rows,
-                                          g, args.perm, args.signs, deps);
+  return rotate_rows_slm<KVType, Inverse>(q, ext_src, ext_dst, scratch, rows, g,
+                                          args.perm, args.signs, deps);
 }
 
 // Args for the plain per_channel kernel that runs on the rotated split fp32

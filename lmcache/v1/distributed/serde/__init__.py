@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # First Party
-from lmcache.v1.distributed.serde import (  # noqa: F401  (registers "gha")
-    gha as _gha,
-)
+from lmcache.v1.distributed.serde import gha as _gha  # noqa: F401  (registers "gha")
 from lmcache.v1.distributed.serde.aesgcm import (
     AesGcmDeserializer,
     AesGcmSerializer,
