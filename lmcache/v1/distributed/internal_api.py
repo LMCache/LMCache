@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
 
 # First Party
+from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
 from lmcache.v1.distributed.api import (
     L1BackendType,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryTags,
     ObjectKey,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class L1MemoryDesc:
     """Describe the contiguous L1 memory arena exposed to external backends.
@@ -38,12 +41,14 @@ class L1MemoryDesc:
             allocator, this is a snapshot of the currently pinned prefix and
             does not change as the allocator grows. ``None`` means that no
             stable size is exposed.
+        use_hugepages: Whether the L1 allocator was configured to use hugepages.
     """
 
     ptr: int
     size: int
     align_bytes: int
     stable_registration_size: int | None = None
+    use_hugepages: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,7 @@ class EventListener(ABC):  # noqa: B024
 
 
 # For L1 manager event notifications
+@frozen_interface
 class L1ManagerListener(EventListener):
     """
     Listener for L1 manager events
@@ -147,6 +153,7 @@ class L1ManagerListener(EventListener):
         pass
 
 
+@frozen_interface
 class L2AdapterListener(EventListener):
     """Listener for L2 adapter events, analogous to L1ManagerListener."""
 
@@ -246,6 +253,7 @@ class QuotaEntry:
     limit_bytes: int
 
 
+@frozen_interface
 @runtime_checkable
 class L1ManagerInterface(Protocol):
     """The L1 surface ``StorageManager`` and the storage controllers call.
@@ -257,7 +265,7 @@ class L1ManagerInterface(Protocol):
     """
 
     @property
-    def l1_manager_id(self) -> int:
+    def l1_manager_id(self) -> L1ManagerId:
         """Process-local identity, also the owner tag on memory objects."""
         ...
 
@@ -267,6 +275,7 @@ class L1ManagerInterface(Protocol):
         ...
 
     @property
+    @deprecated_interface("get_memory_tags()")
     def backend_type(self) -> L1BackendType:
         """The medium backing this L1.
 
@@ -291,7 +300,20 @@ class L1ManagerInterface(Protocol):
         ...
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
-        """Return already read-locked objects without new locks."""
+        """Return already read-locked objects without new locks.
+
+        Args:
+            keys: The object keys to read.
+
+        Returns:
+            Per key, one of:
+
+            - ``(SUCCESS, obj)``: the object can be read.
+            - ``(KEY_NOT_EXIST, None)``: the key has no resident object.
+            - ``(KEY_NOT_READABLE, None)``: the object is resident but not
+              reserved for reading with ``reserve_read``, or can no longer
+              be read.
+        """
         ...
 
     def finish_read(
@@ -310,7 +332,16 @@ class L1ManagerInterface(Protocol):
         allow_resident: bool = False,
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve a write buffer per key for the writer ``tag``; with
-        ``allow_resident``, also for keys that are already resident."""
+        ``allow_resident``, also for keys that are already resident.
+
+        Raises:
+            ValueError: If ``keys`` and ``is_temporary`` differ in length.
+
+        Note:
+            A reserved object is staged: reads do not see it until its
+            writer finishes the write. Different tags may reserve the same
+            key at the same time.
+        """
         ...
 
     def finish_write(

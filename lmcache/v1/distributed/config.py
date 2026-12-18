@@ -956,6 +956,34 @@ class StorageManagerConfig:
             )
 
 
+def with_shadow_l1(
+    config: StorageManagerConfig, segment: MemorySegment
+) -> StorageManagerConfig:
+    """Return config with a shadow L1 of segment, added if missing.
+
+    Args:
+        config: The storage manager configuration.
+        segment: The segment to shadow.
+
+    Returns:
+        config, or a copy with a shadow L1 (the first L1's lock TTLs) appended.
+    """
+    if any(
+        isinstance(c, ShadowL1ManagerConfig) and c.segment is segment
+        for c in config.l1_manager_configs
+    ):
+        return config
+    first = config.l1_manager_config
+    shadow = ShadowL1ManagerConfig(
+        tag=f"shadow.{segment.value}",
+        segment=segment,
+        read_ttl_seconds=first.read_ttl_seconds,
+        write_ttl_seconds=first.write_ttl_seconds,
+        eviction=config.eviction_config,
+    )
+    return replace(config, l1_manager_configs=[*config.l1_manager_configs, shadow])
+
+
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     """Validate storage manager configuration.
 
@@ -969,7 +997,8 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         ValueError: If mutually exclusive L1 tiers are both configured, DRAM
             managers share a shared-memory name, a ``dax`` L2 adapter maps
             the device range of a Device-DAX L1, or more than one shared
-            Device-DAX L1 or an unsupported one is configured.
+            Device-DAX L1 or an unsupported one is configured, or an L2
+            adapter's L1 hugepage requirement cannot be met.
     """
     if config.prefetch_load_timeout is not None and not (
         math.isfinite(config.prefetch_load_timeout) and config.prefetch_load_timeout > 0
@@ -1008,8 +1037,10 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
         for c in by_tag.values()
         if c.memory_config.devdax_path
     }
+    has_hugepage_l1 = any(c.memory_config.use_hugepages for c in by_tag.values())
     for adapter_config in config.l2_adapter_config.adapters:
         device_config = unwrap_l2_adapter_config(adapter_config)
+        device_config.validate_l1_hugepages(has_hugepage_l1)
         for device_range in device_config.get_device_ranges():
             if (device_range.device_path, device_range.offset_bytes) in l1_devices:
                 adapter_type = get_type_name_for_config(device_config)

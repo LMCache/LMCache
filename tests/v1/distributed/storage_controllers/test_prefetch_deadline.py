@@ -59,6 +59,7 @@ from tests.v1.distributed.storage_controllers.test_prefetch_controller import (
     single_row_spec,
     store_keys_in_l2,
     wait_for_condition,
+    wait_for_result,
     write_keys_to_l1,
 )
 
@@ -163,10 +164,6 @@ def in_flight_count(ctrl) -> int:
     return ctrl.report_status()["in_flight_request_count"]
 
 
-def result_ready(ctrl, req) -> bool:
-    return ctrl.wait_prefetch_result(req, 0.0)
-
-
 def submit(ctrl, keys, policy="prefix") -> int:
     spec = single_row_spec(keys, num_kv_readers=1, fetching_policy=policy)
     return ctrl.submit_prefetch_request(spec)
@@ -266,12 +263,10 @@ class TestLoadDeadline:
             assert spec.deadline_at is None
 
             clock.advance(4.0)
-            assert wait_for_condition(lambda: result_ready(ctrl, first))
-            assert not result_ready(ctrl, second)
+            first_result = wait_for_result(ctrl, first)
+            assert ctrl.query_prefetch_result(second) is None
             clock.advance(2.0)
-            assert wait_for_condition(lambda: result_ready(ctrl, second))
-            for request_id in (first, second):
-                result = ctrl.query_prefetch_result(request_id)
+            for result in (first_result, wait_for_result(ctrl, second)):
                 assert result is not None and result.hit_cells[0].popcount() == 0
         finally:
             adapter.release_lookups()
@@ -301,8 +296,7 @@ class TestLoadDeadline:
             assert slow.load_entered.wait(10.0)
             assert fast.load_result_consumed.wait(10.0)
             clock.advance(10.0)
-            assert wait_for_condition(lambda: result_ready(ctrl, req))
-            result = ctrl.query_prefetch_result(req)
+            result = wait_for_result(ctrl, req)
             assert result is not None
             assert result.hit_cells[0].get_indices_list() == [0]
 
@@ -357,12 +351,11 @@ class TestLoadDeadline:
             )
             clock.advance(10.0)
 
-            assert wait_for_condition(lambda: result_ready(ctrl, req))
+            fallback = wait_for_result(ctrl, req)
             assert wait_for_condition(lambda: draining_count(ctrl) == 1)
             assert active_count(ctrl) == 1
-            assert not result_ready(ctrl, warm_req)
+            assert ctrl.query_prefetch_result(warm_req) is None
             assert ctrl.report_status()["deadline_timeout_count"] == 1
-            fallback = ctrl.query_prefetch_result(req)
             assert fallback is not None
             assert fallback.hit_cells[0].get_indices_list() == []
             assert l1_manager.report_status()["write_locked_count"] == 5
@@ -384,8 +377,7 @@ class TestLoadDeadline:
 
             adapter.fail_loads(False)
             retry = submit(ctrl, keys)
-            assert wait_for_condition(lambda: result_ready(ctrl, retry))
-            result = ctrl.query_prefetch_result(retry)
+            result = wait_for_result(ctrl, retry)
             assert result is not None
             assert result.hit_cells[0].get_indices_list() == list(range(len(keys)))
             l1_manager.finish_read(keys)
@@ -415,8 +407,7 @@ class TestLoadDeadline:
             keys = [make_object_key(i) for i in range(4)]
             store_keys_in_l2(adapter, keys, layout)
             req = submit(ctrl, keys)
-            assert wait_for_condition(lambda: result_ready(ctrl, req))
-            result = ctrl.query_prefetch_result(req)
+            result = wait_for_result(ctrl, req)
             assert result is not None
             assert result.hit_cells[0].count_leading_ones() == 4
             l1_manager.finish_read(keys)
@@ -490,14 +481,13 @@ class TestLoadDeadline:
                 )
             )
             clock.advance(1)
-            assert wait_for_condition(lambda: result_ready(ctrl, queued_req))
+            result = wait_for_result(ctrl, queued_req)
             failed = ctrl.query_prefetch_result(failed_req)
             assert failed is not None and failed.hit_cells[0].popcount() == 0
-            result = ctrl.query_prefetch_result(queued_req)
             assert result is not None and result.l1_hit_count == 1
             assert result.l1_owners == {queued: l1_manager.l1_manager_id}
             touch.assert_any_call([queued])
-            assert not result_ready(ctrl, warm_req)
+            assert ctrl.query_prefetch_result(warm_req) is None
             assert ctrl.report_status()["deadline_timeout_count"] == 3
             assert wait_for_condition(
                 lambda: any(
@@ -518,12 +508,10 @@ class TestLoadDeadline:
             assert request_events[1].metadata["retained_chunks"] == 1
             l1_manager.finish_read([queued])
             adapter.release_loads()
-            assert wait_for_condition(lambda: result_ready(ctrl, warm_req))
-            assert ctrl.query_prefetch_result(warm_req) is not None
+            assert wait_for_result(ctrl, warm_req) is not None
             assert wait_for_condition(lambda: in_flight_count(ctrl) == 0)
             retry = submit(ctrl, [busy])
-            assert wait_for_condition(lambda: result_ready(ctrl, retry))
-            result = ctrl.query_prefetch_result(retry)
+            result = wait_for_result(ctrl, retry)
             assert result is not None and result.hit_cells[0].get_indices_list() == [0]
             l1_manager.finish_read([busy])
         finally:
@@ -540,16 +528,16 @@ class TestLoadDeadline:
         adapter.gate_lookups()
         clock = FakeClock()
         if at_completion:
-            original_query = adapter.query_lookup_and_lock_result
+            original_query = adapter.query_lookup_and_lock_2d_result
 
-            def advance_on_completion(task_id):
-                result = original_query(task_id)
+            def advance_on_completion(task_id, key_groups):
+                result = original_query(task_id, key_groups)
                 if result is not None:
                     clock.advance(5.0)
                 return result
 
             monkeypatch.setattr(
-                adapter, "query_lookup_and_lock_result", advance_on_completion
+                adapter, "query_lookup_and_lock_2d_result", advance_on_completion
             )
         ctrl = make_controller(l1_manager, adapter, clock, timeout=5.0)
         ctrl.start()
@@ -557,7 +545,14 @@ class TestLoadDeadline:
             layout = make_layout()
             keys = [make_object_key(i) for i in range(4)]
             store_keys_in_l2(adapter, keys, layout)
-            req = submit(ctrl, keys)
+            callbacks = []
+            req = ctrl.submit_prefetch_request(
+                single_row_spec(
+                    keys,
+                    on_lookup_finished=lambda found: callbacks.append("lookup"),
+                    on_prefetch_finished=lambda hits, owners: callbacks.append("done"),
+                )
+            )
             assert wait_for_condition(lambda: in_flight_count(ctrl) == 1)
             assert ctrl.report_status()["lookup_phase_count"] == 1
 
@@ -565,10 +560,9 @@ class TestLoadDeadline:
                 adapter.release_lookups()
             else:
                 clock.advance(10.0)
-            assert wait_for_condition(lambda: result_ready(ctrl, req))
+            retained = wait_for_result(ctrl, req)
             if not at_completion:
                 assert wait_for_condition(lambda: draining_count(ctrl) == 1)
-            retained = ctrl.query_prefetch_result(req)
             assert (
                 retained is not None and retained.hit_cells[0].count_leading_ones() == 0
             )
@@ -576,6 +570,7 @@ class TestLoadDeadline:
             adapter.release_lookups()
             assert wait_for_condition(lambda: in_flight_count(ctrl) == 0)
             assert wait_for_condition(lambda: adapter.debug_get_locked_key_count() == 0)
+            assert callbacks == ["lookup", "done"]
             assert not adapter.load_entered.is_set()
         finally:
             ctrl.stop()
@@ -621,8 +616,7 @@ class TestLoadDeadline:
             assert slow.load_entered.wait(10)
             assert fast.load_result_consumed.wait(10)
             clock.advance(10)
-            assert wait_for_condition(lambda: result_ready(ctrl, req))
-            result = ctrl.query_prefetch_result(req)
+            result = wait_for_result(ctrl, req)
             assert result is not None
             assert [row.get_indices_list() for row in result.hit_cells] == kept
             assert result.l2_hit_count == sum(map(len, kept))

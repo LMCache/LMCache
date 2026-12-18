@@ -27,6 +27,10 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.auth import (
+    load_request_client_api_key,
+    request_client_auth_headers,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -143,9 +147,14 @@ class LMCacheSDKContext:
         model_name: str,
         kind: LMCacheSDKCacheKind = LMCacheSDKCacheKind.KV,
         timeout: float = 60.0,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         """
-        Initialize the SDK context.
+        Fetch the server configuration and status before opening the gRPC client.
+
+        The gRPC client and HTTP requests share the client key loaded from
+        ``LMCACHE_API_KEY`` or ``LMCACHE_API_KEY_FILE``.
 
         Args:
             url: Multiprocess request endpoint. The URL scheme selects the
@@ -154,24 +163,32 @@ class LMCacheSDKContext:
             model_name: Model name used by the running LMCache server instance.
             kind: The type of cache.
             timeout: Timeout in seconds for blocking server calls. Defaults to 60.
+            engine_id: Select a specific engine registration for this model.
 
         Returns:
             LMCacheSDKContext instance.
 
         Raises:
-            LMCacheSDKError: If the server cannot be reached.
+            LMCacheSDKError: If fetching the server configuration or status fails.
+            OSError: If the configured client key file cannot be read.
+            ValueError: If the request URL or client key configuration is invalid.
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._req_client: RequestClient = RequestClientFactory.create(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
+        self._engine_id = engine_id
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._http_url = http_url
 
-        mp_conf = {}
+        api_key = load_request_client_api_key()
+        auth_headers = (
+            request_client_auth_headers(api_key=api_key) if api_key is not None else {}
+        )
         try:
-            response = requests.get(f"{self._http_url}/config", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             mp_conf = response.json()["mp"]
         except (requests.RequestException, KeyError, ValueError) as err:
@@ -187,10 +204,12 @@ class LMCacheSDKContext:
         # the L1 object layouts the server stores them with.
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
-        # L1 read-lock TTL in seconds, from /status (the server default if absent).
+        # L1 read-lock TTL in seconds, from /status or the server default.
         self._read_ttl = 300
         try:
-            response = requests.get(f"{self._http_url}/status", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
@@ -208,6 +227,10 @@ class LMCacheSDKContext:
             raise LMCacheSDKError(
                 f"failed to fetch server config from {self._http_url}/status"
             ) from err
+
+        self._req_client: RequestClient = RequestClientFactory.create(
+            url, api_key=api_key
+        )
 
         self._pending_lookups: set[str] = set()
         self._finished_lookups: dict[str, int] = {}
@@ -254,22 +277,28 @@ class LMCacheSDKContext:
                 the model, the layout is unsupported, or no Q ring is
                 registered.
         """
-        entry = next(
-            (
-                e
-                for e in self._engine_meta_conf.values()
-                if e.get("model_name") == self._model_name
-            ),
-            None,
-        )
+        by_engine: dict[str | None, dict[str, Any]] = {}
+        for registration in self._engine_meta_conf.values():
+            if registration.get("model_name") == self._model_name:
+                by_engine.setdefault(registration.get("engine_id"), registration)
+        available = [eid for eid in by_engine if eid is not None]
+        if self._engine_id is None:
+            if len(by_engine) > 1:
+                raise LMCacheSDKError(
+                    f"Multiple engines for {self._model_name!r}; specify engine_id. "
+                    f"Available engine_ids: {available}"
+                )
+            self._engine_id = next(iter(by_engine), None)
+        entry = by_engine.get(self._engine_id)
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}; start the inference engine "
-                "with query transfer enabled first."
+                f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
+                f"Available engine_ids: {available}"
             )
         try:
             self._world_size = int(entry.get("world_size", 1))
+            self._chunk_size = int(entry.get("chunk_size", self._chunk_size))
             layout = entry.get(self._kind.status_layout_field(), {})
             if not layout:
                 raise LMCacheSDKError(
@@ -318,6 +347,7 @@ class LMCacheSDKContext:
                 for entry in self._object_layouts
                 if entry.get("model_name") == self._model_name
                 and int(entry.get("world_size", 0)) == self._world_size
+                and entry.get("engine_id") == self._engine_id
             ),
             None,
         )
@@ -417,6 +447,7 @@ class LMCacheSDKContext:
             ),
             self._world_size,
             self._mq_timeout,
+            engine_id=self._engine_id,
         )
         try:
             ring.connect()
@@ -512,7 +543,7 @@ class LMCacheSDKContext:
             request_configs=request_configs,
         ).no_worker_id_version()
 
-        future = self._req_client.lookup(key, self._world_size)
+        future = self._req_client.lookup(key, self._world_size, self._engine_id)
         try:
             future.result(timeout=self._mq_timeout)
         except TimeoutError:
@@ -546,7 +577,7 @@ class LMCacheSDKContext:
             return self._finished_lookups[request_id]
 
         try:
-            result = self._req_client.query_prefetch_status(request_id).result(
+            status = self._req_client.query_prefetch_status(request_id).result(
                 timeout=self._mq_timeout
             )
         except TimeoutError:
@@ -556,10 +587,10 @@ class LMCacheSDKContext:
             )
             return 0
 
-        if result is None:
+        token_count = status.restorable_hit_tokens
+        if token_count is None:
             return None
 
-        token_count = int(result)
         self._finished_lookups[request_id] = token_count
         return token_count
 

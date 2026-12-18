@@ -533,7 +533,7 @@ def _mock_delete_server(deletes: list) -> httpx.AsyncClient:
 
     Records each request body ``{keys, tier, force}`` so tests can assert the
     coordinator's single-call dispatch and pin filtering, and reports the keys
-    deleted: both tiers for ``all`` (n L1 + n L2), one tier otherwise.
+    accepted, whatever the tier.
     """
     # Standard
     import json as _json
@@ -542,11 +542,7 @@ def _mock_delete_server(deletes: list) -> httpx.AsyncClient:
         if request.url.path == "/cache/objects" and request.method == "DELETE":
             body = _json.loads(request.content.decode())
             deletes.append(body)
-            n = len(body["keys"])
-            deleted = n * (2 if body.get("tier") == "all" else 1)
-            return httpx.Response(
-                200, json={"deleted": deleted, "skipped": 0, "ok": True}
-            )
+            return httpx.Response(200, json={"accepted": len(body["keys"]), "ok": True})
         return httpx.Response(404, json={"detail": "not found"})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -611,7 +607,7 @@ def test_delete_all_tier_single_call_both_tiers():
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["requested"] == 2  # 2 chunks (chunk_size=4, 8 tokens)
-        assert body["affected"] == 2 * n  # n L1 + n L2
+        assert body["affected"] == n  # keys the node accepted
         assert body["skipped"] == 0
         # Exactly one node call, carrying tier=all and every resolved key.
         assert len(deletes) == 1
@@ -728,7 +724,7 @@ def test_delete_force_keeps_the_pin_when_its_removal_cannot_be_saved(tmp_path):
         resp = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
 
         assert resp.status_code == 503
-        assert "deleted on 'mp-1'" in resp.json()["detail"]
+        assert "accepted for deletion on 'mp-1'" in resp.json()["detail"]
         # The delete itself went out...
         assert len(deletes) == 1
         # ...but the pin stays, matching the document on disk.
@@ -1086,7 +1082,7 @@ def test_an_expanded_delete_is_sent_in_node_sized_batches(monkeypatch):
         assert resp.json()["affected"] == len(keys)
 
 
-def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
+def test_a_failed_batch_reports_what_earlier_batches_accepted(monkeypatch):
     """Earlier batches cannot be undone, so a node failure on a later one is
     a 502 that says how many keys were already removed."""
     monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
@@ -1097,7 +1093,7 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         calls.append(len(keys))
         if len(calls) > 1:
             return httpx.Response(500, json={"detail": "boom"})
-        return httpx.Response(200, json={"deleted": len(keys), "skipped": 0})
+        return httpx.Response(200, json={"accepted": len(keys), "ok": True})
 
     with _delete_client() as client:
         client.post(
@@ -1112,7 +1108,7 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
 
         assert resp.status_code == 502
-        assert "after 4 keys were deleted" in resp.json()["detail"]
+        assert "after 4 keys were accepted" in resp.json()["detail"]
         assert calls == [4, 2]
 
 

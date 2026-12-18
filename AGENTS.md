@@ -270,7 +270,7 @@ Never access private members (prefixed with `_`) of other classes. Interact only
 
 ## AI Coding Discipline
 
-Hard rules (details: `docs/coding_standards.md` Section 10):
+Hard rules (details: `docs/coding_standards.md` Sections 4.7 and 10):
 
 - No handling for failures that cannot occur; no speculative `None` checks or fallback defaults.
 - Narrow `try/except` with specific types; `logger.exception` inside `except` blocks.
@@ -288,6 +288,19 @@ Hard rules (details: `docs/coding_standards.md` Section 10):
 - On non-critical paths, prefer explicit typed structures and direct dispatch.
   Avoid opaque data structures, reflection, or metaprogramming unless they solve
   a demonstrated requirement and are documented and tested.
+- Keep interfaces stable and general (`docs/coding_standards.md` Section 4.7).
+  Do not add a public function or public class, or change the arguments of an
+  existing public function, unless the PR links an issue or design doc approved
+  by a CODEOWNER of that path. Interface semantics must make sense without
+  knowing another module's implementation; never shape them around one caller's
+  special case or a bug elsewhere.
+- Do not add a branch on the concrete type of an input (for example a specific
+  L1 manager or L2 adapter) to a general workflow such as the storage manager or
+  a controller main loop. Specialized logic goes in a policy class behind a
+  general contract. Do not build catch-all data classes that carry fields for
+  unrelated modules.
+- If a task seems to need an interface change or a type branch, stop and ask
+  the user; do not choose the smaller violation yourself.
 
 ## Code Review Rules
 

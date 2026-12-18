@@ -19,13 +19,13 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     CHUNK_SIZE_TAG,
     DEFAULT_SHARD_REPLICATION_DESC,
+    REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
@@ -70,7 +70,10 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContex
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
+from tests.v1.multiprocess.dma_test_utils import (
+    attach_dma_contexts,
+    l1_memory_tags_of,
+)
 import lmcache.lmcache_native as lmcache_native
 
 CHUNK_SIZE = 16
@@ -478,7 +481,7 @@ def test_unfull_chunk_round_trip_carries_the_window_lead_block(
         ),
     )
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), l1_memory_tags_of(storage_manager)
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -725,7 +728,7 @@ def test_unfull_chunk_direct_path_matches_the_staged_path(
     stored by either path loads bit-exactly by either, and a direct store
     writes only the blocks it copies."""
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=windows), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=windows), l1_memory_tags_of(storage_manager)
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -826,7 +829,7 @@ def test_unfull_chunk_stays_staged_without_the_batch_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stub = attach_dma_contexts(
-        _StubCacheContext(windows=(CHUNK_SIZE, 8)), storage_manager.get_l1_memory_tags
+        _StubCacheContext(windows=(CHUNK_SIZE, 8)), l1_memory_tags_of(storage_manager)
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -909,7 +912,7 @@ def test_unfull_chunk_deferred_block_ids_are_staged_once_and_only_when_needed(
     front, whichever path each object takes."""
     windows = (CHUNK_SIZE, 8)
     stub = attach_dma_contexts(
-        _CountingStubCacheContext(windows), storage_manager.get_l1_memory_tags
+        _CountingStubCacheContext(windows), l1_memory_tags_of(storage_manager)
     )
     context = cast(BaseCacheContext, stub)
     layout = get_unfull_chunk_layout_desc(context, 0)
@@ -1077,21 +1080,16 @@ def lookup_module(storage_manager):
     ctx.storage_manager = storage_manager
     ctx.default_token_hasher = hasher
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
-    ctx.get_read_owners.return_value = None
+    # As MPCacheServerContext.get_read_owners with the unfull-chunk L1 beside
+    # the main one: the L1 owners the request's current lookup recorded.
+    ctx.get_read_owners.side_effect = lambda request_id: (
+        ctx.session_manager.get(request_id).get_prefetch_owners()
+    )
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = LAYOUT
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1]
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    ctx.layout_desc_registry.register(
+        MODEL, 1, LAYOUT, CHUNK_SIZE, hasher.hash_algorithm_name
     )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: LAYOUT}
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_unfull_chunk_layout_descs.return_value = {
-        0: LAYOUT
-    }
     return LookupModule(ctx), storage_manager, hasher
 
 
@@ -1333,8 +1331,8 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     _write(storage_manager, _unfull_keys(hasher, tokens, hit), is_temporary=True)
     assert _lookup(module, tokens, len(tokens), "r1", grid=4) == hit
 
-    # A free ending past the hit releases the full chunks only.
-    module.free_lookup_locks(_key(tokens, 0, len(tokens), "r1"), tp_size=1)
+    # A free ending at a chunk boundary releases the full chunks only.
+    module.free_lookup_locks(_key(tokens, 0, 2 * CHUNK_SIZE, "r1"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r2", grid=4) == hit
 
     # Ending at the hit releases the unfull chunk; with both lookups' locks
@@ -1342,6 +1340,57 @@ def test_free_releases_the_unfull_chunk_at_the_hit_boundary(lookup_module):
     module.free_lookup_locks(_key(tokens, 2 * CHUNK_SIZE, hit, "r1"), tp_size=1)
     module.free_lookup_locks(_key(tokens, 0, hit, "r2"), tp_size=1)
     assert _lookup(module, tokens, len(tokens), "r3", grid=4) == 2 * CHUNK_SIZE
+
+
+@pytest.mark.parametrize(
+    "relocks_the_tail", [True, False], ids=["relocked", "not_relocked"]
+)
+def test_free_releases_an_abandoned_lookups_unfull_chunk(
+    lookup_module, relocks_the_tail: bool
+) -> None:
+    """The connector abandons a lookup whose start the engine no longer
+    covers and looks the request up again from token 0. The next free names
+    the abandoned lookup's range as an extra range ending at its hit; the free
+    releases that range's chunks and tail whether or not the re-lookup locked
+    them again, each on the L1 that holds it."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(3 * CHUNK_SIZE + 5))
+    chunks = _chunk_keys(hasher, tokens, 3)
+    # Without chunk 0 in LMCache the re-lookup misses from its first chunk.
+    _write(storage_manager, chunks if relocks_the_tail else chunks[1:], False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+
+    covered = CHUNK_SIZE
+    abandoned_hit = _lookup(module, tokens, len(tokens), "r1", start=covered)
+    assert abandoned_hit == len(tokens)
+    hit = _lookup(module, tokens, len(tokens), "r1")
+    assert hit == (len(tokens) if relocks_the_tail else 0)
+
+    module.free_lookup_locks(
+        _key(tokens, 0, hit, "r1"),
+        tp_size=1,
+        extra_ranges=((covered, abandoned_hit),),
+    )
+    # Read once: with every lock gone the tail is deleted.
+    assert _lookup(module, tokens, len(tokens), "r2", start=covered) == (3 * CHUNK_SIZE)
+
+
+def test_free_releases_the_unfull_chunk_of_a_full_hit_held_back(lookup_module):
+    """A full-prompt hit the connector reports only up to its full chunks
+    frees the rest, the tail alone, as an extra range."""
+    module, storage_manager, hasher = lookup_module
+    tokens = list(range(3 * CHUNK_SIZE + 5))
+    _write(storage_manager, _chunk_keys(hasher, tokens, 3), is_temporary=False)
+    _write(storage_manager, _unfull_keys(hasher, tokens, len(tokens)), True)
+    assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+
+    full_chunks = 3 * CHUNK_SIZE
+    module.free_lookup_locks(
+        _key(tokens, 0, full_chunks, "r1"),
+        tp_size=1,
+        extra_ranges=((full_chunks, len(tokens)),),
+    )
+    assert _lookup(module, tokens, len(tokens), "r2") == full_chunks
 
 
 @pytest.mark.parametrize("store_tail", [True, False], ids=["tail_hit", "tail_miss"])
@@ -1572,8 +1621,9 @@ def _lookup(
     end: int,
     request_id: str,
     grid: int = 0,
+    start: int = 0,
 ) -> int:
-    module.lookup(_key(tokens, 0, end, request_id, grid), tp_size=1)
+    module.lookup(_key(tokens, start, end, request_id, grid), tp_size=1)
     hits = module.wait_prefetch_status(request_id, timeout=5.0)
     assert hits is not None
     return hits
@@ -1691,3 +1741,159 @@ def _assert_moved(
                 )
             untouched = [b for b in range(_NUM_BLOCKS) if b not in block_map]
             assert not decode[group][layer][:, untouched].any()
+
+
+# ------------------------------------------------------------------ #
+#  a new unfull chunk names the one its request read                  #
+# ------------------------------------------------------------------ #
+
+_GRID = 4
+# Round 1's prompt: two full chunks and an unfull chunk of 8 tokens.
+_ROUND_1 = list(range(2 * CHUNK_SIZE + 8))
+
+
+def _next_round(prompt: list[int], more: int) -> list[int]:
+    """``prompt`` grown by ``more`` tokens."""
+    return prompt + [1000 + index for index in range(more)]
+
+
+@pytest.fixture
+def server():
+    """A server context over a real storage manager with an unfull-chunk L1,
+    and a lookup module on it."""
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=16 * 1024 * 1024, use_lazy=False
+            ),
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+        l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        unfull_chunk_l1_size_in_bytes=UNFULL_CHUNK_L1_SIZE,
+    )
+    with mock.patch("lmcache.v1.multiprocess.engine_context.get_event_bus"):
+        ctx = MPCacheServerContext(config, chunk_size=CHUNK_SIZE)
+    ctx.layout_desc_registry.register(
+        MODEL,
+        1,
+        LAYOUT,
+        chunk_size=CHUNK_SIZE,
+        hash_algorithm=ctx.hash_algorithm_name,
+    )
+    yield ctx, LookupModule(ctx)
+    ctx.close()
+
+
+def _store(
+    ctx: MPCacheServerContext,
+    tokens: list[int],
+    end: int,
+    request_id: str,
+) -> list[ObjectKey]:
+    """What a store of ``tokens[:end]`` resolves and writes, less the GPU
+    copies. Returns its unfull chunk's keys. Like the connector's store, the
+    key carries no grid hint: only the lookup's key does."""
+    key = replace(_key(tokens, 0, end, request_id), worker_id=0)
+    hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
+    keys = ctx.resolve_obj_keys(key, [0], hasher)[0]
+    unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], hasher)
+    reserved = ctx.storage_manager.reserve_write(keys + unfull_keys, LAYOUT)
+    ctx.storage_manager.finish_write(list(reserved), l1_owners_of(reserved))
+    return unfull_keys
+
+
+def _read(lookup: LookupModule, tokens: list[int], request_id: str) -> int:
+    """A request's lookup on the grid; its locks are released as its
+    retrieve does once its copies have run."""
+    hit = _lookup(lookup, tokens, len(tokens), request_id, grid=_GRID)
+    lookup.free_lookup_locks(_key(tokens, 0, hit, request_id), tp_size=1)
+    return hit
+
+
+def _replaced(unfull_keys: list[ObjectKey]) -> list[object]:
+    return [
+        key.extra_attributes.get(REPLACES_UNFULL_CHUNK_ATTRIBUTE) for key in unfull_keys
+    ]
+
+
+def _hash_of_round_1_tail() -> bytes:
+    hasher = TokenHasher(chunk_size=CHUNK_SIZE)
+    return _unfull_keys(hasher, _ROUND_1, len(_ROUND_1))[0].chunk_hash
+
+
+def test_a_longer_unfull_chunk_names_the_one_its_request_read(server):
+    """Round 2 reads round 1's unfull chunk and stores its own, one grid
+    step longer: the new keys name the old chunk's hash."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, 6)
+
+    assert _read(lookup, round_2, "round-2") == len(_ROUND_1)
+    new_keys = _store(ctx, round_2, len(_ROUND_1) + _GRID, "round-2")
+
+    assert _replaced(new_keys) == [_hash_of_round_1_tail()]
+
+
+def test_an_unfull_chunk_in_a_later_chunk_names_the_one_its_request_read(server):
+    """Round 2 fills the chunk round 1's unfull chunk lies in and ends in
+    the next one: the old chunk extends no hit any more."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, CHUNK_SIZE)
+
+    assert _read(lookup, round_2, "round-2") == len(_ROUND_1)
+    new_keys = _store(ctx, round_2, 3 * CHUNK_SIZE + _GRID, "round-2")
+
+    assert _replaced(new_keys) == [_hash_of_round_1_tail()]
+
+
+def test_the_unfull_chunk_a_request_read_names_nothing(server):
+    """Round 2 grows by less than one grid step, so the chunk it stores (or
+    retrieves) is the one it read: that one is still the live one."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, 3)
+
+    assert _read(lookup, round_2, "round-2") == len(_ROUND_1)
+    assert _replaced(_store(ctx, round_2, len(_ROUND_1), "round-2")) == [None]
+
+
+def test_an_unfull_chunk_off_the_grid_names_nothing(server):
+    """An exact unfull chunk (the prompt's own end) is found only by the
+    same prompt, so the grid one under it stays for the next round."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, 6)
+
+    assert _read(lookup, round_2, "round-2") == len(_ROUND_1)
+    assert _replaced(_store(ctx, round_2, len(round_2), "round-2")) == [None]
+
+
+def test_an_unfull_chunk_names_only_what_its_own_lookup_locked(server):
+    """A request whose lookup found no unfull chunk (or that looked up
+    nothing) names none, however its tokens extend another request's."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, 6)
+
+    assert _lookup(lookup, round_2, 2 * CHUNK_SIZE, "aligned") == 2 * CHUNK_SIZE
+    assert _replaced(_store(ctx, round_2, len(_ROUND_1) + _GRID, "aligned")) == [None]
+    assert _replaced(_store(ctx, round_2, len(_ROUND_1) + _GRID, "no-lookup")) == [None]
+
+
+def test_the_commit_payload_keeps_the_replaced_hash(server):
+    """The store commits through a host callback whose payload is msgpack:
+    the name must reach ``finish_write`` and so the eviction policy."""
+    ctx, lookup = server
+    _store(ctx, _ROUND_1, len(_ROUND_1), "round-1")
+    round_2 = _next_round(_ROUND_1, 6)
+    assert _read(lookup, round_2, "round-2") == len(_ROUND_1)
+    key = replace(_key(round_2, 0, len(_ROUND_1) + _GRID, "round-2"), worker_id=0)
+    hasher = ctx.layout_desc_registry.get_token_hasher(MODEL, 1)
+    new_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], hasher)
+
+    decoded = msgspec.msgpack.Decoder(type=dict[ObjectKey, int]).decode(
+        msgspec.msgpack.encode({k: 0 for k in new_keys})
+    )
+
+    assert _replaced(list(decoded)) == [_hash_of_round_1_tail()]
