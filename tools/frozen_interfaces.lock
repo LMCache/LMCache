@@ -325,7 +325,7 @@ module lmcache/v1/distributed/storage_controllers/write_policy.py
 module lmcache/v1/distributed/storage_manager.py
   frozen class StorageManager doc=-
     def __init__(self, config: StorageManagerConfig) -> None doc=78a41f18feda
-    def abandon_prefetch_task(self, handle: PrefetchHandle) -> None doc=f848bddc8611
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> None doc=de759a56e31f
     def abort_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=9f86566e2857
     @deprecated_interface() def add_l1_devdax_device(self, device_path: str, size_in_bytes: int, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=853b0ef7fb11
     def add_l2_adapter(self, config: L2AdapterConfigBase) -> int doc=54e4876d6864

@@ -654,14 +654,8 @@ class StorageManager:
         """
         Give up a prefetch task whose status nobody will query.
 
-        The caller owes nothing for the task afterwards. Every L1 read lock
-        and L2 lock the task holds, or still takes while it settles, is
-        released, its result is never returned by query_prefetch_status, and
-        no read is reported (no ``SM_READ_FINISHED`` event).
-
-        Abandoning a task whose result was already queried changes nothing:
-        its read locks belong to the caller. Abandoning a task twice, or a
-        handle no task has, is a no-op.
+        This function will release and clean up all the pending read/write
+        locks of the task.
 
         Args:
             handle (PrefetchHandle): The handle of the prefetch task.
