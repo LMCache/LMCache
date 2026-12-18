@@ -292,6 +292,41 @@ class TestARCGhostFeedback:
         assert state["target_t1_size"] == 0.0
         assert key1 in state["t1"]
 
+    def test_zero_ratio_decision_clears_stale_pending_eviction(self) -> None:
+        policy = ARCEvictionPolicy()
+        key1, key2 = _key(1), _key(2)
+        policy.on_keys_created([key1])
+        policy.on_keys_created([key2])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [key1]
+        assert policy.get_eviction_actions(0.0) == []
+
+        policy.on_keys_removed([key1])
+        policy.on_keys_created([key1])
+
+        state = policy.get_debug_state()
+        assert state["b1"] == []
+        assert state["target_t1_size"] == 0.0
+        assert key1 in state["t1"]
+
+    def test_on_keys_touched_clears_stale_pending_eviction(self) -> None:
+        policy = ARCEvictionPolicy()
+        key1, key2 = _key(1), _key(2)
+        policy.on_keys_created([key1])
+        policy.on_keys_created([key2])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [key1]
+        policy.on_keys_touched([key1])
+
+        policy.on_keys_removed([key1])
+        policy.on_keys_created([key1])
+
+        state = policy.get_debug_state()
+        assert state["b1"] == []
+        assert state["b2"] == []
+        assert state["target_t1_size"] == 0.0
+        assert key1 in state["t1"]
+
 
 class TestARCConfiguration:
     def test_factory_creates_arc_policy(self) -> None:

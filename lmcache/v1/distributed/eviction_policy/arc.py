@@ -139,6 +139,7 @@ class ARCEvictionPolicy(EvictionPolicy):
             return
         with self._lock:
             for key in reversed(keys):
+                self._pending_evictions.discard(key)
                 if key in self._t1:
                     del self._t1[key]
                     self._t2[key] = None
@@ -200,9 +201,9 @@ class ARCEvictionPolicy(EvictionPolicy):
         """
         del cache_salt
         with self._lock:
+            self._pending_evictions.clear()
             resident_size = self._resident_size()
             if resident_size == 0:
-                self._pending_evictions.clear()
                 return []
 
             expected_ratio = max(0.0, min(1.0, expected_ratio))
