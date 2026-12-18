@@ -9,12 +9,14 @@ the coordinator is unreachable.
 # Standard
 import asyncio
 import contextlib
+import json
 
 # Third Party
 import httpx
 
 # First Party
 from lmcache.v1.mp_coordinator.registrar import keep_registered, register
+from lmcache.v1.mp_coordinator.schemas import INCARNATION_METADATA_KEY
 
 _BASE = "http://coord:9300"
 
@@ -157,6 +159,58 @@ def test_keep_registered_reregisters_on_404():
 
     asyncio.run(run())
     assert calls["register"] >= 2  # initial + at least one re-register after 404
+
+
+def test_keep_registered_sends_one_incarnation_per_call():
+    """Re-registrations of one server repeat its incarnation; a new call
+    (a restarted server) draws a different one."""
+    tokens: list[str] = []
+    registered_twice = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            metadata = json.loads(request.content)["metadata"]
+            tokens.append(metadata[INCARNATION_METADATA_KEY])
+            if len(tokens) == 2:
+                registered_twice.set()
+            return httpx.Response(
+                200, json={"instance_id": "i1", "re_registered": False}
+            )
+        if request.method == "PUT":
+            return httpx.Response(404, json={"error": "unknown"})
+        return httpx.Response(204)
+
+    async def run_until_registered_twice(client: httpx.AsyncClient) -> list[str]:
+        tokens.clear()
+        registered_twice.clear()
+        task = asyncio.create_task(
+            keep_registered(
+                client,
+                _BASE,
+                http_port=8080,
+                advertise_ip="127.0.0.1",
+                instance_id="i1",
+                heartbeat_interval=0.01,
+                on_registered=lambda: None,
+            )
+        )
+        await asyncio.wait_for(registered_twice.wait(), timeout=10)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return tokens[:2]
+
+    async def run() -> tuple[list[str], list[str]]:
+        async with _client(handler) as client:
+            return (
+                await run_until_registered_twice(client),
+                await run_until_registered_twice(client),
+            )
+
+    first, second = asyncio.run(run())
+    assert first[0] and first[0] == first[1]
+    assert second[0] and second[0] == second[1]
+    assert first[0] != second[0]
 
 
 def test_keep_registered_keeps_id_on_transient_heartbeat_failure():
