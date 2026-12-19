@@ -14,6 +14,7 @@ periodic event notifier.
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from unittest.mock import MagicMock, patch
+import threading
 import time
 
 # Third Party
@@ -46,6 +47,12 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
 )
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
+    RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
 from lmcache.v1.distributed.storage_controllers.store_controller import StoreController
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
@@ -328,6 +335,87 @@ class TestStoreControllerRuntimeAdapters:
         finally:
             ctrl.stop()
             adapter.close()
+
+    def test_double_remove_while_draining_signals_all_callers(self):
+        """A second remove while an adapter is still draining must not drop
+        the first caller's completion event."""
+        ctrl = object.__new__(StoreController)
+        ctrl._adapter_ops_lock = threading.Lock()
+        ctrl._pending_adapter_ops = []
+        adapter = MagicMock()
+        adapter.get_store_event_fd.return_value = 10
+        ctrl._l2_adapters = {0: adapter}
+        ctrl._adapter_descriptors = {0: MagicMock()}
+        ctrl._efd_to_adapter_index = {10: 0}
+        ctrl._draining = {}
+        ctrl._in_flight_tasks = {(0, 1): MagicMock()}
+
+        poller = MagicMock()
+        e1 = threading.Event()
+        e2 = threading.Event()
+
+        ctrl._pending_adapter_ops.append(RemoveAdapterOp(adapter_id=0, done=e1))
+        ctrl._apply_pending_adapter_ops(poller)
+        ctrl._finalize_drained_adapters(poller)
+        assert not e1.is_set()
+
+        # Second remove arrives while adapter 0 is still draining.
+        ctrl._pending_adapter_ops.append(RemoveAdapterOp(adapter_id=0, done=e2))
+        ctrl._apply_pending_adapter_ops(poller)
+        ctrl._finalize_drained_adapters(poller)
+        assert not e1.is_set()
+        assert not e2.is_set()
+
+        # Once the in-flight task finishes, both waiters must be signaled.
+        ctrl._in_flight_tasks.clear()
+        ctrl._finalize_drained_adapters(poller)
+        assert e1.is_set()
+        assert e2.is_set()
+        assert 0 not in ctrl._l2_adapters
+        assert 0 not in ctrl._draining
+
+    def test_prefetch_double_remove_while_draining_signals_all_callers(self):
+        """PrefetchController signals all waiters when remove is called
+        multiple times while draining."""
+        ctrl = object.__new__(PrefetchController)
+        ctrl._adapter_ops_lock = threading.Lock()
+        ctrl._pending_adapter_ops = []
+        adapter = MagicMock()
+        adapter.get_lookup_and_lock_event_fd.return_value = 20
+        adapter.get_load_event_fd.return_value = 21
+        ctrl._l2_adapters = {0: adapter}
+        ctrl._adapter_descriptors = {0: MagicMock()}
+        ctrl._l2_affinity = {0: MagicMock()}
+        ctrl._lookup_efd_to_adapter = {20: 0}
+        ctrl._load_efd_to_adapter = {21: 0}
+        ctrl._draining = {}
+        req = MagicMock()
+        req.inflight_lookup_tasks = {0: 1}
+        req.inflight_load_tasks = {}
+        req.key_states.l2_locked_keys = {}
+        ctrl._in_flight_requests = {1: req}
+
+        poller = MagicMock()
+        e1 = threading.Event()
+        e2 = threading.Event()
+
+        ctrl._pending_adapter_ops.append(RemoveAdapterOp(adapter_id=0, done=e1))
+        ctrl._apply_pending_adapter_ops(poller)
+        ctrl._finalize_drained_adapters(poller)
+        assert not e1.is_set()
+
+        ctrl._pending_adapter_ops.append(RemoveAdapterOp(adapter_id=0, done=e2))
+        ctrl._apply_pending_adapter_ops(poller)
+        ctrl._finalize_drained_adapters(poller)
+        assert not e1.is_set()
+        assert not e2.is_set()
+
+        ctrl._in_flight_requests.clear()
+        ctrl._finalize_drained_adapters(poller)
+        assert e1.is_set()
+        assert e2.is_set()
+        assert 0 not in ctrl._l2_adapters
+        assert 0 not in ctrl._draining
 
 
 # =============================================================================
