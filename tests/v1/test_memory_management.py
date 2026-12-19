@@ -421,6 +421,29 @@ def test_mixed_alloc(alloc_cls):
     allocator.close()
 
 
+def test_batched_objects_share_group_offsets_but_not_logical_size() -> None:
+    """Equal layouts share immutable offsets while each block owns its bytes."""
+    allocator = TensorMemoryAllocator(torch.zeros(8192, dtype=torch.uint8))
+    blocks = allocator.batched_allocate(
+        [torch.Size([4]), torch.Size([3])], [torch.int16, torch.uint8], 2
+    )
+    assert blocks is not None
+    try:
+        first, second = blocks
+        assert first.group_prefix_sum is second.group_prefix_sum
+        assert first.group_prefix_sum == (0, 8, 11)
+        first.set_used_size(5)
+        assert first.get_size() == 5
+        assert second.get_size() == 11
+        tail = second.get_tensor(1)
+        assert tail is not None
+        tail.fill_(7)
+        assert list(second.byte_array.cast("B")) == [0] * 8 + [7] * 3
+        assert list(first.byte_array.cast("B")) == [0] * 5
+    finally:
+        allocator.batched_free(blocks)
+
+
 def test_byte_array_caches_ctypes_array_type():
     """``TensorMemoryObj.byte_array`` must reuse the ctypes array type per length.
 
