@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Name the KV cache dtype that goes into an object identity.
 
-The server cannot derive it from a registration, so each integration reports
-the dtype it actually writes through the request tags.
+The registered tensor layout alone cannot determine the dtype signature,
+so each integration reports the dtype it actually writes through the
+request tags.
 """
 
 # Standard

@@ -45,9 +45,12 @@ class LayoutHints(TypedDict, total=False):
         tokens_per_block: Tokens per paged block. Used by TRT-LLM to reshape
             its pool tensor.
         head_dim: Per-head dimension. Used by TRT-LLM (same).
+        cache_identity_tags: Engine-wide KV request tags (``lmcache.tag.*``)
+            that SDK transfers must inherit to match the stored objects.
     """
 
     kv_layout: KVLayoutName
     num_kv_heads: int
     tokens_per_block: int
     head_dim: int
+    cache_identity_tags: dict[str, str]

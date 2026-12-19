@@ -31,8 +31,10 @@ from lmcache.sdk.wrapper.ring_mapping import (
     check_ring_unchanged,
 )
 from lmcache.sdk.wrapper.ring_transfer import RingSDKTransferWrapper, SDKObjectLayout
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_NAME
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
+from lmcache.v1.distributed.api import get_request_tags
 from lmcache.v1.transport.qstore import QRingInfo
 import lmcache.sdk as sdk
 
@@ -83,6 +85,12 @@ def _query_layout() -> SDKObjectLayout:
     return SDKObjectLayout(0, (1, 2, CHUNK, Q_WIDTH), torch.float32)
 
 
+def _object_key(
+    key: IPCCacheServerKey, prefix: bytes
+) -> tuple[bytes, tuple[tuple[str, str], ...]]:
+    return prefix, tuple(get_request_tags(key.request_configs).items())
+
+
 class FakeServer:
     """Serves ``get_q_ring``, ``sdk_retrieve``, ``sdk_store`` and
     ``free_lookup_locks`` over one CPU ring."""
@@ -95,8 +103,10 @@ class FakeServer:
         ]
         self.used: list[int] = []
         self.num_alloc = 1
-        # Token prefix bytes through the chunk -> the chunk object's bytes
-        self.objects: dict[bytes, torch.Tensor] = {}
+        # Token prefix and identity tags determine the cached object.
+        self.objects: dict[tuple[bytes, tuple[tuple[str, str], ...]], torch.Tensor] = {}
+        self.lookups: dict[str, int] = {}
+        self.closed = False
         self.calls: list[tuple[int, int]] = []
         self.freed: list[IPCCacheServerKey] = []
         self.alloc_on_call = False
@@ -116,6 +126,32 @@ class FakeServer:
 
     def get_q_ring(self, model_name: str, world_size: int, engine_id=None):
         return _done([self.info()])
+
+    def lookup(
+        self, key: IPCCacheServerKey, world_size: int, engine_id: str | None = None
+    ) -> SimpleNamespace:
+        """Look up the contiguous prefix in the requested identity namespace."""
+        hit = 0
+        for end in range(CHUNK, key.end + 1, CHUNK):
+            prefix = key.token_bytes[: end * TOKEN_STRIDE]
+            if _object_key(key, prefix) not in self.objects:
+                break
+            hit = end
+        self.lookups[key.request_id] = hit
+        return _done(None)
+
+    def query_prefetch_status(self, request_id: str) -> SimpleNamespace:
+        """Return the lookup's completed hit length."""
+        return _done(PrefetchStatus(restorable_hit_tokens=self.lookups[request_id]))
+
+    def end_session(self, request_id: str) -> SimpleNamespace:
+        """Release the lookup's session state."""
+        self.lookups.pop(request_id, None)
+        return _done(None)
+
+    def close(self) -> None:
+        """Record closure of the request client."""
+        self.closed = True
 
     def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
         return _done(self._move(False, key, instance_id, group_ids, piece_ids))
@@ -145,11 +181,12 @@ class FakeServer:
             ids = piece_ids[len(objects) * count :]
             objects.append((prefix + b"state", ids, len(ids) * PIECE_BYTES))
         for prefix, ids, num_bytes in objects:
+            object_key = _object_key(key, prefix)
             if store:
                 data = torch.cat([self._piece(p) for p in ids])
-                self.objects[prefix] = data[:num_bytes].clone()
+                self.objects[object_key] = data[:num_bytes].clone()
             else:
-                data = self.objects[prefix]
+                data = self.objects[object_key]
                 for i, piece_id in enumerate(ids):
                     segment = data[i * PIECE_BYTES : (i + 1) * PIECE_BYTES]
                     self._piece(piece_id)[: segment.numel()] = segment
@@ -170,9 +207,18 @@ def _wrapper(server: FakeServer, writable: bool = True) -> RingSDKTransferWrappe
     )
 
 
-def _key(num_tokens: int) -> IPCCacheServerKey:
+def _key(
+    num_tokens: int, request_configs: dict[str, object] | None = None
+) -> IPCCacheServerKey:
     return IPCCacheServerKey.from_token_ids(
-        "m", 1, 0, list(range(num_tokens)), 0, num_tokens, "req"
+        "m",
+        1,
+        0,
+        list(range(num_tokens)),
+        0,
+        num_tokens,
+        "req",
+        request_configs=request_configs,
     )
 
 
@@ -347,7 +393,8 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
     chunks = [torch.randn(1, 2, CHUNK, Q_WIDTH) for _ in range(3)]
     for index, chunk in enumerate(chunks):
         end = (index + 1) * CHUNK
-        server.objects[_key(3 * CHUNK).token_bytes[: end * TOKEN_STRIDE]] = (
+        key = _key(3 * CHUNK)
+        server.objects[_object_key(key, key.token_bytes[: end * TOKEN_STRIDE])] = (
             chunk.reshape(-1).view(torch.uint8)
         )
     wrapper = _wrapper(server, writable=False)
@@ -360,6 +407,316 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
 
 
 # Context: building the wrapper from the engine's /status.
+
+
+def _connect_with_identity_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    server: FakeServer,
+    registrations: list[tuple[str | None, dict[str, str] | None]],
+    engine_id: str | None = None,
+    kind: sdk.LMCacheSDKCacheKind = sdk.LMCacheSDKCacheKind.KV,
+) -> sdk.context.LMCacheSDKContext:
+    """Serve the registrations and Q rings through the public connect API."""
+    kv_entries = {}
+    q_entries = {}
+    layouts = []
+    kernel = {"kernel_groups": [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK}]}
+    model_name = kind.server_model_name("m")
+    for index, (registered_id, identity_tags) in enumerate(registrations):
+        registration = {"world_size": 1, "engine_id": registered_id}
+        entry: dict[str, object] = {
+            **registration,
+            "model_name": "m",
+            "kv_cache_layout": kernel,
+        }
+        if identity_tags is not None:
+            entry["cache_identity_tags"] = identity_tags
+        kv_entries[str(index)] = entry
+        q_entries[str(index)] = {
+            **registration,
+            "model_name": "m##query",
+            "q_ring_layout": kernel,
+        }
+        layouts.append(
+            {
+                **registration,
+                "model_name": model_name,
+                "object_groups": [
+                    {
+                        "object_group_idx": 0,
+                        "kind": "attention",
+                        "num_chunks_in_sw": -1,
+                        "chunk_object_shapes": [list(server.layout.shape)],
+                        "chunk_object_dtypes": [str(server.layout.dtype)],
+                    }
+                ],
+            }
+        )
+    responses = {
+        "/config": {"mp": {"chunk_size": CHUNK}},
+        "/status": {
+            "cache_context_meta": kv_entries,
+            "q_context_meta": q_entries,
+            "object_layouts": layouts,
+        },
+    }
+
+    def get(url: str, **kwargs: object) -> SimpleNamespace:
+        response = responses[url.removeprefix("http://mp")]
+        return SimpleNamespace(json=lambda: response, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(sdk.context.requests, "get", get)
+    monkeypatch.setattr(sdk.context, "load_request_client_api_key", lambda: None)
+    monkeypatch.setattr(
+        sdk.context.RequestClientFactory, "create", lambda *a, **k: server
+    )
+    return sdk.connect(kind, "grpc://mp:5555", "http://mp", "m", engine_id=engine_id)
+
+
+@pytest.mark.parametrize(
+    ("registrations", "engine_id", "dtype_tag"),
+    [
+        ([(None, None)], None, None),
+        ([(None, {KV_DTYPE_TAG_NAME: "f16"})], None, "f16"),
+        (
+            [("a", {KV_DTYPE_TAG_NAME: "f8pth|skip:0|auto:f16"})],
+            None,
+            "f8pth|skip:0|auto:f16",
+        ),
+        (
+            [
+                (None, None),
+                ("a", {KV_DTYPE_TAG_NAME: "f16"}),
+                ("b", {KV_DTYPE_TAG_NAME: "bf16"}),
+                ("b", {KV_DTYPE_TAG_NAME: "bf16"}),
+            ],
+            "b",
+            "bf16",
+        ),
+    ],
+)
+def test_sdk_edits_share_the_selected_engines_cache_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    registrations: list[tuple[str | None, dict[str, str] | None]],
+    engine_id: str | None,
+    dtype_tag: str | None,
+) -> None:
+    """Find engine-prefilled KV and write the edit into the same namespace."""
+    server = FakeServer()
+    key = _key(CHUNK, {KV_DTYPE_TAG_NAME: dtype_tag} if dtype_tag else None)
+    original = _kv(CHUNK)
+    server.objects[_object_key(key, key.token_bytes)] = original.view(
+        torch.uint8
+    ).reshape(-1)
+    tokens = list(range(CHUNK))
+    edited_tokens = list(range(CHUNK, 2 * CHUNK))
+    ctx = _connect_with_identity_metadata(monkeypatch, server, registrations, engine_id)
+    try:
+        assert ctx.lookup(tokens) == CHUNK
+        result = ctx.retrieve(tokens)
+        assert result is not None
+        torch.testing.assert_close(result[0], original)
+        assert server.freed
+        assert all(
+            get_request_tags(freed.request_configs)
+            == get_request_tags(key.request_configs)
+            for freed in server.freed
+        )
+        edited = original + 1
+        assert ctx.store(edited, edited_tokens)
+        stored_key = IPCCacheServerKey.from_token_ids(
+            "m",
+            1,
+            0,
+            edited_tokens,
+            0,
+            CHUNK,
+            "engine",
+            request_configs=key.request_configs,
+        )
+        assert _object_key(stored_key, stored_key.token_bytes) in server.objects
+        result = ctx.retrieve(edited_tokens)
+        assert result is not None
+        torch.testing.assert_close(result[0], edited)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("other_revision", [None, "rev-b"])
+def test_sdk_inherits_the_pinned_revision_without_aliasing_other_kv(
+    monkeypatch: pytest.MonkeyPatch,
+    other_revision: str | None,
+) -> None:
+    """Same model and dtype can contain different KV for a pinned revision."""
+    server = FakeServer()
+    dtype_config = {KV_DTYPE_TAG_NAME: "f16"}
+    revision_config = {**dtype_config, "lmcache.tag.revision": "rev-a"}
+    other_config = dict(dtype_config)
+    if other_revision is not None:
+        other_config["lmcache.tag.revision"] = other_revision
+    other_key = _key(CHUNK, dict(other_config))
+    original = _kv(CHUNK)
+    server.objects[_object_key(other_key, other_key.token_bytes)] = original.view(
+        torch.uint8
+    ).reshape(-1)
+    ctx = _connect_with_identity_metadata(
+        monkeypatch,
+        server,
+        [("other", other_config), ("pinned", revision_config)],
+        "pinned",
+    )
+    tokens = list(range(CHUNK))
+    try:
+        assert ctx.lookup(tokens) == 0
+        assert ctx.retrieve(tokens) is None
+        pinned_key = _key(CHUNK, dict(revision_config))
+        pinned = original + 1
+        server.objects[_object_key(pinned_key, pinned_key.token_bytes)] = pinned.view(
+            torch.uint8
+        ).reshape(-1)
+        assert ctx.lookup(tokens) == CHUNK
+        result = ctx.retrieve(tokens)
+        assert result is not None
+        torch.testing.assert_close(result[0], pinned)
+        edited_tokens = list(range(CHUNK, 2 * CHUNK))
+        assert ctx.store(pinned + 1, edited_tokens)
+        edited_key = IPCCacheServerKey.from_token_ids(
+            "m",
+            1,
+            0,
+            edited_tokens,
+            0,
+            CHUNK,
+            "edited",
+            request_configs=revision_config,
+        )
+        assert _object_key(edited_key, edited_key.token_bytes) in server.objects
+        assert all(
+            get_request_tags(key.request_configs) == get_request_tags(revision_config)
+            for key in server.freed
+        )
+        with pytest.raises(sdk.context.LMCacheSDKError, match="revision"):
+            ctx.retrieve(tokens, request_configs={"lmcache.tag.revision": "rev-b"})
+        with pytest.raises(sdk.context.LMCacheSDKError, match="revision"):
+            ctx.store(pinned, tokens, request_configs={"lmcache.tag.revision": "rev-b"})
+        result = ctx.retrieve(tokens, request_configs={"lmcache.tag.revision": "rev-a"})
+        assert result is not None
+        torch.testing.assert_close(result[0], pinned)
+        configs: dict[str, object] = {
+            "lmcache.tag.project": "sdk",
+            "lmcache.mp.foo": True,
+        }
+        assert ctx.store(pinned, tokens, request_configs=configs)
+        assert configs == {"lmcache.tag.project": "sdk", "lmcache.mp.foo": True}
+        result = ctx.retrieve(tokens, request_configs=configs)
+        assert result is not None
+        torch.testing.assert_close(result[0], pinned)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("registered_tag", [None, "f16"])
+def test_sdk_preserves_request_configs(
+    monkeypatch: pytest.MonkeyPatch, registered_tag: str | None
+) -> None:
+    """The automatic tag merges with caller tags and legacy explicit tags work."""
+    server = FakeServer()
+    ctx = _connect_with_identity_metadata(
+        monkeypatch,
+        server,
+        [("engine", {KV_DTYPE_TAG_NAME: registered_tag} if registered_tag else None)],
+    )
+    tokens = list(range(CHUNK))
+    original = _kv(CHUNK)
+    configs: dict[str, object] = {"lmcache.tag.revision": "rev-a"}
+    if registered_tag is None:
+        configs[KV_DTYPE_TAG_NAME] = "f16"
+    before = dict(configs)
+    try:
+        assert ctx.store(original, tokens, request_configs=configs)
+        assert configs == before
+        result = ctx.retrieve(
+            tokens, request_configs={**configs, KV_DTYPE_TAG_NAME: "f16"}
+        )
+        assert result is not None
+        torch.testing.assert_close(result[0], original)
+        assert ctx.lookup(tokens) == 0
+    finally:
+        ctx.close()
+
+
+def test_sdk_rejects_explicit_conflicting_dtype_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller cannot reinterpret the selected engine's bytes with another dtype."""
+    server = FakeServer()
+    ctx = _connect_with_identity_metadata(
+        monkeypatch, server, [("engine", {KV_DTYPE_TAG_NAME: "f16"})]
+    )
+    tokens = list(range(CHUNK))
+    configs: dict[str, object] = {KV_DTYPE_TAG_NAME: "bf16"}
+    try:
+        with pytest.raises(sdk.context.LMCacheSDKError, match="lmcache.tag.kv_dtype"):
+            ctx.retrieve(tokens, request_configs=configs)
+        with pytest.raises(sdk.context.LMCacheSDKError, match="lmcache.tag.kv_dtype"):
+            ctx.store(_kv(CHUNK), tokens, request_configs=configs)
+        assert server.objects == {} and server.calls == [] and server.lookups == {}
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("engine_id", [None, "a"])
+@pytest.mark.parametrize(
+    "other_tags",
+    [
+        {KV_DTYPE_TAG_NAME: "bf16"},
+        {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-b"},
+        None,
+    ],
+)
+def test_sdk_rejects_conflicting_tags_within_one_engine_group(
+    monkeypatch: pytest.MonkeyPatch,
+    engine_id: str | None,
+    other_tags: dict[str, str] | None,
+) -> None:
+    """Do not guess an identity when the selected group has conflicting metadata."""
+    server = FakeServer()
+    with pytest.raises(
+        sdk.context.LMCacheSDKError, match="conflicting KV identity tags"
+    ):
+        _connect_with_identity_metadata(
+            monkeypatch,
+            server,
+            [(engine_id, {KV_DTYPE_TAG_NAME: "f16"}), (engine_id, other_tags)],
+            engine_id,
+        )
+    assert server.closed
+
+
+def test_sdk_query_cache_keeps_its_untagged_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Query rows are stored without the engine's KV dtype tag."""
+    server = FakeServer(_query_layout())
+    key = _key(CHUNK)
+    query = torch.randn(*server.layout.shape)
+    server.objects[_object_key(key, key.token_bytes)] = query.view(torch.uint8).reshape(
+        -1
+    )
+    ctx = _connect_with_identity_metadata(
+        monkeypatch,
+        server,
+        [("a", {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-a"})],
+        kind=sdk.LMCacheSDKCacheKind.QUERY,
+    )
+    try:
+        tokens = list(range(CHUNK))
+        assert ctx.lookup(tokens) == CHUNK
+        result = ctx.retrieve(tokens)
+        assert result is not None
+        torch.testing.assert_close(result[0], query)
+    finally:
+        ctx.close()
 
 
 def _connect(

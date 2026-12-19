@@ -199,6 +199,7 @@ class LMCacheSDKContext:
         self._mp_conf = mp_conf
         # sw_size_tokens in chunks, or -1 for all chunks
         self._window_chunks = -1
+        self._cache_identity_tags: dict[str, str] = {}
 
         # Engine registrations of this kind's layout, keyed by instance ID, and
         # the L1 object layouts the server stores them with.
@@ -274,13 +275,15 @@ class LMCacheSDKContext:
 
         Raises:
             LMCacheSDKError: If no engine registered this kind's layout for
-                the model, the layout is unsupported, or no Q ring is
-                registered.
+                the model, the layout is unsupported, the selected engine
+                group has conflicting KV identity tags, or no Q ring is registered.
         """
-        by_engine: dict[str | None, dict[str, Any]] = {}
+        by_engine: dict[str | None, list[dict[str, Any]]] = {}
         for registration in self._engine_meta_conf.values():
             if registration.get("model_name") == self._model_name:
-                by_engine.setdefault(registration.get("engine_id"), registration)
+                by_engine.setdefault(registration.get("engine_id"), []).append(
+                    registration
+                )
         available = [eid for eid in by_engine if eid is not None]
         if self._engine_id is None:
             if len(by_engine) > 1:
@@ -289,13 +292,14 @@ class LMCacheSDKContext:
                     f"Available engine_ids: {available}"
                 )
             self._engine_id = next(iter(by_engine), None)
-        entry = by_engine.get(self._engine_id)
-        if entry is None:
+        entries = by_engine.get(self._engine_id)
+        if entries is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
                 f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
                 f"Available engine_ids: {available}"
             )
+        entry = entries[0]
         try:
             self._world_size = int(entry.get("world_size", 1))
             self._chunk_size = int(entry.get("chunk_size", self._chunk_size))
@@ -306,6 +310,18 @@ class LMCacheSDKContext:
                 )
             kernel_groups = layout.get("kernel_groups", [])
             is_kv = self._kind is LMCacheSDKCacheKind.KV
+            if is_kv:
+                identity_tags = entry.get("cache_identity_tags", {})
+                if any(
+                    registered.get("cache_identity_tags", {}) != identity_tags
+                    for registered in entries
+                    if int(registered.get("world_size", 1)) == self._world_size
+                ):
+                    raise LMCacheSDKError(
+                        f"engine group {self._engine_id!r} for {self._model_name!r} "
+                        "has conflicting KV identity tags"
+                    )
+                self._cache_identity_tags = dict(identity_tags)
             if not kernel_groups or (len(kernel_groups) != 1 and not is_kv):
                 raise LMCacheSDKError(
                     f"the {self._kind.name} layout of {self._model_name!r} "
@@ -527,6 +543,10 @@ class LMCacheSDKContext:
             cache_salt: Optional cache salt string for the lookup.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+
+        Raises:
+            LMCacheSDKError: If a supplied KV identity tag conflicts with the
+                selected engine's registered tag.
         """
         if request_id in self._pending_lookups:
             # Skip if there is already a lookup request
@@ -731,8 +751,9 @@ class LMCacheSDKContext:
 
         Raises:
             LMCacheSDKError: If start_token_id is not a multiple of chunk_size,
-                the LOOKUP request does not complete in time, or the Q ring
-                cannot serve the transfer.
+                the LOOKUP request does not complete in time, a supplied KV
+                identity tag conflicts with the selected engine's registered tag,
+                or the Q ring cannot serve the transfer.
         """
         if not tokens:
             logger.info("No tokens provided for retrieval; returning None.")
@@ -876,8 +897,9 @@ class LMCacheSDKContext:
             True if the store operation is successful, False otherwise.
 
         Raises:
-            LMCacheSDKError: If the tokens do not match ``kv``, or the Q ring
-                cannot serve the transfer.
+            LMCacheSDKError: If the tokens do not match ``kv``, a supplied KV
+                identity tag conflicts with the selected engine's registered tag,
+                or the Q ring cannot serve the transfer.
         """
         if len(tokens) != kv.shape[2]:
             raise LMCacheSDKError(
@@ -922,7 +944,7 @@ class LMCacheSDKContext:
         request_configs: dict[str, object] | None = None,
         worker_id: int | None = None,
     ) -> IPCCacheServerKey:
-        """Convert token IDs to an IPC cache engine key.
+        """Convert token IDs to an IPC key in the selected cache namespace.
 
         Args:
             token_ids: The token IDs.
@@ -931,13 +953,27 @@ class LMCacheSDKContext:
             request_id: The request ID.
             cache_salt: Per-user isolation salt.
             request_configs: Optional LMCache request configs to include in
-                the IPC key.
+                the IPC key. KV keys inherit the selected engine's identity
+                tags when available in the registration.
             worker_id: Optional worker ID for the key.
                 If None, the key will be created without a worker ID (for lookups).
 
         Returns:
             IPCCacheServerKey: The constructed key.
+
+        Raises:
+            LMCacheSDKError: If a supplied KV identity tag conflicts with the
+                registered tag.
         """
+        if self._cache_identity_tags:
+            request_configs = dict(request_configs or {})
+            for name, value in self._cache_identity_tags.items():
+                supplied = request_configs.setdefault(name, value)
+                if supplied != value:
+                    raise LMCacheSDKError(
+                        f"KV identity tag {name}={supplied!r} conflicts with the "
+                        f"selected engine's registered tag {value!r}"
+                    )
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
             world_size=self._world_size,

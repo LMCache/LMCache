@@ -215,6 +215,51 @@ def connectors(
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize(
+    "dtype,tag", [(torch.float16, "f16"), (torch.bfloat16, "bf16")]
+)
+@pytest.mark.parametrize("revision", [None, "rev-a"])
+def test_worker_registers_its_cache_identity_tags(
+    mock_io: SimpleNamespace, dtype: torch.dtype, tag: str, revision: str | None
+) -> None:
+    """Registration and restoration carry the same tags as scheduler requests."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    assert config.model_config is not None
+    assert config.cache_config is not None
+    config.model_config.dtype = dtype
+    config.model_config.revision = revision
+    config.cache_config.cache_dtype = "auto"
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        tracker = scheduler._get_or_create_request_tracker(_request())
+        expected = {"lmcache.tag.kv_dtype": tag}
+        if revision is not None:
+            expected["lmcache.tag.revision"] = revision
+        assert tracker.request_configs == expected
+        worker.register_kv_caches(mock_io.kv_caches)
+        worker.on_kv_cache_ready()
+        assert (
+            mock_io.transfer.register.call_args.kwargs["layout_hints"][
+                "cache_identity_tags"
+            ]
+            == expected
+        )
+        worker.unregister_kv_caches()
+        worker.restore_kv_caches()
+        assert (
+            mock_io.transfer.register.call_args.kwargs["layout_hints"][
+                "cache_identity_tags"
+            ]
+            == expected
+        )
+    finally:
+        worker.shutdown()
+        scheduler.shutdown()
+
+
 @pytest.fixture
 def snapshot_connector(mock_io: SimpleNamespace) -> Iterator[LMCacheMPConnector]:
     """Enable scheduler snapshots with the regular transport stubs."""

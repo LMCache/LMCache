@@ -15,6 +15,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import EngineType, KVEventProfile
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_NAME
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -306,6 +307,90 @@ def test_registration_errors_reach_client_and_leave_server_usable(
     finally:
         client.close()
         server.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["sync", "aio", pytest.param("native", marks=requires_pygrpc_native)]
+)
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {KV_DTYPE_TAG_NAME: "bf16", "lmcache.tag.revision": "rev-a"},
+        {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-b"},
+    ],
+)
+def test_registration_reports_identity_tags_and_preserves_them_on_retry(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    mode: Literal["sync", "aio", "native"],
+    replacement: dict[str, str],
+) -> None:
+    """Carry each engine's exact identity tags over the registration RPC."""
+    module, created = registration
+    config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode=mode)
+    server: Any = create_request_server([module], config)
+    server.start()
+    client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
+    first = list(_payload(1, None, engine_id="a"))
+    first_tags = {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-a"}
+    first[5] = {"cache_identity_tags": first_tags}
+    second = list(_payload(2, None, engine_id="b"))
+    second_tags = {KV_DTYPE_TAG_NAME: "f8pth|skip:0|auto:bf16"}
+    second[5] = {"cache_identity_tags": second_tags}
+    try:
+        client.register_kv_cache(*first).result(timeout=5)
+        client.register_kv_cache(*second).result(timeout=5)
+        client.register_kv_cache(*_payload(3, None)).result(timeout=5)
+        client.register_kv_cache(*first).result(timeout=5)
+        entries = module.report_status()["cache_context_meta"]
+        assert [entries[str(i)]["cache_identity_tags"] for i in (1, 2, 3)] == [
+            first_tags,
+            second_tags,
+            {},
+        ]
+        assert len(created) == 3
+
+        first[5] = {"cache_identity_tags": replacement}
+        with pytest.raises(MPRequestError) as error:
+            client.register_kv_cache(*first).result(timeout=5)
+        assert error.value.code == "INVALID_ARGUMENT"
+        assert "KV identity tags" in error.value.details
+        assert (
+            module.report_status()["cache_context_meta"]["1"]["cache_identity_tags"]
+            == first_tags
+        )
+        assert len(created) == 3
+
+        client.unregister_kv_cache(1).result(timeout=5)
+        client.register_kv_cache(*first).result(timeout=5)
+        assert (
+            module.report_status()["cache_context_meta"]["1"]["cache_identity_tags"]
+            == replacement
+        )
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "invalid_tags",
+    [
+        {"revision": "rev-a"},
+        {"lmcache.tag.revision": 123},
+        {"lmcache.tag.chunk_size": "256"},
+        ["lmcache.tag.kv_dtype", "f16"],
+    ],
+)
+def test_invalid_identity_tags_are_rejected_before_registration(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    invalid_tags: object,
+) -> None:
+    module, created = registration
+    payload = list(_payload())
+    payload[5] = {"cache_identity_tags": invalid_tags}
+    with pytest.raises(InvalidRequestError):
+        module.register_kv_cache(*payload)
+    assert created == []
+    assert module.tracked_instance_count() == 0
 
 
 def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:

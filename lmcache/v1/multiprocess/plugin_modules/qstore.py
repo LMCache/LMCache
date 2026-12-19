@@ -961,8 +961,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
         Returns:
             ``(ring entry, KV entry, ring pieces)``, or None (logged) if the
-            ring or the model's KV registration is unknown, or a piece is out
-            of range, repeated, or in a block vLLM holds.
+            ring or the model's KV registration is unknown, the requested
+            identity tag conflicts with the registration, or a piece is out of
+            range, repeated, or in a block vLLM holds.
         """
         ring = self.get_and_touch_context_entry(instance_id)
         used: set[int] | None = None
@@ -988,6 +989,19 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 key.model_name,
             )
             return None
+        for name, value in kv.cache_identity_tags.items():
+            supplied = (key.request_configs or {}).get(name, value)
+            if supplied != value:
+                logger.warning(
+                    "Rejecting %s for request_id=%s: requested KV identity tag "
+                    "%s=%r conflicts with the registered tag %r",
+                    op,
+                    key.request_id,
+                    name,
+                    supplied,
+                    value,
+                )
+                return None
         pieces = _ring_pieces(ring.cache_context)
         num_layers, num_blocks = len(pieces), pieces[0].shape[0]
         bad = sorted(
