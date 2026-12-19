@@ -1198,6 +1198,33 @@ class TestAddressManagerSegments:
         with pytest.raises(ValueError):
             AddressManager(10 * self.PAGE, segment_bytes=segment_bytes)
 
+    def test_tensor_allocator_batched_free_respects_segment_boundaries(self) -> None:
+        """batched_free must not coalesce adjacent pages across segment_bytes."""
+        import torch
+
+        from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+            TensorMemoryAllocator,
+        )
+
+        pool = torch.zeros(2 * self.SEGMENT, dtype=torch.uint8)
+        allocator = TensorMemoryAllocator(
+            pool, align_bytes=self.PAGE, segment_bytes=self.SEGMENT
+        )
+        objs = [
+            allocator.allocate(torch.Size([self.PAGE]), torch.uint8) for _ in range(8)
+        ]
+        assert all(o is not None for o in objs)
+        allocator.batched_free(objs)
+
+        assert (
+            allocator.allocate(torch.Size([self.SEGMENT + self.PAGE]), torch.uint8)
+            is None
+        )
+        first = allocator.allocate(torch.Size([self.SEGMENT]), torch.uint8)
+        second = allocator.allocate(torch.Size([self.SEGMENT]), torch.uint8)
+        assert first is not None and second is not None
+        assert {first.meta.address, second.meta.address} == {0, self.SEGMENT}
+
 
 class TestAddressManagerEdgeCases:
     """Test edge cases."""
