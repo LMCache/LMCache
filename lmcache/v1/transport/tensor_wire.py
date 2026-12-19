@@ -173,37 +173,39 @@ def _decode_frames(
     expected_dtype_name = str(expected_dtype).removeprefix("torch.")
     expected_tensor_bytes = math.prod(expected_shape_tuple) * expected_dtype.itemsize
     tensors: list[torch.Tensor] = []
-    for frame in frames:
-        dtype = DTYPES.get(frame.dtype)
-        if dtype is None:
-            raise ValueError(f"Unsupported inline tensor dtype: {frame.dtype}")
-        if frame.dtype != expected_dtype_name:
-            raise ValueError(
-                "Inline tensor dtype mismatch: "
-                f"expected {expected_dtype_name}, got {frame.dtype}"
+    # The payload is immutable and consumers only copy out of these tensors,
+    # so the not-writable warning is suppressed once for the whole batch.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The given buffer is not writable",
+            category=UserWarning,
+        )
+        for frame in frames:
+            dtype = DTYPES.get(frame.dtype)
+            if dtype is None:
+                raise ValueError(f"Unsupported inline tensor dtype: {frame.dtype}")
+            if frame.dtype != expected_dtype_name:
+                raise ValueError(
+                    "Inline tensor dtype mismatch: "
+                    f"expected {expected_dtype_name}, got {frame.dtype}"
+                )
+            if frame.shape != expected_shape_tuple:
+                raise ValueError(
+                    "Inline tensor shape mismatch: "
+                    f"expected {expected_shape_tuple}, got {frame.shape}"
+                )
+            if len(frame.data) != expected_tensor_bytes:
+                raise ValueError(
+                    "Inline tensor byte length mismatch: "
+                    f"expected {expected_tensor_bytes}, got {len(frame.data)}"
+                )
+            total_bytes += len(frame.data)
+            if total_bytes > _MAX_TOTAL_TENSOR_BYTES:
+                raise ValueError("Inline tensor payload exceeds 16 GiB")
+            tensors.append(
+                torch.frombuffer(frame.data, dtype=dtype).reshape(frame.shape)
             )
-        if frame.shape != expected_shape_tuple:
-            raise ValueError(
-                "Inline tensor shape mismatch: "
-                f"expected {expected_shape_tuple}, got {frame.shape}"
-            )
-        if len(frame.data) != expected_tensor_bytes:
-            raise ValueError(
-                "Inline tensor byte length mismatch: "
-                f"expected {expected_tensor_bytes}, got {len(frame.data)}"
-            )
-        total_bytes += len(frame.data)
-        if total_bytes > _MAX_TOTAL_TENSOR_BYTES:
-            raise ValueError("Inline tensor payload exceeds 16 GiB")
-        # Downstream copies or scatters from these tensors without mutating them.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="The given buffer is not writable",
-                category=UserWarning,
-            )
-            raw = torch.frombuffer(frame.data, dtype=torch.uint8)
-        tensors.append(raw.view(dtype).reshape(frame.shape))
     return tensors, total_bytes
 
 
