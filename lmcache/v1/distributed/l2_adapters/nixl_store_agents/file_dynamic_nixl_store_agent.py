@@ -118,6 +118,12 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         file_size = len(mem_indices) * page_size
         fd = os.open(file_path, self._open_flags(create=False))
         try:
+            actual_size = os.fstat(fd).st_size
+            if actual_size != file_size:
+                raise ValueError(
+                    f"File size mismatch for key {key}: "
+                    f"expected {file_size} bytes, got {actual_size} bytes"
+                )
             reg_descs, xfer_handler = self._register_single_file(
                 fd, file_size, page_size
             )
