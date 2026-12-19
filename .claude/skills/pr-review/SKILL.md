@@ -54,7 +54,7 @@ Review the diff against these standards (from `docs/coding_standards.md`):
 **Typing (Section 2)**:
 - All new/modified functions have type hints for arguments and return values.
 - No use of `Any` or bare generic containers (`list`, `dict`, `tuple`).
-- No `assert` used for runtime validation -- must use `if/raise ValueError`.
+- Flag any `assert` in production code as an error, including for invariants or type narrowing. Tests may use `assert`.
 
 **Docstrings (Section 3)**:
 - All new/modified public functions have complete docstrings (summary, args, returns, raises, notes).

@@ -272,6 +272,9 @@ Never access private members (prefixed with `_`) of other classes. Interact only
 
 Hard rules (details: `docs/coding_standards.md` Sections 4.7 and 10):
 
+- Never use `assert` in production code, even for internal invariants or type
+  narrowing. Use explicit checks and raise an appropriate exception when needed.
+  Tests may use `assert`.
 - No handling for failures that cannot occur; no speculative `None` checks or fallback defaults.
 - Narrow `try/except` with specific types; `logger.exception` inside `except` blocks.
 - Comments explain why, never narrate the change; TODOs carry a GitHub handle.
