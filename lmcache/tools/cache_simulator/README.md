@@ -44,7 +44,7 @@ The simulator enforces the same prefix rule as LMCache: a chunk is only counted 
 
 ### Cache model
 
-- **Eviction policy:** LRU (Least Recently Used)
+- **Eviction policy:** Prefix-aware LRU. Touch the hit prefix, insert the missing suffix, then touch the chunks still cached from that request. Each pass runs in reverse chunk order.
 - **Cache key:** chunk hash (hex string, opaque)
 - **Capacity unit:** bytes of KV cache memory. Only whole chunks fit; a budget smaller than one chunk stores no entries and produces a 0% hit rate.
 
@@ -359,8 +359,9 @@ Key public functions:
 
 1. Walk `chunk_hashes` from the front; count consecutive hits as `hit_prefix`.
 2. Accumulate `hit_prefix × chunk_size` hit tokens and `seq_len` total tokens.
-3. Update the cache: `access` for hit chunks, `insert` for miss chunks.
-4. In `fast=False` mode, additionally track per-request rates, reuse counts, span distribution, and cache positions.
+3. Touch the hit prefix in reverse order, then insert the missing suffix in reverse order.
+4. Touch the request's surviving chunks in reverse order, as MP does at session end.
+5. In `fast=False` mode, additionally track per-request rates, reuse counts, span distribution, and cache positions.
 
 Returns a dict with all statistics. In `fast=True` mode the per-request and chunk-level lists are empty, making capacity sweeps significantly faster.
 
