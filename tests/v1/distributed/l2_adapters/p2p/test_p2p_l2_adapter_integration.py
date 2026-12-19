@@ -427,26 +427,29 @@ def test_p2p_store_end_to_end() -> None:
         assert pair.peer_values(keys) == [1, 2, 3]
 
 
-def test_p2p_store_into_a_full_peer_fails_and_leaves_it_unchanged() -> None:
+def test_p2p_store_into_a_full_peer_fails_and_keeps_the_keys_that_fit() -> None:
     peer_pages = 8
     with _p2p_pair(
         write_enabled=True,
         peer_l1_pages=peer_pages,
         local_pages=2 * peer_pages + 1,
     ) as pair:
-        usage_before = pair.peer_l1.get_memory_usage()
-
-        # More objects than the peer's L1 can hold: nothing is stored.
         too_many = [_key(i) for i in range(2 * peer_pages)]
         sources = [pair.local_page(i) for i in range(len(too_many))]
-        assert pair.store(too_many, sources).is_successful() is False
-        assert pair.peer_l1.get_memory_usage() == usage_before
-        assert pair.peer_values(too_many) == [None] * len(too_many)
+        for i in range(len(too_many)):
+            pair.local_buf[i * _PAGE : (i + 1) * _PAGE] = i + 1
 
-        # A store that fits still works afterwards.
-        pair.local_buf[:_PAGE] = 7
-        assert pair.store(too_many[:1], sources[:1]).is_successful() is True
-        assert pair.peer_values(too_many[:1]) == [7]
+        # More objects than the peer's L1 can hold: the store fails, but the
+        # peer keeps the leading keys that fit.
+        assert pair.store(too_many, sources).is_successful() is False
+        expected = list(range(1, peer_pages + 1)) + [None] * peer_pages
+
+        # The store reports its failure without waiting for the peer to
+        # commit the keys it reserved, so wait for them to land.
+        def peer_kept_the_keys_that_fit() -> bool | None:
+            return True if pair.peer_values(too_many) == expected else None
+
+        assert _poll(peer_kept_the_keys_that_fit), pair.peer_values(too_many)
 
 
 def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> None:
