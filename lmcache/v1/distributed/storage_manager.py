@@ -5,7 +5,7 @@ Distributed multi-tier storage manager for MP mode
 
 # Standard
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Iterator, Optional, cast
 import threading
@@ -32,6 +32,7 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
     Tier,
 )
+from lmcache.v1.distributed.cache_policy.actions import ActionId, ActionResult
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     StorageManagerConfig,
@@ -760,6 +761,24 @@ class StorageManager:
                         "L2 adapter %s delete() failed; skipping it",
                         desc.type_name,
                     )
+
+    def submit_job_request(
+        self,
+        action_id: ActionId,
+        l1_manager_id: int,
+        adapter_id: int,
+        keys: list[ObjectKey],
+        on_done: Callable[[ActionResult], None],
+    ) -> bool:
+        """Queue a store from one L1 manager to one L2 adapter for action
+        ``action_id``. Return False if that route does not exist; otherwise call
+        on_done once with the action's result.
+        """
+        controller = self._store_controllers.get(l1_manager_id)
+        if controller is None or not controller.has_adapter(adapter_id):
+            return False
+        controller.submit_job_request(action_id, keys, adapter_id, on_done)
+        return True
 
     def unsafe_read(
         self,
