@@ -333,9 +333,19 @@ class NixlTransferChannelServer(TransferChannelServer):
                 if self._socket not in events:
                     continue
                 req_bytes = self._socket.recv()
-                req = msgspec.msgpack.decode(req_bytes, type=HandshakeMsg)
-                resp = self._handle_msg(req)
-                self._socket.send(msgspec.msgpack.encode(resp))
+                # A REP socket must reply to every request before it can
+                # receive the next one, so a failure here must still send. The
+                # empty reply is not a valid HandshakeMsg and makes the client
+                # fail fast instead of waiting out its handshake timeout.
+                try:
+                    req = msgspec.msgpack.decode(req_bytes, type=HandshakeMsg)
+                    resp_bytes = msgspec.msgpack.encode(self._handle_msg(req))
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "Failed to handle transfer channel handshake request"
+                    )
+                    resp_bytes = b""
+                self._socket.send(resp_bytes)
             except Exception:  # noqa: BLE001
                 if self._running:
                     logger.exception("Error in transfer channel server loop")
