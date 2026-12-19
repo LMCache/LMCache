@@ -140,7 +140,8 @@ Commonly used flags include:
        See :doc:`/developer_guide/extending_lmcache/server_modules`.
    * - ``--trace-level {storage,events}``
      - Enable trace recording: ``storage`` records StorageManager calls for
-       replay, ``events`` records the cache-event stream emitted for the
+       replay (temporarily disabled until the StorageManager refactoring is
+       done), ``events`` records the cache-event stream emitted for the
        coordinator, with or without one configured (see :doc:`trace`).
    * - ``--trace-output PATH``
      - Destination for recorded ``.lct`` trace files.

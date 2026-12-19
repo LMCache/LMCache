@@ -311,7 +311,8 @@ def add_observability_args(
         choices=["storage", "events"],
         default=None,
         help="Enable trace recording at the given level. 'storage' records "
-        "StorageManager public-API calls for replay. 'events' records the "
+        "StorageManager public-API calls for replay (temporarily disabled "
+        "until the StorageManager refactoring is done). 'events' records the "
         "cache-event stream this server emits for the coordinator, with or "
         "without --coordinator-url, so a fleet can be captured for replay.",
     )
@@ -365,6 +366,12 @@ def parse_args_to_observability_config(
         trace_level=args.trace_level,
         trace_output=args.trace_output,
     )
+
+    if config.trace_level == "storage":
+        raise ValueError(
+            "--trace-level storage is temporarily disabled until the "
+            "StorageManager refactoring is done."
+        )
 
     if config.token_trace_enabled and not config.enabled:
         raise ValueError(

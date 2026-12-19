@@ -1,6 +1,12 @@
 Tracing and Debugging
 =====================
 
+.. warning::
+
+   Storage-level trace recording (``--trace-level storage``) and replay
+   (``lmcache trace replay``) are temporarily disabled until the
+   StorageManager refactoring is done.
+
 LMCache MP mode can record every ``StorageManager`` public-API call to a
 binary **trace file** and reissue those calls later against a fresh
 server via ``lmcache trace replay``. The feature is designed for:

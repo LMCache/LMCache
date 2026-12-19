@@ -152,3 +152,12 @@ class TestTokenTraceArgs:
                     "--disable-observability",
                 ]
             )
+
+
+class TestTraceLevelArgs:
+    def test_storage_level_is_refused(self):
+        with pytest.raises(ValueError, match="temporarily disabled"):
+            _parse(["--trace-level", "storage"])
+
+    def test_events_level_is_accepted(self):
+        assert _parse(["--trace-level", "events"]).trace_level == "events"

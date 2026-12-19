@@ -17,6 +17,12 @@ emits for the MP coordinator. It has three sub-commands:
    ``lmcache-cli`` install and exits with status ``2`` if those modules are
    missing.
 
+.. warning::
+
+   Storage-level trace recording (``--trace-level storage``) and replay
+   (``lmcache trace replay``) are temporarily disabled until the
+   StorageManager refactoring is done.
+
 Trace *capture* is not a ``trace`` sub-command — recording is bound to a live
 server via ``lmcache server --trace-level {storage,events} [--trace-output ...]``
 (see :doc:`server`).

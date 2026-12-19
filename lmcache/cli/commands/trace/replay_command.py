@@ -37,7 +37,14 @@ class ReplayCommand(BaseCommand):
         add_replay_arguments(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
-        run_trace_replay(args)
+        """Exit with status 1: replay is temporarily disabled until the
+        StorageManager refactoring is done."""
+        print(
+            "lmcache trace replay is temporarily disabled until the "
+            "StorageManager refactoring is done.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def add_replay_arguments(parser: argparse.ArgumentParser) -> None:

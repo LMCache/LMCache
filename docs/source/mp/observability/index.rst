@@ -269,7 +269,8 @@ Configuration
    * - ``--trace-level``
      - *(none)*
      - Enable trace recording at the given level. ``storage`` records
-       ``StorageManager`` public-API calls for offline replay. ``events``
+       ``StorageManager`` public-API calls for offline replay (temporarily
+       disabled until the StorageManager refactoring is done). ``events``
        records the cache-event stream this server emits for the MP
        coordinator, whether or not ``--coordinator-url`` is set. When
        unset, trace recording is off. See :ref:`trace-recording`.
