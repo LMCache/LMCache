@@ -9,31 +9,32 @@ services resolved from the app context, so these inject a fake engine via
 """
 
 # Standard
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Optional, cast
 
 # Third Party
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
+import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.distributed.api import (
     KeyEntry,
     KeyListPage,
     L1ManagerId,
+    MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
     PrefetchResult,
-    ShardReplicationDesc,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
+from lmcache.v1.multiprocess.engine_context import LayoutDescEntry, LayoutDescRegistry
 from lmcache.v1.multiprocess.http_apis.cache_api import router as cache_router
 from lmcache.v1.multiprocess.http_apis.dependencies import build_context
 from lmcache.v1.multiprocess.http_apis.error_handlers import register_error_handlers
@@ -456,36 +457,6 @@ class TestListObjectsEndpoint:
 # =============================================================================
 
 
-@dataclass
-class _FakeLayoutRegistry:
-    """One full-attention object group per pair, as ``LayoutDescRegistry``
-    registers a model that does not separate its object groups."""
-
-    layout: Optional[object] = None
-    lookup_calls: list[tuple[str, int]] = field(default_factory=list)
-
-    def find_group_layout_descs(
-        self, model_name: str, world_size: int
-    ) -> Optional[dict[int, object]]:
-        self.lookup_calls.append((model_name, world_size))
-        return None if self.layout is None else {0: self.layout}
-
-    def find_attn_desc(self, model_name: str, world_size: int) -> AttnWindowDesc:
-        if self.layout is None:
-            raise ValueError(f"no attention-window descriptor for {model_name!r}")
-        return replace(DEFAULT_ATTN_WINDOW_DESC, world_size=world_size)
-
-    def find_shard_replication_desc(
-        self, model_name: str, world_size: int
-    ) -> ShardReplicationDesc:
-        if self.layout is None:
-            raise ValueError(f"no shard replication descriptor for {model_name!r}")
-        return ShardReplicationDesc()
-
-    def get_token_hasher(self, model_name: str, world_size: int) -> "_FakeTokenHasher":
-        return _FakeTokenHasher()
-
-
 class _PrefetchHandle:
     def __init__(self, total: int) -> None:
         self.total_requested_keys = total
@@ -497,7 +468,13 @@ class _PrefetchStorageManager:
 
     def submit_prefetch_task(self, spec, **_) -> _PrefetchHandle:
         keys = [key for row in spec.key_groups for key in row.keys]
-        self.submit_calls.append({"keys": keys, "lock_mode": spec.lock_mode})
+        self.submit_calls.append(
+            {
+                "keys": keys,
+                "lock_mode": spec.lock_mode,
+                "layouts": [row.layout_desc for row in spec.key_groups],
+            }
+        )
         return _PrefetchHandle(len(keys))
 
     def query_prefetch_status(self, handle) -> PrefetchResult:
@@ -511,19 +488,9 @@ class _PrefetchStorageManager:
 
 
 @dataclass
-class _FakeTokenHasher:
-    chunk_size: int = 4
-
-    def compute_chunk_hashes(self, token_ids: list[int]) -> list[bytes]:
-        n = len(token_ids) // self.chunk_size
-        return [i.to_bytes(4, "big") for i in range(n)]
-
-
-@dataclass
 class _FakeContext:
-    layout_desc_registry: _FakeLayoutRegistry
+    layout_desc_registry: LayoutDescRegistry
     storage_manager: _PrefetchStorageManager
-    token_hasher: _FakeTokenHasher = field(default_factory=_FakeTokenHasher)
 
 
 class _PrefetchEngine:
@@ -542,10 +509,10 @@ def _make_prefetch_app(ctx: Optional[_FakeContext]) -> FastAPI:
 
 
 def _ctx(layout: Optional[object]) -> _FakeContext:
-    return _FakeContext(
-        layout_desc_registry=_FakeLayoutRegistry(layout=layout),
-        storage_manager=_PrefetchStorageManager(),
-    )
+    registry = LayoutDescRegistry()
+    if layout is not None:
+        registry.register("m", 2, MemoryLayoutDesc([], []), 4, "blake3")
+    return _FakeContext(registry, _PrefetchStorageManager())
 
 
 def encoded_key_json(key: ObjectKey) -> dict:
@@ -577,6 +544,64 @@ def _prefetch_body(
 
 
 class TestPrefetchEndpoint:
+    @pytest.mark.parametrize("by_keys", [False, True], ids=["tokens", "keys"])
+    def test_prefetch_uses_one_engine_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch, by_keys: bool
+    ) -> None:
+        ctx = _ctx(layout=object())
+        registry = ctx.layout_desc_registry
+        selected = MemoryLayoutDesc([torch.Size([8])], [torch.bfloat16])
+        registry.register("m", 2, selected, 8, "blake3", engine_id="b")
+        resolve = registry.get_registration
+
+        def replace_after_resolve(
+            model_name: str, world_size: int, engine_id: str | None = None
+        ) -> LayoutDescEntry | None:
+            snapshot = resolve(model_name, world_size, engine_id)
+            registry.unregister("m", 2, "b")
+            registry.register(
+                "m", 2, MemoryLayoutDesc([], []), 4, "blake3", engine_id="b"
+            )
+            return snapshot
+
+        monkeypatch.setattr(registry, "get_registration", replace_after_resolve)
+        body = _prefetch_body(list(range(8)))
+        if by_keys:
+            key = ObjectKey(b"chunk", "m", ObjectKey.ComputeKVRank(2, 0, 2, 0))
+            body = {"keys": [encoded_key_json(key)]}
+
+        client = TestClient(_make_prefetch_app(ctx))
+        resp = client.post("/cache/prefetches", json={**body, "engine_id": "b"})
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["chunks"] == 1
+        (call,) = ctx.storage_manager.submit_calls
+        assert call["layouts"] == [selected, selected]
+
+    def test_conflicting_layouts_require_engine_id(self) -> None:
+        ctx = _ctx(layout=None)
+        for engine_id, size in (("a", 4), ("b", 8)):
+            ctx.layout_desc_registry.register(
+                "m", 2, MemoryLayoutDesc([], []), size, "blake3", engine_id=engine_id
+            )
+
+        client = TestClient(_make_prefetch_app(ctx))
+        resp = client.post("/cache/prefetches", json=_prefetch_body(list(range(8))))
+
+        assert resp.status_code == 503
+        assert "pass engine_id" in resp.json()["detail"]
+        assert not ctx.storage_manager.submit_calls
+
+    @pytest.mark.parametrize("engine_id", ["unknown", "wrong-size"])
+    def test_invalid_engine_never_falls_back_to_legacy(self, engine_id: str) -> None:
+        ctx = _ctx(layout=object())
+        ctx.layout_desc_registry.register(
+            "m", 1, MemoryLayoutDesc([], []), 4, "blake3", engine_id="wrong-size"
+        )
+        client = TestClient(_make_prefetch_app(ctx))
+        body = {**_prefetch_body([1, 2, 3, 4]), "engine_id": engine_id}
+        assert client.post("/cache/prefetches", json=body).status_code == 503
+        assert not ctx.storage_manager.submit_calls
+
     def test_request_tags_are_an_immutable_canonical_snapshot(self):
         tags = {"version": "2", "adapter": "A"}
         request = PrefetchRequest("m", 1, [1, 2, 3, 4], tags=tags)
@@ -601,7 +626,6 @@ class TestPrefetchEndpoint:
         assert body["status"] == "submitted"
         assert body["chunks"] == 2
         assert body["request_id"]
-        assert ("m", 2) in ctx.layout_desc_registry.lookup_calls
         assert all(
             dict(key.identity.tags) == tags
             for key in ctx.storage_manager.submit_calls[0]["keys"]
@@ -646,7 +670,6 @@ class TestPrefetchEndpoint:
         )
         assert resp.status_code == 202, resp.text
         assert resp.json()["chunks"] == 1
-        assert ("m", 2) in ctx.layout_desc_registry.lookup_calls
         assert {
             key.chunk_hash for key in ctx.storage_manager.submit_calls[0]["keys"]
         } == {(1).to_bytes(4, "big")}
@@ -678,9 +701,10 @@ class TestPrefetchEndpoint:
         client = TestClient(_make_prefetch_app(_ctx(layout=object())))
         assert client.get("/cache/prefetches/nope").status_code == 404
 
-    def test_short_sequence_is_noop(self):
+    @pytest.mark.parametrize("salt", ["", "bad@salt"])
+    def test_short_sequence_is_noop(self, salt: str) -> None:
         client = TestClient(_make_prefetch_app(_ctx(layout=object())))
-        resp = client.post("/cache/prefetches", json=_prefetch_body([1, 2]))
+        resp = client.post("/cache/prefetches", json=_prefetch_body([1, 2], salt=salt))
         assert resp.status_code == 202, resp.text
         assert resp.json() == {"chunks": 0, "status": "noop"}
 
