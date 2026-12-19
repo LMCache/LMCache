@@ -94,7 +94,9 @@ def _instance_status(
     Returns:
         The assembled status, compartments sorted by ``(tier, backend)``.
     """
-    capacities = {(m.tier, m.backend): m.capacity_bytes for m in declared}
+    capacities = {
+        (m.tier, m.backend): m.capacity_bytes for m in declared if not m.shared
+    }
     statuses = [
         _to_status(
             tier,
