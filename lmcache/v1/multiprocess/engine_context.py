@@ -39,25 +39,124 @@ class ShmPoolInfo(TypedDict):
     pool_size: int
 
 
+@dataclass(frozen=True)
+class _Registration:
+    """One worker's active KV cache registration."""
+
+    worker_id: int | None
+    """The registering worker's id, or ``None`` when the registration does
+    not carry one."""
+    layout_desc: MemoryLayoutDesc
+    attn_desc: AttnWindowDesc
+    group_layout_descs: dict[int, MemoryLayoutDesc]
+    group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc]
+    """Per-group tail layouts, defaulting to the full-chunk layouts."""
+    shard_replication_desc: ShardReplicationDesc
+
+
 @dataclass
 class LayoutDescEntry:
-    """Re-registration replaces the entry. Only the registry updates ref_count."""
+    """One registration key's active registrations and the descriptors
+    lookups use.
+
+    Every registration change replaces the entry, so a lookup that captured
+    one keeps a consistent view. Entries compare by those descriptors, not
+    by the registrations behind them."""
 
     model_key: tuple[str, int]
+    """The ``(model_name, world_size)`` of every registration."""
+    registrations: list[_Registration] = field(compare=False)
+    """Active registrations, oldest first."""
     chunk_size: int
+    """Effective chunk size every registration uses."""
     token_hasher: TokenHasher = field(compare=False)
+    """Token hasher every registration uses."""
     layout_desc: MemoryLayoutDesc
-    ref_count: int = field(compare=False)
-    attn_desc: AttnWindowDesc = DEFAULT_ATTN_WINDOW_DESC
+    attn_desc: AttnWindowDesc
     """Cross-chunk attention windows of all object groups, in object-group
-    order. Defaults to a single full-attention group."""
-    group_layout_descs: dict[int, MemoryLayoutDesc] | None = None
-    """Per-group layout descriptors, or ``None`` if all share ``layout_desc``."""
-    group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None
+    order."""
+    group_layout_descs: dict[int, MemoryLayoutDesc]
+    """Per-group layout descriptors."""
+    group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc]
     """Per-group tail layouts, defaulting to the full-chunk layouts."""
-    shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
-    """How each object group is spread over the kv ranks; the default stores
-    every group per rank."""
+    shard_replication_desc: ShardReplicationDesc
+    """How each object group is spread over the kv ranks."""
+
+
+def _merge_registrations(
+    model_key: tuple[str, int],
+    registrations: list[_Registration],
+    chunk_size: int,
+    token_hasher: TokenHasher,
+) -> LayoutDescEntry:
+    """Combine a key's active registrations into the descriptors lookups use.
+
+    A pipeline stage registers only the object groups of its own layers, so
+    the registration with the most groups (the latest among ties) describes
+    them all; a group id means the same KV on every stage that registers it.
+    A group that not every registering worker stores is restricted to the
+    workers that do (:meth:`ShardReplicationDesc.storing_workers`), and a
+    worker whose layout of a group differs keeps its own
+    (``ShardReplicationDesc.rank_layout_descs``).
+
+    Args:
+        model_key: The ``(model_name, world_size)`` of the registrations.
+        registrations: The key's active registrations, oldest first; not
+            empty.
+        chunk_size: The effective chunk size of the registrations.
+        token_hasher: The token hasher of the registrations.
+
+    Returns:
+        The key's entry.
+    """
+    base = max(reversed(registrations), key=lambda r: r.attn_desc.num_object_groups)
+    num_groups = base.attn_desc.num_object_groups
+    registered = {r.worker_id for r in registrations}
+    storing_workers: list[frozenset[int] | None] = []
+    for group in range(num_groups):
+        owners = {
+            r.worker_id for r in registrations if group < r.attn_desc.num_object_groups
+        }
+        # A registration without a worker id may be any worker.
+        if owners == registered or None in owners:
+            storing_workers.append(None)
+        else:
+            storing_workers.append(frozenset(w for w in owners if w is not None))
+
+    world_size = base.attn_desc.world_size
+    rank_layout_descs = {
+        (
+            group,
+            ObjectKey.ComputeKVRank(world_size, r.worker_id, world_size, r.worker_id),
+        ): layout
+        for r in registrations
+        if r.worker_id is not None
+        for group, layout in r.group_layout_descs.items()
+        if layout != base.group_layout_descs[group]
+    }
+    shard_replication_desc = base.shard_replication_desc
+    if rank_layout_descs or any(workers is not None for workers in storing_workers):
+        shard_replication_desc = ShardReplicationDesc(
+            group_tp_replicas=tuple(
+                shard_replication_desc.tp_replicas(g) for g in range(num_groups)
+            ),
+            group_dcp_shards=tuple(
+                shard_replication_desc.dcp_shards(g) for g in range(num_groups)
+            ),
+            group_storing_workers=tuple(storing_workers),
+            rank_layout_descs=rank_layout_descs,
+        )
+    return LayoutDescEntry(
+        model_key=model_key,
+        registrations=registrations,
+        chunk_size=chunk_size,
+        token_hasher=token_hasher,
+        layout_desc=base.layout_desc,
+        attn_desc=base.attn_desc,
+        group_layout_descs=base.group_layout_descs,
+        group_unfull_chunk_layout_descs=base.group_unfull_chunk_layout_descs,
+        shard_replication_desc=shard_replication_desc,
+    )
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -191,11 +290,18 @@ class LayoutDescRegistry:
         group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
         engine_id: str | None = None,
+        worker_id: int | None = None,
     ) -> None:
         """Register a layout for an engine or a legacy model and world size.
 
         Workers sharing an engine ID must agree on model and world size.
-        Each worker adds one reference to its registration.
+        Each call adds one active registration under the engine ID, or under
+        ``(model_name, world_size)`` without one, whose shard geometry must
+        match the active registrations'. Lookups use the descriptors of the
+        registration with the most object groups (the latest among ties).
+        When registering workers store different groups, as pipeline stages
+        do, a group is looked up only on the workers that registered it
+        (:meth:`ShardReplicationDesc.storing_workers`).
 
         Args:
             model_name: The model name.
@@ -216,6 +322,10 @@ class LayoutDescRegistry:
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
             engine_id: Shared worker and scheduler registration ID, if supplied.
+            worker_id: The registering worker's id within ``world_size`` (the
+                ``worker_id`` its store keys carry), or ``None`` when the
+                registration does not carry one; its groups then count as
+                stored by every worker.
 
         Raises:
             ValueError: If the chunk size, hash algorithm, or shard geometry
@@ -251,21 +361,22 @@ class LayoutDescRegistry:
         group_unfull_chunk_layout_descs = (
             group_unfull_chunk_layout_descs or group_layout_descs
         )
+        registration = _Registration(
+            worker_id=worker_id,
+            layout_desc=layout_desc,
+            attn_desc=attn_desc,
+            group_layout_descs=group_layout_descs,
+            group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
+            shard_replication_desc=shard_replication_desc,
+        )
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
-                self._registry[key] = LayoutDescEntry(
-                    model_key=model_key,
-                    chunk_size=chunk_size,
-                    token_hasher=TokenHasher(
-                        chunk_size=chunk_size, hash_algorithm=hash_algorithm
-                    ),
-                    layout_desc=layout_desc,
-                    ref_count=1,
-                    attn_desc=attn_desc,
-                    group_layout_descs=group_layout_descs,
-                    group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
-                    shard_replication_desc=shard_replication_desc,
+                self._registry[key] = _merge_registrations(
+                    model_key,
+                    [registration],
+                    chunk_size,
+                    TokenHasher(chunk_size=chunk_size, hash_algorithm=hash_algorithm),
                 )
                 return
 
@@ -284,31 +395,36 @@ class LayoutDescRegistry:
                     f"{entry.token_hasher.hash_algorithm_name!r}; cannot register "
                     f"hash algorithm {hash_algorithm!r}"
                 )
-
             if _shard_geometry(entry.shard_replication_desc) != geometry:
                 raise InvalidRequestError(
                     f"KV cache registration {key!r} conflicts with the active "
                     "shard geometry"
                 )
-
-            self._registry[key] = replace(
-                entry,
-                layout_desc=layout_desc,
-                attn_desc=attn_desc,
-                group_layout_descs=group_layout_descs,
-                group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
-                ref_count=entry.ref_count + 1,
+            self._registry[key] = _merge_registrations(
+                model_key,
+                [*entry.registrations, registration],
+                entry.chunk_size,
+                entry.token_hasher,
             )
 
     def unregister(
-        self, model_name: str, world_size: int, engine_id: str | None = None
+        self,
+        model_name: str,
+        world_size: int,
+        engine_id: str | None = None,
+        worker_id: int | None = None,
     ) -> None:
-        """Release one worker reference and remove the layout after the last one.
+        """Release one worker's registration and remove the layout after the
+        last one.
+
+        Removes the most recent registration made with ``worker_id`` under
+        the key, if any.
 
         Args:
             model_name: The model name.
             world_size: The world size.
             engine_id: The ID used at registration, if supplied.
+            worker_id: The worker id the registration was made with.
         """
         model_key = (model_name, world_size)
         key = _layout_key(model_name, world_size, engine_id)
@@ -316,12 +432,19 @@ class LayoutDescRegistry:
             entry = self._registry.get(key)
             if entry is None or entry.model_key != model_key:
                 return
-
-            if entry.ref_count <= 1:
+            registrations = entry.registrations
+            matches = [
+                i for i, r in enumerate(registrations) if r.worker_id == worker_id
+            ]
+            if not matches:
+                return
+            remaining = registrations[: matches[-1]] + registrations[matches[-1] + 1 :]
+            if not remaining:
                 self._registry.pop(key)
                 return
-
-            entry.ref_count -= 1
+            self._registry[key] = _merge_registrations(
+                model_key, remaining, entry.chunk_size, entry.token_hasher
+            )
 
     def get_by_engine_id(self, engine_id: str) -> LayoutDescEntry | None:
         """Return the active KV registration for this engine."""
