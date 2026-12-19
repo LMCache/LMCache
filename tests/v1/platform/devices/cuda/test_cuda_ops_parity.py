@@ -222,6 +222,11 @@ _EXCLUDED_FUNCS: set[str] = {
     "direct_copy_format_supported",
     # This native entry point releases the GIL around a call into PyTorch C++.
     "preopen_ipc_mapping",
+    # Native-only zero-serde stream completion token primitives; call sites guard
+    # with getattr and fall back to record_completion_on_stream / drain.
+    "record_completion_token_on_stream",
+    "wait_recorded_completion_tokens",
+    "wake_recorded_completions",
 }
 
 # CUDA-only plan descriptors intentionally remain native-only. Descriptor
