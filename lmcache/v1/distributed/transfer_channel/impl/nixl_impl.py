@@ -413,9 +413,12 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.agent_name = str(uuid.uuid4())
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
 
-        # Local regions by id. L1 is registered first and is the only one
-        # peers see.
+        # Local regions by id. L1 is registered first; peers see it and the
+        # peer-readable regions as one page list, in registration order.
         self._region_sizes: dict[int, int] = {}
+        self._advertised_pages: list[tuple[int, int, int]] = []
+        # Byte offset of each advertised region (L1 included) in that list.
+        self._advertised_bases: dict[int, int] = {}
         self._reg_descs: dict[int, "nixlRegDList"] = {}
         self.local_handles: dict[int, "nixl_prepped_dlist_handle"] = {}
         self._region_ids = itertools.count()
@@ -459,7 +462,9 @@ class NixlTransferChannelContext(TransferChannelContext):
             A list of TransferChannelAddress corresponding to the given LMCache
             addresses.
         """
-        size = self._region_sizes[self.default_region if region is None else region]
+        region = self.default_region if region is None else region
+        size = self._region_sizes[region]
+        base = self._advertised_bases.get(region, 0)
         out = []
         for offset, obj_size in lmcache_addresses:
             if offset < 0 or offset + obj_size > size:
@@ -467,7 +472,7 @@ class NixlTransferChannelContext(TransferChannelContext):
                     f"Object [{offset:#x}, {offset + obj_size:#x}) is outside the "
                     f"registered L1 region [0x0, {size:#x})"
                 )
-            out.append(TransferChannelAddress(offset=offset, size=obj_size))
+            out.append(TransferChannelAddress(offset=base + offset, size=obj_size))
         return out
 
     @property
@@ -476,7 +481,12 @@ class NixlTransferChannelContext(TransferChannelContext):
         return self._align
 
     def register_memory_region(
-        self, ptr: int, size: int, device_id: int | None = None
+        self,
+        ptr: int,
+        size: int,
+        device_id: int | None = None,
+        *,
+        peer_readable: bool = False,
     ) -> int:
         """Register a local memory region to read into.
 
@@ -484,6 +494,8 @@ class NixlTransferChannelContext(TransferChannelContext):
             ptr: Base address.
             size: Size in bytes, a multiple of the L1 alignment.
             device_id: GPU index; None means host memory.
+            peer_readable: Append its pages to those peers that connect
+                afterwards can read.
 
         Returns:
             The region id.
@@ -505,8 +517,8 @@ class NixlTransferChannelContext(TransferChannelContext):
         ]
         xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
         region = next(self._region_ids)
-        if is_l1:
-            self.serialized_xfer_descs = self.agent.get_serialized_descs(xfer_descs)
+        if is_l1 or peer_readable:
+            self._advertise(region, xfer_list)
         self._region_sizes[region] = size
         self._reg_descs[region] = reg_descs
         self.local_handles[region] = self.agent.prep_xfer_dlist(
@@ -521,9 +533,9 @@ class NixlTransferChannelContext(TransferChannelContext):
             region: The id from ``register_memory_region``.
 
         Raises:
-            KeyError: If ``region`` is L1 or unknown.
+            KeyError: If ``region`` is peer-readable (L1 included) or unknown.
         """
-        if region == self.default_region:
+        if region in self._advertised_bases:
             raise KeyError(region)
         del self._region_sizes[region]
         self.agent.release_dlist_handle(self.local_handles.pop(region))
@@ -654,6 +666,14 @@ class NixlTransferChannelContext(TransferChannelContext):
     ############################################################
     # Helper functions
     ############################################################
+    def _advertise(self, region: int, pages: list[tuple[int, int, int]]) -> None:
+        """Append a host region's pages to the list sent to peers."""
+        self._advertised_bases[region] = len(self._advertised_pages) * self._align
+        self._advertised_pages.extend(pages)
+        self.serialized_xfer_descs = self.agent.get_serialized_descs(
+            self.agent.get_xfer_descs(self._advertised_pages, "cpu")
+        )
+
     def _recv_handshake(self, socket: "zmq.Socket", server_url: str) -> bytes:
         """Receive one handshake reply, mapping a timeout to a clear error.
 

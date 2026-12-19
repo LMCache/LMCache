@@ -14,9 +14,15 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    FULL_ATTENTION_WINDOW_CHUNKS,
+    GroupedObjectKeys,
     L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
     ObjectKey,
     PrefetchHandle,
+    PrefetchResult,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -48,6 +54,9 @@ logger = init_logger(__name__)
 
 # Stateless, so one instance can serve every LookupModule.
 _DEFAULT_LOAD_POLICY = DefaultKVLoadPolicy({})
+
+# Memory tags of P2P peer adapters, asked for a tail missing here.
+_PEER_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
 
 def _key_chunk_hashes(
@@ -277,6 +286,13 @@ class _PrefetchJob:
     # Set once the prefetch result can be queried. ``wait_prefetch_status``
     # waits on it.
     finished: threading.Event = field(default_factory=threading.Event)
+    # While peers are asked for the tail: the full-chunk result (returned
+    # once), the peer prefetch and its (boundary, key rows) candidates.
+    result: PrefetchResult | None = None
+    tail_handle: PrefetchHandle | None = None
+    tail_candidates: list[tuple[int, list[GroupedObjectKeys]]] = field(
+        default_factory=list
+    )
 
     @property
     def chunk_size(self) -> int:
@@ -671,9 +687,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return 0
 
-        if not job.finished.wait(timeout):
-            return None
-        return self.query_prefetch_status(request_id).restorable_hit_tokens
+        deadline = time.monotonic() + timeout
+        # A peer tail prefetch replaces job.finished, so wait again on it.
+        while job.finished.wait(max(0.0, deadline - time.monotonic())):
+            hit_tokens = self.query_prefetch_status(request_id).restorable_hit_tokens
+            if hit_tokens is not None:
+                return hit_tokens
+        return None
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
@@ -1004,9 +1024,11 @@ class LookupModule(DiscoverableModule, EngineModule):
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
-        result = self._ctx.storage_manager.query_prefetch_status(job.handle)
-        if result is None:
-            return None
+        if job.result is None:
+            job.result = self._ctx.storage_manager.query_prefetch_status(job.handle)
+            if job.result is None:
+                return None
+        result = job.result
         if job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
@@ -1036,10 +1058,17 @@ class LookupModule(DiscoverableModule, EngineModule):
             job.request_id, job.token_hasher
         )
         layout = session.lookup_layout
-        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
-            self._lock_unfull_chunk(job.unfull_chunk_lookup_key, found_count, layout)
+        tail = (
+            self._lock_unfull_chunk(
+                job, job.unfull_chunk_lookup_key, found_count, layout
+            )
             if job.unfull_chunk_lookup_key is not None and layout is not None
-            else (0, 0, {})
+            else (0, 0, {}, False)
+        )
+        if tail is None:
+            return None
+        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners, from_peer = (
+            tail
         )
         session.record_prefetch_result(
             found_count,
@@ -1052,13 +1081,14 @@ class LookupModule(DiscoverableModule, EngineModule):
         # A locked unfull chunk extends the full-chunk hit up to its boundary.
         # Only its tokens past the hit prefix are added: the returned count
         # also holds the engine-covered prefix, which the hit counters exclude.
-        # Unfull chunks are probed in L1 only, so the tail is an L1 hit.
+        # A tail from a peer is an L2 hit, a local one an L1 hit.
         unfull_hit_tokens = (
             unfull_chunk_boundary - found_count * chunk_size
             if unfull_chunk_boundary
             else 0
         )
-        l1_hit_tokens = l1_chunks * chunk_size + unfull_hit_tokens
+        l2_tail_tokens = unfull_hit_tokens if from_peer else 0
+        l1_hit_tokens = l1_chunks * chunk_size + unfull_hit_tokens - l2_tail_tokens
         hit_tokens = (l1_chunks + l2_chunks) * chunk_size + unfull_hit_tokens
         # Prefix served by either cache: both ranges start at 0 and overlap in
         # the sub-chunk gap below the lookup start, so take the longer, not the sum.
@@ -1075,7 +1105,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     "apc_covered_tokens": covered_tokens,
                     "hit_tokens": hit_tokens,
                     "l1_hit_tokens": l1_hit_tokens,
-                    "l2_hit_tokens": l2_chunks * chunk_size,
+                    "l2_hit_tokens": l2_chunks * chunk_size + l2_tail_tokens,
                     # Request-level view: the whole prompt as denominator and
                     # what the engine plus LMCache served as numerator.
                     "prompt_tokens": job.prompt_tokens,
@@ -1117,10 +1147,11 @@ class LookupModule(DiscoverableModule, EngineModule):
 
     def _lock_unfull_chunk(
         self,
+        job: _PrefetchJob,
         key: IPCCacheServerKey,
         hit_chunks: int,
         registration: LayoutDescEntry,
-    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId]]:
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId], bool] | None:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
@@ -1131,14 +1162,16 @@ class LookupModule(DiscoverableModule, EngineModule):
         the hint only ``key.end``.
 
         Args:
+            job: The lookup's job.
             key: The lookup key; the unfull chunks are hashed from its tokens.
             hit_chunks: Full chunks the lookup hit.
             registration: Snapshot retained for the tail probe.
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
-            locked), the number of boundaries checked, and the L1 owner of
-            each locked key.
+            locked), the number of boundaries checked, the L1 owner of each
+            locked key, and whether a peer served it. None when L1 misses and
+            the peers are asked (job.tail_handle).
 
         Note:
             Each candidate is tried with its own L1-only prefetch, longest
@@ -1146,6 +1179,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
+        if job.tail_handle is not None:
+            return self._finish_peer_tail(job, registration)
         token_hasher = registration.token_hasher
         attn_desc = registration.attn_desc
         chunk_size = token_hasher.chunk_size
@@ -1174,7 +1209,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             or not self._ctx.stores_unfull_chunks
             or not group_layout_descs
         ):
-            return 0, 0, {}
+            return 0, 0, {}, False
         object_group_ids = list(range(attn_desc.num_object_groups))
         shard_replication_desc = registration.shard_replication_desc
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
@@ -1183,6 +1218,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             hit_chunks,
             candidate_boundaries,
         )
+        tried: list[tuple[int, list[GroupedObjectKeys]]] = []
         for num_checked, (boundary, unfull_chunk_hash) in enumerate(
             zip(candidate_boundaries, unfull_chunk_hashes, strict=True), start=1
         ):
@@ -1195,6 +1231,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 shard_replication_desc,
                 chunk_size,
             )
+            tried.append((boundary, key_groups))
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
@@ -1210,8 +1247,61 @@ class LookupModule(DiscoverableModule, EngineModule):
                 result.hit_cells, [row.sliding_window_size for row in key_groups]
             )
             if hit:
-                return boundary, num_checked, result.l1_owners
-        return 0, len(candidate_boundaries), {}
+                return boundary, num_checked, result.l1_owners, False
+        if not any(
+            adapter.get_memory_tags() == _PEER_TAGS
+            for _desc, adapter in self._ctx.storage_manager.l2_adapters()
+        ):
+            return 0, len(candidate_boundaries), {}, False
+        # Ask the peers for every candidate in one prefetch, row i holding
+        # candidate i's key. A cell is a whole tail, so no row is windowed
+        # ("full" plans nothing for windowed rows).
+        rows = [
+            replace(
+                row,
+                keys=[groups[i].keys[0] for _boundary, groups in tried],
+                sliding_window_size=FULL_ATTENTION_WINDOW_CHUNKS,
+            )
+            for i, row in enumerate(tried[0][1])
+        ]
+        finished = threading.Event()
+        job.finished, job.tail_candidates = finished, tried
+        job.tail_handle = self._ctx.storage_manager.submit_prefetch_task(
+            PrefetchTaskSpec(
+                key_groups=rows,
+                fetching_policy="full",
+                allowed_l2_memory_tags=frozenset({_PEER_TAGS}),
+                on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
+            ),
+            external_request_id=key.request_id,
+        )
+        return None
+
+    def _finish_peer_tail(
+        self, job: _PrefetchJob, registration: LayoutDescEntry
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId], bool] | None:
+        """Keep the longest peer tail every row hit and release the others;
+        as _lock_unfull_chunk, or None while the peer prefetch runs."""
+        assert job.tail_handle is not None and job.unfull_chunk_lookup_key
+        result = self._ctx.storage_manager.query_prefetch_status(job.tail_handle)
+        if result is None:
+            return None
+        boundary, kept = 0, set()
+        for j, (candidate, groups) in enumerate(job.tail_candidates):
+            if all(row.test(j) for row in result.hit_cells):
+                boundary, kept = candidate, {group.keys[0] for group in groups}
+                break
+        released = {k: o for k, o in result.l1_owners.items() if k not in kept}
+        if released:
+            finish_lookup_read(
+                self._ctx,
+                job.unfull_chunk_lookup_key,
+                list(released),
+                released,
+                registration.shard_replication_desc,
+            )
+        owners = {k: o for k, o in result.l1_owners.items() if k in kept}
+        return boundary, len(job.tail_candidates), owners, bool(boundary)
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
         """Abandon the destroyed session's lookup job if its result was never
@@ -1224,7 +1314,21 @@ class LookupModule(DiscoverableModule, EngineModule):
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
             return
-        self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+        if job.result is None:
+            self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+            return
+        # Peers were asked for the tail: the full-chunk result was taken, so
+        # its locks are the job's; the tail prefetch releases its own.
+        assert job.tail_handle is not None and session.lookup_ipc_key
+        self._ctx.storage_manager.abandon_prefetch_task(job.tail_handle)
+        layout = session.lookup_layout
+        finish_lookup_read(
+            self._ctx,
+            session.lookup_ipc_key,
+            list(job.result.l1_owners),
+            job.result.l1_owners,
+            layout.shard_replication_desc if layout else None,
+        )
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""
