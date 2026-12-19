@@ -33,7 +33,10 @@ def decode_tags(token: str) -> Mapping[str, str]:
     payload = base64.b64decode(
         encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
     )
-    decoded = msgspec.json.decode(payload, type=dict[str, str])
+    try:
+        decoded = msgspec.json.decode(payload, type=dict[str, str])
+    except msgspec.DecodeError as exc:
+        raise ValueError("malformed identity tags payload") from exc
     validate_identity_tags(decoded)
     tags = freeze_dict(decoded, sort_keys=True)
     if encode_tags(tags) != token:

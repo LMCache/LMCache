@@ -19,6 +19,7 @@ from lmcache.v1.distributed.key_codec import (
     encode_fs_filename,
     encode_storage_key,
     encode_tags,
+    try_decode_fs_filename,
 )
 from lmcache.v1.distributed.serde.utils import make_temp_key
 
@@ -223,6 +224,30 @@ def test_a_malformed_token_is_rejected() -> None:
     """Bytes that are not base64 at all are rejected before parsing a payload."""
     with pytest.raises(ValueError):
         decode_storage_key("model@1@0@31323334@@x1-!!!!")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not-json",
+        b"[]",
+        b'{"kv_dtype":1}',
+    ],
+)
+def test_a_malformed_json_token_raises_value_error(payload: bytes) -> None:
+    """Invalid JSON or wrong-typed payloads raise ValueError, not msgspec errors.
+
+    Callers such as ``try_decode_fs_filename`` and S3 bucket listing catch
+    ``ValueError`` to skip foreign or corrupt keys, so ``msgspec.DecodeError``
+    and ``msgspec.ValidationError`` must not leak out of ``decode_tags``.
+    """
+    token = _tag_token(payload)
+
+    with pytest.raises(ValueError):
+        decode_tags(token)
+    with pytest.raises(ValueError):
+        decode_storage_key(f"model@1@0@31323334@@{token}")
+    assert try_decode_fs_filename(f"model@1@0@31323334@@{token}.data") is None
 
 
 @pytest.mark.parametrize(
