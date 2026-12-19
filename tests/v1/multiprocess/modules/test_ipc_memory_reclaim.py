@@ -92,7 +92,7 @@ def _register(
             model_name=model,
             world_size=1,
             engine_type=MagicMock(name="engine_type"),
-            layout_hints=MagicMock(name="layout_hints"),
+            layout_hints={},
             engine_group_infos=[],
             event_profile=None,
             worker_set_id=worker_set_id,
