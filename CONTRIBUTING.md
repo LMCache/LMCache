@@ -220,9 +220,12 @@ GitHub Actions CI runs in two layers:
    cancelled (PRs from branches of this repository). Tick `rust` to run the Rust raw-block
    tests even when no raw-block file changed.
 
-The 1-GPU unit tests (`buildkite/k3-unit-tests`) do not run on drafts. They start when you
-click **Ready for review** and on every later push, in parallel with the checks above. The
-other Buildkite pipelines keep their own label-based triggers.
+The 1-GPU unit tests (`buildkite/k3-unit-tests`) do not run on drafts. Like the other
+label-gated Buildkite pipelines, they run on non-draft PRs carrying the `full` label.
+Because `buildkite/k3-unit-tests` is a required check on `dev`, it stays pending—and
+the PR cannot merge—until a maintainer adds `full` or enables auto-merge (which adds
+`full` automatically). External contributors cannot add labels themselves, so you will
+need to wait for a maintainer to review and label or auto-merge your PR.
 
 If a check fails, open its log from the **Checks** tab on the PR, reproduce and fix it
 locally, and push again. Every push re-runs the checks and cancels the previous in-flight

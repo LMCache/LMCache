@@ -5,8 +5,8 @@ name: Code Quality
 #   Ready    L1: pre-commit first, then
 #            L2: test.yml (Python versions) + cpu_device.yml (OSes) from PR
 #                template's "CI scope" checklist (none ticked / full = all),
-#            Buildkite k3-unit-tests (1-GPU) builds ready-for-review commits
-#                in parallel with this workflow; see its BK_WEB_SETUP.md.
+#            Buildkite k3-unit-tests (1-GPU) builds non-draft commits on PRs
+#                with the `full` label; see its BK_WEB_SETUP.md.
 # converted_to_draft starts a run that does nothing, so the concurrency group
 # below cancels the in-flight ready-for-review run.
 # PR-only: publish.yml runs the same pre-commit job from pre_commit.yml, so it
