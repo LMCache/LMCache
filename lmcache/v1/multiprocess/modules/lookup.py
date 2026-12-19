@@ -1329,40 +1329,29 @@ class LookupModule(DiscoverableModule, EngineModule):
         return boundary, len(job.tail_candidates), owners, bool(boundary)
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
-        """Drop the destroyed session's lookup job if its result was never
-        queried, and release the read locks it retained.
+        """Abandon the destroyed session's lookup job if its result was never
+        queried, which releases every lock the lookup holds.
 
         A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
-        releases it, and releasing here too could strip another reader's lock.
-
-        Raises:
-            ValueError: If locks are handed back but the session has no
-                lookup key to release them with.
+        releases its locks.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
             return
         if job.result is None:
-            l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
-        else:
-            # The full-chunk locks are the job's; a running peer tail
-            # prefetch releases its own.
-            assert job.tail_handle is not None
-            l1_owners = {
-                **job.result.l1_owners,
-                **self._ctx.storage_manager.abandon_prefetch_task(job.tail_handle),
-            }
-        if not l1_owners:
+            self._ctx.storage_manager.abandon_prefetch_task(job.handle)
             return
-        if session.lookup_ipc_key is None:
-            raise ValueError(f"Session {session.request_id} has no lookup key")
+        # Peers were asked for the tail: the full-chunk result was taken, so
+        # its locks are the job's; the tail prefetch releases its own.
+        assert job.tail_handle is not None and session.lookup_ipc_key
+        self._ctx.storage_manager.abandon_prefetch_task(job.tail_handle)
         layout = session.lookup_layout
         finish_lookup_read(
             self._ctx,
             session.lookup_ipc_key,
-            list(l1_owners),
-            l1_owners,
+            list(job.result.l1_owners),
+            job.result.l1_owners,
             layout.shard_replication_desc if layout else None,
         )
 
