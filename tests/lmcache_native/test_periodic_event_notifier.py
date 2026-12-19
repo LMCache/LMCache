@@ -3,6 +3,7 @@
 # Standard
 import os
 import select
+import threading
 import time
 
 # Third Party
@@ -229,3 +230,135 @@ class TestEdgeCases:
         close_fn()
         time.sleep(0.05)
         notifier.unregister_fd(write_fd)
+
+
+class TestLifecycleRaces:
+    def test_rapid_create_register_unregister_shutdown_no_hang(self):
+        poll_fd, write_fd, close_fn = _make_notifier_fd()
+        try:
+            for _ in range(100):
+                PeriodicEventNotifier.create(interval_ms=60000, use_eventfd=HAS_EVENTFD)
+                PeriodicEventNotifier.shutdown()
+
+            for _ in range(100):
+                PeriodicEventNotifier.create(interval_ms=50, use_eventfd=HAS_EVENTFD)
+                notifier = PeriodicEventNotifier.get()
+                assert notifier is not None
+                notifier.register_fd(write_fd)
+                notifier.unregister_fd(write_fd)
+                PeriodicEventNotifier.shutdown()
+        finally:
+            close_fn()
+
+    def test_unregister_fences_in_flight_signal_before_fd_reuse(self, tmp_path):
+        PeriodicEventNotifier.create(interval_ms=1, use_eventfd=HAS_EVENTFD)
+        notifier = PeriodicEventNotifier.get()
+        assert notifier is not None
+        filler_fds = [_make_notifier_fd() for _ in range(16)]
+        probe_path = tmp_path / "recycled_fd_probe.bin"
+        try:
+            for _, wfd, _ in filler_fds:
+                notifier.register_fd(wfd)
+
+            for _ in range(100):
+                poll_fd, write_fd, _ = _make_notifier_fd()
+                reused_fd = None
+                try:
+                    notifier.register_fd(write_fd)
+                    _poll_fd(poll_fd, timeout_ms=50)
+                    notifier.unregister_fd(write_fd)
+                    os.close(write_fd)
+                    write_fd = -1
+                    reused_fd = os.open(
+                        os.fspath(probe_path),
+                        os.O_CREAT | os.O_TRUNC | os.O_RDWR,
+                        0o600,
+                    )
+                    time.sleep(0.003)
+                    assert os.fstat(reused_fd).st_size == 0
+                finally:
+                    if reused_fd is not None:
+                        os.close(reused_fd)
+                    if write_fd >= 0:
+                        os.close(write_fd)
+                    if poll_fd != write_fd and not HAS_EVENTFD:
+                        os.close(poll_fd)
+        finally:
+            for _, wfd, close_fn in filler_fds:
+                notifier.unregister_fd(wfd)
+                close_fn()
+
+    def test_concurrent_get_register_unregister_with_lifecycle(self):
+        stop_event = threading.Event()
+        errors: list[BaseException] = []
+
+        def lifecycle_worker():
+            try:
+                for _ in range(60):
+                    PeriodicEventNotifier.create(interval_ms=1, use_eventfd=HAS_EVENTFD)
+                    time.sleep(0.002)
+                    PeriodicEventNotifier.shutdown()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                stop_event.set()
+
+        def fd_worker():
+            _, write_fd, close_fn = _make_notifier_fd()
+            try:
+                while not stop_event.is_set():
+                    notifier = PeriodicEventNotifier.get()
+                    if notifier is not None:
+                        notifier.register_fd(write_fd)
+                        notifier.unregister_fd(write_fd)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                close_fn()
+
+        threads = [
+            threading.Thread(target=lifecycle_worker),
+            threading.Thread(target=fd_worker),
+            threading.Thread(target=fd_worker),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+
+        assert not errors
+
+        # Retained handle remains valid to call after shutdown()
+        PeriodicEventNotifier.create(interval_ms=50, use_eventfd=HAS_EVENTFD)
+        retained = PeriodicEventNotifier.get()
+        assert retained is not None
+        PeriodicEventNotifier.shutdown()
+        assert PeriodicEventNotifier.get() is None
+        _, write_fd, close_fn = _make_notifier_fd()
+        try:
+            retained.register_fd(write_fd)
+            retained.set_interval_ms(10)
+            retained.unregister_fd(write_fd)
+        finally:
+            close_fn()
+
+    def test_set_interval_ms_wakes_long_sleep(self):
+        PeriodicEventNotifier.create(interval_ms=60000, use_eventfd=HAS_EVENTFD)
+        poll_fd, write_fd, close_fn = _make_notifier_fd()
+        try:
+            notifier = PeriodicEventNotifier.get()
+            assert notifier is not None
+            notifier.register_fd(write_fd)
+            assert _poll_fd(poll_fd, timeout_ms=1000)
+            _consume_fd(poll_fd)
+
+            time.sleep(0.02)
+            t0 = time.monotonic()
+            notifier.set_interval_ms(10)
+            assert _poll_fd(poll_fd, timeout_ms=200)
+            assert time.monotonic() - t0 < 0.2
+            _consume_fd(poll_fd)
+        finally:
+            notifier.unregister_fd(write_fd)
+            close_fn()
