@@ -79,3 +79,9 @@ def test_banner_not_disabled_by_falsy_env_var(monkeypatch):
     stream = io.StringIO()
     print_banner_once(stream)
     assert stream.getvalue() != ""
+
+
+def test_legacy_lmcache_banner_module_reexports_print_banner_once():
+    from lmcache.banner import print_banner_once as legacy_print_banner_once
+
+    assert legacy_print_banner_once is print_banner_once
