@@ -362,7 +362,13 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
 # Context: building the wrapper from the engine's /status.
 
 
-def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_group):
+def _connect(
+    world_size: int = 1,
+    mutate=lambda _: None,
+    kind="KV",
+    server_chunk_size=CHUNK,
+    **kernel_group,
+):
     """Connect a bare KV context as /status would: object layouts from
     qstore's report, the kernel group from the registration's layout."""
     # First Party
@@ -374,7 +380,7 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
     ctx._engine_id = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
-    ctx._chunk_size = CHUNK
+    ctx._chunk_size = server_chunk_size
     ctx._mq_timeout = 1.0
     ctx._mp_conf = {}
     ctx._req_client = FakeServer()  # type: ignore[assignment]
@@ -396,10 +402,25 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
             "object_groups": groups,
         }
     ]
-    ctx._connect_sdk(
-        [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}]
-    )
+    kernel = {"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}
+    entry = {
+        "model_name": ctx._model_name,
+        "world_size": world_size,
+        ctx._kind.status_layout_field(): {"kernel_groups": [kernel]},
+    }
+    if server_chunk_size != CHUNK:
+        entry["chunk_size"] = CHUNK
+    ctx._engine_meta_conf = {"1": entry}
+    ctx.register_caches()
     return ctx
+
+
+@pytest.mark.parametrize("kind", ["KV", "QUERY"])
+def test_sdk_uses_registered_chunk_size(kind: str) -> None:
+    """Align to the worker's chunk even when the server default is smaller."""
+    ctx = _connect(kind=kind, server_chunk_size=CHUNK // 2)
+    assert ctx.chunk_size == CHUNK
+    assert ctx.windowed_range(CHUNK + CHUNK // 2) == (0, CHUNK)
 
 
 def test_the_context_builds_the_wrapper_from_the_reported_object_layout():

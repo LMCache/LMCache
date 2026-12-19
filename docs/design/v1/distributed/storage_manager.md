@@ -85,15 +85,28 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   returned. An exception a callback raises is logged and does not affect the
   request. The callbacks are not recorded in traces, since callables cannot
   be serialized: a replayed request has none.
-- `abandon_prefetch_task(handle) -> dict[ObjectKey, L1ManagerId]` gives up a task
-  whose status nobody will query. For a finished task it drops the result and
-  returns the read locks the caller must release (for example with
-  `finish_read`), as key to L1 manager id. It returns an empty map
-  for a task still in progress, which releases its own locks when it
-  finishes, and for a task whose result was already queried. Keys of a task
-  older than their L1 manager's read-lock TTL are left out: that lock has
-  expired or been extended by other readers, and releasing it could take a
-  later reader's lock.
+- `abandon_prefetch_task(handle) -> None` gives up a task whose status nobody
+  will query. The caller owes nothing for it afterwards: every L1 read lock
+  and L2 lock the task holds, or still takes while it settles, is released,
+  its result is never returned, and no read is reported (no `SM_READ_FINISHED`,
+  since nothing was read). Why the StorageManager releases instead of the
+  caller: the caller would need each row's `num_kv_readers` to release the
+  right count, and a release through `finish_read` would count as a read in
+  the reuse metrics.
+
+  | Task state when abandoned | Who releases, and when |
+  |---|---|
+  | lookup or load in flight | the prefetch controller, when the task finishes: no result is stored and every lock it took is returned |
+  | finished, result not queried | the StorageManager, in the call: each hit key gives back its row's `num_kv_readers` read locks on the L1 manager that holds it |
+  | result already queried | nobody: the locks belong to the caller, who releases them with `finish_read` |
+  | unknown handle, or abandoned before | nothing happens |
+
+  A finished task older than its L1 manager's read-lock TTL releases nothing:
+  that lock has expired or been extended by other readers, and releasing it
+  could take a later reader's lock. The controller's owner map carries no
+  lock count, so the handle of a `LOCK` task carries the task's key rows in a
+  private field, which only the StorageManager reads. The rows live as long
+  as the caller's handle, and the StorageManager keeps no per-task state.
 - Validation happens in `PrefetchTaskSpec.__post_init__` and raises
   `ValueError`: empty `key_groups`, key groups of different sizes, and an
   unknown `fetching_policy`. `GroupedObjectKeys.__post_init__` rejects an
@@ -123,8 +136,10 @@ controller's decision.
 - `tests/v1/distributed/test_distributed_storage_manager.py`: single-row and
   two-group (full attention + sliding window) prefetches through the public
   interface, `"full"` gap retention, `"full"` versus `"whole_chunk"` on groups
-  holding different chunks, `NO_LOCK`, and `abandon_prefetch_task` handing
-  over the locks of a fresh task but not of one past the read-lock TTL.
+  holding different chunks, `NO_LOCK`, and `abandon_prefetch_task` in
+  every task state (lookup, load, finished, queried, unknown, twice),
+  releasing each row's reader count, leaving locks past the read-lock TTL,
+  and publishing no `SM_READ_FINISHED`.
 - `tests/v1/distributed/test_object_key_parallel.py`: one row per kv rank,
   folded with `fold_unfold_grouped`.
 - `tests/v1/distributed/bitmap_ops/test_bitmap_ops.py`: grouped kernels
@@ -149,8 +164,9 @@ include every configured manager, a shadow L1 of borrowed views among them
 (`StorageManagerConfig.write_policy`, default `"default"`; there is no CLI
 flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
-group in its selected manager. A key its L1 cannot allocate is omitted from
-the result: there is no overflow to another L1. The default policy sends every
+group in its selected manager. It returns two dicts with the same keys: the
+reserved objects and the L1 manager that holds each reservation. A key its L1
+cannot allocate is omitted from both: there is no overflow to another L1. The default policy sends every
 key to the first L1 in placement order, except unfull-chunk keys
 (`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
 `StorageManagerConfig` appends that L1 to `l1_manager_configs` when
@@ -171,9 +187,8 @@ a writer tag, key field, or serialized `MemoryObjMetadata` field. The manager
 registry is O(managers); there is no second object-to-owner table.
 
 ```text
-reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
+reserve_write(keys, layout) -> ({key: MemoryObj}, l1_owners {key: l1_manager_id})
                 |
-                | l1_owners = l1_owners_of(objects)   {key: l1_manager_id}
                 v
    GPU copy completes on stream; the callback (kind "finish_write")
    carries the owners dict as its msgpack payload, never a MemoryObj
@@ -185,29 +200,43 @@ reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
 
 `finish_write(keys, l1_owners)` takes the owners the way
 `finish_read` does, but requires them: every caller holds the
-objects `reserve_write` returned, so there is no owner-less completion. The
-caller builds `l1_owners` from those objects with the module-level
-`l1_owners_of(objects)` (it reads `MemoryObj.get_l1_manager()` and raises
-`ValueError` for an unowned object), so completion never re-runs the policy
-and the storage manager keeps no per-key state. A key whose owner is missing
-or unregistered raises `ValueError`. The stream callbacks in
+owners `reserve_write` returned with the objects, so there is no owner-less
+completion. `reserve_write` takes them from the policy's placement, so
+completion never re-runs the policy, callers never derive owners from the
+objects, and the storage manager keeps no per-key state. A key whose owner is
+missing or unregistered raises `ValueError`. The stream callbacks in
 `lmcache_driven_transfer` and `qstore`
 submit kind `"finish_write"` with the owners dict; the shared-memory store
 path keeps the same dict in its pending-write table. Existing staging and
 stream ordering retain allocations. The owner tag is neither a lifetime pin
 nor a write generation and adds no stale-callback or crash-recovery guarantee.
 
-The LMCache-driven store captures owners after each reservation, inside its
-failure boundary. A copy or ownership failure skips admission and reports
+The LMCache-driven store records the owners of each reservation before its
+copy, inside its failure boundary. A copy failure skips admission and reports
 `MP_STORE_END` with zero stored objects. The stream queues `abort_write` for
-reservations whose owners were captured, releasing them only after queued GPU
-writes drain. If `l1_owners_of` raises, reservations without captured owners
-retain their write-TTL lifetime; they cannot be safely routed for an abort.
+the reservations, releasing them only after queued GPU writes drain.
 
-`prepare_read_completion` and `finish_read_by_owner` (typed with
-`L1WriteCompletion`) are the read-side pair from before this design. They
-still work but are deprecated (`@deprecated_interface`, one warning per process):
-new callers pass `l1_owners` to `finish_read` themselves.
+Reads are released with `finish_read(keys, l1_owners=...)`, where
+`l1_owners` is the prefetch result's owner map (None when a single L1 serves
+every key). The retrieve paths in `lmcache_driven_transfer`, `qstore` and the
+blend retrieve take, when the retrieve starts, the owner of each key it will
+release and queue kind `"finish_read"` with that `{key: l1_manager_id}` map
+behind the device copies. On a single L1 every key maps to that L1. The
+callback then releases each key in the L1 where the prefetch locked it, even if
+another L1 has gained a copy of the same key in the meantime:
+
+```python
+retained = [...]                                   # keys the prefetch read-locked
+owners = ctx.get_read_owners(request_id)           # None on a single L1
+if owners is None:
+    only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+    release = dict.fromkeys(retained, only_l1)
+else:
+    release = {k: owners[k] for k in retained}
+submit_callback_to_stream(stream, "finish_read", release)
+# later, on the dispatcher thread:
+storage_manager.finish_read(list(release), l1_owners=release)
+```
 
 When tracing is enabled, `finish_write` and `finish_read` redact
 `l1_owners` and record key-only calls, so process-local owner ids never reach

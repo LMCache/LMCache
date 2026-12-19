@@ -38,7 +38,7 @@ from lmcache.v1.distributed.eviction_policy import (
 from lmcache.v1.distributed.eviction_policy.factory import CreateEvictionPolicy
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
 import lmcache.v1.distributed.config as config_module
 
@@ -89,9 +89,9 @@ def _write(
     keys: list[ObjectKey],
     layout: MemoryLayoutDesc = LAYOUT,
 ) -> None:
-    reserved = manager.reserve_write(keys, layout)
+    reserved, owners = manager.reserve_write(keys, layout)
     assert set(reserved) == set(keys)
-    manager.finish_write(keys, l1_owners_of(reserved))
+    manager.finish_write(keys, owners)
 
 
 def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[bool]:
@@ -306,9 +306,8 @@ def test_unfull_chunk_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_first(
     manager: StorageManager,
 ):
     full, tail = [_key(0), _key(1)], [_key(2, tail=True)]
-    reserved = manager.reserve_write(full + tail, LAYOUT)
+    _, owners = manager.reserve_write(full + tail, LAYOUT)
     peer, tail_l1 = _l1s(manager)
-    owners = l1_owners_of(reserved)
     assert {owners[k] for k in full} == {peer.l1_manager_id}
     assert owners[tail[0]] == tail_l1.l1_manager_id
     manager.finish_write(full + tail, owners)
@@ -327,8 +326,7 @@ def test_without_an_unfull_chunk_l1_unfull_chunk_keys_go_to_the_first_l1():
     try:
         (l1_manager,) = manager.l1_managers()
         keys = [_key(0), _key(1, tail=True)]
-        reserved = manager.reserve_write(keys, LAYOUT)
-        owners = l1_owners_of(reserved)
+        _, owners = manager.reserve_write(keys, LAYOUT)
         assert owners == {k: l1_manager.l1_manager_id for k in keys}
         manager.finish_write(keys, owners)
         assert _resident(l1_manager, keys) == [True, True]

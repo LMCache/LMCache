@@ -79,36 +79,43 @@ runtime, see :doc:`compatibility` before installing.
 
                     .. tab-item:: Intel XPU
 
-                        The Intel XPU wheel is ABI-matched to the upstream
-                        ``vllm/vllm-openai-xpu:latest`` image.
-                        It is published to a dedicated
+                        Each Intel XPU release ships one wheel per CPython ABI that both LMCache and
+                        the torch XPU release of the upstream ``vllm/vllm-openai-xpu:latest`` image
+                        support, for x86_64 Linux (``manylinux_2_28``). For torch 2.15 that is Python
+                        3.11 to 3.14: LMCache supports up to 3.14, and torch 2.15 has no Python 3.10
+                        XPU build. There is no wheel for free-threaded Python such as 3.14t, where
+                        importing LMCache would re-enable the GIL. The release notes name the torch
+                        version the wheels are built against. The wheels are published to a dedicated
                         `GitHub Release <https://github.com/LMCache/LMCache/releases>`__ rather than PyPI.
 
-                        Install directly inside the matching upstream vLLM XPU container. Torch and the
-                        oneAPI/SYCL runtime are already present, so ``--no-deps`` preserves that runtime stack:
+                        Install directly inside the matching upstream vLLM XPU container; pip picks the
+                        wheel for the container's Python. Torch and the oneAPI/SYCL runtime are already
+                        present, so ``--no-deps`` preserves that runtime stack:
 
                         .. code-block:: bash
 
                             docker run -it --device /dev/dri --shm-size=4g \
                                 --entrypoint bash vllm/vllm-openai-xpu:latest
 
-                            VERSION=0.5.7  # use an XPU release built for latest vLLM
+                            VERSION=X.Y.Z  # an XPU release built against this image's torch
                             pip install lmcache==${VERSION}+xpu --no-deps \
                                 --no-index \
                                 --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/v${VERSION}-xpu
 
                         .. note::
 
-                            The wheel excludes torch and oneAPI/SYCL runtime libraries, which bind to the
-                            host image at runtime. Match the wheel's torch and oneAPI versions to the
-                            container; for other bases, use the **From Source** tab.
+                            The wheels exclude torch and oneAPI/SYCL runtime libraries, which bind to the
+                            host environment at runtime. Install them next to the torch version named in
+                            the release notes; for another torch, use the **From Source** tab. Older XPU
+                            releases ship a single wheel; check the release assets for your Python's
+                            ``cpXY`` tag.
 
                             ``--no-index`` restricts pip to the GitHub Release asset, preventing it from
                             selecting a same-version CUDA wheel from PyPI.
 
                         .. note::
 
-                            The XPU wheel carries a ``+xpu`` PEP 440 local version, so
+                            The XPU wheels carry a ``+xpu`` PEP 440 local version, so
                             ``pip show lmcache`` reports which build is installed and the XPU
                             build can be requested explicitly. A bare ``lmcache==${VERSION}``
                             also resolves it, since ``==`` ignores the local segment.

@@ -99,6 +99,7 @@ def test_register_inserts_effective_chunk_size(monkeypatch) -> None:
     assert module.tracked_instance_count() == 1
     entry = module.get_and_touch_context_entry(1)
     assert entry is not None and entry.chunk_size == 512
+    assert module.report_status()["q_context_meta"]["1"]["chunk_size"] == 512
 
 
 def test_duplicate_register_refreshes_without_rebuilding(monkeypatch) -> None:
@@ -499,7 +500,7 @@ def test_get_q_ring_filters_by_model_and_sorts_by_rank() -> None:
 def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> None:
     ctx = _ctx()
     ctx.resolve_obj_keys.return_value = [["obj-0"]]
-    ctx.storage_manager.reserve_write.return_value = {}
+    ctx.storage_manager.reserve_write.return_value = ({}, {})
     monkeypatch.setattr(
         qstore_mod, "downsample_and_stage_block_ids", lambda _c, ids: ids
     )
@@ -577,6 +578,8 @@ def _sdk_module(stub_device, monkeypatch):
 
     ctx = _ctx()
     ctx.default_chunk_size = 4
+    # The lookup's owners cover more keys than one retrieve releases.
+    ctx.get_read_owners.return_value = {"a0": 3, "a1": 4, "a2": 3, "q0": 4, "x": 3}
     keys = {0: ["a0", "a1", "a2"]}
     ctx.resolve_obj_keys.side_effect = lambda key, groups, token_hasher, engine_id: [
         keys[g] for g in groups
@@ -692,14 +695,10 @@ def test_sdk_retrieve_copies_objects_into_pieces_in_chunk_order(
             [_piece(ring_context, p) for p in pieces[2 * chunk : 2 * chunk + 2]]
         )
         assert torch.equal(got, torch.arange(16.0) + 100 * chunk)
-    assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == [
-        "a0",
-        "a1",
-        "a2",
-    ]
+    assert callbacks[-1] == ("finish_read", {"a0": 3, "a1": 4, "a2": 3})
     assert [kind for kind, _ in callbacks] == [
         "release_imported_event",
-        "finish_read_by_owner",
+        "finish_read",
     ]
 
 
@@ -720,9 +719,8 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage = ctx.storage_manager
 
     assert module.sdk_retrieve(_sdk_key(), 1, [0], pieces, b"h") == (b"", False)
-    assert storage.prepare_read_completion.call_args.args[0] == ["a0", "a1", "a2"]
-    storage.finish_read_by_owner.assert_called_once_with(
-        storage.prepare_read_completion.return_value
+    storage.finish_read.assert_called_once_with(
+        ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
     )
     storage.unsafe_read.assert_not_called()
 
@@ -737,18 +735,19 @@ def test_rejected_retrieve_without_a_ring_uses_unambiguous_layout(
 
     assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
     storage = ctx.storage_manager
-    assert storage.prepare_read_completion.call_args.args[0] == ["a0", "a1", "a2"]
-    storage.finish_read_by_owner.assert_called_once()
+    storage.finish_read.assert_called_once_with(
+        ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
+    )
 
     registry.register("m", 1, MemoryLayoutDesc([], []), 8, "blake3", engine_id="b")
-    storage.finish_read_by_owner.reset_mock()
+    storage.finish_read.reset_mock()
     assert module.sdk_retrieve(_sdk_key(), 99, [0], [], b"h") == (b"", False)
-    storage.finish_read_by_owner.assert_not_called()
+    storage.finish_read.assert_not_called()
 
     module._q_contexts[1].engine_id = "a"
     assert module.sdk_retrieve(_sdk_key(), 1, [0], [], b"h") == (b"", False)
     assert ctx.resolve_obj_keys.call_args.args[-1] == "a"
-    storage.finish_read_by_owner.assert_called_once()
+    storage.finish_read.assert_called_once()
 
 
 def test_sdk_retrieve_without_the_kv_registration_is_rejected(
@@ -763,7 +762,7 @@ def test_sdk_retrieve_without_the_kv_registration_is_rejected(
         b"",
         False,
     )
-    ctx.storage_manager.finish_read_by_owner.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def test_sdk_transfers_reject_unknown_groups(stub_device, monkeypatch) -> None:
@@ -788,10 +787,9 @@ def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
     def reserve(keys, layout):
         objs = {k: _Obj(torch.zeros(layout.shapes[0])) for k in keys}
         reserved.update(objs)
-        return objs
+        return objs, dict.fromkeys(objs, 0)
 
     ctx.storage_manager.reserve_write.side_effect = reserve
-    monkeypatch.setattr(qstore_mod, "l1_owners_of", lambda d: {k: 0 for k in d})
     pieces = [6, 0, 1, 2, 3, 4]
     for index, piece_id in enumerate(pieces):
         _piece(ring_context, piece_id)[:] = index
@@ -898,7 +896,7 @@ def test_sdk_retrieve_reads_query_objects_with_the_rings_own_layout(
     assert ctx.resolve_obj_keys.call_args.args[-1] == engine_id
     assert layouts == [ring_context]
     assert torch.equal(_piece(ring_context, 5), torch.full((8,), 7.0))
-    assert ctx.storage_manager.prepare_read_completion.call_args.args[0] == ["q0"]
+    assert callbacks[-1] == ("finish_read", {"q0": 4})
 
 
 def test_status_reports_object_layouts_from_the_layout_registry() -> None:

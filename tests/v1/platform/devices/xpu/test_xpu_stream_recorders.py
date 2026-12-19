@@ -128,7 +128,7 @@ def test_event_waits_for_prior_queue_work(recorder, stream) -> None:
 def test_completions_drain_in_submission_order(recorder, stream) -> None:
     for i in range(50):
         recorder.record_completion_on_stream(
-            stream.sycl_queue, "finish_read_by_owner", msgspec.msgpack.encode(i)
+            stream.sycl_queue, "finish_read", msgspec.msgpack.encode(i)
         )
     stream.synchronize()
 

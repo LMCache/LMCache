@@ -101,9 +101,9 @@ every key to the first L1 in placement order, and unfull-chunk keys
 (`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
-touching any L1. Objects carry their owner id, so completion
-(`finish_write(keys, l1_owners)`, owners from `l1_owners_of(objects)`)
-never re-runs the policy; see [../storage_manager.md](../storage_manager.md).
+touching any L1. `reserve_write` returns the owner of each reserved key, so
+completion (`finish_write(keys, l1_owners)`) never re-runs the policy; see
+[../storage_manager.md](../storage_manager.md).
 
 ## Shadow L1
 
