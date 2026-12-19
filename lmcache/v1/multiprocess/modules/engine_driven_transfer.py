@@ -31,7 +31,6 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
-    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     get_request_tags,
@@ -50,6 +49,8 @@ from lmcache.v1.transport.errors import InvalidRequestError
 
 # Local
 from .server_transfer import (
+    PendingShmRead,
+    PendingShmWrite,
     TransferKey,
     TransferStrategy,
     create_transfer_strategy,
@@ -58,6 +59,8 @@ from .server_transfer import (
 logger = init_logger(__name__)
 
 _TRANSFER_OBSERVATION_TIMEOUT_SECONDS = 120.0
+_DEFAULT_SHM_WRITE_TTL_SECONDS = 600.0
+_DEFAULT_SHM_READ_TTL_SECONDS = 300.0
 
 
 @dataclass
@@ -131,9 +134,9 @@ class EngineDrivenTransferModule(
         # mutates them outside the request handlers). Leaf lock, never held
         # with _pending_shm_lock.
         self._lock = threading.Lock()
-        # Reserved keys of each pending SHM store, mapped to their L1 owner.
-        self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]] = {}
-        self._pending_shm_reads: dict[TransferKey, list[ObjectKey]] = {}
+        # Reserved keys of each pending SHM store/retrieve and preparation time.
+        self._pending_shm_writes: dict[TransferKey, PendingShmWrite] = {}
+        self._pending_shm_reads: dict[TransferKey, PendingShmRead] = {}
         self._pending_shm_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
         # Values retain the START event and monotonic preparation time.
@@ -184,6 +187,24 @@ class EngineDrivenTransferModule(
             "non_cuda_context_meta": non_cuda_context_meta,
         }
 
+    def _resolve_shm_ttls(self) -> tuple[float, float]:
+        """Return ``(write_ttl, read_ttl)`` from L1 configs or safe defaults."""
+        managers = self._ctx.storage_manager.l1_managers()
+        write_ttls: list[float] = []
+        read_ttls: list[float] = []
+        for manager in managers:
+            cfg = getattr(manager, "config", None)
+            write_ttl = getattr(cfg, "write_ttl_seconds", None)
+            if isinstance(write_ttl, (int, float)) and not isinstance(write_ttl, bool):
+                write_ttls.append(float(write_ttl))
+            read_ttl = getattr(cfg, "read_ttl_seconds", None)
+            if isinstance(read_ttl, (int, float)) and not isinstance(read_ttl, bool):
+                read_ttls.append(float(read_ttl))
+        return (
+            min(write_ttls) if write_ttls else _DEFAULT_SHM_WRITE_TTL_SECONDS,
+            min(read_ttls) if read_ttls else _DEFAULT_SHM_READ_TTL_SECONDS,
+        )
+
     def close(self) -> None:
         """Stop observation cleanup, release registrations and end observations."""
         self._observation_cleanup.stop()
@@ -193,6 +214,9 @@ class EngineDrivenTransferModule(
             pending = list(self._pending_transfers.values())
             self._pending_transfers.clear()
             self._unread_retrieve_pages.clear()
+        with self._pending_shm_lock:
+            self._pending_shm_writes.clear()
+            self._pending_shm_reads.clear()
         for event, _ in pending:
             self._publish_transfer_end(event, False)
 
@@ -325,19 +349,21 @@ class EngineDrivenTransferModule(
             self._publish_transfer_end(event, False)
         for key, pages in unread:
             self._release_pages_from(key, entry, *pages)
+        now = time.monotonic()
+        write_ttl, read_ttl = self._resolve_shm_ttls()
         with self._pending_shm_lock:
             stale_writes = [k for k in self._pending_shm_writes if k[0] == instance_id]
             stale_reads = [k for k in self._pending_shm_reads if k[0] == instance_id]
-            write_owners = [self._pending_shm_writes.pop(k) for k in stale_writes]
-            read_obj_keys = [self._pending_shm_reads.pop(k) for k in stale_reads]
+            write_entries = [self._pending_shm_writes.pop(k) for k in stale_writes]
+            read_entries = [self._pending_shm_reads.pop(k) for k in stale_reads]
 
-        for owners in write_owners:
-            if owners:
+        for owners, prepared_at in write_entries:
+            if owners and now - prepared_at < write_ttl:
                 self._ctx.storage_manager.finish_write(
                     list(owners.keys()), l1_owners=owners
                 )
-        for obj_keys in read_obj_keys:
-            if obj_keys:
+        for obj_keys, prepared_at in read_entries:
+            if obj_keys and now - prepared_at < read_ttl:
                 self._ctx.storage_manager.finish_read(obj_keys)
 
         self._ctx.layout_desc_registry.unregister(
@@ -565,6 +591,7 @@ class EngineDrivenTransferModule(
             pending_reads=self._pending_shm_reads,
             pending_lock=self._pending_shm_lock,
             transfer_key_factory=self._make_transfer_key,
+            clock=lambda: time.monotonic(),
         )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry
@@ -1173,14 +1200,17 @@ class EngineDrivenTransferModule(
         )
 
     def _cleanup_expired_transfer_observations(self) -> ThreadRunSummary:
-        """End observations older than 120 seconds without reclaiming transfers.
+        """End stale transfer observations and sweep expired SHM reservations.
 
-        Expiry publishes a zero-volume END event independently of worker reaping
-        and heartbeats. Registrations and SHM reservations stay intact: workers
-        may still be accessing those buffers. A late commit finalizes storage
-        normally without publishing a second END event.
+        Observation expiry publishes a zero-volume END event independently of
+        worker reaping and heartbeats while keeping unexpired SHM locks intact.
+        Once an abandoned SHM reservation reaches its L1 write/read lease TTL,
+        its pending record is dropped without calling ``finish_write`` /
+        ``finish_read`` so expired prepares cannot release a newer
+        writer/reader's lock on the same keys.
         """
         now = time.monotonic()
+        write_ttl, read_ttl = self._resolve_shm_ttls()
         with self._lock:
             expired = [
                 key
@@ -1188,10 +1218,39 @@ class EngineDrivenTransferModule(
                 if now - started_at > _TRANSFER_OBSERVATION_TIMEOUT_SECONDS
             ]
             pending = [self._pending_transfers.pop(key)[0] for key in expired]
+        with self._pending_shm_lock:
+            expired_writes = [
+                key
+                for key, (_, prepared_at) in self._pending_shm_writes.items()
+                if now - prepared_at >= write_ttl
+            ]
+            for key in expired_writes:
+                self._pending_shm_writes.pop(key)
+            expired_reads = [
+                key
+                for key, (_, prepared_at) in self._pending_shm_reads.items()
+                if now - prepared_at >= read_ttl
+            ]
+            for key in expired_reads:
+                self._pending_shm_reads.pop(key)
         for event in pending:
             logger.warning(
                 "Expired engine-driven transfer observation %s without commit",
                 event.metadata["transfer_key"],
             )
             self._publish_transfer_end(event, False)
-        return ThreadRunSummary(success=True, message=f"expired={len(pending)}")
+        if expired_writes or expired_reads:
+            logger.warning(
+                "Expired %d pending SHM store(s) and %d pending SHM retrieve(s) "
+                "after L1 lease TTL without releasing locks",
+                len(expired_writes),
+                len(expired_reads),
+            )
+        return ThreadRunSummary(
+            success=True,
+            message=(
+                f"expired={len(pending)},"
+                f"shm_writes={len(expired_writes)},"
+                f"shm_reads={len(expired_reads)}"
+            ),
+        )

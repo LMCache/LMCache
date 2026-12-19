@@ -2268,6 +2268,169 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         create_cleanup.return_value.stop.assert_called_once()
 
 
+def test_abandoned_shm_store_swept_after_write_ttl_without_releasing_locks(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """Abandoned SHM store records drop once write TTL expires without finish_write."""
+    tensor = torch.ones(2, 2, 8, 16)
+    memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
+    l1_manager = MagicMock()
+    l1_manager.config.write_ttl_seconds = 600
+    l1_manager.config.read_ttl_seconds = 300
+    key = _default_key()
+
+    with (
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer."
+            "create_periodic_thread"
+        ) as create_cleanup,
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer.time", wraps=time
+        ) as clock,
+    ):
+        module, storage, _, _ = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="shm_ttl_store", pool_size=8192
+            )
+        )
+        storage.l1_managers.return_value = [l1_manager]
+        storage.reserve_write.return_value = {"obj": memory_obj}
+        clock.monotonic.return_value = 1000.0
+        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        cleanup = create_cleanup.call_args.kwargs["execute_fn"]
+        try:
+            module.prepare_store(key, 1)
+            assert len(module._pending_shm_writes) == 1
+
+            # Observation expiry (120s) keeps the pending SHM write intact before 600s.
+            clock.monotonic.return_value = 1181.0
+            cleanup()
+            assert len(module._pending_shm_writes) == 1
+            storage.finish_write.assert_not_called()
+
+            # Past write TTL (600s): record is swept without touching L1 write locks.
+            clock.monotonic.return_value = 1600.0
+            cleanup()
+            assert len(module._pending_shm_writes) == 0
+            storage.finish_write.assert_not_called()
+
+            # Late commit after TTL sweep fails cleanly without calling finish_write.
+            assert module.commit_store(key, 1, b"") is False
+            storage.finish_write.assert_not_called()
+        finally:
+            module.close()
+
+
+def test_abandoned_shm_retrieve_swept_after_read_ttl_without_releasing_locks(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """Abandoned SHM retrieve records drop once read TTL expires without finish_read."""
+    tensor = torch.ones(2, 2, 8, 16)
+    memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
+    l1_manager = MagicMock()
+    l1_manager.config.write_ttl_seconds = 600
+    l1_manager.config.read_ttl_seconds = 300
+    key = _default_key()
+
+    with (
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer."
+            "create_periodic_thread"
+        ) as create_cleanup,
+        patch(
+            "lmcache.v1.multiprocess.modules.engine_driven_transfer.time", wraps=time
+        ) as clock,
+    ):
+        module, storage, _, _ = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="shm_ttl_read", pool_size=8192
+            )
+        )
+        storage.l1_managers.return_value = [l1_manager]
+        storage.unsafe_read.return_value = (["obj"], [memory_obj])
+        clock.monotonic.return_value = 1000.0
+        module.register_kv_cache_engine_driven_context(_default_register_payload())
+        cleanup = create_cleanup.call_args.kwargs["execute_fn"]
+        try:
+            assert module.prepare_retrieve(key, 1).success
+            assert len(module._pending_shm_reads) == 1
+
+            # Past 120s observation timeout (< 300s read TTL), reservation remains.
+            clock.monotonic.return_value = 1181.0
+            cleanup()
+            assert len(module._pending_shm_reads) == 1
+
+            # At 300s read TTL, record is dropped without releasing L1 read locks.
+            clock.monotonic.return_value = 1300.0
+            cleanup()
+            assert len(module._pending_shm_reads) == 0
+            storage.finish_read.assert_not_called()
+            # Late commit_retrieve after expiry returns True without releasing locks.
+            assert module.commit_retrieve(key, 1) is True
+            storage.finish_read.assert_not_called()
+        finally:
+            module.close()
+
+
+def test_shm_release_entry_respects_ttl_and_close_clears_pending_records(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """Unregister skips expired SHM leases; close() clears remaining pending maps."""
+    tensor = torch.ones(2, 2, 8, 16)
+    memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
+    l1_manager = MagicMock()
+    l1_manager.config.write_ttl_seconds = 600
+    l1_manager.config.read_ttl_seconds = 300
+    key_old = _default_key(tokens=8)
+    key_new = _default_key(tokens=16)
+
+    with patch(
+        "lmcache.v1.multiprocess.modules.engine_driven_transfer.time", wraps=time
+    ) as clock:
+        module, storage, _, _ = server_module_factory(
+            storage_manager_config=_make_storage_manager_config(
+                shm_name="shm_release_close", pool_size=8192
+            )
+        )
+        storage.l1_managers.return_value = [l1_manager]
+        storage.reserve_write.return_value = {"obj": memory_obj}
+        storage.unsafe_read.return_value = (["obj"], [memory_obj])
+        module.register_kv_cache_engine_driven_context(
+            _default_register_payload(instance_id=1)
+        )
+        module.register_kv_cache_engine_driven_context(
+            _default_register_payload(instance_id=2)
+        )
+
+        # Instance 1 has one expired write/read and one live write/read at t=1700.
+        clock.monotonic.return_value = 1000.0
+        module.prepare_store(key_old, 1)
+        module.prepare_retrieve(key_old, 1)
+
+        clock.monotonic.return_value = 1650.0
+        module.prepare_store(key_new, 1)
+        module.prepare_retrieve(key_new, 1)
+        module.prepare_store(key_new, 2)
+        module.prepare_retrieve(key_new, 2)
+
+        clock.monotonic.return_value = 1700.0
+        module.unregister_kv_cache(1)
+        # Only the live (unexpired) reservations for instance 1 are released.
+        storage.finish_write.assert_called_once_with(
+            ["obj"], l1_owners={"obj": memory_obj.get_l1_manager()}
+        )
+        storage.finish_read.assert_called_once_with(["obj"])
+        assert all(k[0] != 1 for k in module._pending_shm_writes)
+        assert all(k[0] != 1 for k in module._pending_shm_reads)
+
+        # Instance 2's pending entries are cleared by close().
+        assert len(module._pending_shm_writes) == 1
+        assert len(module._pending_shm_reads) == 1
+        module.close()
+        assert module._pending_shm_writes == {}
+        assert module._pending_shm_reads == {}
+
+
 def test_server_pairs_interleaved_worker_transfers(
     server_module_factory: ServerModuleFactory,
 ) -> None:
