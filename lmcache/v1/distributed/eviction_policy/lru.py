@@ -5,7 +5,8 @@ LRU (Least Recently Used) eviction policy implementation
 
 # Standard
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import threading
 
 # First Party
@@ -25,11 +26,12 @@ class LRUEvictionPolicy(EvictionPolicy):
     used keys first when eviction is needed.
 
     Thread Safety:
-        This class is thread-safe. All operations are protected by a global lock
-        to ensure eventual consistency without corrupted states.
+        Membership changes and scans take the order lock before the touch
+        lock. A foreground touch only takes the touch lock. A filtered
+        scan defers those moves until it finishes iterating.
 
     Attributes:
-        _lock: Threading lock for thread-safe operations
+        _lock: Serializes scans and changes to membership
         _order: OrderedDict maintaining LRU order (most recent at end)
         _destinations: List of registered eviction destinations
         _default_destination: The default destination for eviction actions
@@ -46,8 +48,9 @@ class LRUEvictionPolicy(EvictionPolicy):
             default_destination: The default destination for evicted objects.
                 Defaults to DISCARD.
         """
-        # Lock for thread-safe operations
         self._lock = threading.Lock()
+        self._touch_lock = threading.Lock()
+        self._pending_touches: dict[ObjectKey, None] | None = None
 
         # OrderedDict to maintain LRU order - keys at the beginning are oldest
         self._order: OrderedDict[ObjectKey, None] = OrderedDict()
@@ -65,7 +68,7 @@ class LRUEvictionPolicy(EvictionPolicy):
         Args:
             destination (EvictionDestination): The eviction destination to register
         """
-        with self._lock:
+        with self._lock, self._touch_lock:
             if destination not in self._destinations:
                 self._destinations.append(destination)
 
@@ -79,7 +82,7 @@ class LRUEvictionPolicy(EvictionPolicy):
         """
         if not keys:
             return
-        with self._lock:
+        with self._lock, self._touch_lock:
             # NOTE: for the request, the later keys should be evicted first.
             # For example, the request has (key1, key2, key3), if we first
             # evict key1, due to prefix match, key2 and key3 will not be hit.
@@ -101,13 +104,17 @@ class LRUEvictionPolicy(EvictionPolicy):
         """
         if not keys:
             return
-        with self._lock:
-            # NOTE: for the request, the later keys should be evicted first.
-            # The example is the same as `on_keys_created`.
+        with self._touch_lock:
+            pending = self._pending_touches
             for key in reversed(keys):
-                if key in self._order:
-                    # Move to end (most recently used)
+                if key not in self._order:
+                    continue
+                if pending is None:
                     self._order.move_to_end(key)
+                else:
+                    # Repeated hits retain only their last position.
+                    pending.pop(key, None)
+                    pending[key] = None
 
     def on_keys_removed(self, keys: list[ObjectKey]):
         """
@@ -119,11 +126,31 @@ class LRUEvictionPolicy(EvictionPolicy):
         """
         if not keys:
             return
-        with self._lock:
+        with self._lock, self._touch_lock:
             for key in keys:
                 # Remove from LRU order tracking
                 if key in self._order:
                     del self._order[key]
+
+    @contextmanager
+    def _scan(self, filtered: bool) -> Iterator[None]:
+        """Keep membership stable without blocking hits on a long L1 filter."""
+        with self._lock:
+            if not filtered:
+                with self._touch_lock:
+                    yield
+                return
+
+            pending: dict[ObjectKey, None] = {}
+            with self._touch_lock:
+                self._pending_touches = pending
+            try:
+                yield
+            finally:
+                with self._touch_lock:
+                    self._pending_touches = None
+                    for key in pending:
+                        self._order.move_to_end(key)
 
     def get_eviction_actions(
         self,
@@ -157,7 +184,7 @@ class LRUEvictionPolicy(EvictionPolicy):
             it should use `on_keys_deleted` to know when the objects are actually
             deleted.
         """
-        with self._lock:
+        with self._scan(key_eligible_filter is not None):
             if not self._order:
                 return []
 
@@ -214,7 +241,7 @@ class LRUEvictionPolicy(EvictionPolicy):
         Returns:
             int: The number of tracked keys
         """
-        with self._lock:
+        with self._lock, self._touch_lock:
             return len(self._order)
 
     def get_eviction_candidates(self, count: int) -> list[ObjectKey]:
@@ -233,7 +260,7 @@ class LRUEvictionPolicy(EvictionPolicy):
             list[ObjectKey]: List of keys that are candidates for eviction,
                 in LRU order (least recently used first)
         """
-        with self._lock:
+        with self._lock, self._touch_lock:
             candidates: list[ObjectKey] = []
 
             for key in self._order:
