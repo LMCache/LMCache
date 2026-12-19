@@ -284,10 +284,12 @@ class _FakeS3Request:
                     self.finished_future.set_exception(
                         RuntimeError(f"S3 HEAD 404 for {key_str}")
                     )
+                    _call_on_done(on_done, error=None, status_code=404)
                     return
                 if on_headers is not None:
                     on_headers(200, [("content-length", str(len(data)))])
                 self.finished_future.set_result(None)
+                _call_on_done(on_done, error=None, status_code=200)
 
             elif method == "DELETE":
                 with _BACKEND._lock:
