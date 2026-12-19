@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
+    get_request_tags,
 )
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -330,6 +331,8 @@ class ContextEntry:
             or shutdown. None retains current event behavior.
         worker_set_id: ID shared by workers that can be unregistered together.
         shard_geometry: Non-default shard geometry in kernel group order.
+        engine_id: Optional engine ID scoping the cache layout.
+        cache_identity_tags: Engine-wide KV request tags for SDK transfers.
     """
 
     cache_context: BaseCacheContext
@@ -343,6 +346,7 @@ class ContextEntry:
     worker_set_id: str | None = None
     shard_geometry: tuple[tuple[int, int], ...] = ()
     engine_id: str | None = None
+    cache_identity_tags: dict[str, str] = field(default_factory=dict)
     _running_retrieves: int = field(default=0, init=False, repr=False)
     _pending_retrieves: list[_RetrieveCompletion] = field(
         default_factory=list, init=False, repr=False
@@ -700,7 +704,7 @@ class LMCacheDrivenTransferModule(
 
         Returns:
             A dict containing registered GPU instance IDs and
-            per-instance KV cache layout metadata.
+            per-instance KV cache layout metadata and identity tags.
         """
         registered_gpu_ids: list[int] = []
         cache_context_meta: dict[str, dict] = {}
@@ -714,6 +718,7 @@ class LMCacheDrivenTransferModule(
                 "world_size": entry.world_size,
                 "chunk_size": entry.chunk_size,
                 "kv_cache_layout": ctx.report_status(),
+                "cache_identity_tags": dict(entry.cache_identity_tags),
             }
 
         return {
@@ -770,6 +775,7 @@ class LMCacheDrivenTransferModule(
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
+            engine_id: Optional engine ID scoping the cache layout.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -777,7 +783,8 @@ class LMCacheDrivenTransferModule(
         Raises:
             InvalidRequestError: If the profile conflicts with an active
                 registration, has invalid world/block geometry, or the engine
-                groups are not one full-attention block address space.
+                groups are not one full-attention block address space, identity
+                tags are invalid, or a retry changes the registered tags.
             ValueError: If the chunk size is invalid, conflicts with an
                 existing model layout, or the instance is already registered
                 with different metadata.
@@ -786,6 +793,15 @@ class LMCacheDrivenTransferModule(
         liveness refresh. Rejection leaves existing registrations untouched.
         """
         worker_set_id = worker_set_id or None
+        cache_identity_tags = (layout_hints or {}).get("cache_identity_tags", {})
+        if not isinstance(cache_identity_tags, dict):
+            raise InvalidRequestError("cache_identity_tags must be a dictionary")
+        try:
+            if len(get_request_tags(cache_identity_tags)) != len(cache_identity_tags):
+                raise ValueError("cache_identity_tags must use lmcache.tag.* keys")
+        except (AttributeError, ValueError) as err:
+            raise InvalidRequestError(str(err)) from err
+        cache_identity_tags = dict(cache_identity_tags)
         chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
         self._ctx.validate_chunk_size(chunk_size)
         if event_profile is not None:
@@ -866,6 +882,11 @@ class LMCacheDrivenTransferModule(
                         f"Instance {instance_id} is already registered with "
                         "different shard geometry"
                     )
+                if existing.cache_identity_tags != cache_identity_tags:
+                    raise InvalidRequestError(
+                        f"Instance {instance_id} is already registered with "
+                        "different KV identity tags"
+                    )
                 existing.last_seen = now
                 logger.info(
                     "Instance %d already registered; refreshing liveness",
@@ -943,6 +964,7 @@ class LMCacheDrivenTransferModule(
                 worker_set_id=worker_set_id,
                 shard_geometry=shard_geometry,
                 engine_id=engine_id,
+                cache_identity_tags=cache_identity_tags,
             )
 
         logger.info(
