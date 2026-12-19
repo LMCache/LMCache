@@ -34,11 +34,11 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _TIMEOUT,
     _get_chunk_size,
     _make_key,
-    _poll_prefetch_status,
     _query_checksum,
     _send_end_session,
     _send_lookup,
     _wait_for_result,
+    _wait_prefetch_status,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
@@ -323,6 +323,12 @@ class ServerBenchClient:
     def lookup(self, request: RequestContext) -> LookupResult:
         """Run LOOKUP and wait for its hit count.
 
+        The lookup blocks until the server finishes moving the hit from
+        lower tiers. A prefetch still running at the wait deadline, or an
+        RPC timeout, returns ``error="timeout"`` rather than counting the
+        lookup as a miss; the server may still complete the prefetch
+        afterwards.
+
         Args:
             request: Request to look up.
 
@@ -355,9 +361,20 @@ class ServerBenchClient:
                 error="timeout",
             )
 
-        hit_tokens = _poll_prefetch_status(req_client, lookup_key.request_id)
-        hit_chunks = 0 if hit_tokens is None else hit_tokens // self._chunk_size
+        hit_tokens = _wait_prefetch_status(req_client, lookup_key.request_id)
         latency_ms = (time.monotonic() - started_at) * 1000
+        if hit_tokens is None:
+            self._log(
+                "  [seq %d/%s] LOOKUP prefetch timeout (%.1f ms)"
+                % (request.sequence_id, request.request_kind, latency_ms)
+            )
+            return LookupResult(
+                hit_chunks=0,
+                total_chunks=request.total_chunks,
+                latency_ms=latency_ms,
+                error="timeout",
+            )
+        hit_chunks = hit_tokens // self._chunk_size
         self._log(
             "  [seq %d/%s] LOOKUP: %d/%d chunks hit (%.1f ms)"
             % (

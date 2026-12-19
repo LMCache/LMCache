@@ -1071,7 +1071,7 @@ pass reserves request-exclusive KV blocks and releases them when it finishes.
 The full RPC path exercised is::
 
    REGISTER_KV_CACHE → GET_CHUNK_SIZE → LOOKUP
-     → QUERY_PREFETCH_STATUS → RETRIEVE → STORE
+     → WAIT_PREFETCH_STATUS → RETRIEVE → STORE
      → END_SESSION
 
 Both transfer modes verify local buffers. In ``lmcache_driven`` mode, ``--url``
