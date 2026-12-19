@@ -34,6 +34,16 @@ logger = init_logger(__name__)
 DEFAULT_ENGINE_DRIVEN_COMMIT_WORKERS = 4
 
 
+def _set_commit_thread_device(copy_stream: Any) -> None:
+    """Thread-pool initializer: put a commit thread on the copy stream's device.
+    This function must not raise. On failure the thread stays on device 0.
+    """
+    try:
+        torch_dev.set_device(copy_stream.device)
+    except Exception:
+        logger.exception("Failed to set the device of an engine-driven commit thread")
+
+
 # TODO: async retrieve path TBD, but benefit might be very limited
 class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
     """Fully async engine-driven data transfer context (store-only async).
@@ -93,6 +103,8 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
         self._commit_executor: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=self._commit_workers,
             thread_name_prefix="lmcache_engine_driven_commit",
+            initializer=_set_commit_thread_device,
+            initargs=(self._copy_stream,),
         )
         self._inflight_lock = threading.Lock()
         self._inflight_gather_events: set[Any] = set()
