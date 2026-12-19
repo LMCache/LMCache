@@ -232,9 +232,11 @@ class CudaDeviceOps(DeviceOps):
         self._native_bound = True
         try:
             import lmcache.cuda_ops as native
-        except ImportError:
-            logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
-            return
+        except ImportError as exc:
+            if allow_torch_fallback():
+                logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
+                return
+            raise NativeOpsUnavailableError("lmcache.cuda_ops missing; ...") from exc
         self.bind_native(native)      # all CUDA/HIP native ops
 ```
 

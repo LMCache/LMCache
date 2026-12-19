@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # First Party
+from lmcache.v1.common.errors import NativeOpsUnavailableError
 from lmcache.v1.common.logging import init_logger
 
 # --------------------------
@@ -26,6 +27,8 @@ try:
 
     device_ops = resolve_device_ops(torch_device_type)
     __all__.append("device_ops")
+except NativeOpsUnavailableError:
+    raise
 except Exception as exc:
     logger.warning(
         "No compute backend loaded; CLI-only mode (torch/numba not installed). "

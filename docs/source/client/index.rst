@@ -310,19 +310,21 @@ Install the engine you actually run:
 Inside a worker process, ``LMCacheMPConnector`` fails fast when vLLM is absent;
 plugins and other engine adapters are skipped at registration instead.
 
-``cuda_ops`` extension warning on a stock wheel
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``cuda_ops`` extension missing
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Importing a wheel that does not ship the compiled CUDA ops logs this once:
+When CUDA is the active device and the installed wheel does not ship the
+compiled CUDA ops, importing ``lmcache`` fails fast:
 
 .. code-block:: text
 
-   WARNING: lmcache.cuda_ops compiled extension not found; CudaDeviceOps stays on the torch baseline
+   ImportError: lmcache.cuda_ops could not be imported: ... CudaDeviceOps requires the compiled extension ...
 
-That is expected for a plain wheel: the device ops fall back to the torch
-implementation. It matters only if you expected the native kernels, for example
-because you built with the CUDA extension profile; then check that the installed
-wheel is the one you built, as described below.
+The message includes the underlying import error, the torch version and how to
+install or rebuild the extension. The torch baseline is a development fallback,
+not a production path: set ``LMCACHE_ALLOW_TORCH_FALLBACK=1`` to keep it with a
+warning. Check that the installed wheel is the one you built, or is the flavor
+matching your PyTorch, as described below.
 
 Native library or runtime mismatch
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
