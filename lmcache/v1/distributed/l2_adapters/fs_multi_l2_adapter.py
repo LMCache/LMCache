@@ -149,18 +149,14 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
             )
         if isinstance(raw_paths, str):
             paths = [p.strip() for p in raw_paths.split(",")]
-        elif isinstance(raw_paths, list) and all(
-            isinstance(p, str) for p in raw_paths
-        ):
+        elif isinstance(raw_paths, list) and all(isinstance(p, str) for p in raw_paths):
             paths = [p.strip() for p in raw_paths]
         else:
             raise ValueError(
                 "paths must be a list of strings or a comma-separated string"
             )
         if not paths or any(not p for p in paths):
-            raise ValueError(
-                "paths must contain at least one non-empty directory"
-            )
+            raise ValueError("paths must contain at least one non-empty directory")
         seen: set[str] = set()
         for path in paths:
             if path in seen:
@@ -282,8 +278,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
         except KeyError:
             known = ", ".join(sorted(_SELECTION_ALGOS))
             raise ValueError(
-                f"unknown selection_algo {config.selection_algo!r}; "
-                f"known: {known}"
+                f"unknown selection_algo {config.selection_algo!r}; known: {known}"
             ) from None
         self._rng = random.Random(config.random_seed)
 
@@ -306,9 +301,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
         self._scan_disks()
 
         self._loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(
-            target=self._run_event_loop, daemon=True
-        )
+        self._loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._loop_thread.start()
 
         logger.info(
@@ -436,9 +429,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
     # ------------------------------------------------------------------
 
     def get_memory_tags(self) -> MemoryTags:
-        residency = (
-            MemoryResidency.REMOTE if self._shared else MemoryResidency.LOCAL
-        )
+        residency = MemoryResidency.REMOTE if self._shared else MemoryResidency.LOCAL
         return MemoryTags(MemorySegment.STORAGE, residency)
 
     # ------------------------------------------------------------------
@@ -533,9 +524,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
         if self._persist_enabled:
             logger.info("persist_enabled=True, keeping data files on disk")
         else:
-            logger.info(
-                "persist_enabled=False, deleting files written by this process"
-            )
+            logger.info("persist_enabled=False, deleting files written by this process")
             for disk_index, lru in enumerate(self._disk_lru):
                 for key, (_size, owned) in list(lru.items()):
                     if not owned:
@@ -544,9 +533,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                     try:
                         os.unlink(path)
                     except OSError:
-                        logger.exception(
-                            "FSMultiL2Adapter failed to remove %s", path
-                        )
+                        logger.exception("FSMultiL2Adapter failed to remove %s", path)
 
         self._store_efd.close()
         self._lookup_efd.close()
@@ -654,9 +641,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
         if batch:
             yield batch
 
-    def _find_existing_disk_sync(
-        self, key: ObjectKey, target: int
-    ) -> int | None:
+    def _find_existing_disk_sync(self, key: ObjectKey, target: int) -> int | None:
         """The disk whose canonical file for *key* exists, target first."""
         for disk in (target, *(d for d in range(self._num_disks) if d != target)):
             if self._final_path(disk, key).is_file():
@@ -665,7 +650,9 @@ class FSMultiL2Adapter(L2AdapterInterface):
 
     def _store_keys_sync(
         self, pairs: list[tuple[ObjectKey, MemoryObj, int]]
-    ) -> tuple[list[tuple[ObjectKey, int, int]], list[tuple[ObjectKey, int, int]], bool]:
+    ) -> tuple[
+        list[tuple[ObjectKey, int, int]], list[tuple[ObjectKey, int, int]], bool
+    ]:
         """Run one bounded batch on the executor thread.
 
         The dedup check (file exists on any disk) runs before
@@ -695,9 +682,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                     os.close(fd)
                 os.replace(tmp_path, file_path)
             except Exception:
-                logger.exception(
-                    "FSMultiL2Adapter failed to store %s", file_path
-                )
+                logger.exception("FSMultiL2Adapter failed to store %s", file_path)
                 failed = True
                 try:
                     os.unlink(tmp_path)
@@ -727,9 +712,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                         None, self._store_keys_sync, batch
                     )
                 except Exception:
-                    logger.exception(
-                        "FSMultiL2Adapter store task %s failed", task_id
-                    )
+                    logger.exception("FSMultiL2Adapter store task %s failed", task_id)
                     success = False
                     continue
                 success = success and not failed
@@ -755,9 +738,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
             await self._evict_disk_if_over(disk)
 
         with self._lock:
-            self._completed_store_tasks[task_id] = L2StoreResult(
-                success, bytes_written
-            )
+            self._completed_store_tasks[task_id] = L2StoreResult(success, bytes_written)
         self._store_efd.notify()
 
     def _record_stored(self, disk: int, key: ObjectKey, size: int) -> None:
@@ -809,9 +790,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
             except FileNotFoundError:
                 pass
             except OSError:
-                logger.exception(
-                    "FSMultiL2Adapter failed to evict %s", path
-                )
+                logger.exception("FSMultiL2Adapter failed to evict %s", path)
             self._notify_keys_deleted([key], [size])
 
     # ------------------------------------------------------------------
@@ -878,9 +857,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                         if key in lru:
                             lru.move_to_end(key)
             except Exception:
-                logger.exception(
-                    "FSMultiL2Adapter failed to load %s", key
-                )
+                logger.exception("FSMultiL2Adapter failed to load %s", key)
                 continue
 
         loaded_keys = [keys[i] for i in bitmap.get_indices_list()]
@@ -946,9 +923,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                 except FileNotFoundError:
                     continue
                 except Exception:
-                    logger.exception(
-                        "FSMultiL2Adapter failed to delete %s", path
-                    )
+                    logger.exception("FSMultiL2Adapter failed to delete %s", path)
                     continue
                 lru = self._disk_lru[disk]
                 if key in lru:

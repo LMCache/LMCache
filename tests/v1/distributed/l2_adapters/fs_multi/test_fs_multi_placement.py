@@ -145,9 +145,9 @@ def test_restoring_a_key_never_duplicates_files(disk_dirs: list[Path]) -> None:
     assert sum(len(_data_files(d)) for d in disk_dirs) == 8
     for key, payload in zip(keys, payloads, strict=True):
         # The file stayed on its original disk, unmoved, unchanged.
-        assert _find_disk(disk_dirs, key) == locations[key]
-        disk = disk_dirs[locations[key]]
-        assert (disk / encode_fs_filename(key)).read_bytes() == payload
+        disk = locations[key]
+        assert disk is not None
+        assert (disk_dirs[disk] / encode_fs_filename(key)).read_bytes() == payload
 
 
 def test_dedup_hit_backfills_the_index(disk_dirs: list[Path]) -> None:
@@ -165,9 +165,7 @@ def test_dedup_hit_backfills_the_index(disk_dirs: list[Path]) -> None:
         _store_and_wait(adp, [foreign], [b"y" * 32])
 
         # The dedup skipped the write: the existing file is untouched.
-        assert (
-            (disk_dirs[2] / encode_fs_filename(foreign)).read_bytes() == payload
-        )
+        assert (disk_dirs[2] / encode_fs_filename(foreign)).read_bytes() == payload
         # White-box: the adoption wrote the index entry.
         assert adp._key_disk.get(foreign) == 2
     finally:

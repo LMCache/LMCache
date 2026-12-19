@@ -115,7 +115,7 @@ def _lookup_and_wait(adp: FSMultiL2Adapter, keys: list[ObjectKey]) -> list[bool]
         if bitmap is not None:
             return [bitmap.test(i) for i in range(len(keys))]
         time.sleep(0.01)
-    pytest.fail("lookup task did not complete within 5s")
+    raise AssertionError("lookup task did not complete within 5s")
 
 
 def _load_and_wait(
@@ -128,7 +128,7 @@ def _load_and_wait(
         if bitmap is not None:
             return [bitmap.test(i) for i in range(len(keys))]
         time.sleep(0.01)
-    pytest.fail("load task did not complete within 5s")
+    raise AssertionError("load task did not complete within 5s")
 
 
 def _find_disk(disk_dirs: list[Path], key: ObjectKey) -> int | None:
@@ -228,9 +228,7 @@ def test_startup_scan_rebuilds_usage_and_mtime_order(disk_dirs: list[Path]) -> N
         assert all(_anywhere(disk_dirs, key) for key in newest_keys)
         # One file in, one file out: usage is unchanged.
         assert adp.get_usage().total_bytes_used == 8 * OLD_PAYLOAD
-        assert (
-            _lookup_and_wait(adp, [oldest_keys[fresh_disk], fresh]) == [False, True]
-        )
+        assert _lookup_and_wait(adp, [oldest_keys[fresh_disk], fresh]) == [False, True]
     finally:
         adp.close()
 

@@ -108,7 +108,7 @@ def _lookup_and_wait(adp: FSMultiL2Adapter, keys: list[ObjectKey]) -> list[bool]
         if bitmap is not None:
             return [bitmap.test(i) for i in range(len(keys))]
         time.sleep(0.01)
-    pytest.fail("lookup task did not complete within 5s")
+    raise AssertionError("lookup task did not complete within 5s")
 
 
 @pytest.fixture

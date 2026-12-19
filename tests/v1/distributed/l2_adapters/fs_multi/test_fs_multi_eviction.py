@@ -130,7 +130,7 @@ def _lookup_and_wait(adp: FSMultiL2Adapter, keys: list[ObjectKey]) -> list[bool]
         if bitmap is not None:
             return [bitmap.test(i) for i in range(len(keys))]
         time.sleep(0.01)
-    pytest.fail("lookup task did not complete within 5s")
+    raise AssertionError("lookup task did not complete within 5s")
 
 
 def _data_files(disk: Path) -> list[Path]:
@@ -185,8 +185,10 @@ def test_store_past_limit_evicts_oldest_per_disk(disk_dirs: list[Path]) -> None:
         on_disk_bytes = sum(
             p.stat().st_size for disk in disk_dirs for p in _data_files(disk)
         )
-        assert adp.get_usage().total_bytes_used == on_disk_bytes == (
-            len(survivors) * OBJECT_SIZE
+        assert (
+            adp.get_usage().total_bytes_used
+            == on_disk_bytes
+            == (len(survivors) * OBJECT_SIZE)
         )
     finally:
         adp.close()
@@ -203,9 +205,7 @@ def test_eviction_touches_only_the_over_limit_disk(disk_dirs: list[Path]) -> Non
     for i, key in enumerate(disk0_keys):
         _write_preexisting(disk_dirs[0], key, b"o" * OBJECT_SIZE, mtime=1000.0 + i)
     for i, key in enumerate(other_keys):
-        _write_preexisting(
-            disk_dirs[1 + i], key, b"x" * OBJECT_SIZE, mtime=5000.0 + i
-        )
+        _write_preexisting(disk_dirs[1 + i], key, b"x" * OBJECT_SIZE, mtime=5000.0 + i)
 
     adp = FSMultiL2Adapter(
         _config(disk_dirs, cap_files * OBJECT_SIZE / 2**30, random_seed=0)
@@ -247,9 +247,7 @@ def test_eviction_touches_only_the_over_limit_disk(disk_dirs: list[Path]) -> Non
 
 def test_restored_key_refreshes_recency(disk_dirs: list[Path]) -> None:
     # A three-file cap per disk.
-    adp = FSMultiL2Adapter(
-        _config(disk_dirs, 3 * OBJECT_SIZE / 2**30, random_seed=0)
-    )
+    adp = FSMultiL2Adapter(_config(disk_dirs, 3 * OBJECT_SIZE / 2**30, random_seed=0))
     try:
         # Store keys one at a time until two of them share a disk (five
         # keys over four disks guarantee a pair by pigeonhole).
