@@ -316,7 +316,10 @@ class BigtableL2Adapter(L2AdapterInterface):
             config.layer_group_size,
         )
         self._sharder = BigtablePayloadSharder(
-            config.num_layers, config.layer_group_size, config.kv_size
+            config.num_layers,
+            config.layer_group_size,
+            config.kv_size,
+            unsharded_qualifier=config.column_name,
         )
 
         # Eventfds for L2 adapter interface signaling
