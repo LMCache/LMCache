@@ -660,8 +660,8 @@ class PrefetchController(StorageControllerInterface):
 
         self._inflight_watermark = inflight_watermark
 
-        # Adapters being removed: adapter id -> event set once detached.
-        self._draining: dict[int, threading.Event] = {}
+        # Adapters being removed: adapter id -> events set once detached.
+        self._draining: dict[int, list[threading.Event]] = {}
 
         # Control-plane queue for runtime add/remove, used by the internal
         # loop thread
@@ -1158,9 +1158,13 @@ class PrefetchController(StorageControllerInterface):
                 if op.adapter_id not in self._l2_adapters:
                     op.done.set()
                     continue
+                waiters = self._draining.get(op.adapter_id)
+                if waiters is not None:
+                    waiters.append(op.done)
+                    continue
                 # Mark draining; new lookups skip it. The adapter stays
                 # registered so in-flight requests can still complete.
-                self._draining[op.adapter_id] = op.done
+                self._draining[op.adapter_id] = [op.done]
                 logger.info(
                     "PrefetchController draining adapter %d (no new lookups routed)",
                     op.adapter_id,
@@ -1200,9 +1204,10 @@ class PrefetchController(StorageControllerInterface):
                     poller.unregister(efd)
                 except (KeyError, OSError):
                     pass
-            done = self._draining.pop(adapter_id)
+            waiters = self._draining.pop(adapter_id)
             logger.info("PrefetchController detached adapter %d", adapter_id)
-            done.set()
+            for done in waiters:
+                done.set()
 
     # =========================================================================
     # Submission phase
