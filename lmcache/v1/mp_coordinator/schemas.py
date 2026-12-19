@@ -716,9 +716,11 @@ class PrefetchRequest(KeysOrTokensRequest):
 
     Attributes:
         instance_id: Identifier of the target MP server (must be registered).
+        engine_id: Optional layout registration to select on that server.
     """
 
     instance_id: str
+    engine_id: str | None = None
 
     @model_validator(mode="after")
     def _validate_one_setup(self) -> "PrefetchRequest":
