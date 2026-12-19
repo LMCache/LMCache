@@ -53,7 +53,8 @@ def test_migrate_to_shm_and_wrap_zero_copy_view():
 def test_migrate_normalizes_layout_in_place_on_caller_tensor():
     """Layout normalization must not detach migration from the caller's tensor.
 
-    ``attempt_permute_to_contiguous_view`` returns a *new view* object; the
+    ``attempt_permute_to_contiguous_view`` returns a view (or the input
+    itself when it is already contiguous); the
     migration must still re-point the caller's tensor (its storage, and its
     shape/stride to the stride-truthful layout) and key the unlink finalizer
     on it. Regression for the premature-unlink bug where the finalizer was
