@@ -80,6 +80,10 @@ class StoreListener(L1ManagerListener):
     list and signals an eventfd to wake up the controller's select.poll().
     """
 
+    # Eviction must not drop a written key before the loop has taken it
+    # (#5350); the loop releases the hold in ``_process_l1_changes``.
+    holds_written_keys = True
+
     def __init__(self) -> None:
         self._pending_keys: list[ObjectKey] = []
         # Keys deleted from L1 since the last pop. A pending key deleted
@@ -360,6 +364,11 @@ class StoreController(StorageControllerInterface):
         self._listener.notify()
         self._thread.join()
         self._cleanup_in_flight_tasks()
+        # Detach first, so that no key is held for this controller after the
+        # holds of the keys the loop never took are released.
+        self._l1_manager.unregister_listener(self._listener)
+        written, _ = self._listener.pop_pending_changes()
+        self._l1_manager.release_write_back_holds(written)
         self._listener.close()
         self._adapter_ctrl_efd.close()
         if StoreController._gauge_targets.get(self._l1_manager.config.tag) is self:
@@ -640,7 +649,12 @@ class StoreController(StorageControllerInterface):
                 )
             )
         if written:
-            self._process_new_keys(written)
+            try:
+                self._process_new_keys(written)
+            finally:
+                # Submitted keys are read-locked by now, and queued ones wait
+                # for the budget unlocked (#5863): the hold has done its job.
+                self._l1_manager.release_write_back_holds(written)
 
     def _process_new_keys(self, keys: list[ObjectKey]) -> None:
         """
