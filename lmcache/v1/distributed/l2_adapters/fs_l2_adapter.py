@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
 import ctypes
 import errno
+import itertools
 import os
+import secrets
 import threading
 
 if TYPE_CHECKING:
@@ -61,6 +63,9 @@ logger = init_logger(__name__)
 # at the transfer itself. Any of these means "use buffered I/O instead",
 # not "this key is lost". (ENOTSUP equals EOPNOTSUPP on Linux.)
 _DIRECT_IO_REFUSED_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP})
+
+_TMP_PREFIX = ".lmc_tmp_"
+_TMP_EXT = ".tmp"
 
 
 def _device_logical_block_size(path: Path) -> int:
@@ -264,9 +269,11 @@ class FSL2Adapter(L2AdapterInterface):
         self._base_path = Path(base)
         self._base_path.mkdir(parents=True, exist_ok=True)
 
-        # Temp-file strategy aligned with FSConnector:
-        # if relative_tmp_dir is set, write to a sub-dir;
-        # otherwise fall back to a .tmp suffix.
+        # Per-instance random nonce + monotonic sequence for unique temp files
+        # (safe across shared POSIX filesystems even when containers share PID 1).
+        self._tmp_nonce = secrets.token_hex(8)
+        self._tmp_seq = itertools.count()
+
         self._relative_tmp_dir: Optional[Path] = None
         if config.relative_tmp_dir is not None:
             self._relative_tmp_dir = Path(config.relative_tmp_dir)
@@ -530,21 +537,13 @@ class FSL2Adapter(L2AdapterInterface):
         path = self._key_to_path(key)
         return await aiofiles.os.path.exists(path)
 
-    def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
-        """Return ``(final_path, tmp_path)``.
-
-        When ``relative_tmp_dir`` is configured, the temp file
-        is placed under that sub-directory (same behaviour as
-        ``FSConnector._get_file_and_tmp_path``).  Otherwise a
-        ``.tmp`` suffix is used.
-        """
-        fname = encode_fs_filename(key)
-        final = self._base_path / fname
+    def _make_tmp_path(self) -> Path:
+        """Return a unique staging temp path under ``relative_tmp_dir`` or
+        ``base_path``."""
+        tmp_name = f"{_TMP_PREFIX}{self._tmp_nonce}_{next(self._tmp_seq)}{_TMP_EXT}"
         if self._relative_tmp_dir is not None:
-            tmp = self._base_path / self._relative_tmp_dir / fname
-        else:
-            tmp = final.with_suffix(".tmp")
-        return final, tmp
+            return self._base_path / self._relative_tmp_dir / tmp_name
+        return self._base_path / tmp_name
 
     # ---- O_DIRECT helpers -----------------------------------------------
 
@@ -614,37 +613,52 @@ class FSL2Adapter(L2AdapterInterface):
         with open(file_path, "rb") as f:
             return _readinto_full(f, dst_buf)
 
-    def _write_with_odirect(
-        self, file_path: Path, buf: Union[bytearray, memoryview, bytes]
-    ) -> None:
-        """Synchronous O_DIRECT write of *buf*.
+    # ---- store ----------------------------------------------------------
 
-        Falls back to a buffered write when *buf* is not aligned, or when
-        the filesystem refuses O_DIRECT. The buffered write starts over, so a
-        partial O_DIRECT write never survives. Any other error propagates.
+    def _stage(self, buf: bytearray | memoryview | bytes, flags: int) -> Path:
+        """Return a complete, closed staging file owned by this write.
 
-        Runs in an executor (not on the event loop).
+        Args:
+            buf: Raw bytes to publish.
+            flags: Additional open flags, e.g. O_DIRECT for aligned buffers.
+
+        Raises:
+            OSError: Creation, writing or closing failed. An exclusive open
+                failure never grants ownership of the existing path.
         """
-        if self._odirect_usable(file_path, buf):
+        path = self._make_tmp_path()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, 0o644)
+        complete = False
+        try:
             try:
-                fd = os.open(
-                    str(file_path),
-                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_DIRECT", 0),
-                    0o644,
-                )
-                try:
-                    _write_full(fd, buf)
-                finally:
-                    os.close(fd)
-                return
+                _write_full(fd, buf)
+            finally:
+                os.close(fd)
+            complete = True
+            return path
+        finally:
+            if not complete:
+                self._discard_staging(path)
+
+    def _discard_staging(self, path: Path) -> None:
+        """Best-effort cleanup must not abort the other keys in the batch."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Failed to remove staging file %s", path)
+
+    def _stage_for_store(
+        self, file_path: Path, buf: bytearray | memoryview | bytes
+    ) -> Path:
+        """Retry refused direct I/O on a fresh file, never a partial write."""
+        if self._use_odirect and self._odirect_usable(file_path, buf):
+            try:
+                return self._stage(buf, getattr(os, "O_DIRECT", 0))
             except OSError as e:
                 if e.errno not in _DIRECT_IO_REFUSED_ERRNOS:
                     raise
                 self._warn_refused("write", file_path, e)
-        with open(file_path, "wb") as f:
-            f.write(buf)
-
-    # ---- store ----------------------------------------------------------
+        return self._stage(buf, 0)
 
     def _store_keys_sync(
         self,
@@ -654,6 +668,7 @@ class FSL2Adapter(L2AdapterInterface):
 
         Runs on the executor thread: one open/write/replace per key, with the
         same skip-existing and failure-isolation rules as the per-key path.
+        Each writer owns a separate staging file until atomic publication.
         The file-exists check runs before ``byte_array`` is touched, so a key
         that is already on disk never depends on the source object.
 
@@ -663,34 +678,20 @@ class FSL2Adapter(L2AdapterInterface):
         sizes: list[int] = []
         failed = False
         for key, obj in pairs:
-            file_path, tmp_path = self._key_to_file_and_tmp_path(key)
+            file_path = self._key_to_path(key)
             if os.path.exists(file_path):
                 continue
             try:
                 buf = obj.byte_array
                 size = len(buf)
-                if self._use_odirect:
-                    self._write_with_odirect(tmp_path, buf)
-                else:
-                    fd = os.open(
-                        tmp_path,
-                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                        0o644,
-                    )
-                    try:
-                        _write_full(fd, buf)
-                    finally:
-                        os.close(fd)
-                os.replace(tmp_path, file_path)
+                tmp_path = self._stage_for_store(file_path, buf)
+                try:
+                    os.replace(tmp_path, file_path)
+                except OSError:
+                    self._discard_staging(tmp_path)
+                    raise
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    # Best-effort cleanup: the temp path may not exist, or a
-                    # pre-existing directory may occupy it. Never let cleanup
-                    # abort the rest of the batch.
-                    pass
                 failed = True
                 continue
             stored.append(key)

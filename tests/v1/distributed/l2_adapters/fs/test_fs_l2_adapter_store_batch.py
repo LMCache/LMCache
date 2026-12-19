@@ -19,6 +19,7 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
@@ -112,30 +113,36 @@ def test_store_batch_persists_every_key(
 def test_store_batch_does_not_hide_a_failed_key(
     adapter: tuple[FSL2Adapter, _Listener],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """One failed publication leaves the rest of its batch intact."""
     adp, listener = adapter
     keys = [_key(i) for i in range(8)]
-    payloads = [b"x" * 64 for _ in keys]
-    # Make the temp path of one key unusable: the write fails, but the rest of
-    # the batch is still expected to land.
-    blocked = adp._key_to_file_and_tmp_path(keys[3])[1]
-    blocked.mkdir(parents=True)
+    real_replace = os.replace
+    blocked = tmp_path / encode_fs_filename(keys[3])
 
-    assert not _store(adp, keys, payloads)
+    def fail_one(src: Path, dst: Path) -> None:
+        if dst == blocked:
+            raise OSError("simulated replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_one)
+    assert not _store(adp, keys, [b"x" * 64 for _ in keys])
 
     stored = set(dict(listener.stored))
     assert keys[3] not in stored
     assert len(stored) == len(keys) - 1
-    data_files = [p for p in Path(adp._base_path).iterdir() if p.suffix == ".data"]
-    assert len(data_files) == len(keys) - 1
+    assert set(tmp_path.iterdir()) == {tmp_path / encode_fs_filename(k) for k in stored}
 
 
 def test_store_batch_checks_existing_before_byte_array(
     adapter: tuple[FSL2Adapter, _Listener],
+    tmp_path: Path,
 ) -> None:
+    """A previously stored key does not need its source buffer again."""
     adp, listener = adapter
     key = _key(0)
-    adp._key_to_file_and_tmp_path(key)[0].write_bytes(b"already here")
+    (tmp_path / encode_fs_filename(key)).write_bytes(b"already here")
 
     task_id = adp.submit_store_task(
         [key], cast("list[MemoryObj]", [_Buf(b"new bytes", fail_on_byte_array=True)])
@@ -174,10 +181,12 @@ def test_store_batch_checks_the_byte_limit_before_adding(
 
 def test_store_batch_skips_an_existing_file(
     adapter: tuple[FSL2Adapter, _Listener],
+    tmp_path: Path,
 ) -> None:
+    """A duplicate store must preserve the previously published payload."""
     adp, listener = adapter
     key = _key(0)
-    final = adp._key_to_file_and_tmp_path(key)[0]
+    final = tmp_path / encode_fs_filename(key)
     final.write_bytes(b"already here")
 
     assert _store(adp, [key], [b"new bytes"])
