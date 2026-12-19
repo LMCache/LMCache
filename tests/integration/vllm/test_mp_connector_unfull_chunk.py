@@ -712,17 +712,22 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption(
         connector._add_unfull_chunk_stores(scheduler_output, tracker, metadata)
 
     assert not tracker.store_scheduled
+    history = MagicMock()
+    connector._recurrent_history = history
     if store_ended_before_finish:
         (tail,), _ = metadata.add_request_metadata.call_args
         connector.update_connector_output(_reports({tail.op.pin_id: 1}, num_workers=1))
         pool.free_blocks.assert_called_once_with(["boundary-state-block"])
         assert connector.request_finished(request, []) == (False, None)
+        history.finish_request.assert_called_once_with(request.request_id, False)
         return
     assert connector.request_finished(request, []) == (True, None)
+    history.finish_request.assert_called_once_with(request.request_id, False)
     connector.update_connector_output(
         SimpleNamespace(
             kv_cache_events=None,
             kv_connector_worker_meta=None,
+            finished_recving=set(),
             finished_sending={"req-0"},
         )
     )
@@ -849,20 +854,27 @@ def test_pin_outlives_an_aborted_request_until_it_is_sent():
 
 
 @pytest.mark.parametrize("ended_pins", [[], [4, 9]])
-def test_worker_reports_ended_pins_without_lazy_offload(ended_pins: list[int]):
+@pytest.mark.parametrize("receipts", [set(), {("request", "lease", 0)}])
+def test_worker_reports_ended_pins_without_lazy_offload(
+    ended_pins: list[int], receipts: set[tuple[str, str, int]]
+):
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector.lazy_offload = False
     connector.worker_adapter = MagicMock()
+    connector.worker_adapter.history_receipts = receipts.copy()
     connector.worker_adapter.pop_ended_pins.return_value = ended_pins
 
     meta = connector.build_connector_worker_meta()
 
     connector.worker_adapter.get_completed_store_requests.assert_not_called()
-    if not ended_pins:
+    assert not connector.worker_adapter.history_receipts
+    if not ended_pins and not receipts:
         assert meta is None
         return
     assert meta == LMCacheMPWorkerMetadata(
-        completed_store_requests={}, ended_pins={4: 1, 9: 1}
+        completed_store_requests={},
+        ended_pins=dict.fromkeys(ended_pins, 1),
+        history_receipts=receipts,
     )
 
 
@@ -992,6 +1004,8 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector._role = KVConnectorRole.SCHEDULER
     connector._store_pins = StorePins(num_workers=1)
     connector._reserve_last_token_for_lookup = True
+    connector._recurrent_history = None
+    connector._recurrent_groups = []
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16
     connector._boundary_state_groups = []
