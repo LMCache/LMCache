@@ -11,6 +11,7 @@ public interface.
 
 # Standard
 from collections.abc import Iterator
+from unittest.mock import MagicMock, call, patch
 import itertools
 
 # Third Party
@@ -26,6 +27,10 @@ from lmcache.v1.distributed.transfer_channel import (
 )
 from lmcache.v1.distributed.transfer_channel.factory import (
     register_transfer_channel_factory,
+)
+from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (
+    NixlTransferChannelClient,
+    NixlTransferChannelContext,
 )
 
 _name_counter = itertools.count()
@@ -74,6 +79,59 @@ def fake_type() -> Iterator[str]:
 
 def _l1_desc() -> L1MemoryDesc:
     return L1MemoryDesc(ptr=0, size=4096, align_bytes=256)
+
+
+def test_nixl_context_close_retries_only_failed_peers() -> None:
+    """Keep local memory registered until every peer has stopped DMA."""
+    module = NixlTransferChannelContext.__module__
+    with (
+        patch(f"{module}._load_nixl", return_value=(MagicMock(), MagicMock())),
+        patch(f"{module}.NixlTransferChannelServer"),
+    ):
+        context = NixlTransferChannelContext(_l1_desc(), "listen", "local")
+    first, second, healthy = MagicMock(), MagicMock(), MagicMock()
+    context.register_client("first", first)
+    context.register_client("second", second)
+    context.register_client("healthy", healthy)
+    first.close.side_effect = [RuntimeError("first busy"), None]
+    second.close.side_effect = [RuntimeError("second busy"), None]
+
+    with pytest.raises(RuntimeError, match="first busy"):
+        context.close()
+    healthy.close.assert_called_once()
+    assert context.get_num_connected_clients() == 2
+    context.agent.release_dlist_handle.assert_not_called()
+    context.agent.deregister_memory.assert_not_called()
+
+    context.close()
+    healthy.close.assert_called_once()
+    assert context.get_num_connected_clients() == 0
+    context.agent.release_dlist_handle.assert_called_once()
+    context.agent.deregister_memory.assert_called_once()
+
+
+def test_nixl_close_keeps_remote_descriptor_until_dma_stops() -> None:
+    """Even after a failed cancel, retry must release each resource only once."""
+    context = MagicMock()
+    client = NixlTransferChannelClient(context, "peer", MagicMock())
+    agent = context.agent
+    agent.make_prepped_xfer.side_effect = [1, 2, 3]
+    client.submit_write([], [])
+    task = client.submit_write([], [])
+    client.submit_write([], [])
+    busy = RuntimeError("still running")
+    agent.release_xfer_handle.side_effect = [busy, None, busy, None, None]
+    assert not client.cancel(task)
+    agent.release_xfer_handle.reset_mock()
+    with pytest.raises(RuntimeError, match="still running"):
+        client.close()
+    assert agent.release_xfer_handle.call_args_list == [call(1), call(2), call(3)]
+    agent.release_dlist_handle.assert_not_called()
+    agent.release_xfer_handle.reset_mock()
+    client.close()
+    client.close()
+    agent.release_dlist_handle.assert_called_once()
+    agent.release_xfer_handle.assert_called_once_with(2)
 
 
 def test_get_before_initialize_raises_runtime_error(fake_type):

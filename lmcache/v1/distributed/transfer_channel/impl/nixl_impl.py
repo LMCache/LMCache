@@ -110,7 +110,7 @@ class NixlTransferChannelClient(TransferChannelClient):
         remote_dlist_handle: "nixl_prepped_dlist_handle",
     ):
         self._ctx = context
-        self._remote_agent_name = remote_agent_name
+        self.remote_registration_id = remote_agent_name
         self._remote_handle = remote_dlist_handle
 
         self._task_counter = 0
@@ -228,19 +228,22 @@ class NixlTransferChannelClient(TransferChannelClient):
             server-side teardown needs to be done by other ways (if needed).
         """
         with self._lock:
-            tasks = list(self._tasks.values())
-            self._tasks.clear()
-        for handle, _ in tasks:
-            try:
-                self._ctx.agent.release_xfer_handle(handle)
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
-        if self._remote_handle is not None:
-            try:
+            # A failed release can mean DMA is still live. Keep that handle
+            # and the remote descriptor until a later close can stop it.
+            first_error: Exception | None = None
+            for task_id, (handle, _) in list(self._tasks.items()):
+                try:
+                    self._ctx.agent.release_xfer_handle(handle)
+                except Exception as exc:  # noqa: BLE001 - NIXL may still be running DMA
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    del self._tasks[task_id]
+            if first_error is not None:
+                raise first_error
+            if self._remote_handle is not None:
                 self._ctx.agent.release_dlist_handle(self._remote_handle)
-            except Exception:  # noqa: BLE001
-                pass
-            self._remote_handle = None
+                self._remote_handle = None
 
     def _submit_transfer(
         self,
@@ -411,6 +414,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         backends = backends if backends else ["UCX"]
 
         self.agent_name = str(uuid.uuid4())
+        self.registration_id = self.agent_name
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
 
         # Local regions by id. L1 is registered first and is the only one
@@ -617,29 +621,36 @@ class NixlTransferChannelContext(TransferChannelContext):
                 ``get_transfer_channel_client``.
         """
         with self._lock:
-            client = self._clients.pop(peer_advertise_url, None)
-        if client is None:
-            return
-        try:
-            client.close()
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            logger.exception(
-                "Error closing transfer channel client for %s", peer_advertise_url
-            )
+            client = self._clients.get(peer_advertise_url)
+            if client is not None:
+                client.close()
+                del self._clients[peer_advertise_url]
 
     ############################################################
     # Cleanup
     ############################################################
     def close(self) -> None:
+        """Stop the server and close all peers before freeing local memory.
+
+        Re-raise the first peer error after trying every peer. Failed peers
+        and local registrations remain available for retry while DMA may run.
+        """
         with self._lock:
             server = self._server
-            clients = list(self._clients.values())
-            self._clients.clear()
 
         if server is not None:
             server.close()
-        for client in clients:
-            client.close()
+        with self._lock:
+            peers = list(self._clients)
+        first_error: Exception | None = None
+        for peer in peers:
+            try:
+                self.remove_transfer_channel_client(peer)
+            except Exception as exc:  # noqa: BLE001 - defer until all peers are tried
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
         for region in list(self.local_handles):
             try:

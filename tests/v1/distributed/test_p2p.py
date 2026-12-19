@@ -194,9 +194,9 @@ def test_independent_peer_channel(
     """P2P has its own port and lifetime with either worker transport."""
     keys = [ObjectKey(b"chunk", "model", 0)]
     layouts = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
-    addresses = [TransferChannelAddress(offset=8, size=16)]
+    addresses = [TransferChannelAddress(offset=8, size=16, registration_id="peer-a")]
     write_addresses = [
-        TransferChannelAddress(offset=4096, size=16),
+        TransferChannelAddress(offset=4096, size=16, registration_id="peer-a"),
         TransferChannelAddress(offset=-1, size=0),
     ]
     unlocked = []
@@ -230,8 +230,12 @@ def test_independent_peer_channel(
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_finish_write(
-            self, keys: list[ObjectKey], succeeded: list[bool]
+            self,
+            keys: list[ObjectKey],
+            succeeded: list[bool],
+            registration_id: str = "",
         ) -> list[bool]:
+            assert registration_id == "peer-a"
             assert [key.chunk_hash for key in keys] == [b"a", b"b"]
             return [not flag for flag in succeeded]
 
@@ -291,7 +295,9 @@ def test_independent_peer_channel(
         assert client.p2p_reserve_write(write_keys, layouts[0]).result(5) == (
             write_addresses
         )
-        assert client.p2p_finish_write(write_keys, [True, False]).result(5) == [
+        assert client.p2p_finish_write(write_keys, [True, False], "peer-a").result(
+            5
+        ) == [
             False,
             True,
         ]

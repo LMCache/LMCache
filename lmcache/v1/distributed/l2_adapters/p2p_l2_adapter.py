@@ -16,28 +16,30 @@ a periodic pulse and the prefetch loop never blocks on a peer RPC. The
 transfer-channel read exposes no completion fd, so the load event fd (and a
 lookup whose result was not ready yet) is pulsed by the
 ``PeriodicEventNotifier`` singleton and re-polled through ``query_*``; so is
-the store fd when writes are enabled. A store does not wait for a pulse to act
-on an RPC answer: the answer's callback moves the store on.
+the store fd when writes are enabled. These pulses also advance tasks waiting
+for a first connection. A connected store submits directly in the callback.
 
 Thread model: the lookup / load / unlock calls all come from the single
 prefetch-controller loop thread, and the store calls come from the
-store-controller loop thread. The two paths share no mutable state of this
-class (each owns its own task-id counter and bookkeeping dicts). Lookup RPC
+store-controller loop thread. They share a connection attempt per peer. Lookup RPC
 completions run on the gRPC channel's thread (or on the sending thread when
 the call is already done), so lookup task state is guarded by a lock. With
 writes enabled, the answer to a store's reservation is handled on the request
 client's receive thread, so the store bookkeeping is guarded by a lock too.
-The request client and the transfer-channel client lock internally.
+The controller initializes the transfer context after L2 adapters are built.
+Only the handshake worker waits for a peer, never either loop or a callback.
 """
 
 # Standard
 from abc import abstractmethod
 from collections import deque
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, cast
+from typing import Any, Callable, ClassVar, Iterable, cast
 import functools
 import itertools
+import math
 import threading
 import time
 
@@ -61,6 +63,10 @@ from lmcache.v1.distributed.l2_adapters.config import (
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
+from lmcache.v1.distributed.transfer_channel.abstract import (
+    TransferChannelClient,
+    TransferChannelContext,
+)
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
 from lmcache.v1.transport.errors import (
@@ -74,6 +80,195 @@ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 logger = init_logger(__name__)
 
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+# Failed attempts are shared until the retry deadline, including by new stores.
+_HANDSHAKE_BACKOFF_INITIAL_S = 1.0
+_HANDSHAKE_BACKOFF_MAX_S = 30.0
+_HANDSHAKE_BACKOFF_MAX_EXPONENT = math.ceil(
+    math.log2(_HANDSHAKE_BACKOFF_MAX_S / _HANDSHAKE_BACKOFF_INITIAL_S)
+)
+
+
+def _handshake_backoff_s(failures: int) -> float:
+    """Return the delay before the handshake that follows ``failures`` misses.
+
+    The exponent is capped first: ``2 ** n`` overflows a float after 1,024
+    consecutive failures, which would skip the retry deadline entirely.
+
+    Args:
+        failures: Consecutive failed handshakes so far, at least 1.
+
+    Returns:
+        The delay in seconds, at most ``_HANDSHAKE_BACKOFF_MAX_S``.
+    """
+    exponent = min(failures - 1, _HANDSHAKE_BACKOFF_MAX_EXPONENT)
+    return min(_HANDSHAKE_BACKOFF_INITIAL_S * 2**exponent, _HANDSHAKE_BACKOFF_MAX_S)
+
+
+_Connection = tuple[TransferChannelContext, TransferChannelClient]
+_Handshake = Future[_Connection | None]
+
+
+class _PeerChannel:
+    """One lazy connection per advertised URL in the process-wide context.
+
+    Configured and discovered adapters can overlap. Only the last owner may
+    remove the canonical client, which can also be created by an inbound dial.
+    The registry lock protects ownership; the per-peer lock protects attempts
+    and backoff. Neither lock is held during the handshake.
+    """
+
+    _registry: ClassVar[dict[str, "_PeerChannel"]] = {}
+    _registry_lock = threading.Lock()
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._owners = 0
+        self._lock = threading.Lock()
+        self._attempt: _Handshake | None = None
+        self._users = 0
+        self._retired = False
+        self._failures = 0
+        self._retry_at = 0.0
+
+    @classmethod
+    def acquire(cls, url: str) -> "_PeerChannel":
+        """Retain the channel for ``url`` without touching the local context."""
+        with cls._registry_lock:
+            if url not in cls._registry:
+                cls._registry[url] = cls(url)
+            channel = cls._registry[url]
+            channel._owners += 1
+            return channel
+
+    @property
+    def failures(self) -> int:
+        """Return consecutive failed handshakes, not the number of waiters."""
+        with self._lock:
+            return self._failures
+
+    def connect(self) -> _Handshake:
+        """Return the current attempt, starting a worker only on a cold dial.
+
+        A completed future resolves to the context/client pair or to None
+        on failure. A retry never changes a previous waiter's outcome. Pair
+        each task's call with finish() when it no longer needs the client.
+        """
+        with self._lock:
+            attempt = self._attempt
+            if (
+                attempt is not None
+                and attempt.done()
+                and time.monotonic() < self._retry_at
+            ):
+                self._users += 1
+                return attempt
+            if self._retired:
+                if self._users or (attempt is not None and not attempt.done()):
+                    unavailable: _Handshake = Future()
+                    unavailable.set_result(None)
+                    return unavailable
+            elif attempt is not None and (
+                not attempt.done() or attempt.result() is not None
+            ):
+                self._users += 1
+                return attempt
+            refresh = self._retired
+            self._retired = False
+            attempt = Future()
+            self._attempt = attempt
+            self._users = 1
+            worker = threading.Thread(
+                target=self._connect,
+                args=(attempt, refresh),
+                name="p2p-handshake",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except RuntimeError:
+                logger.exception("Cannot start handshake worker for %s", self._url)
+                self._retired = refresh
+                attempt.set_result(None)
+            return attempt
+
+    def finish(self, attempt: _Handshake | None) -> None:
+        """Release a task's interest in the current client, if any."""
+        if attempt is None:
+            return
+        with self._lock:
+            if self._attempt is attempt:
+                self._users -= 1
+
+    def retire(self) -> None:
+        """Stop admitting work to a stale registration without cancelling users."""
+        with self._lock:
+            self._retired = True
+
+    def release(self) -> None:
+        """Release one owner after it stops submissions.
+
+        Only teardown waits for a dial. Recheck ownership after waiting:
+        another adapter can join the same URL while the worker finishes.
+        A failed removal retains the last reference so close can retry.
+        """
+        while True:
+            with self._registry_lock:
+                if self._owners > 1:
+                    self._owners -= 1
+                    # A discovered peer can restart under the configured URL.
+                    self.retire()
+                    return
+                with self._lock:
+                    attempt = self._attempt
+                if attempt is None or attempt.done():
+                    connection = attempt.result() if attempt is not None else None
+                    if connection is not None:
+                        context = connection[0]
+                    else:
+                        try:
+                            context = get_transfer_channel_context()
+                        except RuntimeError:
+                            # Closed before startup or after context shutdown.
+                            context = None
+                    if context is not None:
+                        # Removal may fail midway through DMA cleanup. Never
+                        # lend that client to a new owner before the retry.
+                        self.retire()
+                        context.remove_transfer_channel_client(self._url)
+                    del self._registry[self._url]
+                    return
+            attempt.result()
+
+    def _connect(self, attempt: _Handshake, refresh: bool) -> None:
+        """Publish one outcome at the worker boundary; never touch task buffers."""
+        try:
+            context = get_transfer_channel_context()
+        except RuntimeError:
+            # Local initialization is independent of peer health and backoff.
+            logger.exception("Transfer context unavailable for %s", self._url)
+            if refresh:
+                self.retire()
+            attempt.set_result(None)
+            return
+        try:
+            if refresh:
+                context.remove_transfer_channel_client(self._url)
+                refresh = False
+            client = context.get_transfer_channel_client(self._url)
+        except Exception:
+            # Transport, protocol decoding and native binding exceptions vary.
+            # Never let a failed dial escape into a mixed prefetch or an RPC.
+            logger.exception("P2P transfer channel handshake to %s failed", self._url)
+            with self._lock:
+                self._retired |= refresh
+                self._failures += 1
+                self._retry_at = time.monotonic() + _handshake_backoff_s(self._failures)
+                attempt.set_result(None)
+        else:
+            with self._lock:
+                self._failures = 0
+                self._retry_at = 0.0
+                attempt.set_result((context, client))
 
 
 @dataclass
@@ -93,10 +288,12 @@ class _LookupTask:
 @dataclass
 class _LoadTask:
     keys: list[ObjectKey]
-    read_task_id: int
     deadline: float
-    objects: list[MemoryObj] = field(default_factory=list)
-    failed: bool = False
+    objects: list[MemoryObj]
+    remote_addresses: list[TransferChannelAddress]
+    # No attempt for an invalid lookup. No read id until DMA is submitted.
+    handshake: _Handshake | None = None
+    read_task_id: int | None = None
 
 
 @dataclass
@@ -106,9 +303,11 @@ class _StoreTask:
     keys: list[ObjectKey]
     objects: list[MemoryObj]
     deadline: float
-    reserve_future: MessagingFuture[list[TransferChannelAddress]]
     reserved_keys: list[ObjectKey] = field(default_factory=list)
     """ Keys the peer reserved a buffer for, in request order. """
+    sources: list[MemoryObj] = field(default_factory=list)
+    remote_addresses: list[TransferChannelAddress] = field(default_factory=list)
+    handshake: _Handshake | None = None
     write_task_id: int | None = None
     """ Transfer-channel task writing ``reserved_keys``; set once submitted. """
     commit_future: MessagingFuture[list[bool]] | None = None
@@ -416,8 +615,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._stores_need_polling():
                 polled_events.append(self._store_efd)
             for event in polled_events:
-                notifier.register_fd(event.fileno())
-                resources.callback(_unregister_from_notifier, event.fileno())
+                # Only eventfd shares a descriptor for polling and signaling.
+                signal_fd = event.notify_fileno()
+                notifier.register_fd(signal_fd)
+                resources.callback(_unregister_from_notifier, signal_fd)
             self._register_peer_region()
             self._resources = resources.pop_all()
 
@@ -1058,6 +1259,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # Prefetch-loop-thread state (load), set before the base constructor
         # runs the region hook so nothing is acquired after it returns.
         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
+        self._load_lock = threading.Lock()
         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
         # Per key, how many lookup hits have not been unlocked yet.
         self._locked_lookups: dict[ObjectKey, int] = {}
@@ -1072,28 +1274,38 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
         self._store_tasks: dict[L2TaskId, _StoreTask] = {}
-        self._store_lock = threading.Lock()
+        # A ready commit may run its callback inline under this lock.
+        self._store_lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self._closing = False
         super().__init__(config)
 
     def _register_peer_region(self) -> None:
-        """Get or create the transfer-channel client for the configured peer.
-
-        The client performs the handshake that imports the peer's registered
-        region, or reuses one the peer's own connection already created.
-        """
-        self._tc_context = get_transfer_channel_context()
-        self._tc_client = self._tc_context.get_transfer_channel_client(
+        """Claim the peer URL without requiring a local context at startup."""
+        self._channel = _PeerChannel.acquire(
             self._config.peer_transfer_channel_server_url
         )
 
     def _unregister_peer_region(self) -> None:
-        """Drop the peer's transfer-channel client through the context.
+        """Stop submissions before releasing the channel, even on a late dial."""
+        with self._load_lock, self._store_lock:
+            self._closing = True
+            for task in self._store_tasks.values():
+                if task.reserved_keys and task.write_task_id is None:
+                    self._discard_reserved_buffers(task)
+                elif task.write_task_id is not None and task.commit_future is None:
+                    self._protect_write_sources(task.sources)
+                self._channel.finish(task.handshake)
+            for task_id, load in self._load_tasks.items():
+                self._channel.finish(load.handshake)
+            self._store_tasks.clear()
+            self._load_tasks.clear()
+        self._channel.release()
 
-        Called by ``close`` after controllers stop submissions and drain reads.
-        """
-        self._tc_context.remove_transfer_channel_client(
-            self._config.peer_transfer_channel_server_url
-        )
+    def close(self) -> None:
+        """Serialize teardown and allow a failed channel removal to be retried."""
+        with self._close_lock:
+            super().close()
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Release peer reservations and discard their cached transfer addresses.
@@ -1120,8 +1332,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
     ) -> L2TaskId:
         """Start storing the objects into the peer's L1.
 
-        Only asks the peer to reserve buffers. The transfer starts as soon
-        as the peer answers, and the commit follows the transfer. With
+        Only asks the peer to reserve buffers. The transfer starts when
+        both the reservation and channel are ready. With
         writes disabled the task completes at once as a 0-byte success.
 
         Args:
@@ -1138,10 +1350,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if not self._config.write_enabled:
             return super().submit_store_task(keys, objects)
 
+        deadline = time.monotonic() + self._config.store_timeout_s
         with self._store_lock:
             task_id = self._next_store_task_id
             self._next_store_task_id += 1
-            if self._closed:
+            if self._closing:
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
                 return task_id
 
@@ -1152,8 +1365,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             self._store_tasks[task_id] = _StoreTask(
                 keys=keys,
                 objects=objects,
-                deadline=time.monotonic() + self._config.store_timeout_s,
-                reserve_future=reserve_future,
+                deadline=deadline,
             )
         # Registered outside the lock: an already answered request runs the
         # callback right here, and the callback takes the lock.
@@ -1180,6 +1392,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             for task_id, task in list(self._store_tasks.items()):
                 result = self._advance_store_task(task, now)
                 if result is not None:
+                    self._channel.finish(task.handshake)
                     del self._store_tasks[task_id]
                     completed[task_id] = result
         return completed
@@ -1193,53 +1406,119 @@ class P2PL2Adapter(PeerL2AdapterBase):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        task_id = self._next_task_id
-        self._next_task_id += 1
+        """Read each key from the peer into its object.
 
-        remote_addresses: list[TransferChannelAddress] = []
-        for key in keys:
-            addr = self._remote_addresses.get(key)
-            if addr is None or not addr.is_valid():
-                logger.warning(
-                    "P2P load task %d has a missing/invalid remote address; "
-                    "treating as a failure",
-                    task_id,
-                )
-                self._load_tasks[task_id] = _LoadTask(
-                    keys=keys, read_task_id=-1, deadline=0.0, failed=True
-                )
+        A cold connection is started asynchronously. The deadline includes
+        connection setup. A key without a usable address, or a peer whose channel
+        cannot be reached, yields a task whose result is a miss for every key.
+        The lookup may still hit while the handshake to the peer is backed off,
+        and only this adapter's keys miss.
+
+        Args:
+            keys: Keys to read, each with an address from a prior lookup.
+            objects: The local objects to read into, one per key.
+
+        Returns:
+            The load task id.
+        """
+        deadline = time.monotonic() + self._config.load_timeout_s
+        with self._load_lock:
+            task_id = self._next_task_id
+            self._next_task_id += 1
+            task = _LoadTask(keys, deadline, list(objects), [])
+            self._load_tasks[task_id] = task
+            if self._closing:
                 return task_id
-            remote_addresses.append(addr)
-
-        local_addresses = self._tc_context.get_transfer_channel_address(
-            [(obj.shm_offset, obj.shm_byte_length) for obj in objects]
-        )
-        read_task_id = self._tc_client.submit_read(
-            local_addresses,
-            remote_addresses,  # type: ignore
-        )
-
-        self._load_tasks[task_id] = _LoadTask(
-            keys=keys,
-            read_task_id=read_task_id,
-            deadline=time.monotonic() + self._config.load_timeout_s,
-            objects=list(objects),
-        )
-        return task_id
+            for key in keys:
+                addr = self._remote_addresses.get(key)
+                if addr is None or not addr.is_valid():
+                    return task_id
+                task.remote_addresses.append(addr)
+            task.handshake = self._channel.connect()
+            if task.handshake.done():
+                connection = task.handshake.result()
+                if connection is not None:
+                    self._submit_read(task, connection)
+            return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
-        task = self._load_tasks.get(task_id)
-        if task is None:
-            return None
-        if task.failed:
-            del self._load_tasks[task_id]
+        """Advance a pending handshake or read without waiting.
+
+        Args:
+            task_id: Load returned by ``submit_load_task``.
+
+        Returns:
+            The one-shot hit bitmap, or None if pending or already consumed.
+        """
+        with self._load_lock:
+            task = self._load_tasks.get(task_id)
+            if task is None:
+                return None
+            result = self._poll_load(task_id, task)
+            if result is not None:
+                self._channel.finish(task.handshake)
+                del self._load_tasks[task_id]
+            return result
+
+    def _submit_read(self, task: _LoadTask, connection: _Connection) -> None:
+        """Submit only while the original load budget still covers this read."""
+        context, client = connection
+        if not self._matches_registration(client, task.remote_addresses):
+            self._channel.finish(task.handshake)
+            task.handshake = None
+            return
+        try:
+            local = context.get_transfer_channel_address(
+                [(obj.shm_offset, obj.shm_byte_length) for obj in task.objects]
+            )
+            if time.monotonic() < task.deadline:
+                task.read_task_id = client.submit_read(local, task.remote_addresses)
+        except (RuntimeError, OSError, ValueError):
+            # A refused submit has no DMA id. Do not retry on the next pulse.
+            logger.exception(
+                "P2P read submission failed for %s", self._config.peer_mq_server_url
+            )
+            self._channel.retire()
+            self._channel.finish(task.handshake)
+            task.handshake = None
+
+    def _matches_registration(
+        self, client: TransferChannelClient, addresses: list[TransferChannelAddress]
+    ) -> bool:
+        """Offsets are relative to the registration that granted them."""
+        for address in addresses:
+            if (
+                address.registration_id
+                and address.registration_id != client.remote_registration_id
+            ):
+                self._channel.retire()
+                logger.warning(
+                    "Stale registration for %s", self._config.peer_mq_server_url
+                )
+                return False
+        return True
+
+    def _poll_load(self, task_id: L2TaskId, task: _LoadTask) -> Bitmap | None:
+        """Consume at most one result under the load lock."""
+        if task.handshake is None or time.monotonic() >= task.deadline:
+            if task.read_task_id is not None:
+                self._channel.retire()
             return Bitmap(len(task.keys))
-        if time.monotonic() > task.deadline:
-            del self._load_tasks[task_id]
-            logger.warning("P2P load task %d timed out; treating as a failure", task_id)
+        if not task.handshake.done():
+            return None
+        connection = task.handshake.result()
+        if connection is not None and task.read_task_id is None:
+            self._submit_read(task, connection)
+        if connection is None or task.read_task_id is None:
             return Bitmap(len(task.keys))
 
-        result = self._tc_client.query_status(task.read_task_id)
+        _, client = connection
+        try:
+            result = client.query_status(task.read_task_id)
+        except (RuntimeError, OSError, KeyError):
+            logger.exception("P2P read status failed for load task %d", task_id)
+            self._channel.retire()
+            return Bitmap(len(task.keys))
         if not result.is_finished():
             return None
 
@@ -1253,7 +1532,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
         with self._loaded_lock:
             self._loaded_objects += loaded_objects
             self._loaded_bytes += loaded_bytes
-        del self._load_tasks[task_id]
+        if not all(result.succeeded_mask):
+            self._channel.retire()
         return bitmap
 
     # --------------------
@@ -1264,19 +1544,33 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Return the memory tags of this adapter: a peer's DRAM L1."""
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
-    def report_status(self) -> dict:
-        """Return the peer endpoint and load/store state."""
-        with self._store_lock:
-            in_flight_stores = len(self._store_tasks)
+    def report_status(self) -> dict[str, Any]:
+        """Return peer health and task counts without waiting for a handshake.
+
+        A store stays in flight during its handshake. Health reflects the
+        last completed handshake and whether lookups are being skipped.
+
+        Returns:
+            Peer endpoints, health, consecutive handshake failures, in-flight
+            task counts and write enablement.
+        """
         with self._loaded_lock:
             loaded_objects, loaded_bytes = self._loaded_objects, self._loaded_bytes
+        handshake_failures = self._channel.failures
+        with self._store_lock:
+            in_flight_stores = len(self._store_tasks)
+        with self._load_lock:
+            in_flight_loads = len(self._load_tasks)
+        status = super().report_status()
         return {
-            **super().report_status(),
+            **status,
+            "is_healthy": status["is_healthy"] and handshake_failures == 0,
+            "handshake_failures": handshake_failures,
             "type": "P2PL2Adapter",
             "peer_transfer_channel_server_url": (
                 self._config.peer_transfer_channel_server_url
             ),
-            "in_flight_loads": len(self._load_tasks),
+            "in_flight_loads": in_flight_loads,
             "loaded_objects": loaded_objects,
             "loaded_bytes": loaded_bytes,
             "write_enabled": self._config.write_enabled,
@@ -1293,7 +1587,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         keys: list[ObjectKey],
         reserve_future: MessagingFuture[list[TransferChannelAddress]],
     ) -> None:
-        """Start a store's transfer as soon as the peer answered its reservation.
+        """Accept granted buffers and start the transfer if already connected.
 
         Args:
             task_id: The store the reservation belongs to.
@@ -1302,25 +1596,29 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         Note:
             Runs on the thread that completed the request, normally the
-            request client's receive thread, so the store does not wait for
-            the next pulse of the store loop. When the store already failed
-            at its deadline, the buffers a late answer reserved are handed
-            back to the peer at once instead of staying reserved until the
-            peer's write TTL.
+            request client's receive thread. Never wait for a connection
+            here. A late answer to a timed-out store returns granted buffers
+            immediately instead of waiting for the peer's write TTL.
         """
         with self._store_lock:
-            if self._closed:
+            if self._closing:
+                # The last owner may still be draining a handshake. Serialize
+                # a late discard with the base class closing the RPC client.
+                with self._lookup_lock:
+                    if not self._closed:
+                        self._discard_late_reservation(keys, reserve_future)
                 return
             task = self._store_tasks.get(task_id)
             if task is None:
                 self._discard_late_reservation(keys, reserve_future)
                 return
-            result = self._start_transfer(task, reserve_future)
+            result = self._accept_reservation(task, reserve_future)
             if result is None:
                 return
+            self._channel.finish(task.handshake)
             del self._store_tasks[task_id]
             self._completed_store_tasks[task_id] = result
-        self._store_efd.notify()
+            self._store_efd.notify()
 
     def _discard_late_reservation(
         self,
@@ -1338,11 +1636,30 @@ class P2PL2Adapter(PeerL2AdapterBase):
         except REQUEST_FAILURES:
             # The request itself failed, so the peer reserved nothing.
             return
-        reserved = [
-            key for key, addr in zip(keys, addresses, strict=True) if addr.is_valid()
-        ]
+        reserved = []
+        registration_id = ""
+        for key, addr in zip(keys, addresses, strict=True):
+            if addr.is_valid():
+                reserved.append(key)
+                registration_id = addr.registration_id
         if reserved:
-            self._req_client.p2p_finish_write(reserved, [False] * len(reserved))
+            self._finish_write(reserved, [False] * len(reserved), registration_id)
+
+    def _discard_reserved_buffers(self, task: _StoreTask) -> None:
+        """Tell the peer to discard only the buffers it actually reserved."""
+        self._finish_write(
+            task.reserved_keys,
+            [False] * len(task.reserved_keys),
+            task.remote_addresses[0].registration_id,
+        )
+
+    def _finish_write(
+        self, keys: list[ObjectKey], succeeded: list[bool], registration_id: str
+    ) -> MessagingFuture[list[bool]]:
+        """One reservation reply always belongs to one server registration."""
+        if registration_id:
+            return self._req_client.p2p_finish_write(keys, succeeded, registration_id)
+        return self._req_client.p2p_finish_write(keys, succeeded)
 
     def _on_commit_answered(self, commit_future: MessagingFuture[list[bool]]) -> None:
         """Wake the store loop to collect a store whose commit was answered.
@@ -1350,8 +1667,9 @@ class P2PL2Adapter(PeerL2AdapterBase):
         Args:
             commit_future: The answered commit request.
         """
-        if not self._closed:
-            self._store_efd.notify()
+        with self._store_lock:
+            if not self._closing:
+                self._store_efd.notify()
 
     def _advance_store_task(self, task: _StoreTask, now: float) -> L2StoreResult | None:
         """Take one store as far as it can go without waiting.
@@ -1365,25 +1683,25 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """
         if task.commit_future is not None:
             return self._check_commit(task, task.commit_future, now)
-        if task.write_task_id is not None:
-            return self._check_write(task, task.write_task_id, now)
-        # Still waiting for the reservation; its callback starts the transfer.
-        return self._fail_store_if_expired(task, now, "reservation")
+        if task.handshake is None:
+            return self._fail_store_if_expired(task, now, "reservation")
+        return self._advance_transfer(task, task.handshake, now)
 
-    def _start_transfer(
+    def _accept_reservation(
         self,
         task: _StoreTask,
         reserve_future: MessagingFuture[list[TransferChannelAddress]],
     ) -> L2StoreResult | None:
-        """Write the task's objects into the buffers the peer reserved.
+        """Keep the granted address pairs until the shared handshake resolves.
 
         Args:
             task: The store whose reservation was answered.
             reserve_future: The answered reservation request.
 
         Returns:
-            A failure when the request failed or the peer reserved nothing,
-            else None: the transfer is in flight.
+            A failure if the reservation or handshake failed, no buffers
+            were reserved, or the store expired before submission. Otherwise
+            None while connecting or writing.
         """
         try:
             addresses = reserve_future.result()
@@ -1394,13 +1712,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        local_extents: list[tuple[int, int]] = []
-        remote_addresses: list[TransferChannelAddress] = []
         for key, obj, addr in zip(task.keys, task.objects, addresses, strict=True):
             if addr.is_valid():
                 task.reserved_keys.append(key)
-                local_extents.append((obj.shm_offset, obj.shm_byte_length))
-                remote_addresses.append(addr)
+                task.sources.append(obj)
+                task.remote_addresses.append(addr)
         if not task.reserved_keys:
             logger.debug(
                 "P2P store to %s failed: the peer reserved none of %d keys",
@@ -1409,29 +1725,95 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        task.write_task_id = self._tc_client.submit_write(
-            self._tc_context.get_transfer_channel_address(local_extents),
-            remote_addresses,
-        )
-        return None
+        now = time.monotonic()
+        expired = self._fail_store_if_expired(task, now, "reservation")
+        if expired is not None:
+            self._discard_reserved_buffers(task)
+            return expired
+        task.handshake = self._channel.connect()
+        return self._advance_transfer(task, task.handshake, now)
+
+    def _advance_transfer(
+        self, task: _StoreTask, handshake: _Handshake, now: float
+    ) -> L2StoreResult | None:
+        """Poll a shared attempt and submit once, or poll an existing write."""
+        if not handshake.done():
+            expired = self._fail_store_if_expired(task, now, "handshake")
+            if expired is not None:
+                self._discard_reserved_buffers(task)
+            return expired
+        connection = handshake.result()
+        if connection is None:
+            self._discard_reserved_buffers(task)
+            return L2StoreResult(False, 0)
+        context, client = connection
+        if task.write_task_id is not None:
+            return self._check_write(task, client, task.write_task_id, now)
+        if not self._matches_registration(client, task.remote_addresses):
+            # Avoid sending an obsolete grant to a different registration.
+            return L2StoreResult(False, 0)
+        try:
+            local = context.get_transfer_channel_address(
+                [(obj.shm_offset, obj.shm_byte_length) for obj in task.sources]
+            )
+            expired = self._fail_store_if_expired(task, time.monotonic(), "handshake")
+            if expired is None:
+                task.write_task_id = client.submit_write(local, task.remote_addresses)
+                return None
+        except (RuntimeError, OSError, ValueError):
+            logger.exception(
+                "P2P write submission failed for %s", self._config.peer_mq_server_url
+            )
+            self._channel.retire()
+            self._discard_reserved_buffers(task)
+            return L2StoreResult(False, 0)
+        self._discard_reserved_buffers(task)
+        return expired
+
+    def _protect_write_sources(self, sources: list[MemoryObj]) -> None:
+        """The store controller releases its read locks on failure, even mid-DMA."""
+        for obj in sources:
+            obj.pin()
+        self._channel.retire()
 
     def _check_write(
-        self, task: _StoreTask, write_task_id: int, now: float
+        self,
+        task: _StoreTask,
+        client: TransferChannelClient,
+        write_task_id: int,
+        now: float,
     ) -> L2StoreResult | None:
         """Once the transfer finished, tell the peer what to commit."""
-        result = self._tc_client.query_status(write_task_id)
+        try:
+            result = client.query_status(write_task_id)
+        except (RuntimeError, OSError, KeyError):
+            # The transport may already have consumed the id. Do not poll it
+            # twice or let the peer reuse a target that might still be live.
+            logger.exception("P2P write status failed for transfer %d", write_task_id)
+            self._protect_write_sources(task.sources)
+            return L2StoreResult(False, 0)
         if not result.is_finished():
             expired = self._fail_store_if_expired(task, now, "transfer")
             if expired is not None:
-                self._req_client.p2p_finish_write(
-                    task.reserved_keys, [False] * len(task.reserved_keys)
-                )
+                try:
+                    stopped = client.cancel(write_task_id)
+                except (RuntimeError, OSError, KeyError):
+                    logger.exception("Cannot cancel P2P write %d", write_task_id)
+                    stopped = False
+                if stopped:
+                    self._discard_reserved_buffers(task)
+                else:
+                    self._protect_write_sources(task.sources)
             return expired
 
+        if not all(result.succeeded_mask):
+            self._channel.retire()
         # The peer keeps the keys that were written and drops the rest, but
         # the task only succeeds if every one of its keys made it.
-        future = self._req_client.p2p_finish_write(
-            task.reserved_keys, result.succeeded_mask
+        future = self._finish_write(
+            task.reserved_keys,
+            result.succeeded_mask,
+            task.remote_addresses[0].registration_id,
         )
         if len(task.reserved_keys) < len(task.keys) or not all(result.succeeded_mask):
             logger.debug(
@@ -1476,7 +1858,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         self, task: _StoreTask, now: float, step: str
     ) -> L2StoreResult | None:
         """Return a failure when the store's deadline passed, else None."""
-        if now <= task.deadline:
+        if now < task.deadline:
             return None
         logger.warning(
             "P2P store to %s timed out waiting for the %s",

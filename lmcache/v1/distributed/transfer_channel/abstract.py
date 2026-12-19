@@ -57,6 +57,9 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
     Both are one-sided: the peer is not involved in completing a transfer.
     """
 
+    remote_registration_id: str = ""
+    """Identity negotiated for the registered remote L1, if supported."""
+
     @abc.abstractmethod
     def __init__(self, transfer_channel_server_url: str) -> None:
         """Connect to the server at ``transfer_channel_server_url``."""
@@ -148,6 +151,9 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
 
 class TransferChannelContext(metaclass=abc.ABCMeta):
     """Global singleton that owns the server singleton, and all clients."""
+
+    registration_id: str = ""
+    """Identity published in both control replies and transfer handshakes."""
 
     @abc.abstractmethod
     def get_transfer_channel_server(self) -> TransferChannelServer:

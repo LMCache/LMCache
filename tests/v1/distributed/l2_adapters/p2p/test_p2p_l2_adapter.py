@@ -2,7 +2,9 @@
 """Unit tests for the P2P L2 adapter (mocked P2P client + transfer channel)."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from typing import cast
 from unittest.mock import MagicMock, patch
 import logging
 import os
@@ -12,8 +14,10 @@ import threading
 import time
 
 # Third Party
+import msgspec
 import pytest
 import torch
+import zmq
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -22,19 +26,39 @@ from lmcache.v1.common.transfer_channel.api import (
     TransferChannelTransferResult,
 )
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchResult,
+    PrefetchTaskSpec,
 )
+from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.l1_manager import create_l1_manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     P2PL2Adapter,
     P2PL2AdapterConfig,
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    BufferOnlyPrefetchPolicy,
+)
+from lmcache.v1.distributed.storage_controllers.utils import (
+    L1ManagerDescriptor,
+    L2AdapterDescriptor,
+)
+from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.platform.event_notifier import PipeNotifier
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
@@ -133,12 +157,14 @@ def _store_fd_signaled(adapter: P2PL2Adapter) -> bool:
     return bool(readable)
 
 
-def _poll_store_result(adapter: P2PL2Adapter, task_id: int):
+def _poll_store_result(adapter: P2PL2Adapter, task_id: int) -> L2StoreResult:
     """Poll the store path until ``task_id`` completes and return its result."""
-    for _ in range(5):
+    deadline = time.perf_counter() + 5
+    while time.perf_counter() < deadline:
         completed = adapter.pop_completed_store_tasks()
         if task_id in completed:
             return completed[task_id]
+        time.sleep(0.001)
     raise AssertionError("the store task did not complete")
 
 
@@ -158,6 +184,30 @@ def _lock_on_peer(
     task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
     bitmap = adapter.query_lookup_and_lock_result(task_id)
     assert bitmap is not None and bitmap.popcount() == len(keys)
+
+
+def _poll_load_result(adapter: P2PL2Adapter, task_id: int) -> Bitmap:
+    """Poll through connection setup and DMA until a load returns a bitmap."""
+    deadline = time.perf_counter() + 5
+    while time.perf_counter() < deadline:
+        bitmap = adapter.query_load_result(task_id)
+        if bitmap is not None:
+            return bitmap
+        time.sleep(0.001)
+    raise AssertionError("the load task did not complete")
+
+
+def _wait_for_prefetch_result(
+    controller: PrefetchController, request_id: int, timeout: float = 5.0
+) -> PrefetchResult:
+    """Wait for a prefetch result through the controller's public query API."""
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        result = controller.query_prefetch_result(request_id)
+        if result is not None:
+            return result
+        time.sleep(0.001)
+    raise AssertionError("the prefetch request did not complete")
 
 
 @contextmanager
@@ -315,31 +365,845 @@ def test_factory_creates_adapter():
         adapter.close()
 
 
-def test_failed_region_registration_releases_rpc_resources() -> None:
-    """A failed transfer-channel handshake unwinds the RPC client, event fds
-    and notifier registrations acquired before it."""
+def test_configured_peer_connects_when_context_becomes_available() -> None:
+    """An adapter built before the context exists can load after it starts."""
     client = MagicMock(spec=P2PClient)
-    events = [MagicMock() for _ in range(3)]
-    for fd, event in enumerate(events):
-        event.fileno.return_value = fd
-    notifier = MagicMock()
-    context = MagicMock()
-    context.get_transfer_channel_client.side_effect = RuntimeError(
-        "registration failed"
+    keys = [_key(0)]
+    client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    client.p2p_query_lookup_results.return_value = _FakeFuture(
+        [TransferChannelAddress(offset=100, size=10)]
     )
+    context = MagicMock()
+    tc_client = context.get_transfer_channel_client.return_value
+    tc_client.submit_read.return_value = 1
     with (
         patch.object(p2p_mod, "P2PClient", return_value=client),
-        patch.object(p2p_mod, "create_event_notifier", side_effect=events),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context") as get_context,
+    ):
+        periodic.get.return_value = MagicMock()
+        get_context.side_effect = RuntimeError(
+            "Transfer channel context not initialized."
+        )
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            get_context.side_effect = None
+            get_context.return_value = context
+            lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+            lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
+            assert lookup_result is not None and lookup_result.test(0)
+            tc_client.query_status.return_value = TransferChannelTransferResult(
+                finished=True, succeeded_mask=[True]
+            )
+            load = adapter.submit_load_task(
+                keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
+            )
+            assert _poll_load_result(adapter, load).test(0)
+            tc_client.submit_read.assert_called_once()
+        finally:
+            adapter.close()
+        context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+
+
+def _load_once(adapter: P2PL2Adapter, client: MagicMock) -> int:
+    """Have the peer report a hit for one key and return its load task id."""
+    keys = [_key(0)]
+    client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    client.p2p_query_lookup_results.return_value = _FakeFuture(
+        [TransferChannelAddress(offset=100, size=10)]
+    )
+    lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+    lookup_result = adapter.query_lookup_and_lock_result(lookup_task_id)
+    assert lookup_result is not None and lookup_result.test(0)
+    objects = cast(list[MemoryObj], [MagicMock(shm_offset=0, shm_byte_length=10)])
+    return adapter.submit_load_task(keys, objects)
+
+
+def assert_miss(adapter: P2PL2Adapter, task_id: int) -> None:
+    """Assert that load task ``task_id`` finished as a miss for every key."""
+    bitmap = _poll_load_result(adapter, task_id)
+    assert bitmap.popcount() == 0
+
+
+def test_failed_handshake_backs_off_and_reports_unhealthy() -> None:
+    """Only a successful retry restores peer health and returns a load hit."""
+    with (
+        _adapter() as (adapter, client, context, tc_client, _notifier),
+        patch.object(p2p_mod, "time", wraps=time) as peer_clock,
+    ):
+        peer_clock.monotonic.return_value = 0.0
+        context.get_transfer_channel_client.side_effect = [
+            TimeoutError("connect timed out"),
+            tc_client,
+        ]
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        assert adapter.report_status()["is_healthy"] is True
+        assert_miss(adapter, _load_once(adapter, client))
+        status = adapter.report_status()
+        assert status["is_healthy"] is False
+        assert status["handshake_failures"] == 1
+
+        assert_miss(adapter, _load_once(adapter, client))
+        assert context.get_transfer_channel_client.call_count == 1
+
+        peer_clock.monotonic.return_value = 1.1
+        result = _poll_load_result(adapter, _load_once(adapter, client))
+        assert result is not None and result.test(0)
+        assert adapter.report_status()["is_healthy"] is True
+
+
+def test_long_handshake_failure_streak_keeps_backing_off() -> None:
+    """After 1,025 consecutive failed handshakes the next failure still moves
+    the retry deadline, so requests are not retried on every load."""
+    clock = {"now": 0.0}
+
+    def fail_handshake(url: str) -> None:
+        raise TimeoutError("connect timed out")
+
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = fail_handshake
+    client = MagicMock(spec=P2PClient)
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
+        patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        patch.object(p2p_mod.time, "monotonic", side_effect=lambda: clock["now"]),
+    ):
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            for _ in range(1025):
+                # Past the deadline set by the previous failure.
+                clock["now"] += 60.0
+                assert_miss(adapter, _load_once(adapter, client))
+            assert adapter.report_status()["handshake_failures"] == 1025
+
+            clock["now"] += 29.5
+            assert_miss(adapter, _load_once(adapter, client))
+            assert context.get_transfer_channel_client.call_count == 1025
+
+            clock["now"] += 0.5
+            assert_miss(adapter, _load_once(adapter, client))
+            assert context.get_transfer_channel_client.call_count == 1026
+            assert adapter.report_status()["handshake_failures"] == 1026
+        finally:
+            adapter.close()
+
+
+@pytest.mark.parametrize("operation", ["load", "store"])
+def test_status_does_not_wait_for_a_stalled_handshake(operation: str) -> None:
+    """Report pending work during a handshake and the failure once it ends."""
+    stalled = threading.Event()
+    release = threading.Event()
+
+    def stall_handshake(url: str) -> None:
+        stalled.set()
+        release.wait(timeout=30.0)
+        raise TimeoutError("connect timed out")
+
+    with (
+        _adapter(write_enabled=operation == "store") as (adapter, client, context, *_),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        context.get_transfer_channel_client.side_effect = stall_handshake
+        if operation == "store":
+            reservation = MessagingFuture[list[TransferChannelAddress]]()
+            client.p2p_reserve_write.return_value = reservation
+            store_id = adapter.submit_store_task([_key(0)], _store_objects(1))
+            callback = pool.submit(reservation.set_result, [_PEER_BUFFERS[0]])
+        else:
+            load = pool.submit(_load_once, adapter, client)
+        try:
+            assert stalled.wait(timeout=5.0)
+            status = pool.submit(adapter.report_status).result(timeout=2.0)
+            assert status["is_healthy"] is True
+            assert status["handshake_failures"] == 0
+            assert status["in_flight_stores"] == (1 if operation == "store" else 0)
+            assert status["in_flight_loads"] == (1 if operation == "load" else 0)
+            if operation == "store":
+                callback.result(timeout=1)
+            else:
+                load.result(timeout=1)
+        finally:
+            release.set()
+        if operation == "store":
+            assert not _poll_store_result(adapter, store_id).is_successful()
+        else:
+            assert_miss(adapter, load.result())
+        status = adapter.report_status()
+        assert status["is_healthy"] is False
+        assert status["handshake_failures"] == 1
+        assert status["in_flight_stores"] == 0
+
+
+@pytest.mark.parametrize("first", ["load", "store"])
+@pytest.mark.parametrize("succeeds", [True, False], ids=["connected", "failed"])
+def test_shared_connect_keeps_rpc_and_controller_threads_free(
+    first: str, succeeds: bool
+) -> None:
+    """Both paths share one attempt without blocking a subsequent lookup."""
+    started = threading.Event()
+    release = threading.Event()
+    with (
+        _adapter(write_enabled=True) as (adapter, peer, context, transfer, _),
+        ThreadPoolExecutor(max_workers=1) as receiver,
+        ThreadPoolExecutor(max_workers=1) as prefetch,
+    ):
+
+        def connect(url: str) -> MagicMock:
+            started.set()
+            release.wait(10)
+            if not succeeds:
+                raise TimeoutError("shared handshake timed out")
+            return transfer
+
+        context.get_transfer_channel_client.side_effect = connect
+        transfer.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        peer.p2p_finish_write.return_value = _answered([True])
+        reservation = MessagingFuture[list[TransferChannelAddress]]()
+        peer.p2p_reserve_write.return_value = reservation
+        store = adapter.submit_store_task([_key(1)], _store_objects(1))
+        try:
+            if first == "load":
+                load = prefetch.submit(_load_once, adapter, peer)
+                assert started.wait(2)
+            callback = receiver.submit(reservation.set_result, [_PEER_BUFFERS[0]])
+            if first == "store":
+                assert started.wait(2)
+                load = prefetch.submit(_load_once, adapter, peer)
+            callback.result(timeout=1)
+            task = load.result(timeout=1)
+            ack = MessagingFuture[int]()
+            peer.p2p_lookup_and_lock.return_value = ack
+            lookup = adapter.submit_lookup_and_lock_task([_key(2)], {0: _LAYOUT})
+            receiver.submit(ack.set_result, 42).result(timeout=1)
+            hits = adapter.query_lookup_and_lock_result(lookup)
+            assert hits is not None and hits.test(0)
+            assert prefetch.submit(adapter.query_load_result, task).result(1) is None
+            assert receiver.submit(adapter.pop_completed_store_tasks).result(1) == {}
+            context.get_transfer_channel_client.assert_called_once()
+            transfer.submit_write.assert_not_called()
+            transfer.submit_read.assert_not_called()
+        finally:
+            release.set()
+        if not succeeds:
+            assert_miss(adapter, task)
+            assert not _poll_store_result(adapter, store).is_successful()
+            assert adapter.report_status()["handshake_failures"] == 1
+            context.get_transfer_channel_client.assert_called_once()
+            peer.p2p_finish_write.assert_called_once_with([_key(1)], [False])
+            transfer.submit_write.assert_not_called()
+            transfer.submit_read.assert_not_called()
+            return
+        assert _poll_load_result(adapter, task).test(0)
+        assert _poll_store_result(adapter, store).is_successful()
+        transfer.submit_write.assert_called_once()
+        transfer.submit_read.assert_called_once()
+        context.get_transfer_channel_client.assert_called_once()
+        # On a warm connection, no poll is needed to start either transfer.
+        _load_once(adapter, peer)
+        adapter.submit_store_task([_key(3)], _store_objects(1))
+        assert transfer.submit_read.call_count == transfer.submit_write.call_count == 2
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["timeout", "close"])
+def test_unsubmitted_transfers_never_start_after_cleanup(closing: bool) -> None:
+    """A late connection cannot resurrect expired or closed tasks."""
+    started, release, discarded = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    with (
+        _adapter(write_enabled=True, load_timeout_s=1, store_timeout_s=1) as (
+            adapter,
+            peer,
+            context,
+            transfer,
+            _,
+        ),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+
+        def connect(url: str) -> MagicMock:
+            started.set()
+            release.wait(10)
+            return transfer
+
+        def discard(
+            keys: list[ObjectKey], flags: list[bool]
+        ) -> MessagingFuture[list[bool]]:
+            discarded.set()
+            return _answered([False])
+
+        context.get_transfer_channel_client.side_effect = connect
+        peer.p2p_reserve_write.return_value = _answered(
+            [_PEER_BUFFERS[0], _NOT_RESERVED]
+        )
+        peer.p2p_finish_write.side_effect = discard
+        clock.monotonic.return_value = 0.0
+        try:
+            submit = pool.submit(
+                adapter.submit_store_task, [_key(1), _key(2)], _store_objects(2)
+            )
+            assert started.wait(2)
+            store = submit.result(timeout=1)
+            load = pool.submit(_load_once, adapter, peer).result(timeout=1)
+            if closing:
+                close = pool.submit(adapter.close)
+            else:
+                clock.monotonic.return_value = 2.0
+                assert_miss(adapter, load)
+                assert not _poll_store_result(adapter, store).is_successful()
+            assert discarded.wait(2)
+        finally:
+            release.set()
+        if closing:
+            close.result(timeout=2)
+        adapter.close()
+        context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        peer.p2p_finish_write.assert_called_once_with([_key(1)], [False])
+        transfer.submit_write.assert_not_called()
+        transfer.submit_read.assert_not_called()
+        assert adapter.report_status()["in_flight_stores"] == 0
+        assert adapter.report_status()["in_flight_loads"] == 0
+
+
+def test_failed_attempt_is_not_replaced_for_an_unpolled_store() -> None:
+    """A later successful retry must not write a previous attempt's reservation."""
+    with (
+        _adapter(write_enabled=True) as (adapter, peer, context, transfer, _),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+        context.get_transfer_channel_client.side_effect = [TimeoutError(), transfer]
+        peer.p2p_reserve_write.return_value = _answered([_PEER_BUFFERS[0]])
+        store = adapter.submit_store_task([_key(1)], _store_objects(1))
+        assert_miss(adapter, _load_once(adapter, peer))
+        clock.monotonic.return_value = 2.0
+        transfer.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        assert _poll_load_result(adapter, _load_once(adapter, peer)).test(0)
+        assert not _poll_store_result(adapter, store).is_successful()
+        peer.p2p_finish_write.assert_called_once_with([_key(1)], [False])
+        transfer.submit_write.assert_not_called()
+
+
+def test_reservation_arriving_during_close_is_returned_once() -> None:
+    """The RPC client is still usable while close drains the last handshake."""
+    started = threading.Event()
+    release = threading.Event()
+    returning = threading.Event()
+    with (
+        _adapter(write_enabled=True) as (adapter, peer, context, transfer, _),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def connect(url: str) -> MagicMock:
+            started.set()
+            release.wait(10)
+            return transfer
+
+        context.get_transfer_channel_client.side_effect = connect
+        pending = MessagingFuture[list[TransferChannelAddress]]()
+        peer.p2p_reserve_write.side_effect = [_answered([_PEER_BUFFERS[0]]), pending]
+        peer.p2p_finish_write.side_effect = lambda *_: returning.set()
+        try:
+            adapter.submit_store_task([_key(1)], _store_objects(1))
+            adapter.submit_store_task([_key(2)], _store_objects(1))
+            assert started.wait(2)
+            close = pool.submit(adapter.close)
+            assert returning.wait(2)
+            pending.set_result([_PEER_BUFFERS[1]])
+        finally:
+            release.set()
+        close.result(timeout=2)
+        assert [c.args for c in peer.p2p_finish_write.call_args_list] == [
+            ([_key(1)], [False]),
+            ([_key(2)], [False]),
+        ]
+        transfer.submit_write.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["load", "store"])
+def test_transfer_refused_before_dma_is_terminal(operation: str) -> None:
+    """A rejected submit is not retried and has no outstanding DMA."""
+    with _adapter(write_enabled=True) as (adapter, peer, context, transfer, _):
+        if operation == "load":
+            transfer.submit_read.side_effect = RuntimeError("read rejected")
+            task = _load_once(adapter, peer)
+            assert_miss(adapter, task)
+            assert adapter.query_load_result(task) is None
+            transfer.submit_read.assert_called_once()
+        else:
+            transfer.submit_write.side_effect = RuntimeError("write rejected")
+            peer.p2p_reserve_write.return_value = _answered([_PEER_BUFFERS[0]])
+            task = adapter.submit_store_task([_key(1)], _store_objects(1))
+            assert not _poll_store_result(adapter, task).is_successful()
+            assert adapter.pop_completed_store_tasks() == {}
+            transfer.submit_write.assert_called_once()
+            peer.p2p_finish_write.assert_called_once_with([_key(1)], [False])
+        assert adapter.report_status()["handshake_failures"] == 0
+        context.get_transfer_channel_client.assert_called_once()
+
+
+def test_local_startup_failure_returns_buffers_without_peer_backoff() -> None:
+    """Missing local context must not poison the first dial after startup."""
+    with _adapter(write_enabled=True) as (adapter, peer, context, transfer, _):
+        peer.p2p_reserve_write.return_value = _answered([_PEER_BUFFERS[0]])
+        with patch.object(
+            p2p_mod, "get_transfer_channel_context", side_effect=RuntimeError
+        ):
+            store = adapter.submit_store_task([_key(1)], _store_objects(1))
+            assert not _poll_store_result(adapter, store).is_successful()
+        peer.p2p_finish_write.assert_called_once_with([_key(1)], [False])
+        assert adapter.report_status()["is_healthy"]
+        transfer.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        assert _poll_load_result(adapter, _load_once(adapter, peer)).test(0)
+        context.get_transfer_channel_client.assert_called_once()
+
+
+def test_store_status_error_does_not_retry_or_recycle_a_live_target() -> None:
+    """With unknown DMA progress, leave the remote buffer to its write TTL."""
+    with _adapter(write_enabled=True) as (adapter, peer, _, transfer, _):
+        peer.p2p_reserve_write.return_value = _answered([_PEER_BUFFERS[0]])
+        transfer.query_status.side_effect = RuntimeError("unknown engine status")
+        task = adapter.submit_store_task([_key(1)], _store_objects(1))
+        assert not _poll_store_result(adapter, task).is_successful()
+        assert adapter.pop_completed_store_tasks() == {}
+        adapter.close()
+        transfer.submit_write.assert_called_once()
+        transfer.query_status.assert_called_once()
+        peer.p2p_finish_write.assert_not_called()
+
+
+def test_same_endpoint_shares_connect_and_last_close_releases_client() -> None:
+    """A configured and a discovered adapter may refer to the same URL."""
+    with _adapter() as (one, peer, context, transfer, _):
+        two = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            transfer.query_status.return_value = TransferChannelTransferResult(
+                finished=True, succeeded_mask=[True]
+            )
+            first = _load_once(one, peer)
+            second = _load_once(two, peer)
+            assert _poll_load_result(one, first).test(0)
+            one.close()
+            context.remove_transfer_channel_client.assert_not_called()
+            assert _poll_load_result(two, second).test(0)
+            context.get_transfer_channel_client.assert_called_once()
+        finally:
+            two.close()
+        context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+
+
+def test_peer_replacement_refreshes_shared_client_after_live_read() -> None:
+    """A restarted peer must not inherit stale remote registration or cancel DMA."""
+    with _adapter() as (configured, peer, context, old, _):
+        config = P2PL2AdapterConfig("grpc://peer:9555", "peer:7600")
+        discovered = P2PL2Adapter(config)
+        done = TransferChannelTransferResult(finished=True, succeeded_mask=[True])
+        old.query_status.return_value = done
+        try:
+            assert _poll_load_result(configured, _load_once(configured, peer)).test(0)
+            active = _load_once(configured, peer)
+        finally:
+            discovered.close()
+        replacement = P2PL2Adapter(config)
+        try:
+            fresh = MagicMock()
+            fresh.query_status.return_value = done
+            context.get_transfer_channel_client.return_value = fresh
+            assert_miss(replacement, _load_once(replacement, peer))
+            context.remove_transfer_channel_client.assert_not_called()
+            assert _poll_load_result(configured, active).test(0)
+            assert _poll_load_result(replacement, _load_once(replacement, peer)).test(0)
+            context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+            fresh.submit_read.assert_called_once()
+            assert old.submit_read.call_count == 2
+        finally:
+            replacement.close()
+
+
+def test_failed_transport_can_reconnect_without_rebuilding_adapter() -> None:
+    """A terminal transport failure must not cache a dead registration forever."""
+    with _adapter() as (adapter, peer, context, old, _):
+        old.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False]
+        )
+        assert_miss(adapter, _load_once(adapter, peer))
+        fresh = MagicMock()
+        fresh.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        context.get_transfer_channel_client.return_value = fresh
+        assert _poll_load_result(adapter, _load_once(adapter, peer)).test(0)
+        context.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        fresh.submit_read.assert_called_once()
+
+
+def test_reconnect_retries_failed_removal_before_dialing() -> None:
+    """Refused teardown must not hand the stale client to a new task."""
+    with (
+        _adapter() as (adapter, peer, context, old, _),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+        old.query_status.side_effect = RuntimeError("unknown DMA status")
+        assert_miss(adapter, _load_once(adapter, peer))
+        context.remove_transfer_channel_client.side_effect = [
+            RuntimeError("still running"),
+            None,
+            None,
+        ]
+        assert_miss(adapter, _load_once(adapter, peer))
+        assert_miss(adapter, _load_once(adapter, peer))
+        context.remove_transfer_channel_client.assert_called_once()
+        context.get_transfer_channel_client.assert_called_once()
+        clock.monotonic.return_value = 2.0
+        fresh = MagicMock(remote_registration_id="new")
+        fresh.query_status.return_value = TransferChannelTransferResult(True, [True])
+        context.get_transfer_channel_client.return_value = fresh
+        assert _poll_load_result(adapter, _load_once(adapter, peer)).test(0)
+        assert context.remove_transfer_channel_client.call_count == 2
+        fresh.submit_read.assert_called_once()
+
+
+def test_failed_last_close_cannot_lend_a_partially_closed_client() -> None:
+    """A new owner must retry cleanup instead of submitting to a damaged client."""
+    with _adapter() as (adapter, peer, context, old, _):
+        old.query_status.return_value = TransferChannelTransferResult(True, [True])
+        assert _poll_load_result(adapter, _load_once(adapter, peer)).test(0)
+        context.remove_transfer_channel_client.side_effect = RuntimeError("busy")
+        with pytest.raises(RuntimeError, match="busy"):
+            adapter.close()
+        replacement = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            assert_miss(replacement, _load_once(replacement, peer))
+            old.submit_read.assert_called_once()
+        finally:
+            context.remove_transfer_channel_client.side_effect = None
+            replacement.close()
+        adapter.close()
+
+
+@pytest.mark.parametrize("cleanup", ["close", "late", "commit"])
+def test_write_completion_targets_granting_registration(cleanup: str) -> None:
+    """Even when no DMA is polled, a discard must identify the original grant."""
+    keys = [_key(0)]
+    grant = TransferChannelAddress(100, 10, registration_id="original")
+    with (
+        _adapter(write_enabled=True) as (adapter, peer, context, transfer, _),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+        reserve: MessagingFuture = MessagingFuture()
+        peer.p2p_reserve_write.return_value = reserve
+        peer.p2p_finish_write.return_value = _answered([True])
+        transfer.remote_registration_id = "original"
+        transfer.query_status.return_value = TransferChannelTransferResult(True, [True])
+        task = adapter.submit_store_task(keys, _store_objects(1))
+        if cleanup == "late":
+            clock.monotonic.return_value = 1000.0
+            assert not _poll_store_result(adapter, task).is_successful()
+            reserve.set_result([grant])
+        elif cleanup == "close":
+            dial = threading.Event()
+            context.get_transfer_channel_client.side_effect = lambda url: (
+                dial.wait(2) and transfer
+            )
+            try:
+                reserve.set_result([grant])
+            finally:
+                dial.set()
+            adapter.close()
+        else:
+            reserve.set_result([grant])
+            assert _poll_store_result(adapter, task).is_successful()
+        peer.p2p_finish_write.assert_called_once_with(
+            keys, [cleanup == "commit"], "original"
+        )
+
+
+@pytest.mark.parametrize("operation", ["load", "store"])
+def test_restart_between_grant_and_handshake_rejects_stale_offsets(
+    operation: str,
+) -> None:
+    """An offset granted by the old process cannot address the new process."""
+    keys = [_key(1)]
+    old = TransferChannelAddress(100, 10, registration_id="old")
+    with _adapter(write_enabled=True) as (adapter, peer, _, transfer, _):
+        transfer.remote_registration_id = "new"
+        transfer.query_status.return_value = TransferChannelTransferResult(True, [True])
+        if operation == "load":
+            peer.p2p_lookup_and_lock.return_value = _answered(1)
+            peer.p2p_query_lookup_results.return_value = _answered([old])
+            lookup = adapter.submit_lookup_and_lock_task(keys, {0: _STORE_LAYOUT})
+            result = adapter.query_lookup_and_lock_result(lookup)
+            assert result is not None and result.test(0)
+            assert_miss(adapter, adapter.submit_load_task(keys, _store_objects(1)))
+        else:
+            peer.p2p_reserve_write.return_value = _answered([old])
+            peer.p2p_finish_write.return_value = _answered([True])
+            store = adapter.submit_store_task(keys, _store_objects(1))
+            assert not _poll_store_result(adapter, store).is_successful()
+        transfer.submit_read.assert_not_called()
+        transfer.submit_write.assert_not_called()
+        peer.p2p_finish_write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "handshake_error",
+    [TimeoutError("connect timed out"), OSError("connection refused")],
+    ids=["timeout", "oserror"],
+)
+def test_failed_handshake_is_a_miss_not_an_error(handshake_error: Exception) -> None:
+    """A load whose handshake fails finishes as a miss instead of raising."""
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = handshake_error
+    client = MagicMock(spec=P2PClient)
+
+    with (
+        patch.object(p2p_mod, "P2PClient", return_value=client),
         patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
         patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
     ):
-        periodic.get.return_value = notifier
-        with pytest.raises(RuntimeError, match="registration failed"):
-            P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
-    client.close.assert_called_once()
-    for event in events:
-        event.close.assert_called_once()
-    assert {call.args[0] for call in notifier.unregister_fd.call_args_list} == {1, 2}
+        periodic.get.return_value = MagicMock()
+        adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        try:
+            assert_miss(adapter, _load_once(adapter, client))
+            # The lookup hit, so the key stays locked until the load result
+            # is read; the read itself is never submitted.
+            client.p2p_query_lookup_results.assert_called_once()
+        finally:
+            adapter.close()
+
+
+@pytest.mark.parametrize(
+    "error_type", [TimeoutError, RuntimeError, msgspec.ValidationError]
+)
+def test_handshake_failure_and_backoff_preserve_l1_and_healthy_peer_hits(
+    error_type: type[Exception],
+) -> None:
+    """Keep the L1 and healthy peer prefix and release the failed peer's lock
+    on both the first handshake failure and a subsequent backed-off load."""
+    local, healthy, down = _key(0), _key(1), _key(2)
+    keys = [local, healthy, down]
+    hit = TransferChannelAddress(offset=100, size=204_800)
+    miss = TransferChannelAddress(offset=-1, size=0)
+    down_peer = MagicMock(spec=P2PClient)
+    down_peer.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    down_peer.p2p_query_lookup_results.return_value = _FakeFuture([miss, miss, hit])
+    healthy_peer = MagicMock(spec=P2PClient)
+    healthy_peer.p2p_lookup_and_lock.return_value = _FakeFuture(8)
+    healthy_peer.p2p_query_lookup_results.return_value = _FakeFuture([miss, hit, miss])
+
+    context = MagicMock()
+    healthy_tc_client = MagicMock()
+    healthy_tc_client.submit_read.return_value = 55
+    healthy_tc_client.query_status.return_value = TransferChannelTransferResult(
+        finished=True, succeeded_mask=[True]
+    )
+
+    def handshake(url: str) -> MagicMock:
+        if url == "healthy:7600":
+            return healthy_tc_client
+        raise error_type("peer handshake failed")
+
+    context.get_transfer_channel_client.side_effect = handshake
+    l1_config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
+    )
+    l1_manager = create_l1_manager(l1_config)
+
+    # The real periodic notifier is left in place: its wakeups are what make
+    # the prefetch loop poll the adapters.
+    with (
+        patch.object(p2p_mod, "P2PClient", side_effect=[down_peer, healthy_peer]),
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        patch.object(p2p_mod, "time", wraps=time) as peer_clock,
+    ):
+        # Keep both loads inside the same backoff window without freezing
+        # the controller's own clock or its wait timeout.
+        peer_clock.monotonic.return_value = 100.0
+        # The failing peer is the first adapter, so its failure precedes the
+        # healthy peer's load in the prefetch loop.
+        adapter_configs = [
+            P2PL2AdapterConfig(f"grpc://{name}:9555", f"{name}:7600")
+            for name in ["down", "healthy"]
+        ]
+        adapters: list[L2AdapterInterface] = [
+            P2PL2Adapter(config) for config in adapter_configs
+        ]
+        ctrl = PrefetchController(
+            l1_managers=[l1_manager],
+            l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=l1_config)],
+            l2_adapters=adapters,
+            adapter_descriptors=[
+                L2AdapterDescriptor(index=index, config=config)
+                for index, config in enumerate(adapter_configs)
+            ],
+            policy=BufferOnlyPrefetchPolicy(),
+        )
+        try:
+            ctrl.start()
+            layout = MemoryLayoutDesc(
+                shapes=[torch.Size([100, 2, 512])], dtypes=[torch.bfloat16]
+            )
+            written = l1_manager.reserve_write(
+                [local], is_temporary=[False], layout_desc=layout
+            )
+            assert written[local][0] == L1Error.SUCCESS
+            l1_manager.finish_write([local])
+            for attempt in (1, 2):
+                request_id = ctrl.submit_prefetch_request(
+                    PrefetchTaskSpec(
+                        key_groups=[
+                            GroupedObjectKeys(
+                                keys=keys, object_group_id=0, layout_desc=layout
+                            )
+                        ],
+                    )
+                )
+                result = _wait_for_prefetch_result(ctrl, request_id)
+                assert result.found_cells is not None
+                assert result.found_cells[0].get_indices_list() == [0, 1, 2]
+                assert result.hit_cells[0].get_indices_list() == [0, 1]
+                assert result.l1_hit_cells[0].get_indices_list() == [0]
+                assert result.l2_hit_cells[0].get_indices_list() == [1]
+                assert down_peer.p2p_unlock_objects.call_count == attempt
+                down_peer.p2p_unlock_objects.assert_called_with([down])
+                assert l1_manager.get_staging_memory_usage() == 0
+                # Buffer-only retention makes the next request read the
+                # healthy key from the peer again, not from the first load.
+                l1_manager.finish_read([local, healthy])
+
+            # The failing peer is attempted once only: the second request was
+            # backed off. The healthy peer's client is reused.
+            handshakes = context.get_transfer_channel_client.call_args_list
+            assert sorted(c.args[0] for c in handshakes) == [
+                "down:7600",
+                "healthy:7600",
+            ]
+            assert healthy_tc_client.submit_read.call_count == 2
+            # The failing peer is still looked up during the backoff window.
+            assert down_peer.p2p_lookup_and_lock.call_count == 2
+        finally:
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+            l1_manager.close()
+
+
+def test_slow_peer_does_not_stall_another_peer_or_strand_a_hit() -> None:
+    """A stalled second handshake must not strand the first peer's DMA."""
+    local, healthy, down = [_key(i) for i in range(3)]
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    l1 = _make_cpu_l1_manager(total_bytes=4096)
+    l1.reserve_write([local], [False], layout)
+    l1.finish_write([local])
+    hit = TransferChannelAddress(offset=256, size=256)
+    peers = [MagicMock(spec=P2PClient), MagicMock(spec=P2PClient)]
+    for i, peer in enumerate(peers):
+        peer.p2p_lookup_and_lock.return_value = _answered(i)
+        addresses = [_NOT_RESERVED] * 3
+        addresses[i + 1] = hit
+        peer.p2p_query_lookup_results.return_value = _answered(addresses)
+
+    stalled = threading.Event()
+    release = threading.Event()
+    polled = threading.Event()
+    transfer = MagicMock()
+
+    def status(task_id: int) -> TransferChannelTransferResult:
+        polled.set()
+        return TransferChannelTransferResult(finished=True, succeeded_mask=[True])
+
+    def connect(url: str) -> MagicMock:
+        if url == "healthy:7600":
+            return transfer
+        stalled.set()
+        release.wait(10)
+        raise TimeoutError("down")
+
+    transfer.submit_read.return_value = 1
+    transfer.query_status.side_effect = status
+    context = MagicMock()
+    context.get_transfer_channel_client.side_effect = connect
+    configs = [
+        P2PL2AdapterConfig(f"grpc://{name}:9555", f"{name}:7600", load_timeout_s=1)
+        for name in ("healthy", "down")
+    ]
+    with (
+        patch.object(p2p_mod, "P2PClient", side_effect=peers),
+        patch.object(p2p_mod, "get_transfer_channel_context", return_value=context),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+        adapters: list[L2AdapterInterface] = [P2PL2Adapter(c) for c in configs]
+        ctrl = PrefetchController(
+            l1_managers=[l1],
+            l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=l1.config)],
+            l2_adapters=adapters,
+            adapter_descriptors=[
+                L2AdapterDescriptor(index=i, config=c) for i, c in enumerate(configs)
+            ],
+            policy=BufferOnlyPrefetchPolicy(),
+        )
+        ctrl.start()
+        try:
+            rid = ctrl.submit_prefetch_request(
+                PrefetchTaskSpec(
+                    key_groups=[
+                        GroupedObjectKeys(
+                            keys=[local, healthy, down],
+                            object_group_id=0,
+                            layout_desc=layout,
+                        )
+                    ]
+                )
+            )
+            assert stalled.wait(2)
+            assert polled.wait(2), "the healthy peer must be polled during connect"
+            # A different request must finish on the same loop before the
+            # stalled peer's deadline advances, not just make partial progress.
+            other = _key(3)
+            peers[0].p2p_query_lookup_results.return_value = _answered([hit])
+            peers[1].p2p_query_lookup_results.return_value = _answered([_NOT_RESERVED])
+            independent = ctrl.submit_prefetch_request(
+                PrefetchTaskSpec(
+                    key_groups=[
+                        GroupedObjectKeys(
+                            keys=[other], object_group_id=0, layout_desc=layout
+                        )
+                    ]
+                )
+            )
+            other_result = _wait_for_prefetch_result(ctrl, independent, timeout=2)
+            assert other_result.l2_hit_cells[0].get_indices_list() == [0]
+            l1.finish_read([other])
+            clock.monotonic.return_value = 2.0
+            result = _wait_for_prefetch_result(ctrl, rid, timeout=2)
+            assert result.l1_hit_cells[0].get_indices_list() == [0]
+            assert result.l2_hit_cells[0].get_indices_list() == [1]
+            peers[1].p2p_unlock_objects.assert_called_once_with([down])
+            assert l1.get_staging_memory_usage() == 0
+            l1.finish_read([local, healthy])
+        finally:
+            release.set()
+            ctrl.stop()
+            for adapter in adapters:
+                adapter.close()
+            l1.close()
 
 
 def test_missing_periodic_notifier_unwinds_before_the_region_hook() -> None:
@@ -466,13 +1330,12 @@ def test_base_contract_hook_order_and_one_lookup_result_per_lookup() -> None:
 
 
 @pytest.mark.parametrize("write_enabled", [False, True])
-def test_event_fds_are_distinct_and_registered(write_enabled: bool):
-    with _adapter(write_enabled=write_enabled) as (
-        adapter,
-        _mq,
-        _tc_ctx,
-        _tc,
-        notifier,
+def test_event_fds_are_distinct_and_registered(write_enabled: bool) -> None:
+    """The poller reads the pipe while the periodic notifier writes to it."""
+    events = [PipeNotifier() for _ in range(3)]
+    with (
+        patch.object(p2p_mod, "create_event_notifier", side_effect=events),
+        _adapter(write_enabled=write_enabled) as (adapter, _mq, _tc_ctx, _tc, notifier),
     ):
         store_fd = adapter.get_store_event_fd()
         fds = {
@@ -480,17 +1343,18 @@ def test_event_fds_are_distinct_and_registered(write_enabled: bool):
             adapter.get_lookup_and_lock_event_fd(),
             adapter.get_load_event_fd(),
         }
-        assert len(fds) == 3
+        assert fds == {event.fileno() for event in events}
+        expected = {
+            event.notify_fileno()
+            for event in events
+            if write_enabled or event.fileno() != store_fd
+        }
         registered = {c.args[0] for c in notifier.register_fd.call_args_list}
-        assert adapter.get_lookup_and_lock_event_fd() in registered
-        assert adapter.get_load_event_fd() in registered
-        # The store fd is pulsed only when stores reach the peer and are
-        # therefore completed by polling.
-        assert (store_fd in registered) is write_enabled
+        assert registered == expected
 
         adapter.close()
         unregistered = {c.args[0] for c in notifier.unregister_fd.call_args_list}
-        assert (store_fd in unregistered) is write_enabled
+        assert unregistered == expected
 
 
 def test_memory_tags_are_remote_dram():
@@ -751,7 +1615,7 @@ def test_query_unknown_task_returns_none():
 # ---------------------------------------------------------------------------
 
 
-def test_load_reads_into_local_objects():
+def test_load_reads_into_local_objects() -> None:
     keys = [_key(0), _key(1)]
     with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
@@ -767,6 +1631,7 @@ def test_load_reads_into_local_objects():
         ]
         task_id = adapter.submit_load_task(keys, objects)
 
+        bitmap = _poll_load_result(adapter, task_id)
         local, remote = tc_client.submit_read.call_args.args
         assert local == [
             TransferChannelAddress(offset=1000, size=10),
@@ -777,8 +1642,6 @@ def test_load_reads_into_local_objects():
             adapter._remote_addresses[keys[1]],
         ]
 
-        bitmap = adapter.query_load_result(task_id)
-        assert bitmap is not None
         assert bitmap.test(0) is True
         assert bitmap.test(1) is False
 
@@ -802,13 +1665,13 @@ def test_status_counts_only_the_objects_read() -> None:
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=True, succeeded_mask=[False, True]
         )
-        adapter.query_load_result(task_id)
+        _poll_load_result(adapter, task_id)
         assert adapter.report_status()["loaded_bytes"] == 20
 
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=True, succeeded_mask=[True, True]
         )
-        adapter.query_load_result(adapter.submit_load_task(keys, objects))
+        _poll_load_result(adapter, adapter.submit_load_task(keys, objects))
 
         status = adapter.report_status()
         assert status["loaded_objects"] == 3
@@ -832,34 +1695,6 @@ def test_status_does_not_count_a_timed_out_load() -> None:
         assert adapter.query_load_result(task_id).test(0) is False
         assert adapter.report_status()["loaded_objects"] == 0
         assert adapter.report_status()["loaded_bytes"] == 0
-
-
-def test_load_not_finished_returns_none():
-    keys = [_key(0)]
-    with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
-        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
-        tc_client.submit_read.return_value = 1
-        tc_client.query_status.return_value = TransferChannelTransferResult(
-            finished=False
-        )
-        task_id = adapter.submit_load_task(
-            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
-        )
-        assert adapter.query_load_result(task_id) is None
-
-
-def test_load_deadline_expired_yields_failure():
-    keys = [_key(0)]
-    with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_client, _notifier):
-        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
-        tc_client.submit_read.return_value = 1
-        destination = MagicMock(shm_offset=0, shm_byte_length=10)
-        task_id = adapter.submit_load_task(keys, [destination])
-        time.sleep(0.02)
-        bitmap = adapter.query_load_result(task_id)
-        assert bitmap is not None
-        assert bitmap.popcount() == 0
-        destination.pin.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -899,7 +1734,7 @@ def test_store_completes_immediately_without_leaking():
 # ---------------------------------------------------------------------------
 
 
-def test_store_writes_to_peer_and_succeeds_only_after_commit():
+def test_store_writes_to_peer_and_succeeds_only_after_commit() -> None:
     keys = [_key(0), _key(1)]
     with _adapter(write_enabled=True) as (
         adapter,
@@ -908,8 +1743,14 @@ def test_store_writes_to_peer_and_succeeds_only_after_commit():
         tc_client,
         _notifier,
     ):
-        reservation: MessagingFuture = MessagingFuture()
-        commit: MessagingFuture = MessagingFuture()
+        # A connected peer submits a write directly in the reservation callback.
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        assert _poll_load_result(adapter, _load_once(adapter, req_client)).test(0)
+        adapter.submit_unlock([_key(0)])
+        reservation = MessagingFuture[list[TransferChannelAddress]]()
+        commit = MessagingFuture[list[bool]]()
         req_client.p2p_reserve_write.return_value = reservation
         req_client.p2p_finish_write.return_value = commit
         tc_client.submit_write.return_value = 7
@@ -1046,7 +1887,7 @@ def test_store_fails_unless_every_key_reaches_the_peer(
 
 
 @pytest.mark.parametrize("stuck_step", ["reservation", "transfer", "commit"])
-def test_store_past_its_deadline_fails(stuck_step: str):
+def test_store_past_its_deadline_fails(stuck_step: str) -> None:
     keys = [_key(0), _key(1)]
     with _adapter(write_enabled=True, store_timeout_s=0.01) as (
         adapter,
@@ -1055,6 +1896,12 @@ def test_store_past_its_deadline_fails(stuck_step: str):
         tc_client,
         _notifier,
     ):
+        # Keep the transfer and commit cases past the handshake before expiry.
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        assert _poll_load_result(adapter, _load_once(adapter, req_client)).test(0)
+        adapter.submit_unlock([_key(0)])
         req_client.p2p_reserve_write.return_value = (
             MessagingFuture()
             if stuck_step == "reservation"
@@ -1062,6 +1909,7 @@ def test_store_past_its_deadline_fails(stuck_step: str):
         )
         # The commit request is never answered.
         req_client.p2p_finish_write.return_value = MessagingFuture()
+        tc_client.cancel.return_value = True
         tc_client.query_status.return_value = (
             TransferChannelTransferResult(finished=False)
             if stuck_step == "transfer"
@@ -1078,30 +1926,111 @@ def test_store_past_its_deadline_fails(stuck_step: str):
         if stuck_step == "reservation":
             req_client.p2p_finish_write.assert_not_called()
         elif stuck_step == "transfer":
-            # The peer is told to drop the buffers of the abandoned transfer.
+            # Only a confirmed cancellation makes the target reusable.
+            tc_client.cancel.assert_called_once()
             req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
         else:
             req_client.p2p_finish_write.assert_called_once_with(keys, [True, True])
 
 
-def test_reservation_answered_after_the_deadline_is_handed_back():
-    with _adapter(write_enabled=True, store_timeout_s=0.01) as (
+@pytest.mark.parametrize(
+    "handshake_error",
+    [
+        TimeoutError("connect timed out"),
+        OSError("connection refused"),
+        RuntimeError("peer handshake failed"),
+        zmq.ZMQError(zmq.EINVAL),
+        msgspec.DecodeError("bad handshake"),
+    ],
+    ids=["timeout", "oserror", "runtime", "zmq", "decode"],
+)
+def test_store_whose_handshake_fails_releases_the_reservation(
+    handshake_error: Exception,
+) -> None:
+    """Release reserved buffers on both handshake failure and backoff."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True) as (
         adapter,
         req_client,
-        _tc_ctx,
+        tc_ctx,
         tc_client,
         _notifier,
     ):
-        reservation: MessagingFuture = MessagingFuture()
+        req_client.p2p_reserve_write.return_value = _answered(
+            [_PEER_BUFFERS[0], _NOT_RESERVED]
+        )
+        req_client.p2p_finish_write.return_value = _answered(True)
+        tc_ctx.get_transfer_channel_client.side_effect = handshake_error
+
+        for attempt in range(2):
+            task_id = adapter.submit_store_task(keys, _store_objects(2))
+            if attempt:
+                # Backoff is known synchronously; a cold connect is polled.
+                assert _store_fd_signaled(adapter)
+            result = _poll_store_result(adapter, task_id)
+            assert result.is_successful() is False
+            assert result.bytes_transferred() == 0
+
+        # The second store was backed off, so the peer was tried once.
+        tc_ctx.get_transfer_channel_client.assert_called_once()
+        tc_client.submit_write.assert_not_called()
+        handed_back = req_client.p2p_finish_write.call_args_list
+        assert [c.args for c in handed_back] == [([keys[0]], [False])] * 2
+
+
+def test_store_expiring_during_handshake_does_not_start_a_write() -> None:
+    """A successful but late handshake must not write to an expired reservation."""
+    with (
+        _adapter(write_enabled=True, store_timeout_s=1.0) as (
+            adapter,
+            client,
+            context,
+            transfer,
+            _notifier,
+        ),
+        patch.object(p2p_mod, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.return_value = 0.0
+
+        def connect(url: str) -> MagicMock:
+            clock.monotonic.return_value = 2.0
+            return transfer
+
+        context.get_transfer_channel_client.side_effect = connect
+        client.p2p_reserve_write.return_value = _answered(
+            [_PEER_BUFFERS[0], _NOT_RESERVED]
+        )
+        task_id = adapter.submit_store_task([_key(0), _key(1)], _store_objects(2))
+
+        assert not _poll_store_result(adapter, task_id).is_successful()
+        transfer.submit_write.assert_not_called()
+        client.p2p_finish_write.assert_called_once_with([_key(0)], [False])
+        assert adapter.report_status()["is_healthy"] is True
+        assert adapter.report_status()["in_flight_stores"] == 0
+
+
+@pytest.mark.parametrize("polled", [False, True])
+def test_reservation_answered_after_the_deadline_is_handed_back(polled: bool) -> None:
+    with _adapter(write_enabled=True, store_timeout_s=0.01) as (
+        adapter,
+        req_client,
+        context,
+        tc_client,
+        _notifier,
+    ):
+        reservation = MessagingFuture[list[TransferChannelAddress]]()
         req_client.p2p_reserve_write.return_value = reservation
         task_id = adapter.submit_store_task([_key(0), _key(1)], _store_objects(2))
         time.sleep(0.02)
-        assert _poll_store_result(adapter, task_id).is_successful() is False
+        if polled:
+            assert not _poll_store_result(adapter, task_id).is_successful()
 
-        # The store already failed: a late answer must not write anything,
-        # and the buffers the peer reserved are discarded right away.
+        # The deadline applies even if the controller has not polled yet.
         req_client.p2p_finish_write.assert_not_called()
         reservation.set_result([_PEER_BUFFERS[0], _NOT_RESERVED])
+        if not polled:
+            assert not _poll_store_result(adapter, task_id).is_successful()
+        context.get_transfer_channel_client.assert_not_called()
         tc_client.submit_write.assert_not_called()
         req_client.p2p_finish_write.assert_called_once_with([_key(0)], [False])
         assert adapter.pop_completed_store_tasks() == {}
@@ -1161,31 +2090,47 @@ def test_report_status():
         assert status["in_flight_stores"] == 0
 
 
-def test_close_unregisters_fds_and_closes_client():
+def test_close_unregisters_fds_and_closes_client() -> None:
     with _adapter() as (adapter, req_client, tc_ctx, _tc, notifier):
-        lookup_fd = adapter.get_lookup_and_lock_event_fd()
-        load_fd = adapter.get_load_event_fd()
+        registered = {c.args[0] for c in notifier.register_fd.call_args_list}
         adapter.close()
         unregistered = {c.args[0] for c in notifier.unregister_fd.call_args_list}
-        assert lookup_fd in unregistered
-        assert load_fd in unregistered
+        assert len(registered) == 2
+        assert unregistered == registered
         req_client.close.assert_called()
-        # The transfer-channel client is dropped from the context on close.
+        # The peer may already have connected in the opposite direction.
+        tc_ctx.get_transfer_channel_client.assert_not_called()
         tc_ctx.remove_transfer_channel_client.assert_called_once_with("peer:7600")
 
 
-def test_close_is_idempotent():
-    with _adapter() as (adapter, req_client, tc_ctx, _tc, _notifier):
+def test_close_releases_resolved_transfer_channel_once() -> None:
+    """Closing twice drops a previously resolved peer client only once."""
+    with _adapter() as (adapter, req_client, tc_ctx, tc_client, _notifier):
+        tc_client.submit_read.return_value = 1
+        _load_once(adapter, req_client)
+        adapter.close()
+        adapter.close()
+        tc_ctx.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        req_client.close.assert_called_once()
+
+
+def test_close_without_local_context_is_idempotent() -> None:
+    """Closing an unused adapter before context initialization never dials."""
+    with (
+        _adapter() as (adapter, req_client, tc_ctx, _tc, _notifier),
+        patch.object(p2p_mod, "get_transfer_channel_context", side_effect=RuntimeError),
+    ):
         adapter.close()
         adapter.close()
         # The second close is a no-op: no duplicate teardown of shared resources.
         req_client.close.assert_called_once()
-        tc_ctx.remove_transfer_channel_client.assert_called_once_with("peer:7600")
+        tc_ctx.remove_transfer_channel_client.assert_not_called()
 
 
 def test_region_teardown_failure_keeps_rpc_open_for_retry() -> None:
     """A failed region teardown leaves the adapter open so close can retry."""
     with _adapter() as (adapter, client, context, _tc, notifier):
+        _load_once(adapter, client)
         context.remove_transfer_channel_client.side_effect = [
             RuntimeError("busy"),
             None,
@@ -1260,7 +2205,7 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
 
 
 # ---------------------------------------------------------------------------
-# A failed load pins nothing: L1 frees the destination buffers on discard
+# CPU-backed L1 helper for mixed prefetch lifecycle tests
 # ---------------------------------------------------------------------------
 
 
@@ -1332,117 +2277,7 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     return _CpuL1Manager(l1_cfg, _CpuPoolMemoryManager())
 
 
-def test_load_failed_with_mooncake_minus_two_pins_nothing() -> None:
-    """Mooncake status -2 is a plain failed load: nothing is pinned or retained."""
-    # First Party
-    from lmcache.v1.distributed.error import L1Error
-    from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
-        MooncakeTeTransferChannelClient,
-    )
-
-    class _FakeMooncakeOneFailedOneInFlight:
-        def __init__(self) -> None:
-            self.freed_batches: list[int] = []
-            self.check_calls: list[int] = []
-
-        def batch_transfer_check_status(self, batch_ids: list[int]) -> list[int]:
-            raise AssertionError("query_status must poll via transfer_check_status")
-
-        def batch_transfer_async_read(
-            self, _peer: str, _local: list[int], _remote: list[int], _lens: list[int]
-        ) -> int:
-            return 701
-
-        def transfer_check_status(self, batch_id: int) -> int:
-            self.check_calls.append(batch_id)
-            assert batch_id not in self.freed_batches
-            self.freed_batches.append(batch_id)
-            # Models real Mooncake when one task failed (-1) and one is in flight (0).
-            return -2
-
-    l1_mgr = _make_cpu_l1_manager(1024, 256)
-    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
-    keys = [_key(0), _key(1)]
-    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-1")
-    reserved_objs = [res[k][1] for k in keys]
-    assert all(obj is not None for obj in reserved_objs)
-    non_null_objs = [obj for obj in reserved_objs if obj is not None]
-
-    engine = _FakeMooncakeOneFailedOneInFlight()
-    tc_ctx_for_client = MagicMock()
-    tc_ctx_for_client.l1_memory_desc = l1_mgr.get_l1_memory_desc()
-    tc_ctx_for_client.mooncake_te_engine = engine
-    real_tc_client = MooncakeTeTransferChannelClient(
-        context=tc_ctx_for_client,
-        remote_session_id="peer:7600",
-        remote_buffer_ptr=0x2000_0000,
-    )
-
-    try:
-        with _adapter() as (adapter, _mq, _tc_ctx, tc_mock, _notifier):
-            tc_mock.submit_read.side_effect = real_tc_client.submit_read
-            tc_mock.query_status.side_effect = real_tc_client.query_status
-            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
-                offset=100, size=256
-            )
-            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
-                offset=400, size=256
-            )
-
-            task_id = adapter.submit_load_task(keys, non_null_objs)
-            bitmap = adapter.query_load_result(task_id)
-            assert bitmap is not None
-            assert bitmap.popcount() == 0
-            assert engine.check_calls == [701]
-            assert not any(obj.is_pinned for obj in non_null_objs)
-
-            del_res = l1_mgr.finish_write_and_delete(keys, tag="prefetch-1")
-            assert del_res == {keys[0]: L1Error.SUCCESS, keys[1]: L1Error.SUCCESS}
-            assert l1_mgr.get_staging_memory_usage() == 0
-            assert l1_mgr.get_memory_usage() == (0, 1024)
-            assert l1_mgr.memcheck() is True
-    finally:
-        l1_mgr.close()
-
-
-def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
-    """Clean drained -1 failure releases destination buffers back to L1."""
-    l1_mgr = _make_cpu_l1_manager(1024, 256)
-    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
-    keys = [_key(0), _key(1)]
-    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-clean")
-    reserved_objs = [res[k][1] for k in keys]
-    assert all(obj is not None for obj in reserved_objs)
-    non_null_objs = [obj for obj in reserved_objs if obj is not None]
-
-    try:
-        with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
-            tc_client.submit_read.return_value = 9
-            tc_client.query_status.return_value = TransferChannelTransferResult(
-                finished=True,
-                succeeded_mask=[False, False],
-            )
-            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
-                offset=100, size=256
-            )
-            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
-                offset=400, size=256
-            )
-
-            task_id = adapter.submit_load_task(keys, non_null_objs)
-            bitmap = adapter.query_load_result(task_id)
-            assert bitmap is not None
-            assert bitmap.popcount() == 0
-            assert not any(obj.is_pinned for obj in non_null_objs)
-
-            l1_mgr.finish_write_and_delete(keys, tag="prefetch-clean")
-            assert l1_mgr.get_memory_usage() == (0, 1024)
-            assert l1_mgr.memcheck() is True
-    finally:
-        l1_mgr.close()
-
-
-def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
+def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from() -> None:
     """Two lookups hit one key; after the first unlock the second still loads."""
     key = _key(0)
     address = TransferChannelAddress(offset=100, size=10)
@@ -1454,7 +2289,13 @@ def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
             assert adapter.query_lookup_and_lock_result(task_id) is not None
         adapter.submit_unlock([key])
 
-        adapter.submit_load_task([key], [MagicMock(shm_offset=0, shm_byte_length=10)])
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        task = adapter.submit_load_task(
+            [key], [MagicMock(shm_offset=0, shm_byte_length=10)]
+        )
+        assert _poll_load_result(adapter, task).test(0)
         tc_client.submit_read.assert_called_once()
         assert tc_client.submit_read.call_args.args[1] == [address]
 
