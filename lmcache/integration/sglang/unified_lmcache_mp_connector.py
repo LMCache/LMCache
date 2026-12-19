@@ -379,6 +379,7 @@ class UnifiedLMCacheMPConnector:
         self._health_event.set()
         self._lookups: dict[str, LMCacheLookupOperation] = {}
         self._active_sessions: set[str] = set()
+        self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
         self._heartbeat: Optional[HeartbeatThread] = None
@@ -1413,8 +1414,11 @@ class UnifiedLMCacheMPConnector:
         # STORE also creates a server-side Session via resolve_obj_keys().
         # Track it only after an RPC was actually submitted. MAX is required:
         # one successful TP/PP worker is enough for the shared Session to exist.
-        if self._sync_leader_int(int(submitted)) > 0:
-            self._active_sessions.add(request_id)
+        # Skip the extra collective when every rank already tracks the session
+        # in lockstep from an earlier lookup or store.
+        if request_id not in self._active_sessions:
+            if self._sync_leader_int(int(submitted)) > 0:
+                self._active_sessions.add(request_id)
         if event is not None:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
@@ -1499,17 +1503,33 @@ class UnifiedLMCacheMPConnector:
         # which no LOOKUP RPC was sent. Only _active_sessions proves that a
         # LOOKUP or STORE reached the server and requires END_SESSION.
         was_active = request_id in self._active_sessions
-        self._lookups.pop(request_id, None)
-        if was_active and self.is_lookup_leader:
-            self._track_control_future(self._req_client.end_session(request_id))
+        # Discard before the leader-only RPC so a leader submission failure
+        # cannot break _active_sessions rank-lockstep symmetry.
         self._active_sessions.discard(request_id)
+        self._lookups.pop(request_id, None)
+        if self.is_lookup_leader and (
+            was_active or request_id in self._pending_end_sessions
+        ):
+            try:
+                future = self._req_client.end_session(request_id)
+            except BaseException:
+                self._pending_end_sessions.add(request_id)
+                raise
+            self._pending_end_sessions.discard(request_id)
+            self._track_control_future(future)
 
     def finish_request(self, request_id: str) -> None:
         self.end_session(request_id)
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
-        for request_id in list(self._active_sessions):
+        request_ids = list(self._active_sessions | self._pending_end_sessions)
+        if not request_ids:
+            return
+        self._active_sessions.clear()
+        if self.is_lookup_leader:
+            self._pending_end_sessions.update(request_ids)
+        for request_id in request_ids:
             self.end_session(request_id)
 
     def clear(self) -> bool:

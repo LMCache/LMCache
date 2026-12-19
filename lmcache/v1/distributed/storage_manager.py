@@ -27,6 +27,7 @@ from lmcache.v1.distributed.api import (
     ModuleMemoryCapacity,
     ObjectKey,
     PrefetchHandle,
+    PrefetchLockMode,
     PrefetchResult,
     PrefetchTaskSpec,
     Tier,
@@ -96,10 +97,6 @@ logger = init_logger(__name__)
 # L1 write tag for every object reserved through this manager. Sharing one
 # tag makes concurrent stores of the same key exclude each other.
 _L1_WRITE_TAG = "storage_manager"
-
-# Owner/key groups of the deprecated read-completion API (see
-# ``prepare_read_completion``). No MemoryObj or device pointer crosses msgpack.
-L1WriteCompletion = list[tuple[L1ManagerId, list[ObjectKey]]]
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
@@ -288,7 +285,7 @@ class StorageManager:
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool = False,
-    ) -> dict[ObjectKey, MemoryObj]:
+    ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
 
@@ -300,9 +297,15 @@ class StorageManager:
                 when its last read lock is released, and never offloads it
                 to L2.
         Returns:
-            dict[ObjectKey, MemoryObj]: A dictionary mapping object keys to their
-                reserved memory objects. Note that not all requested keys could be
-                reserved (e.g., out of memory or write conflict)
+            A pair of dictionaries with the same keys:
+
+            - The first maps each reserved key to its memory object.
+            - The second maps each reserved key to the L1 manager that holds
+              the reservation, which is the ``l1_owners`` that
+              :meth:`finish_write` and :meth:`abort_write` take for the key.
+
+            Keys that could not be reserved (e.g., out of memory or write
+            conflict) are in neither dictionary.
 
         Raises:
             ValueError: The write policy selected an unregistered L1 manager
@@ -311,7 +314,9 @@ class StorageManager:
         targets = self._write_policy.select_write_targets(keys, self._l1_managers)
         _validate_write_targets(keys, targets, self._l1_managers_by_id)
         reserve_result: dict[ObjectKey, L1OperationResult] = {}
+        target_of: dict[ObjectKey, L1ManagerId] = {}
         for owner, group in targets.items():
+            target_of.update(dict.fromkeys(group, owner))
             reserve_result.update(
                 self._l1_managers_by_id[owner].reserve_write(
                     keys=group,
@@ -323,6 +328,7 @@ class StorageManager:
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
+        owners = {k: target_of[k] for k in result}
         successful_keys = list(result.keys())
         failed_keys = [k for k in keys if reserve_result[k][1] is None]
         self._event_bus.publish(
@@ -344,7 +350,7 @@ class StorageManager:
                 )
             )
 
-        return result
+        return result, owners
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
@@ -361,8 +367,8 @@ class StorageManager:
 
         Args:
             keys (list[ObjectKey]): List of object keys that have been written.
-            l1_owners: The L1 manager each key was reserved in, built from the
-                reserved objects with :func:`l1_owners_of`.
+            l1_owners: The L1 manager each key was reserved in, as returned
+                by :meth:`reserve_write`.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -399,8 +405,8 @@ class StorageManager:
 
         Args:
             keys: Keys reserved by :meth:`reserve_write`.
-            l1_owners: The L1 manager each key was reserved in, from
-                :func:`l1_owners_of`.
+            l1_owners: The L1 manager each key was reserved in, as returned
+                by :meth:`reserve_write`.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -602,6 +608,12 @@ class StorageManager:
             total_requested_keys=len(spec.key_groups) * spec.group_size,
             submit_time=time.monotonic(),
             sliding_windows=tuple(row.sliding_window_size for row in spec.key_groups),
+            # Under NO_LOCK the task keeps no lock to release on abandon.
+            _key_groups=(
+                tuple(spec.key_groups)
+                if spec.lock_mode == PrefetchLockMode.LOCK
+                else ()
+            ),
         )
 
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
@@ -643,35 +655,41 @@ class StorageManager:
             )
         return result
 
-    def abandon_prefetch_task(
-        self, handle: PrefetchHandle
-    ) -> dict[ObjectKey, L1ManagerId]:
+    def abandon_prefetch_task(self, handle: PrefetchHandle) -> None:
         """
         Give up a prefetch task whose status nobody will query.
+
+        This function will release and clean up all the pending read/write
+        locks of the task.
 
         Args:
             handle (PrefetchHandle): The handle of the prefetch task.
 
-        Returns:
-            The read locks the caller must release (e.g. with
-            finish_read), as key to the id of the L1 manager
-            holding it. Empty while the task is in progress, which then
-            releases them itself, and after its result was queried.
-
         Note:
-            Keys of a task older than their L1 manager's read-lock TTL are
-            left out: the lock has expired or been extended by other
-            readers, and releasing it could take a later reader's lock.
+            Read locks of a task older than their L1 manager's read-lock TTL
+            are left alone: they have expired, or other readers extended them,
+            and releasing them could take a later reader's lock.
         """
         l1_owners = self._prefetch_controller.abandon_prefetch_request(
             handle.prefetch_request_id
         )
+        if not l1_owners:
+            return
         task_age = time.monotonic() - handle.submit_time
-        return {
-            key: owner
-            for key, owner in l1_owners.items()
-            if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds
-        }
+        by_owner_and_locks: dict[tuple[L1ManagerId, int], list[ObjectKey]] = (
+            defaultdict(list)
+        )
+        # The owner map has no lock count, the rows the handle carries do.
+        for row in handle._key_groups:  # noqa: SLF001
+            for key in row.keys:
+                owner = l1_owners.get(key)
+                # A key outside the hit holds no lock.
+                if owner is None:
+                    continue
+                if task_age < self._l1_managers_by_id[owner].config.read_ttl_seconds:
+                    by_owner_and_locks[(owner, row.num_kv_readers)].append(key)
+        for (owner, read_locks), keys in by_owner_and_locks.items():
+            self._l1_managers_by_id[owner].finish_read(keys, read_locks=read_locks)
 
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None:
         """Refresh eviction recency in L1 *and* L2, without I/O.
@@ -1479,49 +1497,6 @@ class StorageManager:
         checks = [m.memcheck() for m in self._l1_managers]
         return all(checks)
 
-    # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read with l1_owners")
-    def prepare_read_completion(
-        self,
-        keys: list[ObjectKey],
-        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
-    ) -> L1WriteCompletion:
-        """Capture exact read owners for stream-ordered completion.
-
-        Args:
-            keys: Keys whose read locks the caller owns from prefetch.
-            l1_owners: Owners retained by that prefetch; ``None`` resolves
-                the owners by probing the L1s.
-
-        Returns:
-            Serializable owner/key groups.
-
-        Raises:
-            ValueError: ``l1_owners`` omits a key or names an unregistered
-                L1 manager.
-        """
-        return list(self._read_groups(keys, l1_owners).items())
-
-    # TODO(ApostaC): refactor the read-completion callers and drop this method.
-    @deprecated_interface("finish_read with l1_owners")
-    def finish_read_by_owner(self, completion: L1WriteCompletion) -> None:
-        """Release one read lock per key on its captured owner after device use.
-
-        Args:
-            completion: Groups produced by prepare_read_completion.
-
-        Raises:
-            ValueError: An owner is not registered.
-        """
-        if any(owner not in self._l1_managers_by_id for owner, _ in completion):
-            raise ValueError("Read completion requires a registered L1 owner")
-        if not self.is_multi_l1:
-            # Keep single-L1 traces portable across process-local owner IDs.
-            self.finish_read([key for _, keys in completion for key in keys])
-            return
-        for owner, keys in completion:
-            self.finish_read(keys, l1_owners=dict.fromkeys(keys, owner))
-
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]
     ) -> dict[L1ManagerId, list[ObjectKey]]:
@@ -1851,27 +1826,3 @@ class StorageManager:
         if adapter_index < 0 or adapter_index >= len(adapters):
             raise L2ReconfigureError(404, "L2 adapter not reconfigurable")
         return adapters[adapter_index][1]
-
-
-def l1_owners_of(
-    objects: Mapping[ObjectKey, MemoryObj],
-) -> dict[ObjectKey, L1ManagerId]:
-    """Return the L1 manager that reserved each object.
-
-    Args:
-        objects: Key/object pairs as returned by ``reserve_write``.
-
-    Returns:
-        The ``l1_manager_id`` per key, the ``l1_owners`` that
-        ``StorageManager.finish_write`` takes.
-
-    Raises:
-        ValueError: An object was not reserved through an L1 manager.
-    """
-    owners: dict[ObjectKey, L1ManagerId] = {}
-    for key, obj in objects.items():
-        owner = obj.get_l1_manager()
-        if owner is None:
-            raise ValueError(f"Memory object for key {key} has no L1 owner")
-        owners[key] = owner
-    return owners

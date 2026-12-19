@@ -26,7 +26,6 @@ from lmcache.v1.distributed.api import (
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.multiprocess import engine_context
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
@@ -624,7 +623,7 @@ def test_release_applied_read_locks_all_keys_on_retrieve_stream():
     got_stream, kind, payload = cb.call_args.args
     assert got_stream is stream
     assert kind == "finish_read"
-    assert payload == keys
+    assert list(payload) == keys
 
 
 def test_release_applied_read_locks_keeps_dropped_matches_locked():
@@ -634,7 +633,7 @@ def test_release_applied_read_locks_keeps_dropped_matches_locked():
     n, keys, cb = _release_applied(matches, applied, 1, MagicMock())
 
     assert n == 2
-    assert cb.call_args.args[2] == [keys[0], keys[2]]
+    assert list(cb.call_args.args[2]) == [keys[0], keys[2]]
 
 
 def test_release_applied_read_locks_nothing_applied():
@@ -651,7 +650,7 @@ def test_release_applied_read_locks_selects_by_identity():
     n, keys, cb = _release_applied([a, b], [b], 1, MagicMock())
 
     assert n == 1
-    assert cb.call_args.args[2] == [keys[1]]
+    assert list(cb.call_args.args[2]) == [keys[1]]
 
 
 def test_release_applied_read_locks_releases_a_shared_key_once():
@@ -662,9 +661,22 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
     release = BlendModule._release_applied_read_locks
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
         assert release(MagicMock(), [a, b, c], [a, b, c], keys, 1, None) == 2
-        assert cb.call_args.args[2] == ["k0", "k1"]
+        assert list(cb.call_args.args[2]) == ["k0", "k1"]
         assert release(MagicMock(), [a, b, c], [a, b], keys, 1, None) == 1
-        assert cb.call_args.args[2] == ["k1"]
+        assert list(cb.call_args.args[2]) == ["k1"]
+
+
+def test_release_applied_read_locks_passes_the_prefetch_owners():
+    """With prefetch owners, the release names them so each key is released in
+    the L1 that holds its read lock."""
+    a, b = _release_match(0), _release_match(1)
+    owners = {"k0": 1, "k1": 2}
+    with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
+        released = BlendModule._release_applied_read_locks(
+            MagicMock(), [a, b], [a], ["k0", "k1"], 1, None, owners
+        )
+    assert released == 1
+    assert cb.call_args.args[2] == {"k0": 1}
 
 
 @pytest.mark.parametrize("unregister", [False, True])
@@ -686,9 +698,9 @@ def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
         key = IPCCacheServerKey.from_token_ids("m", 1, None, range(8), 0, 8, "req")
         hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(key.token_bytes)
         keys = ipc_key_to_object_keys(key, hashes, [0], ShardReplicationDesc())[0]
-        reserved = ctx.storage_manager.reserve_write(keys, layout)
+        reserved, owners = ctx.storage_manager.reserve_write(keys, layout)
         assert len(reserved) == 2
-        ctx.storage_manager.finish_write(keys, l1_owners_of(reserved))
+        ctx.storage_manager.finish_write(keys, owners)
 
         resolve = registry.get_registration
 
