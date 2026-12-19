@@ -324,8 +324,9 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         """Return the memory tags of this adapter's NIXL backend."""
         return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
-    def close(self):
-        # Stop the event loop and wait for all in-flight tasks to finish
+    def close(self) -> None:
+        """Stop the loop and release storage resources after cancelling tasks."""
+
         async def _stop_tasks():
             tasks = [
                 t
@@ -337,7 +338,8 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        if self._loop.is_running():
+        # The thread can be alive before its first event-loop poll.
+        if self._loop_thread.is_alive():
             future = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
             future.result(timeout=5)
             self._loop.call_soon_threadsafe(self._loop.stop)
