@@ -504,12 +504,8 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
 
 
 class _FakeMemoryObj:
-    def __init__(self, shape, l1_manager_id: int = 0):
+    def __init__(self, shape):
         self.tensor = torch.zeros(shape)
-        self._l1_manager_id = l1_manager_id
-
-    def get_l1_manager(self) -> int:
-        return self._l1_manager_id
 
 
 class _FakeStorageManager:
@@ -530,13 +526,14 @@ class _FakeStorageManager:
         self.aborted_owners: set[int] = set()
 
     def reserve_write(self, obj_keys, _layout):
+        """Reserve each key in the L1 numbered by its object group."""
         reserved = {}
         for obj_key in obj_keys:
             gid = obj_key.object_group_id
-            obj = _FakeMemoryObj(self._shapes[gid], l1_manager_id=gid)
+            obj = _FakeMemoryObj(self._shapes[gid])
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
-        return reserved
+        return reserved, {k: k.object_group_id for k in reserved}
 
     def finish_write(self, keys, l1_owners):
         self.finished_owners.update(l1_owners[k] for k in keys)
@@ -1380,7 +1377,7 @@ class _FakeShmStorageManager(_FakeStorageManager):
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
         self.reserved.extend(obj_keys)
-        return reserved
+        return reserved, dict.fromkeys(reserved, 0)
 
     def finish_write(self, keys, l1_owners):
         self.finished_writes.extend(keys)

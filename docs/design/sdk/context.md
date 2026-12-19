@@ -69,6 +69,8 @@ group, so mixing them with named engines requires an explicit ID.
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.
+   Use the registration's `chunk_size` for alignment and transfers. Older servers
+   omit this field, so the SDK keeps the default from `/config` in that case.
 3. Create the gRPC request client after both HTTP responses have been parsed.
 4. Check the layout is dense: one kernel group, one full-attention object group without a
    window, uncompressed and chunk-aligned; `world_size == 1` (TP 1).
