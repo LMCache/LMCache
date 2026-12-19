@@ -290,7 +290,7 @@ def _rank_key(hash_byte: int, kv_rank: int) -> ObjectKey:
 
 def _tokens(directory: KeyDirectory, *hash_bytes: int) -> list[list[int]]:
     """The known token ids of each chunk, as plain lists."""
-    return [list(t) for t in directory.get_token_ids([_chash(b) for b in hash_bytes])]
+    return directory.get_token_ids([_chash(b) for b in hash_bytes])
 
 
 def test_binding_links_on_store_and_drops_on_delete():
@@ -362,7 +362,7 @@ def test_binding_records_the_chunks_token_offset():
     directory.enable_blend_lookup(chunk_size=2, probe_stride=1)
     directory.consume(_batch(seq=1, keys=[_key(1)], token_ids=[7, 8], token_offset=512))
 
-    assert directory.get_token_ids([_chash(1)]) == [(7, 8)]
+    assert directory.get_token_ids([_chash(1)]) == [[7, 8]]
     (match,) = directory.blend_match(np.asarray([7, 8], dtype=np.uint64), NS)
     assert match.old_st == 512
 
@@ -370,7 +370,7 @@ def test_binding_records_the_chunks_token_offset():
 def test_unknown_chunk_yields_empty_tokens():
     directory = KeyDirectory()
 
-    assert directory.get_token_ids([_chash(9)]) == [()]
+    assert directory.get_token_ids([_chash(9)]) == [[]]
 
 
 def test_bindings_are_returned_in_request_order():
@@ -379,10 +379,21 @@ def test_bindings_are_returned_in_request_order():
     directory.consume(_batch(seq=2, keys=[_key(2)], token_ids=[2], token_offset=256))
 
     assert directory.get_token_ids([_chash(2), _chash(9), _chash(1)]) == [
-        (2,),
-        (),
-        (1,),
+        [2],
+        [],
+        [1],
     ]
+
+
+def test_returned_token_lists_belong_to_the_caller():
+    """A caller may change a returned list; the directory keeps its content."""
+    directory = KeyDirectory()
+    directory.consume(_batch(seq=1, keys=[_key(1)], token_ids=[7, 8], token_offset=0))
+
+    (tokens,) = directory.get_token_ids([_chash(1)])
+    tokens.append(9)
+
+    assert directory.get_token_ids([_chash(1)]) == [[7, 8]]
 
 
 def test_restore_replaces_tokens_and_offset():
@@ -391,7 +402,7 @@ def test_restore_replaces_tokens_and_offset():
     directory.consume(_batch(seq=1, keys=[_key(1)], token_ids=[1, 2], token_offset=0))
     directory.consume(_batch(seq=2, keys=[_key(1)], token_ids=[3, 4], token_offset=256))
 
-    assert directory.get_token_ids([_chash(1)]) == [(3, 4)]
+    assert directory.get_token_ids([_chash(1)]) == [[3, 4]]
     (match,) = directory.blend_match(np.asarray([3, 4], dtype=np.uint64), NS)
     assert match.old_st == 256
     # The superseded content is no longer discoverable.
