@@ -1070,11 +1070,14 @@ no ``request_id`` to poll:
 .. note::
 
    **Sliding-window models:** the two forms load different chunks. The tokens
-   form keeps each object group's attention window, and a warm prefetch plans
-   nothing for a model with a sliding-window group. The keys form names chunks
-   that need not be a contiguous prefix, so it has no window to keep: it loads
-   every named chunk in every group and retains it in L1 until evicted. Serving
-   is unaffected, since a lookup still applies each group's window.
+   form keeps each object group's attention window: it loads the chunks a
+   lookup of the same tokens would use, so a windowed group gets only the
+   trailing chunks of the found prefix, and ``found_keys`` is below
+   ``total_keys`` when a window is shorter than the sequence, even if every
+   chunk is in L2. The keys form names chunks that need not be a contiguous
+   prefix, so it has no window to keep: it loads every named chunk in every
+   group and retains it in L1 until evicted. Serving is unaffected, since a
+   lookup still applies each group's window.
 
 **Example:**
 

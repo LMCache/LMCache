@@ -1299,11 +1299,12 @@ submitted to warm (keys form: the distinct chunks the keys name).
 .. note::
 
    **Sliding-window models:** the two forms load different chunks. The tokens
-   form keeps each object group's window, and a warm prefetch loads nothing on
-   a model with a sliding-window group. The keys form names chunks that need not
-   be a contiguous prefix, so it ignores the windows and loads every named
-   chunk in every group, and those chunks stay in L1 until evicted. Serving is
-   unaffected: a lookup still applies each group's window.
+   form keeps each object group's window and loads the chunks a lookup of the
+   same tokens would use, so a windowed group gets only the trailing chunks of
+   the found prefix. The keys form names chunks that need not be a contiguous
+   prefix, so it ignores the windows and loads every named chunk in every
+   group, and those chunks stay in L1 until evicted. Serving is unaffected: a
+   lookup still applies each group's window.
 
 .. note::
 
