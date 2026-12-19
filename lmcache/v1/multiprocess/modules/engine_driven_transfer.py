@@ -74,6 +74,8 @@ class EngineDrivenContextEntry:
         worker_set_id: ID shared by workers that can be unregistered together.
         has_liveness_signal: True once the instance has sent at least one
             PING. Selects the reap window. Latched only by PING.
+        worker_id: The worker id the instance registered with, or ``None``;
+            its layout registration is released under the same id.
     """
 
     metadata: EngineDrivenContextMetadata
@@ -84,6 +86,7 @@ class EngineDrivenContextEntry:
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
     engine_id: str | None = None
+    worker_id: int | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -341,7 +344,10 @@ class EngineDrivenTransferModule(
                 self._ctx.storage_manager.finish_read(obj_keys)
 
         self._ctx.layout_desc_registry.unregister(
-            entry.model_name, entry.world_size, entry.engine_id
+            entry.model_name,
+            entry.world_size,
+            engine_id=entry.engine_id,
+            worker_id=entry.worker_id,
         )
 
     @staticmethod
@@ -383,7 +389,8 @@ class EngineDrivenTransferModule(
             payload: Struct containing all registration fields
                 (instance_id, model_name, world_size, block_size,
                 num_layers, hidden_dim_size, dtype_str, use_mla, chunk_size,
-                num_physical_slots, group_layouts, worker_set_id, engine_id).
+                num_physical_slots, group_layouts, worker_set_id, engine_id,
+                worker_id).
 
         Raises:
             ValueError: If the payload has an invalid dtype, chunk geometry,
@@ -530,6 +537,7 @@ class EngineDrivenTransferModule(
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
                 engine_id=payload.engine_id,
+                worker_id=payload.worker_id,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -539,6 +547,7 @@ class EngineDrivenTransferModule(
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
                 engine_id=payload.engine_id,
+                worker_id=payload.worker_id,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
             payload.model_name, payload.world_size, payload.engine_id
@@ -555,6 +564,7 @@ class EngineDrivenTransferModule(
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
             engine_id=payload.engine_id,
+            worker_id=payload.worker_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
