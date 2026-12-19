@@ -223,8 +223,6 @@ def is_xpu_handle_transfer_available() -> bool:
 
     Returns:
         ``True`` only when memory IPC and event IPC are both available.
-        Block transfer needs no separate gate: ``XpuDeviceOps`` provides
-        a torch implementation unconditionally.
     """
     return is_xpu_memory_ipc_available() and is_xpu_event_ipc_available()
 
