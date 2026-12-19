@@ -987,18 +987,19 @@ def test_the_slots_wait_for_the_copies_of_the_block_ids_too(setup, monkeypatch):
     _stored(setup, context, objects)
     order: list[str] = []
     clone = torch.Tensor.clone
-    record = FakeStream.record_event
+    record = context.stream.record_event
 
     def logged_clone(tensor: torch.Tensor) -> torch.Tensor:
         order.append("copy")
         return clone(tensor)
 
-    def logged_record(stream: FakeStream) -> FakeEvent:
+    def logged_record() -> FakeEvent:
         order.append("record")
-        return record(stream)
+        return record()
 
     monkeypatch.setattr(torch.Tensor, "clone", logged_clone)
-    monkeypatch.setattr(FakeStream, "record_event", logged_record)
+    # Slot streams can record scatter completion before the handler returns.
+    monkeypatch.setattr(context.stream, "record_event", logged_record)
     flushed = Flushed()
     with retrieve_dma_contexts() as contexts:
         _transfer(context, objects, H2D)
