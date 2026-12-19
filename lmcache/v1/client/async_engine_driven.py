@@ -2,7 +2,9 @@
 """Async engine-driven data transfer context for multiprocess worker adapters."""
 
 # Standard
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 import threading
 
@@ -298,6 +300,7 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
                         with (
                             torch.inference_mode(),
                             torch_dev.stream(self._copy_stream),
+                            self._finish_queued_copies_on_error(),
                         ):
                             _event.wait(stream=self._copy_stream)
 
@@ -447,6 +450,7 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
                         with (
                             torch.inference_mode(),
                             torch_dev.stream(self._copy_stream),
+                            self._finish_queued_copies_on_error(),
                         ):
                             event.wait(stream=self._copy_stream)
                             gathered = self._gather_multigroup(
@@ -551,3 +555,21 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
                 if not suppress_errors:
                     raise
                 logger.exception("Failed while draining gather events")
+
+    @contextmanager
+    def _finish_queued_copies_on_error(self) -> Iterator[None]:
+        """Wait for the copy stream if the enclosed gather raises.
+
+        Copies queued before the error still write into the gather targets,
+        SHM slots or pinned staging. Waiting here, while the transfer guard is
+        still held, keeps a context close from unmapping or freeing them under
+        those copies. It waits with an event, like the success path, since
+        the async capability check covers events but not stream methods.
+        """
+        try:
+            yield
+        except BaseException:
+            queued_copies = torch_dev.Event()
+            queued_copies.record(self._copy_stream)
+            queued_copies.synchronize()
+            raise
