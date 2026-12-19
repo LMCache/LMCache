@@ -63,7 +63,9 @@ def test_store_crash_leaves_no_partial_object(tmp_path: Path, op: str, at: int) 
         assert path.suffix != ".tmp" or path.is_file()
 
 
-@pytest.mark.parametrize(("op", "at"), [("stat", 1)])
+# Delete no longer stats before unlinking (issue #7171), so hook the unlink
+# itself: before the first one, and mid-batch after two files are gone.
+@pytest.mark.parametrize(("op", "at"), [("unlink", 1), ("unlink", 3)])
 def test_delete_crash_leaves_a_complete_or_absent_file(
     tmp_path: Path, op: str, at: int
 ) -> None:
