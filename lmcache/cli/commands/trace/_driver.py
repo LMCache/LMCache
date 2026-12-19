@@ -339,7 +339,7 @@ class StorageReplayDriver:
                     on_record(record.qualname, latency, dispatch_failed)
 
         finally:
-            # A normal exit retains read locks for a later finish_read_prefetched;
+            # A normal exit retains read locks for a later finish_read;
             # dangling contexts must instead take the aborted-read cleanup path.
             for key_tuple, pending in list(context.open_read_contexts.items()):
                 while pending:

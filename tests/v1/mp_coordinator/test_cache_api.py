@@ -58,13 +58,12 @@ def _prefetch_body(
     }
 
 
-def _mock_mp_server(expected_tags: dict[str, str] | None = None) -> httpx.AsyncClient:
+def _mock_mp_server(expected_body: dict[str, object]) -> httpx.AsyncClient:
     """An outbound client that emulates the target MP server's prefetch API."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/cache/prefetches":
-            if expected_tags is not None:
-                assert json.loads(request.content)["tags"] == expected_tags
+            assert json.loads(request.content) == expected_body
             return httpx.Response(
                 202, json={"request_id": "abc", "chunks": 2, "status": "submitted"}
             )
@@ -86,7 +85,26 @@ def test_prefetch_unknown_instance_returns_404():
         assert prefetch.stats().requests_submitted["unknown_server"] == 1
 
 
-def test_prefetch_submit_then_status_proxy():
+def test_prefetch_rejected_engine_returns_502() -> None:
+    def reject(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["engine_id"] == "unknown"
+        return httpx.Response(503, json={"detail": "unknown engine_id"})
+
+    with _client() as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(reject)
+        )
+        body = _prefetch_body("mp-1") | {"engine_id": "unknown"}
+        resp = client.post("/cache/prefetches", json=body)
+        assert resp.status_code == 502
+
+
+@pytest.mark.parametrize("selector", [{}, {"engine_id": "replica-b"}])
+def test_prefetch_submit_then_status_proxy(selector: dict[str, str]) -> None:
     """A registered target: submit relays the server's request_id, and the
     status GET proxies the server's completion body."""
     with _client() as client:
@@ -95,10 +113,11 @@ def test_prefetch_submit_then_status_proxy():
             json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
         )
         # Replace the lifespan's real outbound client with a mock MP server.
-        tags = {"adapter": "A"}
-        client.app.state.outbound_client = _mock_mp_server(tags)
+        body = _prefetch_body("mp-1", tags={"adapter": "A"}) | selector
+        expected = {k: v for k, v in body.items() if k != "instance_id"}
+        client.app.state.outbound_client = _mock_mp_server(expected)
 
-        resp = client.post("/cache/prefetches", json=_prefetch_body("mp-1", tags=tags))
+        resp = client.post("/cache/prefetches", json=body)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
             "instance_id": "mp-1",
@@ -116,10 +135,10 @@ def test_prefetch_submit_then_status_proxy():
         }
 
 
-def test_prefetch_by_keys_forwards_only_the_keys():
-    """The keys form reaches the server as keys alone: forwarding the empty
-    token fields too would let a server without the keys form read the
-    request as a sub-chunk sequence and answer noop."""
+@pytest.mark.parametrize("selector", [{}, {"engine_id": "replica-b"}])
+def test_prefetch_by_keys_omits_token_fields(selector: dict[str, str]) -> None:
+    """Empty token fields would let a server without the keys form read
+    the request as a sub-chunk sequence and answer noop."""
     forwarded: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -139,7 +158,7 @@ def test_prefetch_by_keys_forwards_only_the_keys():
         key = _wire_key(_resolve(client.app.state.ctx)[1])
 
         resp = client.post(
-            "/cache/prefetches", json={"instance_id": "mp-1", "keys": [key]}
+            "/cache/prefetches", json={"instance_id": "mp-1", "keys": [key], **selector}
         )
 
         assert resp.status_code == 200, resp.text
@@ -149,7 +168,7 @@ def test_prefetch_by_keys_forwards_only_the_keys():
             "chunks": 1,
             "status": "submitted",
         }
-        assert forwarded == [{"keys": [key]}]
+        assert forwarded == [{"keys": [key], **selector}]
 
 
 @pytest.mark.parametrize(
@@ -533,7 +552,7 @@ def _mock_delete_server(deletes: list) -> httpx.AsyncClient:
 
     Records each request body ``{keys, tier, force}`` so tests can assert the
     coordinator's single-call dispatch and pin filtering, and reports the keys
-    deleted: both tiers for ``all`` (n L1 + n L2), one tier otherwise.
+    accepted, whatever the tier.
     """
     # Standard
     import json as _json
@@ -542,11 +561,7 @@ def _mock_delete_server(deletes: list) -> httpx.AsyncClient:
         if request.url.path == "/cache/objects" and request.method == "DELETE":
             body = _json.loads(request.content.decode())
             deletes.append(body)
-            n = len(body["keys"])
-            deleted = n * (2 if body.get("tier") == "all" else 1)
-            return httpx.Response(
-                200, json={"deleted": deleted, "skipped": 0, "ok": True}
-            )
+            return httpx.Response(200, json={"accepted": len(body["keys"]), "ok": True})
         return httpx.Response(404, json={"detail": "not found"})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -611,7 +626,7 @@ def test_delete_all_tier_single_call_both_tiers():
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["requested"] == 2  # 2 chunks (chunk_size=4, 8 tokens)
-        assert body["affected"] == 2 * n  # n L1 + n L2
+        assert body["affected"] == n  # keys the node accepted
         assert body["skipped"] == 0
         # Exactly one node call, carrying tier=all and every resolved key.
         assert len(deletes) == 1
@@ -728,7 +743,7 @@ def test_delete_force_keeps_the_pin_when_its_removal_cannot_be_saved(tmp_path):
         resp = client.post("/cache/delete", json=_delete_body("mp-1", force=True))
 
         assert resp.status_code == 503
-        assert "deleted on 'mp-1'" in resp.json()["detail"]
+        assert "accepted for deletion on 'mp-1'" in resp.json()["detail"]
         # The delete itself went out...
         assert len(deletes) == 1
         # ...but the pin stays, matching the document on disk.
@@ -1086,7 +1101,7 @@ def test_an_expanded_delete_is_sent_in_node_sized_batches(monkeypatch):
         assert resp.json()["affected"] == len(keys)
 
 
-def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
+def test_a_failed_batch_reports_what_earlier_batches_accepted(monkeypatch):
     """Earlier batches cannot be undone, so a node failure on a later one is
     a 502 that says how many keys were already removed."""
     monkeypatch.setattr(eviction_http_api, "MAX_DELETE_BATCH", 4)
@@ -1097,7 +1112,7 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         calls.append(len(keys))
         if len(calls) > 1:
             return httpx.Response(500, json={"detail": "boom"})
-        return httpx.Response(200, json={"deleted": len(keys), "skipped": 0})
+        return httpx.Response(200, json={"accepted": len(keys), "ok": True})
 
     with _delete_client() as client:
         client.post(
@@ -1112,7 +1127,7 @@ def test_a_failed_batch_reports_what_earlier_batches_deleted(monkeypatch):
         resp = client.post("/cache/delete", json=_delete_body("mp-1", tier="l2"))
 
         assert resp.status_code == 502
-        assert "after 4 keys were deleted" in resp.json()["detail"]
+        assert "after 4 keys were accepted" in resp.json()["detail"]
         assert calls == [4, 2]
 
 

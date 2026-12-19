@@ -39,7 +39,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
 from lmcache.v1.mp_observability.trace.format import encode_header, encode_record
@@ -47,7 +47,7 @@ from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
 import lmcache.v1.mp_observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
@@ -160,12 +160,12 @@ class TestRecordReplayRoundtrip:
 
         def script(sm: StorageManager) -> None:
             """Record a complete read cycle."""
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             sm.submit_prefetch_task(single_row_spec(keys, layout))
             with sm.read_prefetched_results(keys):
                 pass
-            sm.finish_read_prefetched(keys)
+            sm.finish_read(keys)
 
         def interrupt(qualname: str, latency_s: float, failed: bool) -> None:
             """Interrupt after entering the replayed read context."""
@@ -197,7 +197,7 @@ class TestRecordReplayRoundtrip:
                 # Retain the traceback so cleanup cannot rely on garbage collection.
                 with pytest.raises(error_type, match="stop replay") as _raised:
                     driver.run(on_record=interrupt)
-            assert driver.storage_manager.delete_l1_keys(keys) == (1, 0)
+            assert delete_l1_keys(driver.storage_manager, keys) == (1, 0)
 
     def test_reserve_and_finish_write_replay(self, trace_path):
         sm_config = _make_sm_config()
@@ -205,9 +205,9 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             assert len(reserved) == 3
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -226,8 +226,8 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
             assert handle is not None
             with sm.read_prefetched_results(keys) as objs:
@@ -262,8 +262,8 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -361,9 +361,9 @@ class TestPacing:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             time.sleep(0.05)  # force a gap
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
