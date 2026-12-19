@@ -1263,10 +1263,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
         # Per key, how many lookup hits have not been unlocked yet.
         self._locked_lookups: dict[ObjectKey, int] = {}
-        # Destination objects whose transfer returned -2 (handle freed while DMA
-        # may still be running); held pinned so L1 does not free/reuse them.
-        self._quarantined_objects: list[MemoryObj] = []
-        self._quarantined_bytes: int = 0
         # Objects and payload bytes read successfully from this peer so far.
         # With one adapter per peer, comparing them across a requester's
         # adapters shows which holders serve its loads. _loaded_lock keeps
@@ -1301,8 +1297,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
                     self._protect_write_sources(task.sources)
                 self._channel.finish(task.handshake)
             for task_id, load in self._load_tasks.items():
-                if load.read_task_id is not None:
-                    self._quarantine_objects(task_id, load.objects, "closed during DMA")
                 self._channel.finish(load.handshake)
             self._store_tasks.clear()
             self._load_tasks.clear()
@@ -1407,33 +1401,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
     # Load Interface
     # --------------------
 
-    def _quarantine_objects(
-        self,
-        task_id: L2TaskId,
-        objects: list[MemoryObj],
-        reason: str,
-    ) -> None:
-        """Pin and retain destination buffers so L1 does not free them mid-DMA."""
-        if not objects:
-            return
-        added_bytes = 0
-        for obj in objects:
-            obj.pin()
-            self._quarantined_objects.append(obj)
-            added_bytes += obj.shm_byte_length
-        self._quarantined_bytes += added_bytes
-        logger.error(
-            "P2P load task %d %s; quarantining %d destination buffer(s) "
-            "(%d bytes) out of the L1 allocator "
-            "(total quarantined: %d buffer(s), %d bytes)",
-            task_id,
-            reason,
-            len(objects),
-            added_bytes,
-            len(self._quarantined_objects),
-            self._quarantined_bytes,
-        )
-
     def submit_load_task(
         self,
         keys: list[ObjectKey],
@@ -1535,7 +1502,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Consume at most one result under the load lock."""
         if task.handshake is None or time.monotonic() >= task.deadline:
             if task.read_task_id is not None:
-                self._quarantine_objects(task_id, task.objects, "timed out")
                 self._channel.retire()
             return Bitmap(len(task.keys))
         if not task.handshake.done():
@@ -1551,20 +1517,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
             result = client.query_status(task.read_task_id)
         except (RuntimeError, OSError, KeyError):
             logger.exception("P2P read status failed for load task %d", task_id)
-            self._quarantine_objects(task_id, task.objects, "has unknown DMA status")
             self._channel.retire()
             return Bitmap(len(task.keys))
         if not result.is_finished():
             return None
-
-        undrained_mask = getattr(result, "undrained_mask", None)
-        if isinstance(undrained_mask, (list, tuple)) and undrained_mask:
-            undrained = [
-                obj
-                for obj, is_undrained in zip(task.objects, undrained_mask, strict=True)
-                if is_undrained
-            ]
-            self._quarantine_objects(task_id, undrained, "left DMA undrained")
 
         bitmap = Bitmap(len(task.keys))
         loaded_bytes = 0
@@ -1596,7 +1552,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         Returns:
             Peer endpoints, health, consecutive handshake failures, in-flight
-            task counts, write enablement and quarantined buffer statistics.
+            task counts and write enablement.
         """
         with self._loaded_lock:
             loaded_objects, loaded_bytes = self._loaded_objects, self._loaded_bytes
@@ -1605,8 +1561,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
             in_flight_stores = len(self._store_tasks)
         with self._load_lock:
             in_flight_loads = len(self._load_tasks)
-            quarantined_count = len(self._quarantined_objects)
-            quarantined_bytes = self._quarantined_bytes
         status = super().report_status()
         return {
             **status,
@@ -1621,8 +1575,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
             "loaded_bytes": loaded_bytes,
             "write_enabled": self._config.write_enabled,
             "in_flight_stores": in_flight_stores,
-            "quarantined_object_count": quarantined_count,
-            "quarantined_bytes": quarantined_bytes,
         }
 
     def _stores_need_polling(self) -> bool:
@@ -1853,29 +1805,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 else:
                     self._protect_write_sources(task.sources)
             return expired
-
-        if any(result.undrained_mask):
-            drained_keys = []
-            succeeded = []
-            live = []
-            for key, obj, ok, pending in zip(
-                task.reserved_keys,
-                task.sources,
-                result.succeeded_mask,
-                result.undrained_mask,
-                strict=True,
-            ):
-                if pending:
-                    live.append(obj)
-                else:
-                    drained_keys.append(key)
-                    succeeded.append(ok)
-            self._protect_write_sources(live)
-            if drained_keys:
-                self._finish_write(
-                    drained_keys, succeeded, task.remote_addresses[0].registration_id
-                )
-            return L2StoreResult(False, 0)
 
         if not all(result.succeeded_mask):
             self._channel.retire()

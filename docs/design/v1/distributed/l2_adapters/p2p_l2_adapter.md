@@ -140,18 +140,17 @@ The existing periodic load and store pulses advance waiting tasks. Once
 connected, new reads and reserved writes submit immediately. Neither the
 gRPC callback nor either controller waits on a connection. The deadline
 starts at task submission and includes the handshake. A task that expires
-before submission cannot issue a late transfer; its destination has not been
-exposed to DMA and needs no quarantine. A timed-out read already submitted
-to the transport still requires quarantine.
+before submission cannot issue a late transfer. Its destination is returned
+through the normal L1 staging cleanup path.
 
 If the local context is not yet initialized, log the setup failure and fail
 the affected tasks without marking the peer unhealthy. The next request can
 connect immediately. A refused DMA submission is terminal, not a new dial.
-If the transport loses a submitted transfer's status, the task fails once:
-quarantine a read destination, or pin the write source and leave the remote
-target to the peer's write TTL. L1 withholds a pinned source from its allocator
-when the resident object is removed, including on the last temporary read.
-For a per-object undrained mask, finish only the drained reservations.
+If the transport loses a submitted transfer's status, the task fails once.
+The transfer backend owns any transport-specific handling of buffers whose
+completion is uncertain; the P2P adapter does not retain or quarantine L1
+staging objects. A write source is pinned only when the write status is
+unknown, and the remote target remains protected by the peer's write TTL.
 
 ## Completion signaling
 
