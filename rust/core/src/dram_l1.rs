@@ -43,7 +43,7 @@ impl Op<'_> {
         seen: &mut std::collections::HashSet<K>,
         id: &K,
     ) -> bool {
-        seen.insert(id.clone())
+        matches!(self, Op::Read(1..) | Op::Release(_)) || seen.insert(id.clone())
     }
 }
 
@@ -216,36 +216,38 @@ impl RustDramL1Manager {
         }
         let mut index = self.index.lock_py_attached(py).unwrap();
         // Stage changes until every Python result key has been inserted successfully.
-        let mut changes = Vec::with_capacity(validated.len());
-        for (id, key) in validated {
+        let mut changes: HashMap<&ObjectKeyIdentity, Option<Entry>> =
+            HashMap::with_capacity(validated.len());
+        for (id, key) in &validated {
             let mut buffer = None;
-            let result = index
-                .entries
-                .get(&id)
-                .ok_or("KEY_NOT_EXIST")
-                .and_then(|entry| {
-                    let mut staged = Entry {
-                        key: entry.key.clone_ref(py),
-                        buffer: entry.buffer.clone_ref(py),
-                        writer: entry.writer.clone(),
-                        readers: entry.readers,
-                        temporary: entry.temporary,
-                        prefetched: entry.prefetched,
-                        size: entry.size,
-                    };
-                    let remove = staged.apply(&op)?;
-                    if !(matches!(op, Op::Publish(_, 0)) && staged.temporary) {
-                        done.push(key.clone_ref(py));
-                    }
-                    if !remove {
-                        buffer = Some(staged.buffer.clone_ref(py));
-                    }
-                    Ok((!remove).then_some(staged))
-                });
+            // A repeated key sees the preceding lock count or removal in this batch.
+            let current = match changes.get(id) {
+                Some(change) => change.as_ref(),
+                None => index.entries.get(id),
+            };
+            let result = current.ok_or("KEY_NOT_EXIST").and_then(|entry| {
+                let mut staged = Entry {
+                    key: entry.key.clone_ref(py),
+                    buffer: entry.buffer.clone_ref(py),
+                    writer: entry.writer.clone(),
+                    readers: entry.readers,
+                    temporary: entry.temporary,
+                    prefetched: entry.prefetched,
+                    size: entry.size,
+                };
+                let remove = staged.apply(&op)?;
+                if !(matches!(op, Op::Publish(_, 0)) && staged.temporary) {
+                    done.push(key.clone_ref(py));
+                }
+                if !remove {
+                    buffer = Some(staged.buffer.clone_ref(py));
+                }
+                Ok((!remove).then_some(staged))
+            });
             let status = match result {
                 Err(error) => error,
                 Ok(change) => {
-                    changes.push((id, change));
+                    changes.insert(id, change);
                     "SUCCESS"
                 }
             };
@@ -256,11 +258,15 @@ impl RustDramL1Manager {
                 rows.set_item(key, code)?;
             }
         }
-        for (id, change) in changes {
+        // Consume each change once in first-seen order, including buffer returns.
+        for (id, _) in &validated {
+            let Some(change) = changes.remove(id) else {
+                continue;
+            };
             if let Some(entry) = change {
-                index.entries.insert(id, entry);
+                *index.entries.get_mut(id).unwrap() = entry;
             } else {
-                let old = index.entries.remove(&id).unwrap();
+                let old = index.entries.remove(id).unwrap();
                 deleted.push(old.key);
                 free.push(old.buffer);
             }

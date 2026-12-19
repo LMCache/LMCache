@@ -363,6 +363,53 @@ def test_read_hash_error_leaves_batch_unlocked(
     assert all(l1.is_key_evictable(k) for k in keys)
 
 
+@both
+def test_duplicate_reservations_count_each_occurrence(l1: L1ManagerInterface) -> None:
+    """A partial release must leave the repeated key locked."""
+    a, b = key(1), key(2)
+    l1.reserve_write([a, b], [False, False], LAYOUT)
+    l1.finish_write([a, b])
+    listener = RecordingListener()
+    l1.register_listener(listener)
+
+    l1.reserve_read([a, b, key(1)], read_locks=2)
+    l1.finish_read([a, b], read_locks=2)
+    assert not l1.is_key_evictable(a)
+    assert l1.is_key_evictable(b)
+    assert listener.read_reserved == [a, b, a]
+    assert l1.finish_read([a], read_locks=2) == {a: L1Error.SUCCESS}
+    assert l1.is_key_evictable(a)
+
+
+@both
+def test_duplicate_releases_unlock_each_reservation(l1: L1ManagerInterface) -> None:
+    """A batched unlock can release two independent reads of the same key."""
+    a = key(1)
+    l1.reserve_write([a], [False], LAYOUT)
+    l1.finish_write([a])
+    l1.reserve_read([a])
+    l1.reserve_read([a])
+    listener = RecordingListener()
+    l1.register_listener(listener)
+
+    assert l1.finish_read([a, key(1)]) == {a: L1Error.SUCCESS}
+    assert l1.delete([a]) == {a: L1Error.SUCCESS}
+    assert listener.read_finished == [a, a]
+
+
+@both
+def test_duplicate_release_after_temporary_removal(l1: L1ManagerInterface) -> None:
+    """The second release sees the removal and cannot free the buffer twice."""
+    a = key(1)
+    initial = l1.get_memory_usage()[0]
+    l1.reserve_write([a], [True], LAYOUT)
+    assert l1.finish_write_and_reserve_read([a])[a][0] is L1Error.SUCCESS
+
+    assert l1.finish_read([a, key(1)]) == {a: L1Error.KEY_NOT_EXIST}
+    assert l1.get_memory_usage()[0] == initial
+    assert l1.reserve_read([a])[a] == (L1Error.KEY_NOT_EXIST, None)
+
+
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
 def test_excessive_release_preserves_read_lock(l1: L1ManagerInterface) -> None:
     obj_key = key(1)
