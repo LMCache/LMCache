@@ -777,12 +777,9 @@ def _create_context_on(
 def test_create_builds_context_on_kv_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A context for cuda:1 is built inside ``torch_dev.device(1)``."""
+    """A thread on device 0 is moved to cuda:1 and is not moved back."""
     fake_torch_dev = _create_context_on(monkeypatch, "cuda:1")
-    fake_torch_dev.device.assert_called_once_with(1)
-    guard = fake_torch_dev.device.return_value
-    guard.__enter__.assert_called_once()
-    guard.__exit__.assert_called_once()
+    fake_torch_dev.set_device.assert_called_once_with(1)
 
 
 def test_create_does_not_switch_when_already_on_kv_device(
@@ -790,7 +787,7 @@ def test_create_does_not_switch_when_already_on_kv_device(
 ) -> None:
     """The engine thread is already on the KV device, so nothing is switched."""
     fake_torch_dev = _create_context_on(monkeypatch, "cuda:1", current_device=1)
-    fake_torch_dev.device.assert_not_called()
+    fake_torch_dev.set_device.assert_not_called()
 
 
 def test_create_does_not_switch_device_for_cpu_kv(
@@ -798,7 +795,7 @@ def test_create_does_not_switch_device_for_cpu_kv(
 ) -> None:
     """CPU KV caches have no accelerator device to switch to."""
     fake_torch_dev = _create_context_on(monkeypatch, "cpu")
-    fake_torch_dev.device.assert_not_called()
+    fake_torch_dev.set_device.assert_not_called()
 
 
 def test_create_fails_when_device_switch_fails(
@@ -806,7 +803,8 @@ def test_create_fails_when_device_switch_fails(
 ) -> None:
     """A failing device switch fails creation instead of using another device."""
     fake_torch_dev = MagicMock()
-    fake_torch_dev.device.side_effect = RuntimeError("device switch failed")
+    fake_torch_dev.current_device.return_value = 0
+    fake_torch_dev.set_device.side_effect = RuntimeError("device switch failed")
     monkeypatch.setattr(worker_transfer, "torch_dev", fake_torch_dev)
     monkeypatch.setattr(
         worker_transfer, "get_device", lambda _t: torch.device("cuda:1")

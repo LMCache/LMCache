@@ -3,8 +3,7 @@
 
 # Standard
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import lcm
 from typing import Any, Callable, Protocol, cast
@@ -266,27 +265,25 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
     return get_device(next(iter(kv_caches.values())))
 
 
-@contextmanager
-def _on_kv_device(kv_caches: dict[str, torch.Tensor]) -> Iterator[None]:
-    """Run a block with the calling thread on the KV caches' device.
+def _move_to_kv_device(kv_caches: dict[str, torch.Tensor]) -> None:
+    """Move the calling thread to the KV caches' device and leave it there.
 
     The thread is switched only if it is on another device, such as the
-    heartbeat thread during recovery. If the switch fails, the error is
-    raised and the block does not run, so no copy stream is created on
-    another device.
+    heartbeat thread during recovery. It stays on the KV device, so the
+    register() and close() calls that follow on the same thread also
+    run there. If the switch fails, the error is raised and no context is
+    created, so no copy stream is created on another device.
 
     Args:
         kv_caches: Worker KV cache tensors keyed by layer name.
     """
-    with ExitStack() as stack:
-        device = _get_kv_device(kv_caches)
-        if (
-            device.type != "cpu"
-            and device.index is not None
-            and device.index != torch_dev.current_device()
-        ):
-            stack.enter_context(torch_dev.device(device.index))
-        yield
+    device = _get_kv_device(kv_caches)
+    if (
+        device.type != "cpu"
+        and device.index is not None
+        and device.index != torch_dev.current_device()
+    ):
+        torch_dev.set_device(device.index)
 
 
 class TransferContext(ABC):
@@ -1806,5 +1803,5 @@ def create_transfer_context(
         return _build_lmcache_driven_context(
             device_type, instance_id, req_client, fd_channel_path, worker_set_id
         )
-    with _on_kv_device(kv_caches):
-        return _build_engine_driven_context(instance_id, req_client, worker_set_id)
+    _move_to_kv_device(kv_caches)
+    return _build_engine_driven_context(instance_id, req_client, worker_set_id)
