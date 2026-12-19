@@ -1020,6 +1020,13 @@ logging, tracing).
      - Fraction of chunks/blocks in ``(0, 1.0]`` to track for lifecycle
        histograms. Counters always count every event regardless of this
        setting.
+   * - ``--cache-event-log-path``
+     - *(none)*
+     - Append key-level cache events (lookups, L1 and L2 puts, hits and
+       removals) to this JSONL file for offline analysis, one
+       ``{"ts", "ev", "req", "data"}`` object per line; ObjectKeys are
+       written as ``0x<chunk_hash>/<kv_rank>/<object_group_id>``. See
+       ``lmcache/v1/mp_observability/subscribers/logging/cache_event_log.py``.
    * - ``--trace-level``
      - *(none)*
      - Enable trace recording at the given level. ``storage`` records
