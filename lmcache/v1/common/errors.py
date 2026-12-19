@@ -53,10 +53,11 @@ class LMCacheTimeoutError(TimeoutError):
 class NativeOpsUnavailableError(ImportError):
     """A device's compiled ops extension is required but cannot be loaded.
 
-    Devices that raise this error require their native ops; callers such as
-    ``import lmcache`` must surface the failure instead of hiding it behind the
-    torch baseline. A device that deliberately allows the baseline (for
-    development) returns normally instead of raising.
+    Devices whose production path needs the compiled ops raise this when the
+    extension is unavailable. Callers that require native ops must surface the
+    failure instead of falling back to the torch baseline; a device that
+    deliberately allows the baseline (for development) returns normally
+    instead of raising.
     """
 
 

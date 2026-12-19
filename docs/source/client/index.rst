@@ -313,12 +313,14 @@ plugins and other engine adapters are skipped at registration instead.
 ``cuda_ops`` extension missing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When CUDA is the active device and the installed wheel does not ship the
-compiled CUDA ops, importing ``lmcache`` fails fast:
+The client wheel ships only ``lmcache_native``, so CUDA workers can import
+``lmcache`` without the compiled CUDA ops. The server side of the
+LMCache-driven transfer path requires them, so starting an MP server on CUDA
+without ``lmcache.cuda_ops`` fails at startup:
 
 .. code-block:: text
 
-   ImportError: lmcache.cuda_ops could not be imported: ... CudaDeviceOps requires the compiled extension ...
+   ImportError: lmcache.cuda_ops is required by the LMCache-driven transfer path but could not be imported: ...
 
 The message includes the underlying import error, the torch version and how to
 install or rebuild the extension. The torch baseline is a development fallback,

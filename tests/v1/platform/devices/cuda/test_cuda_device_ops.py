@@ -45,29 +45,38 @@ def test_cuda_device_ops_loads_cuda_ops(
     assert ops.calculate_cdf(None, 0) == "cuda-native"
 
 
-def test_missing_cuda_ops_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing extension is an error unless the fallback is explicitly allowed."""
-    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
-    monkeypatch.delenv("LMCACHE_ALLOW_TORCH_FALLBACK", raising=False)
-
-    with pytest.raises(
-        NativeOpsUnavailableError, match="LMCACHE_ALLOW_TORCH_FALLBACK=1"
-    ):
-        CudaDeviceOps().ensure_native()
-
-
-def test_torch_fallback_opt_in_keeps_the_baseline(
+def test_missing_cuda_ops_keeps_ensure_native_best_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """LMCACHE_ALLOW_TORCH_FALLBACK=1 keeps the torch baseline for development."""
+    """A missing extension leaves ensure_native on the torch baseline."""
     monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
-    monkeypatch.setenv("LMCACHE_ALLOW_TORCH_FALLBACK", "1")
     warning = Mock()
     monkeypatch.setattr(device_ops.logger, "warning", warning)
 
     CudaDeviceOps().ensure_native()
 
-    assert "LMCACHE_ALLOW_TORCH_FALLBACK" in str(warning.call_args)
+    assert "torch baseline" in str(warning.call_args)
+
+
+def test_require_native_raises_without_cuda_ops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server path requires the compiled extension."""
+    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
+    monkeypatch.delenv("LMCACHE_ALLOW_TORCH_FALLBACK", raising=False)
+
+    with pytest.raises(NativeOpsUnavailableError, match="LMCache-driven"):
+        CudaDeviceOps().require_native()
+
+
+def test_require_native_honors_torch_fallback_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The development opt-in keeps the server on the torch baseline."""
+    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
+    monkeypatch.setenv("LMCACHE_ALLOW_TORCH_FALLBACK", "1")
+
+    CudaDeviceOps().require_native()
 
 
 _IMPORT_WITHOUT_CUDA_OPS = """
@@ -85,27 +94,10 @@ import lmcache
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_import_fails_without_cuda_ops() -> None:
-    """Importing lmcache surfaces the missing extension instead of swallowing it."""
+def test_import_without_cuda_ops_keeps_working() -> None:
+    """The client wheel imports without cuda_ops even on a CUDA worker."""
     env = os.environ.copy()
     env.pop("LMCACHE_ALLOW_TORCH_FALLBACK", None)
-    result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(_IMPORT_WITHOUT_CUDA_OPS)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-    )
-
-    assert result.returncode != 0
-    assert "LMCACHE_ALLOW_TORCH_FALLBACK=1" in result.stderr
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_import_keeps_fallback_when_opted_in() -> None:
-    """The opt-in env var restores the torch fallback for development."""
-    env = os.environ.copy()
-    env["LMCACHE_ALLOW_TORCH_FALLBACK"] = "1"
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(_IMPORT_WITHOUT_CUDA_OPS)],
         capture_output=True,

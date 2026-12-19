@@ -13,7 +13,7 @@ import time
 import torch
 
 # First Party
-from lmcache import torch_dev
+from lmcache import device_ops, torch_dev
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -445,6 +445,10 @@ class LMCacheDrivenTransferModule(
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "engine_driven":
             return None
+        # The server issues the device transfers itself, so the active device's
+        # compiled ops are required here. The client wheel omits them and is
+        # not affected because this module ships only in the full wheel.
+        device_ops.require_native()
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),

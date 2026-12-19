@@ -233,11 +233,16 @@ class CudaDeviceOps(DeviceOps):
         try:
             import lmcache.cuda_ops as native
         except ImportError as exc:
-            if allow_torch_fallback():
-                logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
-                return
-            raise NativeOpsUnavailableError("lmcache.cuda_ops missing; ...") from exc
+            # Best effort: the client wheel omits cuda_ops.
+            self._native_import_error = exc
+            logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
+            return
         self.bind_native(native)      # all CUDA/HIP native ops
+
+    def require_native(self) -> None:
+        self.ensure_native()
+        if self._native_import_error is not None and not allow_torch_fallback():
+            raise NativeOpsUnavailableError("lmcache.cuda_ops missing; ...")
 ```
 
 > ROCm also builds `lmcache.cuda_ops` (via hipify) and PyTorch ROCm masquerades
