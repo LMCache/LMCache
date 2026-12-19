@@ -568,9 +568,13 @@ if __name__ == "__main__":
     storage_manager_config = parse_args_to_config(args)
     obs_config = parse_args_to_observability_config(args)
     coordinator_config = parse_args_to_coordinator_config(args)
-    run_cache_server(
-        mp_config=mp_config,
-        storage_manager_config=storage_manager_config,
-        obs_config=obs_config,
-        coordinator_config=coordinator_config,
-    )
+    # First Party
+    from lmcache.v1.mp_observability.gc_monitor import standalone_gc_pacing
+
+    with standalone_gc_pacing():
+        run_cache_server(
+            mp_config=mp_config,
+            storage_manager_config=storage_manager_config,
+            obs_config=obs_config,
+            coordinator_config=coordinator_config,
+        )
