@@ -91,7 +91,7 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   if a durable transport retained the failed batch; HTTP did not.
   Reusing the seqs instead would hide partial-delivery ambiguity (an
   HTTP timeout after the coordinator applied the batch).
-- **`dropped_events` says how much was lost.** A `seq` numbers a batch,
+- **`dropped_events` reports loss that `seq` cannot show.** A `seq` numbers a batch,
   so a gap shows that something was lost, not how much. Every batch also
   carries `dropped_events`: the cumulative number of entries this
   incarnation's sink failed to deliver (a refused or undelivered Kafka
