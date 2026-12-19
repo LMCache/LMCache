@@ -407,10 +407,8 @@ the ``StorePolicy``.
 
 **EvictionController** (``storage_controllers/eviction_controller.py``):
 Periodically checks L1 memory usage against the watermark threshold.  When
-triggered, evicts objects using the configured policy (``LRU``, ``ARC``,
-``IsolatedLRU``, or ``noop``) until usage drops below the target.
-``IsolatedLRU`` evicts per ``cache_salt`` against limits registered through
-the ``/quota`` HTTP endpoints; see :ref:`mp-http-quota-api`.
+triggered, selects victims using a built-in or external
+:ref:`L1 eviction policy <mp-l1-eviction-policy>`.
 
 **PrefetchController** (``storage_controllers/prefetch_controller.py``):
 Handles L2 lookup and load requests submitted by ``StorageManager`` during
