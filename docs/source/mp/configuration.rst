@@ -1181,6 +1181,30 @@ revisions of one model ID share the registered layout. That is correct as long
 as the revisions keep the same cache layout, which is the case for weights-only
 revisions.
 
+Pipeline parallelism
+~~~~~~~~~~~~~~~~~~~~
+
+Object keys carry each rank and the world size, but not how the ranks split the
+model. ``--tensor-parallel-size 2`` and ``--pipeline-parallel-size 2`` both have
+two ranks, and their objects have the same size but hold different layers and
+heads. With ``--pipeline-parallel-size`` above 1, the connector therefore adds
+``lmcache.tag.pp_layout`` to every request's configuration:
+
+- ``14_14`` for a 28-layer model on two stages;
+- ``10_18`` for the same model with ``VLLM_PP_LAYER_PARTITION=10,18``.
+
+The value is the number of layers vLLM gives each stage, so it also changes when
+a vLLM upgrade changes the default split.
+
+Engines share KV only when their tags match. The connector ignores a
+``lmcache.tag.pp_layout`` value sent by the client.
+
+Engines without pipeline parallelism add no tag and keep their existing cache
+namespace. Pipeline-parallel engines miss once on KV they stored before this tag
+existed; the old objects stay in persistent L2 backends until they are evicted.
+Upgrade the MP server together with the engines, since an older MP server
+ignores tags.
+
 Connector ``extra_config`` Keys
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
