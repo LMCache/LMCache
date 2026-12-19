@@ -421,6 +421,36 @@ def test_expired_write_reservation_is_reclaimed(shadow_1s: ShadowL1Manager) -> N
     assert shadow_1s.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, view)
 
 
+def test_expired_staging_does_not_swap_resident_lease() -> None:
+    """An expired staging placeholder must not swap leases with a live resident."""
+    mgr = ShadowL1Manager(
+        ShadowL1ManagerConfig(
+            tag="shadow",
+            segment=MemorySegment.DRAM,
+            read_ttl_seconds=300,
+            write_ttl_seconds=1,
+        )
+    )
+    try:
+        first_lease, second_lease = Lease(), Lease()
+        resident = _lend(mgr, first_lease, address=0, tag="first")
+        placeholder = _stage(mgr, tag="second")
+        _bind(placeholder, second_lease, address=0)
+
+        time.sleep(1.2)
+        err, obj = mgr.finish_write_and_reserve_read([KEY], tag="second")[KEY]
+        assert err is L1Error.KEY_IN_WRONG_STATE and obj is None
+
+        other = ObjectKey(chunk_hash=b"other", model_name="shadow", kv_rank=0)
+        _stage(mgr, key=other, tag="other")
+
+        assert first_lease.releases == 0
+        assert second_lease.releases == 1
+        assert resident.lease == first_lease.pair
+    finally:
+        mgr.close()
+
+
 def test_a_stale_unheld_view_does_not_refuse_a_fresh_one(
     shadow_1s: ShadowL1Manager,
 ) -> None:

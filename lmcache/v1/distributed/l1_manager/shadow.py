@@ -175,10 +175,11 @@ class ShadowL1Manager(BaseL1Manager):
         placeholder. A lease that ends from here on makes the view
         ``KEY_NOT_READABLE`` to ``unsafe_read``.
         """
+        swapped: list[tuple[ObjectKey, BorrowedMemoryObj, BorrowedMemoryObj]] = []
         for key in keys:
             staged = self._get_staging(key, tag)
             entry = self._objects.get(key)
-            if staged is None or entry is None:
+            if staged is None or entry is None or not staged.write_lock.is_locked():
                 continue
             obj = cast(BorrowedMemoryObj, staged.memory_obj)
             resident = cast(BorrowedMemoryObj, entry.memory_obj)
@@ -186,7 +187,14 @@ class ShadowL1Manager(BaseL1Manager):
                 older = resident.lease
                 resident.replace_lease(obj.lease)
                 obj.replace_lease(older)
-        return super().finish_write_and_reserve_read(keys, read_locks, tag)
+                swapped.append((key, resident, obj))
+        ret = super().finish_write_and_reserve_read(keys, read_locks, tag)
+        for key, resident, obj in swapped:
+            if ret[key][0] is L1Error.KEY_IN_WRONG_STATE:
+                older = obj.lease
+                obj.replace_lease(resident.lease)
+                resident.replace_lease(older)
+        return ret
 
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult]:
         """Read held views; one whose lease ended is ``KEY_NOT_READABLE``."""
