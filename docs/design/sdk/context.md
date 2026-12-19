@@ -125,11 +125,23 @@ in L1, copies the pieces in, and commits). Query tensors are read-only.
 
 Both build an `IPCCacheServerKey(model_name, world_size=1, worker_id=0, token_ids, start=0,
 end=<chunk-aligned>, request_id, cache_salt)`. The server resolves it to per-chunk `ObjectKey`s;
-**cache identity** = token-chunk hashes + `model_name` + `kv_rank(worker_id)` + `cache_salt`.
+**cache identity** = token-chunk hashes + `model_name` + `kv_rank(worker_id)` + `cache_salt` + identity tags.
 `request_id` (`store-`/`retrieve-<uuid>`) only keys the per-request session, not cache identity.
 
 - `worker_id=0` is valid because the SDK is `world_size == 1` (one shard per chunk).
 - LOOKUP uses the `worker_id=None` (expand-to-all-workers) variant.
+- The KV registration may advertise the engine's `cache_identity_tags` in
+  `/status`. These engine-wide `lmcache.tag.*` request configs include vLLM's
+  `lmcache.tag.kv_dtype` and, when explicitly pinned, `lmcache.tag.revision`.
+  The SDK inherits them from the selected engine group for lookups, transfers,
+  and read-lock cleanup. Conflicting tags within that group fail connection.
+  A supplied request config must agree with the registered tags when available,
+  and other request configs are preserved. The transfer module rejects a
+  conflicting tagged request if the worker's registered identity tags change
+  during the connection.
+- Older registrations without the metadata retain the caller's request tags.
+  Query tensors keep their existing cache identity. An untagged object does
+  not match a tagged KV lookup, so previously untagged KV may need recompute.
 
 ## Constraints & known gaps
 

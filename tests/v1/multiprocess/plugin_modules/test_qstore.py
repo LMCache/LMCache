@@ -18,6 +18,7 @@ import pytest
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY
+from lmcache.v1.common.engine_dtype import KV_DTYPE_TAG_NAME
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess import server as server_mod
@@ -509,7 +510,7 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     module = _module(ctx)
     cache_context = MagicMock()
     cache_context.transfer_object_group.side_effect = (
-        lambda *a, object_group_id, **kw: transfers.append(object_group_id)
+        lambda *a, object_group_id, **kw: (transfers.append(object_group_id))
     )
     cache_context.kv_layer_groups_manager.num_object_groups = 1
     cache_context.kv_layer_groups_manager.num_kernel_groups = 1
@@ -570,7 +571,7 @@ class _Obj:
         return None
 
 
-def _sdk_module(stub_device, monkeypatch):
+def _sdk_module(stub_device, monkeypatch, identity_tags: dict[str, str] | None = None):
     """A module with a Q ring (instance 1) and the engine's KV registration of
     a dense model."""
     # Third Party
@@ -590,9 +591,15 @@ def _sdk_module(stub_device, monkeypatch):
         num_chunks_in_sw=[-1], group_kinds=("attention",)
     )
     kv_module = MagicMock(name="kv_module")
-    kv_module.context_entries_snapshot.return_value = {
-        9: ContextEntry(kv_context, "m", 1, TokenHasher(4), time.monotonic())
-    }
+    kv_entry = ContextEntry(
+        kv_context,
+        "m",
+        1,
+        TokenHasher(4),
+        time.monotonic(),
+        cache_identity_tags=identity_tags or {},
+    )
+    kv_module.context_entries_snapshot.return_value = {9: kv_entry}
     module = QStoreModule(ctx, kv_module)
     ring_context = MagicMock(name="ring_context")
     ring_context.kv_tensors = [
@@ -622,8 +629,10 @@ def _sdk_module(stub_device, monkeypatch):
     return module, ctx, ring_context, callbacks
 
 
-def _sdk_key() -> Any:
-    return SimpleNamespace(model_name="m", world_size=1, request_id="req")
+def _sdk_key(request_configs: dict[str, object] | None = None) -> Any:
+    return SimpleNamespace(
+        model_name="m", world_size=1, request_id="req", request_configs=request_configs
+    )
 
 
 def _piece(ring_context, piece_id: int):
@@ -725,6 +734,38 @@ def test_sdk_retrieve_rejects_bad_pieces_and_releases_the_locks(
     storage.unsafe_read.assert_not_called()
 
 
+@pytest.mark.parametrize("operation", ["sdk_retrieve", "sdk_store"])
+@pytest.mark.parametrize(
+    "name,new_value,old_value",
+    [
+        (KV_DTYPE_TAG_NAME, "bf16", "f16"),
+        ("lmcache.tag.revision", "rev-b", "rev-a"),
+    ],
+)
+def test_sdk_rejects_a_tag_from_a_stale_registration(
+    stub_device, monkeypatch, operation: str, name: str, new_value: str, old_value: str
+) -> None:
+    """Reject a transfer when a restarted worker reports different identity tags."""
+    module, ctx, _, _ = _sdk_module(stub_device, monkeypatch, {name: new_value})
+    ctx.layout_desc_registry.register("m", 1, MemoryLayoutDesc([], []), 4, "blake3")
+    storage = ctx.storage_manager
+    key = _sdk_key({name: old_value})
+    pieces = [0, 1, 2, 3, 4, 5]
+    storage.unsafe_read.side_effect = lambda keys, l1_owners: (
+        keys,
+        [_Obj([0.0] * _SDK_SIZE) for _ in keys],
+    )
+    storage.reserve_write.return_value = ({}, {})
+
+    assert getattr(module, operation)(key, 1, [0], pieces, b"h") == (b"", False)
+    storage.unsafe_read.assert_not_called()
+    storage.reserve_write.assert_not_called()
+    if operation == "sdk_retrieve":
+        storage.finish_read.assert_called_once_with(
+            ["a0", "a1", "a2"], l1_owners=ctx.get_read_owners.return_value
+        )
+
+
 def test_rejected_retrieve_without_a_ring_uses_unambiguous_layout(
     stub_device, monkeypatch
 ) -> None:
@@ -775,13 +816,21 @@ def test_sdk_transfers_reject_unknown_groups(stub_device, monkeypatch) -> None:
     ctx.storage_manager.unsafe_read.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("registered_tag", "requested_tag"),
+    [("", None), ("f16", "f16"), ("f16", None), ("", "f16")],
+)
 def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
-    stub_device, monkeypatch
+    stub_device, monkeypatch, registered_tag: str, requested_tag: str | None
 ) -> None:
     # Third Party
     import torch
 
-    module, ctx, ring_context, callbacks = _sdk_module(stub_device, monkeypatch)
+    module, ctx, ring_context, callbacks = _sdk_module(
+        stub_device,
+        monkeypatch,
+        {KV_DTYPE_TAG_NAME: registered_tag} if registered_tag else None,
+    )
     reserved: dict[str, _Obj] = {}
 
     def reserve(keys, layout):
@@ -794,7 +843,10 @@ def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
     for index, piece_id in enumerate(pieces):
         _piece(ring_context, piece_id)[:] = index
 
-    handle, ok = module.sdk_store(_sdk_key(), 1, [0], pieces, b"peer")
+    configs: dict[str, object] | None = (
+        {KV_DTYPE_TAG_NAME: requested_tag} if requested_tag is not None else None
+    )
+    handle, ok = module.sdk_store(_sdk_key(configs), 1, [0], pieces, b"peer")
 
     assert (handle, ok) == (b"event-handle", True)
     assert sorted(reserved) == ["a0", "a1", "a2"]
