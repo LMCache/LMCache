@@ -92,6 +92,10 @@ construction fails with::
   ``eviction`` block) only when a single LMCache writer privately owns
   the cluster -- do **not** combine ``> 0`` with server-side eviction
   or a TTL, both of which drift LMCache's byte accounting.
+  When LMCache later deletes a key that Valkey has already removed,
+  it releases the bytes still recorded for that key and its cache salt.
+  If this instance rewrites the key during deletion, it checks that the key
+  is still absent before releasing the charge for the rewrite.
 - ``ttl_seconds`` (int, optional): Opt-in per-key TTL in seconds; must
   be a positive integer when set. Omit (default) to write keys with no
   expiry. Enables server-side time-based expiry, required by any
