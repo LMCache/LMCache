@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include "../connector_types.h"
 #include "../keys.h"
 
 namespace lmcache {
@@ -401,8 +402,13 @@ class NixlFileStorage final : public NixlStorageStrategy {
     results.reserve(keys.size());
     for (const std::string& key : keys) {
       std::error_code error;
-      bool removed = std::filesystem::remove(path_for_key(key), error);
-      results.push_back(!error && removed ? 1 : 0);
+      DeleteResult result = DeleteResult::NOT_DELETED;
+      if (std::filesystem::remove(path_for_key(key), error)) {
+        result = DeleteResult::DELETED;
+      } else if (!error) {
+        result = DeleteResult::NOT_FOUND;
+      }
+      results.push_back(static_cast<uint8_t>(result));
     }
     return results;
   }

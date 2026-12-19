@@ -19,7 +19,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
@@ -51,6 +51,22 @@ requires_nixl_object_integration = pytest.mark.skipif(
     os.environ.get("LMCACHE_NIXL_OBJECT_INTEGRATION") != "1",
     reason="set LMCACHE_NIXL_OBJECT_INTEGRATION=1 to run NIXL OBJ tests",
 )
+
+
+class _DeleteRecorder(L2AdapterListener):
+    """Records the keys an adapter reports as deleted."""
+
+    def __init__(self) -> None:
+        self.deleted: list[ObjectKey] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        pass
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        self.deleted.extend(keys)
 
 
 def _aligned_arena(size: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -311,6 +327,49 @@ def test_posix_public_batch_round_trip_persistence_and_delete(
         adapter.submit_unlock(keys)
         adapter.delete(keys)
         assert not list(tmp_path.iterdir())
+    finally:
+        adapter.close()
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+def test_posix_delete_reports_a_key_already_gone_and_keeps_a_failed_one(
+    tmp_path: Path,
+) -> None:
+    """A key whose file is already gone (removed by another instance on the
+    shared directory) is reported as deleted, so its bytes leave the usage; a
+    key whose file cannot be removed is not, and stays tracked."""
+    _, arena = _aligned_arena(2 * _CHUNK_SIZE)
+    gone_key = ObjectKey(
+        chunk_hash=bytes.fromhex("00112233"), model_name="org/model", kv_rank=0
+    )
+    stuck_key = ObjectKey(
+        chunk_hash=bytes.fromhex("44556677"), model_name="org/model", kv_rank=0
+    )
+    adapter = _make_posix_adapter(tmp_path, arena)
+    recorder = _DeleteRecorder()
+    adapter.register_listener(recorder)
+    try:
+        paths: list[Path] = []
+        for index, key in enumerate((gone_key, stuck_key)):
+            task_id = adapter.submit_store_task(
+                [key], [_memory_obj(arena, index * _CHUNK_SIZE, index + 1)]
+            )
+            _wait_for_fd(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[task_id].is_successful()
+            (path,) = set(tmp_path.iterdir()) - set(paths)
+            paths.append(path)
+        gone_path, stuck_path = paths
+        assert adapter.get_usage().total_bytes_used == 2 * _CHUNK_SIZE
+        gone_path.unlink()
+        stuck_path.unlink()
+        (stuck_path / "child").mkdir(parents=True)  # remove() fails: ENOTEMPTY
+
+        adapter.delete([gone_key, stuck_key])
+
+        assert recorder.deleted == [gone_key]
+        assert adapter.get_usage().total_bytes_used == _CHUNK_SIZE
+        assert stuck_path.exists()
     finally:
         adapter.close()
 

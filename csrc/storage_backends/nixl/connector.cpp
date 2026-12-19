@@ -210,9 +210,9 @@ bool NixlConnector::do_single_exists(
       .front();
 }
 
-bool NixlConnector::do_single_delete(
+DeleteResult NixlConnector::do_single_delete_result(
     std::unique_ptr<WorkerNixlContext>& context, const std::string& key) {
-  return context->storage->remove({key}).front();
+  return static_cast<DeleteResult>(context->storage->remove({key}).front());
 }
 
 void NixlConnector::do_batch_get(std::unique_ptr<WorkerNixlContext>& context,
