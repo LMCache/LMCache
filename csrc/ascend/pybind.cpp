@@ -22,8 +22,6 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(npu_ops, m) {
-  m.def("alloc_pinned_ptr", &alloc_pinned_ptr);
-  m.def("free_pinned_ptr", &free_pinned_ptr);
   m.def("alloc_pinned_numa_ptr", &alloc_pinned_numa_ptr);
   m.def("free_pinned_numa_ptr", &free_pinned_numa_ptr);
 

@@ -189,16 +189,14 @@ def _start_server_with_p2p(
     p2p_config: P2PConfig,
     store_policy: str = "default",
     prefetch_policy: str = "default",
+    *,
+    memory_config: L1MemoryManagerConfig | None = None,
 ) -> StorageManagerConfig:
-    """Run ``run_http_server`` without serving and return the storage
-    manager configuration the server would start with."""
-    size = 1 << 20
+    """Validate P2P and L1 settings without serving and return the storage config."""
+    if memory_config is None:
+        memory_config = L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
     storage_manager_config = StorageManagerConfig(
-        l1_manager_config=L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(
-                size_in_bytes=size, use_lazy=False, init_size_in_bytes=size
-            ),
-        ),
+        l1_manager_config=L1ManagerConfig(memory_config=memory_config),
         eviction_config=EvictionConfig(eviction_policy="LRU"),
         store_policy=store_policy,
         prefetch_policy=prefetch_policy,
@@ -213,6 +211,41 @@ def _start_server_with_p2p(
         CoordinatorConfig(url="http://coordinator:9000"),
     )
     return http_server_module.app.state.configs["storage_manager"]
+
+
+@pytest.mark.parametrize(
+    ("lazy", "shm_name", "hugepages", "flag"),
+    [
+        (True, "", False, "--no-l1-use-lazy"),
+        (False, "pool", False, '--shm-name ""'),
+        (False, "", True, "--no-l1-use-hugepages"),
+    ],
+)
+def test_hixl_rejects_incompatible_l1(
+    monkeypatch: pytest.MonkeyPatch,
+    lazy: bool,
+    shm_name: str,
+    hugepages: bool,
+    flag: str,
+) -> None:
+    memory = L1MemoryManagerConfig(
+        size_in_bytes=1 << 20,
+        use_lazy=False,
+        shm_name=shm_name,
+        use_hugepages=hugepages,
+    )
+    # CPU-only hosts may disable lazy allocation in __post_init__.
+    memory.use_lazy = lazy
+    p2p = P2PConfig(advertise_url="peer:7600", transfer_engine="hixl")
+    with pytest.raises(ValueError, match="HIXL") as exc:
+        _start_server_with_p2p(monkeypatch, p2p, memory_config=memory)
+    assert flag in str(exc.value)
+
+
+def test_hixl_accepts_fixed_l1(monkeypatch: pytest.MonkeyPatch) -> None:
+    memory = L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False, shm_name="")
+    p2p = P2PConfig(advertise_url="peer:7600", transfer_engine="hixl")
+    _start_server_with_p2p(monkeypatch, p2p, memory_config=memory)
 
 
 @pytest.mark.parametrize(

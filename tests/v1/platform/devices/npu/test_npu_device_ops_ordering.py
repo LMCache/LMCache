@@ -3,9 +3,9 @@
 
 # Standard
 from collections.abc import Sequence
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 import importlib.abc
 import sys
 
@@ -104,7 +104,7 @@ def test_sync_helper_raises_on_acl_error(
 def test_ensure_native_binds_native_ops_and_types(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Native symbols take the place of the torch-baseline members."""
+    """Bind native ops while preserving Python-owned Host allocation methods."""
 
     def _native_recorder(stream_ptr: int, kind: str, payload: bytes) -> None:
         pass
@@ -116,12 +116,18 @@ def test_ensure_native_binds_native_ops_and_types(
         monkeypatch,
         record_completion_on_stream=_native_recorder,
         BatchStep=_NativeBatchStep,
+        alloc_pinned_ptr=Mock(name="legacy_alloc_pinned_ptr"),
+        free_pinned_ptr=Mock(name="legacy_free_pinned_ptr"),
     )
 
     ops = NpuDeviceOps()
+    alloc_host = ops.alloc_pinned_ptr
+    free_host = ops.free_pinned_ptr
     ops.ensure_native()
     assert ops.record_completion_on_stream is _native_recorder
     assert ops.BatchStep is _NativeBatchStep
+    assert ops.alloc_pinned_ptr == alloc_host
+    assert ops.free_pinned_ptr == free_host
 
 
 def test_ensure_native_raises_without_npu_ops(
@@ -347,3 +353,46 @@ def test_block_transfer_pointer_mode_never_falls_back_on_unsupported_format(
             0,
         )
     assert len(calls) == 1
+
+
+def test_host_allocation_initializes_runtime_on_demand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding stays lazy; allocation initializes runtime before native use."""
+    calls: list[tuple[object, ...]] = []
+
+    def initialize() -> None:
+        calls.append(("init",))
+
+    def allocate(size: int) -> tuple[int, int]:
+        calls.append(("allocate", size))
+        return 0x1000, 0
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
+    _install_fake_npu_ops(monkeypatch)
+    rt = SimpleNamespace(malloc_host=allocate, free_host=Mock())
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
+    ops = NpuDeviceOps()
+    ops.ensure_native()
+    assert calls == []
+    assert ops.alloc_pinned_ptr(512 * 1024 * 1024, 7) == 0x1000
+    assert calls == [("init",), ("allocate", 512 * 1024 * 1024)]
+
+
+def test_runtime_initialization_failure_prevents_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate initialization failure without attempting native allocation."""
+    error = RuntimeError("NPU initialization failed")
+    initialize = Mock(side_effect=error)
+    allocate = Mock(return_value=0x1000)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(init=initialize), raising=False)
+    _install_fake_npu_ops(monkeypatch)
+    rt = SimpleNamespace(malloc_host=allocate, free_host=Mock())
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
+    ops = NpuDeviceOps()
+    ops.ensure_native()
+    with pytest.raises(RuntimeError) as caught:
+        ops.alloc_pinned_ptr(512 * 1024 * 1024, 0)
+    assert caught.value is error
+    allocate.assert_not_called()
