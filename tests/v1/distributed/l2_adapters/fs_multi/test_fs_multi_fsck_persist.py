@@ -63,11 +63,14 @@ def _bufs(payloads: list[bytes]) -> list[MemoryObj]:
 
 
 def _config(
-    disk_dirs: list[Path], per_disk_capacity_gb: float = 0.0
+    disk_dirs: list[Path],
+    per_disk_capacity_gb: float = 0.0,
+    random_seed: int | None = None,
 ) -> FSMultiL2AdapterConfig:
     return FSMultiL2AdapterConfig(
         paths=[str(d) for d in disk_dirs],
         per_disk_capacity_gb=per_disk_capacity_gb,
+        random_seed=random_seed,
     )
 
 
@@ -117,9 +120,8 @@ def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
 
 
 def test_fsck_reports_clean_after_stores_and_eviction(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB))
+    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB, random_seed=0))
     try:
-        adp._rng.seed(0)
         keys = [_key(i) for i in range(24)]
         _store_and_wait(adp, keys, [b"x" * OBJECT_SIZE] * 24)
     finally:
@@ -139,11 +141,10 @@ def test_close_with_persist_disabled_removes_only_own_writes(
     adopted = _key(0)
     _write_preexisting(disk_dirs[0], adopted, b"o" * 64, mtime=1000.0)
 
-    config = _config(disk_dirs)
+    config = _config(disk_dirs, random_seed=0)
     config.persist_config = PersistConfig(persist_enabled=False)
     adp = FSMultiL2Adapter(config)
     try:
-        adp._rng.seed(0)
         own = _key(1)
         _store_and_wait(adp, [own], [b"w" * 100])
         assert _lookup_and_wait(adp, [adopted, own]) == [True, True]
@@ -155,9 +156,8 @@ def test_close_with_persist_disabled_removes_only_own_writes(
     assert not any((d / encode_fs_filename(own)).is_file() for d in disk_dirs)
 
     # With the default (persist enabled) everything remains.
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(0)
         own = _key(2)
         _store_and_wait(adp, [own], [b"v" * 100])
     finally:
