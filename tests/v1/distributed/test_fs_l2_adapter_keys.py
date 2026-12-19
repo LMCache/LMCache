@@ -8,13 +8,20 @@ appended as a trailing field when non-empty. Unsalted keys use the
 4-field shape and salted keys use the 5-field shape.
 """
 
+# Standard
+import hashlib
+
 # Third Party
 import pytest
 
 # First Party
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, ObjectKey
 from lmcache.v1.distributed.key_codec import (
+    decode_key_sidecar,
     encode_fs_filename,
+    encode_key_sidecar,
+    format_storage_key,
+    fs_digest_name,
     try_decode_fs_filename,
 )
 
@@ -379,3 +386,39 @@ def test_a_name_that_cannot_fit_falls_back_to_a_digest():
 def test_a_digest_name_is_not_decodable():
     """The fallback trades reversibility for storable keys; the key is the name."""
     assert try_decode_fs_filename(encode_fs_filename(_long_key())) is None
+
+
+def test_the_digest_is_the_hash_of_the_legacy_name():
+    """The data filename still hashes the legacy name, not the sidecar payload."""
+    key = _long_key()
+    legacy = (
+        format_storage_key(
+            key,
+            "{model}@{rank}@{group}@{hash}{suffix}",
+            model_separator="-SEP-",
+            rank_format="#010x",
+        )
+        + ".data"
+    )
+
+    assert encode_fs_filename(key) == (
+        "l-" + hashlib.sha256(legacy.encode()).hexdigest() + ".data"
+    )
+    assert fs_digest_name(key) == encode_fs_filename(key)
+
+
+def test_a_literal_sep_marker_in_the_model_survives_the_sidecar():
+    """``-SEP-`` is a legal model_name, not a path separator.
+
+    The legacy name cannot tell the two apart, so the sidecar percent-encodes
+    the model; decoding it must return the key that was written.
+    """
+    key = ObjectKey(
+        chunk_hash=b"\x07" * 32,
+        model_name="models--Qwen--Qwen3/snapshots/" + "b" * 12 + "-SEP-x",
+        kv_rank=1,
+    )
+    payload = encode_key_sidecar(key)
+
+    assert decode_key_sidecar(payload) == key
+    assert "/" not in payload.split("@")[0]

@@ -5,6 +5,7 @@
 from collections.abc import Callable, Mapping
 import base64
 import hashlib
+import re
 import urllib.parse
 
 # Third Party
@@ -101,23 +102,50 @@ FS_NAME_MAX_BYTES = 255
 FS_LONG_NAME_PREFIX = "l-"
 
 
-def encode_fs_filename(key: ObjectKey) -> str:
-    """Return the Python/native FS filename, preserving legacy untagged names.
-
-    A name over :data:`FS_NAME_MAX_BYTES` becomes ``l-<sha256>.data``. The
-    fallback keeps key -> path deterministic for store, load and delete, but
-    the name is no longer reversible; callers that enumerate a directory get
-    no key back for it.
-    """
-    name = format_storage_key(
+def _fs_filename(key: ObjectKey) -> str:
+    """Return the legacy FS storage name, without the ``.data`` suffix."""
+    return format_storage_key(
         key,
-        "{model}@{rank}@{group}@{hash}{suffix}.data",
+        "{model}@{rank}@{group}@{hash}{suffix}",
         model_separator="-SEP-",
         rank_format="#010x",
     )
+
+
+def fs_digest_name(key: ObjectKey) -> str:
+    """Return the digest filename for *key*'s unencoded FS name."""
+    name = _fs_filename(key) + ".data"
+    return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
+
+
+def encode_key_sidecar(key: ObjectKey) -> str:
+    """Return the unambiguous storage name kept next to a digest-named object.
+
+    The legacy filename replaces ``/`` with ``-SEP-``, which cannot tell a
+    literal ``-SEP-`` in ``model_name`` from a path separator. The sidecar
+    percent-encodes the model, so decoding restores the exact key while the
+    data filenames stay unchanged.
+    """
+    return format_storage_key(
+        key,
+        "{quoted_model}@{rank}@{group}@{hash}{suffix}",
+        rank_format="#010x",
+    )
+
+
+def encode_fs_filename(key: ObjectKey) -> str:
+    """Return the Python/native FS filename, preserving legacy untagged names.
+
+    A name over :data:`FS_NAME_MAX_BYTES` becomes ``l-<sha256>.data``, where the
+    digest is ``sha256(<legacy name> + ".data")``. The fallback keeps key -> path
+    deterministic for store, load and delete, but the name is no longer
+    reversible; callers that enumerate a directory get no key back for it,
+    which is what the sidecar solves.
+    """
+    name = _fs_filename(key) + ".data"
     if len(name.encode()) <= FS_NAME_MAX_BYTES:
         return name
-    return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
+    return fs_digest_name(key)
 
 
 def decode_storage_key(
@@ -152,13 +180,36 @@ def decode_storage_key(
     )
 
 
+def _decode_fs_model(model: str) -> str:
+    return model.replace("-SEP-", "/")
+
+
 def decode_fs_filename(filename: str) -> ObjectKey:
     """Recover a Python/native FS key; reject invalid suffixes and fields."""
     if not filename.endswith(".data"):
         raise ValueError("invalid ObjectKey filename extension")
-    return decode_storage_key(
-        filename[:-5], model_decoder=lambda model: model.replace("-SEP-", "/")
-    )
+    return decode_storage_key(filename[:-5], model_decoder=_decode_fs_model)
+
+
+#: Suffix of the sidecar that records the key of a digest-named FS object.
+FS_SIDECAR_SUFFIX = ".key"
+
+#: A long FS name replaced by its digest: ``l-<sha256>.data``.
+_DIGEST_FS_NAME_RE = re.compile(r"l-[0-9a-f]{64}\.data")
+
+
+def is_digest_fs_name(filename: str) -> bool:
+    """Return whether *filename* is a digest name that carries no key."""
+    return _DIGEST_FS_NAME_RE.fullmatch(filename) is not None
+
+
+def decode_key_sidecar(payload: str) -> ObjectKey:
+    """Recover a key from a sidecar payload.
+
+    Raises:
+        ValueError: The payload is not a valid storage name.
+    """
+    return decode_storage_key(payload, model_decoder=urllib.parse.unquote)
 
 
 def try_decode_fs_filename(filename: str) -> ObjectKey | None:

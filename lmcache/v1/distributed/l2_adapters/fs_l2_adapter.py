@@ -43,7 +43,12 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    FS_SIDECAR_SUFFIX,
+    encode_fs_filename,
+    encode_key_sidecar,
+    is_digest_fs_name,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -538,6 +543,14 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / encode_fs_filename(key)
 
+    def _key_to_sidecar_path(self, key: ObjectKey) -> Path:
+        return self._key_to_path(key).with_suffix(FS_SIDECAR_SUFFIX)
+
+    def _sidecar_tmp_path(self, tmp_path: Path, sidecar_path: Path) -> Path:
+        if self._relative_tmp_dir is not None:
+            return tmp_path.with_suffix(FS_SIDECAR_SUFFIX)
+        return sidecar_path.with_name(sidecar_path.name + ".tmp")
+
     async def _key_exists_on_disk(
         self,
         key: ObjectKey,
@@ -687,6 +700,13 @@ class FSL2Adapter(L2AdapterInterface):
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
             if os.path.exists(file_path):
                 continue
+            digest_name = is_digest_fs_name(file_path.name)
+            sidecar_path = self._key_to_sidecar_path(key) if digest_name else None
+            sidecar_tmp = (
+                self._sidecar_tmp_path(tmp_path, sidecar_path)
+                if sidecar_path is not None
+                else None
+            )
             try:
                 buf = obj.byte_array
                 size = len(buf)
@@ -708,18 +728,49 @@ class FSL2Adapter(L2AdapterInterface):
                     with open(tmp_path, "ab") as f:
                         f.write(trailer)
                     size += len(trailer)  # the file length, as delete() reports
+                if digest_name:
+                    assert sidecar_tmp is not None
+                    fd = os.open(
+                        sidecar_tmp,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o644,
+                    )
+                    try:
+                        _write_full(fd, encode_key_sidecar(key).encode("utf-8"))
+                    finally:
+                        os.close(fd)
                 os.replace(tmp_path, file_path)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    # Best-effort cleanup: the temp path may not exist, or a
-                    # pre-existing directory may occupy it. Never let cleanup
-                    # abort the rest of the batch.
-                    pass
+                for leftover in (tmp_path, sidecar_tmp):
+                    if leftover is None:
+                        continue
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        # Best-effort cleanup: the temp path may not exist, or a
+                        # pre-existing directory may occupy it. Never let cleanup
+                        # abort the rest of the batch.
+                        pass
                 failed = True
                 continue
+            if digest_name:
+                # The data file is committed; a sidecar that cannot be published
+                # leaves the pre-sidecar object, which is still readable and must
+                # be accounted for. Retries skip the existing data file.
+                assert sidecar_path is not None
+                assert sidecar_tmp is not None
+                try:
+                    os.replace(sidecar_tmp, sidecar_path)
+                except OSError:
+                    logger.exception(
+                        "FSL2Adapter stored %s but failed to publish its sidecar",
+                        file_path,
+                    )
+                    try:
+                        os.unlink(sidecar_tmp)
+                    except OSError:
+                        pass
             stored.append(key)
             sizes.append(size)
             logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
@@ -933,6 +984,19 @@ class FSL2Adapter(L2AdapterInterface):
         async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
             file_path = self._key_to_path(key)
             async with sem:
+                if is_digest_fs_name(file_path.name):
+                    # Sidecar first: a crash before the data unlink leaves a
+                    # data-only file, never a sidecar without its data.
+                    try:
+                        await aiofiles.os.unlink(self._key_to_sidecar_path(key))
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception(
+                            "FSL2Adapter failed to delete sidecar of %s",
+                            file_path,
+                        )
+                        return None
                 try:
                     size = (await aiofiles.os.stat(file_path)).st_size
                     await aiofiles.os.unlink(file_path)
