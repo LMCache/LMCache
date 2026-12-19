@@ -3,11 +3,14 @@
 
 # Standard
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 from weakref import ref
 import gc
+import hashlib
+import json
 import os
 import weakref
 
@@ -57,6 +60,7 @@ from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend  # noqa: E402
+from tests.integration.vllm.experimental.pia_fixture import pia_example  # noqa: E402
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -1763,3 +1767,95 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
     else:
         assert values == {2.0}
         assert forward_was_done
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_pia_isolates_selection_through_decode(
+    mock_io: SimpleNamespace, tmp_path: Path, approved: bool
+) -> None:
+    """An approved reader can retrieve a dense prefix but cannot publish."""
+    policy = tmp_path / "pia.json"
+    policy.write_text(json.dumps(pia_example()))
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    options: dict[str, object] = {
+        "lmcache.mp.pia_manifest": str(policy),
+        "lmcache.mp.eager_prefetch": True,
+        "lmcache.mp.save_decode_cache": True,
+        "lmcache.mp.save_unfull_chunk": True,
+    }
+    if approved:
+        options["lmcache.mp.pia_restore_sha256"] = digest
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=options,
+        )
+    )
+    config.cache_config.enable_prefix_caching = False
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        dense = _request("writer")
+        assert connector.get_num_new_matched_tokens(dense, 0) == (0, False)
+        connector.update_state_after_alloc(
+            dense, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
+        )
+        stored = connector.build_connector_meta(_schedule("writer", 12, new=True))
+        assert stored.requests[0].direction == "STORE"
+        assert stored.requests[0].request_configs["lmcache.tag.pia_base"] == digest
+
+        for name in ("selector", "unknown"):
+            mock_io.scheduler.maybe_submit_lookup_request.reset_mock()
+            req = _request(name)
+            req.sampling_params = SamplingParams(
+                max_tokens=9,
+                extra_args={
+                    "kv_transfer_params": {
+                        "lmcache.token_drop": {
+                            "algorithm": name,
+                            "config": {"budget_k": 2},
+                        },
+                        "lmcache.tag.pia_base": "untrusted",
+                    }
+                },
+            )
+            hit = 8 if approved and name == "selector" else 0
+            mock_io.scheduler.check_lookup_result.return_value = 8
+            connector.on_new_request(req)
+            assert connector.get_num_new_matched_tokens(req, 0) == (hit, bool(hit))
+            if not hit:
+                mock_io.scheduler.maybe_submit_lookup_request.assert_not_called()
+            blocks = MagicMock(get_block_ids=lambda: ([4, 5, 6, 7],))
+            connector.update_state_after_alloc(req, blocks, hit)
+            if hit:
+                loaded = connector.build_connector_meta(_schedule())
+                assert [m.direction for m in loaded.requests] == ["RETRIEVE"]
+                assert (
+                    loaded.requests[0].request_configs["lmcache.tag.pia_base"] == digest
+                )
+                connector.update_state_after_alloc(req, blocks, 0)
+            for step in (
+                _schedule(name, 12 - hit, new=True, num_computed_tokens=hit),
+                _schedule(name, 4, num_computed_tokens=12),
+            ):
+                assert connector.build_connector_meta(step).requests == []
+            assert connector.request_finished(req, [4, 5, 6, 7])[0] is False
+    finally:
+        connector.shutdown()
+
+
+def test_pia_requires_private_local_blocks(
+    mock_io: SimpleNamespace, tmp_path: Path
+) -> None:
+    """Local prefix hits precede the MP hook, so reject APC at startup."""
+    policy = tmp_path / "pia.json"
+    policy.write_text(json.dumps(pia_example()))
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.pia_manifest": str(policy)},
+        )
+    )
+    with pytest.raises(ValueError, match="prefix caching"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
