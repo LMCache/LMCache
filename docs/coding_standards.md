@@ -44,6 +44,7 @@ All Python files must have `# SPDX-License-Identifier: Apache-2.0` as the first 
 
 - **Never use `assert` in production code**, including for internal invariants and type narrowing. Tests may use `assert`.
 - Python removes assertions under `python -O`. When a check is necessary, use an explicit condition and raise an appropriate exception, such as `ValueError` for invalid input.
+- The `ban-production-assert` pre-commit hook checks staged changes under `lmcache/`. It allows existing assertions in the same file. To check a committed branch, run `pre-commit run ban-production-assert --from-ref origin/dev --to-ref HEAD` against the upstream base.
 
 ---
 
