@@ -1215,6 +1215,12 @@ clears the server-side job once the load finishes.
 Submit a warm prefetch of keys, or a token sequence, on one named server.
 Supply exactly one of ``keys`` / ``token_ids``.
 
+.. warning::
+
+   Upgrade the target MP server first, then the Coordinator, before relying
+   on ``engine_id``. An older Coordinator can drop the ID. An older MP server
+   can ignore it and return ``202`` using the legacy layout.
+
 **Request body:**
 
 .. list-table::
@@ -1227,6 +1233,11 @@ Supply exactly one of ``keys`` / ``token_ids``.
    * - ``instance_id``
      - string
      - Target MP server; must be registered.
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout matching the model and world
+       size. Without an ID, the server prefers the legacy registration, then
+       a single match or equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each key, in the wire form ``GET /directory/keys`` returns,
@@ -1276,7 +1287,9 @@ submitted to warm (keys form: the distinct chunks the keys name).
 
 - ``200``: submitted (or a ``noop`` as above).
 - ``404``: unknown ``instance_id`` (not registered).
-- ``502``: the target server was unreachable or rejected the submit.
+- ``502``: the target server was unreachable or rejected the submit. This
+  includes a ``503`` when the ID does not match the model and world size or
+  the server cannot choose between conflicting registrations.
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
   tokens form, carries more than 10,000 keys, or has keys that disagree on

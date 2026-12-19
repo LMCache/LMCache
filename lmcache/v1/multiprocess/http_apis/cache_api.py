@@ -116,7 +116,8 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
             on model/salt/tags/world size, or unsupported tiers.
         422: body validation, including both or neither of ``keys`` /
             ``token_ids``.
-        503: not initialized, or no layout registered for the model.
+        503: not initialized, or no matching layout can be selected for
+            the model, world size and optional engine_id.
     """
     service = get_context(request).prefetch_service
     if body.keys:
@@ -124,6 +125,7 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
             [encoded.to_object_key() for encoded in body.keys],
             body.source_tier,
             body.target_tier,
+            engine_id=body.engine_id,
         )
     return service.submit(
         body.model_name,
@@ -133,6 +135,7 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
         body.source_tier,
         body.target_tier,
         tags=body.tags,
+        engine_id=body.engine_id,
     )
 
 
