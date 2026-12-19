@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -27,6 +29,14 @@ struct WorkerPoolConfig {
   // Maps lane key (e.g. "lookup", "retrieve", "store") to worker count.
   // Lane keys not present in this map use the shared num_workers_ pool.
   std::unordered_map<std::string, int> per_op_workers;
+};
+
+struct WriteTileStats {
+  size_t queued_tiles = 0;
+  size_t queued_bytes = 0;
+  size_t active_tiles = 0;
+  uint64_t max_queued_wait_ms = 0;
+  uint64_t max_active_no_key_completion_ms = 0;
 };
 
 /*
@@ -50,8 +60,13 @@ class ConnectorBase : public IStorageConnector {
   ConnectorBase(int num_workers)
       : ConnectorBase(num_workers, WorkerPoolConfig{}) {}
 
-  ConnectorBase(int num_workers, WorkerPoolConfig worker_pool_config)
-      : num_workers_(num_workers), worker_pool_config_(worker_pool_config) {
+  ConnectorBase(int num_workers, WorkerPoolConfig worker_pool_config,
+                bool collect_write_tile_stats = false,
+                bool update_write_activity_after_key = false)
+      : num_workers_(num_workers),
+        worker_pool_config_(worker_pool_config),
+        collect_write_tile_stats_(collect_write_tile_stats),
+        update_write_activity_after_key_(update_write_activity_after_key) {
     if (num_workers_ <= 0) {
       throw std::runtime_error("num_workers must be > 0");
     }
@@ -254,6 +269,9 @@ class ConnectorBase : public IStorageConnector {
       while (!requests_.empty()) {
         requests_.pop();
       }
+      queued_write_tile_enqueue_times_.clear();
+      queued_write_bytes_ = 0;
+      write_worker_last_activity_at_.clear();
     }
     for (auto& [key, lane] : lanes_) {
       clear_lane_queue(*lane);
@@ -337,6 +355,12 @@ class ConnectorBase : public IStorageConnector {
     for (size_t i = 0; i < req.keys.size(); ++i) {
       do_single_set(conn, req.keys[i], req.buf_ptrs[i], req.buf_lens[i],
                     req.batch_chunk_num_bytes);
+      if (update_write_activity_after_key_ &&
+          worker_pool_config_.per_op_workers.count("store") == 0) {
+        std::lock_guard<std::mutex> lk(req_mu_);
+        write_worker_last_activity_at_[std::this_thread::get_id()] =
+            std::chrono::steady_clock::now();
+      }
     }
   }
   virtual void do_batch_exists(ConnectionType& conn, const Request& req) {
@@ -392,7 +416,38 @@ class ConnectorBase : public IStorageConnector {
     signal_eventfd_();
   }
 
+  // FSConnector uses the shared worker queue. This snapshot covers only SET
+  // tiles; other operations may also occupy the shared workers.
+  WriteTileStats get_shared_write_tile_stats() {
+    std::lock_guard<std::mutex> lk(req_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    WriteTileStats stats;
+    stats.queued_tiles = queued_write_tile_enqueue_times_.size();
+    stats.queued_bytes = queued_write_bytes_;
+    stats.active_tiles = write_worker_last_activity_at_.size();
+    if (!queued_write_tile_enqueue_times_.empty()) {
+      stats.max_queued_wait_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - queued_write_tile_enqueue_times_.front())
+              .count();
+    }
+    for (const auto& entry : write_worker_last_activity_at_) {
+      stats.max_active_no_key_completion_ms = std::max<uint64_t>(
+          stats.max_active_no_key_completion_ms,
+          std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                entry.second)
+              .count());
+    }
+    return stats;
+  }
+
  private:
+  enum class QueueKind { Shared, Dedicated };
+
+  bool is_write_tile_tracking_enabled(const Request& req) const {
+    return collect_write_tile_stats_ && req.op == Op::BATCH_TILE_SET;
+  }
+
   struct WorkerLane {
     std::mutex mu;
     std::condition_variable cv;
@@ -475,6 +530,11 @@ class ConnectorBase : public IStorageConnector {
 
     {
       std::lock_guard<std::mutex> lk(req_mu_);
+      if (is_write_tile_tracking_enabled(req)) {
+        queued_write_tile_enqueue_times_.push_back(
+            std::chrono::steady_clock::now());
+        for (size_t len : req.buf_lens) queued_write_bytes_ += len;
+      }
       requests_.push(std::move(req));
     }
     req_cv_.notify_one();
@@ -523,7 +583,7 @@ class ConnectorBase : public IStorageConnector {
     for (int i = 0; i < num_workers; i++) {
       lane.workers.emplace_back([this, lane_ptr]() {
         this->worker_loop_for_queue(lane_ptr->mu, lane_ptr->cv,
-                                    lane_ptr->requests);
+                                    lane_ptr->requests, QueueKind::Dedicated);
       });
     }
   }
@@ -543,11 +603,14 @@ class ConnectorBase : public IStorageConnector {
     }
   }
 
-  void worker_loop() { worker_loop_for_queue(req_mu_, req_cv_, requests_); }
+  void worker_loop() {
+    worker_loop_for_queue(req_mu_, req_cv_, requests_, QueueKind::Shared);
+  }
 
   void worker_loop_for_queue(std::mutex& req_mu,
                              std::condition_variable& req_cv,
-                             std::queue<Request>& requests) {
+                             std::queue<Request>& requests,
+                             QueueKind queue_kind) {
     try {
       // create connection (derived class specific)
       ConnectionType conn = create_connection();
@@ -566,6 +629,13 @@ class ConnectorBase : public IStorageConnector {
           }
           req = std::move(requests.front());
           requests.pop();
+          if (is_write_tile_tracking_enabled(req) &&
+              queue_kind == QueueKind::Shared) {
+            queued_write_tile_enqueue_times_.pop_front();
+            for (size_t len : req.buf_lens) queued_write_bytes_ -= len;
+            write_worker_last_activity_at_[std::this_thread::get_id()] =
+                std::chrono::steady_clock::now();
+          }
         }
 
         Completion comp;
@@ -599,8 +669,19 @@ class ConnectorBase : public IStorageConnector {
           comp.error = e.what();
           // if shutting down, errors are expected
           if (stop_.load(std::memory_order_acquire)) {
+            if (is_write_tile_tracking_enabled(req) &&
+                queue_kind == QueueKind::Shared) {
+              std::lock_guard<std::mutex> lk(req_mu);
+              write_worker_last_activity_at_.erase(std::this_thread::get_id());
+            }
             break;  // exit without pushing completion
           }
+        }
+
+        if (is_write_tile_tracking_enabled(req) &&
+            queue_kind == QueueKind::Shared) {
+          std::lock_guard<std::mutex> lk(req_mu);
+          write_worker_last_activity_at_.erase(std::this_thread::get_id());
         }
 
         // 3. update shared batch state and push completion when done
@@ -649,6 +730,8 @@ class ConnectorBase : public IStorageConnector {
  protected:
   int num_workers_;
   WorkerPoolConfig worker_pool_config_;
+  bool collect_write_tile_stats_;
+  bool update_write_activity_after_key_;
 
   std::atomic<bool> stop_{false};
   std::atomic<bool> closed_{false};
@@ -666,6 +749,12 @@ class ConnectorBase : public IStorageConnector {
   std::mutex req_mu_;
   std::condition_variable req_cv_;
   std::queue<Request> requests_;
+  std::deque<std::chrono::steady_clock::time_point>
+      queued_write_tile_enqueue_times_;
+  size_t queued_write_bytes_ = 0;
+  // One timestamp per active write worker: tile start or last completed key.
+  std::unordered_map<std::thread::id, std::chrono::steady_clock::time_point>
+      write_worker_last_activity_at_;
 
   // completion queue (CQ)
   std::mutex comp_mu_;
