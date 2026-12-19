@@ -9,9 +9,11 @@ from lmcache.v1.distributed.l2_adapters.raw_block.core import (
     round_up,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
+    DEFAULT_BLKIO_DRIVER,
     DEFAULT_IOURING_QUEUE_DEPTH,
     RAW_BLOCK_IO_ENGINES,
     IoUringBlockIOConfig,
+    LibblkioBlockIOConfig,
     PosixBlockIOConfig,
     RawBlockIOConfig,
     SpdkBlockIOConfig,
@@ -30,6 +32,7 @@ __all__ = [
     "RawBlockCoreConfig",
     "RAW_BLOCK_IO_ENGINES",
     "DEFAULT_IOURING_QUEUE_DEPTH",
+    "DEFAULT_BLKIO_DRIVER",
     "RawBlockKeySpec",
     "RawBlockPutManyResult",
     "normalize_raw_block_placement_ids",
@@ -42,5 +45,6 @@ __all__ = [
     "RawBlockIOConfig",
     "PosixBlockIOConfig",
     "IoUringBlockIOConfig",
+    "LibblkioBlockIOConfig",
     "SpdkBlockIOConfig",
 ]
