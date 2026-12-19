@@ -17,10 +17,8 @@ asynchronous copy relies on.
 import ctypes
 import threading
 
-# Third Party
-import torch
-
 # First Party
+from lmcache.v1.platform._device_detect import get_torch_device
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
     _get_copy_lib,
     _runtime_entry_point,
@@ -40,7 +38,11 @@ def _wait_for_stream(stream_ptr: int) -> None:
     Raises:
         RuntimeError: The runtime reports a failed stream synchronization.
     """
-    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+    torch_dev, _ = get_torch_device()
+    if torch_dev is None or not torch_dev.is_available():
+        return
+    is_initialized = getattr(torch_dev, "is_initialized", None)
+    if is_initialized is not None and not is_initialized():
         return
     if stream_ptr:
         libcudart = _get_copy_lib()
@@ -55,7 +57,7 @@ def _wait_for_stream(stream_ptr: int) -> None:
                 return
     # No stream handle, or no runtime entry point to wait on it: fall back to
     # the device so the completion can never be published early.
-    torch.cuda.synchronize()
+    torch_dev.synchronize()
 
 
 def record_completion_on_stream(

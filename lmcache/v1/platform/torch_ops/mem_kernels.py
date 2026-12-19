@@ -11,6 +11,7 @@ from lmcache.lmcache_native import (
     EngineKVFormat,
     TransferDirection,
 )
+from lmcache.v1.platform._device_detect import get_device_spec, get_torch_device
 from lmcache.v1.platform.torch_ops._kv_format import _format_spec
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
     _copy_bytes_with_tensor,
@@ -278,9 +279,16 @@ def _current_stream_handle() -> int:
     ``0`` is the legacy default stream, which is also what a runtime uses when
     no stream is recorded, so callers that never entered a stream keep working.
     """
-    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+    torch_dev, device_type = get_torch_device()
+    if torch_dev is None or not torch_dev.is_available():
         return 0
-    return int(torch.cuda.current_stream().cuda_stream)
+    is_initialized = getattr(torch_dev, "is_initialized", None)
+    if is_initialized is not None and not is_initialized():
+        return 0
+    spec = get_device_spec(device_type)
+    if spec is None:
+        return 0
+    return spec.get_stream_handle(torch_dev.current_stream())
 
 
 def _copy_within_pin_chunks(
@@ -294,27 +302,9 @@ def _copy_within_pin_chunks(
 ) -> None:
     """Issue one asynchronous copy per host pin chunk.
 
-    The staging buffer is registered in ``host_buffer_alignments`` chunks, and
-    a device copy that crosses one of those boundaries fails with an
-    invalid-value error (see #6617). The synchronous entry point stages such a
-    copy internally; the asynchronous one does not, so split it here.
-
-    The split follows the host side, which is the pinned one: the first chunk
-    ends at the next boundary after ``host_buffer_offset``. Both pointers move
-    together, so one offset describes the whole transfer.
-
-    Args:
-        memcpy_async: The runtime's asynchronous copy entry point.
-        dest: Destination pointer.
-        src: Source pointer.
-        nbytes: Bytes to copy in total.
-        host_buffer_offset: Byte offset of the host pointer inside the lazy
-            allocator's pinned arena.
-        host_buffer_alignments: Pin registration alignment, a power of two.
-        stream: Raw handle of the stream the copy belongs to.
-
-    Raises:
-        RuntimeError: If the runtime rejects a chunk.
+    A copy that crosses a registered host-pin boundary fails (#6617); the
+    asynchronous entry point does not split it, so split it here from the host
+    side.
     """
     copied = 0
     while copied < nbytes:
@@ -342,41 +332,22 @@ def lmcache_memcpy_async(
     host_buffer_offset: int,
     host_buffer_alignments: int,
 ):
-    """
-    Python fallback for lmcache_memcpy_async.
+    """Python fallback for lmcache_memcpy_async.
 
-    - Tensor mode (non-CUDA devices like HPU): uses .to(device) + copy_()
-    - Pointer mode with a GPU runtime: uses the runtime's asynchronous copy on
-      the caller's current stream
-    - Pointer mode without such a runtime: uses CPU tensor copy
+    In pointer mode with a GPU runtime it issues the asynchronous copy on the
+    caller's current stream, so work queued there first (the gather kernel that
+    fills the staging buffer) completes; it never synchronises the device. The
+    host side is split at pin-registration boundaries (#6617). Without such a
+    runtime, and in tensor mode, it copies through tensors.
 
-    Ordering: callers queue the copy on the current stream, and the compiled
-    path issues the asynchronous copy there. A synchronous copy would instead
-    run on the legacy default stream, which does not wait for the gather kernel
-    queued on the cache context's non-blocking stream; the copy could then read
-    the staging buffer before that kernel filled it, storing stale KV with
-    nothing logged. This fallback therefore issues the copy asynchronously on
-    the current stream as well, which keeps the ordering without ever
-    synchronising the device. The runtime layer resolves the entry point, so
-    every supported runtime takes the same path.
-
-    Chunking: the host side is registered in ``host_buffer_alignments``
-    chunks, and a copy that crosses one of those boundaries fails with an
-    invalid-value error. The asynchronous entry point does not split a copy for
-    us the way the synchronous one does, so the copy is issued once per chunk,
-    starting from ``host_buffer_offset``.
-
-    dest:
-        - If int: raw memory pointer (used for CUDA/CPU devices where we
-          work with pointers).
-        - If torch.Tensor: tensor object (used for non-CUDA/CPU devices
-          where we operate on tensor objects directly).
-
-    src:
-        - If int: raw memory pointer (used for CUDA/CPU devices where we
-          work with pointers).
-        - If torch.Tensor: tensor object (used for non-CUDA/CPU devices
-          where we operate on tensor objects directly).
+    Args:
+        dest: Destination raw pointer or tensor.
+        src: Source raw pointer or tensor.
+        nbytes: Number of bytes to copy.
+        direction: ``H2D`` or ``D2H``.
+        host_buffer_offset: Byte offset of the host pointer inside the pinned
+            arena.
+        host_buffer_alignments: Pin registration alignment, a power of two.
     """
     # 1. Power of two check (kept for API compatibility)
     if host_buffer_alignments <= 0 or (

@@ -17,6 +17,9 @@ from lmcache.v1.platform.torch_ops import completion_recorder
 @pytest.fixture(autouse=True)
 def empty_completion_queue(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     completion_recorder.drain_recorded_completions()
+    monkeypatch.setattr(
+        completion_recorder, "get_torch_device", lambda: (torch.cuda, "cuda")
+    )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     yield
@@ -80,6 +83,24 @@ def test_failed_device_fallback_does_not_publish_completion(
     with pytest.raises(RuntimeError, match="device wait failed"):
         completion_recorder.record_completion_on_stream(0, "finish_write", b"kv")
     assert completion_recorder.drain_recorded_completions() == []
+
+
+def test_the_resolved_device_is_synchronized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback waits on whatever device the platform resolved, not CUDA."""
+    device = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        synchronize=Mock(),
+    )
+    monkeypatch.setattr(
+        completion_recorder, "get_torch_device", lambda: (device, "xpu")
+    )
+
+    completion_recorder.record_completion_on_stream(0, "finish_write", b"kv")
+
+    device.synchronize.assert_called_once_with()
 
 
 def test_cpu_completion_does_not_wait_on_cuda(monkeypatch: pytest.MonkeyPatch) -> None:

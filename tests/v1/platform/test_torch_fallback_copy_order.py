@@ -13,6 +13,7 @@ These tests pin that contract without needing a device.
 """
 
 # Standard
+from types import SimpleNamespace
 from typing import Any, cast
 
 # Third Party
@@ -21,6 +22,12 @@ import torch
 
 # First Party
 from lmcache.v1.platform.torch_ops import mem_kernels
+
+
+@pytest.fixture(autouse=True)
+def _active_cuda_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the active device to torch.cuda for these tests."""
+    monkeypatch.setattr(mem_kernels, "get_torch_device", lambda: (torch.cuda, "cuda"))
 
 
 class _Runtime:
@@ -171,6 +178,24 @@ class TestStreamOrderedCopy:
 
         assert copied == [(0x1000, 0x2000, 4096)]
         assert runtime.calls == []
+
+
+def test_stream_handle_comes_from_the_resolved_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The copy uses the platform's active device, not torch.cuda directly."""
+    device = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        current_stream=lambda: SimpleNamespace(cuda_stream=13),
+    )
+    runtime = _Runtime()
+    monkeypatch.setattr(mem_kernels, "get_torch_device", lambda: (device, "cuda"))
+    monkeypatch.setattr(mem_kernels, "_get_copy_lib", lambda: runtime)
+
+    _d2h()
+
+    assert runtime.calls[0][1][4].value == 13
 
 
 class TestFailureReporting:
