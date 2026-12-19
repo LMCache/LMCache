@@ -68,6 +68,16 @@ no lookup asks for again. The unfull-chunk L1's eviction policy evicts that
 key first once this one is written. The old key has the same identity but
 for the hash."""
 
+CHUNK_POSITION_ATTRIBUTE = "_lmcache_internal.chunk_position"
+"""``extra_attributes`` entry holding a chunk's 0-based index (``int``) in
+the token sequence. Used by compute-aware eviction policies to weight
+recomputation cost by prefix depth."""
+
+PARENT_CHUNK_HASH_ATTRIBUTE = "_lmcache_internal.parent_chunk_hash"
+"""``extra_attributes`` entry holding the ``chunk_hash`` (``bytes``) of the
+preceding chunk (``pos - 1``) when ``pos > 0``. Used by compute-aware eviction
+policies to maintain parent-child prefix links across incremental stores."""
+
 
 def _lookup_kv_ranks(
     ipc_key: "IPCCacheServerKey", tp_replicas: int, dcp_shards: int

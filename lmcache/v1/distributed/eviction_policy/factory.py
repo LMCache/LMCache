@@ -4,6 +4,9 @@
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.arc import ARCEvictionPolicy
+from lmcache.v1.distributed.eviction_policy.compute_aware import (
+    ComputeAwareEvictionPolicy,
+)
 from lmcache.v1.distributed.eviction_policy.fifo import FIFOEvictionPolicy
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
@@ -28,6 +31,8 @@ def CreateEvictionPolicy(eviction_config: EvictionConfig) -> EvictionPolicy:
         return FIFOEvictionPolicy()
     elif eviction_config.eviction_policy == "ARC":
         return ARCEvictionPolicy()
+    elif eviction_config.eviction_policy == "ComputeAware":
+        return ComputeAwareEvictionPolicy()
     elif eviction_config.eviction_policy == "IsolatedLRU":
         return IsolatedLRUEvictionPolicy()
     elif eviction_config.eviction_policy == "noop":

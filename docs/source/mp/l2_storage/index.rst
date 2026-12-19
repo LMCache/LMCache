@@ -214,8 +214,11 @@ policy evicts a fraction of the least-recently-used keys.
      - Description
    * - ``--eviction-policy``
      - *(required)*
-     - Policy name: ``LRU``, ``ARC``, ``IsolatedLRU``, or ``noop``. ``ARC``
+     - Policy name: ``LRU``, ``FIFO``, ``ARC``, ``ComputeAware``,
+       ``IsolatedLRU``, or ``noop``. ``ARC``
        balances recent and frequent keys using key-only ghost history.
+       ``ComputeAware`` evicts strictly from resident prefix leaves inward
+       weighted by prefix-depth recomputation cost.
        ``IsolatedLRU``
        maintains one LRU list per ``cache_salt`` and relies on per-salt
        quotas registered via the ``/quota`` HTTP endpoints; see
