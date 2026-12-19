@@ -8,8 +8,6 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
 
-source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
-
 # Configuration
 VLLM_PORT="${VLLM_PORT:-8000}"
 VLLM_BASELINE_PORT="${VLLM_BASELINE_PORT:-9000}"
@@ -21,17 +19,28 @@ BUILD_ID="${BUILD_ID:-local_$$}"
 RESULTS_DIR="${RESULTS_DIR:-/tmp/lmcache_ci_results_${BUILD_ID}}"
 LMCACHE_LOG_FILE="${LMCACHE_LOG_FILE:-/tmp/build_${BUILD_ID}_lmcache.log}"
 
-# Expected values
-EXPECTED_TOTAL_INPUT_TOKENS=$((NUM_PROMPTS * RANDOM_INPUT_LEN))
-EXPECTED_COMPLETED=$NUM_PROMPTS
 MAX_SLOWDOWN_PERCENT="${MAX_SLOWDOWN_PERCENT:-5}"
 
-# Reproducible seed
-RANDOM_SEED="${RANDOM_SEED:-$(date +%s)}"
+# Reproducible seed. A stable default keeps every attempt of the same build on
+# identical inputs; an explicit RANDOM_SEED still wins for seed sweeps. Set one
+# integer per Buildkite build (including a weekly build's top-level env); use
+# separate builds for a multi-seed sweep.
+DEFAULT_RANDOM_SEED=0
+if [[ -n "${RANDOM_SEED:-}" ]]; then
+    SEED_SOURCE="override"
+else
+    SEED_SOURCE="default"
+fi
+RANDOM_SEED="${RANDOM_SEED:-$DEFAULT_RANDOM_SEED}"
 
 # Output directory
 VLLM_BENCH_DIR="$RESULTS_DIR/vllm_bench"
 CACHE_HIT_DIR="$VLLM_BENCH_DIR/cache_hit_validation"
+
+# Updated by the main flow so the EXIT trap can identify an incomplete attempt.
+current_stage="setup"
+failure_reason="incomplete_run"
+verification_verdict="PENDING"
 
 # A repeated long prompt is used after the random benchmark to validate that
 # the LMCache-backed vLLM path performs a real retrieve on a warm request.
@@ -46,9 +55,6 @@ echo "Random input length: $RANDOM_INPUT_LEN"
 echo "Random output length: $RANDOM_OUTPUT_LEN"
 echo "Results dir: $VLLM_BENCH_DIR"
 echo ""
-
-mkdir -p "$VLLM_BENCH_DIR"
-mkdir -p "$CACHE_HIT_DIR"
 
 run_vllm_bench() {
     local port="$1"
@@ -165,18 +171,21 @@ verify_results() {
 
     # Throughput comparison
     throughput_check=$(python3 -c "
+import math
 lmcache_tp = $lmcache_throughput
 baseline_tp = $baseline_throughput
 max_slowdown = $MAX_SLOWDOWN_PERCENT
 min_acceptable = baseline_tp * (1 - max_slowdown / 100.0)
-if baseline_tp > 0:
+if not math.isfinite(lmcache_tp) or not math.isfinite(baseline_tp):
+    print('ERROR|throughput values must be finite numbers')
+elif baseline_tp <= 0:
+    print('ERROR|baseline throughput must be greater than zero')
+else:
     slowdown_pct = ((baseline_tp - lmcache_tp) / baseline_tp) * 100
-else:
-    slowdown_pct = 0
-if lmcache_tp >= min_acceptable:
-    print(f'PASS|{slowdown_pct:.2f}')
-else:
-    print(f'FAIL|{slowdown_pct:.2f}')
+    if lmcache_tp >= min_acceptable:
+        print(f'PASS|{slowdown_pct:.2f}')
+    else:
+        print(f'FAIL|{slowdown_pct:.2f}')
 ")
 
     throughput_status=$(echo "$throughput_check" | cut -d'|' -f1)
@@ -184,6 +193,9 @@ else:
 
     if [ "$throughput_status" = "PASS" ]; then
         echo "Throughput: LMCache is ${slowdown_pct}% slower (max allowed: ${MAX_SLOWDOWN_PERCENT}%) PASS"
+    elif [ "$throughput_status" = "ERROR" ]; then
+        echo "Throughput comparison ERROR: $slowdown_pct"
+        failed=1
     else
         echo "Throughput: LMCache is ${slowdown_pct}% slower (max allowed: ${MAX_SLOWDOWN_PERCENT}%) FAIL"
         failed=1
@@ -221,6 +233,233 @@ else:
     echo ""
     return "$failed"
 }
+
+write_manifest() {
+    local verdict="$1"
+    local stage="${2:-$current_stage}"
+    local reason="${3:-$failure_reason}"
+    local manifest_path="$VLLM_BENCH_DIR/manifest.json"
+    local checkout_sha
+    checkout_sha=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")
+
+    # Written next to baseline.json/lmcache.json and staged with RESULTS_DIR by
+    # cleanup.sh, so a reviewer can recover the effective inputs of a failed
+    # attempt from the job artifacts instead of guessing from the log.
+    MANIFEST_PATH="$manifest_path" \
+    CHECKOUT_SHA="$checkout_sha" \
+    MANIFEST_VERDICT="$verdict" \
+    MANIFEST_STAGE="$stage" \
+    MANIFEST_FAILURE_REASON="$reason" \
+    VLLM_BENCH_DIR="$VLLM_BENCH_DIR" \
+    BENCH_SEED="$RANDOM_SEED" \
+    BENCH_SEED_SOURCE="$SEED_SOURCE" \
+    BENCH_MODEL="$MODEL" \
+    BENCH_NUM_PROMPTS="$NUM_PROMPTS" \
+    BENCH_INPUT_LEN="$RANDOM_INPUT_LEN" \
+    BENCH_OUTPUT_LEN="$RANDOM_OUTPUT_LEN" \
+    BENCH_MAX_SLOWDOWN="$MAX_SLOWDOWN_PERCENT" \
+    BENCH_BASELINE_ENABLED="${LAUNCH_BASELINE:-true}" \
+    python3 - <<'PY'
+import json
+import math
+import os
+
+bench_dir = os.environ["VLLM_BENCH_DIR"]
+baseline_enabled = os.environ["BENCH_BASELINE_ENABLED"] == "true"
+
+
+def load_result(side):
+    path = os.path.join(bench_dir, f"{side}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except FileNotFoundError:
+        return None, f"missing_{side}_result"
+    except OSError:
+        return None, f"unreadable_{side}_result"
+    except ValueError:
+        return None, f"invalid_{side}_result"
+    if not isinstance(record, dict):
+        return None, f"invalid_{side}_result"
+    return record, None
+
+
+def installed_version(package):
+    from importlib import metadata
+
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def finite_or_none(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def summarize(record):
+    if record is None:
+        return None
+    return {
+        key: record.get(key)
+        for key in (
+            "total_input_tokens",
+            "completed",
+            "total_token_throughput",
+        )
+    }
+
+
+def sanitize_summary(record):
+    if record is None:
+        return None
+    return {key: finite_or_none(value) for key, value in record.items()}
+
+
+comparison_error = None
+baseline_record = None
+baseline = None
+if baseline_enabled:
+    baseline_record, comparison_error = load_result("baseline")
+
+lmcache_record, lmcache_error = load_result("lmcache")
+if comparison_error is None:
+    comparison_error = lmcache_error
+
+if baseline_enabled and baseline_record is not None:
+    baseline = summarize(baseline_record)
+lmcache = summarize(lmcache_record)
+
+slowdown_percent = None
+if not baseline_enabled:
+    comparison_error = lmcache_error or "baseline_disabled"
+elif comparison_error is None:
+    throughputs = {}
+    for side, record in (("baseline", baseline), ("lmcache", lmcache)):
+        throughput = record.get("total_token_throughput")
+        if throughput is None:
+            comparison_error = f"missing_{side}_throughput"
+            break
+        if not is_finite_number(throughput):
+            comparison_error = f"invalid_{side}_throughput"
+            break
+        throughputs[side] = throughput
+    else:
+        baseline_tp = throughputs["baseline"]
+        lmcache_tp = throughputs["lmcache"]
+        if baseline_tp <= 0:
+            comparison_error = "zero_baseline_throughput"
+        else:
+            slowdown_percent = round((baseline_tp - lmcache_tp) / baseline_tp * 100, 2)
+
+manifest = {
+    "schema_version": 1,
+    "workload": "vllm_bench",
+    "verdict": os.environ["MANIFEST_VERDICT"],
+    "failure": {
+        "stage": (
+            os.environ["MANIFEST_STAGE"]
+            if os.environ["MANIFEST_VERDICT"] != "PASS"
+            else None
+        ),
+        "reason": (
+            os.environ["MANIFEST_FAILURE_REASON"]
+            if os.environ["MANIFEST_VERDICT"] != "PASS"
+            else None
+        ),
+    },
+    "checkout_sha": os.environ["CHECKOUT_SHA"],
+    "inference_engine": os.environ.get("INFERENCE_ENGINE", "vllm"),
+    "request_transport": os.environ.get("LMCACHE_REQUEST_TRANSPORT", ""),
+    "versions": {
+        "vllm": installed_version("vllm"),
+        "torch": installed_version("torch"),
+    },
+    "inputs": {
+        "seed": int(os.environ["BENCH_SEED"]),
+        "seed_source": os.environ["BENCH_SEED_SOURCE"],
+        "model": os.environ["BENCH_MODEL"],
+        "num_prompts": int(os.environ["BENCH_NUM_PROMPTS"]),
+        "random_input_len": int(os.environ["BENCH_INPUT_LEN"]),
+        "random_output_len": int(os.environ["BENCH_OUTPUT_LEN"]),
+        "ignore_eos": True,
+    },
+    "comparison": {
+        "max_slowdown_percent": float(os.environ["BENCH_MAX_SLOWDOWN"]),
+        "slowdown_percent": slowdown_percent,
+        # null means the percentage was computed (including a FAIL verdict).
+        "comparison_error": comparison_error,
+    },
+    "results": {
+        "baseline": sanitize_summary(baseline),
+        "lmcache": sanitize_summary(lmcache),
+    },
+}
+
+manifest_path = os.environ["MANIFEST_PATH"]
+temporary_path = f"{manifest_path}.tmp.{os.getpid()}"
+try:
+    with open(temporary_path, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, sort_keys=True, allow_nan=False)
+        handle.write("\n")
+    os.replace(temporary_path, manifest_path)
+finally:
+    try:
+        os.unlink(temporary_path)
+    except FileNotFoundError:
+        pass
+
+print(f"Wrote benchmark manifest: {manifest_path}")
+PY
+}
+
+finalize_on_exit() {
+    local exit_code=$?
+    trap - EXIT
+
+    if [ "$exit_code" -eq 0 ]; then
+        verification_verdict="PASS"
+    else
+        verification_verdict="FAIL"
+        echo "Benchmark run failed at stage ${current_stage}: ${failure_reason}" >&2
+    fi
+
+    if ! write_manifest "$verification_verdict" "$current_stage" "$failure_reason"; then
+        echo "ERROR: failed to write final benchmark manifest" >&2
+        exit 1
+    fi
+    exit "$exit_code"
+}
+
+trap finalize_on_exit EXIT
+
+mkdir -p "$VLLM_BENCH_DIR"
+
+# A reused RESULTS_DIR must not expose a previous PASS or measured results as
+# artifacts of this attempt. The EXIT trap writes a fresh FAIL on early exit.
+rm -f "$VLLM_BENCH_DIR/manifest.json" \
+    "$VLLM_BENCH_DIR/baseline.json" \
+    "$VLLM_BENCH_DIR/lmcache.json"
+mkdir -p "$CACHE_HIT_DIR"
+rm -f "$CACHE_HIT_DIR/cold_response.json" \
+    "$CACHE_HIT_DIR/warm_response.json"
+
+current_stage="setup"
+failure_reason="helpers_load_failed"
+source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
+failure_reason="setup_failed"
+
+# Expected values
+EXPECTED_TOTAL_INPUT_TOKENS=$((NUM_PROMPTS * RANDOM_INPUT_LEN))
+EXPECTED_COMPLETED=$NUM_PROMPTS
 
 verify_single_instance_result() {
     local lmcache_result="$VLLM_BENCH_DIR/lmcache.json"
@@ -432,7 +671,7 @@ verify_cache_hit_replay() {
     echo ""
 }
 
-echo "Using random seed: $RANDOM_SEED"
+echo "Using random seed: $RANDOM_SEED (source: $SEED_SOURCE)"
 echo ""
 
 # Warm up the active benchmark server(s). In single-instance mode the baseline
@@ -441,12 +680,16 @@ echo ""
 echo "============================================"
 echo "=== Warming up servers ==="
 echo "============================================"
+current_stage="warmup"
+failure_reason="warmup_failed"
 warmup_server "$VLLM_PORT" "vLLM with LMCache"
 if [ "${LAUNCH_BASELINE:-true}" = "true" ]; then
     warmup_server "$VLLM_BASELINE_PORT" "vLLM baseline"
 fi
 echo ""
 
+current_stage="benchmark"
+failure_reason="benchmark_command_failed"
 if [ "${LAUNCH_BASELINE:-true}" = "true" ]; then
     echo "============================================"
     echo "=== Benchmark: Baseline vLLM (without LMCache) ==="
@@ -464,27 +707,39 @@ run_vllm_bench "$VLLM_PORT" "lmcache.json" "vLLM with LMCache" "$RANDOM_SEED"
 echo "============================================"
 echo "=== Verifying benchmark results ==="
 echo "============================================"
+current_stage="benchmark_verification"
+failure_reason="benchmark_verification_failed"
+verification_verdict="PASS"
 if [ "${LAUNCH_BASELINE:-true}" = "true" ]; then
     if ! verify_results; then
         echo "Verification failed"
-        exit 1
+        verification_verdict="FAIL"
     fi
 else
     echo "Single-instance benchmark mode: skipping baseline-vs-LMCache comparison"
     if ! verify_single_instance_result; then
         echo "Single-instance benchmark result verification failed"
-        exit 1
+        verification_verdict="FAIL"
     fi
 fi
 
+if [ "$verification_verdict" = "FAIL" ]; then
+    exit 1
+fi
+
+current_stage="cache_hit_replay"
+failure_reason="cache_hit_replay_failed"
 if [ "${LMCACHE_MP_LAZY_OFFLOAD:-false}" = "true" ]; then
     echo "Lazy-offload benchmark mode: skipping two-request cache-hit replay validation"
 else
-    if ! verify_cache_hit_replay; then
-        echo "Cache-hit replay validation failed"
-        exit 1
-    fi
+    # Do not wrap this call in `if !`: that disables errexit inside the
+    # function, allowing a failed validation step to continue to the end.
+    verify_cache_hit_replay
 fi
+
+current_stage="complete"
+failure_reason=""
+verification_verdict="PASS"
 
 echo "============================================"
 echo "=== vLLM Bench test completed ==="
