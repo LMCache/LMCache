@@ -27,6 +27,8 @@ zero. If that count is absent, the requested ``--max-tokens`` is used as an
 estimate. The cached-token count comes from
 ``usage.prompt_tokens_details.cached_tokens``; engines that do not report
 prompt-token details show ``N/A`` next to the flag that enables them.
+TTFT is measured to the first output token; on the chat endpoint, reasoning
+and tool-call tokens count as output, not only answer text.
 
 .. code-block:: bash
 
