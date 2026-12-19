@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from collections.abc import Callable
 from typing import Optional
 import ctypes
 
@@ -10,6 +11,7 @@ import torch
 
 __all__ = [
     "_get_copy_lib",
+    "_runtime_entry_point",
     "_tensor_from_ptr",
     "_copy_bytes_with_tensor",
 ]
@@ -42,6 +44,36 @@ def _get_copy_lib() -> Optional[ctypes.CDLL]:
             # All GPU libraries failed to load, fall back to CPU
             _copy_lib = None
     return _copy_lib
+
+
+#: Runtime entry points that CUDA and HIP spell differently. Resolving them
+#: here keeps the fallback kernels free of device-specific names.
+_RUNTIME_ENTRY_POINTS = {
+    "memcpy_async": ("cudaMemcpyAsync", "hipMemcpyAsync"),
+    "stream_synchronize": ("cudaStreamSynchronize", "hipStreamSynchronize"),
+}
+
+
+def _runtime_entry_point(
+    lib: Optional[ctypes.CDLL], kind: str
+) -> Optional[Callable[..., int]]:
+    """Return one entry point of the loaded runtime, or None.
+
+    Args:
+        lib: Runtime library returned by :func:`_get_copy_lib`.
+        kind: Entry point to resolve: ``"memcpy_async"`` or
+            ``"stream_synchronize"``.
+
+    Returns:
+        The resolved entry point, or None when the runtime does not expose it.
+    """
+    if lib is None:
+        return None
+    for name in _RUNTIME_ENTRY_POINTS[kind]:
+        entry_point = getattr(lib, name, None)
+        if entry_point is not None:
+            return entry_point
+    return None
 
 
 def _tensor_from_ptr(
