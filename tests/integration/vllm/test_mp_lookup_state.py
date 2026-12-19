@@ -14,7 +14,11 @@ import pytest
 
 # First Party
 from lmcache.integration.vllm.mp_lookup_state import LookupState
-from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.custom_types import (
+    CHUNK_HASH_BYTES,
+    IPCCacheServerKey,
+    PrefetchStatus,
+)
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -230,6 +234,36 @@ def test_unequal_hits_take_the_minimum_and_free_the_excess_tail_once() -> None:
     assert [(key.start, key.end) for key in high.frees] == [(128, 256)]
     assert high.frees[0].request_id == "r" and high.frees[0].worker_id is None
     assert not low.frees
+
+
+def test_unequal_hits_free_excess_tail_for_chunk_hash_keys() -> None:
+    """Chunk-hash keys carry end=num_tokens with empty token_bytes."""
+    num_tokens = 4 * TOKENS_PER_CHUNK
+    key = IPCCacheServerKey.from_chunk_hashes(
+        model_name="model",
+        world_size=1,
+        worker_id=None,
+        chunk_hashes=[bytes([i]) * CHUNK_HASH_BYTES for i in range(4)],
+        start=0,
+        end=num_tokens,
+        request_id="r",
+    )
+    high, low = FakeClient(), FakeClient()
+    state = LookupState(
+        key,
+        {"s0": high, "s1": low},
+        tp_size=1,
+        tokens_per_chunk=TOKENS_PER_CHUNK,
+        timeout=5.0,
+        blocking_lookup=False,
+    )
+    state.submit()
+    high.lookups[0].set_result(None)
+    low.lookups[0].set_result(None)
+    high.queries[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+    low.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+
+    assert [(k.start, k.end) for k in high.frees] == [(128, 256)]
 
 
 def test_reply_handled_at_check_is_not_handled_again_by_its_callback() -> None:

@@ -12,7 +12,6 @@ import time
 # First Party
 from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -413,9 +412,7 @@ class LookupState:
                 tail_key = replace(
                     self._key,
                     start=common_tokens,
-                    end=min(
-                        server.hit_tokens, num_packed_tokens(self._key.token_bytes)
-                    ),
+                    end=min(server.hit_tokens, self._key.num_tokens),
                 )
                 server.client.free_lookup_locks(tail_key, self._tp_size)
 
