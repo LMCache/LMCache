@@ -35,6 +35,35 @@ _ELEMENT_SIZE_TO_DTYPE: dict[int, torch.dtype] = {
 }
 
 
+def _reinterpret_same_width(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """View a 1-byte *src* as *dst*'s 1-byte dtype.
+
+    Staging tensors may be ``float8_e4m3fn`` while engine pages are ``uint8``;
+    ``index_copy_`` rejects the mismatch and ``copy_`` may convert (or, on
+    some backends, bit-reinterpret) the packed bytes (LMCache/LMCache#6617).
+    Only 1-byte dtypes are reinterpreted; wider dtypes are returned unchanged
+    so a real ``float16``/``bfloat16`` mismatch is left to the exact
+    ``shape_desc.dtype`` contract instead of being silently reinterpreted.
+    Every call site passes a view whose last dim has stride 1
+    (``reshape``/``permute`` of a contiguous buffer, or a last-dim slice), so
+    this ``view`` stays zero-copy.
+
+    Args:
+        src: Source tensor whose packed bytes are copied into *dst*.
+        dst: Destination tensor; only ``dtype`` is used.
+
+    Returns:
+        *src* viewed as ``dst.dtype`` when both are 1-byte and differ,
+        otherwise *src* unchanged.
+
+    Raises:
+        RuntimeError: If *src* cannot be viewed with *dst*'s dtype.
+    """
+    if src.dtype == dst.dtype or src.element_size() != 1 or dst.element_size() != 1:
+        return src
+    return src.view(dst.dtype)
+
+
 def _is_ptr_tensor(x: object) -> bool:
     """Return True when *x* is a 1-D pointer tensor (int64 or uint64)."""
     return (
@@ -583,8 +612,10 @@ def _transfer_cross_layer(
                     else:
                         # [N, BS, NH, HS] → [N*BS, NH*HS]
                         flat = slice_t.reshape(n_valid * block_size, nh * hs)
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     obj_device = objs_on_device[object_idx]
@@ -599,7 +630,10 @@ def _transfer_cross_layer(
                         # N=n_valid, BS=block_size:
                         # [N*BS, NH*HS] -> [N, BS, NH, HS]
                         src_blocks = src.reshape(n_valid, block_size, nh, hs)
-                    paged_tensor[:, layer_idx, kv].index_copy_(0, eff_idx, src_blocks)
+                    dst_region = paged_tensor[:, layer_idx, kv]
+                    dst_region.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, dst_region)
+                    )
 
 
 def _transfer_kv_list(
@@ -663,8 +697,10 @@ def _transfer_kv_list(
                             n_valid * block_size, nh, hs
                         )
                     flat = gathered.reshape(n_valid * block_size, nh * hs)
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     obj_device = objs_on_device[object_idx]
@@ -672,12 +708,18 @@ def _transfer_kv_list(
                     src_shaped = src.reshape(n_valid * block_size, nh, hs)
                     if is_flat:
                         # scatter into [NB*BS, NH, HS]
-                        layer_t.index_copy_(0, token_indices, src_shaped)
+                        layer_t.index_copy_(
+                            0,
+                            token_indices,
+                            _reinterpret_same_width(src_shaped, layer_t),
+                        )
                     else:
                         # N=n_valid, BS=block_size:
                         # [N*BS, NH, HS] -> [N, BS, NH, HS]
                         src_blocks = src_shaped.reshape(n_valid, block_size, nh, hs)
-                        layer_t.index_copy_(0, eff_idx, src_blocks)
+                        layer_t.index_copy_(
+                            0, eff_idx, _reinterpret_same_width(src_blocks, layer_t)
+                        )
 
 
 def _token_rows_as_uint8(rows: torch.Tensor, n_tokens: int) -> torch.Tensor:
@@ -806,8 +848,10 @@ def _transfer_per_layer_kv_tuple(
                     flat = layer_t.index_select(0, eff_idx).reshape(
                         n_valid * block_size, nh * hs
                     )
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     src = objs_on_device[object_idx][
@@ -815,7 +859,9 @@ def _transfer_per_layer_kv_tuple(
                     ]
                     # [n_valid * BS, NH * HS] -> [n_valid, BS, NH, HS]
                     src_blocks = src.reshape(n_valid, block_size, nh, hs)
-                    layer_t.index_copy_(0, eff_idx, src_blocks)
+                    layer_t.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, layer_t)
+                    )
 
 
 def _transfer_per_layer_mla(
@@ -890,7 +936,10 @@ def _transfer_per_layer_mla(
                 else:
                     dst = chunk_gpu[layer_idx].view(n_valid, block_size, hidden_size)
                     torch.index_select(layer, 0, eff_idx, out=dst)
-            obj[:, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -900,16 +949,30 @@ def _transfer_per_layer_mla(
                 hidden_size = layer.shape[-1]
                 if is_flat:
                     src_tokens = src.reshape(n_valid * block_size, 1, hidden_size)
-                    layer.index_copy_(0, token_indices, src_tokens)
+                    layer.index_copy_(
+                        0,
+                        token_indices,
+                        _reinterpret_same_width(src_tokens, layer),
+                    )
                 elif is_blocked_scale:
                     vals, scales = _blocked_scale_views(layer)
                     src_blocks = src.reshape(n_valid, block_size, hidden_size)
                     val_units = vals.shape[-1]
-                    vals.index_copy_(0, eff_idx, src_blocks[..., :val_units])
-                    scales.index_copy_(0, eff_idx, src_blocks[..., val_units:])
+                    vals.index_copy_(
+                        0,
+                        eff_idx,
+                        _reinterpret_same_width(src_blocks[..., :val_units], vals),
+                    )
+                    scales.index_copy_(
+                        0,
+                        eff_idx,
+                        _reinterpret_same_width(src_blocks[..., val_units:], scales),
+                    )
                 else:
                     src_blocks = src.reshape(n_valid, block_size, hidden_size)
-                    layer.index_copy_(0, eff_idx, src_blocks)
+                    layer.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, layer)
+                    )
 
 
 def _transfer_per_layer_hnd(
@@ -995,7 +1058,10 @@ def _transfer_per_layer_hnd(
                     chunk_gpu[1, layer_idx].view(n_valid, block_size, nh0, hs0).copy_(
                         selected[:, 1].permute(0, 2, 1, 3)
                     )
-            obj[:, :, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, :, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, :, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1016,6 +1082,8 @@ def _transfer_per_layer_hnd(
                     .reshape(n_valid, block_size, nh, hs)
                     .permute(0, 2, 1, 3)
                 )
+                k_blocks = _reinterpret_same_width(k_blocks, k_t)
+                v_blocks = _reinterpret_same_width(v_blocks, v_t)
                 if not is_two_major:
                     layer.index_copy_(
                         0, eff_idx, torch.stack([k_blocks, v_blocks], dim=1)
@@ -1096,7 +1164,10 @@ def _transfer_per_layer_fused(
                     # [n, NH, BS, 2*HS] -> tokens-major [n, BS, NH, 2*HS]
                     selected = selected.permute(0, 2, 1, 3)
                 chunk_gpu[layer_idx].view(n_valid, block_size, nh0, hs0).copy_(selected)
-            obj_view[:, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj_view[:, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj_view[:, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1105,7 +1176,7 @@ def _transfer_per_layer_fused(
                 blocks = chunk_gpu[layer_idx].reshape(n_valid, block_size, nh0, hs0)
                 if is_hnd:
                     blocks = blocks.permute(0, 2, 1, 3)
-                layer.index_copy_(0, eff_idx, blocks)
+                layer.index_copy_(0, eff_idx, _reinterpret_same_width(blocks, layer))
 
 
 def _transfer_per_layer_nhd(
@@ -1187,7 +1258,10 @@ def _transfer_per_layer_nhd(
                     chunk_gpu[1, layer_idx].copy_(
                         selected[:, 1].reshape(n_valid * block_size, nh0 * hs0)
                     )
-            obj[:, :, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, :, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, :, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1198,12 +1272,22 @@ def _transfer_per_layer_nhd(
                     k_t.index_copy_(
                         0,
                         eff_idx,
-                        chunk_gpu[0, layer_idx].reshape(n_valid, block_size, nh0, hs0),
+                        _reinterpret_same_width(
+                            chunk_gpu[0, layer_idx].reshape(
+                                n_valid, block_size, nh0, hs0
+                            ),
+                            k_t,
+                        ),
                     )
                     v_t.index_copy_(
                         0,
                         eff_idx,
-                        chunk_gpu[1, layer_idx].reshape(n_valid, block_size, nh0, hs0),
+                        _reinterpret_same_width(
+                            chunk_gpu[1, layer_idx].reshape(
+                                n_valid, block_size, nh0, hs0
+                            ),
+                            v_t,
+                        ),
                     )
                 else:
                     k_blocks = chunk_gpu[0, layer_idx].reshape(
@@ -1212,6 +1296,8 @@ def _transfer_per_layer_nhd(
                     v_blocks = chunk_gpu[1, layer_idx].reshape(
                         n_valid, block_size, nh0, hs0
                     )
+                    k_blocks = _reinterpret_same_width(k_blocks, layer[0])
+                    v_blocks = _reinterpret_same_width(v_blocks, layer[1])
                     layer.index_copy_(
                         0, eff_idx, torch.stack([k_blocks, v_blocks], dim=1)
                     )
