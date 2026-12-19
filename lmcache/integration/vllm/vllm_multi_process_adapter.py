@@ -346,7 +346,7 @@ def get_experimental(
     req_client: RequestClient,
     timeout: float = DEFAULT_MQ_TIMEOUT,
 ) -> set[str]:
-    """Query the experimental capabilities a server advertises.
+    """Query advertised experimental capabilities and cancel on timeout.
 
     Args:
         req_client: The LMCache multiprocess request client.
@@ -359,6 +359,7 @@ def get_experimental(
     try:
         return set(future.result(timeout=timeout))
     except TimeoutError:
+        future.cancel()
         logger.warning(
             "LMCache server did not answer GET_EXPERIMENTAL within %ss; "
             "treating it as advertising no experimental capabilities.",
