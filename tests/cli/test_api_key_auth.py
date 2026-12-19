@@ -63,6 +63,10 @@ from .lmcache_auth import (
 LMCACHE_COMMANDS = [
     pytest.param(["describe", "kvcache", "--url", "{url}"], id="describe-kvcache"),
     pytest.param(["kvcache", "clear", "--url", "{url}"], id="kvcache-clear"),
+    pytest.param(
+        ["kvcache", "-q", "clear", "--url", "{url}"], id="kvcache-clear-legacy"
+    ),
+    pytest.param(["kvcache", "list", "--url", "{url}"], id="kvcache-list"),
     pytest.param(["quota", "list", "--url", "{url}"], id="quota-list"),
     pytest.param(
         ["query", "coordinator", "--url", "{url}", "--api", "directory"],
