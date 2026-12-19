@@ -13,7 +13,7 @@ import time
 import torch
 
 # First Party
-from lmcache import torch_dev
+from lmcache import torch_dev, torch_device_type
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -65,8 +65,10 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
+    REUSABLE_EVENT_HANDLES,
     EventIPCBackend,
     get_event_ipc_backend,
+    reuses_events,
 )
 from lmcache.v1.platform.base.ipc_wrapper import KVCache, set_fd_resolver
 from lmcache.v1.platform.cache_context import create_cache_context
@@ -196,6 +198,15 @@ def _fold_shard_replication_desc(
             for g, r in zip(object_groups, replicas, strict=True)
         ),
     )
+
+
+def _keeps_reusable_events() -> bool:
+    """Return whether this server keeps the events it imports through
+    reusable handles, so that a worker may reuse its events for it."""
+    try:
+        return reuses_events(get_event_ipc_backend(torch_device_type))
+    except RuntimeError:
+        return False  # no event IPC for the device: nothing to advertise
 
 
 @dataclass(eq=False)
@@ -451,6 +462,8 @@ class LMCacheDrivenTransferModule(
         )
         module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
+        if _keeps_reusable_events():
+            build_ctx.add_experimental(REUSABLE_EVENT_HANDLES)
         return module
 
     def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
