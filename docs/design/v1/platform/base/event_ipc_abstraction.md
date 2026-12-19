@@ -140,10 +140,11 @@ accelerator's event implementation.
 
 ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
 set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
-waits for the event on the host instead of queueing a stream wait, and falls
-back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
-a kernel that holds a compute unit; from 7.14 on it is a command-processor
-barrier. See `../devices/rocm/host_event_wait.md`.
+waits for the event on the host instead of queueing a stream wait. After a
+timeout it falls back to the stream wait from HIP 7.14 on, where that wait is a
+command-processor barrier, and raises before 7.14, where it is a kernel that
+holds a compute unit. Callers therefore handle a `wait_event` that raises by
+failing only that operation. See `../devices/rocm/host_event_wait.md`.
 
 ### MUSA backend
 
