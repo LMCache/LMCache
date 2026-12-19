@@ -130,7 +130,7 @@ absolute cache path):
 
 .. code-block:: text
 
-   rw,create,sync:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
+   rw,create,sync:/data/lmcache/l2/.tmp.3120417365.94011823
    ro:/data/lmcache/l2/model@0x00000000@0@00000001.data
 
 Each file in a batch receives a distinct synthetic device ID. NIXL opens a
