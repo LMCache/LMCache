@@ -15,12 +15,18 @@ import uvicorn
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import (
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     l1_exposes_single_memory_region,
     parse_args_to_config,
 )
+from lmcache.v1.distributed.l2_adapters.cxl_peer_l2_adapter import DevDaxSlab
 from lmcache.v1.mp_coordinator.cache_events import (
     maybe_create_cache_event_subscriber,
 )
@@ -210,6 +216,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         # Canonical id resolved by run_cache_server above; shared with
         # the OTel service.instance.id so membership matches metrics/traces.
+        slab = None
+        if mp_config.p2p_config.load_mode == "cxl":
+            # The P2P controller already refused a server that cannot lend.
+            slab = DevDaxSlab.lent_by(
+                engine.storage_manager.get_l1_manager_by_tags(
+                    MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+                ),
+                mp_config.p2p_config.cxl_pool_id,
+            )
         coordinator_registration_task = asyncio.create_task(
             keep_registered(
                 coordinator_client,
@@ -222,6 +237,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
+                metadata=slab.to_metadata() if slab else None,
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -312,9 +328,12 @@ def run_http_server(
             raise ValueError(
                 "P2P requires a coordinator for peer discovery: set "
                 "--coordinator-url (or LMCACHE_COORDINATOR_URL) when "
-                "--p2p-advertise-url is set."
+                "P2P is enabled."
             )
-        if not l1_exposes_single_memory_region(storage_manager_config):
+        if (
+            mp_config.p2p_config.load_mode != "cxl"
+            and not l1_exposes_single_memory_region(storage_manager_config)
+        ):
             raise ValueError(
                 "P2P requires a single L1 memory region the transfer channel "
                 "can register; it is incompatible with GDS L1 (--gds-l1-path) "
