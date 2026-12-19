@@ -6,7 +6,10 @@ configurable placement algorithm; **capacity and eviction are enforced per
 disk**. The adapter presents a plain `L2AdapterInterface`, so the storage
 manager, controllers, serde wrapper and fsck need no changes.
 
-Status: proposal under review, revision 3. Nothing is implemented yet.
+Status: implemented. `lmcache/v1/distributed/l2_adapters/fs_multi_l2_adapter.py`
+implements it; the 24 tests of the test plan (29 pytest items with
+parametrization) pass, and the CI's non-Rust lint set and the zero-warning
+Sphinx build are clean.
 
 Revision 3 (review feedback): `supports_global_eviction` is overridden to
 read `false` (the capacity number stays real for `get_usage`);
