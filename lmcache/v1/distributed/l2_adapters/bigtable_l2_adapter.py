@@ -10,12 +10,15 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Optional, cast
 import asyncio
+import copy
+import inspect
 import threading
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
 
 # Third Party
+from google.api_core.gapic_v1.client_info import ClientInfo
 from google.cloud.bigtable.data import (
     BigtableDataClientAsync,
     DeleteAllFromRow,
@@ -27,6 +30,7 @@ import google.api_core.exceptions as google_exceptions
 import google.auth
 
 # First Party
+from lmcache import __version__
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
@@ -63,6 +67,53 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+
+def _bigtable_user_agent() -> str:
+    """Return the LMCache attribution token for Bigtable ``x-goog-api-client``."""
+    version = __version__.strip()
+    if not version or any(ch.isspace() for ch in version):
+        return "lmcache-bigtable"
+    return f"lmcache-bigtable/{version}"
+
+
+def _configure_client_info(client: BigtableDataClientAsync, user_agent: str) -> None:
+    """Ensure ``user_agent`` is sent on Bigtable RPCs.
+
+    ``google-cloud-bigtable`` 2.x ``BigtableDataClientAsync.__init__`` accepts
+    ``**kwargs`` without forwarding ``client_info`` to its GAPIC transport and
+    instead assigns the shared ``DEFAULT_CLIENT_INFO`` singleton. Clone it so we
+    never mutate the singleton, prepend ``user_agent`` (preserving ``gapic/`` and
+    ``gccl/`` tokens), and re-prepare the transport's wrapped RPC methods.
+    """
+    existing = getattr(client, "client_info", None)
+    if not isinstance(existing, ClientInfo):
+        return
+    existing_ua = (existing.user_agent or "").strip()
+    if user_agent in existing_ua.split():
+        return
+
+    try:
+        updated = copy.copy(existing)
+        updated.user_agent = f"{user_agent} {existing_ua}".strip()
+        transport = getattr(client, "transport", None)
+        if transport is not None:
+            prep = getattr(transport, "_prep_wrapped_messages", None)
+            if callable(prep):
+                prep(updated)
+            else:
+                logger.warning(
+                    "Bigtable transport lacks _prep_wrapped_messages; "
+                    "user_agent %s may not be sent on RPCs.",
+                    user_agent,
+                )
+        client.client_info = updated
+    except Exception:
+        logger.warning(
+            "Failed to apply Bigtable client_info user_agent %s",
+            user_agent,
+            exc_info=True,
+        )
 
 
 def _object_key_to_string(key: ObjectKey) -> str:
@@ -374,7 +425,7 @@ class BigtableL2Adapter(L2AdapterInterface):
     # Lazy client initialization
     # ------------------------------------------------------------------
 
-    async def _get_table(self):
+    async def _get_table(self) -> Any:
         """Lazily build and return TableAsync instance."""
         if self._table is not None:
             return self._table
@@ -391,10 +442,18 @@ class BigtableL2Adapter(L2AdapterInterface):
             credentials, _ = google.auth.default()
 
         # Build client & get table reference
-        self._client = BigtableDataClientAsync(
-            project=self._config.project_id,
-            credentials=credentials,
-        )
+        user_agent = _bigtable_user_agent()
+        client_kwargs: dict[str, Any] = {
+            "project": self._config.project_id,
+            "credentials": credentials,
+        }
+        try:
+            if "client_info" in inspect.signature(BigtableDataClientAsync).parameters:
+                client_kwargs["client_info"] = ClientInfo(user_agent=user_agent)
+        except (TypeError, ValueError):
+            pass
+        self._client = BigtableDataClientAsync(**client_kwargs)
+        _configure_client_info(self._client, user_agent)
         self._table = self._client.get_table(
             self._config.instance_id, self._config.table_name
         )
