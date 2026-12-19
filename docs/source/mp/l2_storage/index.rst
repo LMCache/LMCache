@@ -314,6 +314,10 @@ because every ``L2AdapterEvictionState`` owns its own policy instance.
        when ``max_capacity_gb`` is ``0`` (disabled); set a non-zero
        ``max_capacity_gb`` to enable the watermark-triggered eviction
        controller.
+   * - ``azure_blob``
+     - ``delete`` removes blobs from the container and frees aggregate
+       byte accounting. Locked keys (in-flight loads) are skipped. Set a
+       non-zero ``max_capacity_gb`` to enable watermark-triggered eviction.
    * - ``hfbucket``
      - ``delete`` removes objects from the bucket and frees aggregate
        byte accounting. ``get_usage`` reports ``usage_fraction == -1.0``
