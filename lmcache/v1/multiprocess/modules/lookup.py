@@ -287,7 +287,7 @@ class _PrefetchJob:
     # waits on it.
     finished: threading.Event = field(default_factory=threading.Event)
     # While peers are asked for the tail: the full-chunk result (returned
-    # once), the peer prefetch and its candidates (boundary, key rows).
+    # once), the peer prefetch and its (boundary, key rows) candidates.
     result: PrefetchResult | None = None
     tail_handle: PrefetchHandle | None = None
     tail_candidates: list[tuple[int, list[GroupedObjectKeys]]] = field(
@@ -1058,14 +1058,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             job.request_id, job.token_hasher
         )
         layout = session.lookup_layout
-        if job.tail_handle is not None and layout is not None:
-            tail = self._finish_peer_tail(job, layout)
-        elif job.unfull_chunk_lookup_key is not None and layout is not None:
-            tail = self._lock_unfull_chunk(
+        tail = (
+            self._lock_unfull_chunk(
                 job, job.unfull_chunk_lookup_key, found_count, layout
             )
-        else:
-            tail = (0, 0, {}, False)
+            if job.unfull_chunk_lookup_key is not None and layout is not None
+            else (0, 0, {}, False)
+        )
         if tail is None:
             return None
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners, from_peer = (
@@ -1171,8 +1170,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
             locked), the number of boundaries checked, the L1 owner of each
-            locked key, and False (not from a peer). None when L1 misses and
-            the peers are asked; see _submit_peer_tail.
+            locked key, and whether a peer served it. None when L1 misses and
+            the peers are asked (job.tail_handle).
 
         Note:
             Each candidate is tried with its own L1-only prefetch, longest
@@ -1180,6 +1179,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
+        if job.tail_handle is not None:
+            return self._finish_peer_tail(job, registration)
         token_hasher = registration.token_hasher
         attn_desc = registration.attn_desc
         chunk_size = token_hasher.chunk_size
@@ -1247,43 +1248,24 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             if hit:
                 return boundary, num_checked, result.l1_owners, False
-        if any(
+        if not any(
             adapter.get_memory_tags() == _PEER_TAGS
             for _desc, adapter in self._ctx.storage_manager.l2_adapters()
         ):
-            self._submit_peer_tail(job, key, tried)
-            return None
-        return 0, len(candidate_boundaries), {}, False
-
-    def _submit_peer_tail(
-        self,
-        job: _PrefetchJob,
-        key: IPCCacheServerKey,
-        candidates: list[tuple[int, list[GroupedObjectKeys]]],
-    ) -> None:
-        """Ask the peers for every candidate tail in one prefetch.
-
-        Row i holds candidate i's key of each row; the job waits on this
-        prefetch from now on.
-
-        Args:
-            job: The lookup's job.
-            key: The lookup key.
-            candidates: Boundaries and key rows, longest first.
-        """
-        # Each cell is a whole tail, not a chunk of one prefix, so no row is
-        # windowed ("full" plans nothing for windowed rows).
+            return 0, len(candidate_boundaries), {}, False
+        # Ask the peers for every candidate in one prefetch, row i holding
+        # candidate i's key. A cell is a whole tail, so no row is windowed
+        # ("full" plans nothing for windowed rows).
         rows = [
             replace(
                 row,
-                keys=[groups[i].keys[0] for _boundary, groups in candidates],
+                keys=[groups[i].keys[0] for _boundary, groups in tried],
                 sliding_window_size=FULL_ATTENTION_WINDOW_CHUNKS,
             )
-            for i, row in enumerate(candidates[0][1])
+            for i, row in enumerate(tried[0][1])
         ]
         finished = threading.Event()
-        job.finished = finished
-        job.tail_candidates = candidates
+        job.finished, job.tail_candidates = finished, tried
         job.tail_handle = self._ctx.storage_manager.submit_prefetch_task(
             PrefetchTaskSpec(
                 key_groups=rows,
@@ -1293,20 +1275,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             ),
             external_request_id=key.request_id,
         )
+        return None
 
     def _finish_peer_tail(
         self, job: _PrefetchJob, registration: LayoutDescEntry
     ) -> tuple[int, int, dict[ObjectKey, L1ManagerId], bool] | None:
-        """Keep the longest candidate every row hit; release the others.
-
-        Args:
-            job: The lookup's job, with a peer tail prefetch.
-            registration: Snapshot retained for the tail probe.
-
-        Returns:
-            As _lock_unfull_chunk, with True when a peer served the tail;
-            None while the prefetch runs.
-        """
+        """Keep the longest peer tail every row hit and release the others;
+        as _lock_unfull_chunk, or None while the peer prefetch runs."""
         assert job.tail_handle is not None and job.unfull_chunk_lookup_key
         result = self._ctx.storage_manager.query_prefetch_status(job.tail_handle)
         if result is None:
