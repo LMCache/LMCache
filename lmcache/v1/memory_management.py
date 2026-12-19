@@ -5,6 +5,7 @@ from functools import cache, wraps
 from typing import Any, Callable, Optional, Protocol, Sequence, Tuple
 import ctypes
 import os
+import random
 import threading
 
 # Third Party
@@ -1132,6 +1133,7 @@ class AddressManager:
         size: int,
         align_bytes: int = ALIGN_BYTES,
         segment_bytes: Optional[int] = None,
+        spread_across_segments: bool = False,
     ):
         """
         Initializes the AddressManager with a given size.
@@ -1141,6 +1143,11 @@ class AddressManager:
             align_bytes: The alignment requirement for allocations.
             segment_bytes: If set, the address space is divided at every
                 multiple of this many bytes and no block crosses a division.
+            spread_across_segments: When ``True`` and ``segment_bytes`` is
+                set, ``batched_allocate`` spreads objects across segments
+                using best-of-two random selection instead of greedy
+                packing.  Derived by the caller from
+                ``rdma_segment_bytes > 0``; not a user-facing knob.
 
         Raises:
             ValueError: If segment_bytes is not a positive multiple of
@@ -1150,9 +1157,30 @@ class AddressManager:
             segment_bytes <= 0 or segment_bytes % align_bytes != 0
         ):
             raise ValueError("segment_bytes must be a positive multiple of align_bytes")
+        if segment_bytes is not None and segment_bytes > size:
+            raise ValueError(
+                f"segment_bytes ({segment_bytes}) cannot exceed size ({size})"
+            )
         self._size = size
         self._align = align_bytes
         self._segment = segment_bytes
+        self._spread = spread_across_segments and segment_bytes is not None
+        self._num_segments = (
+            size // segment_bytes if self._spread else 0
+        )
+        # Per-segment free byte counters for O(1) best-of-two comparison.
+        # Only maintained when spread allocation is active.
+        if self._spread:
+            seg = segment_bytes
+            self._seg_free: list[int] = [
+                seg for _ in range(self._num_segments)
+            ]
+            # The last segment may be smaller if size is not evenly divisible.
+            tail = size - (self._num_segments * seg)
+            if tail > 0 and self._num_segments > 0:
+                self._seg_free[-1] = tail
+        else:
+            self._seg_free = []
 
         # Current implementation: explicit list
         self._explicit_list: SortedList[FreeBlock] = SortedList(key=lambda x: x.start)
@@ -1195,6 +1223,11 @@ class AddressManager:
     def _starts_segment(self, address: int) -> bool:
         """Whether a segment boundary lies at ``address``."""
         return self._segment is not None and address % self._segment == 0
+
+    def _seg_id_of(self, address: int) -> int:
+        """Return the segment index that ``address`` falls in."""
+        assert self._segment is not None
+        return address // self._segment
 
     def _split_at_segments(self, start: int, size: int) -> list[FreeBlock]:
         """Cover ``[start, start + size)`` with blocks that cross no boundary."""
@@ -1294,6 +1327,8 @@ class AddressManager:
                 )
             )
 
+        if self._seg_free:
+            self._seg_free[self._seg_id_of(block.start)] -= aligned_size
         # For debug
         self.total_allocated_size += aligned_size
 
@@ -1306,6 +1341,10 @@ class AddressManager:
         Allocate blocks of memory from the virtual address space of a given
         size and batch size. The actual allocated size could be larger than
         the requested size in order to satisfy alignment requirements.
+
+        When RDMA segment spreading is active, objects are distributed
+        across segments using best-of-two random selection instead of greedy
+        packing, so a single batch fans out across all EFA card shards.
 
         Args:
             size: The requested size of the memory block. Should be greater
@@ -1331,6 +1370,14 @@ class AddressManager:
         if batch_size < 0:
             raise RuntimeError("batch_size must be non-negative")
 
+        if self._spread and self._num_segments > 1 and batch_size > 0:
+            return self._batched_allocate_spread(size, batch_size)
+        return self._batched_allocate_greedy(size, batch_size)
+
+    def _batched_allocate_greedy(
+        self, size: int, batch_size: int
+    ) -> list[tuple[int, int]]:
+        """Original greedy batched allocation: pack from first-fit blocks."""
         aligned_size = self.compute_aligned_size(size)
         remaining = batch_size
         allocate_result: list[tuple[int, int]] = []
@@ -1387,6 +1434,119 @@ class AddressManager:
 
         return allocate_result
 
+    def _batched_allocate_spread(
+        self, size: int, batch_size: int
+    ) -> list[tuple[int, int]]:
+        """Best-of-two spread: distribute objects across segments.
+
+        For each object, pick two random segments, allocate from whichever
+        has more free space that can fit the request.  Falls back to a full
+        scan when both picks are exhausted.
+        """
+        assert self._segment is not None
+        aligned_size = self.compute_aligned_size(size)
+        num_seg = self._num_segments
+        allocate_result: list[tuple[int, int]] = []
+
+        for _ in range(batch_size):
+            addr = None
+
+            if num_seg >= 2:
+                # Best-of-two: pick two distinct random segments.
+                s1, s2 = random.sample(range(num_seg), 2)
+                # O(1) free-byte comparison picks the fuller segment first.
+                first, second = (
+                    (s1, s2) if self._seg_free[s1] >= self._seg_free[s2]
+                    else (s2, s1)
+                )
+                addr = self._allocate_from_segment(first, aligned_size)
+                if addr is None:
+                    addr = self._allocate_from_segment(second, aligned_size)
+            elif num_seg == 1:
+                addr = self._allocate_from_segment(0, aligned_size)
+
+            if addr is None:
+                # Neither pick worked; scan all segments.
+                addr = self._allocate_from_any_segment(aligned_size)
+
+            if addr is None:
+                # Out of memory — undo everything we allocated so far.
+                # Re-insert blocks into the free list directly; the counter
+                # was already incremented per-object above, so _free_unlocked
+                # (which decrements) is the correct undo.
+                for prev_addr, prev_size in allocate_result:
+                    self._free_unlocked(prev_addr, prev_size)
+                logger.warning(
+                    "Failed to batched allocate %d memory blocks of size %d "
+                    "because no enough memory is available (short by %d blocks)",
+                    batch_size,
+                    size,
+                    batch_size - len(allocate_result),
+                )
+                raise RuntimeError(
+                    f"Failed to batched allocate {batch_size} memory blocks "
+                    f"of size {size} because no enough memory is available"
+                )
+
+            allocate_result.append((addr, aligned_size))
+            self.total_allocated_size += aligned_size
+
+        return allocate_result
+
+    def _allocate_from_segment(
+        self, seg_id: int, aligned_size: int
+    ) -> Optional[int]:
+        """Allocate one ``aligned_size`` block from segment ``seg_id``.
+
+        Returns the address, or ``None`` if the segment has no room.
+        Updates the per-segment free counter on success.
+        """
+        assert self._segment is not None
+        seg_start = seg_id * self._segment
+        seg_end = seg_start + self._segment
+        for block in self._explicit_list.irange_key(seg_start, seg_end - 1):
+            if block.start >= seg_end:
+                break
+            if block.size >= aligned_size:
+                self._explicit_list.remove(block)
+                if block.size > aligned_size:
+                    self._explicit_list.add(
+                        FreeBlock(
+                            start=block.start + aligned_size,
+                            size=block.size - aligned_size,
+                        )
+                    )
+                if self._seg_free:
+                    self._seg_free[seg_id] -= aligned_size
+                return block.start
+        return None
+
+    def _allocate_from_any_segment(self, aligned_size: int) -> Optional[int]:
+        """Try every segment in order until one can fit ``aligned_size``."""
+        for seg_id in range(self._num_segments):
+            addr = self._allocate_from_segment(seg_id, aligned_size)
+            if addr is not None:
+                return addr
+        return None
+
+    def _free_unlocked(self, address: int, size: int) -> None:
+        """Free without acquiring ``_lock`` — for rollback inside a locked method.
+
+        Updates the per-segment free counter.
+        """
+        new_free_block = FreeBlock(start=address, size=size)
+        index = self._explicit_list.bisect_left(new_free_block)
+        prev_block = self._explicit_list[index - 1] if index > 0 else None
+        succ_block = (
+            self._explicit_list[index] if index < len(self._explicit_list) else None
+        )
+        coalesced = self._coalesce(new_free_block, prev_block, succ_block)
+        if not coalesced:
+            self._explicit_list.add(new_free_block)
+        if self._seg_free:
+            self._seg_free[self._seg_id_of(address)] += size
+        self.total_allocated_size -= size
+
     @_lmcache_nvtx_annotate
     @synchronized("_lock")
     def free(self, address: int, size: int):
@@ -1408,6 +1568,8 @@ class AddressManager:
         if not coalesced:
             self._explicit_list.add(new_free_block)
 
+        if self._seg_free:
+            self._seg_free[self._seg_id_of(address)] += size
         # For debug
         self.total_allocated_size -= size
 

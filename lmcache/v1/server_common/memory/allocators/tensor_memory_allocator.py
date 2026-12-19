@@ -31,6 +31,7 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
         align_bytes: int = AddressManager.ALIGN_BYTES,
         init_address_space: int | None = None,
         segment_bytes: int | None = None,
+        spread_across_segments: bool = False,
     ) -> None:
         """
         Args:
@@ -41,6 +42,10 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
             segment_bytes: If set, no object crosses a multiple of this many
                 bytes from the start of the tensor. Use it when the tensor's
                 memory is registered with the device in ranges of that length.
+            spread_across_segments: When ``True`` and ``segment_bytes`` is
+                set, batched allocations spread across segments using
+                best-of-two selection.  Derived by the caller (e.g.
+                ``MixedMemoryAllocator``) from ``rdma_segment_bytes``.
 
         Note:
             The `init_address_space` is used for lazy memory allocation.
@@ -54,6 +59,7 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
             self.buffer.numel() if init_address_space is None else init_address_space,
             align_bytes,
             segment_bytes,
+            spread_across_segments=spread_across_segments,
         )
 
         # For debugging purposes
