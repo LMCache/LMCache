@@ -14,6 +14,15 @@ from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.deferred import Deferred
 
 
+@pytest.mark.parametrize("wait", [False, True])
+def test_submit_after_shutdown_rejects_instead_of_stranding_a_future(wait):
+    pool = AffinityThreadPool(max_workers=1)
+    pool.shutdown(wait=wait)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        pool.submit(lambda: 1)
+    pool.shutdown(wait=True)
+
+
 def test_submit_returns_correct_result():
     pool = AffinityThreadPool(max_workers=2)
     future = pool.submit(lambda x: x * 2, 21, affinity_key=0)
