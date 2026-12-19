@@ -275,7 +275,12 @@ jobs:
         id: freshness
         if: inputs.nightly_verify
         run: python .github/scripts/cpu_nightly.py check-freshness
-
+      - name: Record CPU and Triton features
+        if: runner.os == 'Linux'
+        run: |
+          lscpu
+          python -c 'import triton; from triton._C.libtriton import cpu; print("triton:", triton.__version__, triton.__file__); print("LLVM CPU features:", cpu.llvm.get_cpu_features())' || true
+          
       - name: Install lmcache (CPU-only, no vLLM)
         id: install-lmcache
         run: bash .github/scripts/install_lmcache_cpu.sh
