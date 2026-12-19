@@ -272,3 +272,35 @@ def test_protocol_signatures_match_default_backend():
     for name in proto_methods:
         assert callable(getattr(DefaultEventIPCBackend, name))
         assert inspect.signature(getattr(DefaultEventIPCBackend, name)) is not None
+
+
+def test_default_backend_eviction_calls_hook() -> None:
+    """Aged-out events are handed to the eviction hook, in FIFO order."""
+    backend = DefaultEventIPCBackend(
+        event_module=_FakeEventModule(),
+        device_type="fake",
+        exported_event_ring_size=2,
+    )
+    evicted: list[object] = []
+    backend._on_event_evicted = evicted.append  # type: ignore[method-assign]
+
+    events = [backend.create_event(_Device("fake")) for _ in range(3)]
+    for event in events:
+        backend.export_event(event, _Device("fake"))
+
+    assert evicted == events[:1]
+    assert list(backend._exported_events) == events[1:]
+
+
+def test_default_backend_rejects_non_positive_ring_size() -> None:
+    """A zero ring size must fail construction, not pop an empty deque.
+
+    Regression guard for review feedback on #7130: the eviction loop would
+    previously raise IndexError on the first export when the window was 0.
+    """
+    with pytest.raises(ValueError, match=">= 1"):
+        DefaultEventIPCBackend(
+            event_module=_FakeEventModule(),
+            device_type="fake",
+            exported_event_ring_size=0,
+        )
