@@ -454,3 +454,69 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
     finally:
         peer.close()
         adapter.close()
+
+
+def test_native_range_read_compacts_in_order_and_reports_partial_failure(
+    tmp_path: Path,
+) -> None:
+    """Pack disjoint source ranges and identify a truncated file by key."""
+    client = LMCacheFSClient(str(tmp_path), 1, "", True, 0, 2, 0)
+    tracker = _CompletionTracker(client)
+    good = encode_storage_key(_make_key(81))
+    truncated = encode_storage_key(_make_key(82))
+    payload = bytes(range(64))
+    output = bytearray(7)
+    other = bytearray(7)
+    try:
+        assert tracker.wait(
+            client.submit_batch_set(
+                [good, truncated], [memoryview(payload), memoryview(payload[:-1])]
+            )
+        )[0]
+        future = client.submit_batch_get_ranges(
+            [good, truncated],
+            [memoryview(output), memoryview(other)],
+            [64, 64],
+            [[(21, 4), (4, 3)], [(21, 4), (4, 3)]],
+        )
+        assert tracker.wait(future)[2] == [True, False]
+        assert output == payload[21:25] + payload[4:7]
+        assert other == bytearray(7)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "ranges, message",
+    [
+        ([], "range list"),
+        ([(63, 2)], "outside source"),
+        ([(0, 9)], "outside source"),
+        ([(0, 7)], "fill the compact"),
+        ([(4, 0)], "outside source"),
+    ],
+)
+def test_native_range_read_rejects_invalid_geometry(
+    tmp_path: Path, ranges: list[tuple[int, int]], message: str
+) -> None:
+    """Reject invalid ranges synchronously before a worker receives a buffer."""
+    client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, 1, 0)
+    try:
+        with pytest.raises(ValueError, match=message):
+            client.submit_batch_get_ranges(
+                ["key"], [memoryview(bytearray(8))], [64], [ranges]
+            )
+    finally:
+        client.close()
+
+
+def test_native_range_read_requires_read_pool(tmp_path: Path) -> None:
+    """A client without range-read workers does not queue compact reads."""
+    client = LMCacheFSClient(str(tmp_path), 1)
+    try:
+        with pytest.raises(ValueError, match="read pool"):
+            client.submit_batch_get_ranges(
+                ["key"], [memoryview(bytearray(8))], [64], [[(6, 8)]]
+            )
+    finally:
+        client.close()
