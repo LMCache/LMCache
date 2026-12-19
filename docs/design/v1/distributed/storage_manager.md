@@ -166,7 +166,15 @@ flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
 group in its selected manager. It returns two dicts with the same keys: the
 reserved objects and the L1 manager that holds each reservation. A key its L1
-cannot allocate is omitted from both: there is no overflow to another L1. The default policy sends every
+cannot allocate is omitted from both: there is no overflow to another L1.
+`reserve_write(keys, layout, allowed_l1_tags={...})` offers the policy only
+the L1 managers whose memory tags are in the set, still in placement order, and
+rejects an answer that names another one. A caller uses it when the objects
+must live in a particular kind of memory: the P2P controller restricts peer
+writes to the local DRAM L1 that is registered with the transfer channel,
+because that is the memory peers write into. With no allowed L1 the keys are
+not reserved, like keys an L1 cannot allocate. `None` (the default) offers
+every L1 manager. The default policy sends every
 key to the first L1 in placement order, except unfull-chunk keys
 (`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
 `StorageManagerConfig` appends that L1 to `l1_manager_configs` when

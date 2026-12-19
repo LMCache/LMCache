@@ -4,6 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
+from collections.abc import Iterator
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
@@ -18,21 +19,29 @@ from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
     ObjectKey,
     PrefetchResult,
+    PrefetchTaskSpec,
     ShardReplicationDesc,
     ipc_key_to_grouped_object_keys,
 )
-from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    StorageManagerConfig,
+)
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
-from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.modules import p2p_controller
 from lmcache.v1.multiprocess.modules.p2p_controller import (
@@ -41,8 +50,11 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _P2PState,
     _PeerInstance,
 )
+import lmcache.v1.memory_management as memory_management
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
+_DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+_CXL_LOCAL = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
 _READ_TTL = 300
 # Runtime id of the local DRAM L1, the L1 peers are served from.
 _L1_ID = 4
@@ -528,85 +540,160 @@ def test_unlock_objects_empty_is_noop():
     ctx.storage_manager.finish_read.assert_not_called()
 
 
-def _make_write_controller() -> tuple[P2PController, MagicMock, MagicMock]:
-    """Build a controller whose storage manager exposes a mock L1 to write."""
+def test_reserve_write_returns_one_address_per_key_in_request_order():
+    """Reserved keys get their buffer's address, every other key an invalid one."""
     controller, ctx = _make_controller()
-    l1_manager = MagicMock()
-    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
-    return controller, ctx, l1_manager
-
-
-def test_reserve_write_returns_one_address_per_key_in_request_order(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Reserved keys get their buffer's address; keys the L1 could not reserve
-    get an invalid one, and only the out-of-memory ones are reported."""
-    controller, ctx, l1_manager = _make_write_controller()
-    event_bus = MagicMock()
-    monkeypatch.setattr(p2p_controller, "get_event_bus", lambda: event_bus)
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    layout = _make_layout_desc()
-    l1_manager.reserve_write.return_value = {
-        keys[0]: (L1Error.OUT_OF_MEMORY, None),
-        keys[1]: (
-            L1Error.SUCCESS,
-            MagicMock(shm_offset=8192, shm_byte_length=4096),
-        ),
-        keys[2]: (L1Error.KEY_NOT_WRITABLE, None),
-    }
+    reserved = MagicMock(shm_offset=8192, shm_byte_length=4096)
+    ctx.storage_manager.reserve_write.return_value = (
+        {keys[1]: reserved},
+        {keys[1]: _L1_ID},
+    )
 
-    addresses = controller.p2p_reserve_write(keys, layout)
+    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
 
     assert addresses == [
         _INVALID,
         TransferChannelAddress(offset=8192, size=4096),
         _INVALID,
     ]
-    # Peers write into the L1 registered with the transfer channel, and the
-    # objects are ordinary (non-temporary) cache entries.
-    ctx.storage_manager.get_l1_manager_by_tags.assert_called_once_with(
-        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-    )
-    reserve_call = l1_manager.reserve_write.call_args
-    assert reserve_call.args[0] == keys
-    assert reserve_call.kwargs["is_temporary"] == [False, False, False]
-    assert reserve_call.kwargs["layout_desc"] == layout
-
-    (event,) = [call.args[0] for call in event_bus.publish.call_args_list]
-    assert event.event_type == EventType.L1_ALLOCATION_FAILED
-    assert event.metadata == {"during": "p2p_store", "keys": [keys[0]]}
-
-
-def test_finish_write_commits_written_keys_and_discards_the_rest():
-    """Each key gets one flag: True only when it was written and committed."""
-    controller, _ctx, l1_manager = _make_write_controller()
-    keys = [_make_key(0), _make_key(1), _make_key(2)]
-    l1_manager.reserve_write.return_value = {
-        key: (L1Error.SUCCESS, MagicMock(shm_offset=0, shm_byte_length=4096))
-        for key in keys
-    }
-    controller.p2p_reserve_write(keys, _make_layout_desc())
-    writer_tag = l1_manager.reserve_write.call_args.kwargs["tag"]
-    # keys[2] was written, but its reservation expired before the commit.
-    l1_manager.finish_write.return_value = {
-        keys[0]: L1Error.SUCCESS,
-        keys[2]: L1Error.KEY_NOT_EXIST,
-    }
-
-    committed = controller.p2p_finish_write(keys, [True, False, True])
-
-    assert committed == [True, False, False]
-    # Commit and discard address the reservations made by the same writer.
-    l1_manager.finish_write.assert_called_once_with([keys[0], keys[2]], tag=writer_tag)
-    l1_manager.finish_write_and_delete.assert_called_once_with(
-        [keys[1]], tag=writer_tag
-    )
 
 
 def test_finish_write_rejects_mismatched_lengths():
-    controller, _ctx, _l1_manager = _make_write_controller()
+    controller, _ctx = _make_controller()
     with pytest.raises(ValueError):
         controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
+
+
+@pytest.fixture
+def storage_with_p2p_l1_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[StorageManager]:
+    """A real storage manager whose first L1 is not the local DRAM L1.
+
+    The default write policy places every key in the first L1, so a write
+    that lands in the local DRAM L1 was placed there by the P2P restriction.
+    """
+    monkeypatch.setattr(
+        memory_management,
+        "_allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
+    monkeypatch.setattr(
+        DramL1Manager,
+        "get_memory_tags",
+        lambda self: _CXL_LOCAL if self.config.tag == "_default" else _DRAM_LOCAL,
+    )
+    configs = [
+        L1ManagerConfig(
+            L1MemoryManagerConfig(size_in_bytes=1 << 16, use_lazy=False, shm_name=""),
+            tag=tag,
+        )
+        for tag in ("_default", "p2p-dram")
+    ]
+    store = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=configs[0],
+            eviction_config=EvictionConfig("noop"),
+            l1_manager_configs=configs,
+        )
+    )
+    yield store
+    store.close()
+
+
+def _controller_on(storage_manager: StorageManager) -> P2PController:
+    """Build a P2P-disabled controller serving ``storage_manager``."""
+    ctx = MagicMock()
+    ctx.storage_manager = storage_manager
+    return P2PController(ctx, P2PConfig(), CoordinatorConfig(), instance_id="self")
+
+
+def _resident_keys(
+    storage_manager: StorageManager, keys: list[ObjectKey], tags: MemoryTags
+) -> list[ObjectKey]:
+    """Return the keys readable from the L1s with ``tags``, releasing the locks."""
+    result = storage_manager.query_prefetch_status(
+        storage_manager.submit_prefetch_task(
+            PrefetchTaskSpec(
+                key_groups=[
+                    GroupedObjectKeys(
+                        keys=keys, object_group_id=0, layout_desc=_make_layout_desc()
+                    )
+                ],
+                fetching_policy="full",
+                allowed_l1_memory_tags=frozenset({tags}),
+                allowed_l2_memory_tags=frozenset(),
+            )
+        )
+    )
+    assert result is not None
+    found = result.hit_cells[0].gather(keys)
+    if found:
+        storage_manager.finish_read(found, l1_owners=result.l1_owners)
+    return found
+
+
+def _write_locked_counts(storage_manager: StorageManager) -> list[int]:
+    """Return the live write reservations of every L1."""
+    return [
+        status["write_locked_count"]
+        for status in storage_manager.report_status()["l1_managers"].values()
+    ]
+
+
+def test_received_objects_land_in_the_p2p_l1(
+    storage_with_p2p_l1_second: StorageManager,
+):
+    """Committed peer writes are readable from the local DRAM L1 only."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0), _make_key(1)]
+
+    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
+    assert all(address.is_valid() for address in addresses)
+    assert controller.p2p_finish_write(keys, [True, True]) == [True, True]
+
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
+    assert _resident_keys(storage_manager, keys, _CXL_LOCAL) == []
+    assert _write_locked_counts(storage_manager) == [0, 0]
+
+
+def test_failed_writes_leave_no_reservation_behind(
+    storage_with_p2p_l1_second: StorageManager,
+):
+    """A discarded peer write frees its buffer and is never readable."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0), _make_key(1)]
+    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
+    assert all(address.is_valid() for address in addresses)
+    reserved_bytes = storage_manager.get_l1_usage()[0]
+
+    assert controller.p2p_finish_write(keys, [True, False]) == [True, False]
+
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == [keys[0]]
+    assert _write_locked_counts(storage_manager) == [0, 0]
+    assert 2 * storage_manager.get_l1_usage()[0] == reserved_bytes
+    # The discarded key can be written again.
+    assert controller.p2p_reserve_write([keys[1]], _make_layout_desc())[0].is_valid()
+
+
+def test_finish_write_does_not_detect_a_lost_reservation(
+    storage_with_p2p_l1_second: StorageManager,
+):
+    """A written key whose reservation is gone is still reported committed."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0)]
+    assert controller.p2p_reserve_write(keys, _make_layout_desc())[0].is_valid()
+    storage_manager.delete_keys(
+        keys, l1_memory_tags=frozenset({_DRAM_LOCAL}), l2_memory_tags=None, force=True
+    )
+
+    assert controller.p2p_finish_write(keys, [True]) == [True]
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == []
 
 
 def test_report_status_counts_active_jobs():

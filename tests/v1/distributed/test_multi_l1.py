@@ -4,7 +4,7 @@
 # Standard
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 import logging
 
@@ -49,6 +49,7 @@ import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+CXL_LOCAL = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
 # An id no L1 manager in these tests was given.
 UNREGISTERED_L1 = L1ManagerId(2**62)
 StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
@@ -110,12 +111,19 @@ def _wrap_reserve_write(
     return attempts
 
 
+@pytest.mark.parametrize(
+    "restriction",
+    [{}, {"allowed_l1_tags": None}, {"allowed_l1_tags": frozenset({DRAM_LOCAL})}],
+    ids=["omitted", "none", "every_l1_allowed"],
+)
 def test_default_policy_places_every_key_in_the_first_l1(
-    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: dict[str, Any],
 ) -> None:
     store, (primary, fallback) = storage_factory((8192, 8192))
     _, fallback_attempt = _wrap_reserve_write(monkeypatch, (primary, fallback))
-    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT, **restriction)
     assert set(objects) == {key(1), key(2)}
     assert all(o.get_l1_manager() == primary.l1_manager_id for o in objects.values())
     store.finish_write(list(objects), owners)
@@ -199,6 +207,88 @@ def test_returned_owners_complete_or_release_every_reservation(
     assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
     if completion == "abort_write":
         assert all(m.get_memory_usage()[0] == 0 for m in managers)
+
+
+@pytest.mark.parametrize("completion", ["finish_write", "abort_write"])
+def test_allowed_l1_tags_reserve_only_in_an_allowed_l1(
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    completion: str,
+) -> None:
+    """Keys go to an allowed L1 although the policy would pick the first L1,
+    and the returned owners complete or release them there."""
+    store, (dram, cxl) = storage_factory((8192, 8192))
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    keys = [key(1), key(2)]
+    objects, owners = store.reserve_write(
+        keys, LAYOUT, allowed_l1_tags=frozenset({CXL_LOCAL})
+    )
+    assert list(objects) == list(owners) == keys
+    assert set(owners.values()) == {cxl.l1_manager_id}
+    assert dram.get_memory_usage()[0] == 0
+    getattr(store, completion)(keys, owners)
+    for k in keys:
+        assert dram.get_object_state(k) is None
+        assert (cxl.get_object_state(k) is not None) == (completion == "finish_write")
+    assert all(m.report_status()["write_locked_count"] == 0 for m in (dram, cxl))
+    if completion == "abort_write":
+        assert cxl.get_memory_usage()[0] == 0
+
+
+def test_write_policy_chooses_among_the_allowed_l1s_only(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, cxl, other_dram) = storage_factory(
+        (8192, 8192, 8192), SCRIPTED_WRITE_POLICY
+    )
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    offered: list[list[L1ManagerId]] = []
+
+    def answer(
+        keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
+        offered.append([m.l1_manager_id for m in l1_managers])
+        return {l1_managers[-1].l1_manager_id: keys}
+
+    monkeypatch.setattr(ScriptedWritePolicy, "answer", answer)
+    _, owners = store.reserve_write(
+        [key(1)], LAYOUT, allowed_l1_tags=frozenset({DRAM_LOCAL})
+    )
+    # The allowed L1s, still in placement order.
+    assert offered == [[dram.l1_manager_id, other_dram.l1_manager_id]]
+    assert owners == {key(1): other_dram.l1_manager_id}
+
+
+def test_write_policy_answer_outside_the_allowed_l1s_raises(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, cxl) = storage_factory((8192, 8192), SCRIPTED_WRITE_POLICY)
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    monkeypatch.setattr(
+        ScriptedWritePolicy,
+        "answer",
+        lambda keys, _l1_managers: {dram.l1_manager_id: keys},
+    )
+    with pytest.raises(ValueError, match="write policy"):
+        store.reserve_write([key(1)], LAYOUT, allowed_l1_tags=frozenset({CXL_LOCAL}))
+    assert dram.get_memory_usage()[0] == cxl.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [frozenset(), frozenset({CXL_LOCAL})],
+    ids=["empty", "no_l1_has_the_tags"],
+)
+def test_key_with_no_eligible_l1_is_not_reserved(
+    storage_factory: StorageFactory, allowed: frozenset[MemoryTags]
+) -> None:
+    store, managers = storage_factory((8192, 8192))
+    assert store.reserve_write([key(1)], LAYOUT, allowed_l1_tags=allowed) == ({}, {})
+    assert all(m.get_memory_usage()[0] == 0 for m in managers)
+    assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
+    # Nothing was left reserved: an unrestricted write still takes the key.
+    objects, _ = store.reserve_write([key(1)], LAYOUT)
+    assert list(objects) == [key(1)]
 
 
 @pytest.mark.parametrize("sizes", [(8192,), (8192, 8192)], ids=["single", "multi"])
@@ -401,11 +491,18 @@ def test_single_manager_write_prefetch_and_read(
     store.publish_capacity()
 
 
+@pytest.mark.parametrize(
+    "restriction",
+    [{}, {"allowed_l1_tags": frozenset({DRAM_LOCAL})}],
+    ids=["without_allowed_l1_tags", "with_allowed_l1_tags"],
+)
 def test_single_l1_completion_trace_replays_without_process_local_owners(
     storage_factory: StorageFactory,
     monkeypatch: pytest.MonkeyPatch,
+    restriction: dict[str, Any],
 ) -> None:
-    """Completion keeps the key-only trace schema and replays on a fresh L1."""
+    """Completion keeps the key-only trace schema and replays on a fresh L1,
+    for reservations recorded with and without ``allowed_l1_tags``."""
     source, (source_l1,) = storage_factory((4096,))
     events: list[Event] = []
     bus = Mock()
@@ -413,7 +510,7 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
     monkeypatch.setattr(trace_decorator, "get_event_bus", lambda: bus)
     trace_decorator.set_tracing_enabled(True)
     try:
-        objects, owners = source.reserve_write([key(1)], LAYOUT)
+        objects, owners = source.reserve_write([key(1)], LAYOUT, **restriction)
         source.finish_write(list(objects), owners)
     finally:
         trace_decorator.set_tracing_enabled(False)
