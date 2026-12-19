@@ -21,7 +21,7 @@ Architecture:
 from __future__ import annotations
 
 # Standard
-from collections import defaultdict
+from collections import defaultdict, deque
 from functools import cache
 from typing import Any
 import ctypes
@@ -150,6 +150,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # wait keeps running and is accounted when the backend completes it.
     _DELETE_WAIT_S = 30.0
 
+    # Most keys per backend delete op. A larger delete is queued and
+    # submitted one chunk at a time from the demux thread, so stores and
+    # other ops submitted meanwhile run between chunks instead of waiting
+    # behind the whole delete in the connector's worker queue.
+    _DELETE_CHUNK_KEYS = 4096
+
     def __init__(
         self,
         native_client: Any,
@@ -219,6 +225,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
         # Pending delete events for synchronous delete() calls
         self._pending_delete_events: dict[L2TaskId, threading.Event] = {}
+
+        # Delete chunks not yet submitted: (keys, task_id of the delete()
+        # call to signal when the chunk completes, -1 for all but its last).
+        self._delete_queue: deque[tuple[list[ObjectKey], L2TaskId]] = deque()
+        self._delete_in_flight = False
 
         # Per-key size tracking. ``_key_sizes`` lets us look up byte sizes
         # at delete time (the native completion only carries booleans, not
@@ -383,8 +394,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         Skips any key currently locked via ``_locked_keys`` so eviction does
         not drop objects held for an in-flight load.
 
-        Submits a batch delete to the native connector and blocks
-        until the demux thread signals completion (up to 30s timeout).
+        Queues the keys in chunks of ``_DELETE_CHUNK_KEYS``; one chunk at
+        a time is in the backend, so other ops interleave between chunks.
+        Blocks until the last chunk completes (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
         tracking stays in sync, also for a delete that completes after
         the wait timed out.
@@ -401,16 +413,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
             if not deletable:
                 return
-            key_strings = [_object_key_to_string(k) for k in deletable]
             task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_delete(key_strings))
-            self._pending_ops[future_id] = (
-                self._OP_DELETE,
-                task_id,
-                len(deletable),
-                deletable,
-            )
+            n = self._DELETE_CHUNK_KEYS
+            for i in range(0, len(deletable), n):
+                last = i + n >= len(deletable)
+                self._delete_queue.append(
+                    (deletable[i : i + n], task_id if last else -1)
+                )
             self._pending_delete_events[task_id] = done_event
+            if not self._delete_in_flight:
+                self._submit_next_delete_chunk()
 
         # Block until demux thread signals completion
         if not done_event.wait(timeout=self._DELETE_WAIT_S):
@@ -487,6 +499,24 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         task_id = self._next_task_id
         self._next_task_id += 1
         return task_id
+
+    def _submit_next_delete_chunk(self) -> None:
+        """Submit the oldest queued delete chunk, if any.
+        Must be called under _lock."""
+        self._delete_in_flight = bool(self._delete_queue)
+        if not self._delete_in_flight:
+            return
+        keys, task_id = self._delete_queue.popleft()
+        try:
+            future_id = int(
+                self._client.submit_batch_delete(
+                    [_object_key_to_string(k) for k in keys]
+                )
+            )
+        except Exception:
+            self._delete_in_flight = False
+            raise
+        self._pending_ops[future_id] = (self._OP_DELETE, task_id, len(keys), keys)
 
     def _demux_loop(self) -> None:
         """Background thread that polls the native
@@ -617,6 +647,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                         evt = self._pending_delete_events.pop(task_id, None)
                         if evt is not None:
                             delete_done_events.append(evt)
+                        try:
+                            self._submit_next_delete_chunk()
+                        except Exception:
+                            logger.exception("Submitting a delete chunk failed")
 
                 if has_store_completion:
                     # Publish usage before exposing completions to consumers.
