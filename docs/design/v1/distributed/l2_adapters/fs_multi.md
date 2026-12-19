@@ -64,6 +64,7 @@ tools keep working per disk (`lmcache tool fsck`, plain `ls`).
 | `paths` | `list[str]` or comma-separated `str` | yes | — | at least 1; each entry a non-empty string (a `str` value is split on `,` and trimmed); duplicates rejected |
 | `per_disk_capacity_gb` | float | no | `0.0` | `>= 0`; bool and non-numeric rejected. GiB (1024^3). **Per-disk limit**, not aggregate |
 | `selection_algo` | str | no | `"uniform_random"` | must name a registered algorithm; unknown values list the known ones in the error |
+| `random_seed` | int | no | `None` | seeds the placement rng for reproducible key -> disk assignment (deterministic tests, reproducible deployments); `None` uses OS entropy |
 
 Common keys handled by `L2AdapterConfigBase`:
 
@@ -179,11 +180,15 @@ Steady state after startup:
 ## Key placement
 
 `uniform_random` picks a disk for each *new* key at store time
-(`rng.randrange(N)`, one `random.Random` instance per adapter). The pick
-happens on the StoreController thread (the only store submitter), so the rng
-has no races; the index/LRU structures are only mutated on the loop thread,
-and `_key_disk` is read cross-thread as an advisory cache (CPython dict ops
-are atomic; a racing overwrite only substitutes an equally valid value).
+(`rng.randrange(N)`, one `random.Random` instance per adapter, seeded from
+`random_seed` when it is set). The exact draw primitive is an
+implementation detail — `randrange`, `randint` or `choice` are all uniform —
+so tests assert statistical balance rather than a pinned sequence. The
+pick happens on the StoreController thread (the only store submitter), so
+the rng has no races; the index/LRU structures are only mutated on the loop
+thread, and `_key_disk` is read cross-thread as an advisory cache (CPython
+dict ops are atomic; a racing overwrite only substitutes an equally valid
+value).
 
 The `selection_algo` seam is a private module-level dispatch table,
 `name -> picker factory`, not a public registry. A new algorithm (e.g. `hash`
@@ -282,6 +287,11 @@ No existing source file changes apart from the docs toctree entry.
 
 ## Test plan (test-first, all CPU-only, no native extension needed)
 
+The suite avoids pinning implementation details: placement is observed
+through the files on disk, usage through `get_usage()`, and the internal
+`_key_disk` / `_disk_lru` structures are touched only where the behavior is
+not otherwise observable (marked white-box in the test files).
+
 Config parsing:
 
 1. list form and comma-separated form produce identical configs (with
@@ -297,13 +307,15 @@ Config parsing:
 7. `"shared": true` -> `ValueError`, message mentions per-instance
    accounting;
 8. `help()` covers every field and both rejected keys with their reasons;
-9. `serde` and `persist_enabled` keys accepted in both variants.
+9. `serde`, `persist_enabled` and `random_seed` keys accepted; `random_seed`
+   defaults to `None`.
 
 Placement and consistency:
 
-10. with a seeded rng, store enough keys to 4 disks: every disk non-empty
-    and roughly balanced (e.g. each disk >= 5% of the files) — deterministic
-    assertion from the fixed seed;
+10. with `random_seed` set, store enough keys to 4 disks: every disk
+    non-empty and roughly balanced (e.g. each disk >= 5% of the files) — a
+    statistical assertion; the exact pick sequence is deliberately not
+    pinned;
 11. storing the same key twice leaves exactly one file across all disks
     (cross-disk dedup);
 12. the on-disk file name equals `encode_fs_filename(key)`.

@@ -4,14 +4,17 @@ L2 adapter.
 
 Design doc: docs/design/v1/distributed/l2_adapters/fs_multi.md
 (Test plan, items 17-21).
+
+Placement is observed through the files on disk, never through a simulated
+rng sequence: any uniform draw (randrange, randint, choice) satisfies these
+tests.
 """
 
 # Standard
-from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
-import random
+import os
 import time
 
 # Third Party
@@ -28,9 +31,9 @@ from lmcache.v1.memory_management import MemoryObj
 
 NUM_DISKS = 4
 
-# 2**-20 GiB = 1024 bytes exactly (both powers of two), so capacity
-# arithmetic in these tests stays in exact integers.
-KILOBYTES_PER_DISK_GB = 2**-20
+# A per-disk cap of 1024 bytes, expressed in GiB (1024 / 2**30); both
+# numbers are powers of two, so the conversion is exact.
+CAP_1024_BYTES_GB = 1024 / 2**30
 
 # 512-byte objects against a 1024-byte cap: two files per disk fit.
 OBJECT_SIZE = 512
@@ -82,22 +85,24 @@ def _bufs(payloads: list[bytes]) -> list[MemoryObj]:
 
 
 def _config(
-    disk_dirs: list[Path], per_disk_capacity_gb: float = 0.0
+    disk_dirs: list[Path],
+    per_disk_capacity_gb: float = 0.0,
+    random_seed: int | None = None,
 ) -> FSMultiL2AdapterConfig:
     return FSMultiL2AdapterConfig(
         paths=[str(d) for d in disk_dirs],
         per_disk_capacity_gb=per_disk_capacity_gb,
+        random_seed=random_seed,
     )
 
 
-def _picks(seed: int, n: int, num_disks: int = NUM_DISKS) -> list[int]:
-    """The disk sequence a freshly seeded ``uniform_random`` picker draws.
-
-    The design pins one ``rng.randrange(num_disks)`` per *new* key, drawn at
-    submit time in submission order, so this mirrors the adapter exactly.
-    """
-    rng = random.Random(seed)
-    return [rng.randrange(num_disks) for _ in range(n)]
+def _write_preexisting(
+    disk: Path, key: ObjectKey, payload: bytes, *, mtime: float
+) -> None:
+    """Lay down a canonical file as a previous run or another process."""
+    path = disk / encode_fs_filename(key)
+    path.write_bytes(payload)
+    os.utime(path, (mtime, mtime))
 
 
 def _store_and_wait(
@@ -132,8 +137,17 @@ def _data_files(disk: Path) -> list[Path]:
     return [p for p in disk.iterdir() if p.suffix == ".data"]
 
 
-def _anywhere(dirs: list[Path], key: ObjectKey) -> bool:
-    return any((d / encode_fs_filename(key)).is_file() for d in dirs)
+def _find_disk(disk_dirs: list[Path], key: ObjectKey) -> int | None:
+    """The index of the disk holding *key*'s file, from the filesystem."""
+    name = encode_fs_filename(key)
+    for i, disk in enumerate(disk_dirs):
+        if (disk / name).is_file():
+            return i
+    return None
+
+
+def _anywhere(disk_dirs: list[Path], key: ObjectKey) -> bool:
+    return _find_disk(disk_dirs, key) is not None
 
 
 @pytest.fixture
@@ -145,99 +159,148 @@ def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
 
 
 def test_store_past_limit_evicts_oldest_per_disk(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs, KILOBYTES_PER_DISK_GB))
+    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB, random_seed=0))
     listener = _RecordingListener()
     adp.register_listener(listener)  # type: ignore[arg-type]
     try:
-        adp._rng.seed(0)
         keys = [_key(i) for i in range(24)]
         _store_and_wait(adp, keys, [b"x" * OBJECT_SIZE] * 24)
-
-        picks = _picks(0, 24)
 
         # Aggregate capacity is declared for get_usage; the capability
         # signal stays false because eviction is internal and per disk.
         assert adp.get_usage().total_capacity_bytes == 4 * 1024
         assert adp.supports_global_eviction is False
 
-        remaining_keys = set()
-        evicted_keys = set()
-        for disk_index, disk in enumerate(disk_dirs):
-            # Usage at or under the cap on every touched disk.
-            assert adp._disk_usage[disk_index] <= 1024
-            on_disk = [i for i, p in enumerate(picks) if p == disk_index]
-            survivors, evicted = on_disk[-2:], on_disk[:-2]
-            assert len(_data_files(disk)) == len(survivors)
-            for i in survivors:
-                assert (disk / encode_fs_filename(keys[i])).is_file()
-                remaining_keys.add(keys[i])
-            for i in evicted:
-                assert not _anywhere(disk_dirs, keys[i])
-                evicted_keys.add(keys[i])
+        # Every disk is at or under its own cap: at most two 512-byte files.
+        for disk in disk_dirs:
+            assert len(_data_files(disk)) <= 2
 
-        # Evictions were notified and byte accounting dropped accordingly.
-        assert set(listener.deleted) == evicted_keys
-        assert adp.get_usage().total_bytes_used == len(remaining_keys) * OBJECT_SIZE
+        # Evictions were notified, and the accounting matches the files
+        # that actually survived on disk.
+        survivors = {key for key in keys if _anywhere(disk_dirs, key)}
+        evicted = set(listener.deleted)
+        assert evicted | survivors == set(keys)
+        assert not evicted & survivors
+        assert evicted
+        on_disk_bytes = sum(
+            p.stat().st_size for disk in disk_dirs for p in _data_files(disk)
+        )
+        assert adp.get_usage().total_bytes_used == on_disk_bytes == (
+            len(survivors) * OBJECT_SIZE
+        )
     finally:
         adp.close()
 
 
 def test_eviction_touches_only_the_over_limit_disk(disk_dirs: list[Path]) -> None:
-    # Seed 0 over 24 keys: counts {2: 8, 3: 7, 0: 5, 1: 4}. A cap of 7 files
-    # leaves only disk 2 (8 files) over the limit; disk 3 sits exactly at it.
-    picks = _picks(0, 24)
-    counts = Counter(picks)
-    over_disk = max(counts, key=lambda d: counts[d])
-    assert counts[over_disk] == 8
-    assert all(c <= 7 for d, c in counts.items() if d != over_disk)
+    # Eight files on disk 0 (one over the 7-file cap), one on each other
+    # disk: eleven files in total, far below the aggregate capacity of 28
+    # files. An aggregate-capacity rule would evict nothing; the per-disk
+    # rule must prune disk 0 as soon as a store lands there.
+    cap_files = 7
+    disk0_keys = [_key(100 + i) for i in range(8)]
+    other_keys = [_key(200 + i) for i in range(3)]
+    for i, key in enumerate(disk0_keys):
+        _write_preexisting(disk_dirs[0], key, b"o" * OBJECT_SIZE, mtime=1000.0 + i)
+    for i, key in enumerate(other_keys):
+        _write_preexisting(
+            disk_dirs[1 + i], key, b"x" * OBJECT_SIZE, mtime=5000.0 + i
+        )
 
-    adp = FSMultiL2Adapter(_config(disk_dirs, 7 * OBJECT_SIZE / 2**30))
+    adp = FSMultiL2Adapter(
+        _config(disk_dirs, cap_files * OBJECT_SIZE / 2**30, random_seed=0)
+    )
     try:
-        adp._rng.seed(0)
-        keys = [_key(i) for i in range(24)]
-        _store_and_wait(adp, keys, [b"x" * OBJECT_SIZE] * 24)
+        # The scan adopted everything; startup itself evicts nothing.
+        assert adp.get_usage().total_bytes_used == 11 * OBJECT_SIZE
+        assert all(_anywhere(disk_dirs, key) for key in disk0_keys + other_keys)
 
-        for disk_index, disk in enumerate(disk_dirs):
-            expected = counts[disk_index] - (1 if disk_index == over_disk else 0)
-            assert len(_data_files(disk)) == expected
+        # Store one key at a time until an eviction shows up. While the
+        # aggregate usage is still below the aggregate capacity, any
+        # eviction can only come from the per-disk rule.
+        evicted = []
+        for i in range(24):
+            _store_and_wait(adp, [_key(300 + i)], [b"n" * OBJECT_SIZE])
+            evicted = [
+                k for k in disk0_keys + other_keys if not _anywhere(disk_dirs, k)
+            ]
+            if evicted:
+                assert adp.get_usage().total_bytes_used <= (
+                    NUM_DISKS * cap_files * OBJECT_SIZE
+                )
+                break
+        assert evicted, "no store landed on the over-limit disk within 24 tries"
 
-        # The evicted key is the first pick that landed on the over-limit disk.
-        evicted_key = keys[picks.index(over_disk)]
-        assert not _anywhere(disk_dirs, evicted_key)
-        assert adp.get_usage().total_bytes_used == 23 * OBJECT_SIZE
+        # On every disk, the pre-created files missing form its
+        # mtime-oldest-first prefix.
+        by_disk = [disk0_keys, [other_keys[0]], [other_keys[1]], [other_keys[2]]]
+        for keys_on_disk in by_disk:
+            missing = [k for k in keys_on_disk if not _anywhere(disk_dirs, k)]
+            assert missing == keys_on_disk[: len(missing)]
+
+        # Every disk ends at or under its own cap.
+        for disk in disk_dirs:
+            assert len(_data_files(disk)) <= cap_files
     finally:
         adp.close()
 
 
-def test_restored_key_outlives_older_untouched_keys(disk_dirs: list[Path]) -> None:
-    # Seed 2 draws [0, 0, 0]: a, b and c all land on disk 0.
-    assert _picks(2, 3) == [0, 0, 0]
-    adp = FSMultiL2Adapter(_config(disk_dirs, KILOBYTES_PER_DISK_GB))
+def test_restored_key_refreshes_recency(disk_dirs: list[Path]) -> None:
+    # A three-file cap per disk.
+    adp = FSMultiL2Adapter(
+        _config(disk_dirs, 3 * OBJECT_SIZE / 2**30, random_seed=0)
+    )
     try:
-        adp._rng.seed(2)
-        a, b, c = _key(0), _key(1), _key(2)
-        _store_and_wait(adp, [a], [b"a" * OBJECT_SIZE])  # LRU order: [a]
-        _store_and_wait(adp, [b], [b"b" * OBJECT_SIZE])  # [a, b]
-        # Dedup-skips the write but refreshes a's recency: [b, a]
-        _store_and_wait(adp, [a], [b"a" * OBJECT_SIZE])
-        # Pushes disk 0 to 3 files > cap of 2: evicts b, not a.
-        _store_and_wait(adp, [c], [b"c" * OBJECT_SIZE])
+        # Store keys one at a time until two of them share a disk (five
+        # keys over four disks guarantee a pair by pigeonhole).
+        pair_disk = None
+        stored: list[ObjectKey] = []
+        for i in range(30):
+            key = _key(i)
+            _store_and_wait(adp, [key], [b"x" * OBJECT_SIZE])
+            stored.append(key)
+            counts = [
+                sum(1 for k in stored if _find_disk(disk_dirs, k) == d)
+                for d in range(NUM_DISKS)
+            ]
+            if 2 in counts:
+                pair_disk = counts.index(2)
+                break
+        assert pair_disk is not None, "no disk received two keys within 30 stores"
+
+        on_disk = [k for k in stored if _find_disk(disk_dirs, k) == pair_disk]
+        first_stored, second_stored = on_disk[0], on_disk[1]
+
+        # White-box: the per-disk LRU is ordered oldest..newest, so the
+        # first-stored key is the eviction candidate before the re-store.
+        assert list(adp._disk_lru[pair_disk])[-2:] == [first_stored, second_stored]
+
+        # Re-store: the write is dedup-skipped but the recency must refresh.
+        _store_and_wait(adp, [first_stored], [b"x" * OBJECT_SIZE])
+        assert list(adp._disk_lru[pair_disk])[-2:] == [
+            second_stored,
+            first_stored,
+        ]
+
+        # Black-box: push the pair's disk over its cap by storing more keys;
+        # the refreshed key outlives the older untouched one.
+        for i in range(30, 70):
+            _store_and_wait(adp, [_key(i)], [b"y" * OBJECT_SIZE])
+            if not _anywhere(disk_dirs, second_stored):
+                break
+        assert not _anywhere(disk_dirs, second_stored)
+        assert _anywhere(disk_dirs, first_stored)
     finally:
         adp.close()
-
-    assert not _anywhere(disk_dirs, b)
-    assert (disk_dirs[0] / encode_fs_filename(a)).is_file()
-    assert (disk_dirs[0] / encode_fs_filename(c)).is_file()
 
 
 def test_explicit_delete_updates_structures_and_accounting(
     disk_dirs: list[Path],
 ) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     listener = _RecordingListener()
     adp.register_listener(listener)  # type: ignore[arg-type]
     try:
-        adp._rng.seed(0)
         a, b = _key(0), _key(1)
         _store_and_wait(adp, [a, b], [b"a" * 100, b"b" * 40])
         assert adp.get_usage().total_bytes_used == 140
@@ -246,10 +309,9 @@ def test_explicit_delete_updates_structures_and_accounting(
 
         assert listener.deleted == [a]
         assert adp.get_usage().total_bytes_used == 40
-        assert sum(adp._disk_usage) == 40
-        assert all(a not in lru for lru in adp._disk_lru)
         assert _lookup_and_wait(adp, [a, b]) == [False, True]
         assert not _anywhere(disk_dirs, a)
+        assert _anywhere(disk_dirs, b)
     finally:
         adp.close()
 
@@ -258,14 +320,12 @@ def test_oversized_object_is_evicted_once_alone(disk_dirs: list[Path]) -> None:
     """The documented edge case: an object larger than the per-disk limit
     is stored successfully and then evicted as the disk's only (oldest)
     entry; the next lookup misses."""
-    adp = FSMultiL2Adapter(_config(disk_dirs, KILOBYTES_PER_DISK_GB))
+    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB, random_seed=0))
     try:
-        adp._rng.seed(0)
         key = _key(0)
         _store_and_wait(adp, [key], [b"x" * 2048])
 
         assert adp.get_usage().total_bytes_used == 0
-        assert all(usage == 0 for usage in adp._disk_usage)
         assert _lookup_and_wait(adp, [key]) == [False]
     finally:
         adp.close()

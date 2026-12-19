@@ -3,14 +3,16 @@
 
 Design doc: docs/design/v1/distributed/l2_adapters/fs_multi.md
 (Test plan, items 10-12).
+
+Placement is observed through the files on disk, never through a simulated
+rng sequence: any uniform draw (randrange, randint, choice) satisfies these
+tests.
 """
 
 # Standard
-from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
-import random
 import time
 
 # Third Party
@@ -56,22 +58,15 @@ def _bufs(payloads: list[bytes]) -> list[MemoryObj]:
 
 
 def _config(
-    disk_dirs: list[Path], per_disk_capacity_gb: float = 0.0
+    disk_dirs: list[Path],
+    per_disk_capacity_gb: float = 0.0,
+    random_seed: int | None = None,
 ) -> FSMultiL2AdapterConfig:
     return FSMultiL2AdapterConfig(
         paths=[str(d) for d in disk_dirs],
         per_disk_capacity_gb=per_disk_capacity_gb,
+        random_seed=random_seed,
     )
-
-
-def _picks(seed: int, n: int, num_disks: int = NUM_DISKS) -> list[int]:
-    """The disk sequence a freshly seeded ``uniform_random`` picker draws.
-
-    The design pins one ``rng.randrange(num_disks)`` per *new* key, drawn at
-    submit time in submission order, so this mirrors the adapter exactly.
-    """
-    rng = random.Random(seed)
-    return [rng.randrange(num_disks) for _ in range(n)]
 
 
 def _store_and_wait(
@@ -93,6 +88,15 @@ def _data_files(disk: Path) -> list[Path]:
     return [p for p in disk.iterdir() if p.suffix == ".data"]
 
 
+def _find_disk(disk_dirs: list[Path], key: ObjectKey) -> int | None:
+    """The index of the disk holding *key*'s file, from the filesystem."""
+    name = encode_fs_filename(key)
+    for i, disk in enumerate(disk_dirs):
+        if (disk / name).is_file():
+            return i
+    return None
+
+
 @pytest.fixture
 def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
     dirs = [tmp_path / f"d{i}" for i in range(NUM_DISKS)]
@@ -102,45 +106,48 @@ def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
 
 
 def test_keys_spread_across_all_disks(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(0)
         keys = [_key(i) for i in range(200)]
         payloads = [bytes([i % 251]) * 64 for i in range(200)]
         _store_and_wait(adp, keys, payloads)
     finally:
         adp.close()
 
-    counts = Counter(_picks(0, 200))
-    for disk_index, disk in enumerate(disk_dirs):
+    for disk in disk_dirs:
         on_disk = len(_data_files(disk))
-        # Deterministic from the fixed seed: one file per pick on that disk.
-        assert on_disk == counts[disk_index]
-        # At least 5% of the files: no disk is left out of the fan-out.
+        # No disk is left out of the fan-out: at least 5% of the files.
         assert on_disk >= 10
+    # Every stored key is on exactly one disk: no losses, no duplicates.
     assert sum(len(_data_files(d)) for d in disk_dirs) == 200
 
 
 def test_restoring_a_key_never_duplicates_files(disk_dirs: list[Path]) -> None:
-    # Seed 1 draws [1, 0]: the re-store picks a different disk and must find
-    # the original through the cross-disk probe.
-    assert _picks(1, 2) == [1, 0]
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(1)
-        key = _key(0)
-        payload = b"x" * 64
-        _store_and_wait(adp, [key], [payload])
-        # Lose the index entry: the next store must pick afresh and dedup.
-        adp._key_disk.pop(key)
-        _store_and_wait(adp, [key], [payload])
+        keys = [_key(i) for i in range(8)]
+        payloads = [bytes([i]) * 64 for i in range(8)]
+        _store_and_wait(adp, keys, payloads)
+
+        locations = {key: _find_disk(disk_dirs, key) for key in keys}
+        assert all(disk is not None for disk in locations.values())
+
+        # White-box: drop every index entry (the only way to simulate
+        # losing the index; a restart would rescan instead), then re-store.
+        # Each re-store picks a disk afresh — the same one or another — and
+        # must end with the single existing file, never a second copy.
+        for key in keys:
+            adp._key_disk.pop(key)
+        _store_and_wait(adp, keys, payloads)
     finally:
         adp.close()
 
-    files = [p for d in disk_dirs for p in _data_files(d)]
-    assert len(files) == 1
-    assert files[0].parent == disk_dirs[1]
-    assert files[0].name == encode_fs_filename(key)
+    assert sum(len(_data_files(d)) for d in disk_dirs) == 8
+    for key, payload in zip(keys, payloads, strict=True):
+        # The file stayed on its original disk, unmoved, unchanged.
+        assert _find_disk(disk_dirs, key) == locations[key]
+        disk = disk_dirs[locations[key]]
+        assert (disk / encode_fs_filename(key)).read_bytes() == payload
 
 
 def _long_key() -> ObjectKey:
@@ -156,9 +163,8 @@ def _long_key() -> ObjectKey:
 
 
 def test_stored_filenames_are_canonical(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(0)
         keys = [_key(0), _long_key()]
         payloads = [b"a" * 32, b"b" * 33]
         _store_and_wait(adp, keys, payloads)

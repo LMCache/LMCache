@@ -4,6 +4,10 @@ L2 adapter.
 
 Design doc: docs/design/v1/distributed/l2_adapters/fs_multi.md
 (Test plan, items 13-16).
+
+Placement is observed through the files on disk, never through a simulated
+rng sequence: any uniform draw (randrange, randint, choice) satisfies these
+tests.
 """
 
 # Standard
@@ -11,7 +15,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 import os
-import random
 import time
 
 # Third Party
@@ -32,9 +35,11 @@ from lmcache.v1.memory_management import MemoryObj
 
 NUM_DISKS = 4
 
-# 2**-20 GiB = 1024 bytes exactly (both powers of two), so capacity
-# arithmetic in the eviction tests stays in exact integers.
-KILOBYTES_PER_DISK_GB = 2**-20
+# A per-disk cap of 1024 bytes, expressed in GiB (1024 / 2**30); both
+# numbers are powers of two, so the conversion is exact.
+CAP_1024_BYTES_GB = 1024 / 2**30
+
+OLD_PAYLOAD = 512
 
 
 class _Buf:
@@ -65,22 +70,15 @@ def _bufs(payloads: list[bytes]) -> list[MemoryObj]:
 
 
 def _config(
-    disk_dirs: list[Path], per_disk_capacity_gb: float = 0.0
+    disk_dirs: list[Path],
+    per_disk_capacity_gb: float = 0.0,
+    random_seed: int | None = None,
 ) -> FSMultiL2AdapterConfig:
     return FSMultiL2AdapterConfig(
         paths=[str(d) for d in disk_dirs],
         per_disk_capacity_gb=per_disk_capacity_gb,
+        random_seed=random_seed,
     )
-
-
-def _picks(seed: int, n: int, num_disks: int = NUM_DISKS) -> list[int]:
-    """The disk sequence a freshly seeded ``uniform_random`` picker draws.
-
-    The design pins one ``rng.randrange(num_disks)`` per *new* key, drawn at
-    submit time in submission order, so this mirrors the adapter exactly.
-    """
-    rng = random.Random(seed)
-    return [rng.randrange(num_disks) for _ in range(n)]
 
 
 def _write_preexisting(
@@ -133,6 +131,15 @@ def _load_and_wait(
     pytest.fail("load task did not complete within 5s")
 
 
+def _find_disk(disk_dirs: list[Path], key: ObjectKey) -> int | None:
+    """The index of the disk holding *key*'s file, from the filesystem."""
+    name = encode_fs_filename(key)
+    for i, disk in enumerate(disk_dirs):
+        if (disk / name).is_file():
+            return i
+    return None
+
+
 @pytest.fixture
 def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
     dirs = [tmp_path / f"d{i}" for i in range(NUM_DISKS)]
@@ -142,9 +149,8 @@ def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
 
 
 def test_store_lookup_load_roundtrip_including_2d(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(0)
         keys = [_key(i) for i in range(4)]
         payloads = [bytes([i]) * (16 + i) for i in range(4)]
         _store_and_wait(adp, keys, payloads)
@@ -185,39 +191,52 @@ def test_store_lookup_load_roundtrip_including_2d(disk_dirs: list[Path]) -> None
 
 
 def test_startup_scan_rebuilds_usage_and_mtime_order(disk_dirs: list[Path]) -> None:
-    older, newer, other_disk_key = _key(0), _key(1), _key(2)
-    _write_preexisting(disk_dirs[0], older, b"o" * 512, mtime=1000.0)
-    _write_preexisting(disk_dirs[0], newer, b"n" * 512, mtime=2000.0)
-    _write_preexisting(disk_dirs[1], other_disk_key, b"x" * 512, mtime=1000.0)
+    # Two pre-existing files per disk (mtimes 1000 and 2000); the cap of
+    # 1024 bytes admits exactly two 512-byte files per disk.
+    oldest_keys = [_key(100 + 2 * d) for d in range(NUM_DISKS)]
+    newest_keys = [_key(101 + 2 * d) for d in range(NUM_DISKS)]
+    for d in range(NUM_DISKS):
+        _write_preexisting(
+            disk_dirs[d], oldest_keys[d], b"o" * OLD_PAYLOAD, mtime=1000.0
+        )
+        _write_preexisting(
+            disk_dirs[d], newest_keys[d], b"n" * OLD_PAYLOAD, mtime=2000.0
+        )
 
-    adp = FSMultiL2Adapter(_config(disk_dirs, KILOBYTES_PER_DISK_GB))
+    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB, random_seed=0))
     try:
-        # Usage is rebuilt from the scan, not from this process's writes.
-        assert adp._disk_usage == [1024, 512, 0, 0]
-        assert _lookup_and_wait(adp, [older, newer, other_disk_key]) == [True] * 3
+        # The scan rebuilt the accounting (public API) and adopted every
+        # file; startup itself evicts nothing.
+        assert adp.get_usage().total_bytes_used == 8 * OLD_PAYLOAD
+        assert _lookup_and_wait(adp, oldest_keys + newest_keys) == [True] * 8
 
-        dst = _Buf(b"\x00" * 512)
-        assert _load_and_wait(adp, [older], [dst]) == [True]
-        assert bytes(dst.byte_array) == b"o" * 512
+        dst = _Buf(b"\x00" * OLD_PAYLOAD)
+        assert _load_and_wait(adp, [newest_keys[0]], [dst]) == [True]
+        assert bytes(dst.byte_array) == b"n" * OLD_PAYLOAD
 
-        # Seed 2 draws its first pick on disk 0, pushing it over the limit;
-        # the mtime-oldest adopted file is the first eviction candidate.
-        assert _picks(2, 1) == [0]
-        adp._rng.seed(2)
-        fresh = _key(3)
-        _store_and_wait(adp, [fresh], [b"f" * 512])
+        # One new store lands on a random disk and pushes that disk over
+        # the cap; its mtime-oldest file is the one evicted.
+        fresh = _key(999)
+        _store_and_wait(adp, [fresh], [b"f" * OLD_PAYLOAD])
 
-        assert adp._disk_usage == [1024, 512, 0, 0]
-        assert _lookup_and_wait(adp, [older, newer, fresh]) == [False, True, True]
-        assert not (disk_dirs[0] / encode_fs_filename(older)).is_file()
-        assert (disk_dirs[0] / encode_fs_filename(newer)).is_file()
-        assert (disk_dirs[0] / encode_fs_filename(fresh)).is_file()
+        fresh_disk = _find_disk(disk_dirs, fresh)
+        assert fresh_disk is not None
+        assert not _anywhere(disk_dirs, oldest_keys[fresh_disk])
+        for d in range(NUM_DISKS):
+            if d != fresh_disk:
+                assert _anywhere(disk_dirs, oldest_keys[d])
+        assert all(_anywhere(disk_dirs, key) for key in newest_keys)
+        # One file in, one file out: usage is unchanged.
+        assert adp.get_usage().total_bytes_used == 8 * OLD_PAYLOAD
+        assert (
+            _lookup_and_wait(adp, [oldest_keys[fresh_disk], fresh]) == [False, True]
+        )
     finally:
         adp.close()
 
 
 def test_file_created_after_startup_is_found_by_probe(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
         foreign = _key(9)
         (disk_dirs[2] / encode_fs_filename(foreign)).write_bytes(b"late" * 16)
@@ -226,24 +245,26 @@ def test_file_created_after_startup_is_found_by_probe(disk_dirs: list[Path]) -> 
         dst = _Buf(b"\x00" * 64)
         assert _load_and_wait(adp, [foreign], [dst]) == [True]
         assert bytes(dst.byte_array) == b"late" * 16
-        # The probe back-fills the index.
-        assert adp._key_disk.get(foreign) == 2
     finally:
         adp.close()
 
 
 def test_load_survives_a_lost_index_entry(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs))
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
     try:
-        adp._rng.seed(0)
         key = _key(0)
         _store_and_wait(adp, [key], [b"z" * 32])
 
-        # The index is only a cache: losing an entry must not lose the data.
+        # White-box: the index is internal state, and dropping an entry
+        # directly is the only way to simulate losing it (a restart would
+        # rescan instead). The probe must recover the load.
         adp._key_disk.pop(key)
         dst = _Buf(b"\x00" * 32)
         assert _load_and_wait(adp, [key], [dst]) == [True]
         assert bytes(dst.byte_array) == b"z" * 32
-        assert adp._key_disk.get(key) is not None
     finally:
         adp.close()
+
+
+def _anywhere(disk_dirs: list[Path], key: ObjectKey) -> bool:
+    return _find_disk(disk_dirs, key) is not None

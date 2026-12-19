@@ -106,14 +106,17 @@ class TestRejectedCommonKeys:
         ):
             assert token in text
 
-    def test_serde_and_persist_keys_are_accepted(self) -> None:
+    def test_optional_keys_are_accepted(self) -> None:
         cfg = _cfg(
             {
                 "paths": ["/a"],
                 "serde": {"type": "fp8", "fp8_dtype": "float8_e4m3fn"},
                 "persist_enabled": False,
+                "random_seed": 7,
             }
         )
         assert cfg.paths == ["/a"]
+        assert cfg.random_seed == 7
         cfg = _cfg({"paths": ["/a"], "persist_enabled": True})
         assert cfg.paths == ["/a"]
+        assert cfg.random_seed is None

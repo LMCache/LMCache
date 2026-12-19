@@ -28,9 +28,9 @@ from lmcache.v1.memory_management import MemoryObj
 
 NUM_DISKS = 4
 
-# 2**-20 GiB = 1024 bytes exactly (both powers of two), so capacity
-# arithmetic in these tests stays in exact integers.
-KILOBYTES_PER_DISK_GB = 2**-20
+# A per-disk cap of 1024 bytes, expressed in GiB (1024 / 2**30); both
+# numbers are powers of two, so the conversion is exact.
+CAP_1024_BYTES_GB = 1024 / 2**30
 
 OBJECT_SIZE = 512
 
@@ -117,7 +117,7 @@ def disk_dirs(tmp_path: Path) -> Iterator[list[Path]]:
 
 
 def test_fsck_reports_clean_after_stores_and_eviction(disk_dirs: list[Path]) -> None:
-    adp = FSMultiL2Adapter(_config(disk_dirs, KILOBYTES_PER_DISK_GB))
+    adp = FSMultiL2Adapter(_config(disk_dirs, CAP_1024_BYTES_GB))
     try:
         adp._rng.seed(0)
         keys = [_key(i) for i in range(24)]
