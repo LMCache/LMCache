@@ -333,7 +333,7 @@ class FakeSerde(SerdeProcessor):
         with self._task_lock:
             return self._deserialize_done.pop(task_id, None)
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc, key=None) -> int:  # type: ignore[no-untyped-def]
         return SERIALIZED_BYTES
 
     def close(self) -> None:

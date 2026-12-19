@@ -127,7 +127,9 @@ class AesGcmSerializer(Serializer):
         out[_HDR_LEN : _HDR_LEN + len(ciphertext)] = ciphertext
         return _HDR_LEN + len(ciphertext)
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return exact framed size: plaintext + version + IV + tag.
 
         AES-GCM ciphertext is the plaintext length plus a 16-byte tag (no
