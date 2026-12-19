@@ -1222,12 +1222,12 @@ class PrefetchController(StorageControllerInterface):
 
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
-        ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits. Account for outstanding lookups once per non-empty pass.
+        ``_can_admit_new_prefetch``): every ``HIGH`` priority request that
+        fits, in arrival order, then ``NORMAL`` ones in arrival order, none of
+        which starts while a ``HIGH`` one waits. Account for outstanding
+        lookups once per non-empty pass.
         """
-        queue = self._high_priority_queue or self._pending_queue
-        if not queue:
+        if not self._high_priority_queue and not self._pending_queue:
             return
 
         # Only the loop thread advances existing requests, between passes.
@@ -1236,22 +1236,39 @@ class PrefetchController(StorageControllerInterface):
             for request in self._in_flight_requests.values()
             if request.phase == PrefetchPhase.LOOKUP
         )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
-            request_id, spec = queue.popleft()
-            try:
-                self._start_lookup_phase(request_id, spec)
-            except Exception:
-                logger.exception("Failed starting prefetch request %d", request_id)
-                request = self._in_flight_requests.get(request_id)
-                if request is not None:
-                    self._abort_request(request)
+        # A waiting HIGH request must not block the ones behind it: it may be
+        # waiting for objects whose lookup releases them only after its own
+        # HIGH request, queued behind, has run.
+        for item in list(self._high_priority_queue):
+            if self._can_admit_new_prefetch(item[1], lookup_bytes):
+                self._high_priority_queue.remove(item)
+                lookup_bytes += self._start_request(*item)
+        if self._high_priority_queue:
+            return
+        while self._pending_queue and self._can_admit_new_prefetch(
+            self._pending_queue[0][1], lookup_bytes
+        ):
+            lookup_bytes += self._start_request(*self._pending_queue.popleft())
 
-            queue = self._high_priority_queue or self._pending_queue
-            if not queue:
-                return
+    def _start_request(
+        self, request_id: PrefetchRequestId, spec: PrefetchTaskSpec
+    ) -> int:
+        """Start an admitted request, aborting it if its start fails.
+
+        Returns:
+            The worst-case load bytes the request adds to outstanding lookups.
+        """
+        try:
+            self._start_lookup_phase(request_id, spec)
+        except Exception:
+            logger.exception("Failed starting prefetch request %d", request_id)
             request = self._in_flight_requests.get(request_id)
-            if request is not None and request.phase == PrefetchPhase.LOOKUP:
-                lookup_bytes += request.get_max_load_bytes()
+            if request is not None:
+                self._abort_request(request)
+        request = self._in_flight_requests.get(request_id)
+        if request is not None and request.phase == PrefetchPhase.LOOKUP:
+            return request.get_max_load_bytes()
+        return 0
 
     def _can_admit_new_prefetch(
         self, spec: PrefetchTaskSpec, lookup_bytes: int
@@ -1270,7 +1287,7 @@ class PrefetchController(StorageControllerInterface):
         queue.
 
         Args:
-            spec: The request at the head of the pending queue.
+            spec: The queued request being considered.
             lookup_bytes: Worst-case load bytes for all outstanding lookups.
 
         Returns:
