@@ -58,6 +58,79 @@ and the directory drops every **L1** placement that instance reported.
 L2 placements survive — their bytes persist on disk across the
 reporter's restarts and leave only via `DELETE`.
 
+### A fence removes in parts
+
+A fence reads every placement of every key the instance held. With 64
+instances holding each key, an instance with 100,000 L1 keys costs
+6.4 million placement reads: seconds. Lookups take the same lock, on the
+HTTP event loop, so a fence that held the lock for all of it stopped
+every request for that long. `fence_instance` therefore works in three
+steps:
+
+```text
+lock:    take the instance's L1 key set out of the reverse index,
+         list the instance in _fencing                 <- the mark
+per part of FENCE_PART_SIZE (1000) placements read:
+  lock:    delete the instance's L1 placements from the next keys
+  no lock: HandoffLock.yield_to_waiters()               <- waiting threads run here
+last part, same hold: take the instance out of _fencing
+```
+
+- **The mark comes first.** From the first hold on, `lookup` and
+  `list_keys` leave out every L1 placement of an instance listed in
+  `_fencing`, removed or not. Without it, a lookup between two parts
+  could return a placement of the dead instance. The test is one set
+  lookup for each placement, and only while a fence is in progress.
+- **A part is counted in placements read**, not in keys: a key costs as
+  many reads as it has placements, and that is what the lock is held for.
+  One part holds the lock for about a millisecond.
+- **The lock is handed over between parts.** `threading.Lock` is not
+  fair: a thread that releases it and takes it again at once wins against
+  a thread that already waited, part after part. The directory lock is a
+  `HandoffLock` (`utils/handoff_lock.py`), which counts the threads that
+  wait; between two parts the fence stands aside until each of them has
+  had the lock. A lookup waits for one part (two, if it arrives while
+  the fence is between parts).
+- **Placements are deleted in place.** A new list for each key would be
+  a short-lived container for each of the instance's keys, and enough of
+  those make a full garbage collection, which stops every thread.
+- **Each key leaves the instance's key set as it is visited.** A key
+  whose last placement was removed is then freed in its own part. Freed
+  together when the set is dropped, a million keys hold the interpreter
+  lock for most of a second, and no thread runs.
+
+What the other readers see until the last part:
+
+| Read | During a fence |
+| --- | --- |
+| `lookup`, `list_keys` | no L1 placement of the instance, from the mark on |
+| `get_keys_across_object_groups`, `get_stored_keys_of_chunks` | may still name a key whose only placement is one not yet removed; `lookup` of that key returns no placement |
+| `blend_match` | may still match a chunk whose key is not yet removed (the claim leaves with the key) |
+| `stats` | the instance is out of `l1_keys_by_instance` from the mark on; the counts and bytes fall part by part |
+| `capture` | raises `CaptureConflictError`: a half-fenced directory is never saved |
+
+Batches of *other* instances are applied between parts. A batch of the
+*same* instance must not be: the fence would remove what it stored. The
+gate keeps the two apart ([ingest.md](../ingest.md)). `fence_instance`
+blocks its caller for the whole removal, so the gate's callers run it on
+a worker thread, not on the event loop.
+
+Measured on a laptop, with the fence started from an event loop as the
+health loop starts it, a second thread in `lookup`, and the event loop in
+`lookup` once each millisecond:
+
+| Directory | | Fence | Longest `lookup` | Longest stop of the event loop |
+| --- | --- | --- | --- | --- |
+| 100,000 keys, 64 L1 placements each; fence of one instance | before | 2.9 s | 2.6 s | 2.9 s |
+| | after | 3.0 to 8.4 s | 11 to 19 ms | 18 to 28 ms |
+| 1,000,000 keys; fence of the instance that holds each in L1 | before | 5.0 to 5.1 s | 1.9 to 2.0 s | 5.0 to 5.1 s |
+| | after | 4.5 to 4.7 s | 6 to 38 ms | 39 to 43 ms |
+
+The fence does the same work as before. What is left of the stop is the
+interpreter lock: the fence thread holds it for up to 5 ms at a time.
+With the parts but without the handoff, the longest `lookup` was 305 to
+325 ms: the fence took the lock again before the waiting thread ran.
+
 ## Token index (chunk hash → token ids + keys)
 
 The directory can answer "what token ids does this chunk hold?",
@@ -188,6 +261,12 @@ The L1 reverse index (`_l1_keys_by_instance`) is what makes
 `fence_instance` proportional to the instance's own keys instead of a
 full directory scan. The emitter's stream cursor is **not** here — it
 belongs to the gate ([ingest.md](../ingest.md)).
+
+`capture()` copies these maps a part at a time and releases the directory
+lock between parts, so lookups are served during a checkpoint. A version
+counter, incremented by `consume`, by every hold of `fence_instance` and
+by `restore`, tells the capture whether the parts are one state; see
+[persistence](../persistence/README.md#the-directory-is-copied-in-parts).
 
 Placement counts and reported logical bytes are maintained per tier alongside
 these mutations. They are derived state rather than checkpoint payload:

@@ -153,10 +153,20 @@ class EventGate(DurableComponent, MetricSource):
     broadcast, so an emitter's batches reach the consumers in admission
     order. Consumers must therefore not call back into the gate.
 
+    A fence is the exception: the consumers of a large instance take
+    seconds to remove what it held, and the gate's lock is released for
+    that time, so :meth:`stats`, :meth:`readmit_instance` and the batches
+    of other instances do not wait for it. What a fence holds back is the
+    instance it fences: a batch of that instance, or a second fence of
+    it, waits until the first fence has ended on every consumer. So a
+    consumer never sees a batch of an instance while it fences that
+    instance, and a fence never removes what a later batch stored.
+
     Args:
         broadcaster: Fan-out for admitted batches.
         quiesce: Held across every mutating call, so whoever captures
-            durable state never sees a half-applied batch.
+            durable state never sees a half-applied batch or a
+            half-finished fence.
     """
 
     def __init__(
@@ -166,6 +176,10 @@ class EventGate(DurableComponent, MetricSource):
         self._broadcaster = broadcaster
         self._cursors: dict[str, _StreamCursor] = {}
         self._departed: dict[str, int] = {}
+        # Instances whose fence is running on the consumers, with the
+        # gate's lock released.
+        self._fencing: set[str] = set()
+        self._fence_ended = threading.Condition(self._lock)
         # Acquired outside self._lock on every mutating path, so a capture
         # and an ingest take the two locks in the same order.
         self._quiesce = quiesce
@@ -178,6 +192,11 @@ class EventGate(DurableComponent, MetricSource):
         """Offer one batch to the consumers, applying incarnation
         fencing, ``seq`` dedup, and loss detection.
 
+        A batch of an instance whose fence is in progress waits for the
+        fence. The first batch of a new incarnation runs that fence
+        itself, on the calling thread, before it is broadcast: it returns
+        when the consumers have removed what the old incarnation held.
+
         Args:
             batch: The batch to offer.
 
@@ -186,6 +205,7 @@ class EventGate(DurableComponent, MetricSource):
             it was dropped.
         """
         with self._quiesce.applying(), self._lock:
+            self._wait_for_fence_of(batch.instance_id)
             result = self._admit(batch)
             if result == IngestResult.ADMITTED:
                 self._stats.batches_applied += 1
@@ -232,14 +252,21 @@ class EventGate(DurableComponent, MetricSource):
 
         For deregistration and heartbeat-timeout eviction.
 
+        Blocks until every consumer has removed what the instance held
+        (seconds for a large instance), and before that for as long as a
+        checkpoint holds the quiesce. Do not call it on the event loop;
+        :class:`~lmcache.v1.mp_coordinator.instance_departures.InstanceDepartures`
+        runs it on a worker thread.
+
         Args:
             instance_id: The departing instance.
         """
         with self._quiesce.applying(), self._lock:
-            self._broadcaster.fence_instance(instance_id)
+            self._wait_for_fence_of(instance_id)
             cursor = self._cursors.pop(instance_id, None)
             if cursor is not None:
                 self._departed[instance_id] = cursor.incarnation
+            self._fence(instance_id)
 
     def readmit_instance(self, instance_id: str) -> None:
         """Take L1 batches from ``instance_id`` again after it re-registers.
@@ -346,9 +373,35 @@ class EventGate(DurableComponent, MetricSource):
 
     # -- Internals ------------------------------------------------------------
 
+    def _wait_for_fence_of(self, instance_id: str) -> None:
+        """Return once no fence of ``instance_id`` is in progress. Call
+        holding ``self._lock``, which is released while waiting."""
+        while instance_id in self._fencing:
+            self._fence_ended.wait()
+
+    def _fence(self, instance_id: str) -> None:
+        """Fence ``instance_id`` on every consumer, with ``self._lock``
+        released for the duration.
+
+        Call holding the quiesce and ``self._lock``, with no fence of
+        ``instance_id`` in progress. While the lock is released the
+        instance is listed in ``self._fencing``, so no other thread
+        admits a batch of it, fences it, or changes its cursor: the
+        caller goes on as if it had held the lock throughout.
+        """
+        self._fencing.add(instance_id)
+        self._lock.release()
+        try:
+            self._broadcaster.fence_instance(instance_id)
+        finally:
+            self._lock.acquire()
+            self._fencing.discard(instance_id)
+            self._fence_ended.notify_all()
+
     def _admit(self, batch: CacheEventBatch) -> IngestResult:
         """Decide ``batch``'s fate and, if admitted, account its loss and
-        broadcast it. Call holding the quiesce and ``self._lock``."""
+        broadcast it. Call holding the quiesce and ``self._lock``, with no
+        fence of the batch's instance in progress."""
         departed = self._departed.get(batch.instance_id)
         if departed is not None:
             if batch.incarnation > departed:
@@ -365,7 +418,7 @@ class EventGate(DurableComponent, MetricSource):
             if batch.incarnation > cursor.incarnation:
                 # Restart: the emitter's memory is empty, so the L1
                 # facts its previous incarnation reported are void.
-                self._broadcaster.fence_instance(batch.instance_id)
+                self._fence(batch.instance_id)
                 cursor = None
             elif batch.seq <= cursor.last_seq:
                 return IngestResult.DUPLICATE
