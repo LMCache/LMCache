@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 use std::collections::BTreeMap;
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 #[pyclass(frozen, eq, hash, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyIdentity {
     chunk_hash: Vec<u8>,
@@ -45,7 +45,7 @@ impl ObjectKeyIdentity {
     /// Build the comparison key and enforce the Python identity's tag contract.
     #[new]
     #[pyo3(signature = (chunk_hash, kv_rank, model_name, object_group_id=BigInt::ZERO, cache_salt=None, tags=None))]
-    fn new(
+    pub(super) fn new(
         chunk_hash: Vec<u8>,
         kv_rank: BigInt,
         model_name: &Bound<'_, PyString>,

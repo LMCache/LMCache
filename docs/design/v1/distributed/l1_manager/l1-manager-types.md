@@ -15,6 +15,11 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 | `shadow.py` | `ShadowL1Manager` | none: borrowed views of a peer's bytes (`ShadowL1MemoryManager`) | the borrowed segment's | the borrowed segment, `SHADOW` |
 | `factory.py` | `create_l1_manager`, `create_l1_managers` | picks the subclass from `L1ManagerConfig` | | |
 
+The experimental `DRAM-RUST` type selects a PyO3 `RustDramL1Manager` directly.
+It reuses `L1MemoryManager` and the DRAM tags. A single index slot holds a
+writer or a published object, so even `allow_resident=True` cannot stage a
+second write. Listener removal waits for callbacks running on other threads.
+
 ## One medium per manager
 
 A manager has exactly one medium: `backend_type` (an `L1BackendType`:

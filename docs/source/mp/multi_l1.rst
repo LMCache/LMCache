@@ -11,8 +11,14 @@ Configuration
 
 Repeat ``--l1-manager`` in write-placement order. Each JSON object requires
 ``type``, a unique non-empty ``tag``, and ``size_gb`` (GiB). The types are
-``DRAM``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
+``DRAM``, ``DRAM-RUST``, ``DEVDAX``, ``GDS``, and ``SHADOW``, which takes no ``size_gb``.
 The ``_default`` tag is reserved for DRAM in this interface.
+
+For CPU smoke tests with the optional Rust extension, use
+``--l1-manager '{"type":"DRAM-RUST","tag":"host","size_gb":1}'``.
+This experimental private pool requires one writer per key and explicit
+completion. Release all views before unlocking. Use ``DRAM`` for asynchronous
+DMA, competing writers or lock expiry.
 
 For example, use a dedicated Device-DAX device and a GDS-capable directory:
 

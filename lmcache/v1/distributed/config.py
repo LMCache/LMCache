@@ -647,6 +647,25 @@ class DRAML1ManagerConfig(L1ManagerConfig):
 
 
 @dataclass
+class RustDRAML1ManagerConfig(L1ManagerConfig):
+    """A fixed private DRAM pool with a native Rust manager."""
+
+    @classmethod
+    def from_dict(
+        cls,
+        values: dict[str, object],
+        defaults: EvictionConfig | None,
+        read_ttl: int = 300,
+        write_ttl: int = 600,
+    ) -> "RustDRAML1ManagerConfig":
+        """Parse a fixed private DRAM pool with explicit lock completion."""
+        if _l1_bool(values, "use_lazy", False):
+            raise ValueError("DRAM-RUST requires a fixed private pool")
+        fields = {"use_lazy"}
+        return _parse_l1_common(cls, values, defaults, read_ttl, write_ttl, fields)
+
+
+@dataclass
 class DevDaxL1ManagerConfig(L1ManagerConfig):
     """A Device-DAX L1 whose whole pool lives on the device."""
 
@@ -1095,7 +1114,7 @@ def add_storage_manager_args(
         default=[],
         metavar="JSON",
         help=(
-            "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
+            "L1 JSON: type (DRAM, DRAM-RUST, DEVDAX, GDS, SHADOW), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
             "must follow an owned L1. Repeat for multiple L1s."
         ),
@@ -1389,11 +1408,13 @@ def parse_args_to_config(
         classes: dict[
             str,
             type[DRAML1ManagerConfig]
+            | type[RustDRAML1ManagerConfig]
             | type[DevDaxL1ManagerConfig]
             | type[GDSL1ManagerConfig]
             | type[ShadowL1ManagerConfig],
         ] = {
             "DRAM": DRAML1ManagerConfig,
+            "DRAM-RUST": RustDRAML1ManagerConfig,
             "DEVDAX": DevDaxL1ManagerConfig,
             "GDS": GDSL1ManagerConfig,
             "SHADOW": ShadowL1ManagerConfig,
@@ -1407,7 +1428,7 @@ def parse_args_to_config(
                 or values["type"] not in classes
             ):
                 raise ValueError(
-                    "--l1-manager requires type DRAM, DEVDAX, GDS or SHADOW"
+                    "--l1-manager requires type DRAM, DRAM-RUST, DEVDAX, GDS or SHADOW"
                 )
             l1_configs.append(
                 classes[values["type"]].from_dict(
@@ -1429,6 +1450,8 @@ def parse_args_to_config(
         if spdk_hugepage_mb:
             dram_l1_bytes = 0
             for cfg in l1_configs:
+                if isinstance(cfg, RustDRAML1ManagerConfig):
+                    raise ValueError("DRAM-RUST does not support SPDK hugepages")
                 if not isinstance(cfg, DRAML1ManagerConfig):
                     continue
                 if cfg.memory_config.use_lazy:
