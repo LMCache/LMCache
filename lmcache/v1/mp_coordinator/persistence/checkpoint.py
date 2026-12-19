@@ -27,7 +27,10 @@ from lmcache.v1.mp_coordinator.metric_sources import (
     MetricSource,
     register_metric_source,
 )
-from lmcache.v1.mp_coordinator.persistence.durable_component import DurableComponent
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    CaptureConflictError,
+    DurableComponent,
+)
 from lmcache.v1.mp_coordinator.persistence.quiesce import (
     DEFAULT_QUIESCE_TIMEOUT,
     QuiesceLock,
@@ -182,6 +185,12 @@ def save_checkpoint(
     That is why ``capture`` must return copies -- by the time the
     sections are encoded, the components they came from are moving again.
 
+    A component may release its own lock during its capture, so that it
+    serves reads while ingest is paused. If something wrote to it then
+    regardless, its capture raises
+    :class:`~lmcache.v1.mp_coordinator.persistence.durable_component.CaptureConflictError`
+    and this write is skipped: the stored checkpoint stays as it was.
+
     Failures are logged rather than raised: a checkpoint is an
     optimization, and a coordinator that dies because it could not write
     one is strictly worse than one that keeps serving.
@@ -210,7 +219,7 @@ def save_checkpoint(
         copy_seconds = copied_at - quiesced_at
         with store.open_write() as stream:
             size_bytes = _write_checkpoint(sections, stream)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, CaptureConflictError) as e:
         logger.warning("Failed to write checkpoint %s: %s", store.location(), e)
         # TimeoutError is an OSError; only one raised before ingest paused
         # is the quiesce's -- a later one came from the store.

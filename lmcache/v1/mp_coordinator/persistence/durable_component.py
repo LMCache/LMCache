@@ -26,6 +26,11 @@ class PersistenceType(str, Enum):
     METADATA = "metadata"
 
 
+class CaptureConflictError(Exception):
+    """A component's state was written while :meth:`DurableComponent.capture`
+    read it, so no consistent copy could be taken."""
+
+
 @runtime_checkable
 class DurableComponent(Protocol):
     """Coordinator state that outlives the process by serializing itself.
@@ -58,6 +63,12 @@ class DurableComponent(Protocol):
         returned reference would be serialized while the component is
         being mutated -- a torn section, or an iteration error, long
         after this returns.
+
+        Raises:
+            CaptureConflictError: If the state was written during the
+                capture and the copy would not be one consistent state.
+                Only a component that releases its lock during the copy
+                raises it.
         """
         ...
 
