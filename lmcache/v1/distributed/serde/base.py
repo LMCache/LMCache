@@ -13,14 +13,22 @@ interface automatically.
 """
 
 # Standard
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import abc
 
 # First Party
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.memory_management import MemoryObj
 
 SerdeTaskId = int
+
+ObjectGroupKindResolver = Callable[[ObjectKey], GroupKind | None]
+"""Maps an object key to its object group's declared kind
+(``AttnWindowDesc.group_kinds``), or ``None`` when its registration is
+unknown. The result depends only on the key's ``model_name``, ``kv_rank``
+(which packs the world size) and ``object_group_id``."""
 
 
 @dataclass
@@ -50,6 +58,13 @@ class Serializer(abc.ABC):
 
     Defines the pure transform from KV-shaped data to serialized bytes.
     """
+
+    requires_object_group_kind: bool = False
+    """Whether the encoding depends on the object group's kind (see
+    :meth:`set_object_group_kind_resolver`). Codecs that set it make the L2
+    wrapper resolve every key's kind at task submission, and fail tasks of
+    models that are no longer registered; content-agnostic codecs leave it
+    ``False`` and keep accepting such tasks."""
 
     @abc.abstractmethod
     def serialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> int:
@@ -84,12 +99,44 @@ class Serializer(abc.ABC):
         """
         raise NotImplementedError
 
+    def estimate_serialized_size_for_key(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey
+    ) -> int:
+        """Return the temp-buffer size for one object of ``key``'s group.
+
+        Codecs whose output size depends on the object group's kind (see
+        :meth:`set_object_group_kind_resolver`) override this; the default
+        ignores ``key``.
+
+        Args:
+            layout_desc: Memory layout of the source KV data.
+            key: Object key the buffer is allocated for.
+
+        Returns:
+            Number of bytes to allocate for the temp buffer.
+        """
+        return self.estimate_serialized_size(layout_desc)
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        """Install the resolver that maps an object key to its group's kind.
+
+        Codecs that treat recurrent state differently from attention KV
+        override this; content-agnostic serdes ignore it.
+
+        Args:
+            resolver: Maps a key to its object group's kind.
+        """
+        return None
+
 
 class Deserializer(abc.ABC):
     """Sync deserializer — users implement this.
 
     Defines the pure transform from serialized bytes to KV-shaped data.
     """
+
+    requires_object_group_kind: bool = False
+    """See :attr:`Serializer.requires_object_group_kind`."""
 
     @abc.abstractmethod
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
@@ -102,6 +149,16 @@ class Deserializer(abc.ABC):
                  serdes ignore it.
         """
         raise NotImplementedError
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        """Install the resolver that maps an object key to its group's kind.
+
+        See :meth:`Serializer.set_object_group_kind_resolver`.
+
+        Args:
+            resolver: Maps a key to its object group's kind.
+        """
+        return None
 
 
 # ============================================================================
@@ -216,6 +273,47 @@ class SerdeProcessor(abc.ABC):
         any safety margin. See :meth:`Serializer.estimate_serialized_size`.
         """
         raise NotImplementedError
+
+    def estimate_serialized_size_for_keys(
+        self, layout_desc: MemoryLayoutDesc, keys: Sequence[ObjectKey]
+    ) -> int:
+        """Return one temp-buffer size that fits every object in ``keys``.
+
+        The default ignores ``keys``; processors whose codecs size by object
+        group kind override it.
+
+        Args:
+            layout_desc: Memory layout shared by the objects of ``keys``.
+            keys: Object keys the buffers are allocated for.
+
+        Returns:
+            Number of bytes to allocate per temp buffer.
+        """
+        return self.estimate_serialized_size(layout_desc)
+
+    @property
+    def requires_object_group_kind(self) -> bool:
+        """Whether this processor's codecs need each key's object group kind.
+
+        When ``True``, :class:`SerdeL2AdapterWrapper` resolves the kinds at
+        task submission, installs them through
+        :meth:`set_object_group_kind_resolver`, and fails tasks whose kind is
+        unknown. When ``False`` (the default) kinds are never resolved, so
+        tasks of an unregistered model still run. See
+        :attr:`Serializer.requires_object_group_kind`.
+        """
+        return False
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        """Install the resolver that maps an object key to its group's kind.
+
+        See :meth:`Serializer.set_object_group_kind_resolver`. The default
+        ignores it.
+
+        Args:
+            resolver: Maps a key to its object group's kind.
+        """
+        return None
 
     # ----- Lifecycle -----
 

@@ -16,12 +16,19 @@ from typing import Callable, Optional
 import select
 import time
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde import (
     AsyncSerdeProcessor,
     Deserializer,
     Serializer,
+)
+from lmcache.v1.distributed.serde.fp8 import (
+    Fp8QuantizationDeserializer,
+    Fp8QuantizationSerializer,
 )
 from lmcache.v1.platform import consume_fd
 
@@ -254,5 +261,27 @@ def test_serialize_skips_narrowing_when_serializer_returns_non_int() -> None:
         # Task still succeeds; narrowing was skipped, not attempted.
         assert processor.query_serialize_result(task_id) is True
         assert dst.used_sizes == [], "must not call set_used_size with a non-int"
+    finally:
+        processor.close()
+
+
+@pytest.mark.parametrize(
+    ("codecs", "expected"),
+    [
+        ((_FakeSerializer(), _FakeDeserializer()), False),
+        ((Fp8QuantizationSerializer(), Fp8QuantizationDeserializer()), True),
+        ((Fp8QuantizationSerializer(), _FakeDeserializer()), True),
+    ],
+    ids=["content_agnostic", "fp8", "kind_aware_serializer_only"],
+)
+def test_requires_object_group_kind_follows_its_codecs(
+    codecs: tuple[Serializer, Deserializer], expected: bool
+) -> None:
+    """The processor needs object group kinds iff one of its codecs opts in;
+    content-agnostic codecs never do, so their tasks never depend on a
+    model's registration."""
+    processor = AsyncSerdeProcessor(*codecs)
+    try:
+        assert processor.requires_object_group_kind is expected
     finally:
         processor.close()
