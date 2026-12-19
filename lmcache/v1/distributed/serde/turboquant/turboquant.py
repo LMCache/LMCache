@@ -622,6 +622,11 @@ class TurboQuantSerializer(Serializer):
             dst_view = dst_flat[offset : offset + compressed_bytes].view(
                 *compressed_shape
             )
+            tail_tokens = num_tokens % cfg.block_size
+            if tail_tokens:
+                dst_view[:, -1, tail_tokens:].zero_()
+            if cfg.slot_size != cfg.slot_size_aligned:
+                dst_view[..., cfg.slot_size :].zero_()
             slot_mapping = _make_slot_mapping(num_tokens, cuda_device)
 
             # LMCache layout: [2, L, T, hidden_dim]
