@@ -30,11 +30,14 @@ from lmcache.v1.distributed.api import (
 # re-RoPE reused KV from the wrong source position.
 UNKNOWN_TOKEN_OFFSET = -1
 
-CACHE_EVENT_SCHEMA_VERSION = 1
+CACHE_EVENT_SCHEMA_VERSION = 2
 """Version of the cache-event wire shape: :class:`CacheEventBatch` as carried
 by ``POST /events``. Bumped when a field is added, removed or changes meaning,
 so an ``events``-level trace file names the shape its records hold and a
-replayer can refuse one it does not understand."""
+replayer can refuse one it does not understand.
+
+Version 2: ``CacheEventBatch.dropped_events`` also counts events the
+EventBus discarded."""
 
 
 class CacheEventType(str, Enum):
@@ -202,12 +205,17 @@ class CacheEventBatch:
             all sharing a revision, so the consumer can tell a fresh
             declaration from a continuation and drop compartments the new
             one omits.
-        dropped_events: Events (entries) this emitter incarnation had
-            dropped before they reached the coordinator, as of when the
-            batch was built: a full Kafka buffer, a failed delivery, a
-            failed HTTP post. Cumulative, so a loss is reported by the
-            next batch that does get through. ``0`` from emitters that do
-            not report it.
+        dropped_events: What this emitter incarnation had dropped before
+            it reached the coordinator, as of when the batch was built:
+            entries the sink failed to deliver (a full Kafka buffer, a
+            failed delivery, a failed HTTP post) plus events of any type
+            the EventBus discarded on overflow. The two parts use
+            different units (an entry is one key; a bus event may carry
+            many keys or none), so an increase says that a loss happened,
+            not exactly how much. Cumulative, so a loss is reported by
+            the next batch that does get through. ``0`` from emitters
+            that do not report it. Schema version 1 counted sink entries
+            only.
     """
 
     instance_id: str
