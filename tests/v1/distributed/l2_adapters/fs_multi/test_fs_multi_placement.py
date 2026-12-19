@@ -150,6 +150,30 @@ def test_restoring_a_key_never_duplicates_files(disk_dirs: list[Path]) -> None:
         assert (disk / encode_fs_filename(key)).read_bytes() == payload
 
 
+def test_dedup_hit_backfills_the_index(disk_dirs: list[Path]) -> None:
+    # A foreign file: present but never looked up and not seen by the
+    # startup scan.  Storing its key must adopt it into the index as
+    # well (design: "index + LRU entry"), not only into the per-disk LRU
+    # — otherwise every later lookup re-probes every disk and
+    # submit_touch cannot find the key.
+    adp = FSMultiL2Adapter(_config(disk_dirs, random_seed=0))
+    try:
+        foreign = _key(9)
+        payload = b"x" * 32
+        (disk_dirs[2] / encode_fs_filename(foreign)).write_bytes(payload)
+
+        _store_and_wait(adp, [foreign], [b"y" * 32])
+
+        # The dedup skipped the write: the existing file is untouched.
+        assert (
+            (disk_dirs[2] / encode_fs_filename(foreign)).read_bytes() == payload
+        )
+        # White-box: the adoption wrote the index entry.
+        assert adp._key_disk.get(foreign) == 2
+    finally:
+        adp.close()
+
+
 def _long_key() -> ObjectKey:
     """A key whose encoded name exceeds NAME_MAX and falls back to the
     digest form, as in the fs adapter's filename tests."""

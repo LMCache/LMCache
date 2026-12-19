@@ -317,7 +317,8 @@ Placement and consistency:
     statistical assertion; the exact pick sequence is deliberately not
     pinned;
 11. storing the same key twice leaves exactly one file across all disks
-    (cross-disk dedup);
+    (cross-disk dedup); a dedup hit that did not go through a lookup
+    still back-fills the key -> disk index;
 12. the on-disk file name equals `encode_fs_filename(key)`.
 
 Round trip:

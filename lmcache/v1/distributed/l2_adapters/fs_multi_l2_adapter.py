@@ -778,8 +778,13 @@ class FSMultiL2Adapter(L2AdapterInterface):
     def _adopt(self, disk: int, key: ObjectKey, size: int) -> None:
         """Track a file found on disk that this process did not write.
 
-        A dedup hit on an already-tracked key only refreshes recency.
+        Both the index and the LRU entry are written (design: "index +
+        LRU entry ``(size, owned=False)``"), so a dedup hit that never
+        went through a lookup still leaves ``_key_disk`` and
+        ``_disk_lru`` consistent.  A dedup hit on an already-tracked key
+        only refreshes recency.
         """
+        self._key_disk[key] = disk
         lru = self._disk_lru[disk]
         if key in lru:
             lru.move_to_end(key)
