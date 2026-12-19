@@ -12,7 +12,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
-from lmcache.v1.platform.devices.xpu.device_ops import XpuDeviceOps
+from lmcache.v1.platform.devices.xpu.device_ops import XpuDeviceOps, _XpuTorchDeviceOps
 
 if TYPE_CHECKING:
     # First Party
@@ -53,6 +53,14 @@ class XpuDeviceSpec(DeviceSpec):
 
     @property
     def ops_cls(self) -> type[DeviceOps]:
+        try:
+            # First Party
+            import lmcache.xpu_ops  # noqa: F401
+        except ModuleNotFoundError as exc:
+            if exc.name != "lmcache.xpu_ops":
+                raise
+            logger.warning("lmcache.xpu_ops is absent. Using XPU Torch operations.")
+            return _XpuTorchDeviceOps
         return XpuDeviceOps
 
     @property

@@ -84,10 +84,6 @@ def _synchronize_npu_stream_pointer(stream_ptr: int) -> None:
 class NpuDeviceOps(DeviceOps):
     device_type: ClassVar[str] = "npu"
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._block_transfer_kernel: Callable[..., None] | None = None
-
     def ensure_native(self) -> None:
         """Load and bind the in-tree ``lmcache.npu_ops`` extension.
 
@@ -122,7 +118,9 @@ class NpuDeviceOps(DeviceOps):
                 "NPU MP ops require the in-tree lmcache.npu_ops extension; "
                 "rebuild LMCache with BUILD_WITH_ASCEND=1 (CANN + torch_npu)."
             ) from exc
-        self._block_transfer_kernel = native.multi_layer_block_kv_transfer
+        self._block_transfer_kernel: Callable[..., None] = (
+            native.multi_layer_block_kv_transfer
+        )
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
 
@@ -153,7 +151,7 @@ class NpuDeviceOps(DeviceOps):
             isinstance(chunk, torch.Tensor) for chunk in lmcache_objects_ptrs
         )
         # shortcut: {2,13,16,17} stay on npu_ops; widen only for unaligned tensors.
-        if self._block_transfer_kernel is None or (
+        if (
             engine_kv_format not in _NATIVE_BLOCK_TRANSFER_FORMATS
             and is_tensor_transfer
         ):
