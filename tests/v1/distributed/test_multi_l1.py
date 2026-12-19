@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
+import dataclasses
 import logging
 
 # Third Party
@@ -30,7 +31,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1MemoryInfo
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -43,8 +44,11 @@ from tests.v1.distributed.utils import (
     SCRIPTED_WRITE_POLICY,
     ScriptedWritePolicy,
     delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
     single_row_spec,
 )
+import lmcache.v1.distributed.storage_manager as storage_manager_module
 import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
@@ -57,6 +61,11 @@ StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
 def key(index: int) -> ObjectKey:
     """Return a deterministic test key."""
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "overflow-test", 0)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -90,7 +99,7 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
             )
         )
         stores.append(store)
-        managers = tuple(cast(BaseL1Manager, m) for m in store.l1_managers())
+        managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(store))
         return store, managers
 
     yield create
@@ -312,12 +321,6 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
             operation([key(1)], l1_owners={key(1): UNREGISTERED_L1})
         with pytest.raises(ValueError, match="registered L1 owner"):
             operation([key(1)], l1_owners={})
-    assert store.l1_managers() == list(managers)
-    # The owner id on an object leads to its L1's memory tags.
-    for manager in managers:
-        assert store.get_l1_memory_tags(manager.l1_manager_id) == DRAM_LOCAL
-    with pytest.raises(LookupError):
-        store.get_l1_memory_tags(UNREGISTERED_L1)
     # Two DRAM L1s are ambiguous for a tag lookup; no L1 is CXL.
     with pytest.raises(ValueError, match="found 2"):
         store.get_l1_manager_by_tags(DRAM_LOCAL)
@@ -336,6 +339,93 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     assert store.get_l1_usage() == (0, 8192)
     assert set(store.report_status()["l1_managers"]) == {"_default", "l1-1"}
     store.publish_capacity()
+
+
+@pytest.mark.parametrize("sizes", [(8192,), (8192, 16384)])
+def test_describe_l1_memory_keys_each_l1_by_the_owner_id_it_reports(
+    storage_factory: StorageFactory, sizes: tuple[int, ...]
+) -> None:
+    """The description names each L1 by the id writes, prefetches and objects use."""
+    store, _ = storage_factory(sizes, ROUND_ROBIN_WRITE_POLICY)
+    described = store.describe_l1_memory()
+    assert len(described) == len(sizes)
+    # Round-robin placement puts one key in each L1.
+    keys = [key(i) for i in range(len(sizes))]
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert set(owners.values()) == set(described)
+    assert {k: o.get_l1_manager() for k, o in objects.items()} == owners
+    store.finish_write(list(objects), owners)
+    result = store.query_prefetch_status(
+        store.submit_prefetch_task(
+            single_row_spec(keys, LAYOUT, allowed_l2_memory_tags=frozenset())
+        )
+    )
+    assert result is not None and result.l1_owners == owners
+    store.finish_read(keys, l1_owners=result.l1_owners)
+
+
+def test_describe_l1_memory_reports_the_tags_and_buffer_of_each_l1(
+    storage_factory: StorageFactory,
+) -> None:
+    """Each entry carries its own L1's memory tags and registerable buffer."""
+    store, _ = storage_factory((8192, 16384), ROUND_ROBIN_WRITE_POLICY)
+    described = store.describe_l1_memory()
+    assert all(info.memory_tags == DRAM_LOCAL for info in described.values())
+    descs = {owner: info.memory_desc for owner, info in described.items()}
+    assert sorted(d.size for d in descs.values() if d is not None) == [8192, 16384]
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
+    # Each object lies inside the buffer described under its owner id.
+    for k, obj in objects.items():
+        desc = descs[owners[k]]
+        assert desc is not None and obj.tensor is not None
+        assert desc.ptr <= obj.tensor.data_ptr() < desc.ptr + desc.size
+    store.abort_write(list(objects), owners)
+
+
+def test_describe_l1_memory_reports_an_l1_without_a_buffer_as_none(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An L1 that exposes no registerable buffer is described with no buffer."""
+    cxl = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+    create = storage_manager_module.create_l1_managers
+
+    def create_with_unregisterable_second(
+        configs: list[L1ManagerConfig],
+    ) -> list[L1ManagerInterface]:
+        managers = create(configs)
+        monkeypatch.setattr(managers[1], "get_l1_memory_desc", lambda: None)
+        monkeypatch.setattr(managers[1], "get_memory_tags", lambda: cxl)
+        return managers
+
+    monkeypatch.setattr(
+        storage_manager_module, "create_l1_managers", create_with_unregisterable_second
+    )
+    store, (primary, second) = storage_factory((8192, 8192))
+    described = store.describe_l1_memory()
+    assert described[second.l1_manager_id] == L1MemoryInfo(
+        memory_tags=cxl, memory_desc=None
+    )
+    assert described[primary.l1_manager_id].memory_tags == DRAM_LOCAL
+    assert described[primary.l1_manager_id].memory_desc is not None
+
+
+def test_describe_l1_memory_is_a_snapshot_the_caller_owns(
+    storage_factory: StorageFactory,
+) -> None:
+    """Entries are immutable and a changed result does not change later calls."""
+    store, _ = storage_factory((8192, 8192))
+    described = store.describe_l1_memory()
+    info = next(iter(described.values()))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        info.memory_tags = MemoryTags(  # type: ignore[misc]
+            MemorySegment.CXL, MemoryResidency.LOCAL
+        )
+    described.clear()
+    again = store.describe_l1_memory()
+    assert len(again) == 2
+    assert {o: i.memory_tags for o, i in again.items()} == {
+        o: i.memory_tags for o, i in store.describe_l1_memory().items()
+    }
 
 
 def test_reads_without_owners_fan_out_with_a_warning(

@@ -57,13 +57,14 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
 
 ## Addressing a particular L1
 
-Callers never hold a "the L1" reference. `StorageManager.l1_managers()`
-returns every manager in placement order and
-`StorageManager.get_l1_manager_by_tags(tags)` the one manager whose
-`get_memory_tags()` equal `tags` (`ValueError` for zero or several; see
-[memory_tags.md](memory_tags.md)). The P2P controller uses the latter to find
-the local DRAM pool whose buffer the transfer channel registers; the
-Device-DAX reconfigure routes use it to find the `(CXL, LOCAL)` L1.
+Callers never hold a "the L1" reference. `StorageManager.describe_l1_memory()`
+returns the memory tags and buffer of every L1, in placement order, keyed by
+L1 owner id; the P2P controller finds the local DRAM pool whose buffer the
+transfer channel registers in it. `StorageManager.get_l1_manager_by_tags(tags)`
+returns the one manager whose `get_memory_tags()` equal `tags` (`ValueError`
+for zero or several; see [memory_tags.md](memory_tags.md)): the Device-DAX
+reconfigure routes use it to find the `(CXL, LOCAL)` L1, and the P2P write
+path to reach the local DRAM pool.
 
 ## Tests
 

@@ -154,10 +154,33 @@ controller's decision.
 
 The CLI configures one or more L1 managers; `StorageManager.__init__` builds
 them with `create_l1_managers(config.l1_manager_configs)` and owns their
-lifetime. `l1_managers()` returns them in placement order and
-`get_l1_manager_by_tags(tags)` the one manager with the given memory tags
-(`ValueError` for zero or several matches). Reporting and memory checks
-include every configured manager, a shadow L1 of borrowed views among them
+lifetime. The manager objects do not leave `lmcache/v1/distributed/`: the
+controllers and policies of this package receive them at construction, and
+code outside the package reads one read-only description instead,
+`describe_l1_memory()`:
+
+```python
+described = storage_manager.describe_l1_memory()
+# {L1ManagerId(0): L1MemoryInfo(memory_tags=MemoryTags(DRAM, LOCAL),
+#                               memory_desc=L1MemoryDesc(ptr=..., size=...)),
+#  L1ManagerId(1): L1MemoryInfo(memory_tags=MemoryTags(GDS, LOCAL),
+#                               memory_desc=None)}
+```
+
+It answers the one question callers outside the package have about L1:
+which L1 memories exist, under which owner id, with which memory tags and
+which registerable buffer. That covers the DMA contexts (tags by owner id),
+the P2P transfer channel (the buffer of the one `(DRAM, LOCAL)` L1) and the
+cache-control delete (the set of L1 tags). Entries are in placement order and
+keyed by the owner id that `reserve_write`, `PrefetchResult.l1_owners` and
+`MemoryObj.get_l1_manager()` report. L1s are never added or removed at
+runtime (`add_l1_devdax_device` grows the existing Device-DAX L1), so the
+ids and tags do not change and callers may keep them; `memory_desc` is read
+at call time, and the `stable_registration_size` of a lazily growing L1 can
+be larger on a later call. `get_l1_manager_by_tags(tags)` still returns the
+one manager with the given memory tags (`ValueError` for zero or several
+matches) for the P2P write path. Reporting and memory checks include every
+configured manager, a shadow L1 of borrowed views among them
 (`l1_manager/l1-manager-types.md`, "Shadow L1").
 
 `reserve_write(keys, layout)` asks the configured `WritePolicy`
@@ -229,7 +252,8 @@ another L1 has gained a copy of the same key in the meantime:
 retained = [...]                                   # keys the prefetch read-locked
 owners = ctx.get_read_owners(request_id)           # None on a single L1
 if owners is None:
-    only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+    # Read once per module: the ids never change.
+    (only_l1,) = storage_manager.describe_l1_memory()
     release = dict.fromkeys(retained, only_l1)
 else:
     release = {k: owners[k] for k in retained}
@@ -336,8 +360,9 @@ Prometheus gauges distinguish managers by `l1_tag` and `backend`; L1 operation
 counters and optional lifecycle histograms include `l1_tag`. Lifecycle sampling
 tracks `(tag, key)` so one copy's eviction cannot end another copy's lifetime.
 Single-L1 status aliases remain. P2P startup still requires a single DRAM L1
-(`l1_exposes_single_memory_region`); the P2P controller resolves it with
-`get_l1_manager_by_tags((DRAM, LOCAL))`, registers its `get_l1_memory_desc()`
-with the transfer channel, and keeps its lookups and reads owner-less. The
+(`l1_exposes_single_memory_region`); the P2P controller finds it as the
+`(DRAM, LOCAL)` entry of `describe_l1_memory()`, registers its `memory_desc`
+with the transfer channel, and passes its id as the L1 owner of the keys its
+lookups read and unlock. The
 `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
 (`_devdax_l1()`), answering `409` when there is none or more than one.

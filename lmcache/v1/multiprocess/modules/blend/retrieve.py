@@ -578,9 +578,9 @@ class RetrieveMixin:
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                # A single L1 holds every read lock.
-                storage_manager = self._ctx.storage_manager
-                only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+                # Without the lookup's owners, release on the first L1 in
+                # placement order: the only one on a single-L1 server.
+                only_l1 = next(iter(self._ctx.storage_manager.describe_l1_memory()))
                 release_owners = dict.fromkeys(release_keys, only_l1)
             else:
                 release_owners = {k: l1_owners[k] for k in release_keys}

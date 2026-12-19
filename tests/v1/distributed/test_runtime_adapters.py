@@ -58,6 +58,8 @@ from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2AdapterConfig,
 )
 from tests.v1.distributed.utils import (
+    l1_managers_of,
+    record_l1_managers,
     should_use_lazy_alloc,
     single_row_spec,
     wait_for_prefetch_result,
@@ -168,6 +170,11 @@ def lend_keys(
     assert adapter.get_local_borrow_count() == len(keys)
     assert result.l1_owners is not None
     return adapter, result.l1_owners
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -437,7 +444,7 @@ class TestStorageManagerRuntimeAdapters:
         monkeypatch.setattr(
             second, "close", lambda: (closed.append("second"), original_second_close())
         )
-        (l1_manager,) = sm.l1_managers()
+        (l1_manager,) = l1_managers_of(sm)
         original_l1_close = l1_manager.close
         monkeypatch.setattr(
             l1_manager, "close", lambda: (closed.append("l1"), original_l1_close())
@@ -529,12 +536,10 @@ class TestStorageManagerRuntimeAdapters:
             assert set(status["store_controllers"]) == {"_default", "shadow"}
             assert set(status["l1_eviction_controllers"]) == {"_default", "shadow"}
             assert status["is_healthy"]
-            assert (
-                sm.get_l1_manager_by_tags(
-                    MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)
-                ).config.tag
-                == "shadow"
-            )
+            assert {i.memory_tags for i in sm.describe_l1_memory().values()} == {
+                MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+                MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),
+            }
             adapter_id = sm.add_l2_adapter(BorrowingMockL2AdapterConfig())
             assert set(sm.report_status()["l1_managers"]) == {"_default", "shadow"}
             sm.delete_l2_adapter(adapter_id)
@@ -679,7 +684,7 @@ def with_peer_adapter(config: StorageManagerConfig) -> StorageManagerConfig:
 def spy_on_l1_close(sm: StorageManager, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record each L1 manager close in the returned list."""
     closed: list[str] = []
-    for manager in sm.l1_managers():
+    for manager in l1_managers_of(sm):
         original = manager.close
 
         def recording_close(original: Callable[[], None] = original) -> None:

@@ -28,6 +28,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2AdapterConfig,
 )
@@ -89,6 +90,16 @@ def test_transfer_channel_address_validity():
 # ============================================================================
 
 
+def _describe_p2p_l1(ctx: MagicMock) -> None:
+    """Make the storage manager describe one local DRAM L1 with a buffer."""
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(_L1_ID): L1MemoryInfo(
+            memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            memory_desc=MagicMock(),
+        )
+    }
+
+
 def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
@@ -96,7 +107,7 @@ def _make_controller() -> tuple[P2PController, MagicMock]:
     ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = (
         _READ_TTL
     )
-    ctx.storage_manager.get_l1_manager_by_tags.return_value.l1_manager_id = _L1_ID
+    _describe_p2p_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(),
@@ -792,6 +803,7 @@ def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     """A lease must leave time for one read: the controller closes the
     transfer channel it opened and raises."""
     ctx = MagicMock()
+    _describe_p2p_l1(ctx)
     l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
     l1_manager.config.read_ttl_seconds = 10.0
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
