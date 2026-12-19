@@ -128,7 +128,12 @@ fn identity(key: &Bound<'_, PyAny>) -> PyResult<ObjectKeyIdentity> {
 impl RustDramL1Manager {
     fn bytes(&self, py: Python<'_>, filter: fn(&Entry) -> bool) -> usize {
         let index = self.index.lock_py_attached(py).unwrap();
-        index.entries.values().filter(|e| filter(e)).map(|e| e.size).sum()
+        index
+            .entries
+            .values()
+            .filter(|e| filter(e))
+            .map(|e| e.size)
+            .sum()
     }
 
     fn with_listener_lock<T>(
@@ -173,7 +178,12 @@ impl RustDramL1Manager {
         })
     }
 
-    fn free_buffers(&self, py: Python<'_>, index: MutexGuard<'_, Index>, buffers: Keys) -> PyResult<()> {
+    fn free_buffers(
+        &self,
+        py: Python<'_>,
+        index: MutexGuard<'_, Index>,
+        buffers: Keys,
+    ) -> PyResult<()> {
         if buffers.is_empty() {
             return Ok(());
         }
@@ -209,25 +219,29 @@ impl RustDramL1Manager {
         let mut changes = Vec::with_capacity(validated.len());
         for (id, key) in validated {
             let mut buffer = None;
-            let result = index.entries.get(&id).ok_or("KEY_NOT_EXIST").and_then(|entry| {
-                let mut staged = Entry {
-                    key: entry.key.clone_ref(py),
-                    buffer: entry.buffer.clone_ref(py),
-                    writer: entry.writer.clone(),
-                    readers: entry.readers,
-                    temporary: entry.temporary,
-                    prefetched: entry.prefetched,
-                    size: entry.size,
-                };
-                let remove = staged.apply(&op)?;
-                if !(matches!(op, Op::Publish(_, 0)) && staged.temporary) {
-                    done.push(key.clone_ref(py));
-                }
-                if !remove {
-                    buffer = Some(staged.buffer.clone_ref(py));
-                }
-                Ok((!remove).then_some(staged))
-            });
+            let result = index
+                .entries
+                .get(&id)
+                .ok_or("KEY_NOT_EXIST")
+                .and_then(|entry| {
+                    let mut staged = Entry {
+                        key: entry.key.clone_ref(py),
+                        buffer: entry.buffer.clone_ref(py),
+                        writer: entry.writer.clone(),
+                        readers: entry.readers,
+                        temporary: entry.temporary,
+                        prefetched: entry.prefetched,
+                        size: entry.size,
+                    };
+                    let remove = staged.apply(&op)?;
+                    if !(matches!(op, Op::Publish(_, 0)) && staged.temporary) {
+                        done.push(key.clone_ref(py));
+                    }
+                    if !remove {
+                        buffer = Some(staged.buffer.clone_ref(py));
+                    }
+                    Ok((!remove).then_some(staged))
+                });
             let status = match result {
                 Err(error) => error,
                 Ok(change) => {
@@ -255,9 +269,7 @@ impl RustDramL1Manager {
         match op {
             Op::Read(0) | Op::Abort(_) | Op::Delete(_) => {}
             Op::Publish(_, 0) => self.enqueue("on_l1_keys_write_finished", done),
-            Op::Publish(_, _) => {
-                self.enqueue("on_l1_keys_finish_write_and_reserve_read", done)
-            }
+            Op::Publish(_, _) => self.enqueue("on_l1_keys_finish_write_and_reserve_read", done),
             Op::Read(_) => self.enqueue("on_l1_keys_reserved_read", done),
             Op::Release(_) => self.enqueue("on_l1_keys_read_finished", done),
         }
@@ -425,7 +437,11 @@ impl RustDramL1Manager {
     #[pyo3(signature=(force=false))]
     fn clear(&self, py: Python<'_>, force: bool) -> PyResult<()> {
         let index = self.index.lock_py_attached(py).unwrap();
-        let keys = index.entries.values().map(|e| e.key.clone_ref(py)).collect();
+        let keys = index
+            .entries
+            .values()
+            .map(|e| e.key.clone_ref(py))
+            .collect();
         drop(index);
         self.delete(py, keys, force)?;
         Ok(())
@@ -508,7 +524,11 @@ impl RustDramL1Manager {
         let status = PyDict::new(py);
         let (used, total) = self.get_memory_usage(py)?;
         let index = self.index.lock_py_attached(py).unwrap();
-        let writes = index.entries.values().filter(|e| e.writer.is_some()).count();
+        let writes = index
+            .entries
+            .values()
+            .filter(|e| e.writer.is_some())
+            .count();
         let reads = index.entries.values().filter(|e| e.readers > 0).count();
         status.set_item("implementation", "rust")?;
         status.set_item("rust_core_loaded", true)?;
@@ -531,7 +551,11 @@ impl RustDramL1Manager {
                 drop(index);
                 py.detach(|| {
                     let index = self.index.lock().unwrap();
-                    drop(self.close_finished.wait_while(index, |i| i.close_result.is_none()).unwrap());
+                    drop(
+                        self.close_finished
+                            .wait_while(index, |i| i.close_result.is_none())
+                            .unwrap(),
+                    );
                 });
                 let index = self.index.lock_py_attached(py).unwrap();
                 return match index.close_result.as_ref().unwrap() {
@@ -545,7 +569,11 @@ impl RustDramL1Manager {
         // Allow Python free calls on other threads to finish while we wait.
         py.detach(|| {
             let pending = self.pending_frees.lock().unwrap();
-            drop(self.frees_finished.wait_while(pending, |n| *n != 0).unwrap());
+            drop(
+                self.frees_finished
+                    .wait_while(pending, |n| *n != 0)
+                    .unwrap(),
+            );
         });
         let result = (|| -> PyResult<()> {
             let buffers: Vec<_> = entries.into_values().map(|entry| entry.buffer).collect();
