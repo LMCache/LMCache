@@ -103,8 +103,6 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
     std::vector<uint8_t> ok;  // per-key result, moved into the Completion
     size_t next_idx = 0;
     size_t remaining = 0;
-    bool any_failed = false;  // set by lookups; reads fail per key instead
-    std::string first_error;
   };
   using PoolQueue = std::deque<std::shared_ptr<PoolBatch>>;
 
