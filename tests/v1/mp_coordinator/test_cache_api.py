@@ -85,6 +85,24 @@ def test_prefetch_unknown_instance_returns_404():
         assert prefetch.stats().requests_submitted["unknown_server"] == 1
 
 
+def test_prefetch_rejected_engine_returns_502() -> None:
+    def reject(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["engine_id"] == "unknown"
+        return httpx.Response(503, json={"detail": "unknown engine_id"})
+
+    with _client() as client:
+        client.post(
+            "/instances",
+            json={"instance_id": "mp-1", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        client.app.state.outbound_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(reject)
+        )
+        body = _prefetch_body("mp-1") | {"engine_id": "unknown"}
+        resp = client.post("/cache/prefetches", json=body)
+        assert resp.status_code == 502
+
+
 @pytest.mark.parametrize("selector", [{}, {"engine_id": "replica-b"}])
 def test_prefetch_submit_then_status_proxy(selector: dict[str, str]) -> None:
     """A registered target: submit relays the server's request_id, and the

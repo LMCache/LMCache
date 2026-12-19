@@ -133,6 +133,21 @@ def test_a_model_without_separate_groups_still_warms_its_one_group():
     assert [row.object_group_id for row in storage.rows] == [0, 0]
 
 
+def test_explicit_engine_overrides_legacy_layout_for_one_request() -> None:
+    registry = LayoutDescRegistry()
+    legacy, selected = _layout(8), _layout(16)
+    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3")
+    registry.register("m", 2, selected, len(TOKENS), "blake3", engine_id="b")
+    service, storage = _service(registry)
+
+    reply = service.submit("m", 2, TOKENS, "alice", Tier.L2, Tier.L1, engine_id="b")
+    assert reply["chunks"] == 1
+    assert [row.layout_desc for row in storage.rows] == [selected, selected]
+
+    assert _submit(service)["chunks"] == CHUNKS
+    assert [row.layout_desc for row in storage.rows] == [legacy, legacy]
+
+
 def test_a_model_not_registered_here_is_unavailable():
     service, _ = _service(LayoutDescRegistry())
 

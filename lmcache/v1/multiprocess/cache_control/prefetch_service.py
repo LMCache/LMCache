@@ -19,6 +19,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
+    MemoryLayoutDesc,
     ObjectKey,
     Tier,
     ipc_key_to_grouped_object_keys,
@@ -46,14 +47,17 @@ _TARGET_TIER = Tier.L1
 
 
 def _prefetch_groups(
-    key: IPCCacheServerKey, entry: LayoutDescEntry, chunk_hashes: list[bytes]
+    key: IPCCacheServerKey,
+    entry: LayoutDescEntry,
+    layouts: dict[int, MemoryLayoutDesc],
+    chunk_hashes: list[bytes],
 ) -> list[GroupedObjectKeys]:
-    assert entry.group_layout_descs is not None
+    """Expand chunk hashes across the selected registration's groups and ranks."""
     return ipc_key_to_grouped_object_keys(
         key,
         chunk_hashes,
         list(range(entry.attn_desc.num_object_groups)),
-        entry.group_layout_descs,
+        layouts,
         entry.attn_desc,
         entry.shard_replication_desc,
     )
@@ -87,6 +91,17 @@ class PrefetchService:
         The selected engine registration supplies both the token hasher
         and the layout, even if the engine re-registers during the request.
 
+        Args:
+            model_name: Registered model name.
+            world_size: Number of ranks in the registration.
+            token_ids: Prompt tokens in prefix order.
+            cache_salt: Tenant salt used when the chunks were stored.
+            source_tier: Tier to load from (only ``l2``).
+            target_tier: Tier to load into (only ``l1``).
+            tags: Identity tags used when the chunks were stored.
+            engine_id: Optional engine whose registration to use. An explicit
+                ID must match the model and world size.
+
         Returns:
             ``{"request_id", "chunks", "status": "submitted"}``, or
             ``{"chunks": 0, "status": "noop"}`` for a sub-chunk sequence.
@@ -97,13 +112,13 @@ class PrefetchService:
             Unavailable: no matching layout could be selected.
         """
         _check_direction(source_tier, target_tier)
-        entry = self._resolve_layout(model_name, world_size, engine_id)
+        entry, layouts = self._resolve_layout(model_name, world_size, engine_id)
         try:
             chunk_hashes = hash_token_ids(entry.token_hasher, token_ids)
             if not chunk_hashes:
                 return {"chunks": 0, "status": "noop"}
             key = lookup_ipc_key(model_name, world_size, cache_salt, tags=tags)
-            key_groups = _prefetch_groups(key, entry, chunk_hashes)
+            key_groups = _prefetch_groups(key, entry, layouts, chunk_hashes)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
@@ -148,7 +163,7 @@ class PrefetchService:
         _check_direction(source_tier, target_tier)
         try:
             chunks_to_warm = named_chunks_of_keys(keys)
-            entry = self._resolve_layout(
+            entry, layouts = self._resolve_layout(
                 chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
             )
             key = lookup_ipc_key(
@@ -157,7 +172,9 @@ class PrefetchService:
                 chunks_to_warm.cache_salt,
                 tags=chunks_to_warm.tags,
             )
-            key_groups = _prefetch_groups(key, entry, chunks_to_warm.chunk_hashes)
+            key_groups = _prefetch_groups(
+                key, entry, layouts, chunks_to_warm.chunk_hashes
+            )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         # The named chunks need not be a contiguous prefix, so there is no
@@ -201,16 +218,21 @@ class PrefetchService:
 
     def _resolve_layout(
         self, model_name: str, world_size: int, engine_id: str | None
-    ) -> LayoutDescEntry:
+    ) -> tuple[LayoutDescEntry, dict[int, MemoryLayoutDesc]]:
+        """Resolve one registration and its nonempty group layouts before hashing."""
         registry = self._engine.context.layout_desc_registry
         registration = registry.get_registration(model_name, world_size, engine_id)
         if registration is None or not registration.group_layout_descs:
-            selector = f"engine_id={engine_id!r} " if engine_id is not None else ""
+            target = f"model_name={model_name!r} world_size={world_size}"
+            if engine_id is not None:
+                raise Unavailable(
+                    f"no matching layout for engine_id={engine_id!r} {target}"
+                )
             raise Unavailable(
-                f"no layout registered for {selector}"
-                f"model_name={model_name!r} world_size={world_size}"
+                f"no layout registered or conflicting layouts for {target}. "
+                "If layouts conflict, pass engine_id to select one."
             )
-        return registration
+        return registration, registration.group_layout_descs
 
 
 def _check_direction(source_tier: Tier, target_tier: Tier) -> None:

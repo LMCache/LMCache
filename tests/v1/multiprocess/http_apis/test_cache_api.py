@@ -583,6 +583,20 @@ class TestPrefetchEndpoint:
         (call,) = ctx.storage_manager.submit_calls
         assert call["layouts"] == [selected, selected]
 
+    def test_conflicting_layouts_require_engine_id(self) -> None:
+        ctx = _ctx(layout=None)
+        for engine_id, size in (("a", 4), ("b", 8)):
+            ctx.layout_desc_registry.register(
+                "m", 2, MemoryLayoutDesc([], []), size, "blake3", engine_id=engine_id
+            )
+
+        client = TestClient(_make_prefetch_app(ctx))
+        resp = client.post("/cache/prefetches", json=_prefetch_body(list(range(8))))
+
+        assert resp.status_code == 503
+        assert "pass engine_id" in resp.json()["detail"]
+        assert not ctx.storage_manager.submit_calls
+
     @pytest.mark.parametrize("engine_id", ["unknown", "wrong-size"])
     def test_invalid_engine_never_falls_back_to_legacy(self, engine_id: str) -> None:
         ctx = _ctx(layout=object())

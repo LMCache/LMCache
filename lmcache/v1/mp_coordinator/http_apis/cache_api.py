@@ -48,8 +48,8 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
     ``request_id``. Poll ``GET /cache/prefetches/{instance_id}/{request_id}``.
 
     Args:
-        body: Target instance, and the ``keys`` to warm or model/world_size,
-            the token_ids to warm, and the per-tenant cache_salt.
+        body: Target instance, optional engine_id and either the keys to
+            warm or the model, world size, token IDs, salt and tags.
 
     Returns:
         ``PrefetchResponse`` carrying the server's ``request_id`` (empty when the

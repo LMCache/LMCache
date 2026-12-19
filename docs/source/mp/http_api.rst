@@ -1053,8 +1053,10 @@ no ``request_id`` to poll:
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
   ``world_size`` in the tokens form, or carries more than 10,000 keys.
-- ``503``: engine not initialized, or no layout can be selected for the
-  model, world size and optional ``engine_id``.
+- ``503``: engine not initialized, no usable layout, or an unknown or
+  mismatched ``engine_id``. If registrations conflict and there is no legacy
+  entry, pass ``engine_id`` to select one. An explicit ID never falls back
+  to a legacy registration.
 
 .. note::
 
