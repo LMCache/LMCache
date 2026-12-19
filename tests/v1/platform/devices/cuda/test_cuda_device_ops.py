@@ -3,7 +3,7 @@
 
 # Standard
 from types import ModuleType
-import logging
+from unittest.mock import Mock
 import os
 import subprocess
 import sys
@@ -15,6 +15,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.errors import NativeOpsUnavailableError
+from lmcache.v1.platform.devices.cuda import device_ops
 from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
 
 
@@ -56,17 +57,17 @@ def test_missing_cuda_ops_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_torch_fallback_opt_in_keeps_the_baseline(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """LMCACHE_ALLOW_TORCH_FALLBACK=1 keeps the torch baseline for development."""
     monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
     monkeypatch.setenv("LMCACHE_ALLOW_TORCH_FALLBACK", "1")
-    ops = CudaDeviceOps()
+    warning = Mock()
+    monkeypatch.setattr(device_ops.logger, "warning", warning)
 
-    with caplog.at_level(logging.WARNING):
-        ops.ensure_native()
+    CudaDeviceOps().ensure_native()
 
-    assert "LMCACHE_ALLOW_TORCH_FALLBACK" in caplog.text
+    assert "LMCACHE_ALLOW_TORCH_FALLBACK" in str(warning.call_args)
 
 
 _IMPORT_WITHOUT_CUDA_OPS = """
