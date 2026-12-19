@@ -32,10 +32,10 @@ spec:
   # blendChunkSize: 256           # default; MUST equal the blend servers' chunk size
   # blendProbeStride: 1           # default; 1 probes every offset for full recall
 
-  # -- Prometheus monitoring (coordinator has no /metrics endpoint yet) --
+  # -- Prometheus monitoring (/metrics is served on the coordinator HTTP port) --
   # prometheus:
   #   enabled: false              # default
-  #   port: 9090                  # default
+  #   port: 9090                  # default (metrics Service port)
   #   serviceMonitor:
   #     enabled: false            # default, requires Prometheus Operator
   #     interval: 30s             # default
