@@ -1045,63 +1045,42 @@ def _make_tail_key(i: int) -> ObjectKey:
 
 
 @pytest.mark.parametrize("load_mode", ["l1", "gdr"])
-def test_p2p_starts_and_serves_with_an_unfull_chunk_l1(
+def test_p2p_serves_both_l1s_with_an_unfull_chunk_l1(
     load_mode: Literal["l1", "gdr"], unfull_storage_manager: StorageManager
 ) -> None:
-    """With an unfull-chunk L1 next to the main DRAM L1, P2P starts on the
-    main L1's buffer: a peer's write lands there and a later peer lookup
-    serves it at the same address."""
-    controller, init = _start_controller(unfull_storage_manager, MagicMock(), load_mode)
-    first_l1 = unfull_storage_manager.l1_managers()[0]
-    assert init.call_args.args[1] == first_l1.get_l1_memory_desc()
-
-    key = _make_key(0)
-    layout = _make_layout_desc()
-    (written,) = controller.p2p_reserve_write([key], layout)
-    assert written.is_valid()
-    assert controller.p2p_finish_write([key], [True]) == [True]
-
-    task_id = controller.p2p_lookup_and_lock([key], {0: layout})
-    assert controller.p2p_query_lookup_results(task_id) == [written]
-    controller.p2p_unlock_objects([key])
-    controller.close()
-
-
-@pytest.mark.parametrize("load_mode", ["l1", "gdr"])
-def test_p2p_serves_a_tail_from_the_unfull_chunk_l1(
-    load_mode: Literal["l1", "gdr"], unfull_storage_manager: StorageManager
-) -> None:
-    """The unfull-chunk L1 is advertised to peers beside the main L1: a peer
-    lookup gets a tail's address in its region, and the unlock releases each
-    key on the L1 that holds it."""
-    region = 7
+    """P2P registers the main L1 and lets peers also read the unfull-chunk L1:
+    a peer's write is served at its main-L1 address, a tail at an address in
+    the unfull-chunk L1's region, and the unlock releases each key on its L1."""
     channel = MagicMock()
-    channel.register_memory_region.return_value = region
-    channel.get_transfer_channel_address.side_effect = lambda addresses, region=None: [
+    channel.register_memory_region.return_value = 7
+    channel.get_transfer_channel_address.side_effect = lambda addresses, region: [
         TransferChannelAddress(offset=(1 << 40) + offset, size=size)
         for offset, size in addresses
     ]
-    controller, _init = _start_controller(unfull_storage_manager, channel, load_mode)
-    tail_desc = unfull_storage_manager.l1_managers()[1].get_l1_memory_desc()
+    controller, init = _start_controller(unfull_storage_manager, channel, load_mode)
+    main_l1, tail_l1 = unfull_storage_manager.l1_managers()
+    assert init.call_args.args[1] == main_l1.get_l1_memory_desc()
+    tail_desc = tail_l1.get_l1_memory_desc()
     assert tail_desc is not None
     channel.register_memory_region.assert_called_once_with(
         tail_desc.ptr, tail_desc.size, peer_readable=True
     )
 
-    full, tail = _make_key(0), _make_tail_key(1)
+    layout = _make_layout_desc()
+    written_key, full, tail = _make_key(0), _make_key(1), _make_tail_key(2)
+    (written,) = controller.p2p_reserve_write([written_key], layout)
+    assert controller.p2p_finish_write([written_key], [True]) == [True]
     _write_temporary(unfull_storage_manager, [full, tail])
-    layouts = {0: _make_layout_desc()}
-    task_id = controller.p2p_lookup_and_lock([full, tail], layouts)
+    task_id = controller.p2p_lookup_and_lock([written_key, full, tail], {0: layout})
     addresses = controller.p2p_query_lookup_results(task_id)
     assert addresses is not None
-    full_address, tail_address = addresses
-    assert full_address.is_valid() and full_address.offset < 1 << 40
-    assert tail_address.is_valid() and tail_address.offset >= 1 << 40
-    assert channel.get_transfer_channel_address.call_args.kwargs == {"region": region}
+    assert addresses[0] == written
+    assert 0 <= addresses[1].offset < 1 << 40 <= addresses[2].offset
+    assert channel.get_transfer_channel_address.call_args.kwargs == {"region": 7}
 
-    controller.p2p_unlock_objects([full, tail])
+    controller.p2p_unlock_objects([written_key, full, tail])
     # Read once: releasing each key's lock on its own L1 deleted both.
-    task_id = controller.p2p_lookup_and_lock([full, tail], layouts)
+    task_id = controller.p2p_lookup_and_lock([full, tail], {0: layout})
     assert controller.p2p_query_lookup_results(task_id) == [_INVALID, _INVALID]
     controller.close()
 
@@ -1124,41 +1103,3 @@ def test_a_channel_without_extra_regions_serves_the_main_l1_only(
     assert full_address.is_valid()
     assert tail_address == _INVALID
     controller.close()
-
-
-def test_p2p_uses_the_first_local_dram_l1_in_placement_order():
-    """Peers write into the first L1 tagged local DRAM; L1s placed after it
-    (such as the unfull-chunk L1) and L1s with other tags are not used."""
-    controller, ctx = _make_controller()
-    other = MagicMock()
-    other.get_memory_tags.return_value = MemoryTags(
-        MemorySegment.GDS, MemoryResidency.LOCAL
-    )
-    first, second = MagicMock(), MagicMock()
-    for l1 in (first, second):
-        l1.get_memory_tags.return_value = _DRAM_LOCAL
-    ctx.storage_manager.l1_managers.return_value = [other, first, second]
-    first.reserve_write.return_value = {_make_key(0): (L1Error.OUT_OF_MEMORY, None)}
-
-    controller.p2p_reserve_write([_make_key(0)], _make_layout_desc())
-
-    first.reserve_write.assert_called_once()
-    second.reserve_write.assert_not_called()
-    other.reserve_write.assert_not_called()
-
-
-def test_p2p_without_a_local_dram_l1_refuses_to_start():
-    """Without any local DRAM L1 there is no buffer to serve peers from."""
-    ctx = MagicMock()
-    ctx.storage_manager.l1_managers.return_value = []
-    with (
-        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
-        pytest.raises(ValueError, match="local DRAM L1"),
-    ):
-        P2PController(
-            ctx,
-            P2PConfig(advertise_url="me:1"),
-            CoordinatorConfig(),
-            instance_id="self",
-        )
-    init.assert_not_called()

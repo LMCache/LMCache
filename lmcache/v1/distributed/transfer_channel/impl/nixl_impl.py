@@ -414,7 +414,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
 
         # Local regions by id. L1 is registered first; peers see it and the
-        # advertised regions, as one page list in that order.
+        # peer-readable regions as one page list, in registration order.
         self._region_sizes: dict[int, int] = {}
         self._advertised_pages: list[tuple[int, int, int]] = []
         # Byte offset of each advertised region (L1 included) in that list.
@@ -501,8 +501,7 @@ class NixlTransferChannelContext(TransferChannelContext):
             The region id.
 
         Raises:
-            ValueError: If the size is not a multiple of the L1 alignment,
-                or a peer-readable region is not host memory.
+            ValueError: If the size is not a multiple of the L1 alignment.
         """
         is_l1 = not self.local_handles  # the constructor registers L1 first
         # L1 is not checked, as before.
@@ -510,8 +509,6 @@ class NixlTransferChannelContext(TransferChannelContext):
             raise ValueError(
                 f"Region size {size} is not a positive multiple of {self._align}"
             )
-        if peer_readable and device_id is not None:
-            raise ValueError("A peer-readable region must be host memory")
         mem_type, dev_id = ("cpu", 0) if device_id is None else ("VRAM", device_id)
         reg_descs = self.agent.get_reg_descs([(ptr, size, dev_id, "")], mem_type)
         self.agent.register_memory(reg_descs)

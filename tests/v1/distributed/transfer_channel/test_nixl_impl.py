@@ -469,15 +469,10 @@ def test_a_peer_reads_a_peer_readable_region_and_l1_offsets_are_unchanged():
         ctx_b.close()
 
 
-@pytest.mark.parametrize(
-    "size, device_id", [(_ALIGN + 1, None), (_ALIGN, 0)], ids=["unaligned", "gpu"]
-)
-def test_a_peer_readable_region_must_be_aligned_host_memory(
-    shared_contexts, size, device_id
-):
+def test_a_peer_readable_region_must_be_aligned(shared_contexts):
     ctx_a, _buf_a, _ctx_b, _buf_b = shared_contexts
-    extra = torch.zeros(size, dtype=torch.uint8)
+    extra = torch.zeros(_ALIGN + 1, dtype=torch.uint8)
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(
-            extra.data_ptr(), size, device_id=device_id, peer_readable=True
+            extra.data_ptr(), extra.numel(), peer_readable=True
         )

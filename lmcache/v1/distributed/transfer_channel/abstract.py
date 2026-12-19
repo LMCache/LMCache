@@ -251,8 +251,7 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
 
         Raises:
             NotImplementedError: If only L1 is supported.
-            ValueError: If the size is not a multiple of the L1 alignment,
-                or a peer-readable region is not host memory.
+            ValueError: If the size is not a multiple of the L1 alignment.
         """
         raise NotImplementedError
 

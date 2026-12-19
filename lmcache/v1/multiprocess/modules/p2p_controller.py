@@ -233,11 +233,11 @@ class P2PController(DiscoverableModule, EngineModule):
         self._http_client: httpx.Client | None = None
         self._poll_thread: PeriodicThread | None = None
 
-        # Peers read the main L1 and these other L1s, as region and read TTL.
+        # Transfer-channel region of each L1 besides the main one peers read.
         self._channel: TransferChannelContext | None = None
-        self._other_l1s: dict[L1ManagerId, tuple[int, float]] = {}
-        # Owner and lock expiry of each key a peer lookup handed out, so its
-        # unlock reaches that L1 (guarded by _job_lock).
+        self._other_l1s: dict[L1ManagerId, int] = {}
+        # L1 and lock expiry of each key a peer lookup handed out, so the
+        # peer's unlock reaches that L1 (guarded by _job_lock).
         self._loans: dict[ObjectKey, tuple[L1ManagerId, float]] = {}
 
         if p2p_config.enabled:
@@ -357,7 +357,9 @@ class P2PController(DiscoverableModule, EngineModule):
         if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
             self._last_drop_time = now
             self._drop_abandoned_jobs(now)
-            self._forget_expired_loans(now)
+            # A loan past its read TTL has no lock left to release.
+            with self._job_lock:
+                self._loans = {k: v for k, v in self._loans.items() if v[1] > now}
         with self._job_lock:
             task_id = self._next_task_id
             self._next_task_id += 1
@@ -603,10 +605,10 @@ class P2PController(DiscoverableModule, EngineModule):
         """Build the per-key transfer addresses for a completed lookup.
 
         ``result.hit_cells`` is parallel to ``job.key_groups``; the keys at
-        its set bits are locked L1 hits, read via ``unsafe_read`` on their
-        owners. A key in an L1 peers cannot read is released at once. Every
-        key without an object gets an invalid address. Addresses are
-        returned in ``job.keys`` (request) order.
+        its set bits are the locked L1 hits, whose addresses are read via
+        ``unsafe_read`` on their owners. Every other key, and a key in an L1
+        peers cannot read (released here), gets an invalid address.
+        Addresses are returned in ``job.keys`` (request) order.
         """
         addresses = [_INVALID_ADDRESS] * len(job.keys)
         if not job.key_groups:
@@ -620,17 +622,18 @@ class P2PController(DiscoverableModule, EngineModule):
             return addresses
 
         main_l1 = self._p2p_l1()
-        owners = {key: result.l1_owners[key] for key in found_keys}
-        unreadable = {
-            key: owner
-            for key, owner in owners.items()
-            if owner != main_l1.l1_manager_id and owner not in self._other_l1s
+        # Region None: the main L1's offsets are its peer addresses.
+        regions: dict[L1ManagerId, int | None] = {
+            main_l1.l1_manager_id: None,
+            **self._other_l1s,
         }
+        owners = {key: result.l1_owners[key] for key in found_keys}
+        unreadable = {k: o for k, o in owners.items() if o not in regions}
         if unreadable:
             self._ctx.storage_manager.finish_read(
                 list(unreadable), l1_owners=unreadable
             )
-        readable = {k: o for k, o in owners.items() if k not in unreadable}
+        readable = {k: o for k, o in owners.items() if o in regions}
         good_keys, good_objs = self._ctx.storage_manager.unsafe_read(
             list(readable), l1_owners=readable
         )
@@ -638,35 +641,27 @@ class P2PController(DiscoverableModule, EngineModule):
         positions: dict[ObjectKey, list[int]] = {}
         for i, key in enumerate(job.keys):
             positions.setdefault(key, []).append(i)
-        now = time.monotonic()
-        loans: dict[ObjectKey, tuple[L1ManagerId, float]] = {}
+        # The unfull-chunk L1 takes the main L1's lock TTLs.
+        expiry = time.monotonic() + main_l1.config.read_ttl_seconds
         for key, obj in zip(good_keys, good_objs, strict=True):
-            owner = readable[key]
-            ttl: float
-            if owner == main_l1.l1_manager_id:
+            region = regions[readable[key]]
+            if region is None:
                 address = TransferChannelAddress(
                     offset=obj.shm_offset, size=obj.shm_byte_length
                 )
-                ttl = main_l1.config.read_ttl_seconds
             else:
-                region, ttl = self._other_l1s[owner]
                 assert self._channel is not None
                 (address,) = self._channel.get_transfer_channel_address(
                     [(obj.shm_offset, obj.shm_byte_length)], region=region
                 )
-            loans[key] = (owner, now + ttl)
             for i in positions.get(key, ()):
                 addresses[i] = address
         with self._job_lock:
-            self._loans.update(loans)
+            self._loans.update({key: (readable[key], expiry) for key in good_keys})
         return addresses
 
     def _advertise_other_l1s(self, main_l1_id: L1ManagerId) -> None:
-        """Let peers read every other local DRAM L1, such as the unfull-chunk L1.
-
-        Args:
-            main_l1_id: The L1 already registered with the transfer channel.
-        """
+        """Let peers read the other local DRAM L1s (the unfull-chunk L1)."""
         assert self._channel is not None
         for l1_manager in self._ctx.storage_manager.l1_managers():
             desc = l1_manager.get_l1_memory_desc()
@@ -686,21 +681,7 @@ class P2PController(DiscoverableModule, EngineModule):
                     self._p2p_config.transfer_engine,
                 )
                 return
-            self._other_l1s[l1_manager.l1_manager_id] = (
-                region,
-                l1_manager.config.read_ttl_seconds,
-            )
-
-    def _forget_expired_loans(self, now: float) -> None:
-        """Drop loans whose read lock has expired; no unlock can reach them.
-
-        Args:
-            now: time.monotonic() at the call.
-        """
-        with self._job_lock:
-            self._loans = {
-                key: loan for key, loan in self._loans.items() if loan[1] > now
-            }
+            self._other_l1s[l1_manager.l1_manager_id] = region
 
     # -----------------------------------------------------------------
     # Orchestration (poll thread)
