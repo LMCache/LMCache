@@ -1,5 +1,5 @@
 FS (multi-disk)
-==============
+===============
 
 A multi-disk filesystem L2 adapter: aggregates several independently
 mounted disk directories into one logical adapter.  Objects are spread

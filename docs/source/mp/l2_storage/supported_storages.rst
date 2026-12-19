@@ -26,8 +26,8 @@ target.
      - ``fs_native``
      - File & Block
    * - :doc:`FS (multi-disk) <fs_multi>`
-      - ``fs_multi``
-      - File & Block
+     - ``fs_multi``
+     - File & Block
    * - :doc:`Raw Block (Rust) <raw_block>`
      - ``raw_block``
      - File & Block
