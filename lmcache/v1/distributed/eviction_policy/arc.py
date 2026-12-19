@@ -139,6 +139,7 @@ class ARCEvictionPolicy(EvictionPolicy):
             return
         with self._lock:
             for key in reversed(keys):
+                self._pending_evictions.discard(key)
                 if key in self._t1:
                     del self._t1[key]
                     self._t2[key] = None
@@ -167,6 +168,18 @@ class ARCEvictionPolicy(EvictionPolicy):
                 self._pending_evictions.discard(key)
             self._trim_ghost_lists()
 
+    def on_eviction_failed(self, keys: list[ObjectKey]) -> None:
+        """Drop pending eviction state for victims whose deletion failed.
+
+        Args:
+            keys: Selected victims that stayed resident because deletion did
+                not execute (for example ``KEY_IS_LOCKED``).
+        """
+        if not keys:
+            return
+        with self._lock:
+            self._pending_evictions.difference_update(keys)
+
     def get_eviction_actions(
         self,
         expected_ratio: float,
@@ -188,6 +201,7 @@ class ARCEvictionPolicy(EvictionPolicy):
         """
         del cache_salt
         with self._lock:
+            self._pending_evictions.clear()
             resident_size = self._resident_size()
             if resident_size == 0:
                 return []
@@ -235,12 +249,12 @@ class ARCEvictionPolicy(EvictionPolicy):
                 selected.add(candidate)
                 victims.append(candidate)
 
+            # Scope pending victims to the most recent eviction decision; a
+            # later on_keys_removed callback confirms which deletions succeeded
+            # before those keys enter ghost history.
+            self._pending_evictions = set(victims)
             if not victims:
                 return []
-
-            # A later on_keys_removed callback confirms which requested
-            # deletions succeeded before those keys enter ghost history.
-            self._pending_evictions.update(victims)
             destination = (
                 self._destinations[0]
                 if self._destinations
