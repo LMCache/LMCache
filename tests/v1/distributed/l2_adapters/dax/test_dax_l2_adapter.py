@@ -1187,6 +1187,39 @@ def test_dax_adapter_full_arena_does_not_evict_internally(tmp_path):
         adapter.close()
 
 
+def test_dax_adapter_duplicate_store_does_not_charge_quota(tmp_path):
+    slot_bytes = 2048
+    adapter, _ = make_adapter(tmp_path, slot_bytes=slot_bytes, max_slots=4)
+    obj = create_memory_obj(fill_value=1)
+    key = create_object_key(34, cache_salt="alice")
+    other = create_object_key(35, cache_salt="bob")
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+
+    def store(keys: list[ObjectKey]) -> int:
+        task_id = adapter.submit_store_task(keys, [obj] * len(keys))
+        assert wait_for_event_fd(adapter.get_store_event_fd())
+        result = adapter.pop_completed_store_tasks()[task_id]
+        assert result.is_successful()
+        return result.bytes_transferred()
+
+    try:
+        assert store([key]) == slot_bytes
+        assert store([key]) == 0
+        assert store([key, other]) == slot_bytes
+        assert dict(adapter.get_usage().bytes_by_cache_salt) == {
+            "alice": slot_bytes,
+            "bob": slot_bytes,
+        }
+        assert listener.stored == [[key], [other]]
+        assert listener.accessed == [[key], [key]]
+        adapter.delete([key, other])
+        assert not adapter.get_usage().bytes_by_cache_salt
+    finally:
+        obj.ref_count_down()
+        adapter.close()
+
+
 def test_dax_adapter_usage_tracks_cache_salt_by_slot(tmp_path):
     adapter, _ = make_adapter(tmp_path, slot_bytes=2048, max_slots=4)
 
