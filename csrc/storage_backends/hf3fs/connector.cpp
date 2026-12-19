@@ -52,6 +52,10 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
   }
   fprintf(stderr, "}\n");
 
+  if (io_depth_ < -1 || io_depth_ > 1) {
+    throw std::runtime_error("io_depth must be in range [-1, 1]");
+  }
+
   // Validate mount_point using 3FS SDK
   char mount_point_buf[PATH_MAX];
   int ret = hf3fs_extract_mount_point(mount_point_buf, sizeof(mount_point_buf),
