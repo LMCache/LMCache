@@ -104,18 +104,20 @@ _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidenc
 def _validate_write_targets(
     keys: list[ObjectKey],
     targets: dict[L1ManagerId, list[ObjectKey]],
-    registered: Mapping[L1ManagerId, L1ManagerInterface],
+    candidates: Mapping[L1ManagerId, L1ManagerInterface],
 ) -> None:
     """Check a write policy answer before any L1 is touched.
 
     Raises:
-        ValueError: A target is not a registered L1 manager id, or the
-            targets do not contain every key exactly once.
+        ValueError: A target is not one of the candidate L1 manager ids the
+            policy was offered, or the targets do not contain every key
+            exactly once.
     """
-    unknown = [owner for owner in targets if owner not in registered]
+    unknown = [owner for owner in targets if owner not in candidates]
     if unknown:
         raise ValueError(
-            f"The write policy selected unregistered L1 managers: {unknown}"
+            "The write policy selected L1 managers that are not registered "
+            f"or not allowed: {unknown}"
         )
     placed = [key for group in targets.values() for key in group]
     if Counter(placed) != Counter(keys):
@@ -285,6 +287,8 @@ class StorageManager:
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool = False,
+        *,
+        allowed_l1_tags: frozenset[MemoryTags] | None = None,
     ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
@@ -296,6 +300,9 @@ class StorageManager:
             is_temporary: Store the objects as temporary: L1 deletes each one
                 when its last read lock is released, and never offloads it
                 to L2.
+            allowed_l1_tags: Reserve only in L1 managers whose memory tags are
+                in this set. ``None`` allows every L1 manager. A key that no
+                allowed L1 manager can hold is not reserved.
         Returns:
             A pair of dictionaries with the same keys:
 
@@ -308,12 +315,25 @@ class StorageManager:
             conflict) are in neither dictionary.
 
         Raises:
-            ValueError: The write policy selected an unregistered L1 manager
-                or did not place every key exactly once.
+            ValueError: The write policy selected an L1 manager that is not
+                registered or not allowed, or did not place every key exactly
+                once.
         """
-        targets = self._write_policy.select_write_targets(keys, self._l1_managers)
-        _validate_write_targets(keys, targets, self._l1_managers_by_id)
-        reserve_result: dict[ObjectKey, L1OperationResult] = {}
+        candidates = [
+            m
+            for m in self._l1_managers
+            if allowed_l1_tags is None or m.get_memory_tags() in allowed_l1_tags
+        ]
+        targets: dict[L1ManagerId, list[ObjectKey]] = {}
+        if candidates:
+            targets = self._write_policy.select_write_targets(keys, candidates)
+            _validate_write_targets(
+                keys, targets, {m.l1_manager_id: m for m in candidates}
+            )
+        # A key with no allowed L1 fails like any other unreservable key.
+        reserve_result: dict[ObjectKey, L1OperationResult] = dict.fromkeys(
+            keys, (L1Error.KEY_NOT_WRITABLE, None)
+        )
         target_of: dict[ObjectKey, L1ManagerId] = {}
         for owner, group in targets.items():
             target_of.update(dict.fromkeys(group, owner))
