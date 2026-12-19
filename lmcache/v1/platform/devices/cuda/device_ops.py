@@ -3,8 +3,10 @@
 
 :class:`CudaDeviceOps` owns CUDA-pointer tensor construction and calls
 :meth:`bind_native` in :meth:`ensure_native` to layer the compiled CUDA
-extension on top of the torch baseline. If the extension is missing, a warning
-is logged and the instance stays on the torch fallback (soft-fail, same as XPU).
+extension on top of the torch baseline. If the extension is missing,
+:meth:`ensure_native` raises
+:class:`~lmcache.v1.common.errors.NativeOpsUnavailableError`; setting
+``LMCACHE_ALLOW_TORCH_FALLBACK=1`` keeps the slower torch baseline instead.
 """
 
 # Future
@@ -15,12 +17,14 @@ from collections.abc import Callable
 from typing import ClassVar
 import ctypes
 import math
+import os
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.lmcache_native import TransferDirection
+from lmcache.v1.common.errors import NativeOpsUnavailableError
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -44,6 +48,19 @@ _DTYPE_TO_TYPESTR = {
 _MEMCPY_H2D = 1
 _MEMCPY_D2H = 2
 _MEMCPY_D2D = 3
+_ALLOW_TORCH_FALLBACK_ENV = "LMCACHE_ALLOW_TORCH_FALLBACK"
+
+
+def _allow_torch_fallback() -> bool:
+    """Return whether the torch fallback was explicitly allowed.
+
+    The compiled extension is required by default. Set
+    ``LMCACHE_ALLOW_TORCH_FALLBACK=1`` for development to keep the slower
+    torch baseline when ``lmcache.cuda_ops`` is missing.
+    """
+    value = os.environ.get(_ALLOW_TORCH_FALLBACK_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
 
 #: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
 #: ``csrc/cuda/mp_mem_kernels.cu``).
@@ -215,14 +232,26 @@ class CudaDeviceOps(DeviceOps):
         try:
             # First Party
             import lmcache.cuda_ops as native
-        except ImportError:
-            # Not installed: stay on the torch baseline without retrying.
-            self._native_bound = True
-            logger.warning(
-                "lmcache.cuda_ops compiled extension not found; "
-                "CudaDeviceOps stays on the torch baseline for all ops."
-            )
-            return
+        except ImportError as exc:
+            if _allow_torch_fallback():
+                # Explicit development opt-in: stay on the torch baseline
+                # without retrying.
+                self._native_bound = True
+                logger.warning(
+                    "lmcache.cuda_ops compiled extension not found; "
+                    "CudaDeviceOps stays on the torch baseline because %s is set.",
+                    _ALLOW_TORCH_FALLBACK_ENV,
+                )
+                return
+            raise NativeOpsUnavailableError(
+                f"lmcache.cuda_ops could not be imported: {exc}. "
+                "CudaDeviceOps requires the compiled extension and does not "
+                "silently fall back to the torch baseline. Install the lmcache "
+                f"wheel built for torch {torch.__version__}, rebuild the "
+                "extension (pip install -e . --no-build-isolation), or set "
+                f"{_ALLOW_TORCH_FALLBACK_ENV}=1 to use the slow torch fallback "
+                "for development."
+            ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
