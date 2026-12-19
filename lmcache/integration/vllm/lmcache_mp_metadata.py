@@ -111,6 +111,10 @@ class LMCacheMPRequestTracker:
     num_vllm_hit_tokens: int = 0
     num_lmcache_hit_tokens: int = 0
 
+    # Whether the lookup's hit was left for vLLM to compute because it was
+    # below ``lmcache.mp.min_retrieve_tokens``.
+    retrieve_skipped: bool = False
+
     # Boundaries (token counts) of the unfull chunks LMCache holds for this
     # request's prompt (stored by it, or found by its lookup), so none is
     # stored twice.
@@ -171,6 +175,7 @@ class LMCacheMPRequestTracker:
         self.store_scheduled = False
         self.num_vllm_hit_tokens = 0
         self.num_lmcache_hit_tokens = 0
+        self.retrieve_skipped = False
         self.unfull_chunk_boundaries = set()
         # Pooling requests carry no sampling params and never decode.
         sampling_params = getattr(request, "sampling_params", None)
