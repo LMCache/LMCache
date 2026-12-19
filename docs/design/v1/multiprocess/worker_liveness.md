@@ -151,10 +151,10 @@ heartbeat after successful registration, before accepting requests. Older vLLM
 warns, registers immediately, and starts the heartbeat right after, so a worker
 that dies in warmup is reaped on the reap timeout and an idle one is kept.
 Warmup can hold the GIL longer than a ping timeout, and it may be capturing CUDA
-graphs, so until the first cache operation this heartbeat never re-registers:
-late pings restore health if the registration still exists, and a lost
-registration stays unhealthy. The first cache operation is then recomputed and
-wakes the heartbeat to re-register.
+graphs, so until the first step, cache operation, or KV cache restore this
+heartbeat never re-registers: late pings restore health if the registration
+still exists, and a lost registration stays unhealthy. The first step, cache
+operation, or restore ends warmup and wakes the heartbeat to re-register.
 SGLang and ATOM start after successful KV-cache registration. SGLang constructs
 its connector after model warmup and final KV sizing, so no first cache operation
 is required to keep an idle worker live. The registration grace still covers
@@ -225,7 +225,7 @@ stop is already requested — a straggling cycle cannot re-create a ghost contex
 | Worker crash (SIGKILL, no UNREGISTER) after serving | Pings stop; reaped within ~`timeout + timeout/4`. Context, IPC handles, layout-desc refcount, and non-GPU strategy released via the same cleanup as a clean unregister; blend rope state dropped via the reap listener. The bug being fixed. |
 | External caller confirms a whole worker set has exited | Set unregister releases matching primary KV registrations and mirrored state. QStore rings keep their own unregister and reap lifecycle. |
 | Worker crash during warmup (registered, vLLM without the readiness hook) | It pings from registration on, so it is reaped within ~`timeout + timeout/4`. A crash before the first ping falls back to the registration grace. |
-| Live worker silent past the timeout in warmup (one GIL hold longer than it) | Reaped while alive. The first cache operation is recomputed and the worker re-registers (Section 6.1). |
+| Live worker silent past the timeout in warmup (one GIL hold longer than it) | Reaped while alive. The first step, cache operation, or KV restore ends warmup and the worker re-registers (Section 6.1). |
 | Worker alive but never pinged, idle past the grace | Reaped while alive only if it never pinged (heartbeat never started). Once the heartbeat is running, pings refresh `last_seen` every interval, so a live worker is never reaped regardless of traffic. |
 | Heartbeat thread starved, worker transferring | Store/retrieve/prepare/commit refresh `last_seen`; never reaped. |
 | Partition shorter than the reap window | No reap. On heal, the recover callback re-registers; the NOOP path refreshes `last_seen`; zero context churn. |
