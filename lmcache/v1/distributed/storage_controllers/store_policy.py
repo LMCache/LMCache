@@ -14,6 +14,9 @@ from abc import ABC, abstractmethod
 from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.storage_controllers.policy_loader import (
+    resolve_external_policy,
+)
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 
 
@@ -108,22 +111,40 @@ def create_store_policy(
     name: str, l1_managers: list[L1ManagerInterface]
 ) -> StorePolicy:
     """
-    Create a store policy instance by name.
+    Create a registered or explicitly selected external store policy.
 
     Args:
-        name: Registered policy name.
+        name: Registered policy name or ``package.module:Class`` path to a
+            concrete StorePolicy subclass with a no-argument constructor.
         l1_managers: Every L1 manager of the storage manager, in
-            write-placement order.
+            write-placement order, passed to registered policies.
 
     Returns:
         A new StorePolicy instance.
 
     Raises:
-        ValueError: If no policy is registered under the given name.
+        ValueError: The name is unknown or the external class is invalid.
+        ImportError: The selected external module cannot be imported.
+        AttributeError: The selected module does not define the named class.
+        Exception: The selected policy constructor raises.
     """
     if name not in _STORE_POLICY_REGISTRY:
+        if ":" in name:
+            policy_cls = resolve_external_policy(
+                name,
+                StorePolicy,  # type: ignore[type-abstract]
+            )
+            # An external subclass supplies its own no-argument constructor.
+            policy = policy_cls()  # type: ignore[call-arg]
+            if not callable(policy.select_store_targets):
+                raise ValueError(f"Policy {name!r} must implement select_store_targets")
+            if not callable(policy.select_l1_deletions):
+                raise ValueError(f"Policy {name!r} must implement select_l1_deletions")
+            return policy
         known = ", ".join(sorted(_STORE_POLICY_REGISTRY)) or "(none)"
-        raise ValueError(f"Unknown store policy {name!r}. Known: {known}")
+        raise ValueError(
+            f"Unknown store policy {name!r}. Known: {known}, or 'package.module:Class'"
+        )
     return _STORE_POLICY_REGISTRY[name](l1_managers)
 
 

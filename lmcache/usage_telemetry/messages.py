@@ -142,7 +142,8 @@ class MPServerMessage(UsageMessage):
             comma-joined list of adapter type names (empty when no L2 is
             configured); ``l2_serde_types`` is comma-joined and aligned
             with ``l2_adapter_types``, with an empty entry for adapters
-            that have no serde configured.
+            that have no serde configured. External L2 policy paths are
+            reported as ``external`` to keep package names private.
         """
         # Import here to avoid pulling the distributed config stack into
         # every usage_telemetry import (single-process deployments never
@@ -193,8 +194,17 @@ class MPServerMessage(UsageMessage):
             ),
             l2_adapter_types=l2_adapter_types,
             l2_serde_types=l2_serde_types,
-            l2_store_policy=storage_manager_config.store_policy,
-            l2_prefetch_policy=storage_manager_config.prefetch_policy,
+            # Report the selection kind without sending operator package names.
+            l2_store_policy=(
+                "external"
+                if ":" in storage_manager_config.store_policy
+                else storage_manager_config.store_policy
+            ),
+            l2_prefetch_policy=(
+                "external"
+                if ":" in storage_manager_config.prefetch_policy
+                else storage_manager_config.prefetch_policy
+            ),
         )
 
 
