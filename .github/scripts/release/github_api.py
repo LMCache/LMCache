@@ -373,6 +373,9 @@ def list_failed_run_jobs(repo: str, run_id: str | int) -> list[dict[str, str]]:
 def get_latest_publish_run(repo: str, tag: str) -> dict[str, Any] | None:
     """Return the most recent ``publish.yml`` release run for ``tag``.
 
+    Paginates release workflow runs so older incomplete releases are still
+    recoverable when more than 20 newer release events exist.
+
     Args:
         repo: Repository slug ``owner/name``.
         tag: Git tag name matching ``head_branch``.
@@ -380,17 +383,23 @@ def get_latest_publish_run(repo: str, tag: str) -> dict[str, Any] | None:
     Returns:
         Workflow run dictionary, or None if not found.
     """
-    data = (
+    pages = (
         run_gh_json(
             [
                 "api",
-                f"repos/{repo}/actions/workflows/publish.yml/runs?event=release&per_page=20",
+                "--paginate",
+                "--slurp",
+                f"repos/{repo}/actions/workflows/publish.yml/runs"
+                "?event=release&per_page=100",
             ]
         )
-        or {}
+        or []
     )
-    runs = data.get("workflow_runs", [])
-    return next((r for r in runs if r.get("head_branch") == tag), None)
+    for page in pages:
+        for run in page.get("workflow_runs", []):
+            if run.get("head_branch") == tag and run.get("event") == "release":
+                return run
+    return None
 
 
 def rerun_failed_jobs(repo: str, run_id: str | int) -> None:

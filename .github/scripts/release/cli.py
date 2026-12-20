@@ -462,40 +462,115 @@ def cmd_plan(
         )
         return 1
 
-    pr_cache: dict[str, list[dict[str, Any]]] = {}
-    cum_prs = github_api.list_merged_prs_in_range(
-        repo, latest_stable, dev_sha, commit_pr_cache=pr_cache
-    )
-    inc_prs = github_api.list_merged_prs_in_range(
-        repo, active_rc or latest_stable, dev_sha, commit_pr_cache=pr_cache
-    )
-    prs_out.write_text(
-        json.dumps({"incremental_prs": inc_prs, "cumulative_prs": cum_prs}),
-        encoding="utf-8",
-    )
-
-    plan = plan_rc_cycle(
+    # Resolve RECOVER_RC_PRERELEASE BEFORE collecting PRs or evaluating CI so
+    # both notes and gate checks target the exact RC SHA, never a newer dev SHA.
+    unfinished_early = detect_unfinished_stable(
         latest_stable=latest_stable,
-        dev_head_sha=dev_sha,
-        active_rc_tag=active_rc,
-        active_rc_sha=active_rc_sha,
-        cumulative_prs=cum_prs,
         tags=tags,
         draft_release=draft_rel,
         published_stable=published_stable,
         registries={"pypi": pypi_all.versions}
         if pypi_all.status == RegistryStatus.PRESENT
         else None,
-        draft_override=override,
-        confirm_downgrade=confirm_dg,
-        frozen=ctrl.freeze_rc,
-        pre_release_exists=pre_ok,
-        pypi_published=pypi_ok,
-        docker_published=docker_ok,
+    )
+    recover_missing_prerelease = bool(
+        active_rc
+        and active_rc_sha
+        and not pre_ok
+        and not ctrl.freeze_rc
+        and not unfinished_early.unfinished
     )
 
+    if recover_missing_prerelease and active_rc and active_rc_sha:
+        active_parsed = ReleaseTag.parse(active_rc)
+        prev_rcs: list[ReleaseTag] = []
+        for tname in tags:
+            try:
+                parsed = ReleaseTag.parse(tname)
+            except ValueError:
+                continue
+            if (
+                parsed.is_rc
+                and parsed.to_stable() == active_parsed.to_stable()
+                and parsed < active_parsed
+            ):
+                prev_rcs.append(parsed)
+        prev_rc_ref = max(prev_rcs).tag_name() if prev_rcs else latest_stable
+        pr_cache: dict[str, list[dict[str, Any]]] = {}
+        cum_prs = github_api.list_merged_prs_in_range(
+            repo, latest_stable, active_rc_sha, commit_pr_cache=pr_cache
+        )
+        inc_prs = github_api.list_merged_prs_in_range(
+            repo, prev_rc_ref, active_rc_sha, commit_pr_cache=pr_cache
+        )
+        prs_out.write_text(
+            json.dumps({"incremental_prs": inc_prs, "cumulative_prs": cum_prs}),
+            encoding="utf-8",
+        )
+        plan = plan_rc_cycle(
+            latest_stable=latest_stable,
+            dev_head_sha=active_rc_sha,
+            active_rc_tag=active_rc,
+            active_rc_sha=active_rc_sha,
+            cumulative_prs=cum_prs,
+            tags=tags,
+            draft_release=draft_rel,
+            published_stable=published_stable,
+            registries={"pypi": pypi_all.versions}
+            if pypi_all.status == RegistryStatus.PRESENT
+            else None,
+            draft_override=override,
+            confirm_downgrade=confirm_dg,
+            frozen=ctrl.freeze_rc,
+            pre_release_exists=pre_ok,
+            pypi_published=pypi_ok,
+            docker_published=docker_ok,
+        )
+        gate_sha = active_rc_sha
+        should_cut_rc = True
+        decision = "RECOVER_RC_PRERELEASE"
+        next_rc_tag = str(active_rc)
+        out_target_sha = str(active_rc_sha)
+        out_target_ver = active_parsed.base_str()
+    else:
+        pr_cache = {}
+        cum_prs = github_api.list_merged_prs_in_range(
+            repo, latest_stable, dev_sha, commit_pr_cache=pr_cache
+        )
+        inc_prs = github_api.list_merged_prs_in_range(
+            repo, active_rc or latest_stable, dev_sha, commit_pr_cache=pr_cache
+        )
+        prs_out.write_text(
+            json.dumps({"incremental_prs": inc_prs, "cumulative_prs": cum_prs}),
+            encoding="utf-8",
+        )
+        plan = plan_rc_cycle(
+            latest_stable=latest_stable,
+            dev_head_sha=dev_sha,
+            active_rc_tag=active_rc,
+            active_rc_sha=active_rc_sha,
+            cumulative_prs=cum_prs,
+            tags=tags,
+            draft_release=draft_rel,
+            published_stable=published_stable,
+            registries={"pypi": pypi_all.versions}
+            if pypi_all.status == RegistryStatus.PRESENT
+            else None,
+            draft_override=override,
+            confirm_downgrade=confirm_dg,
+            frozen=ctrl.freeze_rc,
+            pre_release_exists=pre_ok,
+            pypi_published=pypi_ok,
+            docker_published=docker_ok,
+        )
+        gate_sha = plan.target_sha
+        should_cut_rc = plan.should_cut_rc
+        decision = plan.decision
+        next_rc_tag = plan.next_rc_tag or ""
+        out_target_sha = gate_sha
+        out_target_ver = plan.target_version
+
     req_checks = parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
-    gate_sha = plan.target_sha
     start_ts = time.monotonic()
     rc_gate = evaluate_rc_gate(
         ci_results=github_api.collect_ci_results(repo, gate_sha),
@@ -504,7 +579,7 @@ def cmd_plan(
         wait_elapsed_sec=0,
         wait_timeout_sec=RC_WAIT_TIMEOUT_SEC,
     )
-    while not is_dry_run and plan.should_cut_rc and rc_gate.verdict == "WAIT":
+    while not is_dry_run and should_cut_rc and rc_gate.verdict == "WAIT":
         elapsed = int(time.monotonic() - start_ts)
         if elapsed >= RC_WAIT_TIMEOUT_SEC:
             rc_gate = evaluate_rc_gate(
@@ -524,32 +599,6 @@ def cmd_plan(
             wait_elapsed_sec=elapsed,
             wait_timeout_sec=RC_WAIT_TIMEOUT_SEC,
         )
-
-    recover_missing_prerelease = bool(
-        active_rc
-        and active_rc_sha
-        and not pre_ok
-        and not ctrl.freeze_rc
-        and not plan.decision.startswith("HOLD_")
-        and not plan.decision.startswith("HARD_FAIL")
-    )
-    should_cut_rc = plan.should_cut_rc or recover_missing_prerelease
-    decision = "RECOVER_RC_PRERELEASE" if recover_missing_prerelease else plan.decision
-    next_rc_tag = (
-        str(active_rc)
-        if (recover_missing_prerelease and active_rc)
-        else (plan.next_rc_tag or "")
-    )
-    out_target_sha = (
-        str(active_rc_sha)
-        if (recover_missing_prerelease and active_rc_sha)
-        else gate_sha
-    )
-    out_target_ver = (
-        ReleaseTag.parse(active_rc).base_str()
-        if (recover_missing_prerelease and active_rc)
-        else plan.target_version
-    )
 
     if plan.reconcile.action == "RETRY_ACTIVE_RC" and not recover_missing_prerelease:
         _write_step_summary(
@@ -964,11 +1013,23 @@ def cmd_promote_stable(
         },
     }
 
+    def _is_valid_publish_run(run: dict[str, Any] | None, tag: str) -> bool:
+        if not run:
+            return False
+        if run.get("event") != "release":
+            return False
+        if run.get("head_branch") != tag:
+            return False
+        if str(run.get("head_sha") or "").strip().lower() != approved_sha:
+            return False
+        path = str(run.get("path") or "").strip()
+        if path and not path.endswith("publish.yml"):
+            return False
+        return True
+
     def _lookup_publish_run(tag: str) -> dict[str, Any] | None:
         if saved_run_id:
-            by_id = github_api.get_workflow_run_by_id(repo, saved_run_id)
-            if by_id and by_id.get("head_branch") == tag:
-                return by_id
+            return github_api.get_workflow_run_by_id(repo, saved_run_id)
         return github_api.get_latest_publish_run(repo, tag)
 
     # For resume_stable on an already-published release, run registry and
@@ -1002,6 +1063,27 @@ def cmd_promote_stable(
             )
             return 1
         existing_run = _lookup_publish_run(stable_tag)
+        if existing_run and not _is_valid_publish_run(existing_run, stable_tag):
+            _write_step_summary(
+                _render_stable_status_summary(
+                    stable_tag=stable_tag,
+                    final_state=str(
+                        (manifest or {}).get("state")
+                        or ReleaseState.STABLE_PARTIAL.value
+                    ),
+                    stable_tag_ok=bool(existing_stable_sha),
+                    gh_release_ok=True,
+                    pypi_status=pypi_pre.status,
+                    docker_status=docker_pre,
+                    publish_ok=False,
+                    note=(
+                        f"Refusing to reuse run {existing_run.get('id')}: "
+                        "event/branch/head_sha/workflow path does not match "
+                        f"publish.yml release run for {stable_tag} @ {approved_sha}."
+                    ),
+                )
+            )
+            return 1
         if existing_run and existing_run.get("id"):
             saved_run_id = str(existing_run["id"])
             pub_manifest["publish_run_id"] = saved_run_id

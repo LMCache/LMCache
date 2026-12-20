@@ -1181,6 +1181,8 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
         "get_latest_publish_run",
         lambda r, tag: {
             "id": 99,
+            "event": "release",
+            "path": ".github/workflows/publish.yml",
             "head_branch": tag,
             "head_sha": SHA_A,
             "status": "completed",
@@ -1223,6 +1225,8 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
         "get_latest_publish_run",
         lambda r, tag: {
             "id": 99,
+            "event": "release",
+            "path": ".github/workflows/publish.yml",
             "head_branch": tag,
             "head_sha": SHA_B,
             "status": "completed",
@@ -1298,6 +1302,8 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
         "get_latest_publish_run",
         lambda r, tag: {
             "id": 99,
+            "event": "release",
+            "path": ".github/workflows/publish.yml",
             "head_branch": tag,
             "head_sha": SHA_A,
             "status": "completed",
@@ -1703,6 +1709,210 @@ def test_round3_recovery_and_validation_invariants(
     )
     assert cli.cmd_promote_stable(notes_in=tmp_path / "unused.json") == 1
     assert patch_calls == []
+
+
+def test_final_review_recovery_sha_run_identity_and_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_root = str(REPO_ROOT / ".github" / "scripts")
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    # Third Party
+    from release import cli, github_api, registry
+
+    # 1) RECOVER_RC_PRERELEASE uses RC SHA (SHA_A), NOT newer dev SHA (SHA_B),
+    #    for BOTH PR collection and CI gate evaluation.
+    checked_ci_shas: list[str] = []
+    pr_ranges: list[tuple[str | None, str]] = []
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INPUT_ACTION", "run_rc")
+    monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
+    monkeypatch.setattr(github_api, "run_git", lambda args: SHA_B)
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc1": SHA_B, "v0.6.0rc2": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False}
+        ],
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_versions",
+        lambda pkg="lmcache": registry.PyPIVersionsProbe(
+            status=registry.RegistryStatus.PRESENT, versions=["0.5.9"]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_docker_manifest",
+        lambda repo, tag: registry.DockerManifestProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+
+    def _record_pr_range(
+        repo: str, base_ref: str | None, head_ref: str, **kw: Any
+    ) -> list[dict[str, Any]]:
+        pr_ranges.append((base_ref, head_ref))
+        return []
+
+    def _record_ci(repo: str, sha: str) -> dict[str, dict[str, str]]:
+        checked_ci_shas.append(sha)
+        return {
+            name: {"status": "success", "sha": sha}
+            for name in gates.DEFAULT_REQUIRED_RC_CHECKS
+        }
+
+    monkeypatch.setattr(github_api, "list_merged_prs_in_range", _record_pr_range)
+    monkeypatch.setattr(github_api, "collect_ci_results", _record_ci)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    plan_out = tmp_path / "rec_plan.json"
+    prs_out = tmp_path / "rec_prs.json"
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    rec = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert rec["decision"] == "RECOVER_RC_PRERELEASE"
+    assert rec["target_sha"] == SHA_A
+    assert checked_ci_shas == [SHA_A]
+    assert pr_ranges == [("v0.5.9", SHA_A), ("v0.6.0rc1", SHA_A)]
+
+    # 2) Saved publish_run_id pointing to a non-release push run must NOT be
+    #    rerun on resume_stable.
+    saved_manifest = {
+        "schema_version": 1,
+        "release_id": "42",
+        "publish_run_id": "555",
+        "state": sv.ReleaseState.STABLE_PARTIAL.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": SHA_A},
+        "artifacts": {},
+        "publication": {
+            "stable_tag": True,
+            "github_release": True,
+            "pypi": False,
+            "docker_latest": False,
+        },
+    }
+    saved_body = notes_draft.merge_draft_dashboard(
+        existing_body=_make_dashboard_body(freeze=True, manual_note="keep me"),
+        target_version="0.6.0",
+        auto_notes="keep notes",
+        auto_status="partial",
+        manifest_block=sv.render_manifest(saved_manifest),
+    )
+    monkeypatch.setenv("GH_TOKEN", "bot-token-test")
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setenv("MODE", "resume_stable")
+    monkeypatch.setenv("CANDIDATE_RC_TAG", "v0.6.0rc2")
+    monkeypatch.setenv("APPROVED_SHA", SHA_A)
+    monkeypatch.setenv("EXPECTED_RELEASE_ID", "42")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "tag_sha",
+        lambda t: SHA_A if t in ("v0.6.0rc2", "v0.6.0") else None,
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {
+                "id": 42,
+                "tag_name": "v0.6.0",
+                "draft": False,
+                "prerelease": False,
+                "body": saved_body,
+            },
+        ],
+    )
+    real_df_text = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    monkeypatch.setattr(github_api, "run_git", lambda args: real_df_text)
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "verify_docker_latest_parity",
+        lambda r, t: (registry.RegistryStatus.MISSING, "missing"),
+    )
+    monkeypatch.setattr(
+        github_api,
+        "get_workflow_run_by_id",
+        lambda r, rid: {
+            "id": 555,
+            "event": "push",
+            "path": ".github/workflows/other.yml",
+            "head_branch": "v0.6.0",
+            "head_sha": SHA_B,
+            "status": "completed",
+            "conclusion": "failure",
+        },
+    )
+    rerun_called = False
+
+    def _never_rerun(r: str, rid: Any) -> None:
+        nonlocal rerun_called
+        rerun_called = True
+
+    monkeypatch.setattr(github_api, "rerun_failed_jobs", _never_rerun)
+    monkeypatch.setattr(
+        github_api, "get_release_by_id", lambda r, rid: {"body": saved_body}
+    )
+    monkeypatch.setattr(github_api, "patch_release", lambda r, rid, p: {})
+    assert cli.cmd_promote_stable(notes_in=tmp_path / "unused.json") == 1
+    assert rerun_called is False
+
+    # 3) Paginated get_latest_publish_run finds runs on page 2+.
+    monkeypatch.setattr(
+        github_api,
+        "run_gh_json",
+        lambda args, **kw: [
+            {
+                "workflow_runs": [
+                    {
+                        "id": 1,
+                        "event": "release",
+                        "head_branch": "v0.6.1",
+                    }
+                ]
+            },
+            {
+                "workflow_runs": [
+                    {
+                        "id": 2,
+                        "event": "release",
+                        "head_branch": "v0.5.9",
+                    }
+                ]
+            },
+        ],
+    )
+    paged_run = github_api.get_latest_publish_run("LMCache/LMCache", "v0.5.9")
+    assert paged_run is not None and paged_run["id"] == 2
 
 
 def test_release_skills_present_and_sanitized() -> None:
