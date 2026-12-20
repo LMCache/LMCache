@@ -25,6 +25,10 @@ def test_non_positive_intervals_rejected():
         MPCoordinatorConfig(instance_timeout=0.0)
     with pytest.raises(ValueError):
         MPCoordinatorConfig(health_check_interval=-1.0)
+    with pytest.raises(ValueError, match="eviction_check_interval.*non-negative"):
+        MPCoordinatorConfig(eviction_check_interval=-1.0)
+    with pytest.raises(ValueError, match="checkpoint_interval.*non-negative"):
+        MPCoordinatorConfig(checkpoint_interval=-1.0)
 
 
 def test_unknown_http_log_level_rejected() -> None:
@@ -72,3 +76,37 @@ def test_kafka_source_config_defaults() -> None:
     config = KafkaCacheEventSourceConfig(bootstrap_servers="broker:9092")
     assert config.topic == "lmcache-cache-events"
     assert config.group_id == "lmcache-coordinator"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "inf", "-inf"],
+)
+class TestNonFiniteTiming:
+    def test_instance_timeout(self, value: float) -> None:
+        with pytest.raises(ValueError, match="instance_timeout must be finite"):
+            MPCoordinatorConfig(instance_timeout=value)
+
+    def test_health_check_interval(self, value: float) -> None:
+        with pytest.raises(ValueError, match="health_check_interval must be finite"):
+            MPCoordinatorConfig(health_check_interval=value)
+
+    def test_eviction_check_interval(self, value: float) -> None:
+        with pytest.raises(ValueError, match="eviction_check_interval must be finite"):
+            MPCoordinatorConfig(eviction_check_interval=value)
+
+    def test_checkpoint_interval(self, value: float) -> None:
+        with pytest.raises(ValueError, match="checkpoint_interval must be finite"):
+            MPCoordinatorConfig(checkpoint_interval=value)
+
+
+def test_zero_sweep_and_checkpoint_intervals_are_allowed() -> None:
+    config = MPCoordinatorConfig(
+        health_check_interval=0.0,
+        eviction_check_interval=0.0,
+        checkpoint_interval=0.0,
+    )
+    assert config.health_check_interval == 0.0
+    assert config.eviction_check_interval == 0.0
+    assert config.checkpoint_interval == 0.0
