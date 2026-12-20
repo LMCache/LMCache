@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -958,6 +959,11 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
         "contents": "read",
         "pull-requests": "read",
     }
+    notes_env = str(jobs["generate-notes"]["steps"][-2].get("env", {}))
+    assert "RELEASE_AI_API_KEY" in notes_env
+    assert "RELEASE_AI_MODEL" in notes_env
+    assert "RELEASE_AI_ENDPOINT" in notes_env
+    assert "RELEASE_AI_ENABLED" in notes_env
     assert jobs["rc-publish"]["environment"] == "rc-release"
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
@@ -1003,3 +1009,16 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
             if uses and not uses.startswith("./"):
                 ref = uses.split("@", 1)[1].split()[0]
                 assert len(ref) == 40, f"Unpinned action in {job_name}: {uses}"
+
+
+def test_release_skills_present_and_sanitized() -> None:
+    expected_skills = ("release-note-formalizer", "release-message-formalizer")
+    ticket_re = re.compile(r"\b" + "LM" + r"-\d+\b", re.IGNORECASE)
+    for skill_name in expected_skills:
+        skill_path = REPO_ROOT / ".claude" / "skills" / skill_name / "SKILL.md"
+        assert skill_path.is_file(), f"Missing skill file: {skill_path}"
+        content = skill_path.read_text(encoding="utf-8")
+        assert content.startswith("---\n"), f"Missing frontmatter in {skill_name}"
+        assert f"name: {skill_name}" in content
+        assert "cacheblend" not in content.lower()
+        assert not ticket_re.search(content)

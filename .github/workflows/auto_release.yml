@@ -606,6 +606,7 @@ jobs:
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           AI_ENABLED: ${{ vars.RELEASE_AI_ENABLED }}
           AI_ENDPOINT: ${{ vars.RELEASE_AI_ENDPOINT }}
+          AI_MODEL: ${{ vars.RELEASE_AI_MODEL }}
           AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
         run: |
           set -euo pipefail
@@ -697,6 +698,7 @@ jobs:
               target_version=target_version,
               ai_endpoint=os.environ.get("AI_ENDPOINT") if use_ai else None,
               ai_api_key=os.environ.get("AI_API_KEY") if use_ai else None,
+              ai_model=os.environ.get("AI_MODEL", "").strip() or "gpt-4o-mini",
           )
           Path("/tmp/release_notes.json").write_text(
               json.dumps(

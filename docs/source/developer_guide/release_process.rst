@@ -8,7 +8,7 @@ LMCache.
 Release Period and Cadence
 --------------------------
 
-- **Automated RC cadence:** Every **2 days** (`0 2 */2 * *` UTC via
+- **Automated RC cadence:** Every **2 days** (``0 2 */2 * *`` UTC via
   ``.github/workflows/auto_release.yml``), the workflow evaluates ``origin/dev``
   against the latest published stable release and the active RC.
 - **Skip-if-unchanged:** If ``origin/dev`` has no new commits since the active
@@ -156,6 +156,30 @@ Artifact Integrity and Registry Isolation
 - **TestPyPI vs. Production PyPI isolation:** ``dry_run`` and ``dev`` pipelines
   are blocked from targeting production ``pypi.org``, while ``rc`` and
   ``stable`` release jobs are blocked from targeting ``test.pypi.org``.
+
+Release Notes, Skills, and Optional AI Summarizer
+-------------------------------------------------
+
+The read-only ``generate-notes`` job supports an optional HTTPS OpenAI-compatible
+summarizer configured via repository variables and a placeholder secret:
+
+- ``vars.RELEASE_AI_ENABLED``: set to ``true`` to enable AI summaries.
+- ``vars.RELEASE_AI_ENDPOINT``: HTTPS chat-completions endpoint URL.
+- ``vars.RELEASE_AI_MODEL``: model name sent to the endpoint (defaults to
+  ``gpt-4o-mini`` when unset).
+- ``secrets.RELEASE_AI_API_KEY``: placeholder GitHub Secret holding the bearer
+  token. Leaving ``RELEASE_AI_ENABLED`` off or the secret unset falls back
+  cleanly to deterministic release notes without blocking releases.
+
+For maintainer polishing of GitHub release notes and Slack announcements, two
+repository skills are provided under ``.claude/skills/`` (also exposed via
+``.agents/skills/``):
+
+- ``.claude/skills/release-note-formalizer/SKILL.md``: organizes raw merged-PR
+  changelogs into categorized Markdown release notes with Highlights, PR links,
+  New Contributors, and Full Changelog.
+- ``.claude/skills/release-message-formalizer/SKILL.md``: condenses release
+  notes into a short Slack announcement using house formatting rules.
 
 Rollback and Immutability Policy
 --------------------------------
