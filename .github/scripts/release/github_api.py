@@ -320,6 +320,56 @@ def check_actor_role(repo: str, actor: str) -> str:
     return str(data.get("role_name") or "").strip().lower()
 
 
+def get_workflow_run_by_id(repo: str, run_id: str | int) -> dict[str, Any] | None:
+    """Fetch a specific GitHub Actions workflow run by numeric ID.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        run_id: Numeric workflow run ID.
+
+    Returns:
+        Workflow run dict, or None if not found.
+    """
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return json.loads(proc.stdout)
+
+
+def list_failed_run_jobs(repo: str, run_id: str | int) -> list[dict[str, str]]:
+    """Return names and URLs of failed jobs in a workflow run.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        run_id: Numeric workflow run ID.
+
+    Returns:
+        List of dicts containing ``name`` and ``html_url`` for failed jobs.
+    """
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    jobs = json.loads(proc.stdout).get("jobs", [])
+    return [
+        {
+            "name": str(job.get("name") or "unknown"),
+            "html_url": str(job.get("html_url") or ""),
+        }
+        for job in jobs
+        if job.get("conclusion") == "failure"
+    ]
+
+
 def get_latest_publish_run(repo: str, tag: str) -> dict[str, Any] | None:
     """Return the most recent ``publish.yml`` release run for ``tag``.
 

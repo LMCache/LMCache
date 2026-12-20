@@ -1305,11 +1305,22 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
             "run_attempt": 1,
         },
     )
+    monkeypatch.setattr(
+        github_api,
+        "list_failed_run_jobs",
+        lambda r, rid: [
+            {"name": "Build MUSA wheel", "html_url": "https://example.com/job/1"}
+        ],
+    )
+    patches_before_resume = len(patched_bodies)
     rc_resume = cli.cmd_promote_stable(notes_in=tmp_path / "missing_notes.json")
     assert rc_resume == 1
     assert rerun_called is False
-    assert "lmcache-cli=PRESENT" in summary_file.read_text(encoding="utf-8")
-    assert "preserved stable notes" in patched_bodies[-1]
+    # P1 #1: Manifest must stay STABLE_PARTIAL (never reset/overwritten on refuse).
+    assert len(patched_bodies) == patches_before_resume
+    summary_text = summary_file.read_text(encoding="utf-8")
+    assert "lmcache-cli=PRESENT" in summary_text
+    assert "Build MUSA wheel" in summary_text
 
     # 4) Registry UNKNOWN in cmd_plan must fail closed rather than assume present.
     plan_out = tmp_path / "plan.json"
@@ -1464,6 +1475,234 @@ def test_round2_regressions_rc_rollback_git_error_and_resume_plan(
     assert saved["notes_base_ref"] == "v0.5.9"
     assert saved["next_rc_tag"] == "v0.6.0rc2"
     assert saved["target_sha"] == SHA_A
+
+
+def test_round3_recovery_and_validation_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_root = str(REPO_ROOT / ".github" / "scripts")
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    # Third Party
+    from release import cli, github_api, registry
+
+    # 1) Resume with different candidate tag (same SHA) must be blocked.
+    mismatched_resume = sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_A,
+        latest_stable="v0.5.9",
+        rc_tag_sha=SHA_A,
+        trusted_branch_contains_sha=True,
+        draft_target_version="0.6.0",
+        existing_stable_tag_sha=SHA_A,
+        manifest={
+            "state": sv.ReleaseState.STABLE_PARTIAL.value,
+            "version": "0.6.0",
+            "candidate": {
+                "tag": "v0.6.0rc2",
+                "source_sha": SHA_A,
+                "approved_sha": SHA_A,
+            },
+            "publication": {},
+        },
+    )
+    assert mismatched_resume.valid is False
+    assert any("candidate.tag" in err for err in mismatched_resume.errors)
+
+    # 2) Deleted release after approval must raise ValueError (no orphan bypass).
+    monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
+    with pytest.raises(ValueError, match="disappeared"):
+        cli.resolve_and_validate_promotion(
+            repo="LMCache/LMCache",
+            mode="resume_stable",
+            candidate_rc_tag="v0.6.0rc2",
+            approved_sha=SHA_A,
+            tags={"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+            releases=[],
+            latest_stable="v0.5.9",
+            expected_release_id="42",
+        )
+
+    # 3) confirm_downgrade=true must STILL block RC ordinal rollback on same base.
+    monkeypatch.setenv("GH_TOKEN", "bot-token-test")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("NEXT_RC_TAG", "v0.6.0rc2")
+    monkeypatch.setenv("TARGET_VERSION", "0.6.0")
+    monkeypatch.setenv("TARGET_SHA", SHA_A)
+    monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "true")
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0rc3": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False}
+        ],
+    )
+    assert cli.cmd_publish_rc(notes_in=tmp_path / "unused.json") == 1
+
+    # 4) RC tag exists in git but GitHub Pre-release is missing -> recover it.
+    plan_out = tmp_path / "recover_plan.json"
+    prs_out = tmp_path / "recover_prs.json"
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INPUT_ACTION", "run_rc")
+    monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
+    monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False}
+        ],
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_versions",
+        lambda pkg="lmcache": registry.PyPIVersionsProbe(
+            status=registry.RegistryStatus.PRESENT, versions=["0.5.9"]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_docker_manifest",
+        lambda repo, tag: registry.DockerManifestProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+    monkeypatch.setattr(
+        github_api, "list_merged_prs_in_range", lambda r, b, h, **kw: []
+    )
+    monkeypatch.setattr(
+        github_api,
+        "collect_ci_results",
+        lambda r, s: {
+            name: {"status": "success", "sha": s}
+            for name in gates.DEFAULT_REQUIRED_RC_CHECKS
+        },
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    rec = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert rec["decision"] == "RECOVER_RC_PRERELEASE"
+    assert rec["should_cut_rc"] is True
+    assert rec["next_rc_tag"] == "v0.6.0rc2"
+
+    # 5) get_workflow_run_by_id finds runs outside the latest 20 window.
+    monkeypatch.setattr(
+        github_api.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "P",
+            (),
+            {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "id": 46877665948,
+                        "head_branch": "v0.5.9",
+                        "head_sha": SHA_B,
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ),
+            },
+        )(),
+    )
+    found = github_api.get_workflow_run_by_id("LMCache/LMCache", 46877665948)
+    assert found is not None and found["id"] == 46877665948
+
+    # 6) Resume encountering registry UNKNOWN leaves manifest untouched.
+    unknown_manifest = {
+        "schema_version": 1,
+        "release_id": "42",
+        "state": sv.ReleaseState.STABLE_PARTIAL.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": SHA_A},
+        "artifacts": {},
+        "publication": {
+            "stable_tag": True,
+            "github_release": True,
+            "pypi": True,
+            "docker_latest": False,
+        },
+    }
+    unknown_body = notes_draft.merge_draft_dashboard(
+        existing_body=_make_dashboard_body(freeze=True, manual_note="keep me"),
+        target_version="0.6.0",
+        auto_notes="keep notes",
+        auto_status="partial",
+        manifest_block=sv.render_manifest(unknown_manifest),
+    )
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setenv("MODE", "resume_stable")
+    monkeypatch.setenv("CANDIDATE_RC_TAG", "v0.6.0rc2")
+    monkeypatch.setenv("APPROVED_SHA", SHA_A)
+    monkeypatch.setenv("EXPECTED_RELEASE_ID", "42")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "tag_sha",
+        lambda t: SHA_A if t in ("v0.6.0rc2", "v0.6.0") else None,
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {
+                "id": 42,
+                "tag_name": "v0.6.0",
+                "draft": False,
+                "prerelease": False,
+                "body": unknown_body,
+            },
+        ],
+    )
+    real_df_text = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    monkeypatch.setattr(github_api, "run_git", lambda args: real_df_text)
+    patch_calls: list[Any] = []
+
+    def _mock_patch_unknown(r: str, rid: Any, p: dict[str, Any]) -> dict[str, Any]:
+        patch_calls.append(p)
+        return {}
+
+    monkeypatch.setattr(github_api, "patch_release", _mock_patch_unknown)
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.UNKNOWN, error="network timeout"
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "verify_docker_latest_parity",
+        lambda r, t: (registry.RegistryStatus.UNKNOWN, "timeout"),
+    )
+    assert cli.cmd_promote_stable(notes_in=tmp_path / "unused.json") == 1
+    assert patch_calls == []
 
 
 def test_release_skills_present_and_sanitized() -> None:

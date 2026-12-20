@@ -108,14 +108,12 @@ def resolve_and_validate_promotion(
         (r for r in releases if r.get("tag_name") == stable_tag),
         draft_rel,
     )
-    if (
-        expected_release_id
-        and target_rel
-        and str(target_rel.get("id") or "") != expected_release_id
+    if expected_release_id and (
+        target_rel is None or str(target_rel.get("id") or "") != expected_release_id
     ):
         raise ValueError(
-            f"Target release changed since approval "
-            f"(expected id={expected_release_id}, got {target_rel.get('id')})"
+            f"Target release changed or disappeared since approval "
+            f"(expected id={expected_release_id})"
         )
     manifest = _safe_parse_manifest((target_rel or {}).get("body"))
     draft_ver = _release_target_base_version(target_rel)
@@ -527,7 +525,33 @@ def cmd_plan(
             wait_timeout_sec=RC_WAIT_TIMEOUT_SEC,
         )
 
-    if plan.reconcile.action == "RETRY_ACTIVE_RC":
+    recover_missing_prerelease = bool(
+        active_rc
+        and active_rc_sha
+        and not pre_ok
+        and not ctrl.freeze_rc
+        and not plan.decision.startswith("HOLD_")
+        and not plan.decision.startswith("HARD_FAIL")
+    )
+    should_cut_rc = plan.should_cut_rc or recover_missing_prerelease
+    decision = "RECOVER_RC_PRERELEASE" if recover_missing_prerelease else plan.decision
+    next_rc_tag = (
+        str(active_rc)
+        if (recover_missing_prerelease and active_rc)
+        else (plan.next_rc_tag or "")
+    )
+    out_target_sha = (
+        str(active_rc_sha)
+        if (recover_missing_prerelease and active_rc_sha)
+        else gate_sha
+    )
+    out_target_ver = (
+        ReleaseTag.parse(active_rc).base_str()
+        if (recover_missing_prerelease and active_rc)
+        else plan.target_version
+    )
+
+    if plan.reconcile.action == "RETRY_ACTIVE_RC" and not recover_missing_prerelease:
         _write_step_summary(
             [
                 f"### Active RC Missing Artifacts — `{active_rc}`",
@@ -537,11 +561,11 @@ def cmd_plan(
                 f"run for `{active_rc}` before cutting a new RC.",
             ]
         )
-    if plan.should_cut_rc and rc_gate.verdict != "PASS":
+    if should_cut_rc and rc_gate.verdict != "PASS":
         _write_step_summary(
             _render_rc_blocked_summary(
-                candidate_tag=plan.next_rc_tag or f"v{plan.target_version}",
-                target_sha=gate_sha,
+                candidate_tag=next_rc_tag or f"v{out_target_ver}",
+                target_sha=out_target_sha,
                 verdict=rc_gate.verdict,
                 checks=rc_gate.details.get("checks", {}),
                 blockers=rc_gate.blockers,
@@ -550,15 +574,15 @@ def cmd_plan(
 
     plan_payload = {
         "mode": mode,
-        "decision": plan.decision,
-        "should_cut_rc": plan.should_cut_rc,
+        "decision": decision,
+        "should_cut_rc": should_cut_rc,
         "rc_gate_verdict": rc_gate.verdict,
         "rc_gate_blockers": rc_gate.blockers,
         "latest_stable": plan.latest_stable,
         "notes_base_ref": plan.latest_stable,
-        "target_version": plan.target_version,
-        "next_rc_tag": plan.next_rc_tag or "",
-        "target_sha": gate_sha,
+        "target_version": out_target_ver,
+        "next_rc_tag": next_rc_tag,
+        "target_sha": out_target_sha,
         "prev_rc_tag": plan.prev_rc_tag or "",
         "reconcile": {
             "action": plan.reconcile.action,
@@ -572,14 +596,14 @@ def cmd_plan(
     _write_github_output(
         {
             "mode": mode,
-            "decision": plan.decision,
-            "should_cut_rc": "true" if plan.should_cut_rc else "false",
+            "decision": decision,
+            "should_cut_rc": "true" if should_cut_rc else "false",
             "rc_gate_verdict": rc_gate.verdict,
             "latest_stable": plan.latest_stable,
             "notes_base_ref": plan.latest_stable,
-            "target_version": plan.target_version,
-            "next_rc_tag": plan.next_rc_tag or "",
-            "target_sha": gate_sha,
+            "target_version": out_target_ver,
+            "next_rc_tag": next_rc_tag,
+            "target_sha": out_target_sha,
             "prev_rc_tag": plan.prev_rc_tag or "",
             "is_dry_run": "true" if is_dry_run else "false",
             "draft_release_id": str((draft_rel or {}).get("id") or ""),
@@ -675,11 +699,22 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
             file=sys.stderr,
         )
         return 1
-    if active_rc and not confirm_dg:
-        if next_rc_parsed < ReleaseTag.parse(active_rc):
+    if active_rc:
+        active_rc_parsed = ReleaseTag.parse(active_rc)
+        if (
+            next_rc_parsed.to_stable() == active_rc_parsed.to_stable()
+            and next_rc_parsed < active_rc_parsed
+        ):
             print(
-                f"Refusing rollback/downgrade from active RC {active_rc} to "
-                f"{next_rc_tag} without confirm_downgrade=true",
+                f"Refusing RC ordinal rollback from {active_rc} to {next_rc_tag} "
+                "(not allowed even when confirm_downgrade=true)",
+                file=sys.stderr,
+            )
+            return 1
+        if not confirm_dg and next_rc_parsed.to_stable() < active_rc_parsed.to_stable():
+            print(
+                f"Refusing downgrade from active RC {active_rc} to {next_rc_tag} "
+                "without confirm_downgrade=true",
                 file=sys.stderr,
             )
             return 1
@@ -904,10 +939,13 @@ def cmd_promote_stable(
     prev_stable_ver = str(
         (manifest or {}).get("previous_stable") or latest_stable.lstrip("v")
     )
+    saved_run_id = str((manifest or {}).get("publish_run_id") or "").strip()
+    existing_pub = (manifest or {}).get("publication") or {}
     rel_id = str((target_rel or {}).get("id") or "")
     pub_manifest: dict[str, Any] = {
         "schema_version": 1,
         "release_id": rel_id or "pending",
+        "publish_run_id": saved_run_id,
         "state": ReleaseState.STABLE_PUBLISHING.value,
         "version": val.target_version,
         "previous_stable": prev_stable_ver,
@@ -921,10 +959,101 @@ def cmd_promote_stable(
         "publication": {
             "stable_tag": bool(existing_stable_sha),
             "github_release": bool(target_rel and not target_rel.get("draft")),
-            "pypi": False,
-            "docker_latest": False,
+            "pypi": bool(existing_pub.get("pypi", False)),
+            "docker_latest": bool(existing_pub.get("docker_latest", False)),
         },
     }
+
+    def _lookup_publish_run(tag: str) -> dict[str, Any] | None:
+        if saved_run_id:
+            by_id = github_api.get_workflow_run_by_id(repo, saved_run_id)
+            if by_id and by_id.get("head_branch") == tag:
+                return by_id
+        return github_api.get_latest_publish_run(repo, tag)
+
+    # For resume_stable on an already-published release, run registry and
+    # failed-job preflight BEFORE mutating STABLE_PARTIAL -> STABLE_PUBLISHING.
+    resume_preflight_done = False
+    min_attempt = 1
+    already_published = bool(target_rel and not target_rel.get("draft"))
+    if mode == "resume_stable" and already_published:
+        pypi_pre = registry.probe_pypi_version(val.target_version)
+        docker_pre, docker_pre_msg = registry.verify_docker_latest_parity(
+            DOCKER_MAIN_REPO, stable_tag
+        )
+        if (
+            pypi_pre.status == RegistryStatus.UNKNOWN
+            or docker_pre == RegistryStatus.UNKNOWN
+        ):
+            _write_step_summary(
+                _render_stable_status_summary(
+                    stable_tag=stable_tag,
+                    final_state=str(
+                        (manifest or {}).get("state")
+                        or ReleaseState.STABLE_PARTIAL.value
+                    ),
+                    stable_tag_ok=bool(existing_stable_sha),
+                    gh_release_ok=True,
+                    pypi_status=pypi_pre.status,
+                    docker_status=docker_pre,
+                    publish_ok=False,
+                    note="Registry state UNKNOWN; leaving manifest unchanged.",
+                )
+            )
+            return 1
+        existing_run = _lookup_publish_run(stable_tag)
+        if existing_run and existing_run.get("id"):
+            saved_run_id = str(existing_run["id"])
+            pub_manifest["publish_run_id"] = saved_run_id
+        if (
+            existing_run
+            and existing_run.get("status") == "completed"
+            and existing_run.get("conclusion") != "success"
+        ):
+            present_or_unknown: list[str] = []
+            for pkg in PYPI_RELEASE_PACKAGES:
+                pkg_probe = (
+                    pypi_pre
+                    if pkg == "lmcache"
+                    else registry.probe_pypi_version(val.target_version, package=pkg)
+                )
+                if pkg_probe.status in (RegistryStatus.PRESENT, RegistryStatus.UNKNOWN):
+                    present_or_unknown.append(f"{pkg}={pkg_probe.status.value}")
+            if present_or_unknown:
+                failed_jobs = github_api.list_failed_run_jobs(repo, existing_run["id"])
+                job_lines = [
+                    f"  - [{j['name']}]({j['html_url']})"
+                    if j["html_url"]
+                    else f"  - {j['name']}"
+                    for j in failed_jobs
+                ]
+                note_text = (
+                    "Refusing blind `gh run rerun --failed` because one or "
+                    "more PyPI packages are already PRESENT or UNKNOWN: "
+                    f"{', '.join(present_or_unknown)}. "
+                    f"Docker detail: {docker_pre_msg}"
+                )
+                if job_lines:
+                    note_text += "\n\nFailed jobs:\n" + "\n".join(job_lines)
+                _write_step_summary(
+                    _render_stable_status_summary(
+                        stable_tag=stable_tag,
+                        final_state=str(
+                            (manifest or {}).get("state")
+                            or ReleaseState.STABLE_PARTIAL.value
+                        ),
+                        stable_tag_ok=bool(existing_stable_sha),
+                        gh_release_ok=True,
+                        pypi_status=pypi_pre.status,
+                        docker_status=docker_pre,
+                        publish_ok=False,
+                        note=note_text,
+                    )
+                )
+                return 1
+            min_attempt = int(existing_run.get("run_attempt") or 1) + 1
+            github_api.rerun_failed_jobs(repo, existing_run["id"])
+        resume_preflight_done = True
 
     # Persist STABLE_PUBLISHING manifest BEFORE creating the immutable tag.
     if target_rel:
@@ -996,72 +1125,15 @@ def cmd_promote_stable(
         published_in_this_run = True
     pub_manifest["publication"]["github_release"] = True
 
-    min_attempt = 1
-    if mode == "resume_stable" and not published_in_this_run:
-        pypi_pre = registry.probe_pypi_version(val.target_version)
-        docker_pre, docker_pre_msg = registry.verify_docker_latest_parity(
-            DOCKER_MAIN_REPO, stable_tag
-        )
-        if (
-            pypi_pre.status == RegistryStatus.UNKNOWN
-            or docker_pre == RegistryStatus.UNKNOWN
-        ):
-            _write_step_summary(
-                _render_stable_status_summary(
-                    stable_tag=stable_tag,
-                    final_state=ReleaseState.STABLE_PARTIAL.value,
-                    stable_tag_ok=True,
-                    gh_release_ok=True,
-                    pypi_status=pypi_pre.status,
-                    docker_status=docker_pre,
-                    publish_ok=False,
-                    note="Registry state UNKNOWN; refusing blind rerun.",
-                )
-            )
-            return 1
-        existing_run = github_api.get_latest_publish_run(repo, stable_tag)
-        if (
-            existing_run
-            and existing_run.get("status") == "completed"
-            and existing_run.get("conclusion") != "success"
-        ):
-            present_or_unknown: list[str] = []
-            for pkg in PYPI_RELEASE_PACKAGES:
-                pkg_probe = (
-                    pypi_pre
-                    if pkg == "lmcache"
-                    else registry.probe_pypi_version(val.target_version, package=pkg)
-                )
-                if pkg_probe.status in (RegistryStatus.PRESENT, RegistryStatus.UNKNOWN):
-                    present_or_unknown.append(f"{pkg}={pkg_probe.status.value}")
-            if present_or_unknown:
-                _write_step_summary(
-                    _render_stable_status_summary(
-                        stable_tag=stable_tag,
-                        final_state=ReleaseState.STABLE_PARTIAL.value,
-                        stable_tag_ok=True,
-                        gh_release_ok=True,
-                        pypi_status=pypi_pre.status,
-                        docker_status=docker_pre,
-                        publish_ok=False,
-                        note=(
-                            "Refusing blind `gh run rerun --failed` because one or "
-                            "more PyPI packages are already PRESENT or UNKNOWN: "
-                            f"{', '.join(present_or_unknown)}. "
-                            f"Docker detail: {docker_pre_msg}"
-                        ),
-                    )
-                )
-                return 1
-            min_attempt = int(existing_run.get("run_attempt") or 1) + 1
-            github_api.rerun_failed_jobs(repo, existing_run["id"])
-
     poll_start = time.monotonic()
     publish_still_running = False
     missing_run_polls = 0
     run_obj: dict[str, Any] | None = None
     while True:
-        run_obj = github_api.get_latest_publish_run(repo, stable_tag)
+        run_obj = _lookup_publish_run(stable_tag)
+        if run_obj and run_obj.get("id"):
+            saved_run_id = str(run_obj["id"])
+            pub_manifest["publish_run_id"] = saved_run_id
         if (
             run_obj
             and run_obj.get("status") == "completed"
@@ -1072,7 +1144,7 @@ def cmd_promote_stable(
             missing_run_polls += 1
             if (
                 mode == "resume_stable"
-                and not published_in_this_run
+                and (resume_preflight_done or not published_in_this_run)
                 and missing_run_polls >= 2
             ):
                 break

@@ -122,10 +122,14 @@ RC vs. Stable Quality Gates
      ``admin`` or ``maintain`` ``role_name`` with ``RELEASE_BOT_TOKEN``, and
      revalidates the candidate RC tag, Draft manifest match (blocking stale
      superseded candidates), branch ancestry, and monotonic version rules.
-  3. Enforce 4-way SHA parity:
-     ``approved_sha == rc_tag_sha == build_source_sha == stable_tag_sha``
-     (reading ``build_source_sha`` independently from the ``publish.yml`` run's
-     ``head_sha``).
+  3. Verify SHA parity in two phases:
+     - **Before publishing the GitHub Release:** require
+       ``approved_sha == rc_tag_sha == stable_tag_sha``.
+     - **After triggering ``publish.yml``:** verify ``publish.yml``'s
+       ``head_sha`` matches ``approved_sha`` before marking ``STABLE_RELEASED``.
+       Because GitHub triggers ``publish.yml`` on ``release.published``, a
+       post-publish ``build_source_sha`` mismatch marks ``STABLE_PARTIAL`` for
+       investigation rather than preventing the release event itself.
   4. Reject ``nightly``, ``latest``, or unset build pins in ``docker/Dockerfile``
      along the ``image-release`` stage chain (variant Dockerfiles such as
      ``Dockerfile.lightweight``, ``Dockerfile.standalone``, and

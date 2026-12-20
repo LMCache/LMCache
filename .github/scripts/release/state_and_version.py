@@ -1138,11 +1138,24 @@ def validate_promotion_candidate(
                     f"Manifest version {manifest.get('version')!r} does not match "
                     f"candidate version {target_ver!r}"
                 )
-            cand_info = manifest.get("candidate", {})
-            cand_sha = str(cand_info.get("approved_sha", "")).lower()
-            if cand_sha != approved_norm:
+            cand_info = manifest.get("candidate") or {}
+            cand_tag = str(cand_info.get("tag") or "").strip()
+            cand_source_sha = str(cand_info.get("source_sha") or "").strip().lower()
+            cand_approved_sha = str(cand_info.get("approved_sha") or "").strip().lower()
+            if not cand_tag or cand_tag != candidate_rc_tag:
                 errors.append(
-                    f"Manifest approved_sha {cand_sha!r} mismatch: {approved_norm!r}"
+                    f"Manifest candidate.tag {cand_tag!r} does not match "
+                    f"requested candidate {candidate_rc_tag!r}"
+                )
+            if not cand_source_sha or cand_source_sha != approved_norm:
+                errors.append(
+                    f"Manifest candidate.source_sha {cand_source_sha!r} mismatch: "
+                    f"{approved_norm!r}"
+                )
+            if cand_approved_sha != approved_norm:
+                errors.append(
+                    f"Manifest approved_sha {cand_approved_sha!r} mismatch: "
+                    f"{approved_norm!r}"
                 )
             if rc_tag.to_stable() < stable_latest:
                 errors.append(
