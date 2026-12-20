@@ -349,6 +349,30 @@ class TestDynamicStorageAgent:
 
         assert isinstance(adpt.nixl_agent, FileDynamicNixlStorageAgent)
 
+    @pytest.mark.parametrize("operation", ["dynamic_store", "dynamic_load"])
+    @pytest.mark.parametrize("stage", ["get_xfer_descs", "prep_xfer_dlist"])
+    def test_file_registration_rollback(self, adapter, operation, stage) -> None:
+        """Preparation failures must return the file registration before close."""
+        adpt, _, tmp_dir = adapter
+        agent = adpt.nixl_agent
+        key = create_object_key(1)
+        path = Path(tmp_dir) / _object_key_to_filename(key)
+        if operation == "dynamic_load":
+            path.write_bytes(bytes(PAGE_SIZE))
+
+        backend = agent.nixl_agent
+        with (
+            patch.object(backend, stage, side_effect=RuntimeError("prep failed")),
+            patch.object(
+                backend, "deregister_memory", wraps=backend.deregister_memory
+            ) as deregister,
+            pytest.raises(RuntimeError, match="prep failed"),
+        ):
+            asyncio.run(getattr(agent, operation)([0], key))
+
+        deregister.assert_called_once()
+        assert not list(Path(tmp_dir).glob("*.tmp.*"))
+
     def test_storage_agent_calculates_and_validates_page_indices(self, adapter) -> None:
         """The shared agent validates ranges and returns their page indices."""
         adpt, _, _ = adapter
