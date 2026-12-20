@@ -4,7 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 # Third Party
 import httpx
@@ -27,6 +27,9 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_grouped_object_keys,
 )
 from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
+    GdrPeerL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 from lmcache.v1.mp_observability.event import EventType
@@ -674,6 +677,57 @@ def test_peer_adapter_does_not_write_by_default():
     assert config.write_enabled is False
 
 
+def test_gdr_peer_adapter_uses_gdr_config_and_l1_read_ttl():
+    """GDR discovery creates a borrowing config with the local read TTL."""
+    controller, ctx = _make_controller()
+    controller._p2p_config = P2PConfig(advertise_url="me:1", load_mode="gdr")
+    l1_manager = MagicMock()
+    l1_manager.config.read_ttl_seconds = 42.0
+    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+
+    config = ctx.storage_manager.add_l2_adapter.call_args.args[0]
+    assert isinstance(config, GdrPeerL2AdapterConfig)
+    assert config.read_ttl_s == 42.0
+
+
+def test_gdr_startup_validates_timeouts_and_deletes_context_on_failure():
+    """An invalid GDR lease/load window aborts startup and cleans the context."""
+    ctx = MagicMock()
+    l1_manager = MagicMock()
+    l1_manager.get_l1_memory_desc.return_value = MagicMock()
+    l1_manager.config.read_ttl_seconds = 30.0
+    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
+    channel = MagicMock(registration_id="registration")
+
+    with (
+        patch.object(
+            p2p_controller,
+            "initialize_transfer_channel_context",
+            return_value=channel,
+        ) as initialize,
+        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        patch.object(p2p_controller, "create_periodic_thread") as create_thread,
+        pytest.raises(ValueError, match="GPU-direct borrowing"),
+    ):
+        P2PController(
+            ctx,
+            P2PConfig(
+                advertise_url="me:1",
+                load_mode="gdr",
+                load_timeout=30.0,
+            ),
+            CoordinatorConfig(),
+            instance_id="self",
+        )
+
+    initialize.assert_called_once()
+    delete.assert_called_once_with()
+    create_thread.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("store_timeout", "threshold"),
     [
@@ -777,6 +831,88 @@ def test_close_drains_configured_peers_before_deleting_context() -> None:
     ):
         controller.close()
     assert events == [9, "context"]
+
+
+def test_close_drains_copying_and_gdr_peers_before_deleting_context() -> None:
+    """Both copying and GDR adapters are closed before the transfer context."""
+    controller, ctx = _make_controller()
+    _enable_polling(controller)
+    gdr = L2AdapterDescriptor(
+        index=9,
+        config=GdrPeerL2AdapterConfig("grpc://peer:9555", "peer:7600"),
+    )
+    copying = L2AdapterDescriptor(
+        index=10,
+        config=P2PL2AdapterConfig("grpc://peer2:9555", "peer2:7600"),
+    )
+    ctx.storage_manager.l2_adapters.return_value = [
+        (gdr, MagicMock()),
+        (copying, MagicMock()),
+    ]
+    events: list[int | str] = []
+    ctx.storage_manager.delete_l2_adapter.side_effect = events.append
+    with patch.object(
+        p2p_controller,
+        "delete_transfer_channel_context",
+        side_effect=lambda: events.append("context"),
+    ):
+        controller.close()
+
+    assert events == [9, 10, "context"]
+
+
+def test_failed_adapter_removal_is_retried_on_the_next_reconcile_cycle() -> None:
+    """A failed delete remains pending and is retried by discovery."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+    ctx.storage_manager.delete_l2_adapter.side_effect = [
+        RuntimeError("adapter busy"),
+        None,
+    ]
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    for _ in range(_MAX_MISSES + 1):
+        controller._apply_state(_P2PState.REGISTERED, {})
+    controller._apply_state(_P2PState.REGISTERED, {})
+
+    assert ctx.storage_manager.delete_l2_adapter.call_args_list == [
+        call(7),
+        call(7),
+    ]
+
+
+def test_pending_removal_blocks_a_duplicate_transfer_url() -> None:
+    """A peer with a pending removal cannot create the same transfer URL."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+    ctx.storage_manager.delete_l2_adapter.side_effect = RuntimeError("adapter busy")
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    controller._remove_adapter("peerA")
+
+    assert controller._add_adapter(_peer("peerB")) is False
+    assert ctx.storage_manager.add_l2_adapter.call_count == 1
+
+
+def test_close_retries_pending_adapter_removal() -> None:
+    """close retries a removal that failed before the transfer context closes."""
+    controller, ctx = _make_controller()
+    _enable_polling(controller)
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+    ctx.storage_manager.delete_l2_adapter.side_effect = [
+        RuntimeError("adapter busy"),
+        None,
+    ]
+    ctx.storage_manager.l2_adapters.return_value = []
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+
+    with patch.object(p2p_controller, "delete_transfer_channel_context"):
+        controller.close()
+
+    assert ctx.storage_manager.delete_l2_adapter.call_args_list == [
+        call(7),
+        call(7),
+    ]
 
 
 def test_close_waits_for_detached_discovery_adapter() -> None:

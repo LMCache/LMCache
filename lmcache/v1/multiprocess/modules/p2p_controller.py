@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from typing import TYPE_CHECKING, cast
 import threading
 import time
 
@@ -33,7 +34,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
-from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
@@ -49,6 +50,12 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
+        P2PL2AdapterConfig,
+    )
 
 logger = init_logger(__name__)
 
@@ -218,6 +225,9 @@ class P2PController(DiscoverableModule, EngineModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
+        # Adapter id -> (peer id, transfer URL) for removals that the storage
+        # manager could not finish. These entries are retried every cycle.
+        self._pending_removals: dict[int, tuple[str, str]] = {}
 
         self._instances_url = ""
         self._http_client: httpx.Client | None = None
@@ -238,7 +248,8 @@ class P2PController(DiscoverableModule, EngineModule):
 
         Raises:
             ValueError: There is not exactly one local DRAM L1, or it exposes
-                no registerable memory buffer.
+                no registerable memory buffer, or the configured GDR load
+                timeout cannot fit within the local L1 read TTL.
         """
         # Peers read the L1 registered with the transfer channel: the one
         # local DRAM L1.
@@ -258,6 +269,14 @@ class P2PController(DiscoverableModule, EngineModule):
             listen_url=self._p2p_config.effective_listen_url,
             advertise_url=self._p2p_config.advertise_url,
         )
+        try:
+            self._peer_config_type().check_timeouts(
+                l1_manager.config.read_ttl_seconds,
+                self._p2p_config.load_timeout,
+            )
+        except ValueError:
+            delete_transfer_channel_context()
+            raise
         self._registration_id = channel.registration_id
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
@@ -311,6 +330,7 @@ class P2PController(DiscoverableModule, EngineModule):
 
         for peer_id in list(self._adapters.keys()):
             self._remove_adapter(peer_id)
+        self._retry_pending_removals()
 
         if self._http_client is not None:
             self._http_client.close()
@@ -321,7 +341,7 @@ class P2PController(DiscoverableModule, EngineModule):
             # can still be using the agent when the server closes its modules.
             storage = self._ctx.storage_manager
             for descriptor, _adapter in storage.l2_adapters():
-                if descriptor.type_name == "p2p":
+                if descriptor.type_name in {"p2p", "p2p_gdr"}:
                     storage.delete_l2_adapter(descriptor.index)
             delete_transfer_channel_context()
 
@@ -755,6 +775,7 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         added = 0
         removed = 0
+        self._retry_pending_removals()
         for peer_id, inst in upstream.items():
             current = self._adapters.get(peer_id)
             if current is None:
@@ -802,9 +823,20 @@ class P2PController(DiscoverableModule, EngineModule):
             inst: The peer to connect to.
 
         Returns:
-            ``True`` if the adapter was created and tracked.
+            ``True`` if the adapter was created and tracked. ``False`` if an
+            adapter for the same transfer URL is still pending removal or
+            creation failed.
         """
-        config = P2PL2AdapterConfig(
+        if any(
+            url == inst.p2p_advertised_url for _, url in self._pending_removals.values()
+        ):
+            logger.debug(
+                "Not adding peer %s: an adapter for %s is still being removed",
+                inst.instance_id,
+                inst.p2p_advertised_url,
+            )
+            return False
+        config = self._peer_config_type()(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
             lookup_timeout_s=self._p2p_config.lookup_timeout,
@@ -812,6 +844,7 @@ class P2PController(DiscoverableModule, EngineModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            read_ttl_s=self._p2p_write_l1().config.read_ttl_seconds,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
@@ -833,8 +866,19 @@ class P2PController(DiscoverableModule, EngineModule):
         )
         return True
 
+    def _peer_config_type(self) -> "type[P2PL2AdapterConfig]":
+        """Return the adapter config class selected by the P2P load mode."""
+        return cast(
+            "type[P2PL2AdapterConfig]",
+            get_l2_adapter_config_class(
+                "p2p_gdr" if self._p2p_config.is_borrowing else "p2p"
+            ),
+        )
+
     def _remove_adapter(self, peer_id: str) -> None:
         """Drain and remove the peer L2 adapter for ``peer_id``.
+
+        A removal failure is retained for retry by the next discovery cycle.
 
         Args:
             peer_id: Instance id of the peer whose adapter to remove.
@@ -847,8 +891,27 @@ class P2PController(DiscoverableModule, EngineModule):
             self._ctx.storage_manager.delete_l2_adapter(adapter.adapter_id)
         except Exception:
             logger.exception("Failed to remove P2P adapter for peer %s", peer_id)
+            self._pending_removals[adapter.adapter_id] = (
+                peer_id,
+                adapter.p2p_advertised_url,
+            )
             return
         logger.debug("Removed P2P adapter for peer %s", peer_id)
+
+    def _retry_pending_removals(self) -> None:
+        """Retry each adapter removal that a previous cycle could not finish."""
+        for adapter_id, (peer_id, _) in list(self._pending_removals.items()):
+            try:
+                self._ctx.storage_manager.delete_l2_adapter(adapter_id)
+            except Exception as exc:
+                logger.debug(
+                    "P2P adapter for peer %s still cannot be removed: %s",
+                    peer_id,
+                    exc,
+                )
+                continue
+            del self._pending_removals[adapter_id]
+            logger.debug("Removed P2P adapter for peer %s", peer_id)
 
     def _active_job_count(self) -> int:
         """Return the number of active P2P lookup jobs (thread-safe)."""
