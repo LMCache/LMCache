@@ -62,7 +62,7 @@ jobs:
           mkdir -p "$workdir"
 
           gh api "repos/$REPO/actions/runs/$RUN_ID" > "$workdir/run.json"
-          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$TRIGGERING_ATTEMPT/jobs?per_page=100" \
             > "$workdir/jobs_raw.json"
 
           python - "$workdir" <<'PY'
@@ -117,13 +117,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          TRIGGERING_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKDIR: ${{ runner.temp }}/rerun
         run: |
           set -euo pipefail
-          mapfile -t job_ids < <(python -c \
-            "import json,os;print('\n'.join(map(str,json.load(open(os.path.join(os.environ['WORKDIR'],'decision.json')))['rerun_job_ids'])))")
-          for job_id in "${job_ids[@]}"; do
-            [ -z "$job_id" ] && continue
+          python -c \
+            "import json,os;print('\n'.join(map(str,json.load(open(os.path.join(os.environ['WORKDIR'],'decision.json')))['rerun_job_ids'])))" | \
+          while IFS= read -r job_id; do
+            [ -n "$job_id" ] || continue
+            current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" | \
+              python -c 'import json,sys;print(json.load(sys.stdin)["run_attempt"])')
+            if [ "$current_attempt" != "$TRIGGERING_ATTEMPT" ]; then
+              echo "Skipping rerun: attempt $TRIGGERING_ATTEMPT was superseded by attempt $current_attempt" \
+                >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
             echo "Rerunning job $job_id"
             gh api -X POST "repos/$REPO/actions/jobs/$job_id/rerun" > /dev/null
           done
