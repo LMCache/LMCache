@@ -13,6 +13,7 @@ from lmcache.v1.distributed.l2_adapters.factory import create_l2_adapter_from_re
 from lmcache.v1.distributed.l2_adapters.native_plugin_l2_adapter import (
     NativePluginL2AdapterConfig,
 )
+from lmcache.v1.memory_management import MemoryObj
 from tests.v1.distributed.l2_adapters.native_connector.test_native_connector_l2_adapter import (  # noqa: E501
     create_memory_obj,
     create_object_key,
@@ -60,7 +61,7 @@ def test_kvcache_table_batches(config: NativePluginL2AdapterConfig) -> None:
     """Check native-plugin tiling, key isolation, exact reads and eviction."""
     adapter = create_l2_adapter_from_registry(config)
     keys = [create_object_key(7, model) for model in ("a", "b", "c", "d", "e")]
-    values = [create_memory_obj(1024, i + 1) for i in range(len(keys))]
+    values: list[MemoryObj] = [create_memory_obj(1024, i + 1) for i in range(len(keys))]
     try:
         store = adapter.submit_store_task(keys, values)
         assert wait_for_event_fd(adapter.get_store_event_fd())
@@ -75,7 +76,9 @@ def test_kvcache_table_batches(config: NativePluginL2AdapterConfig) -> None:
         assert [found.test(i) for i in range(5)] == [True, False, True, True, True]
 
         # A truncated destination must not be exposed as a successful load.
-        dest = [create_memory_obj(n, 0) for n in (1024, 1024, 512, 1024, 1024)]
+        dest: list[MemoryObj] = [
+            create_memory_obj(n, 0) for n in (1024, 1024, 512, 1024, 1024)
+        ]
         load = adapter.submit_load_task(keys, dest)
         assert wait_for_event_fd(adapter.get_load_event_fd())
         loaded = adapter.query_load_result(load)
