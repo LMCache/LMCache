@@ -718,9 +718,12 @@ class MPCacheServerContext:
         chunk_size = token_hasher.chunk_size
         session = self.session_manager.get_or_create(key.request_id, token_hasher)
         session.update_from_key(key)
-        if session.lookup_ipc_key is None:
-            session.lookup_ipc_key = key.no_worker_id_version()
-            session.lookup_layout = registration
+        # STORE-only sessions need a key for END_SESSION's unified touch.
+        # Never overwrite the lock range of a concurrent LOOKUP.
+        if session.lookup_ipc_key is None and "store.touch" not in session.extras:
+            session.extras.setdefault(
+                "store.touch", (key.no_worker_id_version(), registration)
+            )
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
         full_chunk_end = key.end - key.end % chunk_size

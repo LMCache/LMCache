@@ -301,7 +301,8 @@ class SessionManager:
 
         Args:
             request_id: Unique request identifier.
-            hasher: Token hasher for a newly created session. Defaults to the
+            hasher: Registered token hasher for a new session or an empty
+                session created before registration. Defaults to the
                 manager's default hasher.
 
         Returns:
@@ -313,7 +314,18 @@ class SessionManager:
                     request_id=request_id, hasher=hasher or self._default_hasher
                 )
                 logger.debug("Created session for request_id=%s", request_id)
-            return self._sessions[request_id]
+            session = self._sessions[request_id]
+            # Either STORE or LOOKUP can be the first registered operation.
+            # Never rehash an existing prefix or reset a poll's lock record.
+            if (
+                hasher is not None
+                and session.hasher is self._default_hasher
+                and session.lookup_layout is None
+                and not session.tokens
+                and not session.chunk_hashes
+            ):
+                session.hasher = hasher
+            return session
 
     def get(self, request_id: str) -> Optional[Session]:
         """Return an existing session without creating ownership state."""

@@ -30,6 +30,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_module import ModuleBuildContext
 from lmcache.v1.multiprocess.kv_load_policy import KVLoadContext, KVLoadPolicy
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.session import SessionManager
 
 CHUNK_SIZE = 256
 CHUNK_HASHES = [b"h0", b"h1", b"h2"]
@@ -55,6 +56,9 @@ class _ConfiguredPolicy(KVLoadPolicy):
 
 def _ctx() -> MagicMock:
     ctx = MagicMock()
+    ctx.session_manager = SessionManager(
+        ctx.default_token_hasher, cleanup_interval=None
+    )
     ctx.default_chunk_size = CHUNK_SIZE
     ctx.event_bus.has_subscribers.return_value = False
     registration = ctx.layout_desc_registry.get_registration.return_value

@@ -292,6 +292,9 @@ def test_shrink_cannot_recur_once_fallen_back():
 def _lookup_ctx(n_chunks: int) -> MagicMock:
     """Mock engine context sufficient to drive ``LookupModule.lookup``."""
     ctx = _ctx_with_hashes(n_chunks)
+    session = ctx.session_manager.get_or_create.return_value
+    session.extras = {}
+    ctx.session_manager.get.return_value = session
     registration = ctx.layout_desc_registry.get_registration.return_value
     registration.token_hasher = ctx.layout_desc_registry.get_token_hasher.return_value
     registration.attn_desc = MagicMock(num_chunks_in_sw=[-1], num_object_groups=1)
