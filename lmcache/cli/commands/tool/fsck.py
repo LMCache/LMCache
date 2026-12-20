@@ -131,6 +131,18 @@ def _raise_if_missing_under_protected(
         try:
             st = os.stat(candidate)
         except FileNotFoundError:
+            try:
+                lst = os.lstat(candidate)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return
+            else:
+                if stat.S_ISLNK(lst.st_mode):
+                    # Leave unresolvable dangling intermediate symlinks as
+                    # FileNotFoundError (exit 3) rather than attributing them
+                    # to the symlink's parent directory.
+                    return
             missing_tail.append(os.path.basename(probe))
             parent = os.path.dirname(probe)
             if parent == probe:
@@ -434,6 +446,10 @@ class FsckCommand(BaseCommand):
                 sep="\n",
                 file=sys.stderr,
             )
+            sys.exit(EXIT_USAGE)
+
+        if not os.fspath(args.path):
+            print("fsck: path must not be empty", file=sys.stderr)
             sys.exit(EXIT_USAGE)
 
         try:

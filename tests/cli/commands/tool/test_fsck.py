@@ -357,6 +357,57 @@ def test_output_rejects_missing_nested_paths_after_valid_dotdot(
     assert not (cache_dir / "report.txt").exists()
 
 
+def test_output_dangling_intermediate_symlink_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    ext_alias = tmp_path / "alias"
+    ext_alias.symlink_to(cache_dir / "nested")
+    in_cache_link = cache_dir / "link"
+    in_cache_link.symlink_to(tmp_path / "outside_missing")
+
+    for target in (ext_alias / "report.txt", in_cache_link / "report.txt"):
+        assert _run(_args(cache_dir, output=str(target))) == 3
+        assert "cannot write report" in capsys.readouterr().err
+
+    assert not (cache_dir / "nested").exists()
+    assert not (tmp_path / "outside_missing").exists()
+
+
+def test_empty_scan_path_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_file = tmp_path / "report.txt"
+
+    assert _run(_args("", output=str(out_file))) == 2
+    assert "empty" in capsys.readouterr().err
+    assert not out_file.exists()
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lmcache.cli.main",
+            "tool",
+            "fsck",
+            "",
+            "--output",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=lmcache_subprocess_env(),
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert "empty" in result.stderr
+    assert not out_file.exists()
+
+
 def test_output_rejects_path_exceeding_os_symlink_limit(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -459,10 +459,11 @@ Exit Codes
    * - ``1``
      - The scan found at least one problem.
    * - ``2``
-     - Usage error: the path is not a directory, ``--tmp-dir`` is invalid, or
-       ``--output`` resolves inside the scanned directory or configured
-       ``--tmp-dir``.
+     - Usage error: the path is empty or not a directory, ``--tmp-dir`` is
+       invalid, or ``--output`` resolves inside the scanned directory or
+       configured ``--tmp-dir``.
    * - ``3``
      - The scan, ``--output`` path resolution (for example a missing or
-       non-directory parent or a symlink loop), or the report write failed
-       (for example an unreadable directory or a full disk).
+       non-directory parent, a dangling intermediate directory symlink, or a
+       symlink loop), or the report write failed (for example an unreadable
+       directory or a full disk).
