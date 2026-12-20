@@ -103,15 +103,19 @@ allocates.
 
 Llama-3.1-8B on one B300, vLLM with the MP connector, 256-token chunks
 (33 MiB each), prompts of 8, 32 and 64 full chunks, all configurations from
-one commit in one exclusive GPU reservation. TTFT of a fully cached request,
-sequential, median of 24 requests:
+one commit in one exclusive GPU reservation. Read the rows against three
+references: DRAM only is the upper bound, a GDS L1 is the existing way to
+hold more than DRAM, and a request with no cache is the floor a load has to
+beat. TTFT of a fully cached request, sequential, median of 24 requests (no
+cache: median of 6):
 
 | Configuration | 8 chunks | 32 chunks | 64 chunks |
 |---|---|---|---|
-| DRAM L1 only | 22 ms | 44 ms | 73 ms |
+| DRAM L1 only (upper bound) | 22 ms | 44 ms | 73 ms |
 | DRAM + `gds`, object still in DRAM | 22 ms | 45 ms | 73 ms |
 | DRAM + `gds`, object only in the slab (`skip_l1`) | 67 ms | 200 ms | 384 ms |
 | GDS L1, same slab medium | 80 ms | 204 ms | 373 ms |
+| No cache, the prompt is recomputed (floor) | 33 ms | 114 ms | 261 ms |
 
 A cached 32-chunk load, alone and right after a 64-chunk prompt whose store
 is in flight (three rounds):
@@ -123,12 +127,22 @@ is in flight (three rounds):
 | DRAM + `gds`, object only in the slab | 233 ms | 278 / 244 / 265 ms |
 | GDS L1 | 229 ms | 2446 / 2452 / 2251 ms |
 
-The offload costs the request path nothing: a load from DRAM is as fast as
-without the adapter, also right after a store. A load from the slab goes
-through the same NVMe DMA engine as a GDS L1 load, without the GDS L1's wait
-behind a store. The slab was on a network file system in cuFile
-compatibility mode, the only place cuFile registers a file on these servers,
-so the slab rows are not NVMe numbers.
+- Against the upper bound: a load from DRAM is as fast as without the
+  adapter, also right after a store. The offload costs the request path
+  nothing.
+- Against a GDS L1: a load from the slab takes the same time, through the
+  same NVMe DMA engine, without the GDS L1's wait behind a store (about
+  260 ms against 2.4 s). Objects still in DRAM load at the upper bound, which
+  a GDS L1 never does.
+- Against the floor: on this medium a slab load is slower than recomputing
+  the prompt (384 ms against 261 ms at 64 chunks), so here the slab adds
+  capacity but no speed. The slab was on a network file system in cuFile
+  compatibility mode, the only place cuFile registers a file on these
+  servers, which reads about 2 GiB in 0.3 s; the model is small, so its
+  prefill is cheap. Local NVMe with GPUDirect and a larger model both move
+  this in the slab's favour, and neither is measured.
+
+Not measured: a working set larger than DRAM, where DRAM only would miss.
 
 For 18 prompts the generated text and every token log-probability were
 identical between loads from DRAM and loads from the slab.
