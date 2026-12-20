@@ -55,9 +55,11 @@ lifecycle events to it.
    step's connector metadata. `emptied_request_ids` is only a buffer
    transition -- teardown additionally requires the registry to say the
    request is finished with no submitted batch.
-4. On a store-completion receipt, complete the batch and unpin. End the
-   session only when the registry says the request is finished and the policy
-   has nothing pending.
+4. After all workers report, unpin the batch. If every worker succeeded and
+   the batch still belongs to this generation, use vLLM's
+   `deprioritize_blocks()` when available to place free cached blocks from
+   this pool ahead of ordinary cached blocks. End the session only when the
+   registry says the request is finished and the policy has nothing pending.
 5. On `request_finished`, record `FINISHED` in the registry; end immediately
    only under the same predicate, otherwise a later drain or receipt applies
    it.
