@@ -11,7 +11,6 @@ Usage::
 from __future__ import annotations
 
 # Standard
-from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 import argparse
@@ -80,27 +79,48 @@ def _matching_protected_root(
     return None
 
 
-def _split_path_components(raw: str) -> tuple[bool, list[str]]:
-    """Split a path string into ``(is_absolute, components)`` preserving dots.
+def _has_non_leaf_tail(raw: str) -> bool:
+    """Return whether ``raw`` ends with a separator, ``.``, or ``..``."""
+    if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
+        return True
+    return os.path.basename(raw) in ("", ".", "..")
 
-    A trailing separator appends ``"."`` so strict traversal enforces that the
-    preceding component resolves to an existing directory.
+
+def _raise_if_missing_under_protected(
+    missing_raw: str,
+    output_display: str,
+    protected: list[tuple[tuple[int, int], str]],
+) -> None:
+    """Raise ``ValueError`` if a missing path without ``..`` lies in a root.
 
     Args:
-        raw: Raw path string.
+        missing_raw: Path whose ``os.stat`` raised ``FileNotFoundError``.
+        output_display: Original user-supplied ``--output`` path for errors.
+        protected: Sequence of ``((st_dev, st_ino), label)`` pairs for the
+            scanned directory and any valid ``--tmp-dir``.
 
-    Returns:
-        A ``(is_absolute, components)`` tuple.
+    Raises:
+        ValueError: If the nearest existing ancestor matches a protected root.
     """
-    is_abs = os.path.isabs(raw)
-    trailing_sep = raw.endswith(os.sep) or (
-        os.altsep is not None and raw.endswith(os.altsep)
-    )
-    normalized = raw.replace(os.altsep, os.sep) if os.altsep else raw
-    parts = [part for part in normalized.split(os.sep) if part]
-    if trailing_sep:
-        parts.append(".")
-    return is_abs, parts
+    if ".." in Path(missing_raw).parts:
+        return
+    probe = missing_raw.rstrip(os.sep)
+    if os.altsep:
+        probe = probe.rstrip(os.altsep)
+    while True:
+        candidate = probe or "."
+        if os.path.exists(candidate):
+            resolved = Path(os.path.realpath(candidate, strict=True))
+            matched = _matching_protected_root(resolved, protected)
+            if matched is not None:
+                raise ValueError(
+                    f"--output path must be outside the {matched}: {output_display}"
+                ) from None
+            return
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return
+        probe = parent
 
 
 def _validate_output_path(
@@ -108,32 +128,30 @@ def _validate_output_path(
     scan_root: str | Path,
     tmp_dir: str | None = None,
 ) -> Path:
-    """Strictly resolve ``output`` and verify it lies outside the scanned tree.
+    """Resolve ``output`` via the OS and verify it lies outside the scanned tree.
 
-    Traverses every directory component like POSIX ``open()`` without
-    collapsing ``..`` across missing, non-directory, or cyclic-symlink
-    segments. Containment is checked by ``(st_dev, st_ino)`` identity against
-    ``scan_root`` and any valid ``tmp_dir`` so symlinks and case-insensitive
-    aliases cannot write inside the scanned directory or staging directory.
+    Delegates directory traversal and permission checks to ``os.stat`` and
+    ``os.path.realpath(..., strict=True)`` while allowing only a missing leaf
+    filename (and following leaf symlinks up to ``_MAX_SYMLINK_HOPS``).
+    Containment is checked by ``(st_dev, st_ino)`` identity against
+    ``scan_root`` and any valid ``tmp_dir``.
 
     Args:
-        output: Requested ``--output`` file path.
+        output: Requested ``--output`` file path (raw string or ``Path``).
         scan_root: Existing FS L2 directory passed to ``fsck``.
         tmp_dir: Optional relative staging directory passed to ``--tmp-dir``.
 
     Returns:
-        The strictly resolved destination path outside the scanned tree.
+        The resolved destination path outside the scanned tree.
 
     Raises:
         ValueError: If ``output`` resolves to ``scan_root``, inside
             ``scan_root``, or inside a valid ``tmp_dir``.
-        OSError: If an intermediate path component is missing, is not a
-            directory, or encounters a symlink loop.
+        OSError: If traversal fails (missing/non-directory component,
+            permission denied, or symlink loop).
     """
-    output_path = Path(output)
-    raw = os.fspath(output_path)
-    if not raw:
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw)
+    raw = os.fspath(output)
+    output_display = raw
 
     root_path = Path(scan_root)
     root_id = _dir_identity(root_path)
@@ -147,77 +165,82 @@ def _validate_output_path(
                 if tmp_id != root_id:
                     protected.append((tmp_id, "scanned tmp directory"))
 
-    is_abs, parts = _split_path_components(raw)
-    current = Path(os.sep) if is_abs else Path.cwd().resolve(strict=True)
-    queue: deque[str] = deque(parts)
-    symlink_hops = 0
-
-    while queue:
-        part = queue.popleft()
-        if part == ".":
-            continue
-        if part == "..":
-            current = current.parent
-            continue
-
-        next_path = current / part
-        try:
-            st = next_path.lstat()
-        except FileNotFoundError:
-            if not queue:
-                current = next_path
-                break
-            if ".." not in queue:
-                matched = _matching_protected_root(current, protected)
-                if matched is not None:
-                    raise ValueError(
-                        f"--output path must be outside the {matched}: {output_path}"
-                    ) from None
-            raise
-
-        if stat.S_ISLNK(st.st_mode):
-            symlink_hops += 1
-            if symlink_hops > _MAX_SYMLINK_HOPS:
-                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(output_path))
-            link_is_abs, link_parts = _split_path_components(os.readlink(next_path))
-            if link_is_abs:
-                current = Path(os.sep)
-            queue.extendleft(reversed(link_parts))
-            continue
-
-        if queue:
-            if not stat.S_ISDIR(st.st_mode):
-                raise NotADirectoryError(
-                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(next_path)
+    for _ in range(_MAX_SYMLINK_HOPS + 1):
+        if _has_non_leaf_tail(raw):
+            try:
+                os.stat(raw)
+            except FileNotFoundError:
+                _raise_if_missing_under_protected(raw, output_display, protected)
+                raise
+            resolved = Path(os.path.realpath(raw, strict=True))
+            matched = _matching_protected_root(resolved, protected)
+            if matched is not None:
+                raise ValueError(
+                    f"--output path must be outside the {matched}: {output_display}"
                 )
-            current = next_path
+            return resolved
+
+        parent_raw, leaf = os.path.split(raw)
+        parent_dir = parent_raw or "."
+        try:
+            parent_st = os.stat(parent_dir)
+        except FileNotFoundError:
+            _raise_if_missing_under_protected(parent_dir, output_display, protected)
+            raise
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise NotADirectoryError(
+                errno.ENOTDIR, os.strerror(errno.ENOTDIR), parent_dir
+            )
+        resolved_parent = Path(os.path.realpath(parent_dir, strict=True))
+        candidate = resolved_parent / leaf
+
+        try:
+            leaf_st = candidate.lstat()
+        except FileNotFoundError:
+            matched = _matching_protected_root(resolved_parent, protected)
+            if matched is not None:
+                raise ValueError(
+                    f"--output path must be outside the {matched}: {output_display}"
+                ) from None
+            return candidate
+
+        if stat.S_ISLNK(leaf_st.st_mode):
+            link_target = os.readlink(candidate)
+            raw = (
+                link_target
+                if os.path.isabs(link_target)
+                else os.path.join(str(resolved_parent), link_target)
+            )
             continue
 
-        current = next_path
+        matched = _matching_protected_root(candidate, protected)
+        if matched is not None:
+            raise ValueError(
+                f"--output path must be outside the {matched}: {output_display}"
+            )
+        return candidate
 
-    matched = _matching_protected_root(current, protected)
-    if matched is not None:
-        raise ValueError(f"--output path must be outside the {matched}: {output_path}")
-    return current
+    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), output_display)
 
 
 def _write_report_file(output_path: Path, text: str) -> None:
     """Write ``text`` to ``output_path`` without truncating shared hardlinks.
 
     Regular and newly created report files are written to a sibling temporary
-    file and moved into place with ``os.replace``. This prevents an external
-    hardlink from truncating a cached object's shared inode and avoids leaving
-    a partial report on failure. Non-regular special targets (such as
-    ``/dev/null`` or a FIFO) are written directly.
+    file and moved into place with ``os.replace``. Existing regular files must
+    be writable and keep their original permission bits. Non-regular special
+    targets (such as ``/dev/null`` or a FIFO) are written directly.
 
     Args:
         output_path: Validated destination path outside the scanned tree.
         text: Report body without the trailing newline.
 
     Raises:
-        OSError: If ``output_path`` is a directory or writing fails.
+        OSError: If ``output_path`` is a directory, is not writable, or
+            writing fails.
     """
     payload = text + "\n"
+    existing_mode: int | None = None
     try:
         st = output_path.stat()
     except FileNotFoundError:
@@ -228,6 +251,12 @@ def _write_report_file(output_path: Path, text: str) -> None:
                 errno.EISDIR, os.strerror(errno.EISDIR), str(output_path)
             )
         is_special = not stat.S_ISREG(st.st_mode)
+        if not is_special:
+            if not os.access(output_path, os.W_OK):
+                raise PermissionError(
+                    errno.EACCES, os.strerror(errno.EACCES), str(output_path)
+                )
+            existing_mode = stat.S_IMODE(st.st_mode)
 
     if is_special:
         # A non-UTF-8 filename arrives surrogate-escaped; strict UTF-8 would
@@ -236,6 +265,7 @@ def _write_report_file(output_path: Path, text: str) -> None:
         return
 
     tmp_path: Path | None = None
+    replaced = False
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -247,15 +277,23 @@ def _write_report_file(output_path: Path, text: str) -> None:
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
+            if existing_mode is not None:
+                os.fchmod(handle.fileno(), existing_mode)
             handle.write(payload)
         os.replace(tmp_path, output_path)
-    except BaseException:
-        if tmp_path is not None:
+        replaced = True
+    finally:
+        if tmp_path is not None and not replaced:
             try:
                 tmp_path.unlink()
-            except OSError:
+            except FileNotFoundError:
                 pass
-        raise
+            except OSError as cleanup_exc:
+                print(
+                    f"fsck: failed to remove temporary report {tmp_path}: "
+                    f"{cleanup_exc}",
+                    file=sys.stderr,
+                )
 
 
 def _escape_surrogates(text: str) -> str:
@@ -383,17 +421,23 @@ class FsckCommand(BaseCommand):
 
         output = getattr(args, "output", None)
         output_path: Path | None = None
-        if output and Path(args.path).is_dir():
+        if output:
             try:
-                output_path = _validate_output_path(
-                    output, args.path, tmp_dir=args.tmp_dir
-                )
-            except ValueError as exc:
-                print(f"fsck: {exc}", file=sys.stderr)
-                sys.exit(EXIT_USAGE)
+                scan_root_is_dir = Path(args.path).is_dir()
             except OSError as exc:
-                print(f"fsck: cannot write report: {exc}", file=sys.stderr)
+                print(f"fsck: scan failed: {exc}", file=sys.stderr)
                 sys.exit(EXIT_IO_ERROR)
+            if scan_root_is_dir:
+                try:
+                    output_path = _validate_output_path(
+                        output, args.path, tmp_dir=args.tmp_dir
+                    )
+                except ValueError as exc:
+                    print(f"fsck: {exc}", file=sys.stderr)
+                    sys.exit(EXIT_USAGE)
+                except OSError as exc:
+                    print(f"fsck: cannot write report: {exc}", file=sys.stderr)
+                    sys.exit(EXIT_IO_ERROR)
 
         try:
             report = scan_fs_directory(args.path, tmp_dir=args.tmp_dir)

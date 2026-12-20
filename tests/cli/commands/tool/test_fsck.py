@@ -6,6 +6,7 @@ from pathlib import Path
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 
@@ -264,6 +265,100 @@ def test_output_does_not_collapse_parent_across_invalid_segments(
         assert _run(_args(cache_dir, output=str(bad_target))) == 3
         assert "cannot write report" in capsys.readouterr().err
         assert existing.read_text() == "keep-me"
+
+
+def test_output_rejects_trailing_slash_and_dot_on_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    existing = tmp_path / "existing.txt"
+    existing.write_text("keep-me")
+    missing = tmp_path / "missing.txt"
+
+    for raw_target in (f"{existing}/", f"{existing}/.", f"{missing}/"):
+        assert _run(_args(cache_dir, output=raw_target)) == 3
+        assert "cannot write report" in capsys.readouterr().err
+
+    assert existing.read_text() == "keep-me"
+    assert not missing.exists()
+
+
+def test_output_respects_directory_search_permission_on_dotdot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses 000 directory permissions")
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    existing = tmp_path / "existing.txt"
+    existing.write_text("keep-me")
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    denied.chmod(0o000)
+    try:
+        assert _run(_args(cache_dir, output=f"{denied}/../existing.txt")) == 3
+        assert "cannot write report" in capsys.readouterr().err
+        assert existing.read_text() == "keep-me"
+    finally:
+        denied.chmod(0o755)
+
+
+def test_output_preserves_existing_file_permissions_and_rejects_readonly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    writable = tmp_path / "report_644.txt"
+    writable.write_text("old")
+    writable.chmod(0o644)
+    assert _run(_args(cache_dir, output=str(writable))) == 0
+    assert "No problems found." in writable.read_text()
+    assert stat.S_IMODE(writable.stat().st_mode) == 0o644
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return
+
+    readonly = tmp_path / "report_444.txt"
+    readonly.write_text("do-not-overwrite")
+    readonly.chmod(0o444)
+    try:
+        assert _run(_args(cache_dir, output=str(readonly))) == 3
+        assert "cannot write report" in capsys.readouterr().err
+        assert readonly.read_text() == "do-not-overwrite"
+    finally:
+        readonly.chmod(0o644)
+
+
+def test_scan_root_os_errors_exit_three_with_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_file = tmp_path / "report.txt"
+    too_long = str(tmp_path / ("a" * 5000))
+
+    assert _run(_args(too_long, output=str(out_file))) == 3
+    assert "scan failed" in capsys.readouterr().err
+    assert not out_file.exists()
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return
+
+    denied = tmp_path / "denied_root"
+    denied.mkdir()
+    denied.chmod(0o000)
+    try:
+        assert _run(_args(denied / "child", output=str(out_file))) == 3
+        assert "scan failed" in capsys.readouterr().err
+        assert not out_file.exists()
+    finally:
+        denied.chmod(0o755)
 
 
 def test_output_symlink_loop_exits_three(
