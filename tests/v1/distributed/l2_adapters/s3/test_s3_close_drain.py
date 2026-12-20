@@ -4,6 +4,7 @@
 # Standard
 from concurrent.futures import Future as ConcurrentFuture
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 import threading
 import time
 
@@ -34,7 +35,7 @@ def _layout(size_bytes: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([size_bytes])], dtypes=[torch.uint8])
 
 
-def _fill_bytes(buf: bytearray | memoryview, value: int) -> None:
+def _fill_bytes(buf: bytes | bytearray | memoryview, value: int) -> None:
     mv = memoryview(buf).cast("B")
     mv[:] = bytes([value]) * len(mv)
 
@@ -132,15 +133,18 @@ def test_close_raises_when_inflight_request_does_not_drain(
     monkeypatch.setattr(s3mod, "_CLOSE_DRAIN_TIMEOUT_S", 0.05)
 
     started = threading.Event()
-    release_done = threading.Event()
     captured_cb: dict[str, object] = {}
 
     class _HungS3Request:
         def __init__(self, *, on_done=None, **kwargs):
-            self.finished_future: ConcurrentFuture = ConcurrentFuture()
+            self._finished_future: ConcurrentFuture = ConcurrentFuture()
             captured_cb["on_done"] = on_done
-            captured_cb["future"] = self.finished_future
+            captured_cb["future"] = self._finished_future
+
+        @property
+        def finished_future(self) -> ConcurrentFuture:
             started.set()
+            return self._finished_future
 
         def cancel(self) -> None:
             # Simulate a stalled CRT request that ignores cancel until later.
@@ -165,6 +169,7 @@ def test_close_raises_when_inflight_request_does_not_drain(
             disable_tls=True,
         )
     )
+    objs: list[Any] = []
     try:
         _, objs = l1_mgr.allocate(_layout(4096), count=1)
         adapter.submit_load_task([_create_key(2)], [objs[0]])
@@ -173,7 +178,7 @@ def test_close_raises_when_inflight_request_does_not_drain(
         with pytest.raises(RuntimeError, match="drain"):
             adapter.close()
     finally:
-        release_done.set()
+        monkeypatch.setattr(s3mod, "_CLOSE_DRAIN_TIMEOUT_S", 5.0)
         fut = captured_cb.get("future")
         if isinstance(fut, ConcurrentFuture) and not fut.done():
             fut.set_result(None)
@@ -181,7 +186,8 @@ def test_close_raises_when_inflight_request_does_not_drain(
         if callable(on_done):
             on_done(error=None, status_code=206)
         adapter.close()
-        l1_mgr.free(objs)
+        if objs:
+            l1_mgr.free(objs)
         l1_mgr.close()
 
 
@@ -193,15 +199,19 @@ def test_close_retry_drains_after_timeout(
 
     started = threading.Event()
     captured_cb: dict[str, object] = {}
-    state = {"created": 0, "cancel_calls": 0}
+    state = {"created": 0, "cancel_calls": 0, "done_called": False}
 
     class _StalledThenFinishS3Request:
         def __init__(self, *, on_done=None, **kwargs):
             state["created"] += 1
-            self.finished_future: ConcurrentFuture = ConcurrentFuture()
+            self._finished_future: ConcurrentFuture = ConcurrentFuture()
             captured_cb["on_done"] = on_done
-            captured_cb["future"] = self.finished_future
+            captured_cb["future"] = self._finished_future
+
+        @property
+        def finished_future(self) -> ConcurrentFuture:
             started.set()
+            return self._finished_future
 
         def cancel(self) -> None:
             state["cancel_calls"] += 1
@@ -225,7 +235,7 @@ def test_close_retry_drains_after_timeout(
             disable_tls=True,
         )
     )
-    objs = []
+    objs: list[Any] = []
     try:
         _, objs = l1_mgr.allocate(_layout(4096), count=1)
         adapter.submit_load_task([_create_key(3)], [objs[0]])
@@ -246,26 +256,29 @@ def test_close_retry_drains_after_timeout(
 
         # Once the in-flight request completes, retrying close() succeeds and
         # finishes teardown.
+        monkeypatch.setattr(s3mod, "_CLOSE_DRAIN_TIMEOUT_S", 5.0)
         fut = captured_cb["future"]
         assert isinstance(fut, ConcurrentFuture)
         fut.set_result(None)
         on_done = captured_cb["on_done"]
         assert callable(on_done)
+        state["done_called"] = True
         on_done(error=None, status_code=206)
 
         adapter.close()
-        assert not adapter._loop_thread.is_alive()  # noqa: SLF001
-        assert adapter._s3_client is None  # noqa: SLF001
+        assert not adapter.report_status()["is_healthy"]
 
         # Subsequent close() after completed teardown is a no-op.
         adapter.close()
     finally:
+        monkeypatch.setattr(s3mod, "_CLOSE_DRAIN_TIMEOUT_S", 5.0)
         fut = captured_cb.get("future")
         if isinstance(fut, ConcurrentFuture) and not fut.done():
             fut.set_result(None)
-            on_done = captured_cb.get("on_done")
-            if callable(on_done):
-                on_done(error=None, status_code=206)
+        on_done = captured_cb.get("on_done")
+        if not state["done_called"] and callable(on_done):
+            state["done_called"] = True
+            on_done(error=None, status_code=206)
         adapter.close()
         if objs:
             l1_mgr.free(objs)

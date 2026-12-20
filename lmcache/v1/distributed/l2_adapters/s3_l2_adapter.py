@@ -776,9 +776,9 @@ class S3L2Adapter(L2AdapterInterface):
                 if on_done is not None:
                     on_done(*args, **kwargs)
             finally:
-                done_event.set()
                 with self._lock:
                     self._inflight_requests.pop(req_token, None)
+                done_event.set()
 
         try:
             s3_req = s3.S3Request(
@@ -793,9 +793,9 @@ class S3L2Adapter(L2AdapterInterface):
                 region=self._region,
             )
         except Exception:
-            done_event.set()
             with self._lock:
                 self._inflight_requests.pop(req_token, None)
+            done_event.set()
             raise
 
         should_cancel = False
@@ -808,6 +808,18 @@ class S3L2Adapter(L2AdapterInterface):
         return s3_req
 
     def close(self) -> None:
+        """Cancel and drain in-flight S3 requests, then tear down resources.
+
+        Rejects new submissions immediately and waits up to
+        ``_CLOSE_DRAIN_TIMEOUT_S`` for active native requests and the
+        background event-loop thread to finish. Safe to retry if a prior call
+        timed out, and idempotent once teardown completes. Must not be called
+        from the adapter's own event-loop thread.
+
+        Raises:
+            RuntimeError: If in-flight requests, pending tasks, or the
+                event-loop thread do not finish before the timeout.
+        """
         with self._lock:
             self._closed = True
             if self._drained:
@@ -833,13 +845,15 @@ class S3L2Adapter(L2AdapterInterface):
                         self._cancel_s3_request(entry.req)
                 for entry in entries:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not entry.done_event.wait(timeout=remaining):
+                    if not entry.done_event.is_set() and (
+                        remaining <= 0 or not entry.done_event.wait(timeout=remaining)
+                    ):
                         raise RuntimeError(
                             "Timed out waiting for in-flight S3 requests to "
                             "drain on close"
                         )
 
-            async def _stop_tasks():
+            async def _stop_tasks() -> None:
                 tasks = [
                     t
                     for t in asyncio.all_tasks(self._loop)
@@ -852,9 +866,14 @@ class S3L2Adapter(L2AdapterInterface):
 
             if self._loop.is_running():
                 remaining = max(deadline - time.monotonic(), 0.05)
-                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
-                    timeout=remaining
-                )
+                stop_fut = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
+                try:
+                    stop_fut.result(timeout=remaining)
+                except TimeoutError as exc:
+                    stop_fut.cancel()
+                    raise RuntimeError(
+                        "Timed out waiting for S3L2Adapter tasks to cancel on close"
+                    ) from exc
                 self._loop.call_soon_threadsafe(self._loop.stop)
 
             remaining = max(deadline - time.monotonic(), 0.05)
@@ -867,8 +886,11 @@ class S3L2Adapter(L2AdapterInterface):
 
             try:
                 self._loop.close()
-            except Exception:
-                pass
+            except RuntimeError:
+                logger.debug(
+                    "S3L2Adapter event loop already closed during teardown",
+                    exc_info=True,
+                )
 
             self._store_efd.close()
             self._lookup_efd.close()
@@ -880,9 +902,9 @@ class S3L2Adapter(L2AdapterInterface):
             # this, spinning up many adapters in a process (e.g. a test
             # module with per-test fixtures) can pile up FDs and exhaust
             # ``ulimit -n`` on CI runners.
-            self._s3_client = None
-            self._credentials_provider = None
             with self._lock:
+                self._s3_client = None
+                self._credentials_provider = None
                 self._drained = True
             logger.info("S3L2Adapter closed")
 
