@@ -1785,6 +1785,7 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
     rec = json.loads(plan_out.read_text(encoding="utf-8"))
     assert rec["decision"] == "RECOVER_RC_PRERELEASE"
     assert rec["target_sha"] == SHA_A
+    assert rec["prev_rc_tag"] == "v0.6.0rc1"
     assert checked_ci_shas == [SHA_A]
     assert pr_ranges == [("v0.5.9", SHA_A), ("v0.6.0rc1", SHA_A)]
 
@@ -1864,10 +1865,10 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
         "get_workflow_run_by_id",
         lambda r, rid: {
             "id": 555,
-            "event": "push",
-            "path": ".github/workflows/other.yml",
+            "event": "release",
+            "path": ".github/workflows/other_publish.yml",
             "head_branch": "v0.6.0",
-            "head_sha": SHA_B,
+            "head_sha": SHA_A,
             "status": "completed",
             "conclusion": "failure",
         },

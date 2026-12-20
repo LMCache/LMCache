@@ -532,6 +532,7 @@ def cmd_plan(
         next_rc_tag = str(active_rc)
         out_target_sha = str(active_rc_sha)
         out_target_ver = active_parsed.base_str()
+        out_prev_rc_tag = prev_rc_ref if prev_rcs else ""
     else:
         pr_cache = {}
         cum_prs = github_api.list_merged_prs_in_range(
@@ -569,6 +570,7 @@ def cmd_plan(
         next_rc_tag = plan.next_rc_tag or ""
         out_target_sha = gate_sha
         out_target_ver = plan.target_version
+        out_prev_rc_tag = plan.prev_rc_tag or ""
 
     req_checks = parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
     start_ts = time.monotonic()
@@ -632,7 +634,7 @@ def cmd_plan(
         "target_version": out_target_ver,
         "next_rc_tag": next_rc_tag,
         "target_sha": out_target_sha,
-        "prev_rc_tag": plan.prev_rc_tag or "",
+        "prev_rc_tag": out_prev_rc_tag,
         "reconcile": {
             "action": plan.reconcile.action,
             "missing_targets": plan.reconcile.missing_targets,
@@ -653,7 +655,7 @@ def cmd_plan(
             "target_version": out_target_ver,
             "next_rc_tag": next_rc_tag,
             "target_sha": out_target_sha,
-            "prev_rc_tag": plan.prev_rc_tag or "",
+            "prev_rc_tag": out_prev_rc_tag,
             "is_dry_run": "true" if is_dry_run else "false",
             "draft_release_id": str((draft_rel or {}).get("id") or ""),
         }
@@ -1023,7 +1025,7 @@ def cmd_promote_stable(
         if str(run.get("head_sha") or "").strip().lower() != approved_sha:
             return False
         path = str(run.get("path") or "").strip()
-        if path and not path.endswith("publish.yml"):
+        if path != ".github/workflows/publish.yml":
             return False
         return True
 
