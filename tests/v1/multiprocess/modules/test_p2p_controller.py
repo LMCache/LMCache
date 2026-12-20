@@ -541,7 +541,8 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
 
 def test_unlock_objects_releases_the_keys_a_lookup_handed_out():
     """p2p_unlock_objects releases each key a lookup handed out on the L1
-    that holds it, and ignores keys no lookup handed out."""
+    that holds it, once per occurrence (two borrowers' unlocks may share a
+    batch), and ignores keys no lookup handed out."""
     controller, ctx = _make_controller()
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock()
     keys = [_make_key(0), _make_key(1)]
@@ -553,9 +554,9 @@ def test_unlock_objects_releases_the_keys_a_lookup_handed_out():
     ctx.storage_manager.unsafe_read.return_value = (keys, objs)
     controller.p2p_query_lookup_results(task_id)
 
-    controller.p2p_unlock_objects([*keys, _make_key(2)])
+    controller.p2p_unlock_objects([*keys, _make_key(2), keys[0]])
     ctx.storage_manager.finish_read.assert_called_once_with(
-        keys, l1_owners=dict.fromkeys(keys, _L1_ID)
+        [*keys, keys[0]], l1_owners=dict.fromkeys(keys, _L1_ID)
     )
 
 

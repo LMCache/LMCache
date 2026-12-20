@@ -457,10 +457,12 @@ class P2PController(DiscoverableModule, EngineModule):
             keys: the list of object keys to unlock. Keys no lookup handed
                 out within their L1's read TTL are ignored.
         """
+        # Keep duplicates: each one releases one borrower's lock.
         with self._job_lock:
-            owners = {key: self._loans[key][0] for key in keys if key in self._loans}
-        if owners:
-            self._ctx.storage_manager.finish_read(list(owners), l1_owners=owners)
+            loaned = [key for key in keys if key in self._loans]
+            owners = {key: self._loans[key][0] for key in loaned}
+        if loaned:
+            self._ctx.storage_manager.finish_read(loaned, l1_owners=owners)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(

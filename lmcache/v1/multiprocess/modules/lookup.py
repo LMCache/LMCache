@@ -13,6 +13,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     GroupedObjectKeys,
@@ -22,6 +23,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
@@ -1264,6 +1266,16 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             for i, row in enumerate(tried[0][1])
         ]
+        # The full chunks this lookup holds stay locked until the tail
+        # arrives, so they must not hold it back at the prefetch watermark.
+        assert job.result is not None and registration.group_layout_descs
+        layouts = registration.group_layout_descs
+        held_bytes = sum(
+            get_size_bytes(
+                layouts[k.object_group_id].shapes, layouts[k.object_group_id].dtypes
+            )
+            for k in job.result.l1_owners
+        )
         finished = threading.Event()
         job.finished, job.tail_candidates = finished, tried
         job.tail_handle = self._ctx.storage_manager.submit_prefetch_task(
@@ -1271,6 +1283,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 key_groups=rows,
                 fetching_policy="full",
                 allowed_l2_memory_tags=frozenset({_PEER_TAGS}),
+                priority=PrefetchPriority.HIGH,
+                held_bytes=held_bytes,
                 on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
             ),
             external_request_id=key.request_id,

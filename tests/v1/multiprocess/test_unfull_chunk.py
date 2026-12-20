@@ -2057,3 +2057,33 @@ def test_ending_a_session_while_a_peer_tail_is_pending_releases_its_locks(
 
     module.end_session("r1")
     assert not any(_locked(storage_manager, chunks))
+
+
+def test_a_peer_tail_is_fetched_when_its_prefix_fills_the_watermark(monkeypatch):
+    """The full chunks a lookup holds stay locked until its peer tail is
+    fetched, so they must not count against the prefetch watermark that
+    admits the tail. Here they alone fill it."""
+    monkeypatch.setattr(MockL2Adapter, "get_memory_tags", lambda self: _PEER_TAGS)
+    num_chunks = 5
+    prefix_bytes = num_chunks * LAYOUT.shapes[0].numel()
+    manager = StorageManager(
+        replace(
+            _l1_only_storage_config(),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
+            ),
+            prefetch_inflight_watermark=prefix_bytes / (16 * 1024 * 1024),
+        )
+    )
+    try:
+        ((_, peer),) = manager.l2_adapters()
+        module, _, hasher = _make_lookup_module(manager)
+        tokens = list(range(num_chunks * CHUNK_SIZE + 5))
+        _write(manager, _chunk_keys(hasher, tokens, num_chunks), is_temporary=False)
+        _put_on_peer(
+            cast(MockL2Adapter, peer), _unfull_keys(hasher, tokens, len(tokens))
+        )
+
+        assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
+    finally:
+        manager.close()
