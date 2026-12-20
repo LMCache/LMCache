@@ -37,6 +37,7 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde.asym_k16_v8 import (
+    AsymK16V8MultiDeserializer,
     AsymK16V8MultiSerializer,
     AsymK16V8VOnlyMultiDeserializer,
     AsymK16V8VOnlyMultiSerializer,
@@ -121,6 +122,27 @@ def test_estimate_serialized_size_rejects_k_layout_present() -> None:
 # =============================================================================
 # Round-trip: V-only write, V-only read
 # =============================================================================
+
+
+@pytest.mark.parametrize("v_only", [False, True])
+def test_small_values_round_trip_with_fp16_scales(v_only: bool) -> None:
+    # 2**-20 / 448 rounds to zero in FP16. A zero scale would turn
+    # the zero entry into NaN and discard both nonzero values.
+    v = torch.tensor([0.0, 2**-20, -(2**-20)], dtype=torch.float16)
+    k = None if v_only else _FakeMemoryObj(tensor=torch.ones_like(v))
+    serializer = AsymK16V8VOnlyMultiSerializer if v_only else AsymK16V8MultiSerializer
+    deserializer = (
+        AsymK16V8VOnlyMultiDeserializer if v_only else AsymK16V8MultiDeserializer
+    )
+    buf = _byte_buffer(1024)
+    serializer(scale_dtype=torch.float16).serialize(
+        _grp(k, _FakeMemoryObj(tensor=v)), buf, _TEST_KEY
+    )
+    restored = _FakeMemoryObj(tensor=torch.empty_like(v))
+    deserializer(scale_dtype=torch.float16).deserialize(
+        buf, _grp(None, restored), _TEST_KEY
+    )
+    torch.testing.assert_close(restored.tensor, v, rtol=0, atol=0)
 
 
 def test_v_only_round_trip_v_within_fp8_noise() -> None:
