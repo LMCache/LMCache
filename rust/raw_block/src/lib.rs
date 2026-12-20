@@ -1321,6 +1321,8 @@ struct RawBlockDevice {
     in_flight_cvar: Arc<Condvar>,
     // Per-batch in-flight count tracking
     // Maps batch_id -> (in_flight_count, condition_variable)
+    // Counts change and are notified only while this lock is held, which
+    // wait_iouring relies on to block without a timeout.
     batch_in_flight: Arc<Mutex<HashMap<u64, BatchTracking>>>,
     // Worker wake-up: producer eventfd + ring CQ eventfd, both polled via
     // a single epoll_fd. Replaces the previous `Arc<Condvar>` which couldn't
@@ -2755,15 +2757,13 @@ impl RawBlockDevice {
             }
         };
 
-        // Release the GIL while waiting for I/O to complete
+        // Release the GIL while waiting for I/O to complete. Waiting under the
+        // batch map lock cannot miss the final notify (see `batch_in_flight`).
+        let batch_in_flight = Arc::clone(&self.batch_in_flight);
         py.allow_threads(move || {
-            let mutex = Mutex::new(());
-            let mut guard = mutex.lock().unwrap();
+            let mut batch_map = batch_in_flight.lock().unwrap();
             while batch_count.load(Ordering::Relaxed) > 0 {
-                let (g, _) = batch_cvar
-                    .wait_timeout(guard, Duration::from_micros(10))
-                    .unwrap();
-                guard = g;
+                batch_map = batch_cvar.wait(batch_map).unwrap();
             }
         });
 
