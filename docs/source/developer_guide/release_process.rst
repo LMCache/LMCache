@@ -143,16 +143,15 @@ RC vs. Stable Quality Gates
 Artifact Integrity and Registry Isolation
 -----------------------------------------
 
-- **Wheel METADATA and byte-hash verification:** Every wheel must pass PEP 503
-  normalized ``Name`` and exact ``Version`` checks from ``*.dist-info/METADATA``
-  before upload (rejecting ``.dev`` or ``+local`` versions, rejecting ``rc`` on
-  stable jobs, and rejecting stable versions on RC jobs).
-- **Partial-publish reconciliation:** Before retrying any upload, compare live
-  registry SHA-256 digests and versions against the persisted manifest:
-
-  - Identical SHA-256 and version -> ``SKIP``
-  - Missing from target registry -> ``RETRY`` (using verified bytes)
-  - Mismatched SHA-256 or version -> ``HARD_FAIL`` (never overwrite or re-tag)
+- **Wheel METADATA and byte-hash helpers:** ``.github/scripts/release/gates.py``
+  provides PEP 503 normalized ``Name`` and exact ``Version`` validation from
+  ``*.dist-info/METADATA`` as well as SHA-256 partial-publish comparison
+  helpers. These helpers are unit-tested and ready for direct upload paths; the
+  existing ``publish.yml`` workflow is intentionally left unchanged, so
+  ``resume_stable`` probes all five PyPI packages (``lmcache``, ``lmcache-cli``,
+  ``lmcache-client``, ``lmcache-nixl``, ``lmcache-rust-raw-block-io``) and
+  refuses blind ``gh run rerun --failed`` if any package is already ``PRESENT``
+  or ``UNKNOWN``.
 
 - **Docker multi-arch verification:** Require both ``linux/amd64`` and
   ``linux/arm64`` manifests with valid ``sha256:`` digests before marking a

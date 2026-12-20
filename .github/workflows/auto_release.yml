@@ -121,8 +121,7 @@ jobs:
     if: >-
       needs.plan.outputs.should_cut_rc == 'true' ||
       needs.plan.outputs.mode == 'dry_run' ||
-      needs.plan.outputs.mode == 'promote_stable' ||
-      needs.plan.outputs.mode == 'resume_stable'
+      needs.plan.outputs.mode == 'promote_stable'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -209,6 +208,11 @@ jobs:
           name: release-notes-plan
           path: /tmp/notes
 
+      - name: Configure git committer
+        run: |
+          git config user.name "lmcache-release-bot"
+          git config user.email "lmcacheteam@gmail.com"
+
       - name: Publish release candidate
         env:
           GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
@@ -224,8 +228,12 @@ jobs:
     name: Approve stable promotion (lock-free)
     needs: [plan, generate-notes]
     if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.generate-notes.result == 'success' || needs.generate-notes.result == 'skipped') &&
       (needs.plan.outputs.mode == 'promote_stable' || needs.plan.outputs.mode == 'resume_stable') &&
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'LMCache/LMCache'
     environment: stable-release
     runs-on: ubuntu-24.04
     permissions:
@@ -249,9 +257,13 @@ jobs:
     name: Validate, persist manifest, tag, and verify stable release
     needs: [plan, generate-notes, stable-approve]
     if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.stable-approve.result == 'success' &&
+      (needs.generate-notes.result == 'success' || needs.generate-notes.result == 'skipped') &&
       (needs.plan.outputs.mode == 'promote_stable' || needs.plan.outputs.mode == 'resume_stable') &&
-      github.event_name == 'workflow_dispatch'
-    environment: stable-release
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'LMCache/LMCache'
     concurrency:
       group: release-${{ github.repository }}
       cancel-in-progress: false
@@ -283,6 +295,7 @@ jobs:
           git config user.email "lmcacheteam@gmail.com"
 
       - name: Download release notes plan
+        if: needs.plan.outputs.mode == 'promote_stable'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-notes-plan
@@ -294,6 +307,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
           MODE: ${{ needs.plan.outputs.mode }}
-          CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
-          APPROVED_SHA: ${{ inputs.approved_sha }}
+          CANDIDATE_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
+          APPROVED_SHA: ${{ needs.plan.outputs.target_sha }}
+          EXPECTED_RELEASE_ID: ${{ needs.plan.outputs.draft_release_id }}
         run: python3 -m release.cli promote-stable

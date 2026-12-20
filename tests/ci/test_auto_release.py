@@ -968,7 +968,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert any(
         "python3 -m release.cli plan" in s.get("run", "") for s in jobs["plan"]["steps"]
     )
-    assert "resume_stable" in jobs["generate-notes"]["if"]
+    assert "resume_stable" not in jobs["generate-notes"]["if"]
     assert jobs["generate-notes"]["permissions"] == {
         "contents": "read",
         "pull-requests": "read",
@@ -979,13 +979,21 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
     assert any(
+        "Configure git committer" == s.get("name") for s in jobs["rc-publish"]["steps"]
+    )
+    assert any(
         "python3 -m release.cli publish-rc" in s.get("run", "")
         for s in jobs["rc-publish"]["steps"]
     )
 
     assert jobs["stable-approve"]["environment"] == "stable-release"
+    assert "github.repository == 'LMCache/LMCache'" in jobs["stable-approve"]["if"]
+    assert "needs.generate-notes.result == 'skipped'" in jobs["stable-approve"]["if"]
     assert "concurrency" not in jobs["stable-approve"]
     assert "stable-approve" in jobs["stable-promote"]["needs"]
+    assert "environment" not in jobs["stable-promote"]
+    assert "github.repository == 'LMCache/LMCache'" in jobs["stable-promote"]["if"]
+    assert "needs.generate-notes.result == 'skipped'" in jobs["stable-promote"]["if"]
     assert jobs["stable-promote"]["permissions"]["actions"] == "write"
     assert jobs["stable-promote"]["concurrency"]["cancel-in-progress"] is False
     assert any(
@@ -993,6 +1001,9 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
         for s in jobs["stable-promote"]["steps"]
     )
     promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
+    assert "needs.plan.outputs.next_rc_tag" in promote_env
+    assert "needs.plan.outputs.target_sha" in promote_env
+    assert "EXPECTED_RELEASE_ID" in promote_env
     rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))
     assert "RELEASE_BOT_TOKEN" in promote_env
     assert "RELEASE_BOT_TOKEN" in rc_env
@@ -1031,6 +1042,20 @@ def test_required_rc_checks_and_stale_candidate_and_registry_port_guards() -> No
         gates._has_unpinned_tag("localhost:5000/lmcache", digest="@sha256:abc") is False
     )
 
+    # Missing manifest on promote_stable must fail closed.
+    missing_manifest = sv.validate_promotion_candidate(
+        action="promote_stable",
+        candidate_rc_tag="v0.6.0rc2",
+        approved_sha=SHA_A,
+        latest_stable="v0.5.9",
+        rc_tag_sha=SHA_A,
+        trusted_branch_contains_sha=True,
+        draft_target_version="0.6.0",
+        existing_stable_tag_sha=None,
+        manifest=None,
+    )
+    assert missing_manifest.valid is False
+
     # Stale candidate promoted after Draft moved from rc1 -> rc2 must be rejected.
     stale = sv.validate_promotion_candidate(
         action="promote_stable",
@@ -1041,7 +1066,10 @@ def test_required_rc_checks_and_stale_candidate_and_registry_port_guards() -> No
         trusted_branch_contains_sha=True,
         draft_target_version="0.6.0",
         existing_stable_tag_sha=None,
-        manifest={"candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_B}},
+        manifest={
+            "version": "0.6.0",
+            "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_B},
+        },
     )
     assert stale.valid is False
     assert any("Stale candidate" in err for err in stale.errors)
@@ -1173,8 +1201,19 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
         lambda r, t: (registry.RegistryStatus.PRESENT, "ok"),
     )
     real_df = REPO_ROOT / "docker" / "Dockerfile"
-    rc = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    real_df_text = real_df.read_text(encoding="utf-8")
+    git_show_calls: list[list[str]] = []
+
+    def _mock_run_git(args: list[str]) -> str:
+        git_show_calls.append(args)
+        if args[:1] == ["show"] and args[1].endswith("docker/Dockerfile"):
+            return real_df_text
+        return ""
+
+    monkeypatch.setattr(github_api, "run_git", _mock_run_git)
+    rc = cli.cmd_promote_stable(notes_in=notes_file)
     assert rc == 1
+    assert ["show", f"{SHA_A}:docker/Dockerfile"] in git_show_calls
     assert "STABLE_PARTIAL" in patched_bodies[-1]
     assert "maintainer edit during polling" in patched_bodies[-1]
 
@@ -1191,14 +1230,15 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
             "run_attempt": 1,
         },
     )
-    rc_sha = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    rc_sha = cli.cmd_promote_stable(notes_in=notes_file)
     assert rc_sha == 1
     assert "Build source SHA verification failed" in summary_file.read_text(
         encoding="utf-8"
     )
 
-    # 3) resume_stable auto-fills from single unfinished manifest and refuses
-    #    blind rerun when PyPI already reports PRESENT.
+    # 3) resume_stable auto-fills from single unfinished manifest, preserves
+    #    previous_stable/notes, and refuses blind rerun when a secondary PyPI
+    #    package (e.g. lmcache-cli) is already PRESENT.
     partial_manifest = {
         **manifest_rc2,
         "state": sv.ReleaseState.STABLE_PARTIAL.value,
@@ -1206,14 +1246,14 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
         "publication": {
             "stable_tag": True,
             "github_release": True,
-            "pypi": True,
+            "pypi": False,
             "docker_latest": False,
         },
     }
     partial_body = notes_draft.merge_draft_dashboard(
         existing_body=initial_body,
         target_version="0.6.0",
-        auto_notes="old",
+        auto_notes="preserved stable notes",
         auto_status="partial",
         manifest_block=sv.render_manifest(partial_manifest),
     )
@@ -1234,6 +1274,18 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
             },
         ],
     )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=(
+                registry.RegistryStatus.PRESENT
+                if package == "lmcache-cli"
+                else registry.RegistryStatus.MISSING
+            ),
+            files=[{"filename": "cli.whl"}] if package == "lmcache-cli" else [],
+        ),
+    )
     rerun_called = False
 
     def _fail_rerun(r: str, rid: Any) -> None:
@@ -1253,10 +1305,11 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
             "run_attempt": 1,
         },
     )
-    rc_resume = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    rc_resume = cli.cmd_promote_stable(notes_in=tmp_path / "missing_notes.json")
     assert rc_resume == 1
     assert rerun_called is False
-    assert "refusing blind" in summary_file.read_text(encoding="utf-8")
+    assert "lmcache-cli=PRESENT" in summary_file.read_text(encoding="utf-8")
+    assert "preserved stable notes" in patched_bodies[-1]
 
     # 4) Registry UNKNOWN in cmd_plan must fail closed rather than assume present.
     plan_out = tmp_path / "plan.json"
@@ -1296,7 +1349,11 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
             {"id": 2, "tag_name": "v0.6.0rc2", "draft": False, "prerelease": True},
         ],
     )
-    monkeypatch.setattr(github_api, "list_merged_prs_in_range", lambda r, b, h: [])
+    monkeypatch.setattr(
+        github_api,
+        "list_merged_prs_in_range",
+        lambda r, b, h, **kw: [],
+    )
     monkeypatch.setattr(
         github_api,
         "collect_ci_results",
@@ -1307,6 +1364,106 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
     )
     assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
     assert "Active RC Missing Artifacts" in summary_file.read_text(encoding="utf-8")
+
+
+def test_round2_regressions_rc_rollback_git_error_and_resume_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_root = str(REPO_ROOT / ".github" / "scripts")
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    # Third Party / Dynamic
+    # Third Party
+    from release import cli, github_api
+
+    # 1) git rev-list failure must raise RuntimeError (never return empty PR list).
+    monkeypatch.setattr(
+        github_api.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "P", (), {"returncode": 128, "stdout": "", "stderr": "bad revision"}
+        )(),
+    )
+    with pytest.raises(RuntimeError, match="git rev-list"):
+        github_api.list_commit_shas_in_range("v0.5.9", "HEAD")
+
+    # 2) Stale RC2 cannot roll back Draft when RC3 already exists.
+    monkeypatch.setenv("GH_TOKEN", "bot-token-test")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("NEXT_RC_TAG", "v0.6.0rc2")
+    monkeypatch.setenv("TARGET_VERSION", "0.6.0")
+    monkeypatch.setenv("TARGET_SHA", SHA_A)
+    monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0rc3": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False}
+        ],
+    )
+    assert cli.cmd_publish_rc(notes_in=tmp_path / "unused.json") == 1
+
+    # 3) cmd_plan(resume_stable) must keep manifest.previous_stable as
+    #    notes_base_ref and skip querying PRs.
+    manifest_pub = {
+        "schema_version": 1,
+        "release_id": "42",
+        "state": sv.ReleaseState.STABLE_PARTIAL.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": SHA_A},
+        "artifacts": {},
+        "publication": {"stable_tag": True, "github_release": True},
+    }
+    pub_body = notes_draft.merge_draft_dashboard(
+        existing_body=_make_dashboard_body(freeze=True, manual_note="keep me"),
+        target_version="0.6.0",
+        auto_notes="keep notes",
+        auto_status="partial",
+        manifest_block=sv.render_manifest(manifest_pub),
+    )
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INPUT_ACTION", "resume_stable")
+    monkeypatch.setenv("INPUT_CANDIDATE_RC_TAG", "")
+    monkeypatch.setenv("INPUT_APPROVED_SHA", "")
+    monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
+    monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
+    monkeypatch.setattr(
+        github_api,
+        "list_tags",
+        lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {
+                "id": 42,
+                "tag_name": "v0.6.0",
+                "draft": False,
+                "prerelease": False,
+                "body": pub_body,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_merged_prs_in_range",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch PRs")),
+    )
+    plan_out = tmp_path / "resume_plan.json"
+    prs_out = tmp_path / "resume_prs.json"
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    saved = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert saved["notes_base_ref"] == "v0.5.9"
+    assert saved["next_rc_tag"] == "v0.6.0rc2"
+    assert saved["target_sha"] == SHA_A
 
 
 def test_release_skills_present_and_sanitized() -> None:

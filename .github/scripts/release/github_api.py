@@ -164,22 +164,18 @@ def create_release(repo: str, payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def list_merged_prs_in_range(
-    repo: str, base_ref: str | None, head_ref: str
-) -> list[dict[str, Any]]:
-    """Collect merged PR metadata for every commit in ``base_ref..head_ref``.
-
-    Paginates over merged PRs targeting ``dev`` via GitHub GraphQL/REST commit
-    lookup without a fixed 500-PR truncation cap.
+def list_commit_shas_in_range(base_ref: str | None, head_ref: str) -> list[str]:
+    """Return commit SHAs in ``base_ref..head_ref``, failing closed on git error.
 
     Args:
-        repo: Repository slug ``owner/name``.
         base_ref: Exclusive base ref/tag/SHA, or None to return empty list.
         head_ref: Inclusive head ref/tag/SHA.
 
     Returns:
-        List of PR dictionaries containing ``number``, ``title``, ``labels``,
-        ``author``, and ``body``.
+        Ordered list of commit SHAs (empty only when range has zero commits).
+
+    Raises:
+        RuntimeError: If ``git rev-list`` fails (for example missing tag).
     """
     if not base_ref or not head_ref:
         return []
@@ -190,22 +186,63 @@ def list_merged_prs_in_range(
         check=False,
     )
     if proc.returncode != 0:
-        return []
-    commit_shas = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        raise RuntimeError(
+            f"git rev-list {base_ref}..{head_ref} failed: {proc.stderr.strip()}"
+        )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def list_merged_prs_in_range(
+    repo: str,
+    base_ref: str | None,
+    head_ref: str,
+    *,
+    base_branch: str = "dev",
+    commit_pr_cache: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect merged PR metadata for every commit in ``base_ref..head_ref``.
+
+    Paginates associated PRs per commit, filters to ``base_branch``, and reuses
+    ``commit_pr_cache`` across cumulative/incremental calls to avoid duplicate
+    API requests.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        base_ref: Exclusive base ref/tag/SHA, or None to return empty list.
+        head_ref: Inclusive head ref/tag/SHA.
+        base_branch: Target branch name to include (default ``dev``).
+        commit_pr_cache: Optional mutable cache keyed by commit SHA.
+
+    Returns:
+        List of PR dictionaries containing ``number``, ``title``, ``labels``,
+        ``author``, and ``body``.
+    """
+    commit_shas = list_commit_shas_in_range(base_ref, head_ref)
     if not commit_shas:
         return []
 
+    cache = commit_pr_cache if commit_pr_cache is not None else {}
     seen_numbers: set[int] = set()
     prs: list[dict[str, Any]] = []
-    # Query PRs associated with each commit in the range via REST so even
-    # >500-PR release cycles never drop a breaking/minor label or PR note.
     for sha in commit_shas:
-        data = run_gh_json(["api", f"repos/{repo}/commits/{sha}/pulls?per_page=10"])
-        for pr in data or []:
+        if sha not in cache:
+            pages = run_gh_json(
+                [
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    f"repos/{repo}/commits/{sha}/pulls?per_page=100",
+                ]
+            )
+            cache[sha] = [pr for page in (pages or []) for pr in page]
+        for pr in cache[sha]:
             num = pr.get("number")
             if num is None or int(num) in seen_numbers:
                 continue
             if not pr.get("merged_at"):
+                continue
+            target_branch = (pr.get("base") or {}).get("ref")
+            if base_branch and target_branch and target_branch != base_branch:
                 continue
             seen_numbers.add(int(num))
             prs.append(

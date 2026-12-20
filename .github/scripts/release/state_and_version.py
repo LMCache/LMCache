@@ -1078,16 +1078,24 @@ def validate_promotion_candidate(
                 f"Target version {target_ver} must be greater than "
                 f"latest stable {stable_latest.base_str()}"
             )
-        if manifest:
+        if manifest is None:
+            errors.append("promote_stable requires a valid Draft release manifest")
+        else:
+            manifest_ver = str(manifest.get("version") or "").strip()
+            if manifest_ver != target_ver:
+                errors.append(
+                    f"Manifest version {manifest_ver!r} does not match "
+                    f"candidate version {target_ver!r}"
+                )
             cand_info = manifest.get("candidate") or {}
             cand_tag = str(cand_info.get("tag") or "").strip()
             cand_sha = str(cand_info.get("source_sha") or "").strip().lower()
-            if cand_tag and cand_tag != candidate_rc_tag:
+            if not cand_tag or cand_tag != candidate_rc_tag:
                 errors.append(
                     f"Stale candidate: Draft manifest points to {cand_tag!r}, "
                     f"not requested {candidate_rc_tag!r}; re-approve current candidate"
                 )
-            if cand_sha and cand_sha != approved_norm:
+            if not cand_sha or cand_sha != approved_norm:
                 errors.append(
                     f"Stale candidate SHA: Draft manifest source_sha {cand_sha!r} "
                     f"does not match approved_sha {approved_norm!r}"

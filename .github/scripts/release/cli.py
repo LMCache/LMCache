@@ -21,6 +21,8 @@ from .gates import (
     verify_stable_sha_pin,
 )
 from .notes_and_draft import (
+    AUTO_NOTES_END,
+    AUTO_NOTES_START,
     DEFAULT_AI_ENDPOINT,
     DEFAULT_AI_MODEL,
     generate_release_notes,
@@ -46,6 +48,89 @@ STABLE_PUBLISH_WAIT_SEC = 3600
 VALID_MODES = frozenset({"dry_run", "run_rc", "promote_stable", "resume_stable"})
 DOCKER_MAIN_REPO = "lmcache/vllm-openai"
 PYPI_PROD_URL = "https://upload.pypi.org/legacy/"
+PYPI_RELEASE_PACKAGES = (
+    "lmcache",
+    "lmcache-cli",
+    "lmcache-client",
+    "lmcache-nixl",
+    "lmcache-rust-raw-block-io",
+)
+
+
+def _extract_auto_notes(body: str | None) -> str:
+    """Extract existing AUTO_NOTES content verbatim for resume_stable."""
+    if not body:
+        return ""
+    if AUTO_NOTES_START not in body or AUTO_NOTES_END not in body:
+        return ""
+    start = body.index(AUTO_NOTES_START) + len(AUTO_NOTES_START)
+    end = body.index(AUTO_NOTES_END)
+    return body[start:end].strip() if end >= start else ""
+
+
+def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
+    """Read the actual target base version from a GitHub release object."""
+    if not rel:
+        return None
+    raw = str(rel.get("tag_name") or rel.get("name") or "").strip()
+    if not raw:
+        return None
+    try:
+        return ReleaseTag.parse_base_version(raw).base_str()
+    except ValueError:
+        return raw
+
+
+def resolve_and_validate_promotion(
+    *,
+    repo: str,
+    mode: str,
+    candidate_rc_tag: str,
+    approved_sha: str,
+    tags: dict[str, str],
+    releases: list[dict[str, Any]],
+    latest_stable: str,
+    expected_release_id: str = "",
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, Any]:
+    """Shared candidate resolution & validation for plan and stable-promote."""
+    draft_rel = find_lmcache_draft(releases)
+    cand_tag, app_sha, auto_rel = _resolve_promotion_inputs(
+        mode=mode,
+        candidate_rc_tag=candidate_rc_tag,
+        approved_sha=approved_sha,
+        releases=releases,
+    )
+    if not cand_tag or not app_sha:
+        raise ValueError(f"{mode} requires candidate_rc_tag and approved_sha inputs")
+    cand_base = ReleaseTag.parse(cand_tag).base_str()
+    stable_tag = f"v{cand_base}"
+    target_rel = auto_rel or next(
+        (r for r in releases if r.get("tag_name") == stable_tag),
+        draft_rel,
+    )
+    if (
+        expected_release_id
+        and target_rel
+        and str(target_rel.get("id") or "") != expected_release_id
+    ):
+        raise ValueError(
+            f"Target release changed since approval "
+            f"(expected id={expected_release_id}, got {target_rel.get('id')})"
+        )
+    manifest = _safe_parse_manifest((target_rel or {}).get("body"))
+    draft_ver = _release_target_base_version(target_rel)
+    val = validate_promotion_candidate(
+        action=mode,
+        candidate_rc_tag=cand_tag,
+        approved_sha=app_sha,
+        latest_stable=latest_stable,
+        rc_tag_sha=tags.get(cand_tag),
+        trusted_branch_contains_sha=github_api.is_ancestor(app_sha, "origin/dev"),
+        draft_target_version=draft_ver,
+        existing_stable_tag_sha=tags.get(stable_tag),
+        manifest=manifest,
+    )
+    return cand_tag, app_sha, target_rel, manifest, val
 
 
 def _published_stable_release(
@@ -296,33 +381,14 @@ def cmd_plan(
     active_rc_sha = tags.get(active_rc) if active_rc else None
 
     if mode in ("promote_stable", "resume_stable"):
-        cand_tag, app_sha, auto_rel = _resolve_promotion_inputs(
+        cand_tag, app_sha, target_rel, manifest, val = resolve_and_validate_promotion(
+            repo=repo,
             mode=mode,
             candidate_rc_tag=os.environ.get("INPUT_CANDIDATE_RC_TAG", ""),
             approved_sha=os.environ.get("INPUT_APPROVED_SHA", ""),
+            tags=tags,
             releases=releases,
-        )
-        if not cand_tag or not app_sha:
-            raise ValueError(
-                f"{mode} requires candidate_rc_tag and approved_sha inputs"
-            )
-        cand_base = ReleaseTag.parse(cand_tag).base_str()
-        stable_tag = f"v{cand_base}"
-        target_rel = auto_rel or next(
-            (r for r in releases if r.get("tag_name") == stable_tag),
-            draft_rel,
-        )
-        manifest = _safe_parse_manifest((target_rel or {}).get("body"))
-        val = validate_promotion_candidate(
-            action=mode,
-            candidate_rc_tag=cand_tag,
-            approved_sha=app_sha,
             latest_stable=latest_stable,
-            rc_tag_sha=tags.get(cand_tag),
-            trusted_branch_contains_sha=github_api.is_ancestor(app_sha, "origin/dev"),
-            draft_target_version=cand_base if target_rel else None,
-            existing_stable_tag_sha=tags.get(stable_tag),
-            manifest=manifest,
         )
         if not val.valid:
             _write_step_summary(
@@ -332,18 +398,30 @@ def cmd_plan(
             print("\n".join(val.errors), file=sys.stderr)
             return 1
 
-        cum_prs = github_api.list_merged_prs_in_range(repo, latest_stable, app_sha)
-        prs_out.write_text(
-            json.dumps({"incremental_prs": cum_prs, "cumulative_prs": cum_prs}),
-            encoding="utf-8",
-        )
+        notes_base = latest_stable
+        if mode == "promote_stable":
+            cum_prs = github_api.list_merged_prs_in_range(repo, latest_stable, app_sha)
+            prs_out.write_text(
+                json.dumps({"incremental_prs": cum_prs, "cumulative_prs": cum_prs}),
+                encoding="utf-8",
+            )
+        else:
+            prev_stable = str((manifest or {}).get("previous_stable") or "").strip()
+            if prev_stable:
+                notes_base = (
+                    prev_stable if prev_stable.startswith("v") else f"v{prev_stable}"
+                )
+            prs_out.write_text(
+                json.dumps({"incremental_prs": [], "cumulative_prs": []}),
+                encoding="utf-8",
+            )
         outputs = {
             "mode": mode,
             "decision": f"READY_{mode.upper()}",
             "should_cut_rc": "false",
             "rc_gate_verdict": "PASS",
             "latest_stable": latest_stable,
-            "notes_base_ref": latest_stable,
+            "notes_base_ref": notes_base,
             "target_version": val.target_version,
             "next_rc_tag": cand_tag,
             "target_sha": app_sha,
@@ -386,9 +464,12 @@ def cmd_plan(
         )
         return 1
 
-    cum_prs = github_api.list_merged_prs_in_range(repo, latest_stable, dev_sha)
+    pr_cache: dict[str, list[dict[str, Any]]] = {}
+    cum_prs = github_api.list_merged_prs_in_range(
+        repo, latest_stable, dev_sha, commit_pr_cache=pr_cache
+    )
     inc_prs = github_api.list_merged_prs_in_range(
-        repo, active_rc or latest_stable, dev_sha
+        repo, active_rc or latest_stable, dev_sha, commit_pr_cache=pr_cache
     )
     prs_out.write_text(
         json.dumps({"incremental_prs": inc_prs, "cumulative_prs": cum_prs}),
@@ -595,10 +676,10 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         )
         return 1
     if active_rc and not confirm_dg:
-        if next_rc_parsed.to_stable() < ReleaseTag.parse(active_rc).to_stable():
+        if next_rc_parsed < ReleaseTag.parse(active_rc):
             print(
-                f"Refusing downgrade from active RC {active_rc} to {next_rc_tag} "
-                "without confirm_downgrade=true",
+                f"Refusing rollback/downgrade from active RC {active_rc} to "
+                f"{next_rc_tag} without confirm_downgrade=true",
                 file=sys.stderr,
             )
             return 1
@@ -774,43 +855,32 @@ def cmd_promote_stable(
 
     tags = github_api.list_tags()
     releases = github_api.list_releases(repo)
-    draft_rel = find_lmcache_draft(releases)
     anchors = select_release_anchors(releases=releases, tags=tags)
     latest_stable = anchors.latest_stable
 
-    cand_tag, approved_sha, auto_rel = _resolve_promotion_inputs(
+    cand_tag, approved_sha, target_rel, manifest, val = resolve_and_validate_promotion(
+        repo=repo,
         mode=mode,
         candidate_rc_tag=os.environ.get("CANDIDATE_RC_TAG", ""),
         approved_sha=os.environ.get("APPROVED_SHA", ""),
+        tags=tags,
         releases=releases,
-    )
-    cand_base = ReleaseTag.parse(cand_tag).base_str()
-    stable_tag = f"v{cand_base}"
-    target_rel = auto_rel or next(
-        (r for r in releases if r.get("tag_name") == stable_tag),
-        draft_rel,
-    )
-    manifest = _safe_parse_manifest((target_rel or {}).get("body"))
-    rc_sha = github_api.tag_sha(cand_tag)
-    existing_stable_sha = github_api.tag_sha(stable_tag)
-
-    val = validate_promotion_candidate(
-        action=mode,
-        candidate_rc_tag=cand_tag,
-        approved_sha=approved_sha,
         latest_stable=latest_stable,
-        rc_tag_sha=rc_sha,
-        trusted_branch_contains_sha=github_api.is_ancestor(approved_sha, "origin/dev"),
-        draft_target_version=cand_base if target_rel else None,
-        existing_stable_tag_sha=existing_stable_sha,
-        manifest=manifest,
+        expected_release_id=os.environ.get("EXPECTED_RELEASE_ID", "").strip(),
     )
     if not val.valid:
         print("\n".join(val.errors), file=sys.stderr)
         return 1
 
+    stable_tag = f"v{val.target_version}"
+    rc_sha = github_api.tag_sha(cand_tag)
+    existing_stable_sha = github_api.tag_sha(stable_tag)
+
+    dockerfile_text = github_api.run_git(
+        ["show", f"{approved_sha}:{dockerfile_path.as_posix()}"]
+    )
     df_gate = inspect_dockerfile_pins(
-        {"docker/Dockerfile": dockerfile_path.read_text(encoding="utf-8")},
+        {dockerfile_path.as_posix(): dockerfile_text},
         is_stable=True,
         target_stage="image-release",
     )
@@ -818,18 +888,29 @@ def cmd_promote_stable(
         print(f"Dockerfile pin gate failed: {df_gate.blockers}", file=sys.stderr)
         return 1
 
-    notes_data = json.loads(notes_in.read_text(encoding="utf-8"))
-    if notes_data.get("target_sha", "").lower() != approved_sha:
-        print("Notes target_sha does not match approved_sha", file=sys.stderr)
-        return 1
+    if mode == "resume_stable":
+        preserved_notes = _extract_auto_notes((target_rel or {}).get("body"))
+        notes_data = {
+            "target_sha": approved_sha,
+            "stable_notes": preserved_notes
+            or f"## Release Notes (`{stable_tag}`)\nPreserved from release.",
+        }
+    else:
+        notes_data = json.loads(notes_in.read_text(encoding="utf-8"))
+        if notes_data.get("target_sha", "").lower() != approved_sha:
+            print("Notes target_sha does not match approved_sha", file=sys.stderr)
+            return 1
 
+    prev_stable_ver = str(
+        (manifest or {}).get("previous_stable") or latest_stable.lstrip("v")
+    )
     rel_id = str((target_rel or {}).get("id") or "")
     pub_manifest: dict[str, Any] = {
         "schema_version": 1,
         "release_id": rel_id or "pending",
         "state": ReleaseState.STABLE_PUBLISHING.value,
         "version": val.target_version,
-        "previous_stable": latest_stable.lstrip("v"),
+        "previous_stable": prev_stable_ver,
         "candidate": {
             "tag": cand_tag,
             "source_sha": rc_sha or "",
@@ -944,7 +1025,16 @@ def cmd_promote_stable(
             and existing_run.get("status") == "completed"
             and existing_run.get("conclusion") != "success"
         ):
-            if pypi_pre.status == RegistryStatus.PRESENT:
+            present_or_unknown: list[str] = []
+            for pkg in PYPI_RELEASE_PACKAGES:
+                pkg_probe = (
+                    pypi_pre
+                    if pkg == "lmcache"
+                    else registry.probe_pypi_version(val.target_version, package=pkg)
+                )
+                if pkg_probe.status in (RegistryStatus.PRESENT, RegistryStatus.UNKNOWN):
+                    present_or_unknown.append(f"{pkg}={pkg_probe.status.value}")
+            if present_or_unknown:
                 _write_step_summary(
                     _render_stable_status_summary(
                         stable_tag=stable_tag,
@@ -955,9 +1045,9 @@ def cmd_promote_stable(
                         docker_status=docker_pre,
                         publish_ok=False,
                         note=(
-                            "PyPI version is already PRESENT; refusing blind "
-                            "`gh run rerun --failed` because publish.yml cannot "
-                            "skip already-uploaded wheels automatically. "
+                            "Refusing blind `gh run rerun --failed` because one or "
+                            "more PyPI packages are already PRESENT or UNKNOWN: "
+                            f"{', '.join(present_or_unknown)}. "
                             f"Docker detail: {docker_pre_msg}"
                         ),
                     )
