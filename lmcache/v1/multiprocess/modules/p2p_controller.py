@@ -313,11 +313,10 @@ class P2PController(DiscoverableModule, EngineModule):
         }
 
     def close(self) -> None:
-        """Stop discovery and drain peer adapters before deleting the channel.
+        """Stop discovery and release peer adapters.
 
-        Raises:
-            TimeoutError: A remaining peer did not drain. Keep the context
-                alive for its outstanding transfers and allow a close retry.
+        The transfer channel stays open: the server deletes it after every
+        module and the storage manager close.
         """
         if self._poll_thread is not None:
             self._poll_thread.stop()
@@ -335,15 +334,6 @@ class P2PController(DiscoverableModule, EngineModule):
         if self._http_client is not None:
             self._http_client.close()
             self._http_client = None
-
-        if self._p2p_config.enabled:
-            # Configured peers are not in the discovery table. Their workers
-            # can still be using the agent when the server closes its modules.
-            storage = self._ctx.storage_manager
-            for descriptor, _adapter in storage.l2_adapters():
-                if descriptor.type_name in {"p2p", "p2p_gdr"}:
-                    storage.delete_l2_adapter(descriptor.index)
-            delete_transfer_channel_context()
 
     # -----------------------------------------------------------------
     # RPC Handlers
@@ -471,7 +461,9 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         if not keys:
             return
-        self._ctx.storage_manager.finish_read(keys)
+        self._ctx.storage_manager.finish_read(
+            keys, l1_owners=dict.fromkeys(keys, self._p2p_l1().l1_manager_id)
+        )
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(
@@ -492,7 +484,7 @@ class P2PController(DiscoverableModule, EngineModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
-        results = self._p2p_write_l1().reserve_write(
+        results = self._p2p_l1().reserve_write(
             keys,
             is_temporary=[False] * len(keys),
             layout_desc=layout_desc,
@@ -558,7 +550,7 @@ class P2PController(DiscoverableModule, EngineModule):
         for key, ok in zip(keys, succeeded, strict=True):
             (written if ok else failed).append(key)
 
-        l1_manager = self._p2p_write_l1()
+        l1_manager = self._p2p_l1()
         commit_results = l1_manager.finish_write(written, tag=_P2P_WRITE_TAG)
         l1_manager.finish_write_and_delete(failed, tag=_P2P_WRITE_TAG)
         return [
@@ -570,8 +562,8 @@ class P2PController(DiscoverableModule, EngineModule):
     # Internal helpers
     # -----------------------------------------------------------------
 
-    def _p2p_write_l1(self) -> L1ManagerInterface:
-        """Return the L1 that peers write into.
+    def _p2p_l1(self) -> L1ManagerInterface:
+        """Return the local DRAM L1 that peers read and write.
 
         Raises:
             ValueError: There is not exactly one local DRAM L1.
@@ -637,7 +629,10 @@ class P2PController(DiscoverableModule, EngineModule):
         if not found_keys:
             return addresses
 
-        good_keys, good_objs = self._ctx.storage_manager.unsafe_read(found_keys)
+        good_keys, good_objs = self._ctx.storage_manager.unsafe_read(
+            found_keys,
+            l1_owners=dict.fromkeys(found_keys, self._p2p_l1().l1_manager_id),
+        )
         obj_by_key = dict(zip(good_keys, good_objs, strict=True))
 
         positions: dict[ObjectKey, list[int]] = {}
@@ -844,7 +839,7 @@ class P2PController(DiscoverableModule, EngineModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
-            read_ttl_s=self._p2p_write_l1().config.read_ttl_seconds,
+            read_ttl_s=self._p2p_l1().config.read_ttl_seconds,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
