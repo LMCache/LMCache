@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from unittest import mock
 import asyncio
 import threading
+import time
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
@@ -369,11 +370,12 @@ class TestBigtableL2Adapter:
         listener = TestListener()
         adapter.register_listener(listener)
 
-        # delete() blocks until the delete and its listener callback finish
+        # delete() returns once the delete is submitted; the listener hears
+        # of the removed key when it finishes
         adapter.delete([key1, key2])
 
         # key2 is deleted, key1 is not
-        assert key2 in listener.deleted
+        assert wait_until(lambda: key2 in listener.deleted)
         assert key1 not in listener.deleted
 
         # Verify Bigtable backing store contents
@@ -382,6 +384,44 @@ class TestBigtableL2Adapter:
             assert adapter._key_encoder.encode_row_key(key2) not in _BACKEND_DATA
 
         adapter.close()
+
+    def test_delete_returns_before_the_backend_finishes(self):
+        """delete() only submits: it returns while the backend delete is
+        still blocked, and listeners hear of the key once it finishes."""
+        adapter = BigtableL2Adapter(create_test_config())
+        deleted: list[ObjectKey] = []
+
+        class TestListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                pass
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                deleted.extend(keys)
+
+        adapter.register_listener(TestListener())
+        key = create_test_key(7)
+        release = threading.Event()
+
+        async def blocked_execute_delete(keys):
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return list(keys), [0] * len(keys)
+
+        adapter._execute_delete = blocked_execute_delete
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            adapter.delete([key])
+            assert time.monotonic() - start < 1.0
+            assert deleted == []
+            assert wait_until(lambda: deleted == [key])
+        finally:
+            release.set()
+            timer.cancel()
+            adapter.close()
 
     def test_circuit_breaker_consecutive_connection_failures_disables_adapter(self):
         cfg = create_test_config()

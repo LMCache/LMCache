@@ -634,14 +634,7 @@ class S3L2Adapter(L2AdapterInterface):
             self._execute_delete(deletable),
             self._loop,
         )
-        try:
-            deleted_keys, deleted_sizes = fut.result(timeout=30.0)
-        except Exception as e:
-            logger.warning("S3L2Adapter delete failed: %s", e)
-            return
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        fut.add_done_callback(self._on_delete_done)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``. The base
     # class maintains the aggregate and per-``cache_salt`` byte totals

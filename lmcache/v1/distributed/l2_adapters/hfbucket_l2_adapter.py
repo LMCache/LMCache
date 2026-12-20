@@ -432,14 +432,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
             self._execute_delete(deletable),
             self._loop,
         )
-        try:
-            deleted_keys, deleted_sizes = future.result(timeout=30.0)
-        except Exception as exc:
-            logger.warning("HFBucketL2Adapter delete failed: %s", exc)
-            return
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        future.add_done_callback(self._on_delete_done)
 
     def report_status(self) -> dict:
         usage = self.get_usage()

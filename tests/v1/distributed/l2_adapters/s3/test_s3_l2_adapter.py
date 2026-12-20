@@ -8,8 +8,10 @@ routes PUT/GET/HEAD/DELETE against a shared dict.  No network required.
 
 # Standard
 from concurrent.futures import Future as ConcurrentFuture
+import asyncio
 import select
 import threading
+import time
 
 # Third Party
 import pytest
@@ -703,7 +705,7 @@ class TestEviction:
         self._store(adapter, key, create_memory_obj())
         assert _BACKEND.contains(_object_key_to_string(key))
         adapter.delete([key])
-        assert not _BACKEND.contains(_object_key_to_string(key))
+        assert wait_until(lambda: not _BACKEND.contains(_object_key_to_string(key)))
 
     def test_lock_blocks_delete(self, adapter):
         key = create_object_key(1)
@@ -719,7 +721,7 @@ class TestEviction:
 
         adapter.submit_unlock([key])
         adapter.delete([key])
-        assert not _BACKEND.contains(_object_key_to_string(key))
+        assert wait_until(lambda: not _BACKEND.contains(_object_key_to_string(key)))
 
     def test_refcount_unlock(self, adapter):
         key = create_object_key(1)
@@ -733,11 +735,36 @@ class TestEviction:
 
         adapter.submit_unlock([key])  # refcount 0
         adapter.delete([key])
-        assert not _BACKEND.contains(_object_key_to_string(key))
+        assert wait_until(lambda: not _BACKEND.contains(_object_key_to_string(key)))
 
     def test_delete_on_unknown_key(self, adapter):
         # Should not raise.
         adapter.delete([create_object_key(42)])
+
+    def test_delete_returns_before_the_backend_finishes(self, adapter):
+        """delete() only submits: it returns while the backend delete is
+        still blocked, and listeners hear of the key once it finishes."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(7)
+        release = threading.Event()
+
+        async def blocked_execute_delete(keys):
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return list(keys), [0] * len(keys)
+
+        adapter._execute_delete = blocked_execute_delete
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            adapter.delete([key])
+            assert time.monotonic() - start < 1.0
+            assert listener.deleted == []
+            assert wait_until(lambda: listener.deleted == [[key]])
+        finally:
+            release.set()
+            timer.cancel()
 
 
 # =============================================================================
@@ -781,6 +808,7 @@ class TestGetUsage:
         assert usage.usage_fraction == pytest.approx(total / capacity)
 
         adapter.delete(keys)
+        assert wait_until(lambda: adapter.get_usage().total_bytes_used == 0)
         usage = adapter.get_usage()
         assert usage.total_bytes_used == 0
         assert usage.usage_fraction == 0.0
@@ -849,7 +877,7 @@ class TestListener:
         assert any(key in batch for batch in listener.stored)
 
         adapter.delete([key])
-        assert any(key in batch for batch in listener.deleted)
+        assert wait_until(lambda: any(key in batch for batch in listener.deleted))
 
     def test_accessed_fires_on_hit(self, adapter):
         listener = _RecordingListener()
