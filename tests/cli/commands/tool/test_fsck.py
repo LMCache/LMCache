@@ -2,6 +2,7 @@
 """Tests for ``lmcache fsck``."""
 
 # Standard
+from pathlib import Path
 import argparse
 import json
 import os
@@ -15,6 +16,7 @@ import pytest
 from lmcache.cli.commands.tool.fsck import FsckCommand
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import encode_fs_filename
+from tests.import_utils import lmcache_subprocess_env
 
 
 def _args(path, **overrides) -> argparse.Namespace:
@@ -38,11 +40,13 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_key(directory, payload: bytes = b"payload") -> None:
+def _write_key(directory, payload: bytes = b"payload") -> Path:
     key = ObjectKey(
         chunk_hash=b"\x01" * 32, model_name="org/model", kv_rank=1, object_group_id=0
     )
-    (directory / encode_fs_filename(key)).write_bytes(payload)
+    path = directory / encode_fs_filename(key)
+    path.write_bytes(payload)
+    return path
 
 
 def test_clean_directory_exits_zero(tmp_path, capsys):
@@ -86,11 +90,154 @@ def test_quiet_suppresses_stdout(tmp_path, capsys):
 
 
 def test_output_file_gets_the_report(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
     out_file = tmp_path / "report.txt"
-    (tmp_path / "README.txt").write_text("foreign")
+    (cache_dir / "README.txt").write_text("foreign")
 
-    assert _run(_args(tmp_path, output=str(out_file))) == 1
+    assert _run(_args(cache_dir, output=str(out_file))) == 1
     assert "README.txt" in out_file.read_text()
+
+
+def test_output_in_sibling_prefix_directory_is_allowed(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    payload = b"kv-cache-bytes"
+    obj_path = _write_key(cache_dir, payload)
+    sibling_dir = tmp_path / "cache_reports"
+    sibling_dir.mkdir()
+    out_file = sibling_dir / "report.txt"
+
+    assert _run(_args(cache_dir, output=str(out_file))) == 0
+    assert "No problems found." in out_file.read_text()
+    assert obj_path.read_bytes() == payload
+
+
+def test_output_rejects_existing_cache_object_and_preserves_bytes(tmp_path, capsys):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    payload = b"x" * 4096
+    obj_path = _write_key(cache_dir, payload)
+
+    assert _run(_args(cache_dir, output=str(obj_path))) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--output" in captured.err
+    assert obj_path.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    "relative_target",
+    [
+        "",
+        "report.txt",
+        "nested/report.txt",
+        "../cache/report.txt",
+        "sub/../report.txt",
+    ],
+)
+def test_output_rejects_paths_inside_scanned_tree(tmp_path, capsys, relative_target):
+    cache_dir = tmp_path / "cache"
+    (cache_dir / "sub").mkdir(parents=True)
+    obj_path = _write_key(cache_dir)
+    target = cache_dir / relative_target if relative_target else cache_dir
+
+    assert _run(_args(cache_dir, output=str(target))) == 2
+    assert "--output" in capsys.readouterr().err
+    assert not (cache_dir / "report.txt").exists()
+    assert not (cache_dir / "nested").exists()
+    assert obj_path.read_bytes() == b"payload"
+
+
+def test_output_rejects_symlinks_resolving_inside_scanned_tree(tmp_path, capsys):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    payload = b"preserved-kv-object"
+    obj_path = _write_key(cache_dir, payload)
+
+    file_alias = tmp_path / "obj_link.data"
+    file_alias.symlink_to(obj_path)
+    dangling_alias = tmp_path / "new_link.txt"
+    dangling_alias.symlink_to(cache_dir / "new_report.txt")
+    dir_alias = tmp_path / "cache_link"
+    dir_alias.symlink_to(cache_dir)
+
+    for candidate in (file_alias, dangling_alias, dir_alias / "report.txt"):
+        assert _run(_args(cache_dir, output=str(candidate))) == 2
+        assert "--output" in capsys.readouterr().err
+
+    assert _run(_args(dir_alias, output=str(obj_path))) == 2
+    assert "--output" in capsys.readouterr().err
+    assert obj_path.read_bytes() == payload
+    assert not (cache_dir / "new_report.txt").exists()
+    assert not (cache_dir / "report.txt").exists()
+
+
+def test_output_rejects_symlinked_tmp_dir_target(tmp_path, capsys):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    external_staging = tmp_path / "external_staging"
+    external_staging.mkdir()
+    staged_file = external_staging / "part.tmp"
+    staged_file.write_bytes(b"staging-bytes")
+    (cache_dir / "staging").symlink_to(external_staging)
+
+    assert _run(_args(cache_dir, tmp_dir="staging", output=str(staged_file))) == 2
+    assert "--output" in capsys.readouterr().err
+    assert staged_file.read_bytes() == b"staging-bytes"
+
+
+def test_output_symlink_loop_exits_three(tmp_path, capsys):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    assert _run(_args(cache_dir, output=str(loop_a))) == 3
+    assert "cannot write report" in capsys.readouterr().err
+
+
+def test_cli_output_preserves_cache_object_and_writes_external_report(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    payload = b"y" * 4096
+    obj_path = _write_key(cache_dir, payload)
+    external_report = tmp_path / "report.txt"
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "lmcache.cli.main",
+        "tool",
+        "fsck",
+        str(cache_dir),
+        "--quiet",
+    ]
+    env = lmcache_subprocess_env()
+
+    ok = subprocess.run(
+        [*base_cmd, "--output", str(external_report)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert "No problems found." in external_report.read_text()
+    assert obj_path.read_bytes() == payload
+
+    rejected = subprocess.run(
+        [*base_cmd, "--output", str(obj_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert rejected.returncode == 2
+    assert "--output" in rejected.stderr
+    assert obj_path.read_bytes() == payload
 
 
 def test_missing_directory_is_a_usage_error(tmp_path, capsys):
@@ -113,11 +260,13 @@ def test_output_file_survives_a_non_utf8_name(tmp_path, capsys):
     zero-byte file and a traceback, while exit 1 would look like "problems
     found" with no report to read.
     """
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
     bad_name = os.fsdecode(b"\xff\xfe-badname.data")
-    (tmp_path / bad_name).write_bytes(b"payload")
+    (cache_dir / bad_name).write_bytes(b"payload")
     report = tmp_path / "report.txt"
 
-    assert _run(_args(tmp_path, output=report)) == 1
+    assert _run(_args(cache_dir, output=report)) == 1
 
     text = report.read_text(encoding="utf-8")
     assert "undecodable_name" in text
@@ -134,9 +283,13 @@ def test_non_utf8_name_does_not_break_stdout(tmp_path, capsys):
 
 
 def test_output_write_failure_exits_three(tmp_path, capsys):
-    (tmp_path / "README.txt").write_text("foreign")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out_dir"
+    out_dir.mkdir()
+    (cache_dir / "README.txt").write_text("foreign")
 
-    assert _run(_args(tmp_path, output=tmp_path)) == 3
+    assert _run(_args(cache_dir, output=out_dir)) == 3
 
     captured = capsys.readouterr()
     assert "undecodable_name" in captured.out

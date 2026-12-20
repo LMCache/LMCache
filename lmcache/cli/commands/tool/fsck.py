@@ -29,6 +29,73 @@ EXIT_USAGE = 2
 EXIT_IO_ERROR = 3
 
 
+def _resolve_path(path: Path) -> Path:
+    """Resolve symlinks and relative segments, converting loop errors to OSError.
+
+    Args:
+        path: Filesystem path to resolve.
+
+    Returns:
+        The resolved absolute path.
+
+    Raises:
+        OSError: If resolution fails, including symlink loops.
+    """
+    try:
+        return path.resolve()
+    except RuntimeError as exc:
+        # Path.resolve() raises RuntimeError rather than OSError on symlink loops.
+        raise OSError(str(exc)) from exc
+
+
+def _validate_output_path(
+    output: str | Path,
+    scan_root: str | Path,
+    tmp_dir: str | None = None,
+) -> Path:
+    """Validate that the report output path lies outside the scanned tree.
+
+    Resolves symlinks and relative segments on both paths so writing the
+    report cannot overwrite cache objects or add files inside the scanned
+    directory (or an external staging directory reached via ``--tmp-dir``).
+
+    Args:
+        output: Requested ``--output`` file path.
+        scan_root: FS L2 directory passed to ``fsck``.
+        tmp_dir: Optional relative staging directory passed to ``--tmp-dir``.
+
+    Returns:
+        The resolved output path outside the scanned tree.
+
+    Raises:
+        ValueError: If ``output`` resolves to ``scan_root``, inside
+            ``scan_root``, or inside a valid ``tmp_dir``.
+        OSError: If a path cannot be resolved (for example a symlink loop).
+    """
+    output_path = Path(output)
+    resolved_output = _resolve_path(output_path)
+    root_path = Path(scan_root)
+    resolved_root = _resolve_path(root_path)
+    if resolved_output.is_relative_to(resolved_root):
+        raise ValueError(
+            f"--output path must be outside the scanned directory: {output_path}"
+        )
+
+    if tmp_dir:
+        relative_tmp = Path(tmp_dir)
+        if not relative_tmp.is_absolute() and ".." not in relative_tmp.parts:
+            candidate_tmp = root_path / relative_tmp
+            if candidate_tmp.is_dir():
+                resolved_tmp = _resolve_path(candidate_tmp)
+                if resolved_output.is_relative_to(resolved_tmp):
+                    raise ValueError(
+                        "--output path must be outside the scanned tmp directory: "
+                        f"{output_path}"
+                    )
+
+    return resolved_output
+
+
 def _escape_surrogates(text: str) -> str:
     """Render surrogate-escaped filename bytes as ``\\xff`` escapes.
 
@@ -136,6 +203,20 @@ class FsckCommand(BaseCommand):
             )
             sys.exit(EXIT_USAGE)
 
+        output = getattr(args, "output", None)
+        output_path: Path | None = None
+        if output:
+            try:
+                output_path = _validate_output_path(
+                    output, args.path, tmp_dir=args.tmp_dir
+                )
+            except ValueError as exc:
+                print(f"fsck: {exc}", file=sys.stderr)
+                sys.exit(EXIT_USAGE)
+            except OSError as exc:
+                print(f"fsck: cannot write report: {exc}", file=sys.stderr)
+                sys.exit(EXIT_IO_ERROR)
+
         try:
             report = scan_fs_directory(args.path, tmp_dir=args.tmp_dir)
         except (NotADirectoryError, ValueError) as exc:
@@ -153,14 +234,13 @@ class FsckCommand(BaseCommand):
         )
         if not getattr(args, "quiet", False):
             print(text)
-        output = getattr(args, "output", None)
-        if output:
+        if output_path is not None:
             # A non-UTF-8 filename arrives surrogate-escaped; strict UTF-8
             # would raise and leave a truncated report. Render those bytes as
             # \xff escapes instead, so the operator can still find the file.
             # The JSON path is safe because json.dumps keeps ensure_ascii=True.
             try:
-                Path(output).write_text(
+                output_path.write_text(
                     text + "\n", encoding="utf-8", errors="backslashreplace"
                 )
             except OSError as exc:
