@@ -180,5 +180,93 @@ def test_close_raises_when_inflight_request_does_not_drain(
         on_done = captured_cb.get("on_done")
         if callable(on_done):
             on_done(error=None, status_code=206)
+        adapter.close()
         l1_mgr.free(objs)
+        l1_mgr.close()
+
+
+def test_close_retry_drains_after_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry of close() after a drain timeout must drain again and finish teardown."""
+    monkeypatch.setattr(s3mod, "_CLOSE_DRAIN_TIMEOUT_S", 0.05)
+
+    started = threading.Event()
+    captured_cb: dict[str, object] = {}
+    state = {"created": 0, "cancel_calls": 0}
+
+    class _StalledThenFinishS3Request:
+        def __init__(self, *, on_done=None, **kwargs):
+            state["created"] += 1
+            self.finished_future: ConcurrentFuture = ConcurrentFuture()
+            captured_cb["on_done"] = on_done
+            captured_cb["future"] = self.finished_future
+            started.set()
+
+        def cancel(self) -> None:
+            state["cancel_calls"] += 1
+
+    monkeypatch.setattr(s3mod.s3, "S3Request", _StalledThenFinishS3Request)
+    monkeypatch.setattr(
+        s3mod,
+        "_make_credentials_provider",
+        lambda _config: s3mod.auth.AwsCredentialsProvider.new_static("k", "s"),
+    )
+
+    l1_mgr = L1MemoryManager(
+        L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False, align_bytes=4096)
+    )
+    adapter = S3L2Adapter(
+        S3L2AdapterConfig(
+            s3_endpoint="127.0.0.1:1",
+            s3_region="us-east-1",
+            s3_num_io_threads=1,
+            s3_prefer_http2=False,
+            disable_tls=True,
+        )
+    )
+    objs = []
+    try:
+        _, objs = l1_mgr.allocate(_layout(4096), count=1)
+        adapter.submit_load_task([_create_key(3)], [objs[0]])
+        assert started.wait(timeout=2.0)
+
+        with pytest.raises(RuntimeError, match="drain"):
+            adapter.close()
+        assert state["cancel_calls"] == 1
+
+        # New submissions stay rejected even though drain has not completed yet.
+        adapter.submit_load_task([_create_key(4)], [objs[0]])
+        assert state["created"] == 1
+
+        # While still stuck, a retry must attempt the drain again and raise.
+        with pytest.raises(RuntimeError, match="drain"):
+            adapter.close()
+        assert state["cancel_calls"] == 2
+
+        # Once the in-flight request completes, retrying close() succeeds and
+        # finishes teardown.
+        fut = captured_cb["future"]
+        assert isinstance(fut, ConcurrentFuture)
+        fut.set_result(None)
+        on_done = captured_cb["on_done"]
+        assert callable(on_done)
+        on_done(error=None, status_code=206)
+
+        adapter.close()
+        assert not adapter._loop_thread.is_alive()  # noqa: SLF001
+        assert adapter._s3_client is None  # noqa: SLF001
+
+        # Subsequent close() after completed teardown is a no-op.
+        adapter.close()
+    finally:
+        fut = captured_cb.get("future")
+        if isinstance(fut, ConcurrentFuture) and not fut.done():
+            fut.set_result(None)
+            on_done = captured_cb.get("on_done")
+            if callable(on_done):
+                on_done(error=None, status_code=206)
+        adapter.close()
+        if objs:
+            l1_mgr.free(objs)
         l1_mgr.close()

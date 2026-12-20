@@ -483,9 +483,11 @@ class S3L2Adapter(L2AdapterInterface):
         self._connection_disabled = False
 
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._inflight_requests: dict[int, _InflightS3Request] = {}
         self._next_req_token: int = 0
         self._closed = False
+        self._drained = False
 
         # Background asyncio event loop.
         self._loop = asyncio.new_event_loop()
@@ -807,73 +809,82 @@ class S3L2Adapter(L2AdapterInterface):
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
+            if self._drained:
+                return
 
-        # Cancel and drain native S3Requests *before* cancelling Python asyncio
-        # tasks. Cancelling asyncio.wrap_future(finished_future) prematurely marks
-        # the CRT's concurrent.futures.Future as CANCELLED, causing CRT _on_finish
-        # to raise InvalidStateError before invoking on_done.
-        deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_S
-        while True:
+        with self._close_lock:
             with self._lock:
-                entries = list(self._inflight_requests.values())
-            if not entries:
-                break
-            for entry in entries:
-                if entry.req is not None:
-                    self._cancel_s3_request(entry.req)
-            for entry in entries:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not entry.done_event.wait(timeout=remaining):
-                    raise RuntimeError(
-                        "Timed out waiting for in-flight S3 requests to drain on close"
-                    )
+                if self._drained:
+                    return
 
-        async def _stop_tasks():
-            tasks = [
-                t
-                for t in asyncio.all_tasks(self._loop)
-                if t is not asyncio.current_task()
-            ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            # Cancel and drain native S3Requests *before* cancelling Python asyncio
+            # tasks. Cancelling asyncio.wrap_future(finished_future) prematurely marks
+            # the CRT's concurrent.futures.Future as CANCELLED, causing CRT _on_finish
+            # to raise InvalidStateError before invoking on_done.
+            deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_S
+            while True:
+                with self._lock:
+                    entries = list(self._inflight_requests.values())
+                if not entries:
+                    break
+                for entry in entries:
+                    if entry.req is not None:
+                        self._cancel_s3_request(entry.req)
+                for entry in entries:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not entry.done_event.wait(timeout=remaining):
+                        raise RuntimeError(
+                            "Timed out waiting for in-flight S3 requests to "
+                            "drain on close"
+                        )
 
-        if self._loop.is_running():
+            async def _stop_tasks():
+                tasks = [
+                    t
+                    for t in asyncio.all_tasks(self._loop)
+                    if t is not asyncio.current_task()
+                ]
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            if self._loop.is_running():
+                remaining = max(deadline - time.monotonic(), 0.05)
+                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
+                    timeout=remaining
+                )
+                self._loop.call_soon_threadsafe(self._loop.stop)
+
             remaining = max(deadline - time.monotonic(), 0.05)
-            asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
-                timeout=remaining
-            )
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop_thread.join(timeout=remaining)
+            if self._loop_thread.is_alive():
+                raise RuntimeError(
+                    "Timed out waiting for S3L2Adapter event-loop thread to "
+                    "exit on close"
+                )
 
-        remaining = max(deadline - time.monotonic(), 0.05)
-        self._loop_thread.join(timeout=remaining)
-        if self._loop_thread.is_alive():
-            raise RuntimeError(
-                "Timed out waiting for S3L2Adapter event-loop thread to exit on close"
-            )
+            try:
+                self._loop.close()
+            except Exception:
+                pass
 
-        try:
-            self._loop.close()
-        except Exception:
-            pass
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
 
-        self._store_efd.close()
-        self._lookup_efd.close()
-        self._load_efd.close()
-
-        # Drop awscrt references so their native event loops / host
-        # resolver threads / epoll fds can be reaped immediately rather
-        # than surviving until this adapter is garbage-collected. Without
-        # this, spinning up many adapters in a process (e.g. a test
-        # module with per-test fixtures) can pile up FDs and exhaust
-        # ``ulimit -n`` on CI runners.
-        self._s3_client = None
-        self._credentials_provider = None
-        logger.info("S3L2Adapter closed")
+            # Drop awscrt references so their native event loops / host
+            # resolver threads / epoll fds can be reaped immediately rather
+            # than surviving until this adapter is garbage-collected. Without
+            # this, spinning up many adapters in a process (e.g. a test
+            # module with per-test fixtures) can pile up FDs and exhaust
+            # ``ulimit -n`` on CI runners.
+            self._s3_client = None
+            self._credentials_provider = None
+            with self._lock:
+                self._drained = True
+            logger.info("S3L2Adapter closed")
 
     # ------------------------------------------------------------------
     # Internal: event loop & S3 request helpers
