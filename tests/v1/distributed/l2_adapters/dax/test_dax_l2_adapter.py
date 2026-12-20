@@ -7,6 +7,7 @@ Tests for the DAX MP L2 adapter.
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, cast
+import mmap
 import os
 import select
 import threading
@@ -47,7 +48,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureError,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -59,7 +60,7 @@ from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
 )
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import single_row_spec, wait_for_prefetch_result
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
@@ -750,47 +751,58 @@ def test_dax_config_parses_offset_gb(tmp_path: Path) -> None:
 
 def test_dax_one_device_backs_disjoint_ranges(tmp_path: Path) -> None:
     """Two servers, or two entries, may map disjoint ranges of one device."""
+    range_bytes = mmap.ALLOCATIONGRANULARITY
+    range_gib = range_bytes / (1024**3)
     device = tmp_path / "shared.bin"
-    device.write_bytes(bytes(4 * 4096))
-    gib = 1024**3
+    device.write_bytes(bytes(4 * range_bytes))
     adapter = DaxL2Adapter(
         DaxL2AdapterConfig(
             devices=[
-                DaxDeviceConfig(str(device), 4096 / gib),
-                DaxDeviceConfig(str(device), 4096 / gib, offset_gb=2 * 4096 / gib),
+                DaxDeviceConfig(str(device), range_gib),
+                DaxDeviceConfig(str(device), range_gib, offset_gb=2 * range_gib),
             ],
-            slot_bytes=4096,
+            slot_bytes=range_bytes,
             hotplug_enabled=True,
         )
     )
     try:
         statuses = adapter.hotplug_status()["devices"]
-        assert [s["offset_bytes"] for s in statuses] == [0, 2 * 4096]
+        assert [s["offset_bytes"] for s in statuses] == [0, 2 * range_bytes]
 
         # Overlapping range on the same device is rejected at hotplug time.
         with pytest.raises(L2ReconfigureError) as exc_info:
-            adapter.hotplug_add_device(str(device), 2 * 4096, offset_bytes=4096)
+            adapter.hotplug_add_device(
+                str(device), 2 * range_bytes, offset_bytes=range_bytes
+            )
         assert exc_info.value.status_code == 409
 
         # The remaining gap is addable; re-adding the same range is idempotent.
-        added = adapter.hotplug_add_device(str(device), 4096, offset_bytes=4096)
-        repeated = adapter.hotplug_add_device(str(device), 4096, offset_bytes=4096)
+        added = adapter.hotplug_add_device(
+            str(device), range_bytes, offset_bytes=range_bytes
+        )
+        repeated = adapter.hotplug_add_device(
+            str(device), range_bytes, offset_bytes=range_bytes
+        )
         assert repeated["device"]["device_id"] == added["device"]["device_id"]
         assert len(adapter.hotplug_status()["devices"]) == 3
 
         # Growing a range into its neighbour is rejected; shrinking is fine.
         with pytest.raises(L2ReconfigureError) as grow:
-            adapter.hotplug_resize_device(str(device), 2 * 4096, "migrate")
+            adapter.hotplug_resize_device(str(device), 2 * range_bytes, "migrate")
         assert grow.value.status_code == 409
-        assert adapter.hotplug_status()["devices"][0]["max_dax_size_bytes"] == 4096
+        assert (
+            adapter.hotplug_status()["devices"][0]["max_dax_size_bytes"] == range_bytes
+        )
 
         # Remove and resize address the entry by (path, offset).
         drained = adapter.hotplug_remove_device(
-            str(device), "drain", offset_bytes=2 * 4096
+            str(device), "drain", offset_bytes=2 * range_bytes
         )
         assert drained["state"] == "draining"
         with pytest.raises(L2ReconfigureError) as missing:
-            adapter.hotplug_remove_device(str(device), "drain", offset_bytes=3 * 4096)
+            adapter.hotplug_remove_device(
+                str(device), "drain", offset_bytes=3 * range_bytes
+            )
         assert missing.value.status_code == 404
     finally:
         adapter.close()
@@ -799,10 +811,10 @@ def test_dax_one_device_backs_disjoint_ranges(tmp_path: Path) -> None:
         DaxL2Adapter(
             DaxL2AdapterConfig(
                 devices=[
-                    DaxDeviceConfig(str(device), 2 * 4096 / gib),
-                    DaxDeviceConfig(str(device), 4096 / gib, offset_gb=4096 / gib),
+                    DaxDeviceConfig(str(device), 2 * range_gib),
+                    DaxDeviceConfig(str(device), range_gib, offset_gb=range_gib),
                 ],
-                slot_bytes=4096,
+                slot_bytes=range_bytes,
             )
         )
 
@@ -1326,11 +1338,11 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         adapter = sm._l2_adapters[0]
         assert isinstance(adapter, DaxL2Adapter)
 
-        reserved = sm.reserve_write([key], layout)
+        reserved, owners = sm.reserve_write([key], layout)
         assert key in reserved
         assert reserved[key].tensor is not None
         reserved[key].tensor.fill_(11)
-        sm.finish_write(list(reserved), l1_owners_of(reserved))
+        sm.finish_write(list(reserved), owners)
 
         assert wait_for_condition(
             lambda: (
@@ -1341,8 +1353,7 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         )
 
         handle = sm.submit_prefetch_task(single_row_spec([key], layout))
-        assert sm.wait_prefetch_status(handle, timeout=5.0)
-        result = sm.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(sm, handle, timeout=5.0)
         assert result is not None
         final_hits = result.hit_cells[0].count_leading_ones()
         assert final_hits == 1
@@ -1358,7 +1369,7 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         assert adapter.report_status()["locked_key_count"] == 0
         assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_IS_LOCKED
 
-        sm.finish_read_prefetched([key])
+        sm.finish_read([key])
         assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_NOT_EXIST
     finally:
         sm.close()
@@ -1419,11 +1430,11 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
         key2 = create_object_key(72)
 
         def _write_key(key: ObjectKey, fill_value: int, usage_fraction: float) -> None:
-            reserved = sm.reserve_write([key], layout)
+            reserved, owners = sm.reserve_write([key], layout)
             assert key in reserved
             assert reserved[key].tensor is not None
             reserved[key].tensor.fill_(fill_value)
-            sm.finish_write(list(reserved), l1_owners_of(reserved))
+            sm.finish_write(list(reserved), owners)
             assert wait_for_condition(
                 lambda: (
                     adapter.get_usage().usage_fraction == pytest.approx(usage_fraction)

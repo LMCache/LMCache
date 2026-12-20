@@ -43,7 +43,7 @@ echo "  OTLP endpoint:  ${OTLP_ENDPOINT}"
 OTEL_SERVICE_NAME=lmcache \
   lmcache server \
   --port "${LMCACHE_MP_PORT}" \
-  --l1-size 20 \
+  --l1-size-gb 20 \
   --eviction-policy LRU \
   --chunk-size 256 \
   --otlp-endpoint "${OTLP_ENDPOINT}" \

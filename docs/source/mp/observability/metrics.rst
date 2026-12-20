@@ -133,7 +133,7 @@ StorageManager Real-Reuse Metrics
 
 Workload-level reuse histograms emitted by ``SMLifecycleSubscriber``,
 driven by caller-facing StorageManager events
-(``SM_READ_PREFETCHED_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
+(``SM_READ_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
 read-lock releases by the store/prefetch controllers are excluded so
 the signal reflects user-driven access only.
 
@@ -184,6 +184,11 @@ L2 Metrics
    * - ``lmcache_mp.l2_store_completed_objects``
      - Counter (attr: ``cache_salt``)
      - Number of chunks successfully stored to L2, grouped by tenant.
+   * - ``lmcache_mp.l2_store_bytes``
+     - Counter (attr: ``l2_name``)
+     - Bytes written to L2, as reported by the adapter. Keys the adapter
+       skips because they are already stored add nothing; a failed task adds
+       only the bytes written before it failed.
    * - ``lmcache_mp.l2_prefetch_lookup``
      - Counter
      - Number of L2 prefetch lookup requests.
@@ -212,6 +217,13 @@ The ``l2_name``-labeled counters (``l2_store_completed`` and
 demand via ``rate(lmcache_mp_l2_store_completed_requests_total{l2_name="..."}[1m])``
 (and the equivalent for loads).  No separate ``*_iops`` metric is exported;
 keeping the raw counter lets dashboard users pick their own window.
+
+``lmcache_mp.l2_store_bytes`` gives the write volume per backend. For a
+backend on a flash device of ``C`` bytes, drive writes per day (DWPD) is:
+
+.. code-block:: text
+
+   increase(lmcache_mp_l2_store_bytes_total{l2_name="fs"}[1d]) / C
 
 Failure & Health Counters
 ~~~~~~~~~~~~~~~~~~~~~~~~~

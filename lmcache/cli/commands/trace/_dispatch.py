@@ -23,8 +23,8 @@ from typing import Any, Callable
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
+from lmcache.v1.distributed.storage_manager import StorageManager
 
 logger = init_logger(__name__)
 
@@ -60,7 +60,7 @@ class ReplayContext:
     """
 
     sm: StorageManager
-    write_owners: dict[ObjectKey, int] = field(default_factory=dict)
+    write_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
     open_read_contexts: dict[tuple[ObjectKey, ...], deque[AbstractContextManager]] = (
         field(default_factory=dict)
     )
@@ -149,7 +149,7 @@ def _call_sm_method(method_name: str) -> Handler:
 
     The returned callable invokes ``getattr(ctx.sm, method_name)(**args)``
     and discards the result.  Used for every "plain" traced method on
-    StorageManager — ``submit_prefetch_task``, ``finish_read_prefetched``.
+    StorageManager — ``submit_prefetch_task``, ``finish_read``.
 
     Args:
         method_name: Attribute name on the live StorageManager.
@@ -177,7 +177,8 @@ def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         ctx: Active replay context.
         args: Decoded record arguments, forwarded as keyword arguments.
     """
-    ctx.write_owners.update(l1_owners_of(ctx.sm.reserve_write(**args)))
+    _, owners = ctx.sm.reserve_write(**args)
+    ctx.write_owners.update(owners)
 
 
 def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
@@ -263,7 +264,8 @@ def build_default_dispatcher() -> CallDispatcher:
     * ``StorageManager.reserve_write``
     * ``StorageManager.finish_write``
     * ``StorageManager.submit_prefetch_task``
-    * ``StorageManager.finish_read_prefetched``
+    * ``StorageManager.finish_read`` (also under its former qualname
+      ``StorageManager.finish_read_prefetched``, so older traces replay)
     * ``StorageManager.read_prefetched_results.__enter__``
     * ``StorageManager.read_prefetched_results.__exit__``
 
@@ -272,11 +274,15 @@ def build_default_dispatcher() -> CallDispatcher:
         additional handlers on it for future trace levels.
     """
     dispatcher = CallDispatcher()
-    for method_name in ("submit_prefetch_task", "finish_read_prefetched"):
+    for method_name in ("submit_prefetch_task", "finish_read"):
         dispatcher.register(
             f"{_SM_PREFIX}.{method_name}",
             _call_sm_method(method_name),
         )
+    # Older trace files carry the former qualname; keep them replayable.
+    dispatcher.register(
+        f"{_SM_PREFIX}.finish_read_prefetched", _call_sm_method("finish_read")
+    )
     dispatcher.register(f"{_SM_PREFIX}.reserve_write", _reserve_write)
     dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
     dispatcher.register(

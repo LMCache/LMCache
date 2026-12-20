@@ -60,7 +60,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureErro
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.config import add_mp_server_args
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
@@ -68,6 +68,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
+from tests.v1.distributed.utils import delete_l1_keys
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
@@ -846,18 +847,18 @@ def _wrapped_in_fault_inject(inner: L2AdapterConfigBase) -> FaultInjectL2Adapter
     )
 
 
-@pytest.mark.parametrize(
-    ("setup_config", "expected"),
-    [
-        ({"protocol": "rdma"}, "mooncake_store"),
-        ({"protocol": "tcp"}, None),
-        ({}, None),
-    ],
-)
+@pytest.mark.parametrize("requires_registration", [True, False])
 def test_single_region_predicate_sees_through_wrapper_configs(
-    setup_config: dict[str, str], expected: str | None
+    monkeypatch: pytest.MonkeyPatch, requires_registration: bool
 ) -> None:
-    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig(setup_config))
+    requirements = SimpleNamespace(requires_registration=requires_registration)
+    monkeypatch.setattr(
+        MooncakeStoreL2AdapterConfig,
+        "l1_requirements",
+        property(lambda _: requirements),
+    )
+    wrapper = _wrapped_in_fault_inject(MooncakeStoreL2AdapterConfig({}))
+    expected = "mooncake_store" if requires_registration else None
     assert requires_single_l1_memory_region(wrapper) == expected
 
 
@@ -871,14 +872,14 @@ def test_draining_arena_still_counts_as_a_region(
     try:
         key_a, key_b = _key(1), _key(2)
         # A fills the primary arena.
-        reserved_a = storage_manager.reserve_write([key_a], _layout())
+        reserved_a, owners_a = storage_manager.reserve_write([key_a], _layout())
         assert set(reserved_a) == {key_a}
-        storage_manager.finish_write(list(reserved_a), l1_owners_of(reserved_a))
+        storage_manager.finish_write(list(reserved_a), owners_a)
         del reserved_a
         storage_manager.add_l1_devdax_device(extra, 4096)
         # B lands on the extra arena and stays write-reserved, so it can be
         # neither evicted nor freed while the arena drains.
-        pending = storage_manager.reserve_write([key_b], _layout())
+        pending, pending_owners = storage_manager.reserve_write([key_b], _layout())
         assert set(pending) == {key_b}
         draining = storage_manager.remove_l1_devdax_device(
             extra, DevDaxRemoveMode.DRAIN
@@ -889,9 +890,9 @@ def test_draining_arena_still_counts_as_a_region(
         storage_manager.l1_managers()[0].get_l1_memory_desc()
         assert any("spans 2 memory regions" in m for m in devdax_warnings)
 
-        storage_manager.finish_write(list(pending), l1_owners_of(pending))
+        storage_manager.finish_write(list(pending), pending_owners)
         del pending
-        storage_manager.delete_l1_keys([key_b])
+        delete_l1_keys(storage_manager, [key_b])
         gc.collect()
         statuses = storage_manager.get_l1_devdax_arena_statuses()
         assert [s.device_path for s in statuses] == [primary]
