@@ -34,7 +34,6 @@ _BS = 4
 _NL = 2
 _TOKENS = 8  # two blocks per staging object
 _OBJECTS = 2  # two objects cover every block
-_BLOCK_IDS = list(range(_NB))
 
 # (id, format, nh, hs, kv_size), one entry per modified dispatch branch.
 _CASES = [
@@ -58,10 +57,10 @@ def _devices() -> list[str]:
     return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 
 
-def _shape_desc(nh: int, hs: int, kv_size: int) -> PageBufferShapeDesc:
+def _shape_desc(nh: int, hs: int, kv_size: int, nb: int = _NB) -> PageBufferShapeDesc:
     shape_desc = PageBufferShapeDesc()
     shape_desc.nl = _NL
-    shape_desc.nb = _NB
+    shape_desc.nb = nb
     shape_desc.bs = _BS
     shape_desc.nh = nh
     shape_desc.hs = hs
@@ -90,6 +89,7 @@ def _pages(
     device: str,
     *,
     zero: bool = False,
+    nb: int = _NB,
 ) -> _Pages:
     """Build paged tensors for *fmt*, one distinct byte pattern per tensor."""
     spec = get_spec_class(fmt)
@@ -102,14 +102,12 @@ def _pages(
         return _filled(shape, seed[0], device)
 
     if spec.is_cross_layer:
-        shape = (
-            (_NB, _NL, 2, nh, _BS, hs) if spec.is_hnd else (_NB, _NL, 2, _BS, nh, hs)
-        )
+        shape = (nb, _NL, 2, nh, _BS, hs) if spec.is_hnd else (nb, _NL, 2, _BS, nh, hs)
         return make(shape)
     if spec.is_kv_second_tuple:
-        leaf = (_NB, _BS, nh, hs)
+        leaf = (nb, _BS, nh, hs)
         return [(make(leaf), make(leaf)) for _ in range(_NL)]
-    return [make(spec.paged_layer_shape(_NB, _BS, nh, hs)) for _ in range(_NL)]
+    return [make(spec.paged_layer_shape(nb, _BS, nh, hs)) for _ in range(_NL)]
 
 
 def _staging(
@@ -132,14 +130,16 @@ def _transfer(
     kv_size: int,
     direction: TransferDirection,
     device: str,
+    *,
+    nb: int = _NB,
 ) -> None:
     torch_ops.multi_layer_block_kv_transfer(
         pages,
         staging,
-        _BLOCK_IDS,
+        list(range(nb)),
         torch.device(device),
         direction,
-        _shape_desc(nh, hs, kv_size),
+        _shape_desc(nh, hs, kv_size, nb=nb),
         _TOKENS,
         fmt,
         0,
@@ -179,5 +179,23 @@ def test_roundtrip_preserves_packed_bytes(fmt, nh, hs, kv_size, device):
 
     restored = _pages(fmt, nh, hs, kv_size, device, zero=True)
     _transfer(restored, staging, fmt, nh, hs, kv_size, TransferDirection.H2D, device)
+    for expected, actual in zip(_leaves(source), _leaves(restored), strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_single_block_flash_infer_nhd(device):
+    """NB=1: the FlashInfer NHD per-layer branch must not index a second block."""
+    fmt, nh, hs, kv_size = EngineKVFormat.NL_X_NB_TWO_BS_NH_HS, 2, 8, 2
+    source = _pages(fmt, nh, hs, kv_size, device, nb=1)
+    staging = _staging(fmt, nh, hs, kv_size, device)
+
+    _transfer(
+        source, staging, fmt, nh, hs, kv_size, TransferDirection.D2H, device, nb=1
+    )
+    restored = _pages(fmt, nh, hs, kv_size, device, zero=True, nb=1)
+    _transfer(
+        restored, staging, fmt, nh, hs, kv_size, TransferDirection.H2D, device, nb=1
+    )
     for expected, actual in zip(_leaves(source), _leaves(restored), strict=True):
         assert torch.equal(actual.view(torch.uint8), expected)

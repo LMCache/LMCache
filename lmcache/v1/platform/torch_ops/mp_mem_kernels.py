@@ -1296,8 +1296,8 @@ def _transfer_per_layer_nhd(
                     v_blocks = chunk_gpu[1, layer_idx].reshape(
                         n_valid, block_size, nh0, hs0
                     )
-                    k_blocks = _reinterpret_same_width(k_blocks, layer[0])
-                    v_blocks = _reinterpret_same_width(v_blocks, layer[1])
+                    k_blocks = _reinterpret_same_width(k_blocks, layer)
+                    v_blocks = _reinterpret_same_width(v_blocks, layer)
                     layer.index_copy_(
                         0, eff_idx, torch.stack([k_blocks, v_blocks], dim=1)
                     )
