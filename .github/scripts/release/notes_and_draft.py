@@ -52,6 +52,8 @@ BREAKING_TEXT_RE = re.compile(
 )
 PR_REF_RE = re.compile(r"#(\d+)")
 MINOR_LABELS = frozenset({"breaking", "release:minor"})
+DEFAULT_AI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+DEFAULT_AI_MODEL = "gpt-4o-mini"
 
 
 def _format_pr_list(prs: list[dict[str, Any]]) -> str:
@@ -346,9 +348,12 @@ def render_release_control(state: ReleaseControlState) -> str:
             RELEASE_CONTROL_START,
             "## Release Control",
             f"- [{box(state.freeze_rc)}] Freeze automatic RC generation",
-            f"- [{box(state.qa_completed)}] QA completed",
-            f"- [{box(state.breaking_reviewed)}] Breaking changes reviewed",
-            f"- [{box(state.notes_approved)}] Release notes approved",
+            "",
+            "Maintainer pre-promotion guide (enforced by GitHub Environment approval):",
+            f"- QA completed: {'yes' if state.qa_completed else 'pending'}",
+            "- Breaking changes reviewed: "
+            f"{'yes' if state.breaking_reviewed else 'pending'}",
+            f"- Release notes approved: {'yes' if state.notes_approved else 'pending'}",
             RELEASE_CONTROL_END,
         ]
     )
@@ -413,7 +418,7 @@ def generate_release_notes(
     target_version: str,
     ai_endpoint: str | None = None,
     ai_api_key: str | None = None,
-    ai_model: str = "gpt-4o-mini",
+    ai_model: str = DEFAULT_AI_MODEL,
     timeout_sec: int = 30,
 ) -> GeneratedNotesResult:
     """Generate sanitized release notes with optional AI summary and fallback.

@@ -1078,6 +1078,20 @@ def validate_promotion_candidate(
                 f"Target version {target_ver} must be greater than "
                 f"latest stable {stable_latest.base_str()}"
             )
+        if manifest:
+            cand_info = manifest.get("candidate") or {}
+            cand_tag = str(cand_info.get("tag") or "").strip()
+            cand_sha = str(cand_info.get("source_sha") or "").strip().lower()
+            if cand_tag and cand_tag != candidate_rc_tag:
+                errors.append(
+                    f"Stale candidate: Draft manifest points to {cand_tag!r}, "
+                    f"not requested {candidate_rc_tag!r}; re-approve current candidate"
+                )
+            if cand_sha and cand_sha != approved_norm:
+                errors.append(
+                    f"Stale candidate SHA: Draft manifest source_sha {cand_sha!r} "
+                    f"does not match approved_sha {approved_norm!r}"
+                )
     elif action == "resume_stable":
         if not manifest:
             orphan_recovery = (

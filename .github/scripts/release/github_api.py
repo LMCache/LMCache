@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Shared git and GitHub REST helpers for the automated release workflow."""
+
+# Standard
+from typing import Any
+import json
+import subprocess
+
+
+def run_git(args: list[str]) -> str:
+    """Execute a git command and return stripped stdout.
+
+    Args:
+        args: Arguments passed after ``git``.
+
+    Returns:
+        Stripped stdout string.
+    """
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def run_gh_json(args: list[str], *, input_payload: Any | None = None) -> Any:
+    """Execute a ``gh`` CLI call and parse its JSON stdout.
+
+    Args:
+        args: Arguments passed after ``gh``.
+        input_payload: Optional JSON-serializable object passed via stdin.
+
+    Returns:
+        Parsed JSON response object.
+    """
+    kwargs: dict[str, Any] = {"text": True}
+    if input_payload is not None:
+        kwargs["input"] = json.dumps(input_payload)
+    out = subprocess.check_output(["gh", *args], **kwargs)
+    return json.loads(out) if out.strip() else None
+
+
+def list_tags() -> dict[str, str]:
+    """Return mapping of git tag name to peeled commit SHA.
+
+    Returns:
+        Dict mapping ``tag_name -> 40-char commit SHA``.
+    """
+    raw = subprocess.check_output(
+        [
+            "git",
+            "for-each-ref",
+            "refs/tags",
+            "--format=%(refname:short) %(objecttype) %(objectname) %(*objectname)",
+        ],
+        text=True,
+    )
+    tags: dict[str, str] = {}
+    for line in raw.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 3:
+            continue
+        name, obj_type, obj_sha = parts[0], parts[1], parts[2]
+        peeled = parts[3] if len(parts) >= 4 else ""
+        tags[name] = peeled if (obj_type == "tag" and peeled) else obj_sha
+    return tags
+
+
+def tag_sha(tag: str) -> str | None:
+    """Return peeled commit SHA for ``tag``, or None if it does not exist.
+
+    Args:
+        tag: Git tag name to resolve.
+
+    Returns:
+        40-char lowercase commit SHA, or None when absent.
+    """
+    proc = subprocess.run(
+        ["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip().lower()
+
+
+def is_ancestor(ancestor_sha: str, descendant_ref: str) -> bool:
+    """Return True if ``ancestor_sha`` is reachable from ``descendant_ref``.
+
+    Args:
+        ancestor_sha: Commit SHA expected to be an ancestor.
+        descendant_ref: Branch ref or commit SHA (for example ``origin/dev``).
+
+    Returns:
+        True when ``ancestor_sha`` is in the history of ``descendant_ref``.
+    """
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def list_releases(repo: str) -> list[dict[str, Any]]:
+    """List all GitHub releases (including drafts) via paginated API.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+
+    Returns:
+        Flattened list of release dictionaries.
+    """
+    pages = run_gh_json(
+        ["api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"]
+    )
+    return [rel for page in (pages or []) for rel in page]
+
+
+def get_release_by_id(repo: str, release_id: str | int) -> dict[str, Any]:
+    """Fetch a single GitHub release by numeric ID.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        release_id: Numeric GitHub release identifier.
+
+    Returns:
+        Release dictionary returned by GitHub REST API.
+    """
+    return run_gh_json(["api", f"repos/{repo}/releases/{release_id}"])
+
+
+def patch_release(
+    repo: str, release_id: str | int, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Update a GitHub release using PATCH with JSON stdin payload.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        release_id: Numeric GitHub release identifier.
+        payload: Fields to patch on the release.
+
+    Returns:
+        Updated release dictionary.
+    """
+    return run_gh_json(
+        ["api", "-X", "PATCH", f"repos/{repo}/releases/{release_id}", "--input", "-"],
+        input_payload=payload,
+    )
+
+
+def create_release(repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a GitHub release using POST with JSON stdin payload.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        payload: Release creation fields.
+
+    Returns:
+        Created release dictionary.
+    """
+    return run_gh_json(
+        ["api", "-X", "POST", f"repos/{repo}/releases", "--input", "-"],
+        input_payload=payload,
+    )
+
+
+def list_merged_prs_in_range(
+    repo: str, base_ref: str | None, head_ref: str
+) -> list[dict[str, Any]]:
+    """Collect merged PR metadata for every commit in ``base_ref..head_ref``.
+
+    Paginates over merged PRs targeting ``dev`` via GitHub GraphQL/REST commit
+    lookup without a fixed 500-PR truncation cap.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        base_ref: Exclusive base ref/tag/SHA, or None to return empty list.
+        head_ref: Inclusive head ref/tag/SHA.
+
+    Returns:
+        List of PR dictionaries containing ``number``, ``title``, ``labels``,
+        ``author``, and ``body``.
+    """
+    if not base_ref or not head_ref:
+        return []
+    proc = subprocess.run(
+        ["git", "rev-list", f"{base_ref}..{head_ref}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    commit_shas = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not commit_shas:
+        return []
+
+    seen_numbers: set[int] = set()
+    prs: list[dict[str, Any]] = []
+    # Query PRs associated with each commit in the range via REST so even
+    # >500-PR release cycles never drop a breaking/minor label or PR note.
+    for sha in commit_shas:
+        data = run_gh_json(["api", f"repos/{repo}/commits/{sha}/pulls?per_page=10"])
+        for pr in data or []:
+            num = pr.get("number")
+            if num is None or int(num) in seen_numbers:
+                continue
+            if not pr.get("merged_at"):
+                continue
+            seen_numbers.add(int(num))
+            prs.append(
+                {
+                    "number": int(num),
+                    "title": pr.get("title", ""),
+                    "labels": [lbl.get("name", "") for lbl in pr.get("labels", [])],
+                    "author": (pr.get("user") or {}).get("login", ""),
+                    "body": pr.get("body") or "",
+                }
+            )
+    return prs
+
+
+def collect_ci_results(repo: str, sha: str) -> dict[str, dict[str, str]]:
+    """Collect check-runs and legacy commit statuses for a commit SHA.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        sha: 40-char commit SHA.
+
+    Returns:
+        Mapping of check name to ``{"status": ..., "sha": ...}``.
+    """
+    ci_map: dict[str, dict[str, str]] = {}
+    cr_pages = run_gh_json(
+        [
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+        ]
+    )
+    all_crs = sorted(
+        (cr for page in (cr_pages or []) for cr in page.get("check_runs", [])),
+        key=lambda c: int(c.get("id") or 0),
+    )
+    for cr in all_crs:
+        name = str(cr["name"])
+        status = str(cr.get("conclusion") or cr.get("status") or "pending")
+        head_sha = str(cr.get("head_sha") or sha)
+        prev = ci_map.get(name)
+        if (
+            prev
+            and prev.get("sha") == head_sha
+            and prev.get("status") == "success"
+            and status in ("skipped", "cancelled")
+        ):
+            continue
+        ci_map[name] = {"status": status, "sha": head_sha}
+
+    st_obj = run_gh_json(["api", f"repos/{repo}/commits/{sha}/status"]) or {}
+    for cs in st_obj.get("statuses", []):
+        ci_map[str(cs["context"])] = {
+            "status": str(cs.get("state") or "pending"),
+            "sha": sha,
+        }
+    return ci_map
+
+
+def check_actor_role(repo: str, actor: str) -> str:
+    """Return the GitHub repository ``role_name`` for ``actor``.
+
+    Uses ``role_name`` (not the legacy ``permission`` field, which collapses
+    ``maintain`` into ``write``).
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        actor: GitHub username to inspect.
+
+    Returns:
+        Lowercase role name (for example ``admin``, ``maintain``, ``write``).
+    """
+    data = run_gh_json(["api", f"repos/{repo}/collaborators/{actor}/permission"]) or {}
+    return str(data.get("role_name") or "").strip().lower()
+
+
+def get_latest_publish_run(repo: str, tag: str) -> dict[str, Any] | None:
+    """Return the most recent ``publish.yml`` release run for ``tag``.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        tag: Git tag name matching ``head_branch``.
+
+    Returns:
+        Workflow run dictionary, or None if not found.
+    """
+    data = (
+        run_gh_json(
+            [
+                "api",
+                f"repos/{repo}/actions/workflows/publish.yml/runs?event=release&per_page=20",
+            ]
+        )
+        or {}
+    )
+    runs = data.get("workflow_runs", [])
+    return next((r for r in runs if r.get("head_branch") == tag), None)
+
+
+def rerun_failed_jobs(repo: str, run_id: str | int) -> None:
+    """Trigger ``gh run rerun --failed`` for a workflow run.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        run_id: Numeric GitHub Actions workflow run ID.
+    """
+    subprocess.check_call(
+        ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
+    )

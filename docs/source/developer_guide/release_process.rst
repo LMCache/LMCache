@@ -119,22 +119,26 @@ RC vs. Stable Quality Gates
   1. ``stable-approve`` waits for ``stable-release`` Environment approval
      **before** acquiring the shared release concurrency lock.
   2. ``stable-promote`` acquires the shared release lock, verifies the caller's
-     ``admin`` or ``maintain`` role with ``RELEASE_BOT_TOKEN``, and revalidates
-     the candidate RC tag, Draft target match, branch ancestry, and monotonic
-     version rules.
+     ``admin`` or ``maintain`` ``role_name`` with ``RELEASE_BOT_TOKEN``, and
+     revalidates the candidate RC tag, Draft manifest match (blocking stale
+     superseded candidates), branch ancestry, and monotonic version rules.
   3. Enforce 4-way SHA parity:
-     ``approved_sha == rc_tag_sha == build_source_sha == stable_tag_sha``.
+     ``approved_sha == rc_tag_sha == build_source_sha == stable_tag_sha``
+     (reading ``build_source_sha`` independently from the ``publish.yml`` run's
+     ``head_sha``).
   4. Reject ``nightly``, ``latest``, or unset build pins in ``docker/Dockerfile``
      along the ``image-release`` stage chain (variant Dockerfiles such as
      ``Dockerfile.lightweight``, ``Dockerfile.standalone``, and
      ``Dockerfile.sglang`` keep upstream base tags per ``publish.yml``).
   5. Persist ``STABLE_PUBLISHING`` before creating the immutable stable tag,
      publish via ``RELEASE_BOT_TOKEN`` so ``publish.yml`` runs, poll
-     ``publish.yml`` completion (bounded by ``STABLE_PUBLISH_WAIT_SEC``,
-     default ``3600`` s; tune or follow up with ``resume_stable`` for longer
-     multi-arch runs), and mark ``STABLE_RELEASED`` only once PyPI and Docker
-     ``latest`` parity are verified (otherwise ``STABLE_PARTIAL`` so
-     ``resume_stable`` can rerun failed ``publish.yml`` jobs and recover).
+     ``publish.yml`` completion (up to 3600 s constant), and mark
+     ``STABLE_RELEASED`` **only** when ``publish.yml`` finishes with
+     ``conclusion=success``, matching ``head_sha``/``run_attempt``, and live PyPI
+     plus Docker ``latest`` parity are verified. Otherwise record
+     ``STABLE_PARTIAL``. When ``resume_stable`` detects that PyPI already has
+     the version, it refuses blind ``gh run rerun --failed`` so operators
+     reconcile artifacts before retrying.
 
 Artifact Integrity and Registry Isolation
 -----------------------------------------
@@ -157,23 +161,35 @@ Artifact Integrity and Registry Isolation
   are blocked from targeting production ``pypi.org``, while ``rc`` and
   ``stable`` release jobs are blocked from targeting ``test.pypi.org``.
 
-Release Notes, Skills, and Optional AI Summarizer
+Minimal Configuration, Release Notes, and Skills
 -------------------------------------------------
 
-The read-only ``generate-notes`` job supports an optional HTTPS OpenAI-compatible
-summarizer configured via repository variables and a placeholder secret:
+The workflow keeps operational configuration intentionally small:
 
-- ``vars.RELEASE_AI_ENABLED``: set to ``true`` to enable AI summaries.
-- ``vars.RELEASE_AI_ENDPOINT``: HTTPS chat-completions endpoint URL.
-- ``vars.RELEASE_AI_MODEL``: model name sent to the endpoint (defaults to
-  ``gpt-4o-mini`` when unset).
-- ``secrets.RELEASE_AI_API_KEY``: placeholder GitHub Secret holding the bearer
-  token. Leaving ``RELEASE_AI_ENABLED`` off or the secret unset falls back
-  cleanly to deterministic release notes without blocking releases.
+- **Secrets:**
+  - ``RELEASE_BOT_TOKEN`` *(required)*: creates RC/stable tags and releases so
+    GitHub triggers ``publish.yml``.
+  - ``RELEASE_AI_API_KEY`` *(optional)*: when set, enables advisory AI
+    highlights in the read-only ``generate-notes`` job using the default OpenAI
+    Chat Completions endpoint (``https://api.openai.com/v1/chat/completions``,
+    model ``gpt-4o-mini``). Setting this secret authorizes sending merged PR
+    titles/labels to that provider. When unset or unavailable, the workflow
+    falls back cleanly to deterministic release notes.
+- **Variables:**
+  - ``AUTO_RELEASE_ENABLED``: set to ``true`` on ``LMCache/LMCache`` to enable
+    the 2-day cron schedule.
+  - ``RC_REQUIRED_CHECKS`` *(optional override)*: comma-separated list or JSON
+    array of required RC checks. When unset, built-in defaults apply; explicit
+    empty or malformed values fail closed.
+
+Draft Dashboard control uses a single active checkbox
+(``[x] Freeze automatic RC generation``); QA, breaking-change, and release-note
+items are informational guides, while GitHub Environment approval on
+``stable-release`` is the authoritative promotion gate.
 
 For maintainer polishing of GitHub release notes and Slack announcements, two
-repository skills are provided under ``.claude/skills/`` (also exposed via
-``.agents/skills/``):
+standalone repository skills are provided under ``.claude/skills/`` (also
+exposed via ``.agents/skills/``):
 
 - ``.claude/skills/release-note-formalizer/SKILL.md``: organizes raw merged-PR
   changelogs into categorized Markdown release notes with Highlights, PR links,

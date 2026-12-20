@@ -27,6 +27,45 @@ FROM_RE = re.compile(
     re.IGNORECASE,
 )
 TRACKED_PIN_ARGS = frozenset({"VLLM_VERSION", "TORCH_VERSION", "CUDA_VERSION"})
+DEFAULT_REQUIRED_RC_CHECKS = (
+    "Build main / Build artifacts (amd64)",
+    "Run code quality checks / Check code quality",
+)
+
+
+def parse_required_rc_checks(raw: str | None) -> list[str]:
+    """Parse ``RC_REQUIRED_CHECKS`` variable into a non-empty list of checks.
+
+    Uses ``DEFAULT_REQUIRED_RC_CHECKS`` only when ``raw`` is ``None`` or unset
+    empty whitespace. Explicit empty lists (e.g. ``"[]"``, ``","``) or invalid
+    schemas raise ``ValueError`` so an empty override cannot disable the gate.
+
+    Args:
+        raw: Raw environment variable value, or None if unset.
+
+    Returns:
+        Non-empty list of required check names.
+
+    Raises:
+        ValueError: If an explicit value is empty, malformed JSON, or invalid.
+    """
+    if raw is None:
+        return list(DEFAULT_REQUIRED_RC_CHECKS)
+    stripped = raw.strip()
+    if not stripped:
+        return list(DEFAULT_REQUIRED_RC_CHECKS)
+    if stripped.startswith("["):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, list):
+            raise ValueError("RC_REQUIRED_CHECKS JSON must be a list of strings")
+        checks = [str(item).strip() for item in parsed if str(item).strip()]
+        if not checks:
+            raise ValueError("RC_REQUIRED_CHECKS cannot be an empty list")
+        return checks
+    checks = [item.strip() for item in stripped.split(",") if item.strip()]
+    if not checks:
+        raise ValueError("RC_REQUIRED_CHECKS cannot be empty")
+    return checks
 
 
 def _expand_base_image(
@@ -61,10 +100,21 @@ def _expand_base_image(
 
 
 def _has_unpinned_tag(image_ref: str, *, digest: str) -> bool:
-    """Return True if a Docker image reference lacks a pinned version tag."""
+    """Return True if a Docker image reference lacks a pinned version tag.
+
+    Args:
+        image_ref: Image reference without any trailing ``@sha256:...`` digest.
+        digest: Optional pinned digest suffix extracted from ``FROM``.
+
+    Returns:
+        True when the reference has no explicit pinned tag or digest.
+    """
     if ":" not in image_ref:
         return not digest
     _, tag_part = image_ref.rsplit(":", 1)
+    if "/" in tag_part:
+        # Colon belonged to a registry port (e.g. localhost:5000/lmcache).
+        return not digest
     if not tag_part:
         return True
     return "nightly" in tag_part or "latest" in tag_part
@@ -181,6 +231,15 @@ def evaluate_rc_gate(
     pending_required: list[str] = []
     per_check: dict[str, str] = {}
     exp_sha_norm = expected_sha.strip().lower() if expected_sha else None
+
+    if not required_checks or not any(str(c).strip() for c in required_checks):
+        return GateResult(
+            verdict="BLOCK",
+            passed=False,
+            blockers=["Required RC check list is empty; refusing to pass gate"],
+            warnings=warnings,
+            details={"checks": per_check},
+        )
 
     def _check_status(name: str) -> str:
         entry = ci_results.get(name)

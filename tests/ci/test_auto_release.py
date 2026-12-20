@@ -935,6 +935,7 @@ def test_cli_entrypoints_smoke(
 
 def test_workflow_yaml_structure_and_safety_invariants() -> None:
     wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    raw_yaml = WORKFLOW_PATH.read_text(encoding="utf-8")
     triggers = wf.get("on") or wf.get(True)
     assert isinstance(triggers, dict)
     assert "schedule" in triggers
@@ -946,14 +947,27 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
         "promote_stable",
         "resume_stable",
     }
+    assert wf["env"]["PYTHONPATH"] == ".github/scripts"
+    assert "RELEASE_AI_ENABLED" not in raw_yaml
+    assert "RELEASE_AI_ENDPOINT" not in raw_yaml
+    assert "RELEASE_AI_MODEL" not in raw_yaml
+    assert "RC_WAIT_TIMEOUT_SEC" not in raw_yaml
+    assert "STABLE_PUBLISH_WAIT_SEC" not in raw_yaml
 
     jobs = wf["jobs"]
+    assert list(jobs.keys()) == [
+        "plan",
+        "generate-notes",
+        "rc-publish",
+        "stable-approve",
+        "stable-promote",
+    ]
     assert "AUTO_RELEASE_ENABLED" in jobs["plan"]["if"]
     assert jobs["plan"]["permissions"]["contents"] == "write"
     assert "actions" not in jobs["plan"]["permissions"]
-    plan_script = "\n".join(s.get("run", "") for s in jobs["plan"]["steps"])
-    assert "find_lmcache_draft" in plan_script
-    assert 'cand_rc.split("rc", 1)[0]' in plan_script
+    assert any(
+        "python3 -m release.cli plan" in s.get("run", "") for s in jobs["plan"]["steps"]
+    )
     assert "resume_stable" in jobs["generate-notes"]["if"]
     assert jobs["generate-notes"]["permissions"] == {
         "contents": "read",
@@ -961,39 +975,23 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     }
     notes_env = str(jobs["generate-notes"]["steps"][-2].get("env", {}))
     assert "RELEASE_AI_API_KEY" in notes_env
-    assert "RELEASE_AI_MODEL" in notes_env
-    assert "RELEASE_AI_ENDPOINT" in notes_env
-    assert "RELEASE_AI_ENABLED" in notes_env
     assert jobs["rc-publish"]["environment"] == "rc-release"
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
-    rc_script = "\n".join(s.get("run", "") for s in jobs["rc-publish"]["steps"])
-    assert "/status" in rc_script
-    assert '"tag_name": f"v{target_ver}"' in rc_script
-    assert "find_lmcache_draft" in rc_script
-    assert "next_rc_parsed.to_stable() <= latest_parsed" in rc_script
-    assert "INPUT_CONFIRM_DOWNGRADE" in rc_script
-    assert "not confirm_dg" in rc_script
+    assert any(
+        "python3 -m release.cli publish-rc" in s.get("run", "")
+        for s in jobs["rc-publish"]["steps"]
+    )
 
-    # Approval runs BEFORE the locked publish job without calling /collaborators/.
     assert jobs["stable-approve"]["environment"] == "stable-release"
     assert "concurrency" not in jobs["stable-approve"]
-    approve_script = "\n".join(
-        s.get("run", "") for s in jobs["stable-approve"]["steps"]
-    )
-    assert "/collaborators/" not in approve_script
-
     assert "stable-approve" in jobs["stable-promote"]["needs"]
     assert jobs["stable-promote"]["permissions"]["actions"] == "write"
     assert jobs["stable-promote"]["concurrency"]["cancel-in-progress"] is False
-    promote_script = "\n".join(
-        s.get("run", "") for s in jobs["stable-promote"]["steps"]
+    assert any(
+        "python3 -m release.cli promote-stable" in s.get("run", "")
+        for s in jobs["stable-promote"]["steps"]
     )
-    assert "git config user.name" in promote_script
-    assert '"rerun"' in promote_script
-    assert "min_attempt" in promote_script
-    assert "published_in_this_run" in promote_script
-    assert "find_lmcache_draft" in promote_script
     promote_env = str(jobs["stable-promote"]["steps"][-1].get("env", {}))
     rc_env = str(jobs["rc-publish"]["steps"][-1].get("env", {}))
     assert "RELEASE_BOT_TOKEN" in promote_env
@@ -1009,6 +1007,306 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
             if uses and not uses.startswith("./"):
                 ref = uses.split("@", 1)[1].split()[0]
                 assert len(ref) == 40, f"Unpinned action in {job_name}: {uses}"
+
+
+def test_required_rc_checks_and_stale_candidate_and_registry_port_guards() -> None:
+    assert gates.parse_required_rc_checks(None) == list(
+        gates.DEFAULT_REQUIRED_RC_CHECKS
+    )
+    assert gates.parse_required_rc_checks("") == list(gates.DEFAULT_REQUIRED_RC_CHECKS)
+    with pytest.raises(ValueError):
+        gates.parse_required_rc_checks("[]")
+    with pytest.raises(ValueError):
+        gates.parse_required_rc_checks(" , , ")
+
+    empty_gate = gates.evaluate_rc_gate(
+        ci_results={}, required_checks=[], expected_sha=SHA_A
+    )
+    assert empty_gate.verdict == "BLOCK"
+    assert empty_gate.passed is False
+
+    # Port-qualified tagless Docker image without digest must be flagged unpinned.
+    assert gates._has_unpinned_tag("localhost:5000/lmcache", digest="") is True
+    assert (
+        gates._has_unpinned_tag("localhost:5000/lmcache", digest="@sha256:abc") is False
+    )
+
+    # Stale candidate promoted after Draft moved from rc1 -> rc2 must be rejected.
+    stale = sv.validate_promotion_candidate(
+        action="promote_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_A,
+        latest_stable="v0.5.9",
+        rc_tag_sha=SHA_A,
+        trusted_branch_contains_sha=True,
+        draft_target_version="0.6.0",
+        existing_stable_tag_sha=None,
+        manifest={"candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_B}},
+    )
+    assert stale.valid is False
+    assert any("Stale candidate" in err for err in stale.errors)
+
+
+def test_cli_integration_promote_resume_retry_and_maintainer_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_root = str(REPO_ROOT / ".github" / "scripts")
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    # Third Party / Dynamic
+    # Third Party
+    from release import cli, github_api, registry
+
+    summary_file = tmp_path / "summary.md"
+    notes_file = tmp_path / "notes.json"
+    notes_file.write_text(
+        json.dumps(
+            {
+                "target_sha": SHA_A,
+                "rc_notes": "rc",
+                "stable_notes": "stable",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GH_TOKEN", "bot-token-test")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setenv("MODE", "promote_stable")
+    monkeypatch.setenv("CANDIDATE_RC_TAG", "v0.6.0rc2")
+    monkeypatch.setenv("APPROVED_SHA", SHA_A)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+
+    manifest_rc2 = {
+        "schema_version": 1,
+        "release_id": "42",
+        "state": sv.ReleaseState.FROZEN.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": ""},
+        "artifacts": {},
+        "publication": {},
+    }
+    initial_body = _make_dashboard_body(freeze=True, manual_note="initial note")
+    initial_body = notes_draft.merge_draft_dashboard(
+        existing_body=initial_body,
+        target_version="0.6.0",
+        auto_notes="old",
+        auto_status="frozen",
+        manifest_block=sv.render_manifest(manifest_rc2),
+    )
+    edited_during_poll = notes_draft.merge_draft_dashboard(
+        existing_body=_make_dashboard_body(
+            freeze=True, manual_note="maintainer edit during polling"
+        ),
+        target_version="0.6.0",
+        auto_notes="old",
+        auto_status="publishing",
+        manifest_block=sv.render_manifest(
+            {**manifest_rc2, "state": sv.ReleaseState.STABLE_PUBLISHING.value}
+        ),
+    )
+    patched_bodies: list[str] = []
+
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(
+        github_api, "list_tags", lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A}
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {
+                "id": 42,
+                "tag_name": "v0.6.0",
+                "draft": True,
+                "prerelease": False,
+                "body": initial_body,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        github_api,
+        "tag_sha",
+        lambda t: SHA_A if t in ("v0.6.0rc2", "v0.6.0") else None,
+    )
+    monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
+    monkeypatch.setattr(github_api, "run_git", lambda args: "")
+    monkeypatch.setattr(
+        github_api,
+        "get_release_by_id",
+        lambda r, rid: {"id": 42, "body": edited_during_poll},
+    )
+
+    def _mock_patch(r: str, rid: Any, payload: dict[str, Any]) -> dict[str, Any]:
+        if "body" in payload:
+            patched_bodies.append(str(payload["body"]))
+        return {"id": 42}
+
+    monkeypatch.setattr(github_api, "patch_release", _mock_patch)
+    # 1) publish.yml concluded failure -> MUST NOT mark STABLE_RELEASED even when
+    #    PyPI and Docker report PRESENT.
+    monkeypatch.setattr(
+        github_api,
+        "get_latest_publish_run",
+        lambda r, tag: {
+            "id": 99,
+            "head_branch": tag,
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+        },
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v: registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.PRESENT, files=[{"filename": "a.whl"}]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "verify_docker_latest_parity",
+        lambda r, t: (registry.RegistryStatus.PRESENT, "ok"),
+    )
+    real_df = REPO_ROOT / "docker" / "Dockerfile"
+    rc = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    assert rc == 1
+    assert "STABLE_PARTIAL" in patched_bodies[-1]
+    assert "maintainer edit during polling" in patched_bodies[-1]
+
+    # 2) Build source SHA mismatch -> MUST NOT mark STABLE_RELEASED.
+    monkeypatch.setattr(
+        github_api,
+        "get_latest_publish_run",
+        lambda r, tag: {
+            "id": 99,
+            "head_branch": tag,
+            "head_sha": SHA_B,
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+        },
+    )
+    rc_sha = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    assert rc_sha == 1
+    assert "Build source SHA verification failed" in summary_file.read_text(
+        encoding="utf-8"
+    )
+
+    # 3) resume_stable auto-fills from single unfinished manifest and refuses
+    #    blind rerun when PyPI already reports PRESENT.
+    partial_manifest = {
+        **manifest_rc2,
+        "state": sv.ReleaseState.STABLE_PARTIAL.value,
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": SHA_A},
+        "publication": {
+            "stable_tag": True,
+            "github_release": True,
+            "pypi": True,
+            "docker_latest": False,
+        },
+    }
+    partial_body = notes_draft.merge_draft_dashboard(
+        existing_body=initial_body,
+        target_version="0.6.0",
+        auto_notes="old",
+        auto_status="partial",
+        manifest_block=sv.render_manifest(partial_manifest),
+    )
+    monkeypatch.setenv("MODE", "resume_stable")
+    monkeypatch.setenv("CANDIDATE_RC_TAG", "")
+    monkeypatch.setenv("APPROVED_SHA", "")
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {
+                "id": 42,
+                "tag_name": "v0.6.0",
+                "draft": False,
+                "prerelease": False,
+                "body": partial_body,
+            },
+        ],
+    )
+    rerun_called = False
+
+    def _fail_rerun(r: str, rid: Any) -> None:
+        nonlocal rerun_called
+        rerun_called = True
+
+    monkeypatch.setattr(github_api, "rerun_failed_jobs", _fail_rerun)
+    monkeypatch.setattr(
+        github_api,
+        "get_latest_publish_run",
+        lambda r, tag: {
+            "id": 99,
+            "head_branch": tag,
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+        },
+    )
+    rc_resume = cli.cmd_promote_stable(notes_in=notes_file, dockerfile_path=real_df)
+    assert rc_resume == 1
+    assert rerun_called is False
+    assert "refusing blind" in summary_file.read_text(encoding="utf-8")
+
+    # 4) Registry UNKNOWN in cmd_plan must fail closed rather than assume present.
+    plan_out = tmp_path / "plan.json"
+    prs_out = tmp_path / "prs.json"
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INPUT_ACTION", "dry_run")
+    monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_versions",
+        lambda pkg="lmcache": registry.PyPIVersionsProbe(
+            status=registry.RegistryStatus.UNKNOWN, error="timeout"
+        ),
+    )
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 5) RETRY_ACTIVE_RC writes actionable summary even with no new commits.
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_versions",
+        lambda pkg="lmcache": registry.PyPIVersionsProbe(
+            status=registry.RegistryStatus.PRESENT, versions=["0.5.9", "0.6.0rc2"]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_docker_manifest",
+        lambda repo, tag: registry.DockerManifestProbe(
+            status=registry.RegistryStatus.MISSING
+        ),
+    )
+    monkeypatch.setattr(
+        github_api,
+        "list_releases",
+        lambda r: [
+            {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {"id": 2, "tag_name": "v0.6.0rc2", "draft": False, "prerelease": True},
+        ],
+    )
+    monkeypatch.setattr(github_api, "list_merged_prs_in_range", lambda r, b, h: [])
+    monkeypatch.setattr(
+        github_api,
+        "collect_ci_results",
+        lambda r, s: {
+            name: {"status": "success", "sha": s}
+            for name in gates.DEFAULT_REQUIRED_RC_CHECKS
+        },
+    )
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    assert "Active RC Missing Artifacts" in summary_file.read_text(encoding="utf-8")
 
 
 def test_release_skills_present_and_sanitized() -> None:
