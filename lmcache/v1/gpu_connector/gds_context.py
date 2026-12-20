@@ -81,24 +81,19 @@ def initialize_l1_gds_context(owner: int, config: GdsL1Config) -> None:
 
 
 def open_borrowed_gds_slab(source: str, config: GdsL1Config) -> "GDSContext":
-    """Open a slab whose objects reach the GPU as borrowed views.
-
-    Call before GPU staging buffers are registered. A view bound to source
-    is read from this slab at its address.
+    """Open a slab whose objects reach the GPU as borrowed views bound to
+    source. Call before GPU staging buffers are registered.
 
     Args:
-        source: The source the slab's views are bound to; not empty.
-        config: Slab location and backend settings. Every view's slab space
-            starts on a multiple of align_bytes and is its size rounded up
-            to one.
+        source: The source the slab's views are bound to.
+        config: As for initialize_l1_gds_context. A view's slab space is
+            its size rounded up to align_bytes.
 
     Returns:
         The slab's context.
 
     Raises:
-        ValueError: Another GDS slab is already active in this process.
-        RuntimeError: The backend cannot initialize its slab or driver.
-        OSError: The backing storage cannot be opened.
+        ValueError, RuntimeError, OSError: As initialize_l1_gds_context.
     """
     with _owner_contexts_lock:
         _check_no_slab_locked()
@@ -109,10 +104,7 @@ def open_borrowed_gds_slab(source: str, config: GdsL1Config) -> "GDSContext":
 
 
 def close_borrowed_gds_slab(source: str) -> None:
-    """Drain and close a slab opened by open_borrowed_gds_slab.
-
-    Args:
-        source: The slab's source. Repeated closes are harmless.
+    """Drain and close the slab of source; repeated closes are harmless.
 
     Raises:
         RuntimeError: Device synchronization fails; the slab stays open.
@@ -127,8 +119,7 @@ def close_borrowed_gds_slab(source: str) -> None:
 def resolve_slab_object(
     memory_obj: MemoryObj,
 ) -> tuple["GDSContext", GDSMemoryObject]:
-    """Return the slab that holds an object's bytes and the object's slab
-    space.
+    """Return an object's slab and its slab space.
 
     Args:
         memory_obj: A GDS L1 object, or a borrowed view of a slab.

@@ -29,7 +29,7 @@ class StorePolicy(ABC):
   contains the L1 of the store controller that owns it.
 - **`adapters`** in `select_store_targets` are the descriptors of the adapters
   attached to the calling store controller. An adapter is attached to the
-  controller of its one store source L1 (`resolve_store_l1_affinity`), so a
+  controller of the one L1 it has affinity with (`resolve_l1_affinity`), so a
   policy only ever sees adapters that can read that L1's objects.
 - **`adapter`** in `select_l1_deletions` is the descriptor of the adapter
   whose store task succeeded. It lets a policy drop the L1 copy after a store

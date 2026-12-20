@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """L2 adapter over a GDS slab: host writes in, borrowed views out.
 
-A store writes a DRAM object's bytes to the slab from a worker thread. A
-load copies nothing: it binds the shadow L1's placeholder to the object's
-slab offset, and the NVMe DMA engine reads the bytes into GPU memory at
+A slab takes two adapter entries. The store entry writes a host L1's
+objects to the slab from worker threads. The borrow entry copies nothing on
+a load: it binds the GDS shadow L1's placeholder to the object's slab
+offset, and the NVMe DMA engine reads the bytes into GPU memory at
 retrieve. See docs/design/v1/distributed/l2_adapters/gds.md.
 """
 
 # Standard
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 import ctypes
 import functools
+import itertools
 import mmap
 import os
 import threading
@@ -52,6 +54,10 @@ logger = init_logger(__name__)
 
 # Aligned GDS reads and direct writes both work in whole pages.
 _PAGE = 4096
+_WRITERS = 4
+
+# Each writer thread's page-aligned write buffer.
+_bounce = threading.local()
 
 
 def _create_gds_adapter(
@@ -61,47 +67,65 @@ def _create_gds_adapter(
     return GdsL2Adapter(cast(GdsL2AdapterConfig, config))
 
 
+def _padded(memory_obj: MemoryObj, padded: int) -> memoryview:
+    """Copy an object into this thread's buffer and zero its padding."""
+    buffer = getattr(_bounce, "buffer", None)
+    if buffer is None or len(buffer) < padded:
+        buffer = _bounce.buffer = mmap.mmap(-1, padded)
+    size = memory_obj.get_size()
+    base = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+    # ctypes calls release the GIL for the copy.
+    ctypes.memmove(base, memory_obj.data_ptr, size)
+    ctypes.memset(base + size, 0, padded - size)
+    return memoryview(buffer)[:padded]
+
+
 class GdsL2AdapterConfig(L2AdapterConfigBase):
-    """Config of the gds L2 adapter.
+    """Config of one of a slab's two entries.
 
     Args:
-        file_location: Directory of the slab file.
-        size_gb: Slab capacity in GiB.
-        backend: GDS backend, as for the GDS L1; it must keep its slab in a
-            file.
-        use_direct_io: Open the slab with O_DIRECT.
+        file_location: Directory of the slab file; it names the slab.
+        size_gb: Slab capacity in GiB. Store entry only.
+        use_direct_io: Open the slab with O_DIRECT. Store entry only.
         io_concurrency: Aligned reads a cache context overlaps, 0 to 4.
-        num_workers: Threads that write stores to the slab.
+            Store entry only.
+        load_mode: "none" for the store entry, which opens the slab, or
+            "borrow" for the entry that lends its objects as views.
 
     Raises:
-        ValueError: If a field is out of range.
+        ValueError: If a field is out of range, or a borrow entry sets the
+            slab's size.
     """
 
     def __init__(
         self,
         file_location: str,
-        size_gb: float,
-        backend: str = "auto",
+        size_gb: float = 0,
         use_direct_io: bool = True,
         io_concurrency: int = 0,
-        num_workers: int = 4,
+        load_mode: str = "none",
     ) -> None:
         if not file_location:
             raise ValueError("file_location must be a non-empty string")
+        if load_mode not in ("none", "borrow"):
+            raise ValueError("load_mode must be 'none' or 'borrow'")
         if isinstance(size_gb, bool) or not isinstance(size_gb, (int, float)):
-            raise ValueError("size_gb must be a positive number")
-        size_in_bytes = int(size_gb * (1 << 30)) // _PAGE * _PAGE
-        if size_in_bytes <= 0:
-            raise ValueError("size_gb must be a positive number")
+            raise ValueError("size_gb must be a number")
         self.file_location = file_location
-        self.size_in_bytes = size_in_bytes
-        self.num_workers = self._validate_num_workers(num_workers)
+        self.size_in_bytes = int(size_gb * (1 << 30)) // _PAGE * _PAGE
+        # None for the borrow entry.
+        self.gds_config: GdsL1Config | None = None
+        if load_mode == "borrow":
+            if size_gb:
+                raise ValueError("size_gb belongs to the slab's store entry")
+            return
+        if self.size_in_bytes <= 0:
+            raise ValueError("size_gb must be a positive number")
         # Validates io_concurrency.
         self.gds_config = GdsL1Config(
             file_location=file_location,
-            size_in_bytes=size_in_bytes,
+            size_in_bytes=self.size_in_bytes,
             use_direct_io=bool(use_direct_io),
-            backend=backend,
             align_bytes=_PAGE,
             io_concurrency=io_concurrency,
         )
@@ -112,49 +136,37 @@ class GdsL2AdapterConfig(L2AdapterConfigBase):
         return cls(
             file_location=d.get("file_location", ""),
             size_gb=d.get("size_gb", 0),
-            backend=d.get("backend", "auto"),
             use_direct_io=d.get("use_direct_io", True),
             io_concurrency=d.get("io_concurrency", 0),
-            num_workers=d.get("num_workers", 4),
+            load_mode=d.get("load_mode", "none"),
         )
 
     @classmethod
     def help(cls) -> str:
         """Describe the adapter's JSON fields."""
         return (
-            "GDS L2 adapter config fields (needs a SHADOW L1 of segment gds):\n"
+            "GDS L2 adapter config fields. A slab takes two entries: the\n"
+            "store entry, then one with load_mode borrow and only\n"
+            "file_location, which needs a SHADOW L1 of segment gds.\n"
             "- file_location (str): directory of the slab file (required)\n"
-            "- size_gb (float): slab capacity in GiB (required, >0)\n"
-            "- backend (str): GDS backend with a file slab (default auto)\n"
+            "- size_gb (float): slab capacity in GiB (store entry, >0)\n"
             "- use_direct_io (bool): open the slab with O_DIRECT (default true)\n"
             "- io_concurrency (int): overlapped aligned reads, 0 to 4 (default 0)\n"
-            "- num_workers (int): threads that write stores (default 4)"
+            "- load_mode (str): none (default) or borrow"
         )
 
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
-        """Return (GDS, SHADOW): loads are views in the GDS shadow L1."""
-        return (MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),)
-
-    def get_store_source_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
-        """Return the host memory L1 tags: stores are host writes of a DRAM
-        or CXL L1's objects."""
-        return (
-            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
-            MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
-        )
+        """Return (GDS, SHADOW) for the borrow entry, whose loads are views;
+        the host memory L1 tags for the store entry."""
+        if self.gds_config is None:
+            return (MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),)
+        return super().get_wanted_l1_memory_tags()
 
 
 @dataclass
 class _Entry:
-    """One stored object's slab space.
-
-    Attributes:
-        address: Slab offset of the bytes.
-        allocated: Bytes of slab space, a whole number of pages.
-        size: Bytes of the object.
-        pins: Lookup reservations and views that hold the space.
-        deleted: Deleted while pinned: the space is freed at the last unpin.
-    """
+    """One stored object's slab space; pins are the lookup reservations and
+    views that hold it. Deleted while pinned, it is freed at the last unpin."""
 
     address: int
     allocated: int
@@ -181,84 +193,84 @@ class _StoreTask:
     failed: bool = False
 
 
-@dataclass
-class _Bounce:
-    """A worker thread's page-aligned write buffer."""
+class _Slab:
+    """What a slab's entries share. The lock guards every field below it
+    and the entries' task results."""
 
-    buffer: mmap.mmap = field(default_factory=lambda: mmap.mmap(-1, _PAGE))
+    def __init__(self, config: GdsL1Config, store_entry: "GdsL2Adapter") -> None:
+        self.location = config.file_location
+        self.source = f"gds_l2:{self.location}"
+        path = open_borrowed_gds_slab(self.source, config).slab_path
+        try:
+            if not os.path.isfile(path):
+                raise ValueError(f"The gds L2 adapter needs a file slab, not {path!r}")
+            direct = os.O_DIRECT if config.use_direct_io else 0
+            self.fd = os.open(path, os.O_RDWR | direct)
+        except (ValueError, OSError):
+            close_borrowed_gds_slab(self.source)
+            raise
+        # Eviction runs on the store entry, so it hears of every borrow.
+        self.store_entry = store_entry
+        # Open entries; guarded by _slabs_lock.
+        self.entries = 1
+        self.lock = threading.Lock()
+        self.space = AddressManager(config.size_in_bytes, _PAGE)
+        self.index: dict[ObjectKey, _Entry] = {}
+        self.writing: set[ObjectKey] = set()
+        # Per key, the entries its lookup hits pinned and no load bound yet.
+        self.reservations: dict[ObjectKey, deque[_Entry]] = {}
+        # Per key, bound reservations the prefetch controller's unlock call
+        # has not reached yet: that call must not return another request's.
+        self.bound_pending_unlock: dict[ObjectKey, int] = {}
+        self.live_views = 0
 
-    def fill(self, memory_obj: MemoryObj, padded: int) -> memoryview:
-        """Copy the object in, zero the padding and return padded bytes."""
-        if len(self.buffer) < padded:
-            # The old mapping goes away with its last view.
-            self.buffer = mmap.mmap(-1, padded)
-        size = memory_obj.get_size()
-        base = ctypes.addressof(ctypes.c_char.from_buffer(self.buffer))
-        # ctypes calls release the GIL for the copy.
-        ctypes.memmove(base, memory_obj.data_ptr, size)
-        ctypes.memset(base + size, 0, padded - size)
-        return memoryview(self.buffer)[:padded]
+
+# Open slabs by file_location.
+_slabs: dict[str, _Slab] = {}
+_slabs_lock = threading.Lock()
 
 
 class GdsL2Adapter(L2AdapterInterface):
-    """Keep objects in a GDS slab and lend them as views.
+    """One entry of a GDS slab: keep host objects in it, or lend them as views.
 
-    The adapter owns the process's GDS slab, so it cannot be combined with
-    a GDS L1, and it must exist before the first KV cache registers: GPU
-    staging is registered with the slab then. The slab is cleared at
-    startup; nothing survives a restart.
+    The store entry opens the process's GDS slab, so it cannot be combined
+    with a GDS L1, and it must exist before the first KV cache registers:
+    GPU staging is registered with the slab then. The slab is cleared at
+    startup. Only the borrow entry hits a lookup.
 
-    Thread model: stores come from the store controller and are written by
-    worker threads; lookups, loads and unlocks come from the prefetch
-    thread and answer at once; a lease ends on whichever thread frees its
-    view, under the L1 manager's lock, so ending it only updates counters.
-
-    Args:
-        config: Slab location, capacity and backend.
+    Stores are written by worker threads; lookups, loads and unlocks
+    answer at once; a lease ends on whichever thread frees its view, under
+    the L1 manager's lock, so ending it only updates counters.
 
     Raises:
-        ValueError: If another GDS slab is open in this process, or the
-            backend keeps its slab somewhere else than a file.
+        ValueError: If another GDS slab is open in this process, the backend
+            keeps its slab somewhere else than a file, or a borrow entry's
+            slab has no store entry yet.
         RuntimeError, OSError: If the slab cannot be opened.
     """
 
     def __init__(self, config: GdsL2AdapterConfig) -> None:
         super().__init__(max_capacity_bytes=config.size_in_bytes)
-        self._source = f"gds_l2:{config.file_location}"
-        self._slab = open_borrowed_gds_slab(self._source, config.gds_config)
-        try:
-            if not os.path.isfile(self._slab.slab_path):
+        self._borrow = config.gds_config is None
+        with _slabs_lock:
+            if config.gds_config is not None:
+                self._slab = _Slab(config.gds_config, self)
+                _slabs[config.file_location] = self._slab
+            elif config.file_location in _slabs:
+                self._slab = _slabs[config.file_location]
+                self._slab.entries += 1
+            else:
                 raise ValueError(
-                    f"The gds L2 adapter needs a file slab, not "
-                    f"{self._slab.slab_path!r}"
+                    f"No gds slab at {config.file_location!r}: list its store "
+                    f"entry before the borrow entry"
                 )
-            flags = os.O_RDWR
-            if config.gds_config.use_direct_io:
-                flags |= os.O_DIRECT
-            self._fd = os.open(self._slab.slab_path, flags)
-        except (ValueError, OSError):
-            close_borrowed_gds_slab(self._source)
-            raise
         self._store_efd = create_event_notifier()
         self._lookup_efd = create_event_notifier()
         self._load_efd = create_event_notifier()
         self._writers = ThreadPoolExecutor(
-            max_workers=config.num_workers, thread_name_prefix="gds-l2-store"
+            max_workers=_WRITERS, thread_name_prefix="gds-l2-store"
         )
-        self._bounce = threading.local()
-
-        # Everything below is guarded by the lock.
-        self._lock = threading.Lock()
-        self._space = AddressManager(config.size_in_bytes, _PAGE)
-        self._index: dict[ObjectKey, _Entry] = {}
-        self._writing: set[ObjectKey] = set()
-        # Per key, the entries its lookup hits pinned and no load bound yet.
-        self._reservations: dict[ObjectKey, deque[_Entry]] = {}
-        # Per key, bound reservations the prefetch controller's unlock call
-        # has not reached yet: that call must not return another request's.
-        self._bound_pending_unlock: dict[ObjectKey, int] = {}
-        self._live_views = 0
-        self._next_task_id: L2TaskId = 0
+        self._task_ids = itertools.count()
         self._store_results: dict[L2TaskId, L2StoreResult] = {}
         self._lookup_results: dict[L2TaskId, Bitmap] = {}
         self._load_results: dict[L2TaskId, Bitmap] = {}
@@ -279,31 +291,22 @@ class GdsL2Adapter(L2AdapterInterface):
     def submit_store_task(
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
-        """Write host objects to the slab on the worker threads.
-
-        A key that is stored or being written already, or that finds no
-        slab space, is skipped; the task still succeeds.
-
-        Args:
-            keys: Keys to store.
-            objects: One host-memory object per key, valid until the task
-                completes.
-
-        Returns:
-            The store task id.
-        """
+        """Write host objects to the slab on the worker threads. A key that
+        is stored or being written already, or that finds no slab space, is
+        skipped; the task still succeeds."""
+        slab = self._slab
         placed: list[tuple[ObjectKey, MemoryObj, int, int]] = []
-        with self._lock:
-            task_id = self._take_task_id_locked()
+        with slab.lock:
+            task_id = next(self._task_ids)
             for key, obj in zip(keys, objects, strict=True):
-                if key in self._index or key in self._writing:
+                if key in slab.index or key in slab.writing:
                     continue
                 try:
-                    address, allocated = self._space.allocate(obj.get_size())
+                    address, allocated = slab.space.allocate(obj.get_size())
                 except RuntimeError:
                     logger.debug("gds L2 slab is full; not storing %s", key)
                     continue
-                self._writing.add(key)
+                slab.writing.add(key)
                 placed.append((key, obj, address, allocated))
             if not placed:
                 self._store_results[task_id] = L2StoreResult(True, 0)
@@ -317,31 +320,25 @@ class GdsL2Adapter(L2AdapterInterface):
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
         """Return and forget the store tasks completed so far."""
-        with self._lock:
+        with self._slab.lock:
             completed, self._store_results = self._store_results, {}
         return completed
 
     def submit_lookup_and_lock_task(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> L2TaskId:
-        """Pin every stored key; the result is ready at once.
-
-        Args:
-            keys: Keys to look up.
-            group_layout_descs: Ignored.
-
-        Returns:
-            The lookup task id.
-        """
+        """Pin every stored key; the result is ready at once. The store
+        entry hits nothing: its L1 would need a copy of the bytes."""
+        slab = self._slab
         bitmap = Bitmap(len(keys))
-        with self._lock:
-            task_id = self._take_task_id_locked()
-            for i, key in enumerate(keys):
-                entry = self._index.get(key)
+        with slab.lock:
+            task_id = next(self._task_ids)
+            for i, key in enumerate(keys if self._borrow else ()):
+                entry = slab.index.get(key)
                 if entry is None:
                     continue
                 entry.pins += 1
-                self._reservations.setdefault(key, deque()).append(entry)
+                slab.reservations.setdefault(key, deque()).append(entry)
                 bitmap.set(i)
             self._lookup_results[task_id] = bitmap
         self._lookup_efd.notify()
@@ -349,48 +346,35 @@ class GdsL2Adapter(L2AdapterInterface):
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Return a lookup task's hits, once."""
-        with self._lock:
+        with self._slab.lock:
             return self._lookup_results.pop(task_id, None)
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
-        """Return one unbound reservation per key.
-
-        The unlock that follows a load returns nothing for a key the load
-        bound: the view holds that pin until it is freed.
-
-        Args:
-            keys: Keys whose reservation to return; a key with none is
-                skipped.
-        """
-        with self._lock:
+        """Return one unbound reservation per key. The unlock that follows
+        a load returns nothing for a key the load bound: the view holds that
+        pin until it is freed."""
+        slab = self._slab
+        with slab.lock:
             for key in keys:
-                pending = self._bound_pending_unlock.pop(key, 0)
+                pending = slab.bound_pending_unlock.pop(key, 0)
                 if pending > 1:
-                    self._bound_pending_unlock[key] = pending - 1
-                if not pending and key in self._reservations:
+                    slab.bound_pending_unlock[key] = pending - 1
+                if not pending and key in slab.reservations:
                     self._unpin_locked(self._pop_reservation_locked(key))
 
     def submit_load_task(
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
-        """Bind each placeholder to one reservation of its key; no bytes
-        move.
-
-        Args:
-            keys: Planned keys, at most once each.
-            objects: The shadow L1's placeholder per key.
-
-        Returns:
-            The load task id; its result is ready at once. A key with no
-            reservation, a deleted one or a size mismatch is a miss and its
-            placeholder stays unbound.
-        """
+        """Bind each shadow L1 placeholder to one reservation of its key; no
+        bytes move. A key with no reservation, a deleted one or a size
+        mismatch is a miss and its placeholder stays unbound."""
+        slab = self._slab
         bitmap = Bitmap(len(keys))
         bound: list[ObjectKey] = []
-        with self._lock:
-            task_id = self._take_task_id_locked()
+        with slab.lock:
+            task_id = next(self._task_ids)
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
-                held = self._reservations.get(key)
+                held = slab.reservations.get(key)
                 if not held:
                     continue
                 entry = held[0]
@@ -402,24 +386,24 @@ class GdsL2Adapter(L2AdapterInterface):
                     functools.partial(self._end_lease, view),
                 )
                 cast(BorrowedMemoryObj, obj).bind(
-                    lease, address=entry.address, source=self._source
+                    lease, address=entry.address, source=slab.source
                 )
                 self._pop_reservation_locked(key)
-                self._bound_pending_unlock[key] = (
-                    self._bound_pending_unlock.get(key, 0) + 1
+                slab.bound_pending_unlock[key] = (
+                    slab.bound_pending_unlock.get(key, 0) + 1
                 )
-                self._live_views += 1
+                slab.live_views += 1
                 bitmap.set(i)
                 bound.append(key)
             self._load_results[task_id] = bitmap
         if bound:
-            self._notify_keys_accessed(bound)
+            slab.store_entry.submit_touch(bound)
         self._load_efd.notify()
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Return which keys of a load task were bound, once."""
-        with self._lock:
+        with self._slab.lock:
             return self._load_results.pop(task_id, None)
 
     def get_memory_tags(self) -> MemoryTags:
@@ -427,86 +411,83 @@ class GdsL2Adapter(L2AdapterInterface):
         return MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
 
     def delete(self, keys: list[ObjectKey]) -> None:
-        """Forget stored keys; pinned slab space is freed at its last unpin.
-
-        Args:
-            keys: Keys to delete; a key that is not stored is skipped.
-        """
+        """Forget stored keys; pinned slab space is freed at its last unpin."""
+        slab = self._slab
         deleted: list[ObjectKey] = []
         sizes: list[int] = []
-        with self._lock:
+        with slab.lock:
             for key in keys:
-                entry = self._index.pop(key, None)
+                entry = slab.index.pop(key, None)
                 if entry is None:
                     continue
                 entry.deleted = True
                 if not entry.pins:
-                    self._space.free(entry.address, entry.allocated)
+                    slab.space.free(entry.address, entry.allocated)
                 deleted.append(key)
                 sizes.append(entry.size)
         if deleted:
             self._notify_keys_deleted(deleted, sizes)
 
     def close(self) -> None:
-        """Finish the writes in flight, then close the slab.
+        """Finish this entry's writes; the last entry closes the slab.
 
         Raises:
-            RuntimeError: If a view is still live; the caller retries once
-                its reader finished.
+            RuntimeError: If this is the borrow entry and a view is still
+                live; the caller retries once its reader finished.
         """
-        with self._lock:
-            if self._closed:
-                return
-            if self._live_views:
-                raise RuntimeError("Cannot close GdsL2Adapter with live views")
-            self._closed = True
+        slab = self._slab
+        with _slabs_lock:
+            with slab.lock:
+                if self._closed:
+                    return
+                if self._borrow and slab.live_views:
+                    raise RuntimeError("Cannot close GdsL2Adapter with live views")
+                self._closed = True
+            slab.entries -= 1
+            last = not slab.entries
+            if last:
+                del _slabs[slab.location]
         self._writers.shutdown(wait=True)
-        os.close(self._fd)
-        close_borrowed_gds_slab(self._source)
+        if last:
+            os.close(slab.fd)
+            close_borrowed_gds_slab(slab.source)
         self._store_efd.close()
         self._lookup_efd.close()
         self._load_efd.close()
 
     def report_status(self) -> dict[str, Any]:
-        """Return the slab path, the stored objects and the live views."""
-        with self._lock:
+        """Return the slab's stored objects and live views."""
+        with self._slab.lock:
             return {
                 "is_healthy": not self._closed,
                 "type": "GdsL2Adapter",
-                "slab_path": self._slab.slab_path,
-                "stored_object_count": len(self._index),
-                "live_views": self._live_views,
-                "max_capacity_bytes": self._max_capacity_bytes,
+                "stored_object_count": len(self._slab.index),
+                "live_views": self._slab.live_views,
             }
-
-    def _take_task_id_locked(self) -> L2TaskId:
-        task_id = self._next_task_id
-        self._next_task_id += 1
-        return task_id
 
     def _pop_reservation_locked(self, key: ObjectKey) -> _Entry:
         """Drop and return the oldest reservation of key."""
-        held = self._reservations[key]
+        held = self._slab.reservations[key]
         entry = held.popleft()
         if not held:
-            del self._reservations[key]
+            del self._slab.reservations[key]
         return entry
 
     def _unpin_locked(self, entry: _Entry) -> None:
         entry.pins -= 1
         if entry.deleted and not entry.pins:
-            self._space.free(entry.address, entry.allocated)
+            self._slab.space.free(entry.address, entry.allocated)
 
     def _lease_is_valid(self, view: _View) -> bool:
         return not view.ended and not self._closed
 
     def _end_lease(self, view: _View) -> None:
         # Runs under the L1 manager's lock: counters only. Idempotent.
-        with self._lock:
+        with self._slab.lock:
             if view.ended:
                 return
             view.ended = True
-            self._live_views -= 1
+            self._slab.live_views -= 1
             self._unpin_locked(view.entry)
 
     def _write(
@@ -517,46 +498,37 @@ class GdsL2Adapter(L2AdapterInterface):
         address: int,
         allocated: int,
     ) -> None:
-        """Write one object on a worker thread and account for it."""
+        """Write one object and its zero padding on a worker thread, and
+        account for it."""
+        slab = self._slab
         size = memory_obj.get_size()
         try:
-            self._write_padded(memory_obj, address, allocated)
+            data = _padded(memory_obj, allocated)
+            done = 0
+            while done < allocated:
+                done += os.pwrite(slab.fd, data[done:], address + done)
             written = True
         except OSError:
             logger.exception("gds L2 write of %s failed", key)
             written = False
-        with self._lock:
-            self._writing.discard(key)
+        with slab.lock:
+            slab.writing.discard(key)
             if written:
-                self._index[key] = _Entry(address, allocated, size)
+                slab.index[key] = _Entry(address, allocated, size)
                 task.stored_bytes += size
             else:
-                self._space.free(address, allocated)
+                slab.space.free(address, allocated)
                 task.failed = True
             task.remaining -= 1
-            done = not task.remaining
-            if done:
+            done_task = not task.remaining
+            if done_task:
                 self._store_results[task.task_id] = L2StoreResult(
                     not task.failed, task.stored_bytes
                 )
         if written:
             self._notify_keys_stored([key], [size])
-        if done:
+        if done_task:
             self._store_efd.notify()
-
-    def _write_padded(self, memory_obj: MemoryObj, address: int, padded: int) -> None:
-        """Write the object and its zero padding at a slab offset.
-
-        Raises:
-            OSError: If the write fails.
-        """
-        bounce = getattr(self._bounce, "value", None)
-        if bounce is None:
-            bounce = self._bounce.value = _Bounce()
-        data = bounce.fill(memory_obj, padded)
-        done = 0
-        while done < padded:
-            done += os.pwrite(self._fd, data[done:], address + done)
 
 
 register_l2_adapter_type("gds", GdsL2AdapterConfig)

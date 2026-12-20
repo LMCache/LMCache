@@ -162,9 +162,9 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
 def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DRAM L1 + GDS shadow L1 + gds L2 adapter: stores land in DRAM and move
-    to the slab; a later request gets views in the shadow L1, which the NVMe
-    DMA engine reads from the slab."""
+    """DRAM L1 + GDS shadow L1 + the two gds L2 entries of one slab: stores
+    land in DRAM and move to the slab; a later request gets views in the
+    shadow L1, which the NVMe DMA engine reads from the slab."""
     monkeypatch.setattr(gds_context, "create_backend", lambda name: FileSlabBackend())
     use_fake_streams(monkeypatch, Streams())
     slab_gb = 16 * 4096 / (1 << 30)
@@ -184,6 +184,10 @@ def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
                     "size_gb": slab_gb,
                     "use_direct_io": False,
                 }
+            ),
+            "--l2-adapter",
+            json.dumps(
+                {"type": "gds", "file_location": str(tmp_path), "load_mode": "borrow"}
             ),
             # DRAM is only a buffer, so every later request is served from L2.
             "--l2-store-policy",

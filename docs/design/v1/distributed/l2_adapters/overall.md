@@ -169,7 +169,6 @@ tasks across multiple adapters, use the composite key `(adapter_index, task_id)`
 ```
 get_memory_tags() -> MemoryTags                      # adapter instance
 get_wanted_l1_memory_tags() -> tuple[MemoryTags, ...]  # adapter config
-get_store_source_l1_memory_tags() -> tuple[MemoryTags, ...]  # adapter config
 ```
 
 - **Own tags:** every adapter declares the segment and residency of the medium

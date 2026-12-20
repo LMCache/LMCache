@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The gds L2 adapter: host writes into a slab file, loads as borrowed views
-that the NVMe DMA engine reads. Runs on the CPU with a fake GDS backend that
-keeps its slab in a real file."""
+"""The gds L2 adapter's two entries of one slab: the store entry writes host
+objects into the slab file, the borrow entry lends them as views that the
+NVMe DMA engine reads. Runs on the CPU with a fake GDS backend that keeps its
+slab in a real file."""
 
 # Standard
 from collections.abc import Iterator
@@ -140,14 +141,27 @@ def _read(view: BorrowedMemoryObj) -> torch.Tensor:
     return region
 
 
-def _make_adapter(directory: Path, pages: int = 64, **fields) -> GdsL2Adapter:
-    config = GdsL2AdapterConfig(
-        file_location=str(directory),
-        size_gb=pages * PAGE / (1 << 30),
-        use_direct_io=False,
-        **fields,
+Slab = tuple[GdsL2Adapter, GdsL2Adapter]
+
+
+def _open(directory: Path, pages: int = 64) -> Slab:
+    """Open a slab's store entry and its borrow entry, in config order."""
+    store = GdsL2Adapter(
+        GdsL2AdapterConfig(
+            file_location=str(directory),
+            size_gb=pages * PAGE / (1 << 30),
+            use_direct_io=False,
+        )
     )
-    return GdsL2Adapter(config)
+    borrow = GdsL2Adapter(
+        GdsL2AdapterConfig(file_location=str(directory), load_mode="borrow")
+    )
+    return store, borrow
+
+
+def _close(slab: Slab) -> None:
+    for entry in slab:
+        entry.close()
 
 
 @pytest.fixture(autouse=True)
@@ -157,149 +171,129 @@ def _fake_gds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def adapter(tmp_path: Path) -> Iterator[GdsL2Adapter]:
-    result = _make_adapter(tmp_path)
+def slab(tmp_path: Path) -> Iterator[Slab]:
+    result = _open(tmp_path)
     yield result
-    result.close()
+    _close(result)
 
 
-def test_a_stored_object_is_read_back_through_a_view(adapter):
-    """The bytes written from host memory are the bytes the engine reads at
-    the view's slab address."""
+def test_a_stored_object_is_read_back_through_views(slab):
+    """The bytes the store entry wrote from host memory are the bytes the
+    engine reads at the slab address of the borrow entry's views."""
+    store, borrow = slab
     keys = [_key(0), _key(1)]
-    assert _store(adapter, keys, [_host_object(7), _host_object(9)]) == 2 * SIZE
-    views = [_borrow(adapter, key) for key in keys]
+    assert _store(store, keys, [_host_object(7), _host_object(9)]) == 2 * SIZE
+    views = [_borrow(borrow, key) for key in [*keys, _key(0)]]
     assert all(view.is_valid() for view in views)
     assert torch.equal(_read(views[0]), torch.full((SIZE,), 7, dtype=torch.uint8))
     assert torch.equal(_read(views[1]), torch.full((SIZE,), 9, dtype=torch.uint8))
-    for view in views:
+    # The shadow L1 lets a resident view adopt the lease of a second one.
+    assert views[0].same_bytes(views[2])
+    views[0].release()
+    assert views[2].is_valid()
+    for view in views[1:]:
         view.release()
 
 
-def test_a_view_resolves_to_the_adapters_slab(adapter):
-    _store(adapter, [_key(0)], [_host_object(1)])
-    view = _borrow(adapter, _key(0))
-    slab, slab_obj = gds_context.resolve_slab_object(view)
-    assert slab.slab_path == adapter.report_status()["slab_path"]
-    assert slab_obj.get_size() == SIZE
-    assert slab.supports_aligned_transfer(slab_obj)
-    view.release()
-
-
-def test_lookup_hits_only_stored_keys(adapter):
-    _store(adapter, [_key(0)], [_host_object(1)])
-    assert _lookup(adapter, [_key(5), _key(0)]) == [1]
-    adapter.submit_unlock([_key(0)])
-
-
-def test_a_load_without_a_reservation_or_of_another_size_is_a_miss(adapter):
-    _store(adapter, [_key(0)], [_host_object(1)])
+def test_only_the_borrow_entry_hits_and_a_load_needs_its_reservation(slab):
+    """The store entry never hits, so no load copies slab bytes into its L1."""
+    store, borrow = slab
+    _store(store, [_key(0)], [_host_object(1)])
+    assert _lookup(store, [_key(0)]) == []
     (unreserved,) = _placeholders(1)
-    assert _load(adapter, [_key(0)], [unreserved]) == []
+    assert _load(borrow, [_key(0)], [unreserved]) == []
     assert not unreserved.is_bound
-    assert _lookup(adapter, [_key(0)]) == [0]
+    assert _lookup(borrow, [_key(5), _key(0)]) == [1]
     (other_size,) = _placeholders(1, SIZE + 1)
-    assert _load(adapter, [_key(0)], [other_size]) == []
+    assert _load(borrow, [_key(0)], [other_size]) == []
     assert not other_size.is_bound
-    adapter.submit_unlock([_key(0)])
+    borrow.submit_unlock([_key(0)])
 
 
-def test_two_views_of_a_key_are_the_same_bytes(adapter):
-    """The shadow L1 lets a resident view adopt the lease of a second one."""
-    _store(adapter, [_key(0)], [_host_object(1)])
-    first = _borrow(adapter, _key(0))
-    second = _borrow(adapter, _key(0))
-    assert first.same_bytes(second)
-    first.release()
-    assert second.is_valid()
-    second.release()
-
-
-def test_store_reports_events_and_usage(adapter):
+def test_the_store_entry_reports_events_and_usage(slab):
+    """Eviction runs on the store entry, so it also hears of a borrow."""
+    store, borrow = slab
     listener = _Listener()
-    adapter.register_listener(listener)
-    _store(adapter, [_key(0)], [_host_object(1)])
+    store.register_listener(listener)
+    _store(store, [_key(0)], [_host_object(1)])
     assert listener.stored == [_key(0)]
-    assert adapter.get_usage().total_bytes_used == SIZE
-    view = _borrow(adapter, _key(0))
+    assert store.get_usage().total_bytes_used == SIZE
+    _borrow(borrow, _key(0)).release()
     assert listener.accessed == [_key(0)]
-    view.release()
     # A key that is stored already is not written again.
-    assert _store(adapter, [_key(0)], [_host_object(2)]) == 0
-    assert adapter.report_status()["stored_object_count"] == 1
+    assert _store(store, [_key(0)], [_host_object(2)]) == 0
+    assert store.report_status()["stored_object_count"] == 1
 
 
 def test_delete_keeps_the_bytes_of_a_live_view(tmp_path):
     """A deleted key misses at once, but its slab space is reused only after
     the last view of it is released."""
-    adapter = _make_adapter(tmp_path, pages=2)
+    store, borrow = slab = _open(tmp_path, pages=2)
     listener = _Listener()
-    adapter.register_listener(listener)
-    _store(adapter, [_key(0)], [_host_object(3)])
-    view = _borrow(adapter, _key(0))
-    adapter.delete([_key(0)])
+    store.register_listener(listener)
+    _store(store, [_key(0)], [_host_object(3)])
+    view = _borrow(borrow, _key(0))
+    store.delete([_key(0)])
     assert listener.deleted == [_key(0)]
-    assert adapter.get_usage().total_bytes_used == 0
-    assert _lookup(adapter, [_key(0)]) == []
-    # The slab holds one object, and the view still pins its space.
-    assert _store(adapter, [_key(1)], [_host_object(4)]) == 0
+    assert store.get_usage().total_bytes_used == 0
+    assert _lookup(borrow, [_key(0)]) == []
+    # The slab holds one object, and the view still pins its space: the
+    # store is skipped as for any full slab.
+    assert _store(store, [_key(1)], [_host_object(4)]) == 0
     assert view.is_valid()
     assert torch.equal(_read(view), torch.full((SIZE,), 3, dtype=torch.uint8))
     view.release()
-    assert _store(adapter, [_key(1)], [_host_object(4)]) == SIZE
-    adapter.close()
+    assert _store(store, [_key(1)], [_host_object(4)]) == SIZE
+    _close(slab)
 
 
 def test_an_unlocked_reservation_no_longer_pins_a_deleted_key(tmp_path):
-    adapter = _make_adapter(tmp_path, pages=2)
-    _store(adapter, [_key(0)], [_host_object(3)])
-    assert _lookup(adapter, [_key(0)]) == [0]
-    adapter.delete([_key(0)])
+    store, borrow = slab = _open(tmp_path, pages=2)
+    _store(store, [_key(0)], [_host_object(3)])
+    assert _lookup(borrow, [_key(0)]) == [0]
+    store.delete([_key(0)])
     (placeholder,) = _placeholders(1)
-    assert _load(adapter, [_key(0)], [placeholder]) == []
-    assert _store(adapter, [_key(1)], [_host_object(4)]) == 0
-    adapter.submit_unlock([_key(0)])
-    assert _store(adapter, [_key(1)], [_host_object(4)]) == SIZE
-    adapter.close()
-
-
-def test_a_full_slab_skips_the_store(tmp_path):
-    adapter = _make_adapter(tmp_path, pages=2)
-    assert _store(adapter, [_key(0)], [_host_object(1)]) == SIZE
-    assert _store(adapter, [_key(1)], [_host_object(2)]) == 0
-    assert _lookup(adapter, [_key(1)]) == []
-    adapter.close()
+    assert _load(borrow, [_key(0)], [placeholder]) == []
+    assert _store(store, [_key(1)], [_host_object(4)]) == 0
+    borrow.submit_unlock([_key(0)])
+    assert _store(store, [_key(1)], [_host_object(4)]) == SIZE
+    _close(slab)
 
 
 def test_close_refuses_while_a_view_is_live(tmp_path):
-    adapter = _make_adapter(tmp_path)
-    _store(adapter, [_key(0)], [_host_object(1)])
-    view = _borrow(adapter, _key(0))
+    store, borrow = _open(tmp_path)
+    _store(store, [_key(0)], [_host_object(1)])
+    view = _borrow(borrow, _key(0))
+    # The slab outlives its store entry while the borrow entry is open.
+    store.close()
     with pytest.raises(RuntimeError, match="live views"):
-        adapter.close()
+        borrow.close()
+    assert torch.equal(_read(view), torch.full((SIZE,), 1, dtype=torch.uint8))
     view.release()
-    adapter.close()
+    borrow.close()
     assert not view.is_valid()
     with pytest.raises(ValueError, match="No GDS slab"):
         gds_context.resolve_slab_object(view)
 
 
-def test_only_one_slab_per_process(adapter, tmp_path):
+def test_a_borrow_entry_needs_its_slabs_store_entry(slab, tmp_path):
     other = tmp_path / "other"
     other.mkdir()
+    with pytest.raises(ValueError, match="store entry"):
+        GdsL2Adapter(GdsL2AdapterConfig(file_location=str(other), load_mode="borrow"))
     with pytest.raises(ValueError, match="one GDS"):
-        _make_adapter(other)
+        _open(other)
 
 
 def test_the_slab_must_be_a_file(monkeypatch, tmp_path):
     monkeypatch.setattr(gds_context, "create_backend", lambda name: FakeBackend())
     with pytest.raises(ValueError, match="file slab"):
-        _make_adapter(tmp_path)
+        _open(tmp_path)
     # The refused slab is closed again.
     assert not gds_context.live_gds_contexts()
 
 
-def test_config_parses_and_wants_the_gds_shadow_l1(adapter):
+def test_config_parses_and_each_entry_wants_its_l1(slab):
     assert get_l2_adapter_config_class("gds") is GdsL2AdapterConfig
     config = GdsL2AdapterConfig.from_dict(
         {"file_location": "/slab", "size_gb": 2, "io_concurrency": 4}
@@ -307,10 +301,16 @@ def test_config_parses_and_wants_the_gds_shadow_l1(adapter):
     assert config.size_in_bytes == 2 << 30
     assert config.gds_config.io_concurrency == 4
     assert config.gds_config.use_direct_io
-    assert config.get_wanted_l1_memory_tags() == (
+    assert MemorySegment.DRAM in [
+        tags.segment for tags in config.get_wanted_l1_memory_tags()
+    ]
+    borrow = GdsL2AdapterConfig.from_dict(
+        {"file_location": "/slab", "load_mode": "borrow"}
+    )
+    assert borrow.get_wanted_l1_memory_tags() == (
         MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
     )
-    assert adapter.get_memory_tags() == MemoryTags(
+    assert slab[0].get_memory_tags() == MemoryTags(
         MemorySegment.GDS, MemoryResidency.LOCAL
     )
 
@@ -322,7 +322,9 @@ def test_config_parses_and_wants_the_gds_shadow_l1(adapter):
         {"file_location": "/slab"},
         {"file_location": "/slab", "size_gb": 0},
         {"file_location": "/slab", "size_gb": 1, "io_concurrency": 5},
-        {"file_location": "/slab", "size_gb": 1, "num_workers": 0},
+        {"file_location": "/slab", "size_gb": 1, "load_mode": "copy"},
+        # The slab's settings belong to its store entry.
+        {"file_location": "/slab", "size_gb": 1, "load_mode": "borrow"},
     ],
 )
 def test_config_rejects_bad_fields(fields):

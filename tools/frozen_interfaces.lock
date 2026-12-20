@@ -313,7 +313,6 @@ module lmcache/v1/distributed/storage_controllers/utils.py
     @property def type_name(self) -> str doc=704f0bb17074
   non-frozen class MapState
   non-frozen def resolve_l1_affinity
-  non-frozen def resolve_store_l1_affinity
 
 module lmcache/v1/distributed/storage_controllers/write_policy.py
   non-frozen class DefaultWritePolicy

@@ -297,9 +297,7 @@ L2 affinity is resolved from memory tags (see `memory_tags.md`): each adapter's
 config lists the L1 memory tags it wants, most preferred first, and
 `resolve_l1_affinity` picks the first L1 in placement order that has the most
 preferred matching tags. Stores and serde use that L1, and prefetch reloads
-allocate there. An adapter config may name another L1 as its store source
-(`resolve_store_l1_affinity`); the adapter is then attached to that L1's
-store controller. There is no pluggable affinity policy. An adapter that no L1
+allocate there. There is no pluggable affinity policy. An adapter that no L1
 matches, such as a host-buffer adapter in a GDS-only server, is rejected, and
 so is a borrower without a configured shadow L1 of its segment. Runtime
 adapter attachment updates the controller's mapping on its own loop thread;
