@@ -45,10 +45,9 @@ def _key(i: int, long_names: bool) -> ObjectKey:
 def _install(crash_op: str, crash_at: int, mode: str) -> None:
     """Crash on the Nth logical filesystem call of one kind.
 
-    Store now runs its path/exists/open/replace calls on the adapter's executor
-    thread through ``os``; delete still goes through the ``aiofiles`` coroutine
-    wrappers. Patch the family the mode actually uses so one call still counts
-    as one operation, not as the ``os`` call a wrapper happens to make.
+    Both store and delete run their filesystem calls on executor threads
+    through ``os``; patch the family the mode actually uses so one call still
+    counts as one operation.
     """
 
     counts: dict[str, int] = {}
@@ -68,15 +67,8 @@ def _install(crash_op: str, crash_at: int, mode: str) -> None:
         os.replace = wrap("replace", os.replace)
         return
 
-    # Third Party
-    import aiofiles
-    import aiofiles.os
-
-    aiofiles.os.path.exists = wrap("exists", aiofiles.os.path.exists)
-    aiofiles.open = wrap("open", aiofiles.open)
-    aiofiles.os.replace = wrap("replace", aiofiles.os.replace)
-    aiofiles.os.stat = wrap("stat", aiofiles.os.stat)
-    aiofiles.os.unlink = wrap("unlink", aiofiles.os.unlink)
+    os.stat = wrap("stat", os.stat)
+    os.unlink = wrap("unlink", os.unlink)
 
 
 def main() -> int:

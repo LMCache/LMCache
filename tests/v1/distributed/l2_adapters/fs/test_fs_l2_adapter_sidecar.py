@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 import os
+import threading
 import time
 
 # Third Party
@@ -215,4 +216,71 @@ def test_data_without_sidecar_stays_a_skip(
     _store_and_wait(adp, [key], [b"y" * 16])
 
     assert data.read_bytes() == b"x" * 16
+    assert not sidecar.exists()
+
+
+def test_delete_waits_for_an_in_flight_store_rename(
+    adapter: tuple[FSL2Adapter, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delete racing the data and sidecar renames leaves no orphan sidecar.
+
+    The store publishes the data first and the sidecar second. Without a lock
+    shared with delete, delete can remove the data while the store is between
+    the two renames, and the store then publishes a sidecar whose data is gone.
+    """
+    adp, root = adapter
+    key = _long_key()
+    data, sidecar = _paths(root, key)
+    data_renamed = threading.Event()
+    release_store = threading.Event()
+    real_replace = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        real_replace(src, dst, *args, **kwargs)
+        if Path(dst) == data:
+            data_renamed.set()
+            if not release_store.wait(10):
+                raise TimeoutError("test did not release the store")
+        return None
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    store_errors: list[Exception] = []
+    delete_errors: list[Exception] = []
+
+    def store() -> None:
+        try:
+            _store_and_wait(adp, [key], [b"x" * 16])
+        except Exception as exc:
+            store_errors.append(exc)
+
+    def delete() -> None:
+        try:
+            adp.delete([key])
+        except Exception as exc:
+            delete_errors.append(exc)
+
+    store_thread = threading.Thread(target=store)
+    store_thread.start()
+    delete_thread: threading.Thread | None = None
+    blocked = False
+    try:
+        assert data_renamed.wait(5), "store did not reach the data rename"
+        delete_thread = threading.Thread(target=delete)
+        delete_thread.start()
+        # With the key lock shared with store publication, delete must stay
+        # blocked until the sidecar is in place and the store releases the lock.
+        delete_thread.join(timeout=0.2)
+        blocked = delete_thread.is_alive()
+    finally:
+        release_store.set()
+        store_thread.join(timeout=10)
+        if delete_thread is not None:
+            delete_thread.join(timeout=10)
+
+    assert not store_thread.is_alive(), store_errors
+    assert delete_thread is not None
+    assert not delete_thread.is_alive(), delete_errors
+    assert blocked, "delete completed while the store held the key lock"
+    assert not data.exists()
     assert not sidecar.exists()
