@@ -102,8 +102,7 @@ class DeviceOps:
         no-op. Backends whose production path cannot run on the torch baseline
         override this and raise
         :class:`~lmcache.v1.common.errors.NativeOpsUnavailableError` when the
-        extension cannot be loaded. The server startup path calls this before
-        it uses device operations.
+        extension cannot be loaded.
         """
 
     def bind_native(self, module: object, *, skip: Collection[str] = ()) -> None:

@@ -445,9 +445,6 @@ class LMCacheDrivenTransferModule(
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "engine_driven":
             return None
-        # The server issues the device transfers itself, so the active device's
-        # compiled ops are required here. The client wheel omits them and is
-        # not affected because this module ships only in the full wheel.
         device_ops.require_native()
         module = cls(
             build_ctx.engine_context,
