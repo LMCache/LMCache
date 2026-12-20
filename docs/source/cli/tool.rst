@@ -405,7 +405,11 @@ Options
      - Print a machine-readable JSON report. ``--format json`` does the same.
    * - ``--output PATH``
      - Write the report to ``PATH``. Must resolve to a location outside the
-       scanned directory (and outside ``--tmp-dir`` when set).
+       scanned directory (and outside ``--tmp-dir`` when set). Regular report
+       files are written via a temporary file and atomically replaced, so the
+       output directory must allow creating and renaming files. Newly created
+       files default to mode ``0600``; existing writable regular files keep
+       their permission bits.
 
 The command needs the full ``lmcache`` install, because it decodes object keys
 with the shared codec; the lightweight ``lmcache-cli`` wheel does not ship it.

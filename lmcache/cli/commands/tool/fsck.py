@@ -79,6 +79,19 @@ def _matching_protected_root(
     return None
 
 
+def _reject_if_protected(
+    path: Path,
+    output_display: str,
+    protected: list[tuple[tuple[int, int], str]],
+) -> None:
+    """Raise ``ValueError`` if ``path`` or an ancestor matches a protected root."""
+    matched = _matching_protected_root(path, protected)
+    if matched is not None:
+        raise ValueError(
+            f"--output path must be outside the {matched}: {output_display}"
+        )
+
+
 def _has_non_leaf_tail(raw: str) -> bool:
     """Return whether ``raw`` ends with a separator, ``.``, or ``..``."""
     if raw.endswith(os.sep) or (os.altsep is not None and raw.endswith(os.altsep)):
@@ -91,7 +104,13 @@ def _raise_if_missing_under_protected(
     output_display: str,
     protected: list[tuple[tuple[int, int], str]],
 ) -> None:
-    """Raise ``ValueError`` if a missing path without ``..`` lies in a root.
+    """Raise ``ValueError`` if a missing suffix under a protected root has no ``..``.
+
+    Walks upward from ``missing_raw`` until an existing directory is reached.
+    If ``..`` appears in the missing suffix (for example ``missing/../report``),
+    returns so the caller preserves ``FileNotFoundError``. Valid ``..`` segments
+    before the missing suffix (for example ``cache/sub/../nested/report``) are
+    resolved by the OS and checked against ``protected``.
 
     Args:
         missing_raw: Path whose ``os.stat`` raised ``FileNotFoundError``.
@@ -100,27 +119,32 @@ def _raise_if_missing_under_protected(
             scanned directory and any valid ``--tmp-dir``.
 
     Raises:
-        ValueError: If the nearest existing ancestor matches a protected root.
+        ValueError: If the nearest existing ancestor matches a protected root
+            and no ``..`` appears in the missing tail.
     """
-    if ".." in Path(missing_raw).parts:
-        return
     probe = missing_raw.rstrip(os.sep)
     if os.altsep:
         probe = probe.rstrip(os.altsep)
+    missing_tail: list[str] = []
     while True:
         candidate = probe or "."
-        if os.path.exists(candidate):
-            resolved = Path(os.path.realpath(candidate, strict=True))
-            matched = _matching_protected_root(resolved, protected)
-            if matched is not None:
-                raise ValueError(
-                    f"--output path must be outside the {matched}: {output_display}"
-                ) from None
+        try:
+            st = os.stat(candidate)
+        except FileNotFoundError:
+            missing_tail.append(os.path.basename(probe))
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                return
+            probe = parent
+            continue
+        except OSError:
             return
-        parent = os.path.dirname(probe)
-        if parent == probe:
+
+        if ".." in missing_tail or not stat.S_ISDIR(st.st_mode):
             return
-        probe = parent
+        resolved = Path(os.path.realpath(candidate, strict=True))
+        _reject_if_protected(resolved, output_display, protected)
+        return
 
 
 def _validate_output_path(
@@ -130,11 +154,13 @@ def _validate_output_path(
 ) -> Path:
     """Resolve ``output`` via the OS and verify it lies outside the scanned tree.
 
-    Delegates directory traversal and permission checks to ``os.stat`` and
-    ``os.path.realpath(..., strict=True)`` while allowing only a missing leaf
-    filename (and following leaf symlinks up to ``_MAX_SYMLINK_HOPS``).
-    Containment is checked by ``(st_dev, st_ino)`` identity against
-    ``scan_root`` and any valid ``tmp_dir``.
+    First probes the full raw path with ``os.stat`` so OS-wide limits (such as
+    total symlink depth, trailing-slash semantics, and search permissions) are
+    enforced identically to ``open()``. Only when ``os.stat`` raises
+    ``FileNotFoundError`` does it inspect the parent directory to allow a
+    missing leaf filename (or follow a dangling leaf symlink up to
+    ``_MAX_SYMLINK_HOPS``). Containment is checked by ``(st_dev, st_ino)``
+    identity against ``scan_root`` and any valid ``tmp_dir``.
 
     Args:
         output: Requested ``--output`` file path (raw string or ``Path``).
@@ -148,7 +174,7 @@ def _validate_output_path(
         ValueError: If ``output`` resolves to ``scan_root``, inside
             ``scan_root``, or inside a valid ``tmp_dir``.
         OSError: If traversal fails (missing/non-directory component,
-            permission denied, or symlink loop).
+            permission denied, or symlink limit exceeded).
     """
     raw = os.fspath(output)
     output_display = raw
@@ -166,19 +192,18 @@ def _validate_output_path(
                     protected.append((tmp_id, "scanned tmp directory"))
 
     for _ in range(_MAX_SYMLINK_HOPS + 1):
-        if _has_non_leaf_tail(raw):
-            try:
-                os.stat(raw)
-            except FileNotFoundError:
-                _raise_if_missing_under_protected(raw, output_display, protected)
-                raise
+        try:
+            os.stat(raw)
+        except FileNotFoundError:
+            pass
+        else:
             resolved = Path(os.path.realpath(raw, strict=True))
-            matched = _matching_protected_root(resolved, protected)
-            if matched is not None:
-                raise ValueError(
-                    f"--output path must be outside the {matched}: {output_display}"
-                )
+            _reject_if_protected(resolved, output_display, protected)
             return resolved
+
+        if _has_non_leaf_tail(raw):
+            _raise_if_missing_under_protected(raw, output_display, protected)
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw)
 
         parent_raw, leaf = os.path.split(raw)
         parent_dir = parent_raw or "."
@@ -197,11 +222,7 @@ def _validate_output_path(
         try:
             leaf_st = candidate.lstat()
         except FileNotFoundError:
-            matched = _matching_protected_root(resolved_parent, protected)
-            if matched is not None:
-                raise ValueError(
-                    f"--output path must be outside the {matched}: {output_display}"
-                ) from None
+            _reject_if_protected(resolved_parent, output_display, protected)
             return candidate
 
         if stat.S_ISLNK(leaf_st.st_mode):
@@ -213,11 +234,7 @@ def _validate_output_path(
             )
             continue
 
-        matched = _matching_protected_root(candidate, protected)
-        if matched is not None:
-            raise ValueError(
-                f"--output path must be outside the {matched}: {output_display}"
-            )
+        _reject_if_protected(candidate, output_display, protected)
         return candidate
 
     raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), output_display)
@@ -419,25 +436,29 @@ class FsckCommand(BaseCommand):
             )
             sys.exit(EXIT_USAGE)
 
+        try:
+            root_st = os.stat(args.path)
+        except (FileNotFoundError, NotADirectoryError):
+            scan_root_is_dir = False
+        except OSError as exc:
+            print(f"fsck: scan failed: {exc}", file=sys.stderr)
+            sys.exit(EXIT_IO_ERROR)
+        else:
+            scan_root_is_dir = stat.S_ISDIR(root_st.st_mode)
+
         output = getattr(args, "output", None)
         output_path: Path | None = None
-        if output:
+        if output and scan_root_is_dir:
             try:
-                scan_root_is_dir = Path(args.path).is_dir()
+                output_path = _validate_output_path(
+                    output, args.path, tmp_dir=args.tmp_dir
+                )
+            except ValueError as exc:
+                print(f"fsck: {exc}", file=sys.stderr)
+                sys.exit(EXIT_USAGE)
             except OSError as exc:
-                print(f"fsck: scan failed: {exc}", file=sys.stderr)
+                print(f"fsck: cannot write report: {exc}", file=sys.stderr)
                 sys.exit(EXIT_IO_ERROR)
-            if scan_root_is_dir:
-                try:
-                    output_path = _validate_output_path(
-                        output, args.path, tmp_dir=args.tmp_dir
-                    )
-                except ValueError as exc:
-                    print(f"fsck: {exc}", file=sys.stderr)
-                    sys.exit(EXIT_USAGE)
-                except OSError as exc:
-                    print(f"fsck: cannot write report: {exc}", file=sys.stderr)
-                    sys.exit(EXIT_IO_ERROR)
 
         try:
             report = scan_fs_directory(args.path, tmp_dir=args.tmp_dir)

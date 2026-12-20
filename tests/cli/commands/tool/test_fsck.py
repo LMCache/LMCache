@@ -337,11 +337,75 @@ def test_output_preserves_existing_file_permissions_and_rejects_readonly(
         readonly.chmod(0o644)
 
 
-def test_scan_root_os_errors_exit_three_with_output(
+def test_output_rejects_missing_nested_paths_after_valid_dotdot(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    (cache_dir / "sub").mkdir(parents=True)
+    _write_key(cache_dir)
+
+    for inside_target in (
+        cache_dir / "sub" / ".." / "nested" / "report.txt",
+        cache_dir / ".." / "cache" / "nested" / "report.txt",
+    ):
+        assert _run(_args(cache_dir, output=str(inside_target))) == 2
+        assert "--output" in capsys.readouterr().err
+
+    missing_parent = cache_dir / "missing" / ".." / "report.txt"
+    assert _run(_args(cache_dir, output=str(missing_parent))) == 3
+    assert "cannot write report" in capsys.readouterr().err
+    assert not (cache_dir / "report.txt").exists()
+
+
+def test_output_rejects_path_exceeding_os_symlink_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    existing = tmp_path / "existing.txt"
+    existing.write_text("keep-me")
+
+    # Build two symlink chains that individually stay under SYMLOOP_MAX but
+    # exceed the OS symlink traversal limit when combined as dir_chain/file_chain.
+    prev_dir = Path(".")
+    for idx in range(25):
+        link = tmp_path / f"dir_link_{idx}"
+        link.symlink_to(prev_dir)
+        prev_dir = Path(link.name)
+
+    prev_file = Path(existing.name)
+    for idx in range(25):
+        link = tmp_path / f"file_link_{idx}"
+        link.symlink_to(prev_file)
+        prev_file = Path(link.name)
+
+    combined = tmp_path / prev_dir / prev_file
+    assert _run(_args(cache_dir, output=str(combined))) == 3
+    assert "cannot write report" in capsys.readouterr().err
+    assert existing.read_text() == "keep-me"
+
+
+def test_scan_root_os_errors_exit_three_with_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     out_file = tmp_path / "report.txt"
     too_long = str(tmp_path / ("a" * 5000))
+
+    # Python 3.14's Path.is_dir() converts all OSError instances to False.
+    # Mirror that behavior so this test protects Python 3.14 on older runtimes.
+    orig_is_dir = Path.is_dir
+
+    def py314_is_dir(self: Path) -> bool:
+        try:
+            return orig_is_dir(self)
+        except OSError:
+            return False
+
+    monkeypatch.setattr(Path, "is_dir", py314_is_dir)
 
     assert _run(_args(too_long, output=str(out_file))) == 3
     assert "scan failed" in capsys.readouterr().err
