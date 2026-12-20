@@ -28,7 +28,10 @@ from lmcache import torch_dev, torch_device_type
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
+from lmcache.v1.distributed.memory_manager import (
+    GDSL1MemoryManager,
+    ShadowL1MemoryManager,
+)
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector._gds_backends import create_backend
 from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend
@@ -38,7 +41,7 @@ from lmcache.v1.gpu_connector.gds_context import (
     get_gds_context,
     initialize_gds_context,
 )
-from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 
 
 def _fake_stream(handle: int):
@@ -624,6 +627,47 @@ def test_l1_context_routes_by_owner_and_limits_process_slabs(monkeypatch, backen
         gds_context.get_l1_gds_context(owner)
     gds_context.initialize_l1_gds_context(owner + 1, config)
     gds_context.close_l1_gds_context(owner + 1)
+
+
+def test_a_borrowed_slab_is_resolved_by_source_and_is_the_only_slab(
+    monkeypatch, backend
+):
+    """A view is read from the slab opened for its source, and that slab
+    counts against the one-slab limit like an L1's."""
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: backend)
+    backend.name = "test"
+    backend.open_slab.return_value.path = "/test/slab"
+    config = GdsL1Config("/test", 4096)
+    layout = MemoryLayoutDesc([torch.Size([5000])], [torch.uint8])
+    _, (view, other, unbound) = ShadowL1MemoryManager().allocate(layout, 3)
+    lease = (lambda: True, lambda: None)
+    view.bind(lease, address=8192, source="test://views")
+    other.bind(lease, address=0, source="test://elsewhere")
+    slab = gds_context.open_borrowed_gds_slab("test://views", config)
+    try:
+        assert slab.slab_path == "/test/slab"
+        resolved, slab_obj = gds_context.resolve_slab_object(view)
+        assert resolved is slab
+        assert slab in gds_context.live_gds_contexts()
+        # The view's slab space: its address, padded to the slab's alignment.
+        assert (slab_obj.slab_offset, slab_obj.get_size()) == (8192, 5000)
+        assert slab_obj.get_physical_size() == 8192
+        assert slab.supports_aligned_transfer(slab_obj)
+        for not_in_the_slab in (other, unbound):
+            with pytest.raises(ValueError, match="No GDS slab"):
+                gds_context.resolve_slab_object(not_in_the_slab)
+        with pytest.raises(ValueError, match="Not a GDS slab object"):
+            gds_context.resolve_slab_object(Mock(spec=MemoryObj))
+        with pytest.raises(ValueError, match="one GDS"):
+            gds_context.initialize_l1_gds_context(9001, config)
+        with pytest.raises(ValueError, match="one GDS"):
+            gds_context.open_borrowed_gds_slab("test://second", config)
+    finally:
+        gds_context.close_borrowed_gds_slab("test://views")
+    backend.close_driver.assert_called_once()
+    with pytest.raises(ValueError, match="No GDS slab"):
+        gds_context.resolve_slab_object(view)
+    gds_context.close_borrowed_gds_slab("test://views")
 
 
 @requires_gds

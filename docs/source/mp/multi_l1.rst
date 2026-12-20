@@ -81,7 +81,8 @@ TTLs must be positive integers. Unknown fields are rejected.
    * - ``SHADOW``
      - Required ``segment`` (``dram``, ``cxl`` or ``gds``): an index of a
        peer's KV bytes served in place by a borrowing L2 adapter, such as
-       GPU-direct P2P (see :doc:`p2p`). It owns no memory, so it takes no
+       GPU-direct P2P (see :doc:`p2p`), or of a local slab's bytes (see
+       :doc:`l2_storage/gds`). It owns no memory, so it takes no
        ``size_gb`` or ``eviction``, costs nothing while no borrower is
        attached, and cannot be the first manager, which receives the
        engine's writes.

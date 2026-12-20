@@ -187,6 +187,10 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
         """Return the wrapped adapter's wanted L1 memory tags."""
         return self.inner_config.get_wanted_l1_memory_tags()
 
+    def get_store_source_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the wrapped adapter's store source L1 memory tags."""
+        return self.inner_config.get_store_source_l1_memory_tags()
+
 
 # -----------------------------------------------------------------------------
 # Adapter (decorator)

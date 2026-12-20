@@ -72,6 +72,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L1ManagerDescriptor,
     L2AdapterDescriptor,
     resolve_l1_affinity,
+    resolve_store_l1_affinity,
 )
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     create_write_policy,
@@ -237,7 +238,7 @@ class StorageManager:
                 descriptors = [
                     d
                     for d in self._adapter_descriptors.values()
-                    if resolve_l1_affinity(d.config, self._l1_by_tag)
+                    if resolve_store_l1_affinity(d.config, self._l1_by_tag)
                     == manager.config.tag
                 ]
                 controller = StoreController(
@@ -1281,7 +1282,7 @@ class StorageManager:
             with self._adapters_lock:
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
-            owner = manager.l1_manager_id
+            owner = self._store_source(config)
             self._store_controllers[owner].add_adapter(adapter_id, adapter, descriptor)
             self._prefetch_controller.add_adapter(adapter_id, adapter, descriptor)
             if self._should_enable_l2_eviction(adapter, config.eviction_config):
@@ -1327,10 +1328,7 @@ class StorageManager:
             adapter = self._l2_adapters[adapter_id]
             if adapter_id not in self._closing_adapters:
                 deadline = time.monotonic() + timeout
-                affinity = resolve_l1_affinity(
-                    self._adapter_descriptors[adapter_id].config, self._l1_by_tag
-                )
-                owner = self._l1_by_tag[affinity].l1_manager_id
+                owner = self._store_source(self._adapter_descriptors[adapter_id].config)
                 store_done = self._store_controllers[owner].request_remove_adapter(
                     adapter_id
                 )
@@ -1646,6 +1644,15 @@ class StorageManager:
         with self._adapters_lock:
             return len(self._l2_adapters) > len(self._closing_adapters)
 
+    def _store_source(self, config: L2AdapterConfigBase) -> L1ManagerId:
+        """The L1 whose store controller feeds the adapter.
+
+        Raises:
+            ValueError: If no L1 has the adapter's store source memory tags.
+        """
+        tag = resolve_store_l1_affinity(config, self._l1_by_tag)
+        return self._l1_by_tag[tag].l1_manager_id
+
     def _build_l2_adapter(
         self,
         config: L2AdapterConfigBase,
@@ -1661,9 +1668,12 @@ class StorageManager:
             instance, and ``descriptor`` is its descriptor carrying that id.
 
         Raises:
-            ValueError: If no L1 has the memory tags the adapter wants.
+            ValueError: If no L1 has the memory tags the adapter wants, for
+                its buffers or as its store source.
         """
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
+        # Fail before the adapter opens anything.
+        self._store_source(config)
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(

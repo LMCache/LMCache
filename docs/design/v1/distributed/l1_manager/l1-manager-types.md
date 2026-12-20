@@ -142,7 +142,9 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   storage manager knows no borrower; the prefetch controller excludes `SHADOW`
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
-  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)).
+  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md))
+  and the `gds` adapter, whose views are of a local slab and have no TTL
+  ([../l2_adapters/gds.md](../l2_adapters/gds.md)).
 
 ## Addressing one L1
 

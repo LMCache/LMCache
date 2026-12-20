@@ -28,11 +28,15 @@ from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConf
 from lmcache.v1.distributed.l2_adapters.nixl_native_l2_adapter import (
     nixl_backend_memory_tags,
 )
-from lmcache.v1.distributed.storage_controllers.utils import resolve_l1_affinity
+from lmcache.v1.distributed.storage_controllers.utils import (
+    resolve_l1_affinity,
+    resolve_store_l1_affinity,
+)
 
 DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 CXL = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
 GDS = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
+GDS_VIEWS = MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW)
 LOCAL_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
 REMOTE_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
@@ -108,6 +112,29 @@ def test_resolve_raises_when_no_l1_has_wanted_tags() -> None:
 def test_default_wanted_l1_tags_prefer_dram_over_cxl() -> None:
     assert _mock_config().get_wanted_l1_memory_tags() == (DRAM, CXL)
     assert resolve_l1_affinity(_mock_config(), {"cxl": _l1(CXL)}) == "cxl"
+
+
+def test_stores_come_from_the_load_l1_unless_the_config_names_another() -> None:
+    l1s = {"dram": _l1(DRAM), "cxl": _l1(CXL), "views": _l1(GDS_VIEWS)}
+    assert resolve_store_l1_affinity(_mock_config(), l1s) == "dram"
+    cxl_first = _CxlFirstConfig(max_size_gb=1, mock_bandwidth_gb=10)
+    assert resolve_store_l1_affinity(cxl_first, l1s) == "cxl"
+
+    gds = _l2_config({"type": "gds", "file_location": "/slab", "size_gb": 1})
+    assert resolve_l1_affinity(gds, l1s) == "views"
+    assert resolve_store_l1_affinity(gds, l1s) == "dram"
+    assert resolve_store_l1_affinity(gds, {"cxl": _l1(CXL)}) == "cxl"
+    with pytest.raises(ValueError, match="No L1 has the memory tags.*'gds'"):
+        resolve_store_l1_affinity(gds, {"views": _l1(GDS_VIEWS)})
+
+    wrapped = _l2_config(
+        {
+            "type": "fault_inject",
+            "inner": {"type": "gds", "file_location": "/slab", "size_gb": 1},
+        }
+    )
+    assert resolve_l1_affinity(wrapped, l1s) == "views"
+    assert resolve_store_l1_affinity(wrapped, l1s) == "dram"
 
 
 def test_fault_inject_wants_inner_l1_tags() -> None:

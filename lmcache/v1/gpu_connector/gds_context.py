@@ -3,7 +3,9 @@
 
 The manager opens its slab before GPU cache contexts register staging buffers.
 Transfers resolve the context from the memory object's owner, and manager
-shutdown drains submissions before closing the slab. One slab per process is
+shutdown drains submissions before closing the slab. An L2 adapter may own
+the slab instead: its objects reach the GPU as borrowed views, resolved by
+their source. One slab per process is
 supported because native stream registration is process-wide. Unowned legacy
 objects retain the separately initialized singleton path.
 
@@ -27,7 +29,12 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.gpu_connector._gds_backends import create_backend
 from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
-from lmcache.v1.memory_management import GDSMemoryObject
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObj,
+    MemoryObjMetadata,
+)
 from lmcache.v1.platform import stream as platform_stream
 
 logger = init_logger(__name__)
@@ -48,6 +55,9 @@ class GdsIOError(RuntimeError):
 
 # L1 topology is established before GPU cache contexts register their buffers.
 _owner_contexts: dict[int, "GDSContext"] = {}
+# Slabs an L2 adapter owns, by the source its borrowed views are bound to,
+# each with the alignment of its allocations.
+_source_contexts: dict[str, tuple["GDSContext", int]] = {}
 _owner_contexts_lock = threading.Lock()
 
 
@@ -64,12 +74,92 @@ def initialize_l1_gds_context(owner: int, config: GdsL1Config) -> None:
         OSError: The backing storage cannot be opened.
     """
     with _owner_contexts_lock:
-        # cuFile stream registration is process-wide, not per slab.
-        if _owner_contexts or get_gds_context().initialized:
-            raise ValueError("Only one GDS L1 slab is supported per process")
+        _check_no_slab_locked()
         context = GDSContext()
         context.initialize(config)
         _owner_contexts[owner] = context
+
+
+def open_borrowed_gds_slab(source: str, config: GdsL1Config) -> "GDSContext":
+    """Open a slab whose objects reach the GPU as borrowed views.
+
+    Call before GPU staging buffers are registered. A view bound to source
+    is read from this slab at its address.
+
+    Args:
+        source: The source the slab's views are bound to; not empty.
+        config: Slab location and backend settings. Every view's slab space
+            starts on a multiple of align_bytes and is its size rounded up
+            to one.
+
+    Returns:
+        The slab's context.
+
+    Raises:
+        ValueError: Another GDS slab is already active in this process.
+        RuntimeError: The backend cannot initialize its slab or driver.
+        OSError: The backing storage cannot be opened.
+    """
+    with _owner_contexts_lock:
+        _check_no_slab_locked()
+        context = GDSContext()
+        context.initialize(config)
+        _source_contexts[source] = (context, config.align_bytes)
+        return context
+
+
+def close_borrowed_gds_slab(source: str) -> None:
+    """Drain and close a slab opened by open_borrowed_gds_slab.
+
+    Args:
+        source: The slab's source. Repeated closes are harmless.
+
+    Raises:
+        RuntimeError: Device synchronization fails; the slab stays open.
+    """
+    with _owner_contexts_lock:
+        entry = _source_contexts.get(source)
+        if entry is not None:
+            entry[0].close()
+            del _source_contexts[source]
+
+
+def resolve_slab_object(
+    memory_obj: MemoryObj,
+) -> tuple["GDSContext", GDSMemoryObject]:
+    """Return the slab that holds an object's bytes and the object's slab
+    space.
+
+    Args:
+        memory_obj: A GDS L1 object, or a borrowed view of a slab.
+
+    Returns:
+        The slab of the object's L1 and the object itself; for a view, the
+        slab of its source and a slab object at the view's address.
+
+    Raises:
+        ValueError: The object is neither, or its slab is not open.
+    """
+    if isinstance(memory_obj, GDSMemoryObject):
+        return get_l1_gds_context(memory_obj.get_l1_manager()), memory_obj
+    if not isinstance(memory_obj, BorrowedMemoryObj):
+        raise ValueError(f"Not a GDS slab object: {type(memory_obj).__name__}")
+    with _owner_contexts_lock:
+        if memory_obj.source not in _source_contexts:
+            raise ValueError(f"No GDS slab for source: {memory_obj.source!r}")
+        context, align = _source_contexts[memory_obj.source]
+    meta = memory_obj.metadata
+    return context, GDSMemoryObject(
+        MemoryObjMetadata(
+            shape=meta.shape,
+            dtype=meta.dtype,
+            address=meta.address,
+            phy_size=-(-memory_obj.get_size() // align) * align,
+            ref_count=0,
+            shapes=meta.shapes,
+            dtypes=meta.dtypes,
+        )
+    )
 
 
 def get_l1_gds_context(owner: int | None) -> "GDSContext":
@@ -110,9 +200,7 @@ def close_l1_gds_context(owner: int) -> None:
 
 def live_gds_contexts() -> list["GDSContext"]:
     """Return the initialized slab contexts of this process."""
-    with _owner_contexts_lock:
-        contexts = [get_gds_context(), *_owner_contexts.values()]
-    return [context for context in contexts if context.initialized]
+    return [context for context in _all_contexts() if context.initialized]
 
 
 def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
@@ -121,9 +209,7 @@ def register_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     Args:
         buffer: Contiguous, aligned staging buffer, after L1 initialization.
     """
-    with _owner_contexts_lock:
-        contexts = [get_gds_context(), *_owner_contexts.values()]
-    for context in contexts:
+    for context in _all_contexts():
         context.register_gpu_buffer(buffer)
 
 
@@ -133,10 +219,25 @@ def deregister_gds_gpu_buffer(buffer: torch.Tensor) -> None:
     Args:
         buffer: Buffer previously passed to register_gds_gpu_buffer.
     """
-    with _owner_contexts_lock:
-        contexts = [get_gds_context(), *_owner_contexts.values()]
-    for context in contexts:
+    for context in _all_contexts():
         context.deregister_gpu_buffer(buffer)
+
+
+def _all_contexts() -> list["GDSContext"]:
+    """The legacy singleton and every slab an L1 or an L2 adapter owns."""
+    with _owner_contexts_lock:
+        return [
+            get_gds_context(),
+            *_owner_contexts.values(),
+            *(context for context, _ in _source_contexts.values()),
+        ]
+
+
+def _check_no_slab_locked() -> None:
+    """Raise ValueError if a slab is open; call with the lock held."""
+    # cuFile stream registration is process-wide, not per slab.
+    if _owner_contexts or _source_contexts or get_gds_context().initialized:
+        raise ValueError("Only one GDS slab is supported per process")
 
 
 class SlabDirection(enum.Enum):
@@ -253,6 +354,11 @@ class GDSContext:
         if self._backend is None:
             raise RuntimeError("GDS context has no backend")
         return self._backend
+
+    @property
+    def slab_path(self) -> str:
+        """The path of the open slab; empty before initialize."""
+        return self._slab_path
 
     @property
     def io_concurrency(self) -> int:

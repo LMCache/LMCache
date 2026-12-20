@@ -874,15 +874,15 @@ class BorrowedMemoryObj(MemoryObj):
 
     @property
     def is_remote(self) -> bool:
-        """Whether the object reads its bytes into a device region; True once
-        bound."""
+        """Whether the borrower reads the bytes into a device region; False
+        before binding and for a view read at its address."""
         return self._read_many is not None
 
     def bind(
         self,
         lease: Lease,
         *,
-        read_many: "_ReadMany",
+        read_many: "_ReadMany | None" = None,
         address: int,
         source: str,
     ) -> None:
@@ -892,7 +892,8 @@ class BorrowedMemoryObj(MemoryObj):
             lease: The owner's reservation.
             read_many: ``(region_id, targets) -> PendingRead``: the
                 borrower's read of several objects it bound from this
-                source, see :meth:`read_many`.
+                source, see :meth:`read_many`. None when the transfer
+                engine reads the bytes at address from a local medium.
             address: The owner's address of the bytes.
             source: The owner, e.g. its transfer URL. One shadow serves every
                 peer, so ``source`` and ``address`` together tell two views of
@@ -941,10 +942,11 @@ class BorrowedMemoryObj(MemoryObj):
             lease has already ended.
 
         Raises:
-            RuntimeError: If the object is not bound.
+            RuntimeError: If the object is not bound, or was bound without
+                a read.
         """
         if self._read_many is None:
-            raise RuntimeError("BorrowedMemoryObj is not bound")
+            raise RuntimeError("BorrowedMemoryObj is not bound to a read")
         return self._read_many(region_id, targets)
 
     def replace_lease(self, lease: Lease) -> None:

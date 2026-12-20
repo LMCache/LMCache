@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NVMe DMA engine: objects held in a GDS slab.
+"""NVMe DMA engine: objects held in a GDS slab, or borrowed views of one.
 
 With the slab's io_concurrency set, the context overlaps the chunks of a
 run, each on its own slot stream in whole aligned pages. The overlap design
@@ -29,9 +29,9 @@ from lmcache.v1.gpu_connector.gds_context import (
     GdsIOError,
     SlabDirection,
     deregister_gds_gpu_buffer,
-    get_l1_gds_context,
     live_gds_contexts,
     register_gds_gpu_buffer,
+    resolve_slab_object,
 )
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
@@ -76,7 +76,7 @@ class NvmeDmaEngine(DMAEngine):
         """Queue one slab read or write per object on the current stream.
 
         Args:
-            memory_objs: Slab-backed objects (GDSMemoryObject).
+            memory_objs: GDS L1 objects or borrowed views of a slab.
             buffers: One registered staging region per object.
             direction: H2D reads the slab into the regions, D2H writes the
                 regions to the slab.
@@ -87,10 +87,8 @@ class NvmeDmaEngine(DMAEngine):
             else SlabDirection.WRITE
         )
         for memory_obj, buffer in zip(memory_objs, buffers, strict=True):
-            slab_obj = cast(GDSMemoryObject, memory_obj)
-            get_l1_gds_context(slab_obj.get_l1_manager()).transfer_async(
-                slab_obj, buffer, slab_direction
-            )
+            slab, slab_obj = resolve_slab_object(memory_obj)
+            slab.transfer_async(slab_obj, buffer, slab_direction)
 
 
 class _OneSlot(StagingBuffer):
@@ -628,9 +626,10 @@ class NvmeDmaContext(DMAContext):
             run_step=steps.append,
             chunk_range=transfer.chunk_range,
         )
-        slab = self._slab_for(transfer, steps, slots)
-        if slab is None:
+        overlapped = self._slab_for(transfer, steps, slots)
+        if overlapped is None:
             return False
+        slab, steps = overlapped
         is_h2d = transfer.direction == lmcache_native.TransferDirection.H2D
         # A chunk the caller queues next elsewhere may write the same block.
         in_order = is_h2d and not _destinations_are_unshared(
@@ -800,22 +799,26 @@ class NvmeDmaContext(DMAContext):
         transfer: BulkyTransfer,
         steps: Sequence[StepTransfer],
         slots: SlotStaging,
-    ) -> GDSContext | None:
-        """Return the one slab of the steps' objects if the run can overlap."""
-        objs = [obj for step in steps for obj in step.memory_objs]
-        if len(objs) != len(steps) or not steps:
+    ) -> tuple[GDSContext, list[StepTransfer]] | None:
+        """Return the one slab of the steps' objects and the steps on its
+        slab objects, if the run can overlap."""
+        if not steps or any(len(step.memory_objs) != 1 for step in steps):
             return None
-        if not all(isinstance(obj, GDSMemoryObject) for obj in objs):
+        try:
+            resolved = [resolve_slab_object(step.memory_objs[0]) for step in steps]
+        except ValueError:
+            # Not a slab object: the run is staged in order.
             return None
-        owners = {obj.get_l1_manager() for obj in objs}
-        slab = get_l1_gds_context(owners.pop())
-        if owners or slab not in self._aligned_slabs:
+        slab = resolved[0][0]
+        if any(other is not slab for other, _ in resolved):
+            return None
+        if slab not in self._aligned_slabs:
             return None
         view = _OneSlot(slots, 0)
-        for step, obj in zip(steps, objs, strict=True):
+        for step, (_, obj) in zip(steps, resolved, strict=True):
             (region,) = step.staging_regions(view)
             if obj.get_size() != region.numel() or not slab.supports_aligned_transfer(
-                cast(GDSMemoryObject, obj)
+                obj
             ):
                 return None
         if transfer.direction == lmcache_native.TransferDirection.H2D:
@@ -828,7 +831,10 @@ class NvmeDmaContext(DMAContext):
                 end,
             ):
                 return None
-        return slab
+        return slab, [
+            replace(step, memory_objs=[obj])
+            for step, (_, obj) in zip(steps, resolved, strict=True)
+        ]
 
 
 def _padded(buffer: torch.Tensor, region: torch.Tensor) -> torch.Tensor:

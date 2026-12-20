@@ -54,7 +54,8 @@ class TransferEngine(enum.Enum):
     GPU_DMA = "gpu_dma"
     """Host memory (DRAM, DevDAX): a host/GPU copy."""
     NVME_DMA = "nvme_dma"
-    """Storage-backed object: a file read or write against GPU memory."""
+    """Storage-backed object or view: a file read or write against GPU
+    memory."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory."""
 
@@ -65,6 +66,8 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
     MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL): TransferEngine.NVME_DMA,
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
+    # A view of a slab an L2 adapter owns.
+    MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW): TransferEngine.NVME_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
 }

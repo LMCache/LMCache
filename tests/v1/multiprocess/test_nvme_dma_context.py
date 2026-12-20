@@ -9,7 +9,7 @@ are fakes, and a step's kernels copy between a KV tensor and its slot."""
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 import gc
 import threading
@@ -22,14 +22,20 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import (
     L1ManagerId,
+    MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
 )
 from lmcache.v1.distributed.config import GdsL1Config
+from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.gpu_connector import gds_context
 from lmcache.v1.gpu_connector.gds_context import GdsIOError
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObjMetadata
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    GDSMemoryObject,
+    MemoryObjMetadata,
+)
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
     nvme_dma,
@@ -56,6 +62,9 @@ import lmcache.lmcache_native as lmcache_native
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
 OWNER = L1ManagerId(31)
+VIEWS = L1ManagerId(32)
+SOURCE = "test://views"
+GDS_LOCAL = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
 CHUNK = 16
 CHUNK_BYTES = 5000  # not a whole page: the aligned path pads it
 PAGE = 4096
@@ -190,7 +199,10 @@ class Setup:
         self.next_handle += 1
         return FakeStream(self.next_handle, self.log)
 
-    def cache_context(self) -> MagicMock:
+    def cache_context(
+        self,
+        l1_memory_tags: MemoryTags = GDS_LOCAL,
+    ) -> MagicMock:
         context = MagicMock()
         context.device = torch.device("cpu")
         context.stream = self.main
@@ -204,8 +216,7 @@ class Setup:
         context.calculate_num_blocks.side_effect = lambda tokens, group: (
             -(-tokens // CHUNK)
         )
-        gds = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
-        attach_dma_contexts(context, {OWNER: gds})
+        attach_dma_contexts(context, {OWNER: l1_memory_tags, VIEWS: l1_memory_tags})
         self.contexts.append(context)
         return context
 
@@ -236,6 +247,7 @@ def setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
     for context in result.contexts:
         get_dma_context(context, TransferEngine.NVME_DMA).close()
     gds_context.close_l1_gds_context(OWNER)
+    gds_context.close_borrowed_gds_slab(SOURCE)
     assert not [t for t in threading.enumerate() if t.name == "nvme-dma-pipeline"]
 
 
@@ -303,6 +315,18 @@ def _objects(count: int, offset_step: int = 2 * PAGE) -> list[GDSMemoryObject]:
     return objects
 
 
+def _views(count: int) -> list[BorrowedMemoryObj]:
+    """Bound views of consecutive two-page slab spaces of the SOURCE slab."""
+    layout = MemoryLayoutDesc([torch.Size([CHUNK_BYTES])], [torch.uint8])
+    _, views = ShadowL1MemoryManager().allocate(layout, count)
+    for index, view in enumerate(views):
+        cast(BorrowedMemoryObj, view).bind(
+            (lambda: True, lambda: None), address=index * 2 * PAGE, source=SOURCE
+        )
+        view.set_l1_manager(VIEWS)
+    return cast(list[BorrowedMemoryObj], views)
+
+
 def _transfer(context, objects, direction, block_ids_host=None, skip=0) -> None:
     if block_ids_host is None:
         block_ids_host = [list(range(len(objects)))]
@@ -347,6 +371,32 @@ def test_a_run_round_trips_through_overlapped_slots(setup):
         slots[i % 4] for i in range(6)
     ]
     assert all(_waits(setup.log, slot) == {MAIN} for slot in slots)
+
+
+@pytest.mark.parametrize("io_concurrency", [4, 0])
+def test_borrowed_views_of_a_slab_are_read_like_its_objects(setup, io_concurrency):
+    """Views an L2 adapter bound to its slab overlap on the slot streams, or
+    are staged in order without them."""
+    gds_context.open_borrowed_gds_slab(
+        SOURCE, GdsL1Config("fake://slab", 1 << 26, io_concurrency=io_concurrency)
+    )
+    shadow = MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW)
+    context = setup.cache_context(shadow)
+    stored = torch.randint(0, 256, (6, CHUNK_BYTES), dtype=torch.uint8)
+    for index in range(6):
+        start = index * 2 * PAGE
+        setup.backend.slab.data[start : start + CHUNK_BYTES] = (
+            stored[index].numpy().tobytes()
+        )
+    views = _views(6)
+    if io_concurrency:
+        _transfer(context, views, H2D)
+        assert torch.equal(setup.kv[:6], stored)
+        assert setup.ordered == []
+        assert MAIN not in {stream for _, stream in _kernels(setup.log)}
+    else:
+        _transfer(context, views, H2D)
+        assert setup.ordered == [(0, 6)]
 
 
 def test_a_read_is_copied_out_before_its_slot_is_reused_or_the_run_returns(setup):

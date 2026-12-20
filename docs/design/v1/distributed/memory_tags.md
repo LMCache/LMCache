@@ -82,6 +82,7 @@ such as NUMA-aware affinity, add a typed field with a default (e.g.
 | L1 tags | `L1ManagerInterface.get_memory_tags()` | L1 managers are built first, so instances exist whenever tags are read. |
 | L2 own tags | `L2AdapterInterface.get_memory_tags()` (abstract) | Read after adapters are built; every adapter must declare its locality. |
 | L2 wanted L1 tags | `L2AdapterConfigBase.get_wanted_l1_memory_tags()` | Needed **before** the adapter exists (see below). |
+| L2 store source L1 tags | `L2AdapterConfigBase.get_store_source_l1_memory_tags()` | Same; defaults to the wanted L1 tags. |
 
 `StorageManager` builds things in this order:
 
@@ -163,6 +164,22 @@ Consequences:
 - A borrowing adapter overrides `get_wanted_l1_memory_tags()` to its segment
   with `SHADOW` residency, for example `((DRAM, SHADOW),)`, and binds to the
   configured shadow L1 of that segment.
+
+### Store source
+
+A shadow L1 never holds an object to store, so an adapter that loads as views
+and also stores needs a second L1. `get_store_source_l1_memory_tags()` returns
+the tags of the L1 whose completed stores the adapter receives, and
+`resolve_store_l1_affinity` resolves them like `resolve_l1_affinity`. The
+default is the wanted L1 tags, so the two functions pick the same L1 for
+every adapter that does not override it. The storage manager attaches an
+adapter to the store controller of its store source; buffers, serde and
+prefetch loads use the L1 of `resolve_l1_affinity`.
+
+| Adapter | Loads into | Stores from |
+|---|---|---|
+| default | DRAM L1 (CXL fallback) | the same L1 |
+| `gds` | `(GDS, SHADOW)` L1 | DRAM L1 (CXL fallback) |
 
 ## Addressing an L1
 

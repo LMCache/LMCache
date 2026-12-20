@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 from typing import Any
 import ctypes
+import os
 
 # Third Party
 import pytest
@@ -93,6 +94,37 @@ class FakeBackend(GDSBackend):
 
     def deregister_stream(self, raw_stream: int) -> None:
         self.calls.append(("deregister_stream", raw_stream))
+
+
+class FileSlabHandle(GDSHandle):
+    """A slab file read with plain file I/O into the registered buffer."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        self._fd = os.open(path, os.O_RDWR)
+
+    def read_async(self, buf_base, size, file_offset, buf_offset, raw_stream):
+        sub = Submission(size, file_offset, buf_offset)
+        data = os.pread(self._fd, size, file_offset)
+        ctypes.memmove(buf_base + buf_offset, data, len(data))
+        sub.result.value = len(data)
+        return sub
+
+    def write_async(self, buf_base, size, file_offset, buf_offset, raw_stream):
+        raise AssertionError("nothing writes this slab from a device buffer")
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class FileSlabBackend(FakeBackend):
+    """A fake backend whose slab is a real file, as cuFile's is."""
+
+    def open_slab(self, location: str, size: int, direct_io: bool) -> GDSHandle:
+        path = os.path.join(location, "slab.bin")
+        with open(path, "wb") as slab:
+            slab.truncate(size)
+        return FileSlabHandle(path)
 
 
 class Streams:

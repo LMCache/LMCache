@@ -16,6 +16,7 @@ from typing import TypeVar
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.frozen_interface import frozen_interface
+from lmcache.v1.distributed.api import MemoryTags
 from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -413,6 +414,25 @@ class MapState:
         return self
 
 
+def _first_l1_with(
+    adapter_config: L2AdapterConfigBase,
+    wanted: tuple[MemoryTags, ...],
+    l1_managers: Mapping[_K, L1ManagerInterface],
+) -> _K:
+    """The first L1 with the most preferred of the wanted tags any L1 has."""
+    for tags in wanted:
+        for key, manager in l1_managers.items():
+            if manager.get_memory_tags() == tags:
+                return key
+    available = [m.get_memory_tags() for m in l1_managers.values()]
+    raise ValueError(
+        f"No L1 has the memory tags wanted by L2 adapter "
+        f"{get_type_name_for_config(adapter_config)!r}: wanted "
+        f"{[f'{t.segment.value}/{t.residency.value}' for t in wanted]}, "
+        f"L1s have {[f'{t.segment.value}/{t.residency.value}' for t in available]}"
+    )
+
+
 def resolve_l1_affinity(
     adapter_config: L2AdapterConfigBase,
     l1_managers: Mapping[_K, L1ManagerInterface],
@@ -435,15 +455,33 @@ def resolve_l1_affinity(
         **Pure**: the same adapter config and managers always pick the same
         L1 manager.
     """
-    wanted = adapter_config.get_wanted_l1_memory_tags()
-    for tags in wanted:
-        for key, manager in l1_managers.items():
-            if manager.get_memory_tags() == tags:
-                return key
-    available = [m.get_memory_tags() for m in l1_managers.values()]
-    raise ValueError(
-        f"No L1 has the memory tags wanted by L2 adapter "
-        f"{get_type_name_for_config(adapter_config)!r}: wanted "
-        f"{[f'{t.segment.value}/{t.residency.value}' for t in wanted]}, "
-        f"L1s have {[f'{t.segment.value}/{t.residency.value}' for t in available]}"
+    return _first_l1_with(
+        adapter_config, adapter_config.get_wanted_l1_memory_tags(), l1_managers
+    )
+
+
+def resolve_store_l1_affinity(
+    adapter_config: L2AdapterConfigBase,
+    l1_managers: Mapping[_K, L1ManagerInterface],
+) -> _K:
+    """Pick the L1 manager whose objects an L2 adapter stores.
+
+    Args:
+        adapter_config: The L2 adapter's configuration.
+        l1_managers: The L1 managers by key, in write-placement order.
+
+    Returns:
+        The key of the first L1 manager, in placement order, whose memory
+        tags equal the adapter's most preferred store source tags that any
+        manager has. It is the L1 of resolve_l1_affinity unless the adapter
+        names other store source tags.
+
+    Raises:
+        ValueError: If no L1 manager has any of the store source tags.
+
+    Note:
+        **Pure**, like resolve_l1_affinity.
+    """
+    return _first_l1_with(
+        adapter_config, adapter_config.get_store_source_l1_memory_tags(), l1_managers
     )

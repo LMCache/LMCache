@@ -64,6 +64,7 @@ _TAGS_BY_L1 = {
     L1ManagerId(4): MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
     L1ManagerId(5): MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW),
     L1ManagerId(6): MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL),
+    L1ManagerId(7): MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
 }
 
 
@@ -85,7 +86,7 @@ def _nic_context_without_staging(monkeypatch) -> None:
 
 
 def _cache_context() -> MagicMock:
-    """A cache context whose storage manager has L1 managers 1 to 6."""
+    """A cache context whose storage manager has L1 managers 1 to 7."""
     return attach_dma_contexts(MagicMock(), _TAGS_BY_L1)
 
 
@@ -124,6 +125,8 @@ def _objects(pattern: str) -> list[MemoryObj | None]:
         # Device-DAX, and a borrow from shared CXL memory.
         (4, GPU),
         (5, GPU),
+        # A view of a slab an L2 adapter owns.
+        (7, NVME),
         # Not from an L1: host memory, as before.
         (None, GPU),
     ],

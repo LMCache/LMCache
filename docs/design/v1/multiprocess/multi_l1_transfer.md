@@ -131,6 +131,7 @@ ENGINE_BY_MEMORY_TAGS = {
     (CXL,  LOCAL):  GPU_DMA,    # Device-DAX
     (GDS,  LOCAL):  NVME_DMA,
     (DRAM, SHADOW): NIC_DMA,    # a peer's DRAM
+    (GDS,  SHADOW): NVME_DMA,   # a view of a slab an L2 adapter owns
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
 }
 
@@ -189,7 +190,9 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   is private, not from torch's pool, and a slab's aligned stream has one
   owner: a second owner would consume the first one's results in
   `synchronize_and_check`. A stream the slab refuses turns overlap off.
-- **Eligible run.** One `GDSMemoryObject` per chunk, all of one slab with
+- **Eligible run.** One slab object per chunk (a `GDSMemoryObject`, or a
+  view the `gds` L2 adapter bound, resolved by `resolve_slab_object`), all of
+  one slab with
   `io_concurrency > 0`, each the size of its staging region with whole
   aligned pages of slab space. A retrieve also needs host block ids with no
   block written twice. Any other run is staged in order.

@@ -26,11 +26,20 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.gpu_connector import gds_context
+from lmcache.v1.memory_management import BorrowedMemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from tests.v1.distributed.utils import (
     ROUND_ROBIN_WRITE_POLICY,
     single_row_spec,
     wait_for_prefetch_result,
 )
+from tests.v1.gpu_connector.gds_fakes import (
+    FileSlabBackend,
+    Streams,
+    use_fake_streams,
+)
+import lmcache.lmcache_native as lmcache_native
 import lmcache.v1.distributed.storage_manager as storage_module
 
 LAYOUT = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
@@ -146,6 +155,80 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
         assert all(s["read_locked_count"] == 0 for s in statuses.values())
         storage.clear()
         assert storage.get_l1_usage()[0] == 0
+    finally:
+        storage.close()
+
+
+def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DRAM L1 + GDS shadow L1 + gds L2 adapter: stores land in DRAM and move
+    to the slab; a later request gets views in the shadow L1, which the NVMe
+    DMA engine reads from the slab."""
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: FileSlabBackend())
+    use_fake_streams(monkeypatch, Streams())
+    slab_gb = 16 * 4096 / (1 << 30)
+    config = parse_args(
+        [
+            *_args(
+                [
+                    {"type": "DRAM", "tag": "_default", "size_gb": slab_gb},
+                    {"type": "SHADOW", "tag": "gds-views", "segment": "gds"},
+                ]
+            ),
+            "--l2-adapter",
+            json.dumps(
+                {
+                    "type": "gds",
+                    "file_location": str(tmp_path),
+                    "size_gb": slab_gb,
+                    "use_direct_io": False,
+                }
+            ),
+            # DRAM is only a buffer, so every later request is served from L2.
+            "--l2-store-policy",
+            "skip_l1",
+            "--l2-prefetch-policy",
+            "skip_l1",
+        ]
+    )
+    storage = StorageManager(config)
+    keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "gds-serving", 0) for i in range(3)]
+    try:
+        for index, key in enumerate(keys):
+            objects, key_owners = storage.reserve_write([key], LAYOUT)
+            tensor = objects[key].tensor
+            assert tensor is not None
+            tensor.fill_(index + 1)
+            del tensor
+            storage.finish_write(list(objects), key_owners)
+        deadline = time.monotonic() + 10
+        while storage.report_status()["l1_managers"]["_default"]["total_object_count"]:
+            assert time.monotonic() < deadline, "the stores never left DRAM"
+            time.sleep(0.02)
+
+        handle = storage.submit_prefetch_task(single_row_spec(keys, LAYOUT))
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
+        assert result is not None and result.hit_cells[0].popcount() == 3
+        statuses = storage.report_status()["l1_managers"]
+        assert statuses["gds-views"]["read_locked_count"] == 3
+        assert statuses["_default"]["total_object_count"] == 0
+        with storage.read_prefetched_results(keys, result.l1_owners) as views:
+            assert views is not None
+            for index, view in enumerate(views):
+                assert isinstance(view, BorrowedMemoryObj)
+                region = torch.zeros(view.get_size(), dtype=torch.uint8)
+                gds_context.register_gds_gpu_buffer(region)
+                NvmeDmaEngine().stage(
+                    [view], [region], lmcache_native.TransferDirection.H2D
+                )
+                gds_context.deregister_gds_gpu_buffer(region)
+                assert bool(torch.all(region == index + 1))
+        storage.finish_read(keys, l1_owners=result.l1_owners)
+        assert (
+            storage.report_status()["l1_managers"]["gds-views"]["read_locked_count"]
+            == 0
+        )
     finally:
         storage.close()
 

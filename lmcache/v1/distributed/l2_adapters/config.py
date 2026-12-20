@@ -414,6 +414,17 @@ class L2AdapterConfigBase(ABC):
             MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
         )
 
+    def get_store_source_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """
+        Return the L1 memory tags whose objects this adapter stores.
+
+        Returns:
+            The acceptable L1 memory tags, most preferred first. By default
+            the wanted L1 memory tags: the adapter stores the objects of the
+            L1 its loads go to.
+        """
+        return self.get_wanted_l1_memory_tags()
+
 
 # -----------------------------------------------------------------------------
 # Main config: list of adapter configs (order = adapter order)
