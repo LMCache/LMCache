@@ -456,7 +456,9 @@ Exit Codes
      - The scan found at least one problem.
    * - ``2``
      - Usage error: the path is not a directory, ``--tmp-dir`` is invalid, or
-       ``--output`` resolves inside the scanned directory.
+       ``--output`` resolves inside the scanned directory or configured
+       ``--tmp-dir``.
    * - ``3``
-     - The scan or the report write failed (for example an unreadable
-       directory or a full disk).
+     - The scan, ``--output`` path resolution (for example a missing or
+       non-directory parent or a symlink loop), or the report write failed
+       (for example an unreadable directory or a full disk).

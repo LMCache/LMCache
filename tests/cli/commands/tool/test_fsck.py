@@ -40,7 +40,16 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_key(directory, payload: bytes = b"payload") -> Path:
+def _write_key(directory: Path, payload: bytes = b"payload") -> Path:
+    """Write a canonical FS L2 object file into ``directory``.
+
+    Args:
+        directory: Target cache directory.
+        payload: Raw bytes to store in the object file.
+
+    Returns:
+        Path to the created object file.
+    """
     key = ObjectKey(
         chunk_hash=b"\x01" * 32, model_name="org/model", kv_rank=1, object_group_id=0
     )
@@ -89,7 +98,7 @@ def test_quiet_suppresses_stdout(tmp_path, capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_output_file_gets_the_report(tmp_path):
+def test_output_file_gets_the_report(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     out_file = tmp_path / "report.txt"
@@ -99,7 +108,7 @@ def test_output_file_gets_the_report(tmp_path):
     assert "README.txt" in out_file.read_text()
 
 
-def test_output_in_sibling_prefix_directory_is_allowed(tmp_path):
+def test_output_in_sibling_prefix_directory_is_allowed(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     payload = b"kv-cache-bytes"
@@ -113,7 +122,9 @@ def test_output_in_sibling_prefix_directory_is_allowed(tmp_path):
     assert obj_path.read_bytes() == payload
 
 
-def test_output_rejects_existing_cache_object_and_preserves_bytes(tmp_path, capsys):
+def test_output_rejects_existing_cache_object_and_preserves_bytes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     payload = b"x" * 4096
@@ -136,7 +147,9 @@ def test_output_rejects_existing_cache_object_and_preserves_bytes(tmp_path, caps
         "sub/../report.txt",
     ],
 )
-def test_output_rejects_paths_inside_scanned_tree(tmp_path, capsys, relative_target):
+def test_output_rejects_paths_inside_scanned_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], relative_target: str
+) -> None:
     cache_dir = tmp_path / "cache"
     (cache_dir / "sub").mkdir(parents=True)
     obj_path = _write_key(cache_dir)
@@ -149,7 +162,9 @@ def test_output_rejects_paths_inside_scanned_tree(tmp_path, capsys, relative_tar
     assert obj_path.read_bytes() == b"payload"
 
 
-def test_output_rejects_symlinks_resolving_inside_scanned_tree(tmp_path, capsys):
+def test_output_rejects_symlinks_resolving_inside_scanned_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     payload = b"preserved-kv-object"
@@ -173,7 +188,9 @@ def test_output_rejects_symlinks_resolving_inside_scanned_tree(tmp_path, capsys)
     assert not (cache_dir / "report.txt").exists()
 
 
-def test_output_rejects_symlinked_tmp_dir_target(tmp_path, capsys):
+def test_output_rejects_symlinked_tmp_dir_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     external_staging = tmp_path / "external_staging"
@@ -187,7 +204,71 @@ def test_output_rejects_symlinked_tmp_dir_target(tmp_path, capsys):
     assert staged_file.read_bytes() == b"staging-bytes"
 
 
-def test_output_symlink_loop_exits_three(tmp_path, capsys):
+def test_output_rejects_case_alias_on_case_insensitive_fs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    upper_alias = tmp_path / "CACHE"
+    if not upper_alias.exists() or not os.path.samefile(cache_dir, upper_alias):
+        pytest.skip("filesystem is case-sensitive")
+
+    payload = b"case-insensitive-kv"
+    obj_path = _write_key(cache_dir, payload)
+
+    assert _run(_args(cache_dir, output=str(upper_alias / obj_path.name))) == 2
+    assert "--output" in capsys.readouterr().err
+    assert obj_path.read_bytes() == payload
+
+    assert _run(_args(cache_dir, output=str(upper_alias / "report.txt"))) == 2
+    assert "--output" in capsys.readouterr().err
+    assert not (cache_dir / "report.txt").exists()
+
+
+def test_output_external_hardlink_does_not_mutate_cache_object(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    payload = b"hardlinked-kv-bytes"
+    obj_path = _write_key(cache_dir, payload)
+    hardlink = tmp_path / "report_hardlink.txt"
+    os.link(obj_path, hardlink)
+
+    assert _run(_args(cache_dir, output=str(hardlink))) == 0
+    assert "No problems found." in hardlink.read_text()
+    assert obj_path.read_bytes() == payload
+
+
+def test_output_does_not_collapse_parent_across_invalid_segments(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_key(cache_dir)
+
+    existing = tmp_path / "existing.txt"
+    existing.write_text("keep-me")
+    regular_file = tmp_path / "regular_file"
+    regular_file.write_text("not-a-dir")
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    for bad_target in (
+        tmp_path / "missing" / ".." / "existing.txt",
+        regular_file / ".." / "existing.txt",
+        loop_a / ".." / "existing.txt",
+    ):
+        assert _run(_args(cache_dir, output=str(bad_target))) == 3
+        assert "cannot write report" in capsys.readouterr().err
+        assert existing.read_text() == "keep-me"
+
+
+def test_output_symlink_loop_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     _write_key(cache_dir)
@@ -200,7 +281,9 @@ def test_output_symlink_loop_exits_three(tmp_path, capsys):
     assert "cannot write report" in capsys.readouterr().err
 
 
-def test_cli_output_preserves_cache_object_and_writes_external_report(tmp_path):
+def test_cli_output_preserves_cache_object_and_writes_external_report(
+    tmp_path: Path,
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     payload = b"y" * 4096
@@ -253,7 +336,9 @@ def test_invalid_tmp_dir_is_a_usage_error(tmp_path, capsys, tmp_dir):
     assert "tmp_dir" in capsys.readouterr().err
 
 
-def test_output_file_survives_a_non_utf8_name(tmp_path, capsys):
+def test_output_file_survives_a_non_utf8_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A non-UTF-8 name must not truncate the report or raise.
 
     The name arrives surrogate-escaped; writing it strictly would leave a
@@ -282,7 +367,9 @@ def test_non_utf8_name_does_not_break_stdout(tmp_path, capsys):
     assert "undecodable_name" in capsys.readouterr().out
 
 
-def test_output_write_failure_exits_three(tmp_path, capsys):
+def test_output_write_failure_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     out_dir = tmp_path / "out_dir"
