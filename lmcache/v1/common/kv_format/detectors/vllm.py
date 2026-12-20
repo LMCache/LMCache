@@ -145,7 +145,9 @@ class VLLM_Detector(EngineDetector):
                     or layout_hints.get("kv_layout_is_fallback")
                 ):
                     raise ValueError(
-                        "Separate 4-D K/V tensors require an explicit KV layout."
+                        "Separate 4-D K/V tensors require an explicit KV layout. "
+                        "Set kv_layout to HND for [blocks, heads, tokens, dim] "
+                        "or NHD for [blocks, tokens, heads, dim]."
                     )
                 if is_hnd and not split_nhd:
                     for pair in cast(list[list[torch.Tensor]], kv_caches):

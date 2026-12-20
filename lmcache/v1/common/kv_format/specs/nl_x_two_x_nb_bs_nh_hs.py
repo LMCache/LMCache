@@ -69,7 +69,7 @@ class NL_X_TWO_X_NB_BS_NH_HS_Spec(KVFormatSpec):
         return ptrs
 
 
-class NL_X_TWO_X_NB_NH_BS_HS_Spec(NL_X_TWO_X_NB_BS_NH_HS_Spec):
+class _NL_X_TWO_X_NB_NH_BS_HS_Spec(NL_X_TWO_X_NB_BS_NH_HS_Spec):
     """Separate K and V planes, each ``[NB, NH, BS, HS]``."""
 
     engine_kv_format = lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_NH_BS_HS
