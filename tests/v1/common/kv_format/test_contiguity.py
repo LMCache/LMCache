@@ -75,3 +75,29 @@ def test_tied_size_one_dim_moves_innermost() -> None:
 
     assert tuple(out.shape) == (4, 196, 1, 128)
     assert out.is_contiguous()
+
+
+def test_non_contiguous_hnd_leaf_is_permuted() -> None:
+    """A permuted HND leaf without size-1 dims still recovers NHD order."""
+    hnd = torch.arange(2 * 7 * 4 * 16 * 128, dtype=DT).reshape(2, 7, 4, 16, 128)
+    nhd = hnd.permute(0, 1, 3, 2, 4)
+
+    out = attempt_permute_to_contiguous_view(nhd)
+
+    assert out is not nhd
+    assert out.data_ptr() == nhd.data_ptr()
+    assert tuple(out.shape) == (2, 7, 4, 16, 128)
+    assert out.is_contiguous()
+    assert torch.equal(out, hnd)
+
+
+def test_zero_element_leaf_keeps_existing_normalization() -> None:
+    """PyTorch reports empty strided tensors as contiguous, so they must not
+    take the identity return and skip the stride sort."""
+    tensor = torch.zeros(0, 3, 4, dtype=DT).transpose(1, 2)
+
+    out = attempt_permute_to_contiguous_view(tensor)
+
+    assert out is not tensor
+    assert tuple(out.shape) == (0, 3, 4)
+    assert tuple(out.stride()) == (12, 4, 1)
