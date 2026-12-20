@@ -22,6 +22,8 @@ from urllib.parse import urlencode
 import asyncio
 import ctypes
 import threading
+import time
+import uuid
 import xml.etree.ElementTree as ET
 
 if TYPE_CHECKING:
@@ -74,6 +76,83 @@ def _string_to_object_key(name: str) -> ObjectKey:
     return decode_storage_key(name)
 
 
+# Shared-bucket lookup leases live under this prefix so they cannot
+# collide with encoded ObjectKey names, which never start with ``.``.
+_SHARED_LOCK_PREFIX = ".lmcache-lock/"
+# Lookup-to-load is normally short. The TTL only matters when a holder
+# crashes without unlocking; eviction treats an expired lease as absent.
+_SHARED_LOCK_TTL_S = 300.0
+
+
+def _shared_lock_prefix_for(key_str: str) -> str:
+    """Return the listing prefix for every holder lease of ``key_str``."""
+    return f"{_SHARED_LOCK_PREFIX}{key_str}/"
+
+
+def _shared_lock_object_name(key_str: str, holder_id: str) -> str:
+    """Return this holder's lease object name for ``key_str``."""
+    return f"{_shared_lock_prefix_for(key_str)}{holder_id}"
+
+
+def _parse_lock_expiry(body: bytes) -> float | None:
+    """Parse a lease body written as an ASCII unix timestamp.
+
+    Args:
+        body: Raw lease object bytes.
+
+    Returns:
+        The expiry timestamp, or ``None`` when the body is not a timestamp.
+    """
+    try:
+        return float(body.decode("ascii").strip())
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _strip_xml_namespace(root: ET.Element) -> None:
+    """Drop the default XML namespace so unprefixed finds work."""
+    for elem in root.iter():
+        if "}" in elem.tag:
+            elem.tag = elem.tag.split("}", 1)[1]
+
+
+def _parse_list_object_names_xml(
+    body: bytes,
+) -> tuple[list[str], Optional[str]]:
+    """Parse a ListObjectsV2 XML response into raw object names.
+
+    Args:
+        body: Response body bytes.
+
+    Returns:
+        ``(names, next_token)``. ``next_token`` is ``None`` when the
+        listing is not truncated.
+
+    Raises:
+        ValueError: the response body is not valid XML.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed ListObjectsV2 XML: {exc}") from None
+
+    _strip_xml_namespace(root)
+    names: list[str] = []
+    for contents in root.findall("Contents"):
+        key_elem = contents.find("Key")
+        if key_elem is None or key_elem.text is None:
+            continue
+        names.append(key_elem.text)
+
+    next_token_elem = root.find("NextContinuationToken")
+    next_token = (
+        next_token_elem.text
+        if next_token_elem is not None and next_token_elem.text
+        else None
+    )
+    return names, next_token
+
+
 def _parse_list_response_xml(
     body: bytes,
 ) -> tuple[list[tuple[ObjectKey, int]], Optional[str]]:
@@ -93,15 +172,15 @@ def _parse_list_response_xml(
 
     # Strip the default XML namespace so ``findall("Contents")`` works.
     # The tree is local to this function — do not cache or return it.
-    for elem in root.iter():
-        if "}" in elem.tag:
-            elem.tag = elem.tag.split("}", 1)[1]
+    _strip_xml_namespace(root)
 
     entries: list[tuple[ObjectKey, int]] = []
     for contents in root.findall("Contents"):
         key_elem = contents.find("Key")
         size_elem = contents.find("Size")
         if key_elem is None or key_elem.text is None:
+            continue
+        if key_elem.text.startswith(_SHARED_LOCK_PREFIX):
             continue
         try:
             obj_key = _string_to_object_key(key_elem.text)
@@ -271,6 +350,9 @@ class S3L2AdapterConfig(L2AdapterConfigBase):
     - max_capacity_gb (float): aggregate capacity used by
       ``get_usage()``; ``0`` disables aggregate eviction
       (``usage_fraction == -1.0``).
+    - shared (bool, default false): when true, ``lookup_and_lock``
+      publishes a bucket lease so another server's ``delete`` cannot
+      remove a key this adapter still holds locked.
     """
 
     def __init__(
@@ -376,7 +458,10 @@ class S3L2Adapter(L2AdapterInterface):
 
     Locking: client-side refcount in ``_locked_keys``. ``delete()``
     skips any key whose refcount is > 0 — prevents evicting a key that
-    a concurrent load is about to read.
+    a concurrent load is about to read. When ``config.shared`` is true,
+    a successful lookup also writes a per-holder lease object under
+    ``.lmcache-lock/`` so ``delete()`` on another adapter sharing the
+    bucket skips the key until every lease is released or expires.
 
     Circuit breaker: after ``max_connection_failures`` consecutive
     connection-class errors, ``connection_disabled`` is set; all
@@ -455,6 +540,10 @@ class S3L2Adapter(L2AdapterInterface):
 
         # Refcounted locks (like NativeConnectorL2Adapter).
         self._locked_keys: dict[ObjectKey, int] = defaultdict(int)
+        # Unique per adapter instance so two servers sharing a bucket
+        # write distinct lease objects for the same key.
+        self._lock_holder_id = uuid.uuid4().hex
+        self._shared_locks = bool(config.shared)
 
         # Per-key size map — retained so ``delete`` can recover each
         # key's stored size and pass it to ``_notify_keys_deleted``.
@@ -572,14 +661,21 @@ class S3L2Adapter(L2AdapterInterface):
             return self._completed_lookup_tasks.pop(task_id, None)
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
+        released: list[ObjectKey] = []
         with self._lock:
             for key in keys:
                 if key not in self._locked_keys:
                     continue
                 if self._locked_keys[key] <= 1:
                     del self._locked_keys[key]
+                    released.append(key)
                 else:
                     self._locked_keys[key] -= 1
+        if self._shared_locks and released and not self._closed:
+            asyncio.run_coroutine_threadsafe(
+                self._release_shared_locks(released),
+                self._loop,
+            )
 
     # ------------------------------------------------------------------
     # Load Interface
@@ -618,6 +714,15 @@ class S3L2Adapter(L2AdapterInterface):
     # ------------------------------------------------------------------
 
     def delete(self, keys: list[ObjectKey]) -> None:
+        """Delete ``keys`` from the bucket, skipping any that are locked.
+
+        A key is skipped when this adapter still holds a local lookup
+        lock, and, when ``config.shared`` is true, when any adapter
+        sharing the bucket holds a live lookup lease for that key.
+
+        Args:
+            keys: Object keys to delete. Unknown keys are ignored.
+        """
         if not keys:
             return
 
@@ -629,6 +734,23 @@ class S3L2Adapter(L2AdapterInterface):
 
         if not deletable:
             return
+
+        if self._shared_locks:
+            lock_fut = asyncio.run_coroutine_threadsafe(
+                self._drop_remotely_locked_keys(deletable),
+                self._loop,
+            )
+            try:
+                deletable = lock_fut.result(timeout=30.0)
+            except Exception:
+                # If lease state cannot be read, skip the delete rather
+                # than risk removing a key another server still holds.
+                logger.exception(
+                    "S3L2Adapter shared-lock check failed; skipping delete"
+                )
+                return
+            if not deletable:
+                return
 
         fut = asyncio.run_coroutine_threadsafe(
             self._execute_delete(deletable),
@@ -733,6 +855,21 @@ class S3L2Adapter(L2AdapterInterface):
         if self._closed:
             return
         self._closed = True
+
+        if self._shared_locks:
+            with self._lock:
+                held = list(self._locked_keys)
+            if held and self._loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._release_shared_locks(held),
+                        self._loop,
+                    ).result(timeout=5)
+                except Exception:
+                    logger.exception(
+                        "S3L2Adapter failed to release shared lookup leases "
+                        "during close"
+                    )
 
         async def _stop_tasks():
             tasks = [
@@ -925,6 +1062,68 @@ class S3L2Adapter(L2AdapterInterface):
         )
         return s3_req
 
+    def _put_bytes_request(self, key_str: str, data: bytes):
+        """Build a PUT request that uploads a raw byte payload."""
+        stream = MemoryViewStream(data)
+        req = self._make_request(
+            "PUT",
+            key_str,
+            body_stream=stream,
+            extra_headers=[
+                ("Content-Length", str(len(stream))),
+                ("Content-Type", "application/octet-stream"),
+            ],
+        )
+        captured = {"status": None}
+
+        def on_done(error=None, status_code=None, **kwargs):
+            captured["status"] = status_code
+            if error or status_code not in (200, 201):
+                raise RuntimeError(
+                    f"S3 PUT failed for {key_str}: {error or status_code}"
+                )
+
+        s3_req = s3.S3Request(
+            client=self._s3_client,
+            type=s3.S3RequestType.PUT_OBJECT,
+            request=req,
+            on_done=on_done,
+            credential_provider=self._credentials_provider,
+            region=self._region,
+        )
+        return s3_req
+
+    def _get_bytes_request(self, key_str: str):
+        """Build a GET request that accumulates the object body in memory."""
+        req = self._make_request("GET", key_str)
+        body = bytearray()
+        captured: dict[str, object] = {"status": None, "body": body}
+
+        def on_headers(status_code, headers, **kwargs):
+            captured["status"] = status_code
+
+        def on_body(chunk, offset, **kwargs):
+            body.extend(chunk)
+
+        def on_done(error=None, status_code=None, **kwargs):
+            captured["status"] = status_code or captured["status"]
+            if error or captured["status"] not in (200, 206):
+                raise RuntimeError(
+                    f"S3 GET failed for {key_str}: {error or captured['status']}"
+                )
+
+        s3_req = s3.S3Request(
+            client=self._s3_client,
+            type=s3.S3RequestType.GET_OBJECT,
+            request=req,
+            on_body=on_body,
+            on_headers=on_headers,
+            on_done=on_done,
+            credential_provider=self._credentials_provider,
+            region=self._region,
+        )
+        return s3_req, captured
+
     def _list_request(
         self,
         prefix: Optional[str],
@@ -1098,7 +1297,12 @@ class S3L2Adapter(L2AdapterInterface):
             for key in keys:
                 key_str = _object_key_to_string(key)
                 key_strings.append(key_str)
-                cache_hits.append(self._object_size_cache.get(key_str))
+                # Shared buckets cannot trust a local size cache: another
+                # server may have deleted the object since the last HEAD.
+                if self._shared_locks:
+                    cache_hits.append(None)
+                else:
+                    cache_hits.append(self._object_size_cache.get(key_str))
 
         for idx, (key_str, cached_size) in enumerate(
             zip(key_strings, cache_hits, strict=True)
@@ -1143,6 +1347,10 @@ class S3L2Adapter(L2AdapterInterface):
                 continue
             # result is None (cached) or None (success returned by future).
             if status == 200 and length is not None and length > 0:
+                if self._shared_locks:
+                    locked = await self._acquire_shared_lock(key_str)
+                    if not locked:
+                        continue
                 bitmap.set(i)
                 any_success = True
                 with self._lock:
@@ -1293,6 +1501,159 @@ class S3L2Adapter(L2AdapterInterface):
             deleted_keys.append(key)
             deleted_sizes.append(sz if sz is not None else 0)
         return deleted_keys, deleted_sizes
+
+    async def _put_bytes(self, key_str: str, data: bytes) -> None:
+        """Upload ``data`` to ``key_str``."""
+        s3_req = self._put_bytes_request(key_str, data)
+        await asyncio.wrap_future(s3_req.finished_future)
+
+    async def _get_bytes(self, key_str: str) -> bytes | None:
+        """Download ``key_str``.
+
+        Returns:
+            The object body, or ``None`` when the object does not exist.
+        """
+        s3_req, captured = self._get_bytes_request(key_str)
+        try:
+            await asyncio.wrap_future(s3_req.finished_future)
+        except Exception:
+            if captured.get("status") == 404:
+                return None
+            raise
+        body = captured["body"]
+        if not isinstance(body, (bytes, bytearray)):
+            raise RuntimeError(f"S3 GET for {key_str} returned a non-bytes body")
+        return bytes(body)
+
+    async def _delete_with_retry(self, key_str: str, attempts: int = 3) -> None:
+        """Delete ``key_str``, retrying transient failures.
+
+        Unlock is fire-and-forget, so this helper owns retry. A lease
+        that still cannot be deleted expires via ``_SHARED_LOCK_TTL_S``.
+        """
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                s3_req = self._delete_request(key_str)
+                await asyncio.wrap_future(s3_req.finished_future)
+                return
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        logger.warning(
+            "S3L2Adapter failed to delete %s after %d attempts: %s",
+            key_str,
+            attempts,
+            last_error,
+        )
+
+    async def _list_object_names(self, prefix: str) -> list[str]:
+        """Return every object name under ``prefix``, following continuation."""
+        names: list[str] = []
+        token: Optional[str] = None
+        while True:
+            s3_req, body_chunks, _captured = self._list_request(prefix, 1000, token)
+            await asyncio.wrap_future(s3_req.finished_future)
+            page, token = _parse_list_object_names_xml(b"".join(body_chunks))
+            names.extend(page)
+            if token is None:
+                return names
+
+    async def _head_exists(self, key_str: str) -> tuple[bool, int | None]:
+        """HEAD ``key_str``.
+
+        Returns:
+            ``(True, size)`` on HTTP 200 with a positive Content-Length,
+            otherwise ``(False, None)``.
+        """
+        s3_req, captured = self._head_request(key_str)
+        try:
+            await asyncio.wrap_future(s3_req.finished_future)
+        except Exception:
+            if captured.get("status") == 404:
+                return False, None
+            raise
+        length = captured.get("len")
+        if captured.get("status") == 200 and isinstance(length, int) and length > 0:
+            return True, length
+        return False, None
+
+    async def _acquire_shared_lock(self, key_str: str) -> bool:
+        """Publish this holder's lease, then confirm the data object remains.
+
+        The lease is written before the confirming HEAD so a concurrent
+        ``delete`` that lists leases after this PUT will skip the key.
+        If the data object disappeared, the lease is released and the
+        lookup reports a miss.
+
+        Args:
+            key_str: Encoded data-object name.
+
+        Returns:
+            True when the data object is still present after the lease
+            was published.
+        """
+        lock_name = _shared_lock_object_name(key_str, self._lock_holder_id)
+        expiry = f"{time.time() + _SHARED_LOCK_TTL_S:.6f}".encode("ascii")
+        try:
+            await self._put_bytes(lock_name, expiry)
+        except Exception:
+            logger.exception("S3L2Adapter failed to publish lookup lease")
+            return False
+
+        try:
+            exists, _length = await self._head_exists(key_str)
+        except Exception:
+            logger.exception("S3L2Adapter failed to confirm object after lease")
+            await self._delete_with_retry(lock_name)
+            return False
+
+        if exists:
+            return True
+        await self._delete_with_retry(lock_name)
+        return False
+
+    async def _release_shared_locks(self, keys: list[ObjectKey]) -> None:
+        """Delete this holder's lease objects for ``keys``."""
+        for key in keys:
+            key_str = _object_key_to_string(key)
+            lock_name = _shared_lock_object_name(key_str, self._lock_holder_id)
+            await self._delete_with_retry(lock_name)
+
+    async def _key_has_live_shared_lock(self, key: ObjectKey) -> bool:
+        """Return True when any unexpired holder lease exists for ``key``.
+
+        Expired or unreadable leases are deleted so a crashed holder
+        cannot pin the key forever. A lease whose body cannot be parsed
+        is treated as live.
+        """
+        key_str = _object_key_to_string(key)
+        prefix = _shared_lock_prefix_for(key_str)
+        names = await self._list_object_names(prefix)
+        now = time.time()
+        live = False
+        for name in names:
+            body = await self._get_bytes(name)
+            if body is None:
+                continue
+            expiry = _parse_lock_expiry(body)
+            if expiry is None or expiry > now:
+                live = True
+                continue
+            await self._delete_with_retry(name)
+        return live
+
+    async def _drop_remotely_locked_keys(
+        self, keys: list[ObjectKey]
+    ) -> list[ObjectKey]:
+        """Return the subset of ``keys`` that have no live shared lease."""
+        deletable: list[ObjectKey] = []
+        for key in keys:
+            if await self._key_has_live_shared_lock(key):
+                continue
+            deletable.append(key)
+        return deletable
 
 
 # ---------------------------------------------------------------------------

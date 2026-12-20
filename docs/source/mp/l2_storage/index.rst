@@ -313,7 +313,9 @@ because every ``L2AdapterEvictionState`` owns its own policy instance.
        byte accounting. ``get_usage`` reports ``usage_fraction == -1.0``
        when ``max_capacity_gb`` is ``0`` (disabled); set a non-zero
        ``max_capacity_gb`` to enable the watermark-triggered eviction
-       controller.
+       controller. Local lookup locks skip delete on the same adapter;
+       with ``"shared": true``, delete also skips keys that another
+       server has locked.
    * - ``hfbucket``
      - ``delete`` removes objects from the bucket and frees aggregate
        byte accounting. ``get_usage`` reports ``usage_fraction == -1.0``
