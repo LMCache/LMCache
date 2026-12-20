@@ -405,13 +405,12 @@ def test_modern_engine_submits_single_batch_and_waits_for_all_tasks(
     assert engine.batch_check_calls == []
     assert engine.check_calls == [batch_id]
 
-    # All tasks finish -> whole batch completes with no undrained buffers.
+    # All tasks finish -> whole batch completes.
     engine.set_object_status(1, 1)
     engine.set_object_status(2, 1)
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [True, True, True]
-    assert result.undrained_mask == [False, False, False]
     assert engine.batch_check_calls == []
     assert engine.check_calls == [batch_id, batch_id]
 
@@ -419,15 +418,11 @@ def test_modern_engine_submits_single_batch_and_waits_for_all_tasks(
         client.query_status(task_id)
 
 
-@pytest.mark.parametrize(
-    ("error_code", "expected_undrained"),
-    [(-1, [False, False, False]), (-2, [True, True, True])],
-    ids=["failed_drained", "timeout_undrained"],
-)
+@pytest.mark.parametrize("error_code", [-1, -2], ids=["failed", "timeout"])
 def test_modern_engine_partial_failure_surfaces_as_unsuccessful(
-    error_code: int, expected_undrained: list[bool]
+    error_code: int,
 ) -> None:
-    """Drained failure (-1) leaves undrained_mask False; timeout (-2) marks True."""
+    """A failed (-1) or timed-out (-2) batch reports every object unsuccessful."""
     engine = _FakeModernMooncakeEngine()
     client = _make_client(engine)
     local, remote = _sample_addresses(3)
@@ -440,13 +435,12 @@ def test_modern_engine_partial_failure_surfaces_as_unsuccessful(
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [False, False, False]
-    assert result.undrained_mask == expected_undrained
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
 
 
-def test_modern_engine_one_failed_one_inflight_returns_undrained() -> None:
+def test_modern_engine_one_failed_one_inflight_fails_the_whole_batch() -> None:
     """Mooncake returns -2 and frees the batch handle when a sibling is in flight."""
     engine = _FakeModernMooncakeEngine()
     client = _make_client(engine)
@@ -459,7 +453,6 @@ def test_modern_engine_one_failed_one_inflight_returns_undrained() -> None:
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [False, False]
-    assert result.undrained_mask == [True, True]
     assert engine.freed_batches == [batch_id]
     assert engine.batch_check_calls == []
     assert engine.check_calls == [batch_id]
@@ -468,8 +461,8 @@ def test_modern_engine_one_failed_one_inflight_returns_undrained() -> None:
         client.query_status(task_id)
 
 
-def test_legacy_engine_one_failed_one_inflight_marks_only_timeout_undrained() -> None:
-    """Split batches isolate an undrained sibling to only the timed-out index."""
+def test_legacy_engine_one_failed_one_timed_out_finishes_unsuccessful() -> None:
+    """Split batches finish once each buffer's batch is terminal (-1 and -2)."""
     engine = _FakeLegacyMooncakeEngine()
     client = _make_client(engine)
     local, remote = _sample_addresses(2)
@@ -483,7 +476,6 @@ def test_legacy_engine_one_failed_one_inflight_marks_only_timeout_undrained() ->
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [False, False]
-    assert result.undrained_mask == [False, True]
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
@@ -533,7 +525,6 @@ def test_legacy_engine_exception_during_poll_preserves_freed_handle_state() -> N
     result = client.query_status(task_id)
     assert result.is_finished() is True
     assert result.succeeded_mask == [True, True]
-    assert result.undrained_mask == [False, False]
     # batch0 was freed on the first call and was not polled again.
     assert engine.check_calls == [batch1]
 

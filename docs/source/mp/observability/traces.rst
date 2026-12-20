@@ -176,8 +176,10 @@ Trace Recording
 
 When ``--trace-level storage`` is set, LMCache records every call to
 ``StorageManager.{reserve_write, finish_write, submit_prefetch_task,
-read_prefetched_results, finish_read_prefetched}`` to a binary file
+read_prefetched_results, finish_read}`` to a binary file
 for later replay.
+Traces recorded by older builds name the last call
+``finish_read_prefetched``; ``lmcache trace replay`` still accepts them.
 
 Recording is **off by default** and adds near-zero overhead when off
 (a single boolean check per ``StorageManager`` call). When on,

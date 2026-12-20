@@ -137,6 +137,18 @@ class TestSession:
         assert session.num_chunks_processed == 2
         assert session.get_hashes(0, 8) == hashes
 
+    def test_late_prefix_keeps_tokens_and_hashes(self, session: Session) -> None:
+        """A late, shorter prefix (a TP store arriving out of order) changes
+        nothing, through set_tokens and through update_and_get_hashes."""
+        session.set_tokens(pack_token_ids(range(12)))
+        hashes = session.get_hashes(0)
+        session.set_tokens(pack_token_ids(range(4)))
+        key = IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(4)), 0, 4, "r")
+
+        assert session.update_and_get_hashes(key, 0, 4) == hashes[:1]
+        assert session.tokens == pack_token_ids(range(12))
+        assert session.get_hashes(0) == hashes
+
     def test_replaced_tokens_keep_client_hashes(self, hasher: TokenHasher) -> None:
         """Client-computed hashes name their chunks without tokens, so tokens
         covering only part of them do not drop them."""

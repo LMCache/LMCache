@@ -40,6 +40,7 @@ from lmcache.v1.memory_orchestrator.pooling import (
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
 from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddleware
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import create_object_key
+from tests.v1.distributed.utils import delete_l1_keys
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_DEVDAX_L1_INTEGRATION") != "1",
@@ -120,7 +121,7 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
                         traffic["reads"] += 1
                 # The handshake keeps the pressure peak observable on slow CI.
                 if resident == len(keys) and sampled_peak.is_set():
-                    assert manager.delete_l1_keys(keys[2:]) == (4, 0)
+                    assert delete_l1_keys(manager, keys[2:]) == (4, 0)
                     resident, retired = 2, True
                 stop.wait(0.005)
         except BaseException as error:

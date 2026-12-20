@@ -13,6 +13,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import (
+    REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     MemoryLayoutDesc,
     ObjectKey,
@@ -38,7 +39,7 @@ from lmcache.v1.distributed.eviction_policy.factory import CreateEvictionPolicy
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
 import lmcache.v1.distributed.config as config_module
 
 MiB = 1024 * 1024
@@ -83,8 +84,12 @@ def _l1s(manager: StorageManager) -> tuple[L1ManagerInterface, L1ManagerInterfac
     return peer, tail_l1
 
 
-def _write(manager: StorageManager, keys: list[ObjectKey]) -> None:
-    reserved = manager.reserve_write(keys, LAYOUT)
+def _write(
+    manager: StorageManager,
+    keys: list[ObjectKey],
+    layout: MemoryLayoutDesc = LAYOUT,
+) -> None:
+    reserved = manager.reserve_write(keys, layout)
     assert set(reserved) == set(keys)
     manager.finish_write(keys, l1_owners_of(reserved))
 
@@ -126,6 +131,72 @@ def test_fifo_evicts_in_creation_order_and_ignores_touches():
 
     assert first_victim(fifo) == keys[0]
     assert first_victim(lru) == keys[1]
+
+
+def test_fifo_evicts_first_the_tail_a_new_tail_replaces():
+    """A created key naming a replaced tail moves that tail to the eviction
+    end, ahead of older tails; a name nobody holds changes nothing."""
+    fifo = FIFOEvictionPolicy()
+    for i in range(3):
+        fifo.on_keys_created([_key(i, tail=True)])
+    for i, replaced in ((3, 1), (4, 99)):
+        new = _key(i, tail=True)
+        new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = ObjectKey.IntHash2Bytes(
+            replaced
+        )
+        fifo.on_keys_created([new])
+
+    (action,) = fifo.get_eviction_actions(0.4)
+    assert action.keys == [_key(1), _key(0)]
+
+
+def test_fifo_moves_a_replaced_tail_only_once_the_new_tail_is_written():
+    """A reserved key naming a replaced tail leaves that tail in place, so a
+    store that never finishes demotes nothing; the finished write moves it."""
+    fifo = FIFOEvictionPolicy()
+    for i in range(2):
+        fifo.on_keys_created([_key(i, tail=True)])
+    new = _key(2, tail=True)
+    new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = _key(1).chunk_hash
+
+    fifo.on_keys_reserved([new])
+    (action,) = fifo.get_eviction_actions(0.1)
+    assert action.keys == [_key(0)]
+
+    fifo.on_keys_created([new])
+    (action,) = fifo.get_eviction_actions(0.1)
+    assert action.keys == [_key(1)]
+
+
+def test_unfull_chunk_l1_evicts_a_replaced_tail_before_older_ones():
+    """Through the storage manager: once a tail naming a replaced one is
+    written and the pool reaches its watermark, the next eviction pass takes
+    the replaced tail, not the oldest."""
+    # One 64 MiB pin chunk: a host that pins memory rounds the pool up to
+    # whole chunks, so size the objects from the pool's own total. 18 tails
+    # stay under the 0.95 watermark; the 19th crosses it.
+    manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=64 * MiB))
+    try:
+        _, tail_l1 = _l1s(manager)
+        _, tail_total = tail_l1.get_memory_usage()
+        object_bytes = tail_total // 19 // 4096 * 4096
+        layout = MemoryLayoutDesc(
+            shapes=[torch.Size([object_bytes])], dtypes=[torch.uint8]
+        )
+        tails = [_key(i, tail=True) for i in range(18)]
+        for tail in tails:
+            _write(manager, [tail], layout)
+        new = _key(18, tail=True)
+        new.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = tails[5].chunk_hash
+        _write(manager, [new], layout)
+
+        deadline = time.monotonic() + 10
+        while _resident(tail_l1, [tails[5]]) == [True]:
+            assert time.monotonic() < deadline, "the replaced tail was not evicted"
+            time.sleep(0.05)
+        assert _resident(tail_l1, [tails[0], new]) == [True, True]
+    finally:
+        manager.close()
 
 
 def test_fifo_is_built_from_the_eviction_config():
@@ -273,9 +344,9 @@ def test_prefetch_finds_a_tail_only_in_the_unfull_chunk_l1(manager: StorageManag
     assert _prefetch_hits(manager, tail) == 1
     with manager.read_prefetched_results(tail) as objs:
         assert objs is not None and len(objs) == 1
-    manager.finish_read_prefetched(tail)
+    manager.finish_read(tail)
     # Every lock was released, so the tail can be deleted.
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (1, 0)
 
 
 def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
@@ -285,16 +356,16 @@ def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
     _write(manager, full + tail)
 
     assert _prefetch_hits(manager, full + tail) == 3
-    manager.finish_read_prefetched(full + tail)
-    assert manager.delete_l1_keys(full + tail) == (3, 0)
+    manager.finish_read(full + tail)
+    assert delete_l1_keys(manager, full + tail) == (3, 0)
 
 
-def test_delete_l1_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
+def test_delete_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
     tail = [_key(1, tail=True)]
     _write(manager, tail)
     _, tail_l1 = _l1s(manager)
 
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (1, 0)
     assert _resident(tail_l1, tail) == [False]
 
 
@@ -312,13 +383,13 @@ def test_l1_usage_counts_the_unfull_chunk_l1(manager: StorageManager):
     assert used_after > used_before
 
 
-def test_delete_l1_keys_skips_a_locked_tail(manager: StorageManager):
-    """A tail a lookup still holds is skipped, not deleted, and goes once the
+def test_delete_keys_keeps_a_locked_tail(manager: StorageManager):
+    """A tail a lookup still holds is kept, not deleted, and goes once the
     lock is released (dropping a replaced tail relies on this)."""
     tail = [_key(1, tail=True)]
     _write(manager, tail)
     assert _prefetch_hits(manager, tail) == 1
 
-    assert manager.delete_l1_keys(tail) == (0, 1)
-    manager.finish_read_prefetched(tail)
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (0, 1)
+    manager.finish_read(tail)
+    assert delete_l1_keys(manager, tail) == (1, 0)
