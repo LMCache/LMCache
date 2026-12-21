@@ -469,3 +469,48 @@ def test_shadow_publishes_no_l1_events(fake_pinned_memory: None) -> None:
         assert manager.config.tag not in tags
     finally:
         init_event_bus(EventBusConfig(enabled=False))
+
+
+def test_expired_staging_does_not_swap_resident_lease() -> None:
+    """An expired staging placeholder must not swap its lease onto a live
+    resident view before super().finish_write_and_reserve_read rejects it."""
+    manager = ShadowL1Manager(
+        ShadowL1ManagerConfig(
+            tag="shadow",
+            segment=MemorySegment.DRAM,
+            read_ttl_seconds=60,
+            write_ttl_seconds=1,
+        )
+    )
+    try:
+        live = Lease()
+        resident_view = _lend(manager, live, address=0x1000)
+        assert live.releases == 0
+
+        # Stage a placeholder for the same bytes, then let its write lock lapse
+        # while the resident view's read lock is still active.
+        res = manager.reserve_write([KEY], [True], LAYOUT, tag="expired")
+        err, staged_obj = res[KEY]
+        assert err is L1Error.SUCCESS and staged_obj is not None
+        stale = Lease()
+        assert isinstance(staged_obj, BorrowedMemoryObj)
+        staged_obj.bind(
+            stale.pair,
+            read_many=_Read().read_many,
+            address=0x1000,
+            source="peer",
+        )
+        time.sleep(1.2)
+
+        admit = manager.finish_write_and_reserve_read([KEY], tag="expired")
+        assert admit[KEY][0] is L1Error.KEY_IN_WRONG_STATE
+
+        # Sweeping the lapsed staging object must release only the stale lease,
+        # leaving the resident view's live lease untouched.
+        with manager._lock:
+            manager._sweep_lapsed_locked()
+        assert live.releases == 0
+        assert stale.releases == 1
+        assert manager.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, resident_view)
+    finally:
+        manager.close()
