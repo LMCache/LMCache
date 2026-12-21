@@ -55,6 +55,37 @@ PYPI_RELEASE_PACKAGES = (
     "lmcache-nixl",
     "lmcache-rust-raw-block-io",
 )
+TRACKER_LABEL = "release-tracker"
+SKIP_LABELS = frozenset({"skip", "release:skip"})
+LGTM_LABELS = frozenset({"lgtm", "release:lgtm"})
+
+
+def _find_tracker_issue(
+    repo: str, target_version: str | None = None
+) -> dict[str, Any] | None:
+    """Return the open Release Tracking Issue matching ``target_version``."""
+    trackers = github_api.list_open_release_trackers(repo, TRACKER_LABEL)
+    if not trackers:
+        return None
+    if target_version:
+        expected = f"[Release] v{target_version.lstrip('v')}"
+        for iss in trackers:
+            if str(iss.get("title") or "").strip() == expected:
+                return iss
+        return None
+    return trackers[0]
+
+
+def _tracker_has_skip_label(repo: str, target_version: str | None = None) -> bool:
+    """Return True if the open Release Tracking Issue carries a ``skip`` label."""
+    tracker = _find_tracker_issue(repo, target_version=target_version)
+    if not tracker:
+        return False
+    labels = {
+        str(lbl.get("name") or "").strip().lower()
+        for lbl in (tracker.get("labels") or [])
+    }
+    return bool(labels & SKIP_LABELS)
 
 
 def _extract_auto_notes(body: str | None) -> str:
@@ -172,6 +203,14 @@ def _write_github_output(values: dict[str, str]) -> None:
 
 def _resolve_mode(event_name: str, input_action: str | None) -> str:
     """Resolve workflow action mode and fail closed on unknown actions."""
+    if event_name == "issues":
+        label = os.environ.get("ISSUE_LABEL", "").strip().lower()
+        if label not in LGTM_LABELS:
+            raise ValueError(
+                f"Unsupported issue label {label!r}; expected one of "
+                f"{sorted(LGTM_LABELS)}"
+            )
+        return "promote_stable"
     mode = "run_rc"
     if event_name == "workflow_dispatch":
         mode = (input_action or "dry_run").strip() or "dry_run"
@@ -379,11 +418,48 @@ def cmd_plan(
     active_rc_sha = tags.get(active_rc) if active_rc else None
 
     if mode in ("promote_stable", "resume_stable"):
+        cand_in = os.environ.get("INPUT_CANDIDATE_RC_TAG", "")
+        sha_in = os.environ.get("INPUT_APPROVED_SHA", "")
+        tracker_num = os.environ.get("ISSUE_NUMBER", "").strip()
+        if os.environ.get("EVENT_NAME") == "issues":
+            actor = os.environ.get("ACTOR", "").strip()
+            role = github_api.check_actor_role(repo, actor)
+            if role not in {"admin", "maintain"}:
+                msg = (
+                    f"Actor {actor!r} role_name {role!r} lacks admin/maintain "
+                    "permission to trigger Stable promotion via lgtm label"
+                )
+                _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
+                print(msg, file=sys.stderr)
+                return 1
+            draft_manifest = _safe_parse_manifest((draft_rel or {}).get("body"))
+            if not draft_manifest:
+                msg = (
+                    "LGTM promotion requires an active Draft Release with "
+                    "a valid manifest"
+                )
+                _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
+                print(msg, file=sys.stderr)
+                return 1
+            expected_title = f"[Release] v{draft_manifest.get('version', '')}"
+            issue_title = os.environ.get("ISSUE_TITLE", "").strip()
+            if issue_title and issue_title != expected_title:
+                msg = (
+                    f"Tracker issue title {issue_title!r} does not match active "
+                    f"Draft release {expected_title!r}"
+                )
+                _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
+                print(msg, file=sys.stderr)
+                return 1
+            cand_info = draft_manifest.get("candidate") or {}
+            cand_in = str(cand_info.get("tag") or "").strip()
+            sha_in = str(cand_info.get("source_sha") or "").strip().lower()
+
         cand_tag, app_sha, target_rel, manifest, val = resolve_and_validate_promotion(
             repo=repo,
             mode=mode,
-            candidate_rc_tag=os.environ.get("INPUT_CANDIDATE_RC_TAG", ""),
-            approved_sha=os.environ.get("INPUT_APPROVED_SHA", ""),
+            candidate_rc_tag=cand_in,
+            approved_sha=sha_in,
             tags=tags,
             releases=releases,
             latest_stable=latest_stable,
@@ -426,12 +502,16 @@ def cmd_plan(
             "prev_rc_tag": "",
             "is_dry_run": "false",
             "draft_release_id": str((target_rel or {}).get("id") or ""),
+            "tracker_issue_number": tracker_num,
         }
         plan_out.write_text(json.dumps(outputs, indent=2), encoding="utf-8")
         _write_github_output(outputs)
         return 0
 
     ctrl = parse_release_control((draft_rel or {}).get("body"))
+    draft_ver_hint = _release_target_base_version(draft_rel)
+    tracker_skipped = _tracker_has_skip_label(repo, target_version=draft_ver_hint)
+    effective_frozen = ctrl.freeze_rc or tracker_skipped
     override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
     confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "").lower() == "true"
 
@@ -477,7 +557,7 @@ def cmd_plan(
         active_rc
         and active_rc_sha
         and not pre_ok
-        and not ctrl.freeze_rc
+        and not effective_frozen
         and not unfinished_early.unfinished
     )
 
@@ -521,7 +601,7 @@ def cmd_plan(
             else None,
             draft_override=override,
             confirm_downgrade=confirm_dg,
-            frozen=ctrl.freeze_rc,
+            frozen=effective_frozen,
             pre_release_exists=pre_ok,
             pypi_published=pypi_ok,
             docker_published=docker_ok,
@@ -559,7 +639,7 @@ def cmd_plan(
             else None,
             draft_override=override,
             confirm_downgrade=confirm_dg,
-            frozen=ctrl.freeze_rc,
+            frozen=effective_frozen,
             pre_release_exists=pre_ok,
             pypi_published=pypi_ok,
             docker_published=docker_ok,
@@ -658,6 +738,7 @@ def cmd_plan(
             "prev_rc_tag": out_prev_rc_tag,
             "is_dry_run": "true" if is_dry_run else "false",
             "draft_release_id": str((draft_rel or {}).get("id") or ""),
+            "tracker_issue_number": "",
         }
     )
     return 0
@@ -791,6 +872,9 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
     if parse_release_control((draft_rel or {}).get("body")).freeze_rc:
         print("Draft is frozen; aborting RC creation under lock.")
         return 0
+    if _tracker_has_skip_label(repo, target_version=target_version):
+        print("Release Tracking Issue has skip label; aborting RC creation under lock.")
+        return 0
 
     req_checks = parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
     rc_gate = evaluate_rc_gate(
@@ -907,6 +991,13 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
             manifest_block=render_manifest(draft_manifest),
         )
         github_api.patch_release(repo, created["id"], {"body": final_body})
+
+    github_api.upsert_release_tracker(
+        repo,
+        target_version=target_version,
+        rc_tag=next_rc_tag,
+        target_sha=target_sha,
+    )
     return 0
 
 
@@ -1321,6 +1412,26 @@ def cmd_promote_stable(
             note=note,
         )
     )
+    tracker_num = os.environ.get("TRACKER_ISSUE_NUMBER", "").strip()
+    if not tracker_num:
+        tracker_obj = _find_tracker_issue(repo, target_version=val.target_version)
+        if tracker_obj:
+            tracker_num = str(tracker_obj.get("number") or "")
+    if tracker_num:
+        comment_body = (
+            f"Stable release `{stable_tag}` (`{final_stable_sha[:12]}`) "
+            f"finished with state **`{final_state}`**.\n"
+            f"- PyPI: `{pypi_probe.status.value}`\n"
+            f"- Docker `latest`: `{docker_status.value}`"
+        )
+        if note:
+            comment_body += f"\n- Note: {note}"
+        github_api.comment_release_tracker(
+            repo,
+            tracker_num,
+            comment_body,
+            close=(final_state == ReleaseState.STABLE_RELEASED.value),
+        )
     print(f"Release {stable_tag} at {final_stable_sha} state={final_state}")
     return 0 if final_state == ReleaseState.STABLE_RELEASED.value else 1
 

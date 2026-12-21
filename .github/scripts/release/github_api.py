@@ -412,3 +412,134 @@ def rerun_failed_jobs(repo: str, run_id: str | int) -> None:
     subprocess.check_call(
         ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
     )
+
+
+def list_open_release_trackers(
+    repo: str, tracker_label: str = "release-tracker"
+) -> list[dict[str, Any]]:
+    """List open GitHub issues carrying the release tracker label.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        tracker_label: Marker label identifying release tracking issues.
+
+    Returns:
+        List of open issue dicts (excluding pull requests).
+    """
+    pages = (
+        run_gh_json(
+            [
+                "api",
+                "--paginate",
+                "--slurp",
+                f"repos/{repo}/issues?state=open&labels={tracker_label}&per_page=100",
+            ]
+        )
+        or []
+    )
+    issues = [item for page in pages for item in page]
+    return [item for item in issues if "pull_request" not in item]
+
+
+def upsert_release_tracker(
+    repo: str,
+    *,
+    target_version: str,
+    rc_tag: str,
+    target_sha: str,
+    tracker_label: str = "release-tracker",
+) -> dict[str, Any]:
+    """Create or update the open Release Tracking Issue for ``target_version``.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        target_version: Target stable version string without leading ``v``.
+        rc_tag: Active RC tag (for example ``v0.6.0rc2``).
+        target_sha: 40-char commit SHA of ``rc_tag``.
+        tracker_label: Marker label applied to tracking issues.
+
+    Returns:
+        Created or updated GitHub issue dictionary.
+    """
+    title = f"[Release] v{target_version}"
+    body = "\n".join(
+        [
+            f"## Automated Release Tracker — `v{target_version}`",
+            "",
+            f"- **Active RC:** `{rc_tag}`",
+            f"- **Candidate SHA:** `{target_sha}`",
+            "",
+            "### Maintainer Label Controls",
+            "- Add label **`skip`** (or `release:skip`) to pause automatic RC "
+            "generation every 3 days.",
+            "- Add label **`lgtm`** (or `release:lgtm`, Admin/Maintainer only) "
+            "to trigger Stable promotion for the active RC above.",
+            "- To cut an RC immediately without waiting for the 3-day schedule, "
+            "run `Actions -> Automated RC and Stable Release -> Run workflow -> "
+            "run_rc`.",
+        ]
+    )
+    existing = next(
+        (
+            iss
+            for iss in list_open_release_trackers(repo, tracker_label=tracker_label)
+            if str(iss.get("title") or "").strip() == title
+        ),
+        None,
+    )
+    if existing:
+        return run_gh_json(
+            [
+                "api",
+                "-X",
+                "PATCH",
+                f"repos/{repo}/issues/{existing['number']}",
+                "--input",
+                "-",
+            ],
+            input_payload={"body": body},
+        )
+    return run_gh_json(
+        ["api", "-X", "POST", f"repos/{repo}/issues", "--input", "-"],
+        input_payload={"title": title, "body": body, "labels": [tracker_label]},
+    )
+
+
+def comment_release_tracker(
+    repo: str,
+    issue_number: int | str,
+    body: str,
+    *,
+    close: bool = False,
+) -> None:
+    """Post a status comment on a Release Tracking Issue and optionally close it.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        issue_number: GitHub issue number.
+        body: Markdown comment text.
+        close: If True, transition the issue state to ``closed``.
+    """
+    run_gh_json(
+        [
+            "api",
+            "-X",
+            "POST",
+            f"repos/{repo}/issues/{issue_number}/comments",
+            "--input",
+            "-",
+        ],
+        input_payload={"body": body},
+    )
+    if close:
+        run_gh_json(
+            [
+                "api",
+                "-X",
+                "PATCH",
+                f"repos/{repo}/issues/{issue_number}",
+                "--input",
+                "-",
+            ],
+            input_payload={"state": "closed"},
+        )

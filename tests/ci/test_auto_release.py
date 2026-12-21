@@ -938,7 +938,8 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     raw_yaml = WORKFLOW_PATH.read_text(encoding="utf-8")
     triggers = wf.get("on") or wf.get(True)
     assert isinstance(triggers, dict)
-    assert "schedule" in triggers
+    assert triggers["schedule"] == [{"cron": "0 2 */3 * *"}]
+    assert triggers["issues"] == {"types": ["labeled"]}
     wd_inputs = triggers["workflow_dispatch"]["inputs"]
     assert wd_inputs["action"]["default"] == "dry_run"
     assert set(wd_inputs["action"]["options"]) == {
@@ -977,6 +978,8 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert "RELEASE_AI_API_KEY" in notes_env
     assert jobs["rc-publish"]["environment"] == "rc-release"
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
+    assert "github.event_name == 'workflow_dispatch'" in jobs["rc-publish"]["if"]
+    assert jobs["rc-publish"]["permissions"]["issues"] == "write"
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
     assert any(
         "Configure git committer" == s.get("name") for s in jobs["rc-publish"]["steps"]
@@ -1138,6 +1141,11 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
     patched_bodies: list[str] = []
 
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(
         github_api, "list_tags", lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A}
     )
@@ -1333,6 +1341,11 @@ def test_cli_integration_promote_resume_retry_and_maintainer_edits(
     prs_out = tmp_path / "prs.json"
     monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("INPUT_ACTION", "dry_run")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
     monkeypatch.setattr(
         registry,
@@ -1448,6 +1461,11 @@ def test_round2_regressions_rc_rollback_git_error_and_resume_plan(
     monkeypatch.setenv("INPUT_ACTION", "resume_stable")
     monkeypatch.setenv("INPUT_CANDIDATE_RC_TAG", "")
     monkeypatch.setenv("INPUT_APPROVED_SHA", "")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
     monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
     monkeypatch.setattr(
@@ -1557,6 +1575,11 @@ def test_round3_recovery_and_validation_invariants(
     monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("INPUT_ACTION", "run_rc")
     monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(github_api, "run_git", lambda args: SHA_A)
     monkeypatch.setattr(
         github_api,
@@ -1664,6 +1687,11 @@ def test_round3_recovery_and_validation_invariants(
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
     monkeypatch.setattr(
         github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
+    monkeypatch.setattr(
+        github_api,
         "list_tags",
         lambda: {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A, "v0.6.0": SHA_A},
     )
@@ -1728,6 +1756,11 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
     monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("INPUT_ACTION", "run_rc")
     monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(github_api, "run_git", lambda args: SHA_B)
     monkeypatch.setattr(
         github_api,
@@ -1821,6 +1854,11 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
     monkeypatch.setenv("APPROVED_SHA", SHA_A)
     monkeypatch.setenv("EXPECTED_RELEASE_ID", "42")
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [],
+    )
     monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
     monkeypatch.setattr(
         github_api,
@@ -1914,6 +1952,130 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
     )
     paged_run = github_api.get_latest_publish_run("LMCache/LMCache", "v0.5.9")
     assert paged_run is not None and paged_run["id"] == 2
+
+
+def test_tracker_issue_skip_and_lgtm_label_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts_root = str(REPO_ROOT / ".github" / "scripts")
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    # Third Party
+    from release import cli, github_api, registry
+
+    draft_manifest = {
+        "schema_version": 1,
+        "release_id": "42",
+        "state": sv.ReleaseState.RC_ACTIVE.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {"tag": "v0.6.0rc2", "source_sha": SHA_A, "approved_sha": ""},
+        "artifacts": {},
+        "publication": {},
+    }
+    draft_body = notes_draft.merge_draft_dashboard(
+        existing_body=_make_dashboard_body(freeze=False, manual_note="notes"),
+        target_version="0.6.0",
+        auto_notes="notes",
+        auto_status="active",
+        manifest_block=sv.render_manifest(draft_manifest),
+    )
+    releases = [
+        {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+        {
+            "id": 42,
+            "tag_name": "v0.6.0",
+            "draft": True,
+            "prerelease": False,
+            "body": draft_body,
+        },
+    ]
+    tags = {"v0.5.9": SHA_B, "v0.6.0rc2": SHA_A}
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("EVENT_NAME", "schedule")
+    monkeypatch.setenv("INPUT_ACTION", "")
+    monkeypatch.setattr(github_api, "run_git", lambda args: SHA_B)
+    monkeypatch.setattr(github_api, "list_tags", lambda: tags)
+    monkeypatch.setattr(github_api, "list_releases", lambda r: releases)
+    monkeypatch.setattr(github_api, "is_ancestor", lambda a, b: True)
+    monkeypatch.setattr(
+        github_api, "list_merged_prs_in_range", lambda r, b, h, **kw: []
+    )
+    monkeypatch.setattr(
+        github_api,
+        "collect_ci_results",
+        lambda r, s: {
+            name: {"status": "success", "sha": s}
+            for name in gates.DEFAULT_REQUIRED_RC_CHECKS
+        },
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_versions",
+        lambda pkg="lmcache": registry.PyPIVersionsProbe(
+            status=registry.RegistryStatus.PRESENT, versions=["0.5.9", "0.6.0rc2"]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_pypi_version",
+        lambda v, package="lmcache": registry.PyPIVersionProbe(
+            status=registry.RegistryStatus.PRESENT, files=[{"filename": "a.whl"}]
+        ),
+    )
+    monkeypatch.setattr(
+        registry,
+        "probe_docker_manifest",
+        lambda repo, tag: registry.DockerManifestProbe(
+            status=registry.RegistryStatus.PRESENT,
+            digest="sha256:1",
+            manifest_valid=True,
+        ),
+    )
+    # 1) skip label on open Release Tracking Issue freezes automatic RC cuts.
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [
+            {
+                "number": 777,
+                "title": "[Release] v0.6.0",
+                "labels": [{"name": "release-tracker"}, {"name": "skip"}],
+            }
+        ],
+    )
+    plan_out = tmp_path / "skip_plan.json"
+    prs_out = tmp_path / "skip_prs.json"
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    skip_res = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert skip_res["decision"] == "FROZEN"
+    assert skip_res["should_cut_rc"] is False
+
+    # 2) lgtm label by non-maintainer ("write") is rejected.
+    monkeypatch.setenv("EVENT_NAME", "issues")
+    monkeypatch.setenv("ACTOR", "outsider")
+    monkeypatch.setenv("ISSUE_LABEL", "lgtm")
+    monkeypatch.setenv("ISSUE_NUMBER", "777")
+    monkeypatch.setenv("ISSUE_TITLE", "[Release] v0.6.0")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "write")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 3) lgtm label on wrong tracker title is rejected even for admin.
+    monkeypatch.setenv("ACTOR", "admin-user")
+    monkeypatch.setenv("ISSUE_TITLE", "[Release] v0.5.10")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "admin")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 4) lgtm label by maintain on matching tracker resolves active RC cleanly.
+    monkeypatch.setenv("ISSUE_TITLE", "[Release] v0.6.0")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    lgtm_res = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert lgtm_res["mode"] == "promote_stable"
+    assert lgtm_res["next_rc_tag"] == "v0.6.0rc2"
+    assert lgtm_res["target_sha"] == SHA_A
+    assert lgtm_res["tracker_issue_number"] == "777"
 
 
 def test_release_skills_present_and_sanitized() -> None:

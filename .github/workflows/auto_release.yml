@@ -2,7 +2,9 @@ name: Automated RC and Stable Release
 
 on:
   schedule:
-    - cron: "0 2 */2 * *" # Every 2 days at 02:00 UTC
+    - cron: "0 2 */3 * *" # Every 3 days at 02:00 UTC
+  issues:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       action:
@@ -52,12 +54,14 @@ jobs:
     name: Plan release cycle
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true')
+      (github.event_name == 'schedule' && github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true') ||
+      (github.event_name == 'issues' && github.repository == 'LMCache/LMCache' && contains(github.event.issue.labels.*.name, 'release-tracker') && (github.event.label.name == 'lgtm' || github.event.label.name == 'release:lgtm'))
     runs-on: ubuntu-24.04
     permissions:
       # GitHub REST API requires contents:write to return draft releases.
       contents: write
       checks: read
+      issues: read
       pull-requests: read
     outputs:
       mode: ${{ steps.compute.outputs.mode }}
@@ -72,6 +76,7 @@ jobs:
       should_cut_rc: ${{ steps.compute.outputs.should_cut_rc }}
       is_dry_run: ${{ steps.compute.outputs.is_dry_run }}
       draft_release_id: ${{ steps.compute.outputs.draft_release_id }}
+      tracker_issue_number: ${{ steps.compute.outputs.tracker_issue_number }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -95,6 +100,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          ISSUE_LABEL: ${{ github.event.label.name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
@@ -176,7 +185,7 @@ jobs:
       needs.plan.outputs.should_cut_rc == 'true' &&
       needs.plan.outputs.rc_gate_verdict == 'PASS' &&
       github.repository == 'LMCache/LMCache' &&
-      vars.AUTO_RELEASE_ENABLED == 'true'
+      (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE_ENABLED == 'true')
     environment: rc-release
     concurrency:
       group: release-${{ github.repository }}
@@ -184,6 +193,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      issues: write
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -232,7 +242,7 @@ jobs:
       needs.plan.result == 'success' &&
       (needs.generate-notes.result == 'success' || needs.generate-notes.result == 'skipped') &&
       (needs.plan.outputs.mode == 'promote_stable' || needs.plan.outputs.mode == 'resume_stable') &&
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'issues') &&
       github.repository == 'LMCache/LMCache'
     environment: stable-release
     runs-on: ubuntu-24.04
@@ -262,7 +272,7 @@ jobs:
       needs.stable-approve.result == 'success' &&
       (needs.generate-notes.result == 'success' || needs.generate-notes.result == 'skipped') &&
       (needs.plan.outputs.mode == 'promote_stable' || needs.plan.outputs.mode == 'resume_stable') &&
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'issues') &&
       github.repository == 'LMCache/LMCache'
     concurrency:
       group: release-${{ github.repository }}
@@ -271,6 +281,7 @@ jobs:
     permissions:
       contents: write
       actions: write
+      issues: write
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -310,4 +321,5 @@ jobs:
           CANDIDATE_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           APPROVED_SHA: ${{ needs.plan.outputs.target_sha }}
           EXPECTED_RELEASE_ID: ${{ needs.plan.outputs.draft_release_id }}
+          TRACKER_ISSUE_NUMBER: ${{ needs.plan.outputs.tracker_issue_number }}
         run: python3 -m release.cli promote-stable

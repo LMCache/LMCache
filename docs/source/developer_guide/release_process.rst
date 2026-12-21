@@ -8,16 +8,27 @@ LMCache.
 Release Period and Cadence
 --------------------------
 
-- **Automated RC cadence:** Every **2 days** (``0 2 */2 * *`` UTC via
+- **Automated RC cadence:** Every **3 days** (``0 2 */3 * *`` UTC via
   ``.github/workflows/auto_release.yml``), the workflow evaluates ``origin/dev``
-  against the latest published stable release and the active RC.
+  against the latest published stable release and the active RC. Maintainers
+  can also trigger an immediate RC cut at any time via ``workflow_dispatch``
+  with ``action=run_rc`` without waiting for the 3-day schedule.
 - **Skip-if-unchanged:** If ``origin/dev`` has no new commits since the active
   RC and the resolved target version has not changed (and no unfinished stable
   publication requires recovery), the cycle is skipped.
+- **Release Tracking Issue labels (``skip`` & ``lgtm``):** Cutting an RC
+  creates/updates an open Release Tracking Issue (``[Release] vX.Y.Z``, labeled
+  ``release-tracker``):
+  - Adding label ``skip`` (or ``release:skip``) pauses automatic RC generation
+    (equivalent to checking ``[x] Freeze automatic RC generation`` in the Draft).
+  - Adding label ``lgtm`` (or ``release:lgtm``) by an ``admin`` or ``maintain``
+    collaborator triggers Stable promotion for the active RC recorded in the
+    Draft manifest, still passing through ``stable-release`` Environment
+    approval and all SHA/Dockerfile/registry gates.
 - **Stable promotion cadence:** Stable releases are **never** promoted
-  automatically on a timer. A Maintainer promotes an approved RC manually after
-  the RC soak period and area sign-offs (Core/MP, Storage, Accelerators,
-  Packaging/Docker, Docs) are green.
+  automatically on a timer. A Maintainer promotes an approved RC either by
+  adding the ``lgtm`` label on the Release Tracking Issue or manually via
+  ``workflow_dispatch`` (``action=promote_stable``).
 
 Roles and Responsibilities
 --------------------------
@@ -67,7 +78,7 @@ The release cycle tracks state in an embedded JSON manifest inside the Draft
                                                   (Partial fail)  ▼       │ (resume_stable)
                                                             STABLE_PARTIAL
 
-1. **Unfinished stable guard:** Every 2-day cron run scans Draft releases,
+1. **Unfinished stable guard:** Every 3-day cron run scans Draft releases,
    latest published stable releases, orphan stable tags, and registry versions.
    If ``STABLE_PUBLISHING``, ``STABLE_PARTIAL``, or an orphan stable tag is
    detected, RC generation halts (``HOLD_STABLE_RECOVERY``) until a Maintainer
