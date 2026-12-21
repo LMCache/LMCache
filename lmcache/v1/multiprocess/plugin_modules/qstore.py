@@ -720,10 +720,17 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 cache_context, gpu_block_ids
             )
 
-            vllm_event = event_backend.import_event(
-                event_ipc_handle, cache_context.device
-            )
-            event_backend.wait_event(vllm_event, cache_context.stream)
+            try:
+                vllm_event = event_backend.import_event(
+                    event_ipc_handle, cache_context.device
+                )
+                event_backend.wait_event(vllm_event, cache_context.stream)
+            except Exception:
+                logger.exception(
+                    "Cannot store Q keys: waiting for the producer event failed"
+                )
+                event_backend.record_event(event, cache_context.stream)
+                return event_backend.export_event(event, cache_context.device), False
 
             # CPU-synchronous sentinel: a GPU store is about to be enqueued.
             # Must be published via publish() (not publish_on_stream) so the
@@ -1235,8 +1242,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             torch_dev.stream(cache_context.stream),
         ):
             event = event_backend.create_event(cache_context.device)
-            self._wait_for_sdk_gpu_copy(ring, instance_id, event_ipc_handle)
             try:
+                self._wait_for_sdk_gpu_copy(ring, instance_id, event_ipc_handle)
                 cursor = 0
                 for group in plan:
                     found, objs = storage_manager.unsafe_read(
@@ -1327,8 +1334,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             torch_dev.stream(cache_context.stream),
         ):
             event = event_backend.create_event(cache_context.device)
-            self._wait_for_sdk_gpu_copy(ring, instance_id, event_ipc_handle)
             try:
+                self._wait_for_sdk_gpu_copy(ring, instance_id, event_ipc_handle)
                 cursor = 0
                 for group in plan:
                     layout_desc = get_layout_desc(
