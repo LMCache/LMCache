@@ -6,7 +6,7 @@ COMMON_WORKLOAD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${COMMON_WORKLOAD_DIR}/../helpers.sh"
 source "${WORKLOAD_DIR}/verification/l1-round-trip-verification.sh"
 
-FAULT_DIR="${LMCACHE_RETRIEVE_FAULT_DIR:?Launch via run-single-test.sh fault_tolerance}"
+FAULT_DIR="${LMCACHE_RETRIEVE_FAULT_DIR:?Missing retrieve barrier directory}"
 LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
 PROMPT_FILE="$FAULT_DIR/prompt.txt"
 MAX_TOKENS=8
@@ -21,21 +21,24 @@ fail() {
     exit 1
 }
 
-l1_writes() {
-    curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${LMCACHE_HTTP_PORT}/metrics" |
-        awk '/^lmcache_mp_l1_write_chunks_total([ {])/ { total += $NF }
-             END { printf "%.0f\n", total }'
-}
+pid_file="${MP_TEST_PID_FILE:-/tmp/lmcache_mp_pids_${BUILD_ID}}"
+load_pid=""
+prompt_args=()
+if [[ "${FT_CPU_LOAD:-0}" == 1 ]]; then
+    # OPT has a 2048-token context. Use a fresh prefix on the reused server.
+    prompt_args=(4 "$CHUNK_SIZE" "$BUILD_ID fault tolerance")
+fi
 
 echo "=== Baseline and LMCache warmup ==="
-l1_round_trip_build_prompt "$PROMPT_FILE" $'\nComplete with the next number: one, two, three,'
-writes_before="$(l1_writes)" || fail "could not read LMCache L1 write metrics"
+l1_round_trip_build_prompt "$PROMPT_FILE" $'\nComplete with the next number: one, two, three,' "${prompt_args[@]}"
+write_metric=lmcache_mp_l1_write_chunks_total
+writes_before="$(l1_round_trip_metric "$write_metric")"
 l1_round_trip_send_completion "$FAULT_DIR/baseline.txt" "baseline"
 [[ -s "$FAULT_DIR/baseline.txt" ]] || fail "baseline output is empty"
 
 deadline=$((SECONDS + 60))
 while true; do
-    writes_after="$(l1_writes)" || fail "could not read LMCache L1 write metrics"
+    writes_after="$(l1_round_trip_metric "$write_metric")"
     if (( writes_after > writes_before )); then
         break
     fi
@@ -45,9 +48,21 @@ done
 engine_clear_local_cache "$ENGINE_PORT" || fail "could not clear ${ENGINE_NAME}'s local cache"
 
 echo "=== Kill LMCache during retrieve ==="
-read -r lmcache_pid < "/tmp/lmcache_mp_pids_${BUILD_ID}"
+read -r lmcache_pid < "$pid_file"
 [[ "$lmcache_pid" =~ ^[1-9][0-9]+$ ]] || fail "invalid MP server PID: $lmcache_pid"
 kill -0 "$lmcache_pid" || fail "MP server already exited"
+
+if [[ "${FT_CPU_LOAD:-0}" == 1 ]]; then
+    python3 "$WORKLOAD_DIR/verification/cpu-fault-load.py" "$FAULT_DIR" "$ENGINE_PORT" "$MODEL" &
+    load_pid=$!
+    trap 'kill "$load_pid" 2>/dev/null || true' EXIT
+    deadline=$((SECONDS + 120))
+    until [[ -f "$FAULT_DIR/stream-started" ]]; do
+        kill -0 "$load_pid" 2>/dev/null || fail "CPU stream failed before fault injection"
+        (( SECONDS < deadline )) || fail "no streaming text before fault injection"
+        sleep 0.05
+    done
+fi
 
 touch "$FAULT_DIR/armed"
 l1_round_trip_send_completion "$FAULT_DIR/recomputed.txt" "in-flight retrieve" &
@@ -72,6 +87,15 @@ while process_state="$(ps -o stat= -p "$lmcache_pid")" &&
     sleep 0.1
 done
 
+if [[ -n "$load_pid" ]]; then
+    # Keep the engine PID and clear the dead server before recovery takes over.
+    { echo; tail -n +2 "$pid_file"; } > "$FAULT_DIR/remaining-pids"
+    mv "$FAULT_DIR/remaining-pids" "$pid_file"
+    touch "$FAULT_DIR/server-stopped"
+    wait "$load_pid" || fail "CPU stream or batch failed"
+    trap - EXIT
+fi
+
 wait "$completion_pid" || fail "original request failed after losing the MP server"
 if ! cmp -s "$FAULT_DIR/baseline.txt" "$FAULT_DIR/recomputed.txt"; then
     diff -u "$FAULT_DIR/baseline.txt" "$FAULT_DIR/recomputed.txt" || true
@@ -82,10 +106,15 @@ echo "Original request completed with the baseline output."
 echo "=== Send a new request with LMCache offline ==="
 PROMPT_FILE="$FAULT_DIR/offline-prompt.txt"
 # Use a distinct prefix long enough to reach the connector's lookup path.
-awk 'BEGIN {
-    for (line = 0; line < 256; line++) print "The alphabet starts with A, B, and C."
-    print "List the first three letters of the alphabet:"
-}' > "$PROMPT_FILE"
+if [[ "${FT_CPU_LOAD:-0}" == 1 ]]; then
+    l1_round_trip_build_prompt "$PROMPT_FILE" "List the first three letters:" \
+        4 "$CHUNK_SIZE" "Alphabet exercise $BUILD_ID"
+else
+    awk 'BEGIN {
+        for (line = 0; line < 256; line++) print "The alphabet starts with A, B, and C."
+        print "List the first three letters of the alphabet:"
+    }' > "$PROMPT_FILE"
+fi
 l1_round_trip_send_completion "$FAULT_DIR/offline.txt" "LMCache offline"
 [[ -s "$FAULT_DIR/offline.txt" ]] || fail "offline output is empty"
 echo "PASS: the in-flight request recovered and a new request completed while offline."

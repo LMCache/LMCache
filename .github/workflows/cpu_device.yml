@@ -115,6 +115,7 @@ jobs:
               - '.buildkite/k3_tests/multiprocess/scripts/workloads/**'
               - '.buildkite/k3_tests/multiprocess/scripts/engines/vllm.sh'
               - '.buildkite/k3_tests/multiprocess/scripts/stop-processes.py'
+              - '.buildkite/k3_tests/multiprocess/scripts/retrieve-fault-server.py'
               - '!operator/**'
 
   cpu-device-test:

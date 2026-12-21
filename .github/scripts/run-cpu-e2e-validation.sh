@@ -619,7 +619,20 @@ printf '#!/usr/bin/env bash\nexec ' > "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
 printf '%q ' env VLLM_TARGET_DEVICE=cpu "${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}lmcache" server "${LMCACHE_ARGS[@]}" \
   >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
 printf '\n' >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
-bash "$MP_TEST_LMCACHE_LAUNCH_SCRIPT" >"${LMCACHE_LOG}" 2>&1 &
+# Only the initial server should intercept retrieves. Recovery launches the
+# ordinary CLI above so it cannot inherit the armed barrier.
+MP_SCRIPTS="${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts"
+fault_dir=""
+if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
+      "$LMCACHE_MP_TRANSFER_MODE" == "lmcache_driven" &&
+      "$LMCACHE_REQUEST_TRANSPORT" == "grpc" ]]; then
+  fault_dir=$(mktemp -d "$ARTIFACT_DIR/retrieve.XXXXXXXX")
+  VLLM_TARGET_DEVICE=cpu "${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}python3" \
+    "$MP_SCRIPTS/retrieve-fault-server.py" "$fault_dir" server "${LMCACHE_ARGS[@]}" \
+    >"${LMCACHE_LOG}" 2>&1 &
+else
+  bash "$MP_TEST_LMCACHE_LAUNCH_SCRIPT" >"${LMCACHE_LOG}" 2>&1 &
+fi
 LMCACHE_PID=$!
 echo "LMCache server started (PID=${LMCACHE_PID})"
 sleep 1
@@ -958,11 +971,8 @@ fi
 echo "✅ Cache miss confirmed for different prompt — metrics are trustworthy"
 
 # One representative model, transfer mode, and RPC transport reuse this environment.
-if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
-      "$LMCACHE_MP_TRANSFER_MODE" == "lmcache_driven" &&
-      "$LMCACHE_REQUEST_TRANSPORT" == "grpc" ]]; then
+if [[ -n "$fault_dir" ]]; then
   echo "=== Shared fault tolerance and restart recovery (Phase 4) ==="
-  MP_SCRIPTS="${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts"
   export MP_TEST_PID_FILE="$ARTIFACT_DIR/recovery-pids.txt"
   printf '%s\n%s\n' "$LMCACHE_PID" "$VLLM_PID" > "$MP_TEST_PID_FILE"
   export MP_TEST_LMCACHE_LAUNCH_SCRIPT
@@ -980,9 +990,8 @@ if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
   export RR_EXCLUDE_REGISTRATIONS="$ARTIFACT_DIR/registrations-before-vllm-restart.json"
   RR_PREPARE_ONLY=1 RR_EXPECTED_WORKERS=1 \
     bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
-  FT_REUSE_SERVICES=1 NUM_PROMPTS=16 RANDOM_INPUT_LEN=512 RANDOM_OUTPUT_LEN=32 \
-    FT_REQUEST_RATE=2 FT_KILL_DELAY=1 \
-    bash "$MP_SCRIPTS/workloads/vllm/fault-tolerance.sh"
+  LMCACHE_RETRIEVE_FAULT_DIR="$fault_dir" FT_CPU_LOAD=1 \
+    bash "$MP_SCRIPTS/workloads/common/fault-tolerance.sh"
   RR_SERVER_STOPPED=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
   LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
   echo "✅ Shared fault tolerance and restart recovery passed"

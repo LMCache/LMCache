@@ -83,12 +83,22 @@ allowlist. Transfer-mode and request-transport support is declared separately
 by the adapter, so a common pipeline matrix can safely include engines with
 different capabilities.
 
-Buildkite selects `common/fault-tolerance.sh` for both engines.
-CPU E2E directly invokes `common/restart-recovery.sh` and `vllm/fault-tolerance.sh`
-in its opt-125m / LMCache-driven / gRPC leg. `RR_PREPARE_ONLY=1` captures the first
-benchmark (4 requests × 512 tokens) and current registrations before fault
-injection. `FT_REUSE_SERVICES=1` preserves the running engine;
-`RR_SERVER_STOPPED=1` then resumes recovery from that same outage.
+Buildkite and CPU E2E both run `common/fault-tolerance.sh`. The CPU
+OPT-125M / LMCache-driven / gRPC job starts the first server through
+`retrieve-fault-server.py` using the server environment. The job keeps the
+same vLLM process across three steps.
+
+1. Run `common/restart-recovery.sh` with `RR_PREPARE_ONLY=1` to capture
+   registrations and the first benchmark (4 requests × 512 tokens).
+2. Run `common/fault-tolerance.sh` with `FT_CPU_LOAD=1` and the wrapper's
+   `LMCACHE_RETRIEVE_FAULT_DIR`. Short prompts fit the 2048-token context.
+   `verification/cpu-fault-load.py` checks for streaming text before and
+   after shutdown and verifies 16 completions during the fault phase and
+   another 16 offline. Distinct prefixes keep this traffic from triggering
+   the armed retrieve intended for the repeated prompt.
+3. Resume `common/restart-recovery.sh` with `RR_SERVER_STOPPED=1`. The
+   ordinary server CLI restarts without the armed barrier.
+
 `RR_EXCLUDE_REGISTRATIONS` points to the status snapshot taken before the earlier
 vLLM restart, so retired Worker IDs are excluded from the expected recovery set.
 Both workloads use `MP_TEST_PID_FILE` (server PID on line 1);
