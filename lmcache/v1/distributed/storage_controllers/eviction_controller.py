@@ -163,7 +163,7 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.wait(1):
+        while not self._stop_flag.wait(self._eviction_config.eviction_check_interval):
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
