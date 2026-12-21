@@ -16,7 +16,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   `get_staging_memory_usage`, `track_prefetch_locked`,
   `get_prefetch_locked_bytes`, `get_capacity_bytes`, `get_l1_memory_desc`,
   `get_memory_tags`, `report_status`, `memcheck`, `close`; and the
-  `l1_manager_id`, `config` and `backend_type` (`L1BackendType`) properties.
+  `l1_manager_id` (`L1ManagerId`), `config` and `backend_type`
+  (`L1BackendType`) properties.
   An implementation that cannot honour a call answers with the documented
   `L1Error` codes instead of raising, so the callers keep one code path.
 - **Not** members: Device-DAX hot-plug (`add_devdax_device`,

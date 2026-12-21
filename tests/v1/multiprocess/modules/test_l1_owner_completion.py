@@ -14,6 +14,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -129,14 +130,15 @@ def test_store_owner_callback_round_trip(
 
     monkeypatch.setattr(transfer, "transfer_unfull_chunk", copy_unfull)
     keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
+    full_chunk_keys = [[]] * 2 if unfull else [[key] for key in keys]
     ctx = SimpleNamespace(
         default_chunk_size=2,
         null_block_id=0,
         stores_unfull_chunks=True,
         storage_manager=storage,
         event_bus=MagicMock(),
-        resolve_obj_keys=lambda key, gids: [[]] * 2 if unfull else [[k] for k in keys],
-        resolve_unfull_chunk_obj_keys=lambda key, gids, chunk_size: keys,
+        resolve_obj_keys=lambda *_args: full_chunk_keys,
+        resolve_unfull_chunk_obj_keys=lambda *_args: keys,
     )
     module = transfer.LMCacheDrivenTransferModule(cast(Any, ctx))
     backend = MagicMock()
@@ -151,10 +153,11 @@ def test_store_owner_callback_round_trip(
         num_kernel_groups=2,
         object_groups=[ObjectGroupInfo(kernel_group_indices=[i]) for i in range(2)],
     )
-    entry = SimpleNamespace(
+    entry = transfer.ContextEntry(
         cache_context=cache_context,
         model_name="model",
-        chunk_size=2,
+        world_size=1,
+        token_hasher=TokenHasher(2),
         event_backend=backend,
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
@@ -218,6 +221,90 @@ def test_store_owner_callback_round_trip(
             ] == expected
             if expected:
                 manager.finish_read(expected)
+    finally:
+        module.close()
+        storage.close()
+
+
+@pytest.mark.parametrize("owner_count", [1, 2])
+def test_read_release_callback_round_trip(
+    monkeypatch: pytest.MonkeyPatch, owner_count: int
+) -> None:
+    """A queued ``finish_read`` callback releases every read lock it names.
+
+    Each key's read lock is released in the L1 the prefetch owners name, also
+    when the keys of one release are split across two L1s.
+    """
+    monkeypatch.setattr(
+        "lmcache.v1.memory_management._allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(
+        "lmcache.v1.memory_management._free_cpu_memory", lambda *args, **kwargs: None
+    )
+    config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=8192, use_lazy=False, align_bytes=64, shm_name=""
+        )
+    )
+    configs = [replace(config, tag=f"l1-{index}") for index in range(owner_count)]
+    storage = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=configs[0],
+            eviction_config=EvictionConfig(eviction_policy="noop"),
+            l2_adapter_config=L2AdaptersConfig(adapters=[]),
+            l1_manager_configs=configs,
+            write_policy=ROUND_ROBIN_WRITE_POLICY,
+        )
+    )
+    managers = tuple(cast(BaseL1Manager, m) for m in storage.l1_managers())
+    queued: list[tuple[str, bytes]] = []
+
+    def drain() -> list[tuple[str, bytes]]:
+        result = list(queued)
+        queued.clear()
+        return result
+
+    monkeypatch.setattr(
+        native_completion,
+        "_device_ops",
+        SimpleNamespace(
+            record_completion_on_stream=lambda _ptr, kind, payload: queued.append(
+                (kind, payload)
+            ),
+            drain_recorded_completions=drain,
+        ),
+    )
+    # close() performs a synchronous drain through the registered decoder.
+    monkeypatch.setattr(
+        native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
+    )
+    module = transfer.LMCacheDrivenTransferModule(
+        cast(Any, SimpleNamespace(storage_manager=storage, event_bus=MagicMock()))
+    )
+    layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
+    keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
+    try:
+        _, owners = storage.reserve_write(keys, layout)
+        # The round-robin policy places the keys on the L1s in turn.
+        assert owners == {
+            key: managers[index % owner_count].l1_manager_id
+            for index, key in enumerate(keys)
+        }
+        storage.finish_write(keys, l1_owners=owners)
+        for manager in managers:
+            held = [key for key in keys if owners[key] == manager.l1_manager_id]
+            assert all(
+                err == L1Error.SUCCESS
+                for err, _ in manager.reserve_read(held, read_locks=2).values()
+            )
+        stream = SimpleNamespace(ptr=123)
+        for _ in range(2):
+            native_completion.submit_callback_to_stream(stream, "finish_read", owners)
+        module.close()
+        assert queued == []
+        for manager in managers:
+            assert manager.report_status()["read_locked_count"] == 0
     finally:
         module.close()
         storage.close()

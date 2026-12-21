@@ -4,14 +4,17 @@
 
 # Standard
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 import time
 
 # First Party
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchHandle,
+    PrefetchResult,
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
@@ -21,13 +24,17 @@ from lmcache.v1.distributed.storage_controllers.write_policy import (
 )
 from lmcache.v1.platform import current_device_spec
 
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.storage_manager import StorageManager
+
 ROUND_ROBIN_WRITE_POLICY = "test-round-robin"
 
 
 SCRIPTED_WRITE_POLICY = "test-scripted"
 
 WriteAnswer = Callable[
-    [list[ObjectKey], list[L1ManagerInterface]], dict[int, list[ObjectKey]]
+    [list[ObjectKey], list[L1ManagerInterface]], dict[L1ManagerId, list[ObjectKey]]
 ]
 
 
@@ -43,8 +50,8 @@ class RoundRobinWritePolicy(WritePolicy):
 
     def select_write_targets(
         self, keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
-        targets: dict[int, list[ObjectKey]] = {}
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
+        targets: dict[L1ManagerId, list[ObjectKey]] = {}
         for key in keys:
             owner = l1_managers[self._next % len(l1_managers)].l1_manager_id
             self._next += 1
@@ -59,7 +66,7 @@ class ScriptedWritePolicy(WritePolicy):
 
     def select_write_targets(
         self, keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         assert ScriptedWritePolicy.answer is not None, "test did not script an answer"
         return ScriptedWritePolicy.answer(keys, l1_managers)
 
@@ -93,6 +100,28 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.01)
     return predicate()
+
+
+def wait_for_prefetch_result(
+    sm: "StorageManager", handle: PrefetchHandle, timeout: float = 10.0
+) -> PrefetchResult | None:
+    """Poll ``query_prefetch_status`` until the task's result is available.
+
+    Args:
+        sm: The storage manager the task was submitted to.
+        handle: The task's handle.
+        timeout: Maximum number of seconds to wait.
+
+    Returns:
+        The task's result, consumed from the storage manager, or None if the
+        task did not finish before the timeout.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        result = sm.query_prefetch_status(handle)
+        if result is not None or time.monotonic() >= deadline:
+            return result
+        time.sleep(0.01)
 
 
 def single_row_spec(
@@ -137,3 +166,37 @@ def ranked_spec(
         ],
         **spec_kwargs,
     )
+
+
+def delete_l1_keys(
+    sm: "StorageManager", keys: list[ObjectKey], force: bool = False
+) -> tuple[int, int]:
+    """Delete ``keys`` from every L1 of ``sm`` and report what happened.
+
+    ``StorageManager.delete_keys`` returns nothing, so the outcome is read
+    from L1 residency before and after the call.
+
+    Returns:
+        ``(deleted, kept)``: how many keys were resident and are gone, and
+        how many are still resident (locked, when ``force`` is False).
+    """
+
+    def resident() -> set[ObjectKey]:
+        return {
+            key
+            for key in keys
+            if any(
+                manager.get_object_state(key) is not None  # type: ignore[attr-defined]
+                for manager in sm.l1_managers()
+            )
+        }
+
+    before = resident()
+    sm.delete_keys(
+        keys,
+        l1_memory_tags=frozenset(m.get_memory_tags() for m in sm.l1_managers()),
+        l2_memory_tags=None,
+        force=force,
+    )
+    after = resident()
+    return len(before - after), len(after)

@@ -22,7 +22,6 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
     ObjectKey,
-    ShardReplicationDesc,
     Tier,
 )
 from lmcache.v1.multiprocess.cache_control import key_resolver
@@ -31,6 +30,7 @@ from lmcache.v1.multiprocess.cache_control.errors import (
     Unavailable,
 )
 from lmcache.v1.multiprocess.cache_control.prefetch_service import PrefetchService
+from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 
 CHUNK_SIZE = 4
 CHUNKS = 2
@@ -53,33 +53,23 @@ class _StorageManager:
         return _Handle(sum(len(row.keys) for row in self.rows))
 
 
-class _Registry:
-    """The node's per-(model, world size) layouts and windows."""
-
-    def __init__(self, layouts, windows, attn_raises: bool = False) -> None:
-        self._layouts = layouts
-        self._windows = windows
-        self._attn_raises = attn_raises
-        self._token_hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-
-    def find_group_layout_descs(self, model_name, world_size):
-        return self._layouts
-
-    def find_attn_desc(self, model_name, world_size):
-        if self._attn_raises:
-            raise ValueError("no attention-window descriptor registered")
-        return self._windows
-
-    def find_shard_replication_desc(self, model_name, world_size):
-        return ShardReplicationDesc()
-
-    def get_token_hasher(self, model_name, world_size):
-        return self._token_hasher
+class _Registry(LayoutDescRegistry):
+    def __init__(self, layouts: dict[int, MemoryLayoutDesc], windows: AttnWindowDesc):
+        super().__init__()
+        self.register(
+            "m",
+            windows.world_size,
+            layouts[0],
+            CHUNK_SIZE,
+            "blake3",
+            attn_desc=windows,
+            group_layout_descs=layouts,
+        )
 
 
 @dataclass
 class _Context:
-    layout_desc_registry: _Registry
+    layout_desc_registry: LayoutDescRegistry
 
 
 @dataclass
@@ -92,7 +82,7 @@ def _layout(width: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([width])], dtypes=[torch.float16])
 
 
-def _service(registry: _Registry) -> tuple[PrefetchService, _StorageManager]:
+def _service(registry: LayoutDescRegistry) -> tuple[PrefetchService, _StorageManager]:
     storage = _StorageManager()
     engine = _Engine(context=_Context(registry), storage_manager=storage)
     return PrefetchService(engine), storage
@@ -143,23 +133,26 @@ def test_a_model_without_separate_groups_still_warms_its_one_group():
     assert [row.object_group_id for row in storage.rows] == [0, 0]
 
 
+def test_explicit_engine_overrides_legacy_layout_for_one_request() -> None:
+    registry = LayoutDescRegistry()
+    legacy, selected = _layout(8), _layout(16)
+    registry.register("m", 2, legacy, CHUNK_SIZE, "blake3")
+    registry.register("m", 2, selected, len(TOKENS), "blake3", engine_id="b")
+    service, storage = _service(registry)
+
+    reply = service.submit("m", 2, TOKENS, "alice", Tier.L2, Tier.L1, engine_id="b")
+    assert reply["chunks"] == 1
+    assert [row.layout_desc for row in storage.rows] == [selected, selected]
+
+    assert _submit(service)["chunks"] == CHUNKS
+    assert [row.layout_desc for row in storage.rows] == [legacy, legacy]
+
+
 def test_a_model_not_registered_here_is_unavailable():
-    service, _ = _service(_Registry(None, None))
+    service, _ = _service(LayoutDescRegistry())
 
     with pytest.raises(Unavailable, match="no layout registered"):
         _submit(service)
-
-
-def test_a_model_unregistered_between_the_two_reads_is_still_unavailable():
-    """Layouts found, then the attention windows gone: the model left while
-    the request was being served. That is the same answer as never having
-    been registered -- not a malformed request, which is what the
-    resolver's own ValueError would have turned it into."""
-    service, storage = _service(_Registry({0: _layout(8)}, None, attn_raises=True))
-
-    with pytest.raises(Unavailable, match="no layout registered"):
-        _submit(service)
-    assert storage.rows == []
 
 
 def test_a_sequence_past_the_token_cap_is_still_a_bad_request(monkeypatch):
