@@ -38,11 +38,11 @@ from lmcache.v1.common.engine_dtype import (
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
+from lmcache.v1.transport.futures import MessagingFuture
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.client.worker_transfer import TransferContext
-    from lmcache.v1.transport.futures import MessagingFuture
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +382,7 @@ class UnifiedLMCacheMPConnector:
         self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
+        self._unlock_futures: dict[str, list[MessagingFuture[None]]] = {}
         self._heartbeat: Optional[HeartbeatThread] = None
         self._heartbeat_lock = threading.Lock()
         self._needs_store_progress_reset = False
@@ -1490,13 +1491,64 @@ class UnifiedLMCacheMPConnector:
             key = self._create_key(
                 operation, start=start, end=release_end, worker_id=None
             )
-            self._track_control_future(
-                self._req_client.free_lookup_locks(key, self.kv_world_size)
-            )
+            future = self._req_client.free_lookup_locks(key, self.kv_world_size)
+            self._unlock_futures.setdefault(request_id, []).append(future)
         operation.lock_start = end
         if end == operation.total_hit_tokens:
             operation.locks_held = False
             self._lookups.pop(request_id, None)
+
+    def _end_after_unlocks(self, request_id: str) -> MessagingFuture[None]:
+        """Keep the session alive until its independent unlock RPCs succeed."""
+        remaining: int
+
+        def submit_end() -> MessagingFuture[None]:
+            # All unlocks have completed. Never discard the server's lock
+            # ownership metadata if any release failed.
+            for unlock in unlocks:
+                try:
+                    unlock.result(timeout=0)
+                except Exception:
+                    logger.exception("LMCache unlock failed for %s", request_id)
+                    return unlock
+            return self._req_client.end_session(request_id)
+
+        def finish(done: MessagingFuture[None]) -> None:
+            try:
+                done.result(timeout=0)
+            except Exception as exc:
+                closed.set_exception(exc)
+            else:
+                closed.set_result(None)
+
+        def on_unlock(_: MessagingFuture[None]) -> None:
+            nonlocal remaining
+            with lock:
+                remaining -= 1
+                if remaining:
+                    return
+            try:
+                submit_end().add_done_callback(finish)
+            except Exception as exc:
+                logger.exception("Cannot close LMCache session %s", request_id)
+                closed.set_exception(exc)
+
+        unlocks = self._unlock_futures.pop(request_id, [])
+        if not unlocks:
+            return self._req_client.end_session(request_id)
+
+        # Only the scheduler touches the per-request map. Callbacks can run
+        # inline or on a transport thread, and RPCs may finish out of order.
+        pending = [f for f in unlocks if not f.query()]
+        if not pending:
+            return submit_end()
+
+        closed = MessagingFuture[None]()
+        remaining = len(pending)
+        lock = threading.Lock()
+        for future in pending:
+            future.add_done_callback(on_unlock)
+        return closed
 
     def end_session(self, request_id: str) -> None:
         # A local lookup object can represent an aligned-empty lookup for
@@ -1511,7 +1563,7 @@ class UnifiedLMCacheMPConnector:
             was_active or request_id in self._pending_end_sessions
         ):
             try:
-                future = self._req_client.end_session(request_id)
+                future = self._end_after_unlocks(request_id)
             except BaseException:
                 self._pending_end_sessions.add(request_id)
                 raise
