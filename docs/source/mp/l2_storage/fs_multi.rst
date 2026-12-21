@@ -18,8 +18,8 @@ works per disk unchanged.
 - ``per_disk_capacity_gb`` (float, default ``0``): Per-disk byte limit
   (GiB).  Once a disk exceeds it, that disk evicts its least recently
   used entries until it is back at or under the limit.  ``0`` disables
-  eviction.  The limit bounds **that disk only** — aggregate capacity
-  cannot stop one disk filling while others stay empty.
+  eviction.  The limit applies to each disk individually, not to the
+  total.
 - ``selection_algo`` (str, default ``"uniform_random"``): Placement
   algorithm for new keys.
 - ``random_seed`` (int, optional): Seed the placement rng for

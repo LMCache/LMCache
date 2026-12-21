@@ -6,25 +6,12 @@ configurable placement algorithm; **capacity and eviction are enforced per
 disk**. The adapter presents a plain `L2AdapterInterface`, so the storage
 manager, controllers, serde wrapper and fsck need no changes.
 
-Status: implemented. `lmcache/v1/distributed/l2_adapters/fs_multi_l2_adapter.py`
-implements it; the 24 tests of the test plan (29 pytest items with
-parametrization) pass, and the CI's non-Rust lint set and the zero-warning
-Sphinx build are clean.
-
-Revision 3 (review feedback): `supports_global_eviction` is overridden to
-read `false` (the capacity number stays real for `get_usage`);
-`persist_enabled: false` deletes only the files this process wrote, never
-files adopted by the startup scan — tracked by `(size, owned)` LRU values.
-
-Revision 2 changes vs the first draft:
-
-1. per-disk capacity limit + per-disk LRU eviction, instead of aggregate
-   capacity + the global `L2EvictionController`;
-2. the `eviction` and `shared` config keys are rejected at parse time, with
-   the reasons in `help()`;
-3. restart recovery scans all disks once at startup and rebuilds the
-   key -> disk index (plus per-disk usage and LRU seed), instead of probing
-   all disks on every lookup miss.
+Status: implemented on the `fs-multi-design` branch (10 commits,
+DCO-signed). `lmcache/v1/distributed/l2_adapters/fs_multi_l2_adapter.py`
+implements it; the test suite (24 tests, 29 pytest items with
+parametrization) passes, the CI's non-Rust lint set and the zero-warning
+Sphinx build are clean, and the adapter was validated end to end on
+Linux with the real native build.
 
 ## Motivation
 
@@ -34,7 +21,7 @@ resort to a filesystem-level RAID/LVM that the operator must manage outside
 LMCache). A multi-disk adapter spreads objects across the mounts directly:
 
 - aggregate throughput of several devices without an external volume manager,
-- capacity is bounded **on each disk**, where it actually binds,
+- capacity is bounded **on each disk**,
 - one `--l2-adapter` entry, no per-disk adapter instances to wire up.
 
 The layout on every disk stays byte-for-byte the `fs` layout, so existing
@@ -99,9 +86,8 @@ A comma-separated `paths` is accepted as a convenience for short specs:
 {"type": "fs_multi", "paths": "/mnt/nvme0/lmc,/mnt/nvme1/lmc"}
 ```
 
-Not supported in v1 (outside the agreed parameter surface):
-`relative_tmp_dir` (staging uses the `.tmp` sibling suffix, the `fs` default),
-`use_odirect`, `read_ahead_size`.
+Not supported in v1: `relative_tmp_dir` (staging uses the `.tmp` sibling
+suffix, the `fs` default), `use_odirect`, `read_ahead_size`.
 
 ## Architecture
 
@@ -174,11 +160,10 @@ Steady state after startup:
   every key this process stored or adopted at startup. An index miss (or a
   file that vanished from the indexed disk) falls back to probing all disks —
   this is what still finds files written by another process after our scan;
-  with `shared` rejected it is a rare fallback, not the common path.
-- The v1 invariant is unchanged: **the probe is the truth, the index is a
-  cache.** Losing the index costs `stat` calls, never correctness. The index
-  is written by the executor job on dedup hit and on successful write — a
-  failed store leaves no stale entry.
+  with `shared` rejected, that is a rare case.
+- Correctness never depends on the index: a lost entry costs extra
+  `stat` calls, nothing more. The index is written on a dedup hit and on
+  a successful write, so a failed store leaves no stale entry.
 
 ## Key placement
 
@@ -227,8 +212,7 @@ a load degrades that load to a miss (documented in the `fs` adapter already).
 - **Why per disk and not aggregate:** random placement balances disks only
   statistically. Two disks capped at 100 GB each can sit at 199 GB and 1 GB
   while a 200 GB aggregate is satisfied — and the full disk keeps receiving
-  new writes, because placement does not read free space. The bound has to
-  be enforced where it binds: on each disk.
+  new writes, because placement does not read free space.
 - `total_capacity_bytes = N x per_disk_capacity_gb` is still declared to the
   base class so `get_usage()` reports it (`usage_fraction`, monitoring).
   `supports_global_eviction` is **overridden to return `False`**: the
@@ -237,8 +221,8 @@ a load degrades that load to a miss (documented in the `fs` adapter already).
   `True` from the positive `max_capacity_bytes`. Subclass property overrides
   are the established pattern (`serde_wrapper`, `fault_inject` override it
   to forward to their inner adapter), so the two signals are decoupled: the
-  capacity number stays real for monitoring while the eviction capability
-  reads honestly. The only consumer,
+  capacity number stays real for monitoring while the capability signal
+  stays accurate. The only consumer,
   `StorageManager._should_enable_l2_eviction`, already returns early when
   `eviction_config` is `None` — which `fs_multi` guarantees by rejecting the
   `eviction` key — so no global controller is created either way.
@@ -331,20 +315,21 @@ Round trip:
     the 2D lookup pair);
 14. restart: pre-create files with canonical names and controlled mtimes,
     construct a new adapter over the same `paths` — lookups hit, loads return
-    the right bytes, `_disk_usage` matches the file sizes, and eviction
-    order follows mtime (oldest first);
+    the right bytes, usage matches the file sizes (`get_usage()`), and
+    eviction order follows mtime (oldest first);
 15. a file created on a disk after startup (simulating another writer) is
     still found by lookup (probe fallback);
 16. with the index cleared, a load still succeeds (probe fallback).
 
 Per-disk capacity and eviction:
 
-17. store past the per-disk limit: the oldest files on that disk are removed,
-    `_disk_usage <= cap` afterwards, listeners saw `on_l2_keys_deleted`
-    with the right sizes, `get_usage()` decreased accordingly;
-18. eviction is per disk: with seeded placement driving one disk over the
-    limit while another stays under, only the over-limit disk's oldest files
-    are evicted;
+17. store past the per-disk limit: the oldest files on that disk are
+    removed, per-disk usage is at or under the cap afterwards, listeners
+    saw `on_l2_keys_deleted` with the right sizes, `get_usage()` decreased
+    accordingly;
+18. eviction is per disk: pre-created files push one disk over the limit
+    while another stays under; only the over-limit disk's oldest files are
+    evicted;
 19. a re-stored (recently touched) key is evicted after untouched older
     keys on the same disk;
 20. explicit `delete` removes the file, updates the per-disk structures,
@@ -362,33 +347,24 @@ fsck and persist:
 
 ## Alternatives considered
 
-- **Aggregate capacity + global `L2EvictionController`:** rejected — the
-  global quota cannot stop one disk filling (199 GB + 1 GB satisfies a
-  200 GB aggregate while the full disk keeps receiving writes).
-- **Probing all disks on every lookup miss:** rejected — a cold key would
-  cost N stats every time. The startup scan makes the index the common
-  path; the probe stays only as the fallback for files that appear after
-  the scan.
-- **Composite of N `FSL2Adapter`s:** rejected — N x 3 event fds, a demux
-  thread, task-id translation, and no way to dedup a key across inner
-  adapters.
+- **Aggregate capacity + global `L2EvictionController`.** We rejected
+  this because the total cannot stop one disk from filling (199 GB + 1 GB
+  satisfies a 200 GB aggregate while the full disk keeps receiving
+  writes).
+- **Probing all disks on every lookup miss.** We rejected this because
+  a cold key would cost N stats every time. The startup scan makes the
+  index the common path; the probe stays only as the fallback for files
+  that appear after the scan.
+- **Composite of N `FSL2Adapter`s.** We rejected this because one
+  adapter must expose three event fds, so a composite needs a demux
+  thread over N x 3 inner fds plus task-id translation, and each inner
+  adapter only sees its own disk, so cross-disk dedup cannot be expressed.
 - **Deterministic `hash(key) % N` placement:** stateless, but not what the
   requirement asks for (`uniform_random`); kept as a future
   `selection_algo` entry where it slots in without touching I/O paths.
-- **Encoding the disk index in the file name:** rejected — breaks canonical
-  names, decode, and fsck compatibility, and prevents cross-adapter file
-  sharing.
-- **Building on `fs_native`:** deferred — the C++ `FSConnector` has no
-  multi-path support and the agreed parameter set has no native knobs.
+- **Encoding the disk index in the file name.** We rejected this because
+  it breaks canonical names, decode, and fsck compatibility, and
+  prevents cross-adapter file sharing.
+- **Building on `fs_native`.** Deferred: the C++ `FSConnector` has no
+  multi-path support and the parameter set has no native knobs.
 
-## Open decisions for review
-
-1. Eviction granularity: evict-oldest-until-at-or-under-cap after each store
-   batch (chosen) vs. a fixed batch or ratio per round — confirm the
-   evict-until-under-cap rule.
-2. mtime as the restart LRU seed (chosen) vs. unseeded FIFO — confirm mtime.
-3. `persist_enabled: false` semantics: best-effort unlink of only this
-   process's own writes at `close()`; files adopted by the startup scan
-   survive — confirm.
-4. The probe fallback stays for files written after startup by other
-   processes (rare after `shared` is rejected) — confirm it is kept.
