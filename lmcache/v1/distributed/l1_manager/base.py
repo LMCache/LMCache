@@ -570,14 +570,21 @@ class BaseL1Manager(L1ManagerInterface):
         )
 
         if err != L1Error.SUCCESS:
-            for key, _ in need_to_allocate:
+            # The batch does not fit as a whole. Keep what was allocated
+            # (today's allocators return nothing on failure) and reserve the
+            # rest key by key, so a shortage costs only the keys that do not
+            # fit. Keys come in prefix order and a hit needs a contiguous
+            # prefix, so stop at the first key that does not fit.
+            for _ in need_to_allocate[len(allocated_objs) :]:
+                one_err, one = self._memory_manager.allocate(layout_desc, 1)
+                if one_err != L1Error.SUCCESS:
+                    break
+                allocated_objs.extend(one)
+            for key, _ in need_to_allocate[len(allocated_objs) :]:
                 ret[key] = (L1Error.OUT_OF_MEMORY, None)
+            need_to_allocate = need_to_allocate[: len(allocated_objs)]
 
-            # Free the memory if partial allocation succeeded
-            if allocated_objs:
-                self._memory_manager.free(allocated_objs)
-
-        else:
+        if need_to_allocate:
             for (key, is_temp), mem_obj in zip(
                 need_to_allocate, allocated_objs, strict=True
             ):
