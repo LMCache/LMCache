@@ -100,7 +100,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          ACTOR: ${{ github.actor }}
+          ACTOR: ${{ github.triggering_actor }}
           ISSUE_LABEL: ${{ github.event.label.name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -110,6 +110,7 @@ jobs:
           INPUT_OVERRIDE: ${{ inputs.target_version_override }}
           INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
           RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
+          RC_WAIT_TIMEOUT_SEC: ${{ vars.RC_WAIT_TIMEOUT_SEC }}
         run: python3 -m release.cli plan
 
       - name: Upload release plan
@@ -169,6 +170,8 @@ jobs:
           PLAN_TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
           RELEASE_AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
+          RELEASE_AI_ENDPOINT: ${{ vars.RELEASE_AI_ENDPOINT }}
+          RELEASE_AI_MODEL: ${{ vars.RELEASE_AI_MODEL }}
         run: python3 -m release.cli generate-notes
 
       - name: Upload sanitized release notes
@@ -178,7 +181,7 @@ jobs:
           path: /tmp/release_notes.json
 
   rc-publish:
-    name: Create RC tag and update Draft Dashboard
+    name: Publish RC pre-release and update Draft Dashboard
     needs: [plan, generate-notes]
     if: >-
       needs.plan.outputs.is_dry_run != 'true' &&
@@ -204,7 +207,7 @@ jobs:
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -217,17 +220,12 @@ jobs:
           name: release-notes-plan
           path: /tmp/notes
 
-      - name: Configure git committer
-        run: |
-          git config user.name "lmcache-release-bot"
-          git config user.email "lmcacheteam@gmail.com"
-
       - name: Publish release candidate
         env:
           GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          ACTOR: ${{ github.actor }}
+          ACTOR: ${{ github.triggering_actor }}
           NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
@@ -267,7 +265,7 @@ jobs:
           echo "Environment approval granted for ${MODE} (${CANDIDATE_RC_TAG} @ ${APPROVED_SHA})."
 
   stable-promote:
-    name: Validate, persist manifest, tag, and verify stable release
+    name: Validate, persist manifest, publish, and verify stable release
     needs: [plan, generate-notes, stable-approve]
     if: >-
       !cancelled() &&
@@ -295,17 +293,12 @@ jobs:
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.12"
-
-      - name: Configure git committer
-        run: |
-          git config user.name "lmcache-release-bot"
-          git config user.email "lmcacheteam@gmail.com"
 
       - name: Download release notes plan
         if: needs.plan.outputs.mode == 'promote_stable'
@@ -318,7 +311,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          ACTOR: ${{ github.actor }}
+          ACTOR: ${{ github.triggering_actor }}
           MODE: ${{ needs.plan.outputs.mode }}
           CANDIDATE_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           APPROVED_SHA: ${{ needs.plan.outputs.target_sha }}

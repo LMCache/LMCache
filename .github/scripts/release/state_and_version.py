@@ -68,11 +68,9 @@ def _load_json_file(path: Path) -> dict[str, Any]:
 
 
 class ReleaseState(str, Enum):
-    """Lifecycle states for an automated RC and manual stable release cycle."""
+    """Lifecycle states persisted in the release manifest."""
 
     RC_ACTIVE = "RC_ACTIVE"
-    FROZEN = "FROZEN"
-    STABLE_VALIDATING = "STABLE_VALIDATING"
     STABLE_PUBLISHING = "STABLE_PUBLISHING"
     STABLE_PARTIAL = "STABLE_PARTIAL"
     STABLE_RELEASED = "STABLE_RELEASED"
@@ -151,19 +149,11 @@ class ReleaseTag:
         return self.rc is None
 
     def base_tuple(self) -> tuple[int, int, int]:
-        """Return the ``(major, minor, patch)`` integer tuple.
-
-        Returns:
-            Three-element integer tuple ``(major, minor, patch)``.
-        """
+        """Return the ``(major, minor, patch)`` integer tuple."""
         return (self.major, self.minor, self.patch)
 
     def sort_key(self) -> tuple[int, int, int, int, int]:
-        """Return PEP 440 order key where ``X.Y.ZrcN`` precedes ``X.Y.Z``.
-
-        Returns:
-            Five-element comparison tuple matching PEP 440 ordering.
-        """
+        """Return PEP 440 order key where ``X.Y.ZrcN`` precedes ``X.Y.Z``."""
         return (
             self.major,
             self.minor,
@@ -173,37 +163,21 @@ class ReleaseTag:
         )
 
     def base_str(self) -> str:
-        """Return ``X.Y.Z`` without leading ``v`` or ``rc`` suffix.
-
-        Returns:
-            Base version string.
-        """
+        """Return ``X.Y.Z`` without leading ``v`` or ``rc`` suffix."""
         return f"{self.major}.{self.minor}.{self.patch}"
 
     def version_str(self) -> str:
-        """Return PEP 440 version string without leading ``v``.
-
-        Returns:
-            Version string such as ``0.6.0`` or ``0.6.0rc2``.
-        """
+        """Return PEP 440 version string without leading ``v``."""
         if self.rc is None:
             return self.base_str()
         return f"{self.base_str()}rc{self.rc}"
 
     def tag_name(self) -> str:
-        """Return git tag name prefixed with ``v``.
-
-        Returns:
-            Tag name such as ``v0.6.0`` or ``v0.6.0rc2``.
-        """
+        """Return git tag name prefixed with ``v``."""
         return f"v{self.version_str()}"
 
     def to_stable(self) -> "ReleaseTag":
-        """Return the stable version corresponding to this tag.
-
-        Returns:
-            New ``ReleaseTag`` with ``rc=None``.
-        """
+        """Return the stable version corresponding to this tag."""
         return ReleaseTag(self.major, self.minor, self.patch, rc=None)
 
     def with_rc(self, rc_num: int) -> "ReleaseTag":
@@ -319,6 +293,24 @@ class CandidateValidationResult:
     target_version: str
     approved_sha: str
     errors: list[str] = field(default_factory=list)
+
+
+def is_publication_complete(publication_flags: dict[str, Any]) -> bool:
+    """Return True iff all required stable publication flags are truthy.
+
+    Args:
+        publication_flags: Mapping with ``stable_tag``, ``github_release``,
+            ``pypi``, and ``docker_latest`` booleans.
+
+    Returns:
+        True when every required publication step succeeded.
+    """
+    return bool(
+        publication_flags.get("stable_tag")
+        and publication_flags.get("github_release")
+        and publication_flags.get("pypi")
+        and publication_flags.get("docker_latest")
+    )
 
 
 def find_lmcache_draft(
@@ -445,11 +437,11 @@ def resolve_target_version(
         raise ValueError(f"active_rc_tag must be an RC tag, got {active_rc_tag!r}")
     active_base = active_rc.to_stable() if active_rc is not None else None
 
-    minor_reasons: list[str] = []
-    for pr in cumulative_prs:
-        reason = _pr_triggers_minor(pr)
-        if reason is not None:
-            minor_reasons.append(reason)
+    minor_reasons = [
+        reason
+        for pr in cumulative_prs
+        if (reason := _pr_triggers_minor(pr)) is not None
+    ]
 
     if minor_reasons:
         # Never auto-jump 0.x -> 1.0.0; minor bumps increment minor component.
@@ -580,17 +572,20 @@ def verify_stable_completion(publication_flags: dict[str, Any]) -> str:
         ``ReleaseState.STABLE_RELEASED.value`` when complete, otherwise
         ``ReleaseState.STABLE_PARTIAL.value``.
     """
-    complete = bool(
-        publication_flags.get("stable_tag")
-        and publication_flags.get("github_release")
-        and publication_flags.get("pypi")
-        and publication_flags.get("docker_latest")
-    )
     return (
         ReleaseState.STABLE_RELEASED.value
-        if complete
+        if is_publication_complete(publication_flags)
         else ReleaseState.STABLE_PARTIAL.value
     )
+
+
+def _is_incomplete_released_manifest(manifest: dict[str, Any]) -> bool:
+    """Return True if a ``STABLE_RELEASED`` manifest has incomplete flags."""
+    if manifest.get("state") != ReleaseState.STABLE_RELEASED.value:
+        return False
+    pub = dict(manifest.get("publication") or {})
+    pub.setdefault("pypi", True)
+    return not is_publication_complete(pub)
 
 
 def detect_unfinished_stable(
@@ -642,13 +637,7 @@ def detect_unfinished_stable(
                 state=state,
                 manifest=manifest,
             )
-        pub = manifest.get("publication", {})
-        if state == ReleaseState.STABLE_RELEASED.value and not (
-            pub.get("stable_tag")
-            and pub.get("github_release")
-            and pub.get("pypi", True)
-            and pub.get("docker_latest")
-        ):
+        if _is_incomplete_released_manifest(manifest):
             return UnfinishedStableReport(
                 unfinished=True,
                 reason=(
@@ -799,6 +788,48 @@ def reconcile_active_rc(
     )
 
 
+def _collect_rc_tags(tags: dict[str, str]) -> list[str]:
+    """Return all valid RC tag names present in ``tags``."""
+    rc_tags: list[str] = []
+    for name in tags:
+        try:
+            if ReleaseTag.parse(name).is_rc:
+                rc_tags.append(name)
+        except ValueError:
+            continue
+    return rc_tags
+
+
+def _make_cycle_plan(
+    *,
+    decision: str,
+    should_cut_rc: bool,
+    latest_stable: str,
+    target_version: str,
+    next_rc_tag: str | None,
+    target_sha: str,
+    prev_rc_tag: str | None,
+    version_resolution: VersionResolution | None,
+    reconcile: ReconcilePlan,
+    unfinished_stable: UnfinishedStableReport,
+    reason: str,
+) -> CyclePlan:
+    """Construct a ``CyclePlan`` with explicit decision and reason."""
+    return CyclePlan(
+        decision=decision,
+        should_cut_rc=should_cut_rc,
+        latest_stable=latest_stable,
+        target_version=target_version,
+        next_rc_tag=next_rc_tag,
+        target_sha=target_sha,
+        prev_rc_tag=prev_rc_tag,
+        version_resolution=version_resolution,
+        reconcile=reconcile,
+        unfinished_stable=unfinished_stable,
+        reason=reason,
+    )
+
+
 def plan_rc_cycle(
     *,
     latest_stable: str,
@@ -822,29 +853,8 @@ def plan_rc_cycle(
 ) -> CyclePlan:
     """Compute the deterministic action plan for an automated RC cycle.
 
-    When ``active_rc_tag`` is None (start of a new cycle right after a stable
-    release), compares ``dev_head_sha`` against ``tags.get(latest_stable)`` so
-    zero-commit cycles are skipped cleanly.
-
-    Args:
-        latest_stable: Latest published stable release tag.
-        dev_head_sha: Commit SHA at ``origin/dev``.
-        active_rc_tag: Active RC tag strictly newer than ``latest_stable``, or None.
-        active_rc_sha: Commit SHA of ``active_rc_tag``, or None.
-        cumulative_prs: Merged PR dicts since ``latest_stable``.
-        tags: Mapping of git tag name to peeled commit SHA.
-        draft_release: Active Draft release dict, or None.
-        published_stable: Latest published stable release dict, or None.
-        registries: Optional registry version lists.
-        draft_override: Optional explicit version override.
-        confirm_downgrade: Explicit confirmation for downgrading active RC base.
-        frozen: True when Draft ``RELEASE_CONTROL`` has freeze enabled.
-        pre_release_exists: Whether active RC pre-release exists on GitHub.
-        pypi_published: Whether active RC artifacts exist on PyPI.
-        docker_published: Whether active RC image manifest exists on Docker Hub.
-        retry_count: Prior reconcile retry count for active RC.
-        max_retries: Retry alert threshold.
-        explicit_regeneration: Force RC creation when True.
+    Evaluates unfinished stable publications, active RC reconciliation,
+    monotonic target version resolution, freeze/skip state, and commit changes.
 
     Returns:
         ``CyclePlan`` describing whether to hold, skip, freeze, or cut RC.
@@ -860,7 +870,7 @@ def plan_rc_cycle(
         registries=registries,
     )
     if unfinished.unfinished:
-        return CyclePlan(
+        return _make_cycle_plan(
             decision="HOLD_STABLE_RECOVERY",
             should_cut_rc=False,
             latest_stable=latest_stable,
@@ -874,37 +884,29 @@ def plan_rc_cycle(
             reason=unfinished.reason or "Unfinished stable release requires recovery.",
         )
 
-    all_rc_tags = []
-    for name in tags:
-        try:
-            parsed = ReleaseTag.parse(name)
-            if parsed.is_rc:
-                all_rc_tags.append(name)
-        except ValueError:
-            continue
-    older_rcs = [t for t in all_rc_tags if t != active_rc_tag]
-    rc_tag_sha = tags.get(active_rc_tag) if active_rc_tag else None
+    all_rc_tags = _collect_rc_tags(tags)
     reconcile = reconcile_active_rc(
         active_rc_tag=active_rc_tag,
         active_rc_sha=active_rc_sha,
-        rc_tag_sha=rc_tag_sha,
+        rc_tag_sha=tags.get(active_rc_tag) if active_rc_tag else None,
         pre_release_exists=pre_release_exists,
         pypi_published=pypi_published,
         docker_published=docker_published,
-        older_rc_tags=older_rcs,
+        older_rc_tags=[t for t in all_rc_tags if t != active_rc_tag],
         retry_count=retry_count,
         max_retries=max_retries,
     )
     if reconcile.action == "HARD_FAIL_SHA_CONFLICT":
-        return CyclePlan(
+        target_ver = (
+            ReleaseTag.parse(active_rc_tag).base_str()
+            if active_rc_tag
+            else latest_stable.lstrip("v")
+        )
+        return _make_cycle_plan(
             decision="HARD_FAIL_RC_SHA_CONFLICT",
             should_cut_rc=False,
             latest_stable=latest_stable,
-            target_version=(
-                ReleaseTag.parse(active_rc_tag).base_str()
-                if active_rc_tag
-                else latest_stable.lstrip("v")
-            ),
+            target_version=target_ver,
             next_rc_tag=None,
             target_sha=dev_head_sha,
             prev_rc_tag=active_rc_tag,
@@ -922,10 +924,9 @@ def plan_rc_cycle(
         confirm_downgrade=confirm_downgrade,
         existing_rc_tags=all_rc_tags,
     )
-
     baseline_sha = active_rc_sha or tags.get(latest_stable)
     if frozen:
-        return CyclePlan(
+        return _make_cycle_plan(
             decision="FROZEN",
             should_cut_rc=False,
             latest_stable=latest_stable,
@@ -941,7 +942,7 @@ def plan_rc_cycle(
 
     new_commits = baseline_sha is None or (dev_head_sha.lower() != baseline_sha.lower())
     if not (new_commits or ver.target_changed or explicit_regeneration):
-        return CyclePlan(
+        return _make_cycle_plan(
             decision="SKIP_NO_CHANGES",
             should_cut_rc=False,
             latest_stable=latest_stable,
@@ -957,7 +958,7 @@ def plan_rc_cycle(
             ),
         )
 
-    return CyclePlan(
+    return _make_cycle_plan(
         decision="CUT_RC",
         should_cut_rc=True,
         latest_stable=latest_stable,
@@ -975,6 +976,119 @@ def plan_rc_cycle(
     )
 
 
+def _validate_promote_manifest(
+    *,
+    rc_tag: ReleaseTag,
+    candidate_rc_tag: str,
+    approved_norm: str,
+    stable_latest: ReleaseTag,
+    manifest: dict[str, Any] | None,
+    newest_rc_tag: str | None,
+) -> list[str]:
+    """Validate ``promote_stable``-specific manifest and newest-RC constraints."""
+    errors: list[str] = []
+    target_ver = rc_tag.base_str()
+    if rc_tag.to_stable() <= stable_latest:
+        errors.append(
+            f"Target version {target_ver} must be greater than "
+            f"latest stable {stable_latest.base_str()}"
+        )
+    if newest_rc_tag and candidate_rc_tag != newest_rc_tag:
+        errors.append(
+            f"Candidate {candidate_rc_tag} is not the newest RC tag "
+            f"({newest_rc_tag}); promote the latest RC or cut a new one"
+        )
+    if manifest is None:
+        errors.append("promote_stable requires a valid Draft release manifest")
+        return errors
+
+    manifest_ver = str(manifest.get("version") or "").strip()
+    if manifest_ver != target_ver:
+        errors.append(
+            f"Manifest version {manifest_ver!r} does not match "
+            f"candidate version {target_ver!r}"
+        )
+    cand_info = manifest.get("candidate") or {}
+    cand_tag = str(cand_info.get("tag") or "").strip()
+    cand_sha = str(cand_info.get("source_sha") or "").strip().lower()
+    if not cand_tag or cand_tag != candidate_rc_tag:
+        errors.append(
+            f"Stale candidate: Draft manifest points to {cand_tag!r}, "
+            f"not requested {candidate_rc_tag!r}; re-approve current candidate"
+        )
+    if not cand_sha or cand_sha != approved_norm:
+        errors.append(
+            f"Stale candidate SHA: Draft manifest source_sha {cand_sha!r} "
+            f"does not match approved_sha {approved_norm!r}"
+        )
+    return errors
+
+
+def _validate_resume_manifest(
+    *,
+    rc_tag: ReleaseTag,
+    candidate_rc_tag: str,
+    approved_norm: str,
+    stable_latest: ReleaseTag,
+    existing_stable_tag_sha: str | None,
+    manifest: dict[str, Any] | None,
+) -> list[str]:
+    """Validate ``resume_stable``-specific manifest or orphan-tag constraints."""
+    errors: list[str] = []
+    target_ver = rc_tag.base_str()
+    if not manifest:
+        orphan_recovery = (
+            existing_stable_tag_sha is not None
+            and existing_stable_tag_sha.strip().lower() == approved_norm
+            and rc_tag.to_stable() > stable_latest
+        )
+        if not orphan_recovery:
+            errors.append(
+                "resume_stable requires an existing release manifest or "
+                "matching orphan stable tag at approved_sha"
+            )
+        return errors
+
+    state = manifest.get("state")
+    if state not in {
+        ReleaseState.STABLE_PUBLISHING.value,
+        ReleaseState.STABLE_PARTIAL.value,
+    } and not _is_incomplete_released_manifest(manifest):
+        errors.append(
+            "resume_stable requires STABLE_PUBLISHING, STABLE_PARTIAL, "
+            f"or incomplete STABLE_RELEASED, got {state!r}"
+        )
+    if manifest.get("version") != target_ver:
+        errors.append(
+            f"Manifest version {manifest.get('version')!r} does not match "
+            f"candidate version {target_ver!r}"
+        )
+    cand_info = manifest.get("candidate") or {}
+    cand_tag = str(cand_info.get("tag") or "").strip()
+    cand_source_sha = str(cand_info.get("source_sha") or "").strip().lower()
+    cand_approved_sha = str(cand_info.get("approved_sha") or "").strip().lower()
+    if not cand_tag or cand_tag != candidate_rc_tag:
+        errors.append(
+            f"Manifest candidate.tag {cand_tag!r} does not match "
+            f"requested candidate {candidate_rc_tag!r}"
+        )
+    if not cand_source_sha or cand_source_sha != approved_norm:
+        errors.append(
+            f"Manifest candidate.source_sha {cand_source_sha!r} mismatch: "
+            f"{approved_norm!r}"
+        )
+    if cand_approved_sha != approved_norm:
+        errors.append(
+            f"Manifest approved_sha {cand_approved_sha!r} mismatch: {approved_norm!r}"
+        )
+    if rc_tag.to_stable() < stable_latest:
+        errors.append(
+            f"Cannot resume version {target_ver} older than "
+            f"latest stable {stable_latest.base_str()}"
+        )
+    return errors
+
+
 def validate_promotion_candidate(
     *,
     action: str,
@@ -987,6 +1101,7 @@ def validate_promotion_candidate(
     existing_stable_tag_sha: str | None = None,
     manifest: dict[str, Any] | None = None,
     revoked_candidates: list[str] | None = None,
+    newest_rc_tag: str | None = None,
 ) -> CandidateValidationResult:
     """Validate candidate RC tag, Draft match, branch ancestry, and SHA integrity.
 
@@ -1001,6 +1116,7 @@ def validate_promotion_candidate(
         existing_stable_tag_sha: Commit SHA if stable tag already exists.
         manifest: Existing release manifest dict, or None.
         revoked_candidates: List of revoked RC tag names.
+        newest_rc_tag: Newest active RC tag name; required to match on promote.
 
     Returns:
         ``CandidateValidationResult`` with ``valid`` flag and any ``errors``.
@@ -1073,95 +1189,27 @@ def validate_promotion_candidate(
             )
 
     if action == "promote_stable":
-        if rc_tag.to_stable() <= stable_latest:
-            errors.append(
-                f"Target version {target_ver} must be greater than "
-                f"latest stable {stable_latest.base_str()}"
+        errors.extend(
+            _validate_promote_manifest(
+                rc_tag=rc_tag,
+                candidate_rc_tag=candidate_rc_tag,
+                approved_norm=approved_norm,
+                stable_latest=stable_latest,
+                manifest=manifest,
+                newest_rc_tag=newest_rc_tag,
             )
-        if manifest is None:
-            errors.append("promote_stable requires a valid Draft release manifest")
-        else:
-            manifest_ver = str(manifest.get("version") or "").strip()
-            if manifest_ver != target_ver:
-                errors.append(
-                    f"Manifest version {manifest_ver!r} does not match "
-                    f"candidate version {target_ver!r}"
-                )
-            cand_info = manifest.get("candidate") or {}
-            cand_tag = str(cand_info.get("tag") or "").strip()
-            cand_sha = str(cand_info.get("source_sha") or "").strip().lower()
-            if not cand_tag or cand_tag != candidate_rc_tag:
-                errors.append(
-                    f"Stale candidate: Draft manifest points to {cand_tag!r}, "
-                    f"not requested {candidate_rc_tag!r}; re-approve current candidate"
-                )
-            if not cand_sha or cand_sha != approved_norm:
-                errors.append(
-                    f"Stale candidate SHA: Draft manifest source_sha {cand_sha!r} "
-                    f"does not match approved_sha {approved_norm!r}"
-                )
+        )
     elif action == "resume_stable":
-        if not manifest:
-            orphan_recovery = (
-                existing_stable_tag_sha is not None
-                and existing_stable_tag_sha.strip().lower() == approved_norm
-                and rc_tag.to_stable() > stable_latest
+        errors.extend(
+            _validate_resume_manifest(
+                rc_tag=rc_tag,
+                candidate_rc_tag=candidate_rc_tag,
+                approved_norm=approved_norm,
+                stable_latest=stable_latest,
+                existing_stable_tag_sha=existing_stable_tag_sha,
+                manifest=manifest,
             )
-            if not orphan_recovery:
-                errors.append(
-                    "resume_stable requires an existing release manifest or "
-                    "matching orphan stable tag at approved_sha"
-                )
-        else:
-            state = manifest.get("state")
-            pub = manifest.get("publication", {})
-            incomplete_released = state == ReleaseState.STABLE_RELEASED.value and not (
-                pub.get("stable_tag")
-                and pub.get("github_release")
-                and pub.get("pypi", True)
-                and pub.get("docker_latest")
-            )
-            if (
-                state
-                not in {
-                    ReleaseState.STABLE_PUBLISHING.value,
-                    ReleaseState.STABLE_PARTIAL.value,
-                }
-                and not incomplete_released
-            ):
-                errors.append(
-                    f"resume_stable requires STABLE_PUBLISHING, STABLE_PARTIAL, "
-                    f"or incomplete STABLE_RELEASED, got {state!r}"
-                )
-            if manifest.get("version") != target_ver:
-                errors.append(
-                    f"Manifest version {manifest.get('version')!r} does not match "
-                    f"candidate version {target_ver!r}"
-                )
-            cand_info = manifest.get("candidate") or {}
-            cand_tag = str(cand_info.get("tag") or "").strip()
-            cand_source_sha = str(cand_info.get("source_sha") or "").strip().lower()
-            cand_approved_sha = str(cand_info.get("approved_sha") or "").strip().lower()
-            if not cand_tag or cand_tag != candidate_rc_tag:
-                errors.append(
-                    f"Manifest candidate.tag {cand_tag!r} does not match "
-                    f"requested candidate {candidate_rc_tag!r}"
-                )
-            if not cand_source_sha or cand_source_sha != approved_norm:
-                errors.append(
-                    f"Manifest candidate.source_sha {cand_source_sha!r} mismatch: "
-                    f"{approved_norm!r}"
-                )
-            if cand_approved_sha != approved_norm:
-                errors.append(
-                    f"Manifest approved_sha {cand_approved_sha!r} mismatch: "
-                    f"{approved_norm!r}"
-                )
-            if rc_tag.to_stable() < stable_latest:
-                errors.append(
-                    f"Cannot resume version {target_ver} older than "
-                    f"latest stable {stable_latest.base_str()}"
-                )
+        )
 
     return CandidateValidationResult(
         valid=len(errors) == 0,

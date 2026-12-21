@@ -2,9 +2,14 @@
 """Shared git and GitHub REST helpers for the automated release workflow."""
 
 # Standard
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import json
+import logging
 import subprocess
+
+logger = logging.getLogger(__name__)
+MAX_PR_PAGES = 50
 
 
 def run_git(args: list[str]) -> str:
@@ -80,6 +85,33 @@ def tag_sha(tag: str) -> str | None:
     if proc.returncode != 0:
         return None
     return proc.stdout.strip().lower()
+
+
+def get_remote_commit_sha(repo: str, ref: str) -> str | None:
+    """Resolve ``ref`` (tag or branch) to its 40-char commit SHA via GitHub API.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        ref: Git ref or tag name.
+
+    Returns:
+        Lowercase 40-char commit SHA, or None if not found.
+    """
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/commits/{ref}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        logger.warning("Failed to parse commit response for %s: %s", ref, exc)
+        return None
+    sha = str(data.get("sha") or "").strip().lower()
+    return sha or None
 
 
 def is_ancestor(ancestor_sha: str, descendant_ref: str) -> bool:
@@ -192,26 +224,68 @@ def list_commit_shas_in_range(base_ref: str | None, head_ref: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _commit_timestamp_utc(sha: str) -> datetime | None:
+    """Return the committer timestamp of ``sha`` in UTC, or None on git error."""
+    proc = subprocess.run(
+        ["git", "show", "-s", "--format=%cI", sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(proc.stdout.strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC datetime, or None."""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).astimezone(
+            timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def _extract_pr_record(pr: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a GitHub PR API object into release note metadata."""
+    return {
+        "number": int(pr["number"]),
+        "title": pr.get("title", ""),
+        "labels": [lbl.get("name", "") for lbl in pr.get("labels", [])],
+        "author": (pr.get("user") or {}).get("login", ""),
+        "body": pr.get("body") or "",
+    }
+
+
 def list_merged_prs_in_range(
     repo: str,
     base_ref: str | None,
     head_ref: str,
     *,
     base_branch: str = "dev",
-    commit_pr_cache: dict[str, list[dict[str, Any]]] | None = None,
+    pr_cache: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect merged PR metadata for every commit in ``base_ref..head_ref``.
+    """Collect merged PR metadata for commits in ``base_ref..head_ref``.
 
-    Paginates associated PRs per commit, filters to ``base_branch``, and reuses
-    ``commit_pr_cache`` across cumulative/incremental calls to avoid duplicate
-    API requests.
+    Uses paged ``pulls?state=closed&base=<base_branch>&sort=updated&direction=desc``
+    instead of per-commit ``commits/{sha}/pulls`` calls to avoid N+1 API usage,
+    stopping early once all commits are matched or ``updated_at`` predates the
+    range.
 
     Args:
         repo: Repository slug ``owner/name``.
         base_ref: Exclusive base ref/tag/SHA, or None to return empty list.
         head_ref: Inclusive head ref/tag/SHA.
         base_branch: Target branch name to include (default ``dev``).
-        commit_pr_cache: Optional mutable cache keyed by commit SHA.
+        pr_cache: Optional list populated with fetched closed PR pages so
+            narrower sub-ranges can reuse them without additional API calls.
 
     Returns:
         List of PR dictionaries containing ``number``, ``title``, ``labels``,
@@ -221,39 +295,49 @@ def list_merged_prs_in_range(
     if not commit_shas:
         return []
 
-    cache = commit_pr_cache if commit_pr_cache is not None else {}
+    sha_set = {sha.lower() for sha in commit_shas}
+    oldest_dt = _commit_timestamp_utc(commit_shas[-1])
+    cutoff_dt = (oldest_dt - timedelta(days=1)) if oldest_dt else None
+
+    if pr_cache is not None and pr_cache:
+        source_prs = pr_cache
+    else:
+        source_prs = []
+        matched_shas: set[str] = set()
+        for page in range(1, MAX_PR_PAGES + 1):
+            endpoint = (
+                f"repos/{repo}/pulls?state=closed&base={base_branch}"
+                f"&sort=updated&direction=desc&per_page=100&page={page}"
+            )
+            page_items = run_gh_json(["api", endpoint]) or []
+            if not page_items:
+                break
+            source_prs.extend(page_items)
+            for item in page_items:
+                merge_sha = str(item.get("merge_commit_sha") or "").strip().lower()
+                if item.get("merged_at") and merge_sha in sha_set:
+                    matched_shas.add(merge_sha)
+            if len(matched_shas) >= len(sha_set) or len(page_items) < 100:
+                break
+            last_updated = _parse_iso_utc(page_items[-1].get("updated_at"))
+            if cutoff_dt and last_updated and last_updated < cutoff_dt:
+                break
+        if pr_cache is not None:
+            pr_cache.extend(source_prs)
+
     seen_numbers: set[int] = set()
     prs: list[dict[str, Any]] = []
-    for sha in commit_shas:
-        if sha not in cache:
-            pages = run_gh_json(
-                [
-                    "api",
-                    "--paginate",
-                    "--slurp",
-                    f"repos/{repo}/commits/{sha}/pulls?per_page=100",
-                ]
-            )
-            cache[sha] = [pr for page in (pages or []) for pr in page]
-        for pr in cache[sha]:
-            num = pr.get("number")
-            if num is None or int(num) in seen_numbers:
-                continue
-            if not pr.get("merged_at"):
-                continue
-            target_branch = (pr.get("base") or {}).get("ref")
-            if base_branch and target_branch and target_branch != base_branch:
-                continue
-            seen_numbers.add(int(num))
-            prs.append(
-                {
-                    "number": int(num),
-                    "title": pr.get("title", ""),
-                    "labels": [lbl.get("name", "") for lbl in pr.get("labels", [])],
-                    "author": (pr.get("user") or {}).get("login", ""),
-                    "body": pr.get("body") or "",
-                }
-            )
+    for pr in source_prs:
+        num = pr.get("number")
+        if num is None or int(num) in seen_numbers:
+            continue
+        if not pr.get("merged_at"):
+            continue
+        merge_sha = str(pr.get("merge_commit_sha") or "").strip().lower()
+        if merge_sha not in sha_set:
+            continue
+        seen_numbers.add(int(num))
+        prs.append(_extract_pr_record(pr))
     return prs
 
 
@@ -341,6 +425,47 @@ def get_workflow_run_by_id(repo: str, run_id: str | int) -> dict[str, Any] | Non
     return json.loads(proc.stdout)
 
 
+def list_run_jobs(repo: str, run_id: str | int) -> list[dict[str, str]]:
+    """Return all jobs with name, status, conclusion, and URL for a workflow run.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        run_id: Numeric workflow run ID.
+
+    Returns:
+        List of job summary dicts.
+    """
+    proc = subprocess.run(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        pages = json.loads(proc.stdout) or []
+    except json.JSONDecodeError as exc:
+        logger.warning("Failed to parse jobs for run %s: %s", run_id, exc)
+        return []
+    jobs = [job for page in pages for job in page.get("jobs", [])]
+    return [
+        {
+            "name": str(job.get("name") or "unknown"),
+            "status": str(job.get("status") or ""),
+            "conclusion": str(job.get("conclusion") or ""),
+            "html_url": str(job.get("html_url") or ""),
+        }
+        for job in jobs
+    ]
+
+
 def list_failed_run_jobs(repo: str, run_id: str | int) -> list[dict[str, str]]:
     """Return names and URLs of failed jobs in a workflow run.
 
@@ -351,21 +476,9 @@ def list_failed_run_jobs(repo: str, run_id: str | int) -> list[dict[str, str]]:
     Returns:
         List of dicts containing ``name`` and ``html_url`` for failed jobs.
     """
-    proc = subprocess.run(
-        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    jobs = json.loads(proc.stdout).get("jobs", [])
     return [
-        {
-            "name": str(job.get("name") or "unknown"),
-            "html_url": str(job.get("html_url") or ""),
-        }
-        for job in jobs
+        {"name": job["name"], "html_url": job["html_url"]}
+        for job in list_run_jobs(repo, run_id)
         if job.get("conclusion") == "failure"
     ]
 
