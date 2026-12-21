@@ -13,6 +13,7 @@ Atomic publish:
 
 Persist (enabled by default via ``persist_enabled``, can be opted out):
 - Keeps data files on disk at shutdown (no metadata dump).
+- A ``shared`` directory requires persist and deletes no files at shutdown.
 
 Secondary lookup (always on):
 - Lookup always checks secondary storage (disk) on miss and lazily
@@ -30,7 +31,7 @@ import threading
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -92,6 +93,10 @@ def _create_dynamic_nixl_storage_agent(
 # ---------------------------------------------------------------
 
 
+class _CapacityExceededError(Exception):
+    """The store has no room left for a key."""
+
+
 class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     """Nixl L2 adapter using dynamic per-operation file registration.
 
@@ -100,6 +105,10 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     When ``persist_enabled`` is True (the default), data files are kept
     on disk at shutdown.  Lookup always checks secondary storage (disk)
     for keys not in the in-memory index and populates the index lazily.
+
+    With ``shared`` set, several servers use the same directory, so
+    shutdown deletes no files: neither data files nor leftover temp files,
+    which may belong to another server's in-flight store.
     """
 
     def __init__(
@@ -107,6 +116,26 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         config: DynamicNixlStoreL2AdapterConfig,
         l1_memory_desc: L1MemoryDesc,
     ):
+        """Create the adapter and start its event loop.
+
+        Args:
+            config: Adapter config, including ``shared`` and
+                ``persist_config``.
+            l1_memory_desc: L1 memory region registered with NIXL.
+
+        Raises:
+            ValueError: If ``shared`` is set with ``persist_enabled=False``,
+                if ``max_capacity_gb`` is missing or not positive, or if the
+                backend or its required ``backend_params`` are invalid.
+        """
+        if config.shared and not config.persist_config.persist_enabled:
+            # Lookup indexes files written by other servers, so deleting the
+            # index at shutdown would remove data they still use.
+            raise ValueError(
+                "nixl_store_dynamic: persist_enabled=false cannot be combined "
+                "with shared=true; other servers sharing file_path still use "
+                "the data files"
+            )
         max_capacity_gb = float(config.backend_params.get("max_capacity_gb", 0))
         if max_capacity_gb <= 0:
             raise ValueError("backend_params must include a positive 'max_capacity_gb'")
@@ -131,7 +160,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
-        self._inflight_stores: set[ObjectKey] = set()
+        self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
         self._total_bytes: int = 0
 
         # Task ID management
@@ -326,7 +355,11 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     self.nixl_agent.dynamic_delete(key)
 
         # Best-effort cleanup of orphaned temp files from crashed stores.
-        self.nixl_agent.cleanup()
+        # This server's own temp files are already gone (renamed, or unlinked
+        # when their store failed or was cancelled above), so in a shared
+        # directory any temp file left may be a live peer's in-flight store.
+        if not self._config.shared:
+            self.nixl_agent.cleanup()
 
         self.nixl_agent.close()
 
@@ -356,6 +389,15 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def _signal_load_event(self) -> None:
         self._load_efd.notify()
 
+    def _release_inflight_store_locked(self, key: ObjectKey) -> None:
+        """Remove ``key`` from the in-flight set and wake its waiters.
+
+        The caller must hold ``self._lock``.
+        """
+        waiter = self._inflight_stores.pop(key, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
     async def _execute_store_in_the_loop(
         self,
         keys: list[ObjectKey],
@@ -364,105 +406,112 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     ) -> None:
         """Store each key-object pair to its own file via concurrent DMA writes.
 
-        All eligible keys in the batch are reserved under the lock first, then
-        their ``dynamic_store_file`` coroutines are launched concurrently via
-        ``asyncio.gather`` so the underlying io_uring ring can pipeline multiple
-        SQE submissions in a single pass -- the same pattern used by the load
-        path (``_execute_load_in_loop``).
+        Every key is stored by its own ``_store_key`` coroutine. They all run
+        concurrently via ``asyncio.gather`` so the underlying io_uring ring
+        can pipeline multiple SQE submissions in a single pass -- the same
+        pattern used by the load path (``_execute_load_in_loop``).
 
-        Per-key failure isolation: ``return_exceptions=True`` means one file's
-        failure does not abort the rest of the batch; each key is committed or
-        un-reserved independently based on its own coroutine result.
+        Per-key failure isolation: ``return_exceptions=True`` means one key's
+        failure does not abort the others. The task reports success only when
+        every key is stored, by this task or by another one.
         """
         success = True
-        stored_keys: list[ObjectKey] = []
-        stored_sizes: list[int] = []
-        reserved_keys: list[tuple[ObjectKey, int]] = []
+        bytes_transferred = 0
+        pairs = list(zip(keys, objects, strict=False))
         try:
-            # ── Phase 1: reserve capacity and build the coroutine list ────────
-            # Each entry in ``prepared`` carries everything needed to either
-            # commit or roll back after the gather completes.
-            coros = []
-            prepared: list[tuple[ObjectKey, int, MemoryObj]] = []
-
-            for key, obj in zip(keys, objects, strict=False):
-                mem_size = obj.meta.phy_size
-
-                with self._lock:
-                    if key in self._memory_objects or key in self._inflight_stores:
-                        continue
-                    if self._total_bytes + mem_size > self._max_capacity_bytes:
-                        logger.warning(
-                            "Storage capacity exceeded, skipping store for key %s",
-                            key,
-                        )
-                        success = False
-                        break
-                    self._inflight_stores.add(key)
-                    self._total_bytes += mem_size
-                    reserved_keys.append((key, mem_size))
-
-                mem_indices = self.nixl_agent.get_memory_indices(
-                    obj.meta.address, mem_size
-                )
-                coros.append(self.nixl_agent.dynamic_store(mem_indices, key))
-                prepared.append((key, mem_size, obj))
-
-            # ── Phase 2: run all DMA writes concurrently ──────────────────────
-            if coros:
-                # return_exceptions=True: one file's failure does not abort the
-                # rest of the batch -- commit each key independently below.
-                results = await asyncio.gather(*coros, return_exceptions=True)
-
-                for (key, mem_size, obj), result in zip(prepared, results, strict=True):
-                    if isinstance(result, BaseException):
-                        logger.error(
-                            "Dynamic NIXL store failed for key %s: %r", key, result
-                        )
-                        # Un-reserve so capacity accounting stays correct.
-                        with self._lock:
-                            self._inflight_stores.discard(key)
-                            self._total_bytes -= mem_size
-                        success = False
-                    else:
-                        store_obj = NixlStoreObj(
-                            page_indices=[],  # not used in dynamic mode
-                            size=mem_size,
-                            layout=MemoryLayoutDesc(
-                                [obj.meta.shape],
-                                [obj.meta.dtype],
-                            ),
-                            pin_count=1,
-                        )
-                        with self._lock:
-                            self._inflight_stores.discard(key)
-                            self._memory_objects[key] = store_obj
-                            store_obj.decrease_pin_count()
-                        stored_keys.append(key)
-                        stored_sizes.append(mem_size)
-
+            outcomes = await asyncio.gather(
+                *(self._store_key(key, obj) for key, obj in pairs),
+                return_exceptions=True,
+            )
+            for (key, _), outcome in zip(pairs, outcomes, strict=True):
+                if isinstance(outcome, _CapacityExceededError):
+                    logger.warning(
+                        "Storage capacity exceeded, skipping store for key %s", key
+                    )
+                    success = False
+                elif isinstance(outcome, BaseException):
+                    logger.error(
+                        "Dynamic NIXL store failed for key %s: %r", key, outcome
+                    )
+                    success = False
+                else:
+                    bytes_transferred += outcome
         except Exception:
             logger.exception("Dynamic NIXL store task %d failed", task_id)
             success = False
-        finally:
-            if not success:
-                # Un-reserve any reserved keys that were not successfully
-                # stored and committed
-                with self._lock:
-                    for key, mem_size in reserved_keys:
-                        if key in self._inflight_stores:
-                            self._inflight_stores.discard(key)
-                            self._total_bytes -= mem_size
 
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-
-        bytes_transferred = sum(stored_sizes)
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
                 success, bytes_transferred
             )
         self._signal_store_event()
+
+    async def _store_key(self, key: ObjectKey, obj: MemoryObj) -> int:
+        """Store one key and return the bytes this call wrote.
+
+        Returns 0 when the key is already stored, including when another
+        task finished storing it while this call waited. If that task's
+        store failed instead, this call stores the key itself. So a task
+        never reports success for a key that was not stored.
+
+        The key is committed and announced (usage and listeners) as soon as
+        its own write finishes. Nothing here waits for any other key, so one
+        key's write, retry, or failure never delays another key.
+
+        Raises:
+            _CapacityExceededError: If the store has no room for the key.
+            Exception: If the write fails.
+        """
+        mem_size = obj.meta.phy_size
+
+        # Reserve the key, or wait for the task that is storing it.
+        while True:
+            with self._lock:
+                if key in self._memory_objects:
+                    return 0
+                owner = self._inflight_stores.get(key)
+                if owner is None:
+                    if self._total_bytes + mem_size > self._max_capacity_bytes:
+                        raise _CapacityExceededError()
+                    self._inflight_stores[key] = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    self._total_bytes += mem_size
+                    break
+            # The owner's future completes whether its store succeeded or
+            # failed, so the loop checks the key again after waking up.
+            # ``asyncio.wait`` is used because awaiting the future directly
+            # would cancel it for every waiter if this task were cancelled.
+            await asyncio.wait([owner])
+
+        try:
+            mem_indices = self.nixl_agent.get_memory_indices(obj.meta.address, mem_size)
+            await self.nixl_agent.dynamic_store(mem_indices, key)
+        except BaseException:
+            # Release the key so a task waiting for it can store it.
+            with self._lock:
+                self._release_inflight_store_locked(key)
+                self._total_bytes -= mem_size
+            raise
+
+        # Commit and announce the key. There is no ``await`` between the
+        # commit and the announcement, so no lookup sees the key before it
+        # is counted.
+        store_obj = NixlStoreObj(
+            page_indices=[],  # not used in dynamic mode
+            size=mem_size,
+            layout=MemoryLayoutDesc(
+                [obj.meta.shape],
+                [obj.meta.dtype],
+            ),
+            pin_count=1,
+        )
+        with self._lock:
+            self._release_inflight_store_locked(key)
+            self._memory_objects[key] = store_obj
+            store_obj.decrease_pin_count()
+        self._notify_keys_stored([key], [mem_size])
+        return mem_size
 
     def _execute_lookup_in_the_loop(
         self, keys: list[ObjectKey], task_id: L2TaskId
@@ -624,6 +673,10 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
         self.backend = backend
         self.backend_params = backend_params
 
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether the adapter registers a single L1 memory region."""
+        return True
+
     @classmethod
     def from_dict(cls, d: dict) -> DynamicNixlStoreL2AdapterConfig:
         backend = d.get("backend")
@@ -648,7 +701,11 @@ class DynamicNixlStoreL2AdapterConfig(L2AdapterConfigBase):
             "string key-value pairs. Must include "
             "'file_path' and 'use_direct_io'.\n"
             "- persist_enabled (bool): if True, keep data files on disk "
-            "at shutdown (optional, default True)\n"
+            "at shutdown (optional, default True). Must be True when "
+            "shared is set.\n"
+            "- shared (bool): set when several servers use the same "
+            "file_path; shutdown then deletes no files (optional, "
+            "default False)\n"
             "Lookup always checks secondary storage (disk) on miss."
             % (_VALID_DYNAMIC_BACKENDS,)
         )

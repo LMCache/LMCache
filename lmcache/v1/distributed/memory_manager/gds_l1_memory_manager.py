@@ -5,12 +5,15 @@
 from typing import Optional
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.utils import get_size_bytes
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import GdsL1Config
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.memory_manager.l1_manager_protocol import (
+    L1MemoryManagerProtocol,
+)
 from lmcache.v1.memory_management import (
     AddressManager,
     GDSMemoryObject,
@@ -21,7 +24,7 @@ from lmcache.v1.memory_management import (
 logger = init_logger(__name__)
 
 
-class GDSL1MemoryManager:
+class GDSL1MemoryManager(L1MemoryManagerProtocol):
     """L1 memory manager for the GDS slab-file tier.
 
     A peer of

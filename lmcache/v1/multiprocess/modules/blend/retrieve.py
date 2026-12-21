@@ -23,14 +23,13 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev
-from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.multiprocess.custom_types import (
+from lmcache.v1.common.custom_types import (
     CBMatchResult,
     IPCCacheServerKey,
 )
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
+from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
     _BlendReadGroups,
@@ -40,12 +39,16 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
+    _VIEW_SCALAR_ITEMSIZE,
     _cb_group_rope_geometry,
     _CBRopeState,
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 
 logger = init_logger(__name__)
 
@@ -95,6 +98,8 @@ class _DeviceEvent(Protocol):
 # numpy int64 tables, one pybind crossing). Only retrieve path — if no plan
 # can be built the retrieve fails and the client degrades to full recompute.
 _HAS_NATIVE_RETRIEVE_PLAN = hasattr(device_ops, "execute_cb_retrieve_plan_flat")
+# Staging-row host_offset for a device-to-device copy (see blend_kernels.cuh).
+_CB_D2D_ROW = -1
 
 
 class RetrieveMixin:
@@ -244,7 +249,9 @@ class RetrieveMixin:
                 slot_mapping_capacity=0,
                 is_neox=rope_state.is_neox_style,
             )
-            rot = rope_state.rot_for_group(group.engine_group_idx, buf0.dtype)
+            rot = rope_state.rot_for_group(
+                group.engine_group_idx, buf0.dtype, hidden_dim
+            )
             if rot is None or not rope_state.cos_sin_caches:
                 # Skipped group ([], quantized, or NoPE): staging + scatter
                 # only. cos_sin_cache == 0 disables native rope, so the dtype
@@ -260,14 +267,16 @@ class RetrieveMixin:
                     )
                 )
                 continue
-            # uint8 K planes are rope-able only with a declared fp8 flavor;
-            # the kernel then dequant-rotates-requants, scale-free (rotation
-            # commutes with the per-tensor scale).
-            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
-                _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
-                if buf0.dtype == torch.uint8
-                else None
-            )
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
+            rope_itemsize = buf0.element_size()
+            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            if buf0.dtype == torch.uint8:
+                at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
+                if at_scalar is not None:
+                    rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                else:
+                    at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
             if at_scalar is None:
                 return None
             try:
@@ -276,7 +285,7 @@ class RetrieveMixin:
                 _fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
                     group,
                     int(buf0.shape[0]),
-                    hidden_dim,
+                    hidden_dim * buf0.element_size() // rope_itemsize,
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
@@ -308,7 +317,7 @@ class RetrieveMixin:
                     rope_head_stride=per_head,
                     key_scalar_type=at_scalar,
                     cache_scalar_type=cache_at_scalar,
-                    rope_base_offset=rot_offset * buf0.element_size(),
+                    rope_base_offset=rot_offset * rope_itemsize,
                     **spec_common,
                 )
             )
@@ -446,13 +455,28 @@ class RetrieveMixin:
             spec.slot_mapping_capacity = n_pos
         # The device staging must outlive the native call.
         keepalive = [dev_buf]
+        # Slot-mapping offset of each chunk, in request order.
+        tok_off = np.cumsum(cur_ed - cur_st) - (cur_ed - cur_st)
+
+        # Copies of a repeated chunk share one host object. Group them
+        # into one run so the copies sharing a step stage from host once.
+        keys = [tuple(row) for row in src.tolist()]
+        first_of: "dict[tuple[int, ...], int]" = {}
+        first = [first_of.setdefault(k, i) for i, k in enumerate(keys)]
+        run_lens = [len(run) for run in runs]
+        if len(first_of) < n:
+            order = np.argsort(first, kind="stable")
+            keys, run_lens = [keys[i] for i in order], [n]
+            pos_table, tok_off = pos_table[order], tok_off[order]
+            src, nbytes, host_off = src[order], nbytes[order], host_off[order]
+            cur_st, cur_ed, old_st = pos_table[:, 0], pos_table[:, 1], pos_table[:, 2]
+
         # Waves of `wave` chunks per run, alternating slot halves.
         slot_of = np.empty(n, dtype=np.int64)
         slot_arange = np.arange(wave, dtype=np.int64)
         step_lens: list[int] = []
         i0 = 0
-        for run in runs:
-            m = len(run)
+        for m in run_lens:
             for w0 in range(0, m, wave):
                 batch_len = min(wave, m - w0)
                 slot_base = (len(step_lens) % 2) * wave
@@ -463,8 +487,6 @@ class RetrieveMixin:
         n_steps = len(step_lens)
 
         n_tok = cur_ed - cur_st
-        tok_off = np.zeros(n, dtype=np.int64)
-        np.cumsum(n_tok[:-1], out=tok_off[1:])
 
         # One staging row per (chunk, read object group), chunk-major; row
         # counts feed step_offsets column 0 (staging_end * n_read).
@@ -473,6 +495,13 @@ class RetrieveMixin:
             dtype=np.int64,
         )
         dest = obj_buf_ptrs[slot_of]  # (n, n_read)
+        step_of_chunk = np.repeat(np.arange(n_steps, dtype=np.int64), chunks_per_step)
+        head = 0  # later copies in a step copy its first copy's slot (D2D)
+        for i in range(1, n):
+            if keys[i] != keys[i - 1] or step_of_chunk[i] != step_of_chunk[i - 1]:
+                head = i
+            else:
+                src[i], host_off[i] = dest[head], _CB_D2D_ROW
         staging = np.stack(
             [dest.ravel(), src.ravel(), nbytes.ravel(), host_off.ravel()], axis=1
         )
@@ -503,7 +532,6 @@ class RetrieveMixin:
         )
 
         staging_end = np.cumsum(chunks_per_step)
-        step_of_chunk = np.repeat(np.arange(n_steps, dtype=np.int64), chunks_per_step)
         shifted_per_step = np.bincount(
             step_of_chunk[shifted], minlength=n_steps
         ).astype(np.int64, copy=False)
@@ -528,7 +556,7 @@ class RetrieveMixin:
         all_obj_keys: list[ObjectKey],
         n_read: int,
         stream: Any,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> int:
         """Release the sparse-prefetch read locks of the scattered matches.
 
@@ -541,24 +569,22 @@ class RetrieveMixin:
             The number of object keys whose release was enqueued.
         """
         applied_ids = {id(r) for r in applied}
-        release_keys = [
-            all_obj_keys[i * n_read + g]
-            for i, r in enumerate(cb_match_result)
-            if id(r) in applied_ids
-            for g in range(n_read)
-        ]
+        # Repeated chunks share keys: release a key once, when every match
+        # reading it was applied.
+        done: dict[ObjectKey, bool] = {}
+        for i, r in enumerate(cb_match_result):
+            for k in all_obj_keys[i * n_read : (i + 1) * n_read]:
+                done[k] = done.get(k, True) and id(r) in applied_ids
+        release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                submit_callback_to_stream(
-                    stream, "finish_read_prefetched", release_keys
-                )
+                # A single L1 holds every read lock.
+                storage_manager = self._ctx.storage_manager
+                only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+                release_owners = dict.fromkeys(release_keys, only_l1)
             else:
-                groups: dict[int, list[ObjectKey]] = {}
-                for key in release_keys:
-                    groups.setdefault(l1_owners[key], []).append(key)
-                submit_callback_to_stream(
-                    stream, "finish_read_by_owner", list(groups.items())
-                )
+                release_owners = {k: l1_owners[k] for k in release_keys}
+            submit_callback_to_stream(stream, "finish_read", release_owners)
         return len(release_keys)
 
     @request_handler(
@@ -621,7 +647,7 @@ class RetrieveMixin:
                 "before submitting retrieve requests"
             )
         rope_state = self._cb_rope_state[instance_id]
-        chunk_size = self._ctx.chunk_size
+        chunk_size = self._ctx.default_chunk_size
         # Blend's read set: attention (+ connector-private aux), never
         # recurrent-state groups. Legacy fused layout: every kernel group.
         read_groups, staged_kernel = self._cb_staged_groups(gpu_context)
@@ -749,6 +775,11 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
+        # Resolve the worker before taking the stash so cleanup can still
+        # release the lookup's locks if this engine has unregistered.
+        shards = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            key.model_name, key.world_size, entry.engine_id
+        )
         # L2 opt: take the lookup's obj_keys stash (once; later calls
         # re-resolve). ``get``, not ``get_or_create``: a retrieve after
         # session end must not recreate ownership state.
@@ -772,9 +803,7 @@ class RetrieveMixin:
             key,
             [r.hash for r in cb_match_result],
             read_groups.blend_gids,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
-            ),
+            shards,
         )
 
         # The connector may have dropped matches after the lookup read-locked
@@ -788,7 +817,9 @@ class RetrieveMixin:
             if orphan_keys:
                 # Nothing will read these keys: release every lock the lookup
                 # took.
-                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners)
+                assert session is not None and session.lookup_layout is not None
+                desc = session.lookup_layout.shard_replication_desc
+                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners, desc)
                 logger.debug(
                     "CB released %d prefetched-but-unretrieved keys (req=%s)",
                     len(orphan_keys),
@@ -895,8 +926,10 @@ class RetrieveMixin:
             # cb.scatter opens mid-try; track it so a failure closes the span.
             scatter_open = False
             try:
+                # Repeated chunks share keys: read each once, expand per match.
+                unique_keys = list(dict.fromkeys(all_obj_keys))
                 with self._ctx.storage_manager.read_prefetched_results(
-                    all_obj_keys, l1_owners=l1_owners
+                    unique_keys, l1_owners=l1_owners
                 ) as memory_objs:
                     _stage_ms["fetch"] = (time.perf_counter() - _stage_t) * 1000
                     if memory_objs is None:
@@ -928,6 +961,8 @@ class RetrieveMixin:
                             False,
                         )
 
+                    obj_of = dict(zip(unique_keys, memory_objs, strict=True))
+                    memory_objs = [obj_of[k] for k in all_obj_keys]
                     # Per-token scatter handles any cur_st. Each match owns n_read
                     # consecutive memory objects (chunk-major).
                     if len(memory_objs) != len(cb_match_result) * n_read:

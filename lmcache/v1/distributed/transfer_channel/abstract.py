@@ -67,13 +67,15 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
         self,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
+        local_region: int | None = None,
     ) -> int:
         """Read data from the remote addresses into the local addresses.
 
         Args:
-            local_addresses: addresses in the local L1 buffer.
+            local_addresses: addresses in ``local_region``.
             remote_addresses: addresses in the remote peer's L1 buffer.
                 Must have the same length as ``local_addresses``.
+            local_region: Region to read into; None means L1.
 
         Returns:
             A task id, to be passed to ``query_status``.
@@ -118,6 +120,25 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
             the same id is an error.
         """
         raise NotImplementedError
+
+    def cancel(self, task_id: int) -> bool:
+        """Try to stop a submitted read or write that has not been reported
+        finished.
+
+        Args:
+            task_id: The task id returned by ``submit_read`` or
+                ``submit_write``.
+
+        Returns:
+            True once the transfer is stopped and no more bytes will move; the
+            task id is then forgotten. False while it is still running, or if
+            this implementation cannot stop a transfer. A caller that waits
+            for True needs an implementation that can.
+
+        Raises:
+            KeyError: ``task_id`` is unknown or was already reported finished.
+        """
+        return False
 
     @abc.abstractmethod
     def close(self) -> None:
@@ -174,6 +195,7 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
     def get_transfer_channel_address(
         self,
         lmcache_addresses: list[tuple[int, int]],
+        region: int | None = None,
     ) -> list[TransferChannelAddress]:
         """Translate ``(offset, size)`` L1 objects into the transfer-channel-specific
         addresses.
@@ -182,11 +204,57 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
             lmcache_addresses: A list of tuples of the form ``(offset, size)``, where
                 ``offset`` is the offset into the L1 buffer, and ``size`` is the
                 size of the region.
+            region: Region the offsets are in; None means L1.
 
         Returns:
             A list of transfer-channel-specific addresses that can be used in the
                 client read operations. Must have the same length as
                 ``lmcache_addresses``.
+        """
+        raise NotImplementedError
+
+    @property
+    def align_bytes(self) -> int:
+        """Alignment of a region passed to register_memory_region.
+
+        Returns:
+            The alignment in bytes of the region's start and size.
+
+        Raises:
+            NotImplementedError: If the channel registers no extra regions.
+        """
+        raise NotImplementedError
+
+    def register_memory_region(
+        self, ptr: int, size: int, device_id: int | None = None
+    ) -> int:
+        """Register a local memory region (e.g. GPU memory) to read into.
+
+        Peers never see it; only L1 is advertised.
+
+        Args:
+            ptr: Base address.
+            size: Size in bytes, a multiple of the L1 alignment.
+            device_id: GPU index; None means host memory.
+
+        Returns:
+            The region id, to pass as ``region`` / ``local_region``.
+
+        Raises:
+            NotImplementedError: If only L1 is supported.
+            ValueError: If the size is not a multiple of the L1 alignment.
+        """
+        raise NotImplementedError
+
+    def deregister_memory_region(self, region: int) -> None:
+        """Remove a region. No read into it may be in flight.
+
+        Args:
+            region: The id from ``register_memory_region``.
+
+        Raises:
+            NotImplementedError: If only L1 is supported.
+            KeyError: If ``region`` is L1 or unknown.
         """
         raise NotImplementedError
 

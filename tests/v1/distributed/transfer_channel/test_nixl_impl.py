@@ -31,6 +31,7 @@ import torch
 nixl = pytest.importorskip("nixl")
 
 # First Party
+from lmcache import torch_dev, torch_device_type  # noqa: E402
 from lmcache.v1.distributed.internal_api import L1MemoryDesc  # noqa: E402
 from lmcache.v1.distributed.transfer_channel.impl.nixl_impl import (  # noqa: E402
     NixlTransferChannelContext,
@@ -108,6 +109,19 @@ def test_get_address_returns_matching_offsets_and_sizes(shared_contexts):
     assert (addrs[1].offset, addrs[1].size) == (1024, 256)
 
 
+def test_a_region_aligned_to_align_bytes_is_accepted_and_others_refused(
+    shared_contexts,
+):
+    """A borrower sizes its staging by align_bytes before registering it."""
+    ctx_a, _, _, _ = shared_contexts
+    assert ctx_a.align_bytes == _ALIGN
+    region = torch.empty(2 * _ALIGN, dtype=torch.uint8)
+    region_id = ctx_a.register_memory_region(region.data_ptr(), region.numel())
+    ctx_a.deregister_memory_region(region_id)
+    with pytest.raises(ValueError):
+        ctx_a.register_memory_region(region.data_ptr(), _ALIGN + 1)
+
+
 def test_get_address_out_of_region_raises_value_error(shared_contexts):
     ctx_a, _, _, _ = shared_contexts
     with pytest.raises(ValueError):
@@ -119,6 +133,26 @@ def test_get_address_out_of_region_raises_value_error(shared_contexts):
 # =========================================================
 # End-to-end read (submit_read / query_status)
 # =========================================================
+def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
+    ctx_a, _, ctx_b, _ = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    task_id = client.submit_read(
+        ctx_a.get_transfer_channel_address([(0, 512)]),
+        ctx_b.get_transfer_channel_address([(0, 512)]),
+    )
+
+    # False while nixl cannot stop the transfer yet; True once it is released.
+    deadline = time.monotonic() + 5.0
+    while not client.cancel(task_id):
+        assert time.monotonic() < deadline, "transfer was never stopped"
+        time.sleep(0.001)
+
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+    with pytest.raises(KeyError):
+        client.cancel(task_id)
+
+
 def test_read_copies_remote_data_into_local_buffer(shared_contexts):
     ctx_a, buf_a, ctx_b, buf_b = shared_contexts
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
@@ -326,3 +360,83 @@ def test_connecting_registers_clients_on_both_sides(fresh_contexts):
 def test_server_is_available_from_context(shared_contexts):
     ctx_a, _, _, _ = shared_contexts
     assert ctx_a.get_transfer_channel_server() is not None
+
+
+# =========================================================
+# Extra memory regions
+# =========================================================
+_REGION_KINDS = [
+    pytest.param(None, "cpu", id="host"),
+    pytest.param(
+        0,
+        "cuda",
+        id="device",
+        marks=pytest.mark.skipif(
+            torch_device_type != "cuda", reason="needs a CUDA device"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device_id, device", _REGION_KINDS)
+def test_read_into_registered_region(fresh_contexts, device_id, device):
+    ctx_a, buf_a, ctx_b, buf_b = fresh_contexts
+    target = torch.zeros(_BUF_SIZE, dtype=torch.uint8, device=device)
+    region = ctx_a.register_memory_region(target.data_ptr(), target.numel(), device_id)
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+
+    local = ctx_a.get_transfer_channel_address([(512, 1024)], region=region)
+    remote = ctx_b.get_transfer_channel_address([(256, 1024)])
+    task_id = client.submit_read(local, remote, local_region=region)
+
+    assert _wait_finished(client, task_id).succeeded_mask == [True]
+    result = target.cpu()
+    assert torch.equal(result[512:1536], buf_b[256:1280])
+    assert not result[:512].any() and not result[1536:].any()
+    assert not buf_a.any()
+
+    ctx_a.deregister_memory_region(region)
+    with pytest.raises(KeyError):
+        ctx_a.get_transfer_channel_address([(0, 256)], region=region)
+
+
+@pytest.mark.skipif(
+    torch_device_type != "cuda" or torch_dev.device_count() < 2,
+    reason="needs two CUDA devices",
+)
+def test_concurrent_reads_into_one_region_per_device(fresh_contexts):
+    ctx_a, _, ctx_b, buf_b = fresh_contexts
+    targets = [
+        torch.zeros(_BUF_SIZE, dtype=torch.uint8, device=f"cuda:{device_id}")
+        for device_id in range(torch_dev.device_count())
+    ]
+    regions = [
+        ctx_a.register_memory_region(t.data_ptr(), t.numel(), device_id)
+        for device_id, t in enumerate(targets)
+    ]
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+
+    # Each device reads a different slice, so a read landing in the wrong
+    # region shows up as wrong bytes.
+    offsets = [_ALIGN * i for i in range(len(regions))]
+    task_ids = [
+        client.submit_read(
+            ctx_a.get_transfer_channel_address([(offset, 512)], region=region),
+            ctx_b.get_transfer_channel_address([(offset, 512)]),
+            local_region=region,
+        )
+        for offset, region in zip(offsets, regions, strict=True)
+    ]
+
+    for task_id in task_ids:
+        assert _wait_finished(client, task_id).succeeded_mask == [True]
+    for offset, target in zip(offsets, targets, strict=True):
+        result = target.cpu()
+        assert torch.equal(result[offset : offset + 512], buf_b[offset : offset + 512])
+        assert not result[:offset].any() and not result[offset + 512 :].any()
+
+
+def test_region_size_must_be_multiple_of_alignment(shared_contexts):
+    ctx_a, buf_a, _, _ = shared_contexts
+    with pytest.raises(ValueError):
+        ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)

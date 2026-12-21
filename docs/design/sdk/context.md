@@ -14,7 +14,7 @@ Retrieve / store / close are **methods** on the context.
 import lmcache.sdk.kvcache as kvcache   # query tensors: lmcache.sdk.qcache
 
 ctx = kvcache.connect(
-    url="tcp://localhost:5555",       # tcp:// for ZMQ; grpc:// for gRPC
+    url="grpc://localhost:5555",
     http_url="http://localhost:9000", # HTTP url for retrieving KV cache shape
     model_name="Qwen/Qwen3-8B",
 )
@@ -47,7 +47,7 @@ LMCacheSDKContext                                                    QRingBuffer
   │   (pieces of free blocks)       │   (CUDA IPC + events)               │
   ├ RingMapping ─────GET_Q_RING──▶  └ per-ring used blocks ◀──REPORT_Q_RING_STATE
   │   (maps the ring's IPC handles; checks num_alloc)
-  └ RequestClient ──ZMQ/gRPC──────▶ LookupModule (LOOKUP / QUERY_PREFETCH_STATUS)
+  └ RequestClient ──gRPC──────▶ LookupModule (LOOKUP / QUERY_PREFETCH_STATUS)
 ```
 
 - **Ring state:** at the end of each step in which the ring changed, the vLLM worker reports
@@ -61,22 +61,39 @@ LMCacheSDKContext                                                    QRingBuffer
 `connect()` builds the context, then `register_caches()` runs once (for the `QUERY` kind the
 model name is suffixed `##query`):
 
+The selected `engine_id` scopes lookup, object layout and Q ring transfers.
+The SDK selects a sole group automatically. Untagged registrations count as one
+group, so mixing them with named engines requires an explicit ID.
+
 1. HTTP `/config` → `chunk_size`.
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.
-3. Check the layout is dense: one kernel group, one full-attention object group without a
-   window, uncompressed and chunk-aligned; KV at `world_size == 1`.
-4. `GET_Q_RING` → per rank, the ring's instance ID, IPC handles, used blocks and `num_alloc`;
-   map the handles (`RingMapping`).
+   Use the registration's `chunk_size` for alignment and transfers. Older servers
+   omit this field, so the SDK keeps the default from `/config` in that case.
+3. Create the gRPC request client after both HTTP responses have been parsed.
+4. Check the layout is dense: one kernel group, one full-attention object group without a
+   window, uncompressed and chunk-aligned; `world_size == 1` (TP 1).
+5. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
+   handles (`RingMapping`).
+
+During `connect()`, the SDK reads the configured client key once and uses it for
+gRPC and both HTTP requests. The HTTP requests carry the key as a Bearer token.
+If either metadata request fails, the SDK propagates the error without opening
+a gRPC channel. Request URL validation therefore follows the HTTP requests.
 
 ## Flows
 
 **retrieve**:
-- Phase 0: `LOOKUP` + poll `QUERY_PREFETCH_STATUS` until non-`None`; if 0 → `None`. 
-- Phase 1, holding the ring lock: read the ring state; split the range into piece size,
-`SDK_RETRIEVE` (the server waits on the SDK's event, copies the objects into the given pieces,
-returns its completion event), then gather each object from its pieces into CPU rows.
+- Phase 0: warm-up `LOOKUP` (pins the chunks); if 0 → `None`.
+- Phase 1: (1) re-`LOOKUP` for fresh read locks, (2) per batch, reserve free ring pieces for
+  as many whole chunks as are free (`RingMapping.reserve`; concurrent transfers of the process
+  use disjoint pieces, so they run at the same time), (3) per batch
+  `SDK_RETRIEVE` (copies the objects into the given QRingBuffer pieces), then copy each object
+  into staging buffer, then the contiguous CPU tensors. The extra copy is done to avoid
+  per-object `.to("cpu")` then `torch.cat` which slows down Ring --> SDK transfer.
+- Phase 2: free the warm-up's read locks if it was still within the L1 read TTL when the
+  re-lookup was issued.
 
 **store** — validate `len(tokens) == kv.shape[2]`, truncate to whole chunks; per batch,
 encode each chunk's object into free pieces, then `SDK_STORE` (the server reserves the objects
@@ -96,8 +113,8 @@ in L1, copies the pieces in, and commits). Query tensors are read-only.
 `LMCacheSDKContext`, on which retrieve / store / close are **methods**. `LMCacheSDKContext` /
 `LMCacheSDKCacheKind` / `LMCacheSDKError` are exported from `lmcache.sdk`.
 
-- **`connect(url, http_url, model_name, timeout=60.0)`** — open the request client, fetch config,
-  run the handshake; returns an `LMCacheSDKContext`.
+- **`connect(url, http_url, model_name, timeout=60.0)`** — fetch the HTTP metadata,
+  open the request client, and register the caches. Returns an `LMCacheSDKContext`.
 - **`ctx.retrieve(tokens, cache_salt="")`** → contiguous CPU `[2, num_layers, hit_tokens,
   hidden_dim]` for the cached prefix, or `None` (empty/sub-chunk input, or nothing cached).
 - **`ctx.store(kv, tokens, cache_salt="")`** → `bool`. `kv` is `[2, L, T, D]`; `len(tokens)`
@@ -117,7 +134,7 @@ end=<chunk-aligned>, request_id, cache_salt)`. The server resolves it to per-chu
 ## Constraints & known gaps
 
 - **Dense models only**: a single full-attention kernel group, no sliding window.
-- **KV at `world_size == 1`**; query tensors at any TP (read-only).
+- **TP 1 only** (`world_size == 1`). Query tensors are read-only.
 - **The ring bounds a batch**: a transfer needs free blocks for at least one chunk's objects
   (`lmcache.q.ring_blocks`).
 - **Model must be pre-registered** by a vLLM instance with query transfer enabled, and the

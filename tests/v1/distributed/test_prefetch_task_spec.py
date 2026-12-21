@@ -9,9 +9,10 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
-    AttnWindowDesc,
     GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
@@ -21,7 +22,6 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([2, 3])], dtypes=[torch.float16])
 
@@ -104,7 +104,7 @@ class TestPrefetchTaskSpecValidation:
         with pytest.raises(ValueError):
             PrefetchTaskSpec(key_groups=[_row(1)], fetching_policy="sparse")  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("policy", ["prefix", "full"])
+    @pytest.mark.parametrize("policy", ["prefix", "full", "whole_chunk"])
     def test_requires_equal_group_sizes(self, policy):
         rows = [_row(2, gid=0), _row(3, gid=1)]
         with pytest.raises(ValueError):
@@ -123,7 +123,7 @@ class TestPrefetchTaskSpecShape:
 
     def test_groups_may_appear_in_any_order(self):
         rows = [_row(3, gid=1), _row(3, gid=0), _row(3, gid=1, kv_rank=1)]
-        for policy in ("prefix", "full"):
+        for policy in ("prefix", "full", "whole_chunk"):
             assert (
                 PrefetchTaskSpec(key_groups=rows, fetching_policy=policy).group_size
                 == 3
@@ -204,6 +204,42 @@ class TestIpcKeyToGroupedObjectKeys:
         assert sorted((k for r in rows for k in r.keys), key=repr) == sorted(
             (k for g in flat for k in g), key=repr
         )
+
+    @pytest.mark.parametrize("hashes", [[], [b"c0"], [b"c0", b"c1", b"c2"]])
+    def test_one_row_per_rank_with_every_chunk(self, hashes: list[bytes]):
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=8)
+        rows = ipc_key_to_grouped_object_keys(
+            _ipc_key(8), hashes, [0], {0: LAYOUT}, attn, DEFAULT_SHARD_REPLICATION_DESC
+        )
+
+        assert len(rows) == 8
+        assert len({row.keys[0].kv_rank for row in rows if row.keys}) == (
+            8 if hashes else 0
+        )
+        for row in rows:
+            assert [k.chunk_hash for k in row.keys] == hashes
+            assert len({k.kv_rank for k in row.keys}) <= 1
+            assert all(
+                k == ObjectKey(k.chunk_hash, "m", k.kv_rank, 0, "salt")
+                for k in row.keys
+            )
+
+    def test_missing_chunk_hash_raises(self):
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
+        hashes = [b"c0", None]
+        with pytest.raises(TypeError):
+            ipc_key_to_grouped_object_keys(
+                _ipc_key(2),
+                hashes,
+                [0],
+                {0: LAYOUT},
+                attn,
+                DEFAULT_SHARD_REPLICATION_DESC,
+            )
+        with pytest.raises(TypeError):
+            ipc_key_to_object_keys(
+                _ipc_key(2), hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+            )
 
     def test_worker_specific_key_yields_one_row_per_group(self):
         attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)

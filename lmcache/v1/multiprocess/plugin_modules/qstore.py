@@ -12,6 +12,7 @@ when the server is started with
 """
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 import math
@@ -23,23 +24,13 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev
-from lmcache.logging import init_logger
-from lmcache.utils import (
-    EngineType,
-    _lmcache_nvtx_annotate,
-)
-from lmcache.v1.common.utils import LayoutHints
-from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.storage_manager import l1_owners_of
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
+from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheServerKey
+from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.multiprocess.custom_types import (
-    TRANSFER_QUERY,
-    IPCCacheServerKey,
-    KVCache,
-    QRingInfo,
-)
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -47,7 +38,6 @@ from lmcache.v1.multiprocess.engine_module import (
     InstanceLivenessTarget,
     ModuleBuildContext,
 )
-from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     ContextEntry,
     LMCacheDrivenTransferModule,
@@ -55,12 +45,18 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.object_group_transfer import (
+    build_dma_contexts,
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.platform.cache_context import create_cache_context
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
+from lmcache.v1.transport.qstore import QRingInfo
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -161,6 +157,7 @@ class _QRingState:
         q_caches: The ring's IPC wrappers as registered (original handles).
         model_name: The query model name (``<model>##query``).
         world_size: The world size of the registration.
+        engine_id: The worker's registration group, if set.
         used_blocks: The used view; every other block is free.
         worker_id: The worker's rank, from its reports; -1 until the first.
         num_alloc: The ring's allocation count at the worker's last report.
@@ -171,6 +168,7 @@ class _QRingState:
     q_caches: KVCache
     model_name: str
     world_size: int
+    engine_id: str | None = None
     used_blocks: set[int] = field(default_factory=set)
     worker_id: int = -1
     num_alloc: int = 0
@@ -187,7 +185,7 @@ class _QRingState:
         self.pending_stores = still_running
 
 
-class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
+class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
     """Handles paged Q ring registration and store operations.
 
     Owns Q context registrations and provides handlers for register,
@@ -245,7 +243,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         # _q_contexts and guarded by the same lock.
         self._q_rings: dict[int, _QRingState] = {}
         # Guards all reads/writes of _q_contexts. The reaper mutates it
-        # off the MQ main loop, so register/unregister/store and
+        # outside the request handlers, so register/unregister/store and
         # report_status all serialize through this lock. Held only for dict
         # ops -- never across context creation, layout-registry calls, or
         # empty_cache (leaf-lock invariant: no thread holds two locks).
@@ -366,7 +364,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         for entry in entries:
             entry.cache_context.close()
             self._ctx.layout_desc_registry.unregister(
-                entry.model_name, entry.world_size
+                entry.model_name, entry.world_size, entry.engine_id
             )
         del entry
         entries.clear()
@@ -394,7 +392,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             q_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
                 "world_size": entry.world_size,
+                "chunk_size": entry.chunk_size,
                 "q_ring_layout": ctx.report_status(),
+                "engine_id": entry.engine_id,
             }
 
         return {
@@ -412,7 +412,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         registry), for the engine's KV models and the Q rings alike.
 
         Returns:
-            One entry per registered ``(model_name, world_size)``: its object
+            One entry per registered model, world size and engine ID: its object
             groups' kind, window in chunks, and one chunk's tensor shapes and
             dtypes.
         """
@@ -421,18 +421,21 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             entries += self._kv_module.context_entries_snapshot().values()
         registry = self._ctx.layout_desc_registry
         layouts = []
-        for model_name, world_size in sorted(
-            {(e.model_name, e.world_size) for e in entries}
+        for model_name, world_size, engine_id in sorted(
+            {(e.model_name, e.world_size, e.engine_id) for e in entries},
+            key=lambda item: (item[0], item[1], item[2] or ""),
         ):
-            group_layouts = registry.find_group_layout_descs(model_name, world_size)
-            if group_layouts is None:
+            registration = registry.get_registration(model_name, world_size, engine_id)
+            if registration is None or not registration.group_layout_descs:
                 continue
-            attn_desc = registry.find_attn_desc(model_name, world_size)
+            group_layouts = registration.group_layout_descs
+            attn_desc = registration.attn_desc
             kinds = attn_desc.group_kinds or ("attention",) * len(group_layouts)
             layouts.append(
                 {
                     "model_name": model_name,
                     "world_size": world_size,
+                    "engine_id": engine_id,
                     "object_groups": [
                         {
                             "object_group_idx": group_id,
@@ -469,6 +472,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         engine_type: EngineType,
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
+        chunk_size: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring tensors for a given worker instance ID.
 
@@ -482,17 +487,39 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             layout_hints: See LayoutHints.  Forwarded to
                 GPUCacheContext for GPU KV format detection.
             engine_group_infos: Engine-neutral KV cache group metadata
-                (already msgspec-decoded by the message queue).
+                (already decoded by the request transport).
+            chunk_size: Effective logical tokens per LMCache chunk, or
+                ``None`` to use the server default.
+            engine_id: Registration ID shared with the worker's KV cache.
+
+        Raises:
+            ValueError: If the chunk size is invalid, conflicts with an
+                existing model layout, or the instance is already registered
+                with different metadata.
         """
+        chunk_size = self._ctx.default_chunk_size if chunk_size is None else chunk_size
+        self._ctx.validate_chunk_size(chunk_size)
         now = time.monotonic()
         # NOOP-register: an already-registered instance (e.g. a recovering
         # worker re-registering on its first ping) refreshes its last-seen
         # time so a stale entry is not reaped right after recovery.
-        # REGISTER_Q_CACHE is SERIALIZED on the MQ main loop, so it is
-        # the sole inserter.
+        # REGISTER_Q_CACHE is a SERIALIZED handler, so it is the sole
+        # inserter.
         with self._lock:
             existing = self._q_contexts.get(instance_id)
             if existing is not None:
+                if (
+                    existing.model_name != model_name
+                    or existing.world_size != world_size
+                    or existing.chunk_size != chunk_size
+                    or existing.engine_id != engine_id
+                ):
+                    raise ValueError(
+                        f"Instance {instance_id} Q ring is already registered "
+                        f"with model={existing.model_name!r}, "
+                        f"world_size={existing.world_size}, "
+                        f"chunk_size={existing.chunk_size}"
+                    )
                 existing.last_seen = now
                 logger.info(
                     "Q ring for instance %d already registered; refreshing liveness",
@@ -503,37 +530,62 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         # Build the context and layout descriptor outside the lock.
         cache_context = create_cache_context(
             q_caches,
-            self._ctx.chunk_size,
+            chunk_size,
             layout_hints=layout_hints or None,
             engine_group_infos=engine_group_infos,
             engine_type=engine_type,
             separate_object_groups=self._ctx.separate_object_groups,
             full_sw_kv=self._ctx.full_sw_kv,
+            object_group_transfer=transfer_kv_per_object_group,
         )
-        layout_desc = get_layout_desc(
-            cache_context, self._ctx.chunk_size, object_group_id=0
-        )
+        with ExitStack() as rollback:
+            rollback.callback(cache_context.close)
+            build_dma_contexts(
+                cache_context,
+                {
+                    manager.l1_manager_id: manager.get_memory_tags()
+                    for manager in self._ctx.storage_manager.l1_managers()
+                },
+            )
+            rollback.pop_all()
+        layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
         event_backend.check_event_support(cache_context.device)
         kv_groups_manager = cache_context.kv_layer_groups_manager
         attn_desc = kv_groups_manager.get_attn_desc()
-        self._ctx.layout_desc_registry.register(
-            model_name, world_size, layout_desc, attn_desc
-        )
+        try:
+            self._ctx.layout_desc_registry.register(
+                model_name,
+                world_size,
+                layout_desc,
+                chunk_size,
+                self._ctx.hash_algorithm_name,
+                attn_desc=attn_desc,
+                engine_id=engine_id,
+            )
+        except ValueError:
+            cache_context.close()
+            raise
 
+        token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
+            model_name, world_size, engine_id
+        )
         with self._lock:
             self._q_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
                 model_name=model_name,
                 world_size=world_size,
+                token_hasher=token_hasher,
                 last_seen=now,
                 has_liveness_signal=False,
                 event_backend=event_backend,
+                engine_id=engine_id,
             )
             self._q_rings[instance_id] = _QRingState(
                 q_caches=list(q_caches),
                 model_name=model_name,
                 world_size=world_size,
+                engine_id=engine_id,
             )
 
         logger.info(
@@ -611,6 +663,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             raise ValueError(f"No Q ring registered for instance ID {instance_id}")
         cache_context = entry.cache_context
         model_name = entry.model_name
+        chunk_size = entry.chunk_size
         event_backend = entry.event_backend
         if event_backend is None:
             raise RuntimeError(
@@ -619,7 +672,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             )
         num_object_groups = cache_context.kv_layer_groups_manager.num_object_groups
         obj_keys_per_obj_group = self._ctx.resolve_obj_keys(
-            key, list(range(num_object_groups))
+            key, list(range(num_object_groups)), entry.token_hasher, entry.engine_id
         )
         num_chunks = len(obj_keys_per_obj_group[0])
 
@@ -627,7 +680,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         # ``blocks_per_chunk[i]`` is the number of blocks in one chunk for
         # group ``i``.
         blocks_per_chunk = [
-            cache_context.calculate_num_blocks(self._ctx.chunk_size, group_idx)
+            cache_context.calculate_num_blocks(chunk_size, group_idx)
             for group_idx in range(
                 cache_context.kv_layer_groups_manager.num_kernel_groups
             )
@@ -700,6 +753,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
 
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -707,13 +761,15 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                     obj_keys = obj_keys_per_obj_group[obj_group_id]
                     layout_desc = get_layout_desc(
                         cache_context,
-                        self._ctx.chunk_size,
+                        chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        obj_keys, layout_desc
-                    )
+                    (
+                        reserved_dict,
+                        reserved_owners,
+                    ) = self._ctx.storage_manager.reserve_write(obj_keys, layout_desc)
                     all_dict.update(reserved_dict)
+                    l1_owners.update(reserved_owners)
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -726,8 +782,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                     ]
 
                     # NOTE: batch_size must stay 1 for store.
-                    transfer_kv_per_object_group(
-                        cache_context,
+                    cache_context.transfer_object_group(
                         block_ids_per_group_gpu,
                         memory_objs,
                         object_group_id=obj_group_id,
@@ -737,7 +792,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                         transfer_key=transfer_key,
                     )
 
-                l1_owners = l1_owners_of(all_dict)
                 store_succeeded = True
             except Exception:
                 logger.exception("Cannot store Q keys due to exception")
@@ -767,6 +821,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                             "engine_id": instance_id,
                             "model_name": model_name,
                             "total_bytes": total_bytes,
+                            "num_tokens": (
+                                num_chunks * chunk_size if stored_count else 0
+                            ),
                         },
                     ),
                 )
@@ -775,7 +832,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         if stored_count:
             logger.info(
                 "Stored %d Q tokens in %.3f seconds",
-                num_chunks * self._ctx.chunk_size,
+                num_chunks * chunk_size,
                 ed - st,
             )
         return event_backend.export_event(event, cache_context.device), store_succeeded
@@ -827,20 +884,29 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             state.num_alloc = num_alloc
 
     @request_handler()
-    def get_q_ring(self, model_name: str, world_size: int) -> list[QRingInfo]:
+    def get_q_ring(
+        self,
+        model_name: str,
+        world_size: int,
+        engine_id: str | None = None,
+    ) -> list[QRingInfo]:
         """Return the Q rings registered for a model, one per worker.
 
         Args:
             model_name: The query model name (``<model>##query``).
             world_size: The world size of the registration.
+            engine_id: Only return workers registered under this ID.
+                Omit to discover all matching workers.
 
         Returns:
-            One entry per registered worker, sorted by rank.
+            Legacy rings first, then scoped rings, each sorted by rank.
         """
         rings: list[QRingInfo] = []
         with self._lock:
             for instance_id, state in self._q_rings.items():
                 if state.model_name != model_name or state.world_size != world_size:
+                    continue
+                if engine_id is not None and state.engine_id != engine_id:
                     continue
                 state.reconcile_completed_stores()
                 rings.append(
@@ -852,25 +918,34 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                         num_alloc=state.num_alloc,
                     )
                 )
-        return sorted(rings, key=lambda ring: (ring.worker_id, ring.instance_id))
+            return sorted(
+                rings,
+                key=lambda r: (
+                    self._q_rings[r.instance_id].engine_id is not None,
+                    r.worker_id,
+                    r.instance_id,
+                ),
+            )
 
     # SDK transfers: the engine's L1 objects through the Q ring, as bytes.
 
-    def _layout_entry(self, model_name: str, world_size: int) -> ContextEntry | None:
+    def _layout_entry(
+        self, key: IPCCacheServerKey, engine_id: str | None
+    ) -> ContextEntry | None:
         """Return a registration of the model, for its object layout.
 
         KV objects follow the engine's KV registration; query objects
         (``<model>##query``) follow the Q ring's own, which ``store_q`` stored
-        them with. Every registration of a model has the same layout (the
-        server keeps one per model), so any matching one serves.
+        them with, in the same engine group as the transfer request.
         """
+        layout_key = key.model_name, key.world_size, engine_id
         kv_entries = (
             self._kv_module.context_entries_snapshot().values()
             if self._kv_module is not None
             else ()
         )
         for entry in [*kv_entries, *self.context_entries_snapshot().values()]:
-            if entry.model_name == model_name and entry.world_size == world_size:
+            if (entry.model_name, entry.world_size, entry.engine_id) == layout_key:
                 return entry
         return None
 
@@ -895,7 +970,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             of range, repeated, or in a block vLLM holds.
         """
         ring = self.get_and_touch_context_entry(instance_id)
-        kv = self._layout_entry(key.model_name, key.world_size)
         used: set[int] | None = None
         with self._lock:
             state = self._q_rings.get(instance_id)
@@ -910,6 +984,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 instance_id,
             )
             return None
+        kv = self._layout_entry(key, ring.engine_id)
         if kv is None:
             logger.warning(
                 "Rejecting %s for request_id=%s: no registration of %r",
@@ -940,18 +1015,21 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
 
     def _sdk_plan(
         self,
-        kv_context: Any,
+        kv: ContextEntry,
         key: IPCCacheServerKey,
         object_group_ids: list[int],
         piece_bytes: int,
     ) -> list[_SDKObjects]:
         """Return the objects a SDK transfer moves, in transfer order.
 
-        Every chunk of each object group, read or written whole. Only
-        full-attention groups (no sliding window) are transferred.
+        Every chunk of the key's range in each object group, read or written
+        whole, of any kind (attention, recurrent or aux); for a
+        windowed group (the query ring's, or a hybrid model's recurrent
+        state), the caller sends just the window's trailing chunks, which are
+        the ones its lookup locked.
 
         Args:
-            kv_context: The KV registration's cache context.
+            kv: The target model's registration and its cache context and hasher.
             key: The KV model's key.
             object_group_ids: The object groups to move.
             piece_bytes: Bytes per ring piece.
@@ -960,25 +1038,21 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
             One entry per object group, in ascending group order.
 
         Raises:
-            ValueError: If a group is unknown, not full attention, or has a
-                sliding window.
+            ValueError: If a group is unknown.
         """
+        kv_context = kv.cache_context
         manager = kv_context.kv_layer_groups_manager
         num_object_groups = manager.num_object_groups
-        attn_desc = manager.get_attn_desc()
-        kinds = attn_desc.group_kinds or ("attention",) * num_object_groups
-        keys_per_group = self._ctx.resolve_obj_keys(key, list(range(num_object_groups)))
+        keys_per_group = self._ctx.resolve_obj_keys(
+            key, list(range(num_object_groups)), kv.token_hasher, kv.engine_id
+        )
         plan: list[_SDKObjects] = []
         for group_id in sorted(set(object_group_ids)):
-            if (
-                not 0 <= group_id < num_object_groups
-                or kinds[group_id] != "attention"
-                or attn_desc.num_chunks_in_sw[group_id] >= 0
-            ):
+            if not 0 <= group_id < num_object_groups:
                 raise ValueError(f"object group {group_id} cannot be transferred")
             keys = list(keys_per_group[group_id])
             layout = get_layout_desc(
-                kv_context, self._ctx.chunk_size, object_group_id=group_id
+                kv_context, kv.chunk_size, object_group_id=group_id
             )
             num_bytes = sum(
                 shape.numel() * dtype.itemsize
@@ -1009,7 +1083,10 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         ring, kv, pieces = targets
         try:
             plan = self._sdk_plan(
-                kv.cache_context, key, object_group_ids, pieces[0].shape[1]
+                kv,
+                key,
+                object_group_ids,
+                pieces[0].shape[1],
             )
         except ValueError:
             logger.exception("Rejecting %s for request_id=%s", op, key.request_id)
@@ -1027,36 +1104,40 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         return ring, kv, pieces, plan
 
     def _release_rejected_retrieve(
-        self, key: IPCCacheServerKey, object_group_ids: list[int]
+        self, key: IPCCacheServerKey, instance_id: int, object_group_ids: list[int]
     ) -> None:
         """Release the read locks of a rejected ``sdk_retrieve``'s range.
 
         The lookup read-locked the range's objects; a retrieve that reads them
         releases the locks once its copies are done, so a rejected one must
-        release them itself. Without a registration of the model the keys
-        cannot be resolved, and the locks expire with the read-lock TTL.
+        release them itself. If the ring is gone, use the model and world size.
+        Missing or ambiguous registrations leave the locks to expire by TTL.
 
         Args:
             key: The rejected retrieve's key.
+            instance_id: The worker instance whose ring was requested.
             object_group_ids: The object groups it asked for.
         """
-        kv = self._layout_entry(key.model_name, key.world_size)
-        if kv is None:
+        ring = self.get_and_touch_context_entry(instance_id)
+        engine_id = ring.engine_id if ring is not None else None
+        layout = self._ctx.layout_desc_registry.get_registration(
+            key.model_name, key.world_size, engine_id
+        )
+        if layout is None:
             return
-        num_object_groups = kv.cache_context.kv_layer_groups_manager.num_object_groups
+        num_object_groups = layout.attn_desc.num_object_groups
         groups = sorted(g for g in set(object_group_ids) if 0 <= g < num_object_groups)
         if not groups:
             return
         keys = [
             obj_key
-            for group_keys in self._ctx.resolve_obj_keys(key, groups)
+            for group_keys in self._ctx.resolve_obj_keys(
+                key, groups, layout.token_hasher, engine_id
+            )
             for obj_key in group_keys
         ]
-        storage_manager = self._ctx.storage_manager
-        storage_manager.finish_read_by_owner(
-            storage_manager.prepare_read_completion(
-                keys, self._ctx.get_read_owners(key.request_id)
-            )
+        self._ctx.storage_manager.finish_read(
+            keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
 
     def _wait_for_sdk_gpu_copy(
@@ -1127,7 +1208,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         )
         if prepared is None:
             try:
-                self._release_rejected_retrieve(key, object_group_ids)
+                self._release_rejected_retrieve(key, instance_id, object_group_ids)
             except Exception:
                 # Never suppress the terminal response (see RETRIEVE).
                 logger.exception(
@@ -1142,7 +1223,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         storage_manager = self._ctx.storage_manager
         read_owners = self._ctx.get_read_owners(key.request_id)
         retained = [obj_key for group in plan for obj_key in group.keys]
-        read_completion = storage_manager.prepare_read_completion(retained, read_owners)
+        if read_owners is None:
+            # A single L1 holds every read lock.
+            only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+            release_owners = dict.fromkeys(retained, only_l1)
+        else:
+            release_owners = {k: read_owners[k] for k in retained}
         succeeded = False
         with (
             torch_dev.device(cache_context.device),
@@ -1183,8 +1269,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 if retained:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
-                        "finish_read_by_owner",
-                        read_completion,
+                        "finish_read",
+                        release_owners,
                     )
         if succeeded:
             logger.info(
@@ -1234,7 +1320,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
         assert event_backend is not None
         storage_manager = self._ctx.storage_manager
         all_dict: dict[ObjectKey, MemoryObj] = {}
-        l1_owners: dict[ObjectKey, int] = {}
+        l1_owners: dict[ObjectKey, L1ManagerId] = {}
         succeeded = False
         with (
             torch_dev.device(cache_context.device),
@@ -1247,11 +1333,14 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                 for group in plan:
                     layout_desc = get_layout_desc(
                         kv.cache_context,
-                        self._ctx.chunk_size,
+                        kv.chunk_size,
                         object_group_id=group.object_group_id,
                     )
-                    reserved = storage_manager.reserve_write(group.keys, layout_desc)
+                    reserved, reserved_owners = storage_manager.reserve_write(
+                        group.keys, layout_desc
+                    )
                     all_dict.update(reserved)
+                    l1_owners.update(reserved_owners)
                     for obj_key in group.keys:
                         # Keys the storage manager skipped (e.g. already
                         # stored) leave their pieces unread.
@@ -1264,7 +1353,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget):
                                 to_ring=False,
                             )
                         cursor += group.num_pieces
-                l1_owners = l1_owners_of(all_dict)
                 succeeded = True
             except Exception:
                 logger.exception("Cannot store raw objects due to exception")

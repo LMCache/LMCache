@@ -7,8 +7,8 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.distributed.api import (
-    AttnWindowDesc,
     GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
@@ -159,6 +159,19 @@ class TestPrefetchTaskSpec:
         assert out.key_groups[1].num_kv_readers == 2
         assert out.fetching_policy == "full"
         assert out.lock_mode is PrefetchLockMode.NO_LOCK
+
+    def test_completion_callbacks_are_not_recorded(self):
+        """Callables cannot be serialized: a recorded spec replays without
+        its completion callbacks."""
+        spec = PrefetchTaskSpec(
+            key_groups=[_grouped_object_keys(0)],
+            on_lookup_finished=lambda found: None,
+            on_prefetch_finished=lambda hits, l1_owners: None,
+        )
+        out = _roundtrip(spec)
+        assert out == PrefetchTaskSpec(key_groups=spec.key_groups)
+        assert out.on_lookup_finished is None
+        assert out.on_prefetch_finished is None
 
     @pytest.mark.parametrize(
         "allowed",

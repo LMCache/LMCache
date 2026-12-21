@@ -2,6 +2,7 @@
 """A borrowing peer adapter over an in-memory fake owner (``borrowing_mock``)."""
 
 # Standard
+from collections.abc import Callable, Sequence
 from typing import Optional, cast
 from unittest.mock import MagicMock, patch
 import threading
@@ -56,6 +57,10 @@ class _Future:
     def result(self, timeout: float | None = None) -> object:
         return self._value
 
+    def add_done_callback(self, fn: Callable[["_Future"], None]) -> None:
+        # Already resolved, like a MessagingFuture whose reply has arrived.
+        fn(self)
+
 
 class _DoneRead:
     """A read of the fake owner's bytes that has already landed."""
@@ -65,6 +70,13 @@ class _DoneRead:
 
     def succeeded(self) -> bool:
         return True
+
+
+class _DoneReader:
+    """Reads the fake owner's bytes; every read has already landed."""
+
+    def read_many(self, region_id: int, targets: Sequence) -> _DoneRead:
+        return _DoneRead()
 
 
 class _FakeOwner:
@@ -103,6 +115,9 @@ class _FakeOwner:
                 self.locks.pop(key, None)
         return _Future(None)
 
+    def probe(self) -> _Future:
+        return _Future(None)
+
     def close(self) -> None:
         pass
 
@@ -129,9 +144,7 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
         # lookups of the same key outstanding at once.
         self.hold_lookups = False
         with (
-            patch.object(
-                p2p_mod.RequestClientFactory, "create", return_value=self._owner
-            ),
+            patch.object(p2p_mod, "P2PClient", return_value=self._owner),
             patch.object(p2p_mod, "PeriodicEventNotifier") as notifier,
         ):
             notifier.get.return_value = MagicMock()
@@ -175,7 +188,10 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
         self._lookup_efd.notify()
 
     def _process_lookup_result(
-        self, keys: list[ObjectKey], addresses: list[TransferChannelAddress]
+        self,
+        keys: list[ObjectKey],
+        addresses: list[TransferChannelAddress],
+        started_at: float,
     ) -> Bitmap:
         bitmap = Bitmap(len(keys))
         for i, (key, address) in enumerate(zip(keys, addresses, strict=True)):
@@ -221,7 +237,7 @@ class BorrowingMockL2Adapter(PeerL2AdapterBase):
 
             cast(BorrowedMemoryObj, obj).bind(
                 (lease_is_valid, end_lease),
-                read_into=lambda region_id, offset: _DoneRead(),
+                read_many=_DoneReader().read_many,
                 # The owner's slot of the key: two borrows of a key are views
                 # of the same bytes.
                 address=list(self._owner.objects).index(key),

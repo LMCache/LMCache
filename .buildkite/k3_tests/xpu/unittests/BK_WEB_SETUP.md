@@ -3,7 +3,7 @@
 **Steps editor**: paste the contents of `buildkite-pipeline.yml`.
 
 **GitHub trigger settings**:
-- Filter: `build.pull_request.labels includes "xpu" || build.pull_request.labels includes "full" || build.branch == 'dev'`
+- Filter: `build.pull_request.labels includes "xpu" || build.pull_request.labels includes "full"`
 - Rebuild on PR label change: Yes
 - Skip queued / cancel running branch builds: Yes
 
@@ -13,11 +13,13 @@ The scheduled nightly builds an XPU CI candidate from the current
 `requirements/common.txt`, `requirements/test.txt`, and MP extras
 (`lm-eval[api]`, pandas, matplotlib), but does not install LMCache.
 Job setup still resolves requirements so PR dependency changes are applied.
-During nightly validation, both XPU pipelines install the wheel
+During nightly validation, both XPU pipelines install a wheel
 built by this run. They download the GitHub Actions artifact by ID, verify
-its SHA-256, and install it with its declared runtime dependencies using
-`uv pip install` in the same immutable candidate image. Dependency resolution
-may change installed package versions, as with source installs.
+its SHA-256, take the wheel built for the candidate image's Python (the
+artifact holds one per CPython ABI), and install it with its declared runtime
+dependencies using `uv pip install` in the same immutable candidate image.
+Dependency resolution may change installed package versions, as with source
+installs.
 Wheel validation uses a temporary import directory linking the repository's
 `tests`, `benchmarks`, and `setup_extensions`, followed by site-packages;
 the checkout itself is not on `PYTHONPATH`. Spawned workers can import test
@@ -42,9 +44,9 @@ needs the compiler environment.
 
 The verifier triggers the existing `unit-tests-xpu` and `xpu-mp-test` Buildkite
 pipelines with `branch: xpu-nightly` and the exact GitHub Actions source commit.
-This separates nightly builds from `dev` builds when Buildkite skips queued or
-cancels running builds on the same branch; it does not require a separate
-nightly pipeline or checkout of an `xpu-nightly` Git branch. Configure
+This separates nightly builds from ordinary PR builds when Buildkite skips
+queued or cancels running builds on the same branch; it does not require a
+separate nightly pipeline or checkout of an `xpu-nightly` Git branch. Configure
 `BUILD_KITE_API_TOKEN` as a secret with `read_builds` and `write_builds` scopes.
 The existing `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` must be able to push to
 the public `lmcache/vllm-openai-xpu-ci` repository; XPU nodes must be able to
@@ -55,12 +57,12 @@ GitHub Actions must be able to update `buildkite_latest_tested_vllm`.
 
 ### Trigger strategy
 
-The XPU pipeline is intentionally lightweight, so it is label/branch gated:
+The XPU pipeline is label-gated for PRs:
 
 | Condition | Result |
 |-----------|--------|
+| PR label includes `xpu` | upload the XPU pipeline |
 | PR label includes `full` | upload the XPU pipeline |
-| branch is `dev` | upload the XPU pipeline |
 | any docs/asset-only change | path filter skips upload |
 | any change under `.buildkite/` | path filter forces upload |
 
@@ -78,8 +80,8 @@ If you need the XPU pipeline to run for a docs/asset-only PR, add the
 
 Before creating the pipeline, prepare the machine that will run the `intel-xpu` queue:
 
-1. Run [setup-cluster.sh](../../k3_harness/setup-cluster.sh) to install K3s, the GPU Operator, and the shared host volumes.
-2. Run [install-agent-stack.sh](../../k3_harness/install-agent-stack.sh) with a Buildkite agent token and a GitHub token.
+1. Run [setup-cluster.sh](../../../k3_harness/setup-cluster.sh) to install K3s, the GPU Operator, and the shared host volumes.
+2. Run [install-agent-stack.sh](../../../k3_harness/install-agent-stack.sh) with a Buildkite agent token and a GitHub token.
 
 
 ## Buildkite UI snippet

@@ -22,8 +22,11 @@ import time
 import msgspec
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.persistence.durable_component import DurableComponent
 from lmcache.v1.mp_coordinator.persistence.quiesce import (
     DEFAULT_QUIESCE_TIMEOUT,
@@ -110,7 +113,7 @@ class CheckpointStats:
     restored_on_start: RestoreOutcome | None = None
 
 
-class CheckpointMonitor:
+class CheckpointMonitor(MetricSource):
     """Keeps :class:`CheckpointStats` from what saves and the load report.
 
     Locked: the periodic save and the final one on shutdown run on worker

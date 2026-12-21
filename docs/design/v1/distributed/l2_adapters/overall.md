@@ -100,6 +100,44 @@ submit_unlock(keys) -> None
 - **Unlock contract:** `submit_unlock` is fire-and-forget. The adapter **must**
   guarantee eventual success (retry internally if needed). The caller will never
   retry.
+- **Deprecated for callers:** the flat pair is deprecated in favour of the 2D
+  pair below. The prefetch controller no longer calls it. Every adapter keeps
+  implementing it, because the default 2D pair is built on it. It is frozen as
+  is.
+
+#### 2D (row-preserving) pair
+
+```
+submit_lookup_and_lock_2d_task(key_groups, skip=None) -> L2TaskId
+query_lookup_and_lock_2d_result(task_id, key_groups=None) -> list[Bitmap] | None
+```
+
+A prefetch request is a list of `GroupedObjectKeys` rows, one per
+`(object group, kv rank)`. The flat pair needs the rows flattened, which loses
+the row structure: an adapter that needs rows (P2P forwards them to a peer)
+has to rebuild them from `group_layout_descs`. The 2D pair passes the rows as
+they are, and each row carries its own layout.
+
+- **`skip` is a hint.** One bitmap per row, bit `i` for `keys[i]`. A set bit
+  means the caller does not need that cell. `None` skips nothing. The adapter
+  may still look up and lock a skipped cell.
+- **The result is the truth.** One bitmap per submitted row, skipped cells
+  included. A set bit always means the adapter holds a lock on that cell, also
+  when the cell was marked in `skip`. The caller unlocks every set bit it does
+  not load from, with the flat `submit_unlock(keys)`.
+- **Same completion model** as the flat pair: non-blocking submit, the lookup
+  event fd signals completion, and the query is one-shot.
+- **Default implementation** (in `L2AdapterInterface`, not abstract): ignores
+  `skip`, flattens the rows in row order, builds `group_layout_descs` from the
+  rows, and calls the flat pair. It keeps no per-task state, so the query cuts
+  the flat bitmap into rows using the row lengths of `key_groups`.
+- **`key_groups` on the query is transitional** and will be removed. It must be
+  the rows the task was submitted with. The prefetch controller always passes
+  it. It exists only for the stateless default (which raises `ValueError`
+  without it). An adapter that overrides the 2D pair must not rely on it.
+- **Wrappers forward both methods** to the inner adapter (`SerdeL2AdapterWrapper`,
+  `FaultInjectL2Adapter`). A wrapper that inherited the default would silently
+  route a wrapped adapter's own 2D pair back to its flat pair.
 
 ### Load Operations
 
@@ -144,6 +182,10 @@ get_wanted_l1_memory_tags() -> tuple[MemoryTags, ...]  # adapter config
   which binds it to the configured shadow L1 of its segment
   (`../l1_manager/l1-manager-types.md`, "Shadow L1"). See `../memory_tags.md`
   for the rules and the scope restriction.
+- Before allocating the pools, LMCache calls the unwrapped adapter config's
+  `validate_l1_hugepages()` with whether any configured L1 uses hugepages.
+  The default accepts either setting. An adapter that requires hugepages
+  also checks the selected L1 descriptor when it is built.
 
 ## StoreController
 
@@ -155,7 +197,7 @@ get_wanted_l1_memory_tags() -> tuple[MemoryTags, ...]  # adapter config
 
 ```
 StorageManager.__init__
-  → StoreController(l1_manager, l2_adapters, descriptors, policy)
+  → StoreController(l1_manager, l2_adapters, descriptors, policy, eviction_config)
   → controller.start()        # spawns background thread
   ...
 StorageManager.close()
@@ -178,9 +220,10 @@ L1 finish_write()
   ▼ (BaseL1Manager listener callback, inside L1 lock — must be non-blocking)
 StoreListener.on_l1_keys_write_finished(keys)
   │  appends keys + signals eventfd
+  │  (on_l1_keys_deleted_by_manager records deleted keys, no signal)
   ▼
-_store_loop: poll wakes up
-  │
+_store_loop: every round, pop written and deleted keys together;
+  │  drop the deleted keys from the queue first
   ▼
 _process_new_keys(keys)
   │
@@ -188,11 +231,14 @@ _process_new_keys(keys)
   │     pool so one drain may span models/parallelism configs with different
   │     KV shapes, and each submit_store_task must see uniform (shape, dtype)).
   │
-  ├─ 2. For each per-shape group:
+  ├─ 2. Queue the groups. Pop them oldest first while in-flight stores
+  │     read-lock less than the budget (see below); the rest wait unlocked.
+  │
+  ├─ 3. For each popped group:
   │     StorePolicy.select_store_targets(group_keys, adapters)
   │       → dict[adapter_index, list[ObjectKey]]
   │
-  ├─ 3. For each adapter target:
+  ├─ 4. For each adapter target:
   │     BaseL1Manager.reserve_read(target_keys)  → get MemoryObj + read lock
   │     adapter.submit_store_task(keys, objs)
   │     Track as InFlightStoreTask
@@ -209,14 +255,48 @@ _advance_request(task_key, task)  [state transition]
   ▼
 _finalize_store(task_key, task)  [terminal execution]
   │
-  ├─ 4. BaseL1Manager.finish_read(read_locked_keys)  → release read locks
+  ├─ 5. BaseL1Manager.finish_read(read_locked_keys)  → release read locks
   │
-  ├─ 5. If success: StorePolicy.select_l1_deletions(keys) → delete from L1
+  ├─ 6. If success: StorePolicy.select_l1_deletions(keys, adapter) → delete
+  │     from L1
   │     If failure: log warning (best-effort, no retry)
   │
   ▼
-Done. Keys remain in L1 unless the policy deletes them.
+Done. Keys remain in L1 unless the policy deletes them. Queued groups are
+submitted again once completions or lapsed read locks free some budget.
 ```
+
+### In-Flight Budget
+
+A store holds L1 read locks until L2 finishes writing, and eviction skips
+locked keys. When L2 writes slower than L1 fills, unbounded submission would
+lock all of L1 and new writes and prefetches would fail to allocate.
+
+So stores get a budget of `trigger_watermark * (1 - eviction_ratio)` of L1's
+bytes, from the L1's eviction config. One eviction round deletes
+`eviction_ratio` of the keys in L1. At the watermark that is about
+`trigger_watermark * eviction_ratio` of L1, and the budget is the watermark
+minus that amount, so stores leave that space to eviction. With the defaults
+(0.8 and 0.2) the budget is 64% of L1 and eviction needs 16%.
+
+Before a group goes out, the controller checks how much of L1 in-flight
+stores lock. If it is less than the budget, the group goes out; otherwise it
+waits in the queue. A group goes out whole, so in-flight stores can end up
+one group over the budget. When nothing is in flight, the next group always
+goes out, even if it is bigger than the budget. The extra does not add up: no
+more groups go out until in-flight stores drop below the budget again. With
+`eviction_ratio = 1` the budget is 0, so stores go one group at a time. The
+`noop` policy never evicts, so it has no budget.
+
+L1 read locks lapse after `read_ttl_seconds`, and eviction can then free the
+data. So a store counts against the budget only until its read locks lapse.
+A store that never finishes, or whose completion is lost, cannot hold the
+budget past that point.
+
+Waiting groups hold no locks. When L1 deletes a waiting key, the controller
+drops it from the queue, so it is never stored to L2 and the queue only holds
+keys that are still in L1. Dropped keys count in `lmcache_mp.l1_read_failure`
+(`during=l2_store`, `reason=not_found`), as they would at submit time.
 
 ### Lock Invariants
 
@@ -229,7 +309,8 @@ Done. Keys remain in L1 unless the policy deletes them.
 - **Read locks during store** prevent eviction from removing L1 data while the
   adapter is reading it.
 - **Always released:** `stop()` calls `_cleanup_in_flight_tasks()` which releases
-  all in-flight read locks, even if tasks haven't completed.
+  all in-flight read locks, even if tasks haven't completed, and drops the
+  queued keys.
 
 ### StorePolicy
 
@@ -239,13 +320,19 @@ The policy decides two things:
    Which adapters get which keys. A key can go to multiple adapters.
    `DefaultStorePolicy`: all keys → all adapters.
 
-2. **`select_l1_deletions(keys) → list[ObjectKey]`**
-   Which keys to evict from L1 after successful L2 store.
+2. **`select_l1_deletions(keys, adapter) → list[ObjectKey]`**
+   Which keys to evict from L1 after `adapter` stored them successfully.
    `DefaultStorePolicy`: never delete (empty list).
+
+A policy is constructed with the storage manager's L1 managers, so it can
+base its decisions on L1 state such as memory usage.
 
 Policies are selected by name via `--l2-store-policy` (default: `"default"`).
 New policies self-register with `register_store_policy(name, cls)` at import
-time and are auto-discovered by `storage_controllers/__init__.py`.
+time and are auto-discovered by `storage_controllers/__init__.py`. The
+built-in policies, including the `p2p` policy that stores overflow objects
+into P2P peers, are described in
+[`storage_controllers/store_policy.md`](../storage_controllers/store_policy.md).
 
 ## PrefetchController
 
@@ -280,9 +367,8 @@ detached once no in-flight request references it.
 # Called from the serving thread
 request_id = controller.submit_prefetch_request(spec)
 
-# Polled (or waited on) by the serving thread
+# Polled by the serving thread
 result = controller.query_prefetch_result(request_id)  # PrefetchResult | None
-controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 ```
 
 - `submit_prefetch_request` enqueues the request and signals the background
@@ -291,6 +377,9 @@ controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 - `query_prefetch_result` returns `None` while in progress, then the result
   exactly once (pop semantics): one hit bitmap per key group, split into the
   cells L1 already held and the cells loaded from L2.
+- To be notified instead of polling, set the spec's `on_lookup_finished` and
+  `on_prefetch_finished` callbacks (see
+  [`prefetch_controller.md`](../storage_controllers/prefetch_controller.md)).
 
 ### Event-Driven Loop
 
@@ -305,11 +394,12 @@ The PrefetchController's background thread polls on:
 
 ```
 _start_lookup_phase
-  ├─ submit_lookup_and_lock_task(keys, group_layout_descs) to every
-  │  non-draining adapter, with the request's full key list
+  ├─ submit_lookup_and_lock_2d_task(key_groups) to every
+  │  non-draining adapter, with all rows of the request and no skip mask
   ▼ (lookup eventfd)
 _poll_lookup_results
-  ├─ query_lookup_and_lock_result(task_id) -> found bitmap over ``keys``
+  ├─ query_lookup_and_lock_2d_result(task_id, key_groups) -> one found
+  │  bitmap per row
   ▼ (all lookups done)
 _transition_to_load_phase
   ├─ policy plans over L1 hits and every adapter's found bitmap
@@ -355,8 +445,11 @@ the tier it is planned from. `plan_l1_retention` decides, per key loaded from
 an adapter into an L1 manager, whether it stays resident after the retrieve.
 
 `DefaultPrefetchPolicy` (`"default"`) serves each needed cell from the
-lowest-indexed tier that holds it and retains nothing loaded from L2;
-`RetainPrefetchPolicy` (`"retain"`) plans the same way and retains everything.
+lowest-indexed tier that holds it and retains everything loaded from L2, as
+the default store policy keeps stored keys. `BufferOnlyPrefetchPolicy`
+(`"skip_l1"`) plans the same way and retains nothing, for buffer-only mode
+with the `"skip_l1"` store policy. `"retain"` is a deprecated alias of
+`"default"`.
 
 Policies are selected by name via `--l2-prefetch-policy` (default: `"default"`).
 New policies self-register with `register_prefetch_policy(name, cls)` at import
@@ -384,14 +477,16 @@ everything together.
 ```python
 # 1. Submit: one key row per (object group, kv rank). L1 hits and every
 #    adapter's hits are planned together. See ../storage_manager.md.
+finished = threading.Event()
 handle = sm.submit_prefetch_task(
     PrefetchTaskSpec(
-        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)]
+        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)],
+        on_prefetch_finished=lambda hits, l1_owners: finished.set(),
     )
 )
 
 # 2. Wait, then fetch the result (one hit bitmap per key row)
-sm.wait_prefetch_status(handle, timeout=1.0)
+finished.wait(timeout=1.0)
 result = sm.query_prefetch_status(handle)
 hit_chunks, retain = fold_unfold_grouped(result.hit_cells, windows=[-1])
 
@@ -401,7 +496,7 @@ with sm.read_prefetched_results(retain[0].gather(keys)) as objs:
     pass
 
 # 4. Release: drop read locks
-sm.finish_read_prefetched(retain[0].gather(keys))
+sm.finish_read(retain[0].gather(keys))
 ```
 
 ### PrefetchHandle
@@ -427,19 +522,21 @@ the hit cells split into those L1 already held and those loaded from L2.
 2. **L2 task IDs are per-adapter, not global.** Use `(adapter_index, task_id)`
    as composite keys.
 
-3. **Query results are one-shot.** Both `query_lookup_and_lock_result()` and
-   `query_load_result()` return a non-None value exactly once per task.
+3. **Query results are one-shot.** `query_lookup_and_lock_result()`,
+   `query_lookup_and_lock_2d_result()` and `query_load_result()` return a
+   non-None value exactly once per task.
 
 4. **`submit_unlock` must eventually succeed.** The controllers will never
    retry. The adapter must handle retries internally.
 
 5. **The policy decides what is loaded.** Under `"prefix"` fetching only the
    cells of the longest prefix every key row can serve are loaded from L2;
-   under `"full"` every found cell is.
+   under `"full"` and `"whole_chunk"` every found cell is.
 
 6. **Listener callbacks run inside BaseL1Manager's lock.** `StoreListener` must be
-   non-blocking (append + eventfd signal only). It must never call BaseL1Manager
-   methods (deadlock).
+   non-blocking: it records written and deleted keys, signals the eventfd on
+   writes, and removes deleted keys from the writes the loop hasn't popped yet.
+   It must never call BaseL1Manager methods (deadlock).
 
 7. **L1 write buffers for prefetch are staged per request.** They are
    reserved under a per-request write tag, invisible to readers until the
@@ -532,18 +629,22 @@ from lmcache.v1.distributed.api import ObjectKey
 
 
 class TieredStorePolicy(StorePolicy):
+    # The inherited constructor keeps the L1 managers in self._l1_managers.
+
     def select_store_targets(self, keys, adapters):
         # custom logic ...
         ...
 
-    def select_l1_deletions(self, keys):
+    def select_l1_deletions(self, keys, adapter):
         return []
 
 
 register_store_policy("tiered", TieredStorePolicy)
 ```
 
-The policy is now available via `--l2-store-policy tiered`.
+The policy is now available via `--l2-store-policy tiered`. A policy that
+defines its own `__init__` takes the list of L1 managers and passes it to
+`super().__init__()`.
 
 ### Prefetch Policy
 

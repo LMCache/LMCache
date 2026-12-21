@@ -32,7 +32,7 @@ import sys
 import threading
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
@@ -355,8 +355,8 @@ def fd_channel_path_for_url(server_url: str) -> str:
 
     Returns:
         :func:`fd_channel_path` of the URL's port, or ``""`` when the URL
-        names no port (``ipc://``, ``inproc://``, ``grpc+unix://``), for
-        which no channel path is defined.
+        names no port (such as ``grpc+unix://``), for which no channel path is
+        defined.
     """
     url = server_url.strip()
     if "://" not in url:

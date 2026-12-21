@@ -12,7 +12,6 @@ from unittest.mock import MagicMock
 
 # Third Party
 import pytest
-import zmq
 
 # First Party
 from lmcache.integration.vllm import vllm_multi_process_adapter as adapter_module
@@ -20,8 +19,8 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPSchedulerAdapter,
     ParallelStrategy,
 )
-from lmcache.v1.multiprocess.transport.base import RequestClient
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.request_client import RequestClient
 
 
 class _NoopHeartbeatThread:
@@ -95,7 +94,7 @@ def make_scheduler_adapter(
     monkeypatch.setattr(adapter_module, "HeartbeatThread", _NoopHeartbeatThread)
     return LMCacheMPSchedulerAdapter(
         list(clients),
-        zmq.Context.instance(),
+        None,
         model_name,
         vllm_block_size,
         ParallelStrategy(

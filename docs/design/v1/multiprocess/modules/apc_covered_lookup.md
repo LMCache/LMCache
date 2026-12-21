@@ -23,7 +23,11 @@ it:
 
 - **touches** it in **L1 and L2** — no bytes move, nothing is promoted. Both
   tiers matter: a real load refreshes recency in both, so touching only L1
-  would leave the keys cold to L2 and get them evicted.
+  would leave the keys cold to L2 and get them evicted. The touch is
+  chunk-major: chunk 0 of every object group first, then chunk 1, the same
+  order the prefetch-completion touch uses. A group-major order would let the
+  LRU evict one whole object group of a hybrid model before the other and
+  leave no complete prefix chunk.
 - **does not** lock or prefetch it. The prefetch covers `[c0, end)` only;
   hit counts shift back to absolute at status time. The hit-rate metrics
   do not shift: they cover `[c0, end)` only, and the covered prefix is
@@ -62,7 +66,10 @@ strictly after the replacement lookup's result was consumed, so there is
 nothing left to race. Each extra range ends at its own lookup's hit boundary
 and resolves self-contained: full-attention groups release `[start, end)`,
 sliding-window groups translate from the range's `end`, never from the
-replacement lookup's hit.
+replacement lookup's hit. A range ending inside a chunk ends at the
+abandoned lookup's tail, which is released too. The session keeps only the
+replacement's lock record; the server finds the L1 holding each key that
+record does not name by probing for its read-locked copy.
 
 Pinning the covered blocks instead is implemented on the `core/skip-apc-pin`
 branch. Non-pin won: no block-pool pressure, no coupling to vLLM's

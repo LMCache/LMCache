@@ -2,9 +2,9 @@
 
 Design notes for the prefetch entry points of
 `lmcache/v1/distributed/storage_manager.py`: `submit_prefetch_task`,
-`query_prefetch_status` and `wait_prefetch_status`. The storage manager owns
-the request handle and the logging; planning, locking and loading live in the
-prefetch controller (see
+`query_prefetch_status` and `abandon_prefetch_task`.
+The storage manager owns the request handle and the logging; planning, locking
+and loading live in the prefetch controller (see
 [`storage_controllers/prefetch_controller.md`](storage_controllers/prefetch_controller.md)).
 
 ## Why grouped keys
@@ -32,11 +32,11 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 | Type | Purpose |
 |---|---|
 | `GroupedObjectKeys` | One row: `keys` (chunk-ordered, `keys[i]` covers tokens `[i*chunk, (i+1)*chunk)`), `object_group_id`, `layout_desc` (L1 write-buffer layout for L2 loads), `sliding_window_size` (`-1` full attention, `w >= 1` window), `num_kv_readers` (read locks per object of the row). |
-| `PrefetchTaskSpec` | `key_groups` (one `GroupedObjectKeys` per `(object group, kv rank)`, in any order; all of the same `group_size`), `fetching_policy`, `lock_mode`. |
-| `FetchingPolicy` | `"prefix"`: only the longest prefix every row can serve under its window. `"full"`: complete columns across all rows, with gaps between columns allowed; sliding-window rows are refused. |
-| `PrefetchLockMode` | `LOCK`: the caller reads the objects and releases them with `finish_read_prefetched`. `NO_LOCK`: warm-up, nothing stays locked; loaded objects are permanent. |
+| `PrefetchTaskSpec` | `key_groups` (one `GroupedObjectKeys` per `(object group, kv rank)`, in any order; all of the same `group_size`), `fetching_policy`, `lock_mode`, and the optional completion callbacks `on_lookup_finished` and `on_prefetch_finished`. |
+| `FetchingPolicy` | `"prefix"`: only the longest prefix every row can serve under its window. `"full"`: every found cell of every row; rows are independent, so gaps within a row and columns some rows miss are both allowed. `"whole_chunk"`: like `"full"`, but only columns complete across all rows, with gaps between columns allowed. `"full"` and `"whole_chunk"` refuse sliding-window rows. |
+| `PrefetchLockMode` | `LOCK`: the caller reads the objects and releases them with `finish_read`. `NO_LOCK`: warm-up, nothing stays locked; loaded objects are permanent. |
 | `PrefetchHandle` | Opaque; carries `prefetch_request_id` (`-1` for an already-complete empty request), `external_request_id`, `total_requested_keys`, `submit_time` and the per-row `sliding_windows`. |
-| `PrefetchResult` | `hit_cells`, `l1_hit_cells`, `l2_hit_cells`: one bitmap per row, in `key_groups` order; `l1_hit_count` / `l2_hit_count` properties. `found_cells` reports availability before staging; `l1_owners` identifies the managers holding retained locks. |
+| `PrefetchResult` | `hit_cells`, `l1_hit_cells`, `l2_hit_cells`: one bitmap per row, in `key_groups` order; `l1_hit_count` / `l2_hit_count` properties. `found_cells` reports availability before staging, under every fetching policy; `l1_owners` identifies the managers holding retained locks. |
 | `ipc_key_to_grouped_object_keys` | Builds the rows of a request from an `IPCCacheServerKey`, the chunk hashes, the object groups to read, the per-group layouts and the registration's `AttnWindowDesc`. |
 
 ### Contract
@@ -58,8 +58,55 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
   Callers fold `hit_cells` with `bitmap_ops.fold_unfold_grouped(rows,
   windows)`, passing each row's own `sliding_window_size`, to get the chunk
   hit count.
-- `wait_prefetch_status(handle, timeout) -> bool` blocks until the result is
-  published or the timeout elapses; it does not consume the result.
+- There is no blocking wait. A caller that must not poll sets the spec's
+  completion callbacks, each called once:
+  `on_lookup_finished(found: list[Bitmap])` when the lookup phase is
+  finished (one bitmap per key group, a set bit meaning the key was found),
+  and `on_prefetch_finished(hits: list[Bitmap], l1_owners: dict[ObjectKey, L1ManagerId])`
+  when the result can be queried (the result's `hit_cells` and `l1_owners`).
+  For example, to wait with a timeout:
+
+  ```python
+  finished = threading.Event()
+  handle = sm.submit_prefetch_task(
+      PrefetchTaskSpec(
+          key_groups=rows,
+          on_prefetch_finished=lambda hits, l1_owners: finished.set(),
+      )
+  )
+  if finished.wait(timeout):
+      result = sm.query_prefetch_status(handle)
+  ```
+
+  The callbacks must not block and must not call back into the
+  StorageManager in a way that waits on the prefetch controller (adding or
+  removing an L2 adapter, closing). A caller should not assume which thread
+  runs a callback. No callback is called once `abandon_prefetch_task` has
+  returned. An exception a callback raises is logged and does not affect the
+  request. The callbacks are not recorded in traces, since callables cannot
+  be serialized: a replayed request has none.
+- `abandon_prefetch_task(handle) -> None` gives up a task whose status nobody
+  will query. The caller owes nothing for it afterwards: every L1 read lock
+  and L2 lock the task holds, or still takes while it settles, is released,
+  its result is never returned, and no read is reported (no `SM_READ_FINISHED`,
+  since nothing was read). Why the StorageManager releases instead of the
+  caller: the caller would need each row's `num_kv_readers` to release the
+  right count, and a release through `finish_read` would count as a read in
+  the reuse metrics.
+
+  | Task state when abandoned | Who releases, and when |
+  |---|---|
+  | lookup or load in flight | the prefetch controller, when the task finishes: no result is stored and every lock it took is returned |
+  | finished, result not queried | the StorageManager, in the call: each hit key gives back its row's `num_kv_readers` read locks on the L1 manager that holds it |
+  | result already queried | nobody: the locks belong to the caller, who releases them with `finish_read` |
+  | unknown handle, or abandoned before | nothing happens |
+
+  A finished task older than its L1 manager's read-lock TTL releases nothing:
+  that lock has expired or been extended by other readers, and releasing it
+  could take a later reader's lock. The controller's owner map carries no
+  lock count, so the handle of a `LOCK` task carries the task's key rows in a
+  private field, which only the StorageManager reads. The rows live as long
+  as the caller's handle, and the StorageManager keeps no per-task state.
 - Validation happens in `PrefetchTaskSpec.__post_init__` and raises
   `ValueError`: empty `key_groups`, key groups of different sizes, and an
   unknown `fetching_policy`. `GroupedObjectKeys.__post_init__` rejects an
@@ -71,9 +118,9 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 |---|---|---|
 | `multiprocess/modules/lookup.py` (engine lookup) | every registered object group x every kv rank, via `ipc_key_to_grouped_object_keys` | `"prefix"`, `LOCK` |
 | blend prefix leg (`modules/blend/lookup.py`) | the leg's read groups (attention + recurrent) x ranks | `"prefix"`, `LOCK` |
-| blend sparse leg | the blend read groups (attention + aux) x ranks over the de-duplicated matched chunk hashes | `"full"`, `LOCK` |
-| P2P receiver (`modules/p2p_controller.py`) | **one row per object group** holding the peer's keys in request order, ranks mixed. The peer only asks "are these resident"; it carries no chunk layout. If the groups receive different numbers of keys, or a group has no layout, the lookup logs an error and reports every key as a miss. | `"full"`, `LOCK`, `allowed_l1_memory_tags={(DRAM, LOCAL)}`, `allowed_l2_memory_tags=frozenset()` |
-| warm prefetch (`warm_prefetch.py`, `cache_control/key_resolver.py`) | every registered object group x every kv rank, via `ipc_key_to_grouped_object_keys` -- the same rows as engine lookup | `"full"`, `NO_LOCK` |
+| blend sparse leg | the blend read groups (attention + aux) x ranks over the de-duplicated matched chunk hashes | `"whole_chunk"`, `LOCK` |
+| P2P receiver (`modules/p2p_controller.py`) | **one row per (object group, kv rank)**, rebuilt from the peer's keys in request order, matching the requester's rows whether a group is TP-replicated (one kv rank) or stored per rank. The peer only asks "are these resident"; it carries no chunk layout. If the rows receive different numbers of keys, or a group has no layout, the lookup logs an error and reports every key as a miss. | `"full"`, `LOCK`, `allowed_l1_memory_tags={(DRAM, LOCAL)}`, `allowed_l2_memory_tags=frozenset()` |
+| warm prefetch (`warm_prefetch.py`, `cache_control/prefetch_service.py`) | every registered object group x every kv rank, via `ipc_key_to_grouped_object_keys` -- the same rows as engine lookup; chunks named by key get the same rows with no sliding window, since they need not be a contiguous prefix | `"full"`, `NO_LOCK` |
 
 ### Fold
 
@@ -88,13 +135,18 @@ controller's decision.
 
 - `tests/v1/distributed/test_distributed_storage_manager.py`: single-row and
   two-group (full attention + sliding window) prefetches through the public
-  interface, `"full"` gap retention, `NO_LOCK`.
+  interface, `"full"` gap retention, `"full"` versus `"whole_chunk"` on groups
+  holding different chunks, `NO_LOCK`, and `abandon_prefetch_task` in
+  every task state (lookup, load, finished, queried, unknown, twice),
+  releasing each row's reader count, leaving locks past the read-lock TTL,
+  and publishing no `SM_READ_FINISHED`.
 - `tests/v1/distributed/test_object_key_parallel.py`: one row per kv rank,
   folded with `fold_unfold_grouped`.
-- `tests/v1/distributed/test_bitmap_ops.py`: grouped kernels against the flat
-  kernels on random presence.
-- `tests/v1/multiprocess/test_query_lookup_hits.py`, `test_p2p_controller.py`,
-  `test_warm_prefetch.py`, blend tests: the rows each caller submits.
+- `tests/v1/distributed/bitmap_ops/test_bitmap_ops.py`: grouped kernels
+  against the flat kernels on random presence.
+- `tests/v1/multiprocess/modules/test_query_lookup_hits.py`,
+  `test_p2p_controller.py`, `tests/v1/multiprocess/test_warm_prefetch.py`,
+  blend tests: the rows each caller submits.
 - `tests/v1/mp_observability/trace/test_codecs.py`: trace round-trips of the
   request types and of `PrefetchHandle.sliding_windows`.
 
@@ -112,22 +164,31 @@ include every configured manager, a shadow L1 of borrowed views among them
 (`StorageManagerConfig.write_policy`, default `"default"`; there is no CLI
 flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
-group in its selected manager. A key its L1 cannot allocate is omitted from
-the result: there is no overflow to another L1. The default policy sends every
-key to the first L1 in placement order. See
+group in its selected manager. It returns two dicts with the same keys: the
+reserved objects and the L1 manager that holds each reservation. A key its L1
+cannot allocate is omitted from both: there is no overflow to another L1. The default policy sends every
+key to the first L1 in placement order, except unfull-chunk keys
+(`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
+`StorageManagerConfig` appends that L1 to `l1_manager_configs` when
+`--unfull-chunk-l1-size-gb` is above 0; see
+[../multiprocess/unfull_chunk.md](../multiprocess/unfull_chunk.md). See
 `l1_manager/l1-manager-types.md` for the policy registry.
 
 `BaseL1Manager.reserve_write` stamps each new object with its process-local
-integer `l1_manager_id`, including direct and prefetch reservations.
+`l1_manager_id`, including direct and prefetch reservations. The id has the
+type `L1ManagerId` (a `NewType` over `int`, imported from
+`lmcache/v1/distributed/api.py`):
+an L1 manager creates it at construction, and callers only compare it, use it
+as a dict key and pass it back. It is never persisted or sent to another
+process.
 `MemoryObj` starts unowned, rejects a different live owner, and resets
 ownership when an allocator reuses an object for a new lifetime. The tag is not
 a writer tag, key field, or serialized `MemoryObjMetadata` field. The manager
 registry is O(managers); there is no second object-to-owner table.
 
 ```text
-reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
+reserve_write(keys, layout) -> ({key: MemoryObj}, l1_owners {key: l1_manager_id})
                 |
-                | l1_owners = l1_owners_of(objects)   {key: l1_manager_id}
                 v
    GPU copy completes on stream; the callback (kind "finish_write")
    carries the owners dict as its msgpack payload, never a MemoryObj
@@ -138,30 +199,46 @@ reserve_write(keys, layout) -> {key: MemoryObj}     objects carry their owner id
 ```
 
 `finish_write(keys, l1_owners)` takes the owners the way
-`finish_read_prefetched` does, but requires them: every caller holds the
-objects `reserve_write` returned, so there is no owner-less completion. The
-caller builds `l1_owners` from those objects with the module-level
-`l1_owners_of(objects)` (it reads `MemoryObj.get_l1_manager()` and raises
-`ValueError` for an unowned object), so completion never re-runs the policy
-and the storage manager keeps no per-key state. A key whose owner is missing
-or unregistered raises `ValueError`. The stream callbacks in
+`finish_read` does, but requires them: every caller holds the
+owners `reserve_write` returned with the objects, so there is no owner-less
+completion. `reserve_write` takes them from the policy's placement, so
+completion never re-runs the policy, callers never derive owners from the
+objects, and the storage manager keeps no per-key state. A key whose owner is
+missing or unregistered raises `ValueError`. The stream callbacks in
 `lmcache_driven_transfer` and `qstore`
 submit kind `"finish_write"` with the owners dict; the shared-memory store
 path keeps the same dict in its pending-write table. Existing staging and
 stream ordering retain allocations. The owner tag is neither a lifetime pin
 nor a write generation and adds no stale-callback or crash-recovery guarantee.
 
-The owners are built inside the store's failure boundary before success is
-recorded. Invalid ownership skips admission and reports `MP_STORE_END` with
-zero stored objects. As with copy failures, staging reservations retain their
-write-TTL behavior because queued device writes can still reference the buffers.
+The LMCache-driven store records the owners of each reservation before its
+copy, inside its failure boundary. A copy failure skips admission and reports
+`MP_STORE_END` with zero stored objects. The stream queues `abort_write` for
+the reservations, releasing them only after queued GPU writes drain.
 
-`prepare_read_completion` and `finish_read_by_owner` (typed with
-`L1WriteCompletion`) are the read-side pair from before this design. They
-still work but are deprecated (`lmcache_deprecate`, one warning per process):
-new callers pass `l1_owners` to `finish_read_prefetched` themselves.
+Reads are released with `finish_read(keys, l1_owners=...)`, where
+`l1_owners` is the prefetch result's owner map (None when a single L1 serves
+every key). The retrieve paths in `lmcache_driven_transfer`, `qstore` and the
+blend retrieve take, when the retrieve starts, the owner of each key it will
+release and queue kind `"finish_read"` with that `{key: l1_manager_id}` map
+behind the device copies. On a single L1 every key maps to that L1. The
+callback then releases each key in the L1 where the prefetch locked it, even if
+another L1 has gained a copy of the same key in the meantime:
 
-When tracing is enabled, `finish_write` and `finish_read_prefetched` redact
+```python
+retained = [...]                                   # keys the prefetch read-locked
+owners = ctx.get_read_owners(request_id)           # None on a single L1
+if owners is None:
+    only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+    release = dict.fromkeys(retained, only_l1)
+else:
+    release = {k: owners[k] for k in retained}
+submit_callback_to_stream(stream, "finish_read", release)
+# later, on the dispatcher thread:
+storage_manager.finish_read(list(release), l1_owners=release)
+```
+
+When tracing is enabled, `finish_write` and `finish_read` redact
 `l1_owners` and record key-only calls, so process-local owner ids never reach
 the trace. The replay dispatcher keeps the owners of its own `reserve_write`
 replays in `ReplayContext.write_owners` and hands them to the matching
@@ -172,6 +249,39 @@ replays against a fresh manager and against a multi-L1 target alike.
 `test_l1_owner_completion.py` cover placement, invalid policy answers,
 owner-grouped completion, independent same-key copies, recycled
 ownership, and serialized completion.
+
+## Deleting keys
+
+`delete_keys(keys, *, l1_memory_tags, l2_memory_tags, force=False)` is the one
+delete entry point, for external controllers (the MP coordinator, the HTTP
+cache-control service). Each tier is selected by memory tags (see
+[`memory_tags.md`](memory_tags.md), "Delete targeting"); `None` or an empty set
+selects nothing on that tier, and both arguments are required so a caller
+always states both tiers.
+
+```
+delete_keys(keys, l1_memory_tags, l2_memory_tags, force)
+  -> each L1 manager whose tags are selected: delete(keys, force)   (in the call)
+  -> each L2 adapter whose tags are selected: delete(keys)          (submitted)
+```
+
+The call is thread-safe and synchronous. The L1 delete happens in the call;
+`force` has the meaning it has on the L1 manager's `delete` (it also deletes
+read-locked keys and keys with a live write reservation) and does not apply to
+L2. The L2 delete is handed to the adapters and its completion is not tracked.
+An adapter whose `delete` raises is logged and skipped, so one failing backend
+does not stop the delete on the others or undo the L1 delete.
+Nothing is returned: what was deleted is reported only by the events the
+managers and adapters already publish (`L1_KEYS_EVICTED`, `L2_KEYS_DELETED`,
+and the L1 / L2 listeners), so there is one source of truth for deletions.
+
+A write that reserved objects and did not fill them is not a delete: release
+it with `abort_write(keys, l1_owners)`, which discards the reservations without
+admitting them. The inline engine-driven store does this for the reserved keys
+whose chunk was missing or mis-shaped.
+
+`test_storage_manager_delete_keys.py` covers the tier selection and `force`;
+`test_multi_l1.py` covers selection among several L1 managers.
 
 ## Configured peer L1 serving
 
@@ -198,7 +308,7 @@ failed close.
 Prefetch uses synchronous L1 calls and the existing per-manager lock maps. Its
 policy discards redundant copies and returns `PrefetchResult.l1_owners` for retained
 keys. Each session keeps its own owner map. `read_prefetched_results`,
-`finish_read_prefetched` and `unsafe_read` take that map as `l1_owners`;
+`finish_read` and `unsafe_read` take that map as `l1_owners`;
 with it, each key goes exactly to its owner. Without it a single L1 serves
 every key, as before. With several L1s the storage manager probes them in
 placement order with `unsafe_read` and the first L1 holding the key

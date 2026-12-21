@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -264,7 +264,9 @@ class MockL2Adapter(L2AdapterInterface):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        if self._loop.is_running():
+        # A newly started thread can still be entering run_forever().
+        # Queue shutdown even if the loop hasn't polled its first callback yet.
+        if self._loop_thread.is_alive():
             future = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
             try:
                 future.result(timeout=5)  # Wait for tasks to be cancelled

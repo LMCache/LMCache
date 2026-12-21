@@ -26,24 +26,25 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
+from types import ModuleType
 from typing import ClassVar, Literal, cast
 import os
 import threading
 import uuid
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.logging import init_logger
-from lmcache.v1.platform.base.ipc_wire import (
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, resolve_fd
+from lmcache.v1.platform.devices.cuda.ipc_wire import (
     CudaIPCData,
     RawCudaIPCData,
     VmmCudaIPCData,
-    WireIPCData,
 )
-from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, resolve_fd
 from lmcache.v1.platform.devices.cuda.utils import (
     _bind_primary_context,
     _cuda,
@@ -51,6 +52,7 @@ from lmcache.v1.platform.devices.cuda.utils import (
     cuda_ipc_handle_to_bytes,
 )
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc
+from lmcache.v1.platform.torch_ops.ipc import preopen_ipc_mapping
 
 logger = init_logger(__name__)
 
@@ -127,6 +129,7 @@ class CudaIPCWrapper(DeviceIPCWrapper):
     #: ``torch.device.type`` this wrapper handles. Kept as a class-level
     #: constant so external tooling / tests can introspect the binding.
     device_type: ClassVar[str] = "cuda"
+    wire_type: ClassVar[type[msgspec.Struct]] = CudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "CudaIPCWrapper":
@@ -170,7 +173,7 @@ class CudaIPCWrapper(DeviceIPCWrapper):
         return CudaIPCData(version=1, metadata=self.wire_metadata(), handle=self.handle)
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "CudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "CudaIPCWrapper":
         """Restore a validated shared-storage descriptor without opening it."""
         if not isinstance(data, CudaIPCData):
             raise ValueError("Expected CUDA IPC descriptor")
@@ -180,17 +183,33 @@ class CudaIPCWrapper(DeviceIPCWrapper):
         return obj
 
     def to_tensor(self) -> torch.Tensor:
-        """
+        """Rebuild the shared tensor, preopening the native IPC mapping if available.
+
+        Returns:
+            A CUDA tensor with the exported dtype, storage offset, and strides.
+
+        Raises:
+            RuntimeError: If device resolution or CUDA IPC import fails.
+
         Note:
-            This function may break if the accelerator is not initialized.
-            We should call ``torch_dev.init()`` before using this function
-            (guarded by hasattr since not all backends expose init()).
+            The accelerator should already be initialized. PyTorch still
+            owns storage construction, readiness events, and IPC refcounts.
         """
         device_index = self._get_device_index_from_uuid(self.device_uuid)
 
-        storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
-            device_index, *self.handle[1:]
+        memory_handle = self.handle[1]
+        mapping = (
+            preopen_ipc_mapping(self.device_type, device_index, memory_handle)
+            if memory_handle
+            else None
         )
+        try:
+            storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
+                device_index, *self.handle[1:]
+            )
+        finally:
+            if mapping is not None:
+                mapping.close()
 
         t = torch.empty(
             (), device=f"{torch_device_type}:{device_index}", dtype=self.dtype
@@ -228,18 +247,18 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
     the consumer reads at that offset from the opened base.
 
     Sharing the ``DeviceIPCWrapper`` base (rather than introducing a
-    parallel class with its own msgspec ext code) is load-bearing —
-    msgspec does not support unions of custom ext-encoded types. With a
-    common base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the
-    single ext code 1 round-trips every wrapper, and a data-only tag preserves
-    the concrete subclass identity through the wire so ``to_tensor``
-    dispatches correctly.
+    parallel class with its own wire type) is load-bearing. With a common
+    base, ``KVCache = list[DeviceIPCWrapper]`` type-checks, the single
+    ``DeviceIPCWrapper`` message codec round-trips every wrapper, and a
+    data-only tag preserves the concrete subclass identity through the wire
+    so ``to_tensor`` dispatches correctly.
     """
 
     #: Same ``torch.device.type`` as ``CudaIPCWrapper``; exposed on
     #: :attr:`~lmcache.v1.platform.devices.cuda.CudaDeviceSpec.ipc_wrapper_cls`
     #: under isolated IPC, instantiated directly by the TRT-LLM adapter.
     device_type: ClassVar[str] = "cuda"
+    wire_type: ClassVar[type[msgspec.Struct]] = RawCudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "RawCudaIPCWrapper":
@@ -327,7 +346,7 @@ class RawCudaIPCWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "RawCudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "RawCudaIPCWrapper":
         """Restore a driver descriptor with no imported mappings."""
         if not isinstance(data, RawCudaIPCData):
             raise ValueError("Expected raw CUDA IPC descriptor")
@@ -452,6 +471,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
     #: :attr:`~lmcache.v1.platform.devices.cuda.CudaDeviceSpec.ipc_wrapper_cls`
     #: when the ``use_vmm_api`` switch is on.
     device_type: ClassVar[str] = "cuda"
+    #: Wire descriptor type; a subclass for another runtime brings its own tag.
+    wire_type: ClassVar[type[VmmCudaIPCData]] = VmmCudaIPCData
 
     @classmethod
     def wrap(cls, tensor: torch.Tensor) -> "VmmCudaIPCWrapper":
@@ -494,13 +515,14 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
 
         kind: str = ""
         payload: object = None
+        driver = self._driver()
         with torch.cuda.device(device_index):
-            _bind_primary_context(device_index)
+            self._bind_context(device_index)
             # Recover the allocation handle from the bare pointer (works
             # for interior pointers; adds one driver reference we must
             # release below).
-            err, alloc_handle = _cuda.driver.cuMemRetainAllocationHandle(int(data_ptr))
-            if err != _cuda.driver.CUresult.CUDA_SUCCESS:
+            err, alloc_handle = driver.cuMemRetainAllocationHandle(int(data_ptr))
+            if err != driver.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(
                     f"cuMemRetainAllocationHandle failed: {err} "
                     f"(ptr=0x{data_ptr:x}); the tensor does not appear to "
@@ -526,10 +548,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
                 # One exported handle maps exactly one physical chunk.
                 # cuMemGetAddressRange on VMM reports the mapped chunk
                 # containing data_ptr, so the tensor must fit inside it.
-                range_result = _cuda.driver.cuMemGetAddressRange(
-                    _cuda.driver.CUdeviceptr(data_ptr)
-                )
-                if range_result[0] != _cuda.driver.CUresult.CUDA_SUCCESS:
+                range_result = driver.cuMemGetAddressRange(driver.CUdeviceptr(data_ptr))
+                if range_result[0] != driver.CUresult.CUDA_SUCCESS:
                     raise RuntimeError(
                         f"cuMemGetAddressRange failed: {range_result[0]} "
                         f"(ptr=0x{data_ptr:x})"
@@ -550,8 +570,8 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
                 # The exported fd/blob (or, failing that, the exporter's
                 # own live mapping) keeps the allocation reachable; the
                 # retained reference is ours to drop.
-                (release_err,) = _cuda.driver.cuMemRelease(alloc_handle)
-                if release_err != _cuda.driver.CUresult.CUDA_SUCCESS:
+                (release_err,) = driver.cuMemRelease(alloc_handle)
+                if release_err != driver.CUresult.CUDA_SUCCESS:
                     logger.warning(
                         "cuMemRelease of retained handle failed: %s", release_err
                     )
@@ -588,7 +608,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
 
     def to_wire(self) -> VmmCudaIPCData:
         """Return the VMM descriptor, excluding local fds and mapping counts."""
-        return VmmCudaIPCData(
+        return self.wire_type(
             version=1,
             metadata=self.wire_metadata(),
             export_id=self._export_id,
@@ -600,9 +620,9 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         )
 
     @classmethod
-    def from_wire(cls, data: WireIPCData) -> "VmmCudaIPCWrapper":
+    def from_wire(cls, data: msgspec.Struct) -> "VmmCudaIPCWrapper":
         """Restore a VMM descriptor with no local fd or imported mappings."""
-        if not isinstance(data, VmmCudaIPCData):
+        if not isinstance(data, cls.wire_type):
             raise ValueError("Expected VMM CUDA IPC descriptor")
         obj = object.__new__(cls)
         obj.restore_metadata(data.metadata)
@@ -698,15 +718,16 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
                 return
             del _MAPPED_VMM_ALLOCATIONS[self._export_id]
             base_ptr, alloc_handle = entry.base_ptr, entry.alloc_handle
+            driver = self._driver()
             for what, result in (
-                ("cuMemUnmap", _cuda.driver.cuMemUnmap(base_ptr, self._alloc_size)),
+                ("cuMemUnmap", driver.cuMemUnmap(base_ptr, self._alloc_size)),
                 (
                     "cuMemAddressFree",
-                    _cuda.driver.cuMemAddressFree(base_ptr, self._alloc_size),
+                    driver.cuMemAddressFree(base_ptr, self._alloc_size),
                 ),
-                ("cuMemRelease", _cuda.driver.cuMemRelease(alloc_handle)),
+                ("cuMemRelease", driver.cuMemRelease(alloc_handle)),
             ):
-                if result[0] != _cuda.driver.CUresult.CUDA_SUCCESS:
+                if result[0] != driver.CUresult.CUDA_SUCCESS:
                     logger.warning(
                         "%s failed during VMM mapping close: %s (ptr=0x%x)",
                         what,
@@ -734,28 +755,27 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
             RuntimeError: If the allocation has no exportable handle type
                 or the export call fails.
         """
-        err, prop = _cuda.driver.cuMemGetAllocationPropertiesFromHandle(alloc_handle)
-        if err != _cuda.driver.CUresult.CUDA_SUCCESS:
+        driver = self._driver()
+        err, prop = driver.cuMemGetAllocationPropertiesFromHandle(alloc_handle)
+        if err != driver.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuMemGetAllocationPropertiesFromHandle failed: {err}")
         requested = int(prop.requestedHandleTypes)
 
-        handle_types = _cuda.driver.CUmemAllocationHandleType
+        handle_types = driver.CUmemAllocationHandleType
         fd_type = handle_types.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
         fabric_type = handle_types.CU_MEM_HANDLE_TYPE_FABRIC
 
         if requested & int(fd_type):
-            err, fd = _cuda.driver.cuMemExportToShareableHandle(
-                alloc_handle, fd_type, 0
-            )
-            if err != _cuda.driver.CUresult.CUDA_SUCCESS:
+            err, fd = driver.cuMemExportToShareableHandle(alloc_handle, fd_type, 0)
+            if err != driver.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"cuMemExportToShareableHandle(fd) failed: {err}")
             return ("posix_fd", int(fd))
 
         if requested & int(fabric_type):
-            err, fabric = _cuda.driver.cuMemExportToShareableHandle(
+            err, fabric = driver.cuMemExportToShareableHandle(
                 alloc_handle, fabric_type, 0
             )
-            if err != _cuda.driver.CUresult.CUDA_SUCCESS:
+            if err != driver.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(
                     f"cuMemExportToShareableHandle(fabric) failed: {err}"
                 )
@@ -781,7 +801,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         Raises:
             RuntimeError: If any driver step fails.
         """
-        driver = _cuda.driver
+        driver = self._driver()
         if self._kind == "posix_fd":
             fd = resolve_fd(self._export_id)
             try:
@@ -828,3 +848,13 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
             raise RuntimeError(f"cuMemSetAccess failed: {err}")
 
         return _VmmMapping(base_ptr=int(base), alloc_handle=handle, refcount=0)
+
+    @staticmethod
+    def _driver() -> ModuleType:
+        """Return the bindings module providing the ``cuMem*`` driver calls."""
+        return _cuda.driver
+
+    @staticmethod
+    def _bind_context(device_index: int) -> None:
+        """Make ``device_index``'s context current for the driver calls."""
+        _bind_primary_context(device_index)

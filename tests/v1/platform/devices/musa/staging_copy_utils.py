@@ -8,8 +8,10 @@ from types import SimpleNamespace
 import torch
 
 # First Party
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryFormat
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 
 
 class FakeMemoryObj:
