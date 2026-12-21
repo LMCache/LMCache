@@ -27,7 +27,7 @@ from lmcache.v1.distributed.l2_adapters.dax_l2_adapter import (
     DaxL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObj
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import (
     bitmap_to_bools,
@@ -110,12 +110,12 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
     key = create_object_key(40)
     layout = MemoryLayoutDesc(shapes=[torch.Size([2, slot // 2])], dtypes=[torch.uint8])
     try:
-        reserved = manager.reserve_write([key], layout)
+        reserved, owners = manager.reserve_write([key], layout)
         tensor = reserved[key].raw_tensor
         assert tensor is not None
         tensor.copy_(torch.arange(slot, dtype=torch.uint8) + 73)
         del tensor
-        manager.finish_write([key], l1_owners_of(reserved))
+        manager.finish_write([key], owners)
         del reserved
         adapter = manager.l2_adapters()[0][1]
         assert wait_for_condition(

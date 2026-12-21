@@ -811,6 +811,13 @@ class PrefetchHandle:
     """Sliding-window size of every key group of the request, in group
     order; ``FULL_ATTENTION_WINDOW_CHUNKS`` for a full-attention group."""
 
+    # The key rows of a LOCK task, each with the read locks it takes per
+    # hit key. Only the StorageManager reads them, to release a finished
+    # task it abandons. Not traced: a decoded handle has none.
+    _key_groups: tuple[GroupedObjectKeys, ...] = field(
+        default=(), repr=False, compare=False
+    )
+
 
 @frozen_interface
 @dataclass(frozen=True)
