@@ -1489,3 +1489,58 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     else:
         assert response.context["group_ids"] == [0, 0, 0, 1]
         assert response.context["chunk_indices"] == [0, 1, 2, 2]
+
+
+def test_shm_strategy_group_miss_releases_later_groups() -> None:
+    """A group miss releases locks on every remaining group, not only the
+    keys already prefetched by the failed group."""
+    sm = _FakeShmStorageManager(_SHAPES)
+    for keys in _GROUP_KEYS:
+        sm.reserve_write(keys, None)
+    strategy = _shm_strategy(sm)
+    group_keys = [
+        [_GROUP_KEYS[0][0], _obj_key(99, 0)],
+        _GROUP_KEYS[1],
+    ]
+
+    response = strategy.prepare_retrieve(
+        key=_KEY,
+        instance_id=7,
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
+        group_keys=group_keys,
+    )
+
+    assert response.success is False
+    assert sm.finished_reads == [_GROUP_KEYS[0][0], *_GROUP_KEYS[1]]
+
+
+@pytest.mark.parametrize("empty_gid", [0, 1])
+def test_shm_strategy_retrieve_skips_empty_groups(empty_gid: int) -> None:
+    """An empty in-window group is still a hit when other groups are
+    present, and does not release the other groups' read locks early."""
+    sm = _FakeShmStorageManager(_SHAPES)
+    for keys in _GROUP_KEYS:
+        sm.reserve_write(keys, None)
+    strategy = _shm_strategy(sm)
+    group_keys = [
+        [] if gid == empty_gid else _GROUP_KEYS[gid][2:]
+        for gid in range(len(_GROUP_KEYS))
+    ]
+    present_gid = 1 - empty_gid
+
+    response = strategy.prepare_retrieve(
+        key=_KEY,
+        instance_id=7,
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
+        group_keys=group_keys,
+        group_first_chunk=[2, 2],
+    )
+
+    assert response.success
+    assert response.context["group_ids"] == [present_gid]
+    assert response.context["chunk_indices"] == [2]
+    assert sm.finished_reads == []
+    assert strategy.commit_retrieve(key=_KEY, instance_id=7) is True
+    assert sm.finished_reads == group_keys[present_gid]

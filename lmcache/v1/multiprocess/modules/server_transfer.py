@@ -684,23 +684,24 @@ class ShmTransferStrategy(TransferStrategy):
         chunk_indices: list[int] = []
         firsts = list(group_first_chunk) or [0] * len(group_keys)
 
-        def _miss() -> PrepareRetrieveResponse:
-            if all_prefetched:
-                self._storage_manager.finish_read(all_prefetched)
+        def _miss(failed_gid: int) -> PrepareRetrieveResponse:
+            to_release = all_prefetched + [
+                k for rem in group_keys[failed_gid + 1 :] for k in rem
+            ]
+            if to_release:
+                self._storage_manager.finish_read(to_release)
             return PrepareRetrieveResponse(success=False, data=b"", context={})
 
         for gid, g_keys in enumerate(group_keys):
+            if not g_keys:
+                continue
             prefetched, memory_objs = self._storage_manager.unsafe_read(g_keys)
             all_prefetched.extend(prefetched)
-            if (
-                not memory_objs
-                or len(prefetched) != len(g_keys)
-                or len(memory_objs) != len(g_keys)
-            ):
-                return _miss()
+            if len(prefetched) != len(g_keys) or len(memory_objs) != len(g_keys):
+                return _miss(gid)
             for pos, memory_obj in enumerate(memory_objs):
                 if memory_obj.tensor is None:
-                    return _miss()
+                    return _miss(gid)
                 slots.append(
                     ShmSlotDescriptor(
                         offset=memory_obj.shm_offset,
