@@ -960,6 +960,31 @@ def test_store_writes_to_peer_and_succeeds_only_after_commit():
         assert adapter.report_status()["in_flight_stores"] == 0
 
 
+def test_store_transfer_submit_failure_releases_the_reservation():
+    """If submitting the transfer raises after the peer reserved buffers, the
+    adapter hands the buffers back to the peer at once and fails the task."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        req_client.p2p_reserve_write.return_value = _answered(_PEER_BUFFERS)
+        req_client.p2p_finish_write.return_value = _answered([False, False])
+        tc_client.submit_write.side_effect = ValueError("page mismatch")
+
+        task_id = adapter.submit_store_task(keys, _store_objects(2))
+
+        assert _store_fd_signaled(adapter) is True
+        result = _poll_store_result(adapter, task_id)
+        assert result.is_successful() is False
+        assert result.bytes_transferred() == 0
+        req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
+        assert adapter.report_status()["in_flight_stores"] == 0
+
+
 @pytest.mark.parametrize(
     ("reservation", "write_mask", "commit", "finish_call"),
     [

@@ -1409,10 +1409,26 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        task.write_task_id = self._tc_client.submit_write(
-            self._tc_context.get_transfer_channel_address(local_extents),
-            remote_addresses,
-        )
+        try:
+            local_addresses = self._tc_context.get_transfer_channel_address(
+                local_extents
+            )
+            task.write_task_id = self._tc_client.submit_write(
+                local_addresses,
+                remote_addresses,
+            )
+        except Exception:
+            # Transfer-channel implementations raise their own error types.
+            # This callback runs on the receive thread; discard the peer's
+            # reservation here instead of leaving it until the write TTL.
+            logger.exception(
+                "P2P store to %s failed: submitting the transfer failed",
+                self._config.peer_mq_server_url,
+            )
+            self._req_client.p2p_finish_write(
+                task.reserved_keys, [False] * len(task.reserved_keys)
+            )
+            return L2StoreResult(False, 0)
         return None
 
     def _check_write(
