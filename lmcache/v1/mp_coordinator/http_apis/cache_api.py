@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 # First Party
-from lmcache.v1.mp_coordinator.access import require_salts
+from lmcache.v1.mp_coordinator.access import require_salt_access
 from lmcache.v1.mp_coordinator.controllers.prefetch_manager import PrefetchManager
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
@@ -61,7 +61,7 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
             names; 404 if ``instance_id`` is not registered; 502 if the
             target server is unreachable or rejects the submit.
     """
-    require_salts(request, body.cache_salts())
+    require_salt_access(request, body.cache_salts())
     ctx = get_context(request)
     prefetch = ctx.controllers.get(PrefetchManager)
     target = ctx.views.get(InstanceRegistry).get(body.instance_id)
@@ -121,7 +121,7 @@ async def get_prefetch_status(
     prefetch = ctx.controllers.get(PrefetchManager)
     cache_salts = prefetch.submitted_salts(instance_id, request_id)
     if cache_salts is not None:
-        require_salts(request, cache_salts)
+        require_salt_access(request, cache_salts)
     target = ctx.views.get(InstanceRegistry).get(instance_id)
     if target is None:
         raise HTTPException(

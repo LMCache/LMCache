@@ -31,8 +31,8 @@ from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.mp_coordinator.access import (
     require_admin,
-    require_all_salts,
-    require_salts,
+    require_all_salt_access,
+    require_salt_access,
 )
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
@@ -305,7 +305,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             HTTPException: 403 if the caller may not use ``cache_salt``.
         """
         cache_salt = _resolve_salt_from_api_path(cache_salt)
-        require_salts(request, [cache_salt])
+        require_salt_access(request, [cache_salt])
         _require_accounted_tier(tier)
         ctx = get_context(request)
         quota = controller.quota
@@ -335,7 +335,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Raises:
             HTTPException: 403 unless the caller may use every salt.
         """
-        require_all_salts(request)
+        require_all_salt_access(request)
         _require_accounted_tier(tier)
         ctx = get_context(request)
         usage = ctx.views.get(CacheUsageManager)
@@ -383,7 +383,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 is invalid; 403 if the caller may not use a salt the request
                 names.
         """
-        require_salts(request, body.cache_salts())
+        require_salt_access(request, body.cache_salts())
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
@@ -415,7 +415,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 is invalid; 403 if the caller may not use a salt the request
                 names.
         """
-        require_salts(request, body.cache_salts())
+        require_salt_access(request, body.cache_salts())
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
@@ -458,9 +458,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 with no ``cache_salt``, may not use every salt.
         """
         if cache_salt:
-            require_salts(request, [cache_salt])
+            require_salt_access(request, [cache_salt])
         else:
-            require_all_salts(request)
+            require_all_salt_access(request)
         total, page = controller.list_pins(cache_salt, model_name, offset, limit)
         return PinListResponse(
             total=total,
@@ -503,7 +503,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 target server is unreachable or rejects a batch (keys of
                 earlier batches stay deleted, and the detail says how many).
         """
-        require_salts(request, body.cache_salts())
+        require_salt_access(request, body.cache_salts())
         ctx = get_context(request)
         target = ctx.views.get(InstanceRegistry).get(body.instance_id)
         if target is None:

@@ -11,7 +11,7 @@ keeps the fleet-key-only behaviour.
 Every HTTP request carries exactly one :class:`Caller` on
 ``request.state.caller``, set by the middleware. Routes never read keys or
 headers; they call :func:`current_caller`, :func:`require_admin`,
-:func:`require_salts` or :func:`require_all_salts`.
+:func:`require_salt_access` or :func:`require_all_salt_access`.
 """
 
 # Standard
@@ -74,7 +74,7 @@ def require_admin(request: Request) -> "Caller":
     return caller
 
 
-def require_salts(request: Request, cache_salts: Iterable[str]) -> "Caller":
+def require_salt_access(request: Request, cache_salts: Iterable[str]) -> "Caller":
     """Let the request through only if its caller may use every salt named.
 
     Each distinct salt is checked once, in sorted order, so the error names
@@ -102,7 +102,7 @@ def require_salts(request: Request, cache_salts: Iterable[str]) -> "Caller":
     return caller
 
 
-def require_all_salts(request: Request) -> "Caller":
+def require_all_salt_access(request: Request) -> "Caller":
     """Let the request through only if its caller may act on every salt.
 
     For a request that spans salts it cannot name one by one, such as a
@@ -156,7 +156,7 @@ class Caller:
         is_admin: Whether the caller may manage tenants and act on every salt.
             Always ``True`` for the fleet. Set by the provider in
             :meth:`AccessProvider.resolve_key`; an admin is never limited to
-            some salts, since :func:`require_all_salts` lets it through
+            some salts, since :func:`require_all_salt_access` lets it through
             without asking the provider.
 
     Raises:
@@ -247,7 +247,7 @@ class AccessProvider(Protocol):
         Called once, when the app is built. Matching is exact: a route added
         later stays fleet-only until it is listed here on purpose. A listed
         route still runs its own check (:func:`require_admin`,
-        :func:`require_salts` or :func:`require_all_salts`).
+        :func:`require_salt_access` or :func:`require_all_salt_access`).
 
         Returns:
             ``(method, path template)`` pairs in Starlette's path syntax, for

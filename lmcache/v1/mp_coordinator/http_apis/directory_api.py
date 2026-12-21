@@ -17,7 +17,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 # First Party
 from lmcache.v1.distributed.api import Tier
-from lmcache.v1.mp_coordinator.access import require_all_salts, require_salts
+from lmcache.v1.mp_coordinator.access import (
+    require_all_salt_access,
+    require_salt_access,
+)
 from lmcache.v1.mp_coordinator.api import BlendMatch, BlendNamespace
 from lmcache.v1.mp_coordinator.http_apis.dependencies import get_context
 from lmcache.v1.mp_coordinator.schemas import (
@@ -66,7 +69,7 @@ async def lookup_placements(
             per-request cap or a key field is invalid; 403 if the caller
             may not use a salt the request names.
     """
-    require_salts(request, body.cache_salts())
+    require_salt_access(request, body.cache_salts())
     ctx = get_context(request)
     directory = ctx.views.get(KeyDirectory)
     if body.keys:
@@ -142,7 +145,7 @@ async def blend_lookup(
     Raises:
         HTTPException: 403 if the caller may not use ``body.cache_salt``.
     """
-    require_salts(request, [body.cache_salt])
+    require_salt_access(request, [body.cache_salt])
     ctx = get_context(request)
     directory = ctx.views.get(KeyDirectory)
     tokens = decode_tokens(body.tokens_b64)
@@ -210,7 +213,7 @@ async def list_directory_keys(
     Raises:
         HTTPException: 403 unless the caller may act on every salt.
     """
-    require_all_salts(request)
+    require_all_salt_access(request)
     directory = get_context(request).views.get(KeyDirectory)
 
     def _scan() -> DirectoryListResponse:

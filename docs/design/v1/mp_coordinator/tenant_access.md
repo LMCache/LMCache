@@ -36,14 +36,14 @@ behaviour: only the fleet key gets in, and every caller may use every salt.
 
 | Method | Asked by | Question |
 | --- | --- | --- |
-| `resolve_key(api_key)` | middleware, for a token that is not a fleet key | Whose key is this? `None` → `401`. |
+| `resolve_key(api_key)` | middleware, for a key that is not a fleet key | Whose key is this? `None` → `401`. |
 | `tenant_routes()` | middleware, once at startup | Which `(method, path template)` routes may a tenant reach? |
-| `allows_salt(cache_salt, caller)` | `require_salts` | May this caller act on this salt? |
+| `allows_salt(cache_salt, caller)` | `require_salt_access` | May this caller act on this salt? |
 | `can_manage(caller)` | `require_admin` | May this caller change tenants or quotas? |
 
 Each runs on the event loop for every request that needs it, so each answers
 from memory without blocking. An admin may act on every salt: `allows_salt`
-must allow it every salt, and `require_all_salts` checks `is_admin` without
+must allow it every salt, and `require_all_salt_access` checks `is_admin` without
 asking the provider. Admins limited to some salts would need a new method
 here, added when a provider needs them.
 
@@ -59,7 +59,7 @@ reason, rather than serving an empty registry.
 flowchart TD
     R[HTTP request] --> P{public path?}
     P -- yes --> F[Caller.fleet]
-    P -- no --> K{a token matches a fleet key?}
+    P -- no --> K{an API key matches a fleet key?}
     K -- yes --> F
     K -- no --> T{resolve_key gives a caller?}
     T -- yes --> M{method + path in tenant_routes?}
@@ -70,7 +70,7 @@ flowchart TD
     A -- no --> F
 ```
 
-Tokens come from `Authorization: Bearer` and `X-LMCache-API-Key`, as for the
+Keys come from `Authorization: Bearer` and `X-LMCache-API-Key`, as for the
 fleet key. The fleet key is checked first, so fleet requests never reach the
 provider.
 
@@ -97,28 +97,28 @@ A route that acts on a salt calls one helper before doing anything:
 ```python
 @router.post("/directory/lookup")
 async def lookup_placements(body: DirectoryLookupRequest, request: Request):
-    require_salts(request, body.cache_salts())   # 403 naming the salt
+    require_salt_access(request, body.cache_salts())   # 403 naming the salt
     ...
 ```
 
 | Helper | Refuses with |
 | --- | --- |
 | `current_caller(request)` | — (returns the caller) |
-| `require_salts(request, salts)` | `403` naming the first salt, in sorted order, that `allows_salt` refuses |
+| `require_salt_access(request, salts)` | `403` naming the first salt, in sorted order, that `allows_salt` refuses |
 | `require_admin(request)` | `403 admin key required` when `can_manage` refuses |
-| `require_all_salts(request)` | `403` unless the caller is an admin, for requests that span every salt |
+| `require_all_salt_access(request)` | `403` unless the caller is an admin, for requests that span every salt |
 
 Every in-tree route that acts on a salt checks it, so a provider can list any
 of them for tenants without opening another tenant's salt:
 
 | Route | Check |
 | --- | --- |
-| `POST /cache/prefetches`, `POST /directory/lookup`, `POST`/`DELETE /cache/pins`, `POST /cache/delete` | `require_salts` on the request's salts: the keys' own in the keys form, `cache_salt` in the tokens form |
-| `POST /directory/blend-lookup`, `GET /quota/{cache_salt}` | `require_salts` on the one salt named |
-| `GET /cache/pins` | `require_salts` on `?cache_salt=`; with none, `require_all_salts` |
-| `GET /quota`, `GET /directory/keys` | `require_all_salts`: they list every salt's usage or keys |
+| `POST /cache/prefetches`, `POST /directory/lookup`, `POST`/`DELETE /cache/pins`, `POST /cache/delete` | `require_salt_access` on the request's salts: the keys' own in the keys form, `cache_salt` in the tokens form |
+| `POST /directory/blend-lookup`, `GET /quota/{cache_salt}` | `require_salt_access` on the one salt named |
+| `GET /cache/pins` | `require_salt_access` on `?cache_salt=`; with none, `require_all_salt_access` |
+| `GET /quota`, `GET /directory/keys` | `require_all_salt_access`: they list every salt's usage or keys |
 | `PUT`/`DELETE /quota/{cache_salt}`, `PUT /quota/config` | `require_admin`: a quota is the operator's limit on a tenant, so a tenant may read its own but not set it |
-| `GET /cache/prefetches/{instance_id}/{request_id}` | `require_salts` on the salts the prefetch was submitted with, while the coordinator tracks it; otherwise none, and the server answers |
+| `GET /cache/prefetches/{instance_id}/{request_id}` | `require_salt_access` on the salts the prefetch was submitted with, while the coordinator tracks it; otherwise none, and the server answers |
 
 The prefetch poll is checked because the first poll that sees a prefetch
 completed consumes it on the server: another tenant polling it would take the
@@ -164,8 +164,8 @@ class TenantRouteTable:
 
 def current_caller(request: Request) -> Caller
 def require_admin(request: Request) -> Caller
-def require_salts(request: Request, cache_salts: Iterable[str]) -> Caller
-def require_all_salts(request: Request) -> Caller
+def require_salt_access(request: Request, cache_salts: Iterable[str]) -> Caller
+def require_all_salt_access(request: Request) -> Caller
 ```
 
 Changed elsewhere:

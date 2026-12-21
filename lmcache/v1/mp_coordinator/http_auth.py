@@ -194,19 +194,19 @@ class CoordinatorAuthenticationMiddleware(HTTPBearerAuthenticationMiddleware):
             return Caller.fleet()
 
         headers = Headers(scope=scope)
-        tokens = [
-            token
-            for token in (
+        api_keys = [
+            api_key
+            for api_key in (
                 bearer_token(headers.get("authorization")),
                 headers.get("x-lmcache-api-key"),
             )
-            if token is not None
+            if api_key is not None
         ]
-        if verifier.enabled and any(verifier.verify_token(t) for t in tokens):
+        if verifier.enabled and any(verifier.verify_token(k) for k in api_keys):
             return Caller.fleet()
 
-        for token in tokens:
-            tenant = self._access_provider.resolve_key(token)
+        for api_key in api_keys:
+            tenant = self._access_provider.resolve_key(api_key)
             if tenant is not None:
                 if self._tenant_routes.matches(scope["method"], path):
                     return tenant
