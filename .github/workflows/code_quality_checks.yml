@@ -179,12 +179,12 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BUILDKITE_API_TOKEN: ${{ secrets.BUILD_KITE_API_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           python3 .buildkite/scripts/fast_fail_cancel.py \
             --commit "${{ github.event.pull_request.head.sha }}" \
             --pr-number "${PR_NUMBER}" \
-            --head-repo "${{ github.event.pull_request.head.repo.full_name }}" \
-            --head-branch "${{ github.event.pull_request.head.ref }}" \
             --current-run-id "${{ github.run_id }}" \
             --reason "Fast-fail: Check code quality failed"
 

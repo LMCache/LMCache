@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PROTECTED_BRANCHES = {"dev", "main", "master"}
@@ -155,6 +156,54 @@ def _http_request(
     return -1, last_err
 
 
+def _is_unique_open_pr(
+    repo: str,
+    token: str,
+    head_repo: str,
+    head_branch: str,
+    expected_pr: str,
+) -> bool:
+    """Verify expected_pr is the sole open PR for (head_repo, head_branch).
+
+    Args:
+        repo: Target GitHub repository in owner/name format.
+        token: GitHub token for reading open pull requests.
+        head_repo: Head repository full_name (owner/name).
+        head_branch: Head branch ref name.
+        expected_pr: Expected pull request number string.
+
+    Returns:
+        True only when the API confirms expected_pr is uniquely open for that head.
+    """
+    if "/" not in head_repo:
+        return False
+    owner = head_repo.split("/", 1)[0]
+    head_param = urllib.parse.quote(f"{owner}:{head_branch}", safe="")
+    url = (
+        f"https://api.github.com/repos/{repo}/pulls"
+        f"?state=open&head={head_param}&per_page=100"
+    )
+    status_code, resp = _http_request(url, token=token, auth_header_prefix="token ")
+    if status_code != 200 or not isinstance(resp, list):
+        print(
+            f"  [WARN] Cannot verify unique open PR for {head_repo}:{head_branch} "
+            f"(HTTP {status_code}); failing closed."
+        )
+        return False
+    open_prs = {
+        str(p.get("number"))
+        for p in resp
+        if isinstance(p, dict) and p.get("number") is not None
+    }
+    if len(resp) >= 100 or open_prs != {expected_pr}:
+        print(
+            f"  -> Skipping fallback match for {head_repo}:{head_branch}: "
+            f"open PRs={sorted(open_prs)} (expected uniquely #{expected_pr})"
+        )
+        return False
+    return True
+
+
 def cancel_github_actions(
     commit_sha: str,
     repo: str,
@@ -222,6 +271,7 @@ def cancel_github_actions(
             break
 
     unique_runs = {str(r.get("id")): r for r in runs if r.get("id")}
+    unique_open_pr_ok: bool | None = None
 
     for run_id_str, run in unique_runs.items():
         if run.get("status") not in CANCELLABLE_GHA_STATES:
@@ -272,7 +322,9 @@ def cancel_github_actions(
                     continue
             else:
                 # GitHub often returns pull_requests: [] even for pull_request runs.
-                # Verify exact head_repository + head_branch match or fail closed.
+                # Verify exact head_repository + head_branch match AND that norm_pr
+                # is the sole open PR for that head (different base branches can share
+                # the same head repo/branch/SHA).
                 if (
                     not norm_head_repo
                     or not norm_head_branch
@@ -283,6 +335,16 @@ def cancel_github_actions(
                         f"  -> Skipping run {run_id_str}: cannot verify PR #{norm_pr} "
                         f"(head_repo={run_head_repo!r}, head_branch={branch!r})"
                     )
+                    continue
+                if unique_open_pr_ok is None:
+                    unique_open_pr_ok = _is_unique_open_pr(
+                        repo=repo,
+                        token=token,
+                        head_repo=norm_head_repo,
+                        head_branch=norm_head_branch,
+                        expected_pr=norm_pr,
+                    )
+                if not unique_open_pr_ok:
                     continue
 
         if branch in PROTECTED_BRANCHES and not run_prs:

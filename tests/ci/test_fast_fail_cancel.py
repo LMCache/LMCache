@@ -152,7 +152,11 @@ class TestFastFailCancel(unittest.TestCase):
         )
         self.assertEqual(cancelled_closed, [])
 
-        # With exact head_repo + head_branch, only the matching run is cancelled.
+        # With exact head_repo + head_branch and unique open PR #12, only 2001 matches.
+        mock_http.side_effect = [
+            mock_http.return_value,
+            (200, [{"number": 12}]),
+        ]
         cancelled_matched = fast_fail_cancel.cancel_github_actions(
             commit_sha=self.commit,
             repo=self.repo,
@@ -164,6 +168,41 @@ class TestFastFailCancel(unittest.TestCase):
             dry_run=True,
         )
         self.assertEqual([r["id"] for r in cancelled_matched], ["2001"])
+
+        # When multiple open PRs share the same head repo/branch (different bases),
+        # fail closed and cancel nothing.
+        mock_http.side_effect = [
+            mock_http.return_value,
+            (200, [{"number": 12}, {"number": 13}]),
+        ]
+        cancelled_ambiguous = fast_fail_cancel.cancel_github_actions(
+            commit_sha=self.commit,
+            repo=self.repo,
+            token="fake_gh_token",
+            current_run_id=None,
+            pr_number="12",
+            head_repo="LMCache/LMCache",
+            head_branch="feature-1",
+            dry_run=True,
+        )
+        self.assertEqual(cancelled_ambiguous, [])
+
+        # When open-PR uniqueness lookup fails, fail closed.
+        mock_http.side_effect = [
+            mock_http.return_value,
+            (500, "server error"),
+        ]
+        cancelled_err = fast_fail_cancel.cancel_github_actions(
+            commit_sha=self.commit,
+            repo=self.repo,
+            token="fake_gh_token",
+            current_run_id=None,
+            pr_number="12",
+            head_repo="LMCache/LMCache",
+            head_branch="feature-1",
+            dry_run=True,
+        )
+        self.assertEqual(cancelled_err, [])
 
     @patch("fast_fail_cancel._http_request")
     def test_cancel_github_actions_live(self, mock_http):
