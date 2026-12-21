@@ -184,8 +184,11 @@ Minimal Configuration, Release Notes, and Skills
 The workflow keeps operational configuration intentionally small:
 
 - **Secrets:**
-  - ``RELEASE_BOT_TOKEN`` *(required)*: creates RC/stable tags and releases so
-    GitHub triggers ``publish.yml``.
+  - ``RELEASE_BOT_TOKEN`` *(required)*: creates RC/stable tags, releases, and
+    Tracking Issue updates so GitHub triggers ``publish.yml``. Required
+    repository permissions: ``Contents: Read and write``,
+    ``Issues: Read and write``, ``Actions: Read and write``, ``Checks: Read``,
+    ``Commit statuses: Read``, ``Metadata: Read``.
   - ``RELEASE_AI_API_KEY`` *(optional)*: when set, enables advisory AI
     highlights in the read-only ``generate-notes`` job using the default OpenAI
     Chat Completions endpoint (``https://api.openai.com/v1/chat/completions``,
@@ -194,10 +197,15 @@ The workflow keeps operational configuration intentionally small:
     falls back cleanly to deterministic release notes.
 - **Variables:**
   - ``AUTO_RELEASE_ENABLED``: set to ``true`` on ``LMCache/LMCache`` to enable
-    the 2-day cron schedule.
+    the ~3-day cron schedule (``0 2 */3 * *`` UTC). Setting it to ``false``
+    disables scheduled runs only; manual ``workflow_dispatch`` and authorized
+    Tracking Issue labels remain available to ``admin``/``maintain`` actors.
   - ``RC_REQUIRED_CHECKS`` *(optional override)*: comma-separated list or JSON
     array of required RC checks. When unset, built-in defaults apply; explicit
     empty or malformed values fail closed.
+- **Repository Labels (provisioned once by GH Admin):**
+  ``release-tracker`` (``#5319E7``), ``skip`` (``#D93F0B``),
+  ``cut-rc`` (``#1D76DB``), and ``lgtm`` (``#0E8A16``).
 
 Draft Dashboard control uses a single active checkbox
 (``[x] Freeze automatic RC generation``); QA, breaking-change, and release-note

@@ -61,25 +61,58 @@ LGTM_LABELS = frozenset({"lgtm", "release:lgtm"})
 CUT_RC_LABELS = frozenset({"cut-rc", "release:rc"})
 
 
-def _find_tracker_issue(
-    repo: str, target_version: str | None = None
+def resolve_active_tracker(
+    repo: str,
+    *,
+    expected_version: str | None,
+    expected_issue_number: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return the open Release Tracking Issue matching ``target_version``."""
+    """Resolve the unique open Release Tracking Issue for ``expected_version``.
+
+    Fails closed (raises ``ValueError``) if multiple open trackers exist for the
+    same version, or if ``expected_issue_number`` does not match the unique open
+    tracker. Returns ``None`` when ``expected_version`` is unknown (never picks
+    an arbitrary tracker).
+    """
+    if not expected_version or not expected_version.strip():
+        if expected_issue_number:
+            raise ValueError(
+                "Cannot validate Release Tracking Issue without an active "
+                "Draft target version"
+            )
+        return None
+    expected_title = f"[Release] v{expected_version.strip().lstrip('v')}"
     trackers = github_api.list_open_release_trackers(repo, TRACKER_LABEL)
-    if not trackers:
-        return None
-    if target_version:
-        expected = f"[Release] v{target_version.lstrip('v')}"
-        for iss in trackers:
-            if str(iss.get("title") or "").strip() == expected:
-                return iss
-        return None
-    return trackers[0]
+    matches = [
+        iss
+        for iss in trackers
+        if str(iss.get("title") or "").strip() == expected_title
+        and str(iss.get("state") or "open").lower() == "open"
+    ]
+    if len(matches) > 1:
+        nums = [f"#{iss.get('number')}" for iss in matches]
+        raise ValueError(
+            f"Duplicate open Release Tracking Issues for {expected_title!r}: "
+            f"{', '.join(nums)}; close duplicates before continuing"
+        )
+    if expected_issue_number:
+        if not matches:
+            raise ValueError(
+                f"No open {TRACKER_LABEL!r} issue matching {expected_title!r} "
+                f"(triggered by #{expected_issue_number})"
+            )
+        actual_num = str(matches[0].get("number") or "")
+        if actual_num != str(expected_issue_number).strip():
+            raise ValueError(
+                f"Triggered issue #{expected_issue_number} does not match "
+                f"active tracker #{actual_num} for {expected_title!r}"
+            )
+    return matches[0] if matches else None
 
 
 def _tracker_has_skip_label(repo: str, target_version: str | None = None) -> bool:
-    """Return True if the open Release Tracking Issue carries a ``skip`` label."""
-    tracker = _find_tracker_issue(repo, target_version=target_version)
+    """Return True if the unique open tracker for ``target_version`` has ``skip``."""
+    tracker = resolve_active_tracker(repo, expected_version=target_version)
     if not tracker:
         return False
     labels = {
@@ -87,6 +120,17 @@ def _tracker_has_skip_label(repo: str, target_version: str | None = None) -> boo
         for lbl in (tracker.get("labels") or [])
     }
     return bool(labels & SKIP_LABELS)
+
+
+def _require_maintainer_actor(repo: str, actor: str, context: str) -> str | None:
+    """Verify ``actor`` holds ``admin`` or ``maintain`` role; return error or None."""
+    role = github_api.check_actor_role(repo, actor)
+    if role not in {"admin", "maintain"}:
+        return (
+            f"Actor {actor!r} role_name {role!r} lacks admin/maintain "
+            f"permission for {context}"
+        )
+    return None
 
 
 def _extract_auto_notes(body: str | None) -> str:
@@ -426,14 +470,14 @@ def cmd_plan(
         tracker_num = os.environ.get("ISSUE_NUMBER", "").strip()
         if os.environ.get("EVENT_NAME") == "issues":
             actor = os.environ.get("ACTOR", "").strip()
-            role = github_api.check_actor_role(repo, actor)
-            if role not in {"admin", "maintain"}:
-                msg = (
-                    f"Actor {actor!r} role_name {role!r} lacks admin/maintain "
-                    "permission to trigger Stable promotion via lgtm label"
+            actor_err = _require_maintainer_actor(
+                repo, actor, "Stable promotion via lgtm label"
+            )
+            if actor_err:
+                _write_step_summary(
+                    ["### LGTM Promotion Rejected", "", f"- {actor_err}"]
                 )
-                _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
-                print(msg, file=sys.stderr)
+                print(actor_err, file=sys.stderr)
                 return 1
             draft_manifest = _safe_parse_manifest((draft_rel or {}).get("body"))
             if not draft_manifest:
@@ -444,16 +488,23 @@ def cmd_plan(
                 _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
                 print(msg, file=sys.stderr)
                 return 1
-            expected_title = f"[Release] v{draft_manifest.get('version', '')}"
-            issue_title = os.environ.get("ISSUE_TITLE", "").strip()
-            if issue_title and issue_title != expected_title:
-                msg = (
-                    f"Tracker issue title {issue_title!r} does not match active "
-                    f"Draft release {expected_title!r}"
+            draft_ver = str(draft_manifest.get("version") or "").strip()
+            try:
+                tracker = resolve_active_tracker(
+                    repo,
+                    expected_version=draft_ver,
+                    expected_issue_number=tracker_num,
                 )
+            except ValueError as exc:
+                _write_step_summary(["### LGTM Promotion Rejected", "", f"- {exc}"])
+                print(str(exc), file=sys.stderr)
+                return 1
+            if tracker is None:
+                msg = f"No open Release Tracking Issue found for v{draft_ver}"
                 _write_step_summary(["### LGTM Promotion Rejected", "", f"- {msg}"])
                 print(msg, file=sys.stderr)
                 return 1
+            tracker_num = str(tracker.get("number") or tracker_num)
             cand_info = draft_manifest.get("candidate") or {}
             cand_in = str(cand_info.get("tag") or "").strip()
             sha_in = str(cand_info.get("source_sha") or "").strip().lower()
@@ -511,21 +562,39 @@ def cmd_plan(
         _write_github_output(outputs)
         return 0
 
-    if os.environ.get("EVENT_NAME") == "issues" and mode == "run_rc":
+    event_name = os.environ.get("EVENT_NAME", "")
+    draft_ver_hint = _release_target_base_version(draft_rel)
+    if mode == "run_rc" and event_name in {"issues", "workflow_dispatch"}:
         actor = os.environ.get("ACTOR", "").strip()
-        role = github_api.check_actor_role(repo, actor)
-        if role not in {"admin", "maintain"}:
-            msg = (
-                f"Actor {actor!r} role_name {role!r} lacks admin/maintain "
-                "permission to trigger immediate RC cut via label"
+        actor_err = _require_maintainer_actor(
+            repo, actor, f"manual RC cut ({event_name})"
+        )
+        if actor_err:
+            _write_step_summary(
+                ["### Manual RC Trigger Rejected", "", f"- {actor_err}"]
             )
-            _write_step_summary(["### RC Label Trigger Rejected", "", f"- {msg}"])
-            print(msg, file=sys.stderr)
+            print(actor_err, file=sys.stderr)
             return 1
+        if event_name == "issues":
+            issue_num = os.environ.get("ISSUE_NUMBER", "").strip()
+            try:
+                resolve_active_tracker(
+                    repo,
+                    expected_version=draft_ver_hint,
+                    expected_issue_number=issue_num,
+                )
+            except ValueError as exc:
+                _write_step_summary(["### RC Label Trigger Rejected", "", f"- {exc}"])
+                print(str(exc), file=sys.stderr)
+                return 1
 
     ctrl = parse_release_control((draft_rel or {}).get("body"))
-    draft_ver_hint = _release_target_base_version(draft_rel)
-    tracker_skipped = _tracker_has_skip_label(repo, target_version=draft_ver_hint)
+    try:
+        tracker_skipped = _tracker_has_skip_label(repo, target_version=draft_ver_hint)
+    except ValueError as exc:
+        _write_step_summary(["### Release Tracker Conflict", "", f"- {exc}"])
+        print(str(exc), file=sys.stderr)
+        return 1
     effective_frozen = ctrl.freeze_rc or tracker_skipped
     override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
     confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "").lower() == "true"
@@ -718,6 +787,17 @@ def cmd_plan(
             )
         )
 
+    if event_name == "issues" and (not should_cut_rc or rc_gate.verdict != "PASS"):
+        _write_step_summary(
+            [
+                "### `cut-rc` Did Not Publish",
+                "",
+                f"- Decision: `{decision}` (RC gate: `{rc_gate.verdict}`)",
+                "- **Next action:** Remove and re-add the `cut-rc` label on "
+                "the Release Tracking Issue once ready to retry.",
+            ]
+        )
+
     plan_payload = {
         "mode": mode,
         "decision": decision,
@@ -884,12 +964,28 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         print(f"Holding RC generation: {unfinished.reason}", file=sys.stderr)
         return 1
 
+    event_name = os.environ.get("EVENT_NAME", "")
+    if event_name in {"issues", "workflow_dispatch"}:
+        actor = os.environ.get("ACTOR", "").strip()
+        actor_err = _require_maintainer_actor(
+            repo, actor, f"manual RC publish ({event_name})"
+        )
+        if actor_err:
+            print(actor_err, file=sys.stderr)
+            return 1
+
     if parse_release_control((draft_rel or {}).get("body")).freeze_rc:
         print("Draft is frozen; aborting RC creation under lock.")
         return 0
-    if _tracker_has_skip_label(repo, target_version=target_version):
-        print("Release Tracking Issue has skip label; aborting RC creation under lock.")
-        return 0
+    draft_ver_hint = _release_target_base_version(draft_rel)
+    versions_to_check = {v for v in (draft_ver_hint, target_version) if v}
+    for ver_check in sorted(versions_to_check):
+        if _tracker_has_skip_label(repo, target_version=ver_check):
+            print(
+                f"Release Tracking Issue for v{ver_check} has skip label; "
+                "aborting RC creation under lock."
+            )
+            return 0
 
     req_checks = parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
     rc_gate = evaluate_rc_gate(
@@ -1007,16 +1103,29 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         )
         github_api.patch_release(repo, created["id"], {"body": final_body})
 
-    github_api.upsert_release_tracker(
-        repo,
-        target_version=target_version,
-        rc_tag=next_rc_tag,
-        target_sha=target_sha,
-    )
-    tracker_num = os.environ.get("TRACKER_ISSUE_NUMBER", "").strip()
-    trigger_label = os.environ.get("TRIGGER_LABEL", "").strip()
-    if tracker_num and trigger_label.lower() in CUT_RC_LABELS:
-        github_api.remove_issue_label(repo, tracker_num, trigger_label)
+    try:
+        github_api.upsert_release_tracker(
+            repo,
+            target_version=target_version,
+            rc_tag=next_rc_tag,
+            target_sha=target_sha,
+        )
+        tracker_num = os.environ.get("TRACKER_ISSUE_NUMBER", "").strip()
+        trigger_label = os.environ.get("TRIGGER_LABEL", "").strip()
+        if tracker_num and trigger_label.lower() in CUT_RC_LABELS:
+            ok, warn = github_api.remove_issue_label(repo, tracker_num, trigger_label)
+            if not ok and warn:
+                _write_step_summary(
+                    ["### Tracking Issue Label Warning", "", f"- {warn}"]
+                )
+                print(warn, file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        warn_msg = (
+            f"RC `{next_rc_tag}` published successfully, but updating the "
+            f"Release Tracking Issue failed: {exc}"
+        )
+        _write_step_summary(["### Tracking Issue Update WARNING", "", f"- {warn_msg}"])
+        print(warn_msg, file=sys.stderr)
     return 0
 
 
@@ -1432,25 +1541,35 @@ def cmd_promote_stable(
         )
     )
     tracker_num = os.environ.get("TRACKER_ISSUE_NUMBER", "").strip()
-    if not tracker_num:
-        tracker_obj = _find_tracker_issue(repo, target_version=val.target_version)
-        if tracker_obj:
-            tracker_num = str(tracker_obj.get("number") or "")
-    if tracker_num:
-        comment_body = (
-            f"Stable release `{stable_tag}` (`{final_stable_sha[:12]}`) "
-            f"finished with state **`{final_state}`**.\n"
-            f"- PyPI: `{pypi_probe.status.value}`\n"
-            f"- Docker `latest`: `{docker_status.value}`"
+    try:
+        if not tracker_num:
+            tracker_obj = resolve_active_tracker(
+                repo, expected_version=val.target_version
+            )
+            if tracker_obj:
+                tracker_num = str(tracker_obj.get("number") or "")
+        if tracker_num:
+            comment_body = (
+                f"Stable release `{stable_tag}` (`{final_stable_sha[:12]}`) "
+                f"finished with state **`{final_state}`**.\n"
+                f"- PyPI: `{pypi_probe.status.value}`\n"
+                f"- Docker `latest`: `{docker_status.value}`"
+            )
+            if note:
+                comment_body += f"\n- Note: {note}"
+            github_api.comment_release_tracker(
+                repo,
+                tracker_num,
+                comment_body,
+                close=(final_state == ReleaseState.STABLE_RELEASED.value),
+            )
+    except Exception as exc:  # noqa: BLE001
+        warn_msg = (
+            f"Release `{stable_tag}` reached `{final_state}`, but updating "
+            f"Tracking Issue failed: {exc}"
         )
-        if note:
-            comment_body += f"\n- Note: {note}"
-        github_api.comment_release_tracker(
-            repo,
-            tracker_num,
-            comment_body,
-            close=(final_state == ReleaseState.STABLE_RELEASED.value),
-        )
+        _write_step_summary(["### Tracking Issue Update WARNING", "", f"- {warn_msg}"])
+        print(warn_msg, file=sys.stderr)
     print(f"Release {stable_tag} at {final_stable_sha} state={final_state}")
     return 0 if final_state == ReleaseState.STABLE_RELEASED.value else 1
 

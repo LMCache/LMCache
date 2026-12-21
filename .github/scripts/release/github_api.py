@@ -548,15 +548,22 @@ def comment_release_tracker(
         )
 
 
-def remove_issue_label(repo: str, issue_number: int | str, label: str) -> None:
-    """Remove a label from a GitHub issue, ignoring missing-label errors.
+def remove_issue_label(
+    repo: str, issue_number: int | str, label: str
+) -> tuple[bool, str | None]:
+    """Remove a label from a GitHub issue, treating only 404 as idempotent.
 
     Args:
         repo: Repository slug ``owner/name``.
         issue_number: GitHub issue number.
         label: Exact label name to remove.
+
+    Returns:
+        Tuple of ``(ok, warning_message)``. ``ok`` is True when removed or
+        already absent (HTTP 404); False with a warning message on auth,
+        rate-limit, or other API failures.
     """
-    subprocess.run(
+    proc = subprocess.run(
         [
             "gh",
             "api",
@@ -567,4 +574,13 @@ def remove_issue_label(repo: str, issue_number: int | str, label: str) -> None:
         capture_output=True,
         text=True,
         check=False,
+    )
+    if proc.returncode == 0:
+        return True, None
+    err_text = (proc.stderr or proc.stdout or "").strip()
+    if "404" in err_text or "Not Found" in err_text:
+        return True, None
+    return (
+        False,
+        f"Failed to remove label {label!r} from issue #{issue_number}: {err_text}",
     )

@@ -193,7 +193,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      issues: write
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -227,6 +226,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
           NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
@@ -283,7 +284,6 @@ jobs:
     permissions:
       contents: write
       actions: write
-      issues: write
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0

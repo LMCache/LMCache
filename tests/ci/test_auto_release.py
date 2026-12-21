@@ -980,7 +980,8 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
     assert jobs["rc-publish"]["environment"] == "rc-release"
     assert "rc_gate_verdict == 'PASS'" in jobs["rc-publish"]["if"]
     assert "github.event_name == 'workflow_dispatch'" in jobs["rc-publish"]["if"]
-    assert jobs["rc-publish"]["permissions"]["issues"] == "write"
+    assert "issues" not in jobs["rc-publish"]["permissions"]
+    assert "issues" not in jobs["stable-promote"]["permissions"]
     assert jobs["rc-publish"]["concurrency"]["cancel-in-progress"] is False
     assert any(
         "Configure git committer" == s.get("name") for s in jobs["rc-publish"]["steps"]
@@ -1575,6 +1576,8 @@ def test_round3_recovery_and_validation_invariants(
     prs_out = tmp_path / "recover_prs.json"
     monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("INPUT_ACTION", "run_rc")
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
     monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
     monkeypatch.setattr(
         github_api,
@@ -1756,6 +1759,8 @@ def test_final_review_recovery_sha_run_identity_and_pagination(
     monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
     monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("INPUT_ACTION", "run_rc")
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
     monkeypatch.setenv("INPUT_CONFIRM_DOWNGRADE", "false")
     monkeypatch.setattr(
         github_api,
@@ -2063,13 +2068,15 @@ def test_tracker_issue_skip_and_lgtm_label_controls(
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "write")
     assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
 
-    # 3) lgtm label on wrong tracker title is rejected even for admin.
+    # 3) lgtm label on wrong tracker issue (#500) is rejected even for admin.
     monkeypatch.setenv("ACTOR", "admin-user")
+    monkeypatch.setenv("ISSUE_NUMBER", "500")
     monkeypatch.setenv("ISSUE_TITLE", "[Release] v0.5.10")
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "admin")
     assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
 
     # 4) lgtm label by maintain on matching tracker resolves active RC cleanly.
+    monkeypatch.setenv("ISSUE_NUMBER", "777")
     monkeypatch.setenv("ISSUE_TITLE", "[Release] v0.6.0")
     monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
     assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
@@ -2105,6 +2112,62 @@ def test_tracker_issue_skip_and_lgtm_label_controls(
     assert cut_res["mode"] == "run_rc"
     assert cut_res["should_cut_rc"] is True
     assert cut_res["next_rc_tag"] == "v0.6.0rc3"
+
+    # 6) Manual workflow_dispatch run_rc by write user is rejected.
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INPUT_ACTION", "run_rc")
+    monkeypatch.setenv("ACTOR", "write-user")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "write")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 7) cut-rc on stale tracker issue (#500, wrong version) is rejected.
+    monkeypatch.setenv("EVENT_NAME", "issues")
+    monkeypatch.setenv("ISSUE_LABEL", "cut-rc")
+    monkeypatch.setenv("ISSUE_NUMBER", "500")
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 8) Duplicate trackers for same version fail closed regardless of order.
+    monkeypatch.setenv("EVENT_NAME", "schedule")
+    monkeypatch.setenv("INPUT_ACTION", "")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [
+            {
+                "number": 777,
+                "title": "[Release] v0.6.0",
+                "labels": [{"name": "release-tracker"}],
+            },
+            {
+                "number": 778,
+                "title": "[Release] v0.6.0",
+                "labels": [{"name": "release-tracker"}, {"name": "skip"}],
+            },
+        ],
+    )
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    # 9) remove_issue_label treats 404 as idempotent but warns on 403.
+    monkeypatch.setattr(
+        github_api.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "P", (), {"returncode": 1, "stdout": "", "stderr": "HTTP 404 Not Found"}
+        )(),
+    )
+    ok_404, warn_404 = github_api.remove_issue_label("LMCache/LMCache", 777, "cut-rc")
+    assert ok_404 is True and warn_404 is None
+    monkeypatch.setattr(
+        github_api.subprocess,
+        "run",
+        lambda *a, **kw: type(
+            "P", (), {"returncode": 1, "stdout": "", "stderr": "HTTP 403 Forbidden"}
+        )(),
+    )
+    ok_403, warn_403 = github_api.remove_issue_label("LMCache/LMCache", 777, "cut-rc")
+    assert ok_403 is False and warn_403 is not None and "#777" in warn_403
 
 
 def test_release_skills_present_and_sanitized() -> None:
