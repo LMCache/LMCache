@@ -66,6 +66,9 @@ from lmcache.v1.distributed.storage_controllers import (
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     create_prefetch_policy,
 )
+from lmcache.v1.distributed.storage_controllers.pressure_eviction_controller import (  # noqa: E501
+    PressureL1EvictionController,
+)
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     create_store_policy,
 )
@@ -153,8 +156,13 @@ class StorageManager:
             self._write_policy = create_write_policy(config.write_policy)
 
             # L1 Eviction:
+            eviction_cls = (
+                PressureL1EvictionController
+                if config.enable_pressure_eviction
+                else L1EvictionController
+            )
             self._eviction_controllers = [
-                L1EvictionController(m, m.config.eviction or config.eviction_config)
+                eviction_cls(m, m.config.eviction or config.eviction_config)
                 for m in self._l1_managers
             ]
             for eviction_controller in self._eviction_controllers:

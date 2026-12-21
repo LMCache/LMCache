@@ -11,7 +11,8 @@ retrieve.
 
 Two pairings are intended:
 
-- **`dram` L2** (`DramL2Adapter`): keeps more KV in the same host DRAM.
+- **`dram` L2** (`DramL2Adapter`): keeps more KV in the same host DRAM. A
+  single budget splits DRAM between raw KV in L1 and compressed KV in L2.
 - **`fs` L2**: writes and reads fewer bytes per chunk on SSD.
 
 ## Data path
@@ -99,6 +100,7 @@ All code lives in `lmcache/v1/distributed/`.
 | `l2_adapters/dram_l2_adapter.py` | `DramL2Adapter`, L2 type `"dram"`; `submit_store_bytes()` and `load_bytes()` pass `bytes` objects without copying. |
 | `l2_adapters/serde_wrapper.py` | `SerdeL2AdapterWrapper`; skips the L1 temps when the inner adapter is `DramL2Adapter` and the serde `supports_bytes_io`. |
 | `l2_adapters/fs_l2_adapter.py` | Accepts short reads when the serde is `accel_kv_compress`. |
+| `dram_partition.py` | `DramPartitionCoordinator`: splits one DRAM budget between L1 and `dram` L2. |
 
 ### Backend
 
@@ -287,6 +289,20 @@ Compressed files are smaller than the prefetch buffer, which is sized by
 succeeds. For every other serde, a short read is still rejected as possible
 corruption.
 
+### DRAM budget
+
+With `dram` L2, one budget can size both tiers:
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--total-memory-budget-gb` | `0` (off) | Total DRAM for L1 + `dram` L2. Overrides `--l1-size-gb` and the first `dram` adapter's `max_size_gb`. |
+| `--l1-fraction` | `0.3` | Share for raw KV in L1; the rest goes to `dram` L2. |
+| `--l1-high-watermark`, `--l2-high-watermark` | `0.8` | Eviction triggers while the budget is active. |
+| `--enable-pressure-eviction` | off | Requires `--total-memory-budget-gb`. Runs one L1 eviction pass on every `L1_ALLOCATION_FAILED` event, regardless of the watermark. Only store-side reservations (`StorageManager.reserve_write`) publish that event. |
+
+`--total-memory-budget-gb` sizes the single legacy L1, so it is rejected
+together with `--l1-manager`.
+
 ### Sizing L1
 
 LMCache does not check the L1 size against the model at startup. The chunk
@@ -311,6 +327,7 @@ registers its KV cache. Size L1 yourself:
   or nothing with the `full` fetching policy. Store failures count in
   `lmcache_mp.l1_allocation_failure`, prefetch failures in
   `lmcache_mp.l2_prefetch_failure{reason="l1_oom"}`.
+  `--enable-pressure-eviction` reacts only to store-side failures.
 
 ## When it pays off
 
@@ -344,6 +361,7 @@ For TTFT, compare against the alternative:
 | `tests/v1/distributed/test_multi_l1.py` | `StorageManager.unsafe_read()` waiting for a fill. |
 | `tests/v1/distributed/test_dram_l2_adapter.py` | `DramL2Adapter` on its own, including `submit_store_bytes()` and `load_bytes()`. |
 | `tests/v1/distributed/test_dram_l2_serde_flow.py` | Serde wrapper over `DramL2Adapter`. |
+| `tests/v1/distributed/test_dram_partition.py` | Budget split, CLI wiring. |
 
 The tests use a zlib stand-in for `iaxl.torch_ext`. The `real` variants run
 against iaxl when it is installed, for example on CPU workers:
