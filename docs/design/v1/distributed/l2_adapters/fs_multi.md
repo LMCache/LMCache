@@ -195,7 +195,8 @@ value).
 
 The `selection_algo` seam is a private module-level dispatch table,
 `name -> picker factory`, not a public registry. A new algorithm (e.g. `hash`
-for deterministic placement, `least_free` for heterogeneous disks) is one pure
+for deterministic placement, `least_used` — place each new key on the
+disk with the most free space — for heterogeneous disks) is one pure
 function plus one table entry; the I/O paths do not change.
 
 ## I/O paths
