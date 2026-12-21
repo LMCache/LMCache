@@ -10,7 +10,6 @@ exercised together.
 
 # Standard
 from collections.abc import Iterator
-import logging
 import sys
 
 # Third Party
@@ -20,6 +19,7 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.mp_coordinator import app as app_module
 from lmcache.v1.mp_coordinator import controllers as controllers_package
 from lmcache.v1.mp_coordinator.access import (
     Caller,
@@ -501,13 +501,20 @@ def test_a_prefetch_the_coordinator_is_not_tracking_is_left_to_the_server(
 
 
 def test_with_a_provider_and_no_fleet_key_routes_are_open_and_it_warns(
-    provider, caplog
+    provider, monkeypatch
 ) -> None:
     """Without a fleet key the coordinator is open, as it always was; the
     provider still identifies its own keys, and startup says routes are
     unprotected."""
-    with caplog.at_level(logging.WARNING):
-        app = create_app(_config())
+    warnings: list[str] = []
+    # The module logger does not propagate (see ``lmcache.v1.common.logging``), so
+    # record the call instead of relying on root-handler capture.
+    monkeypatch.setattr(
+        app_module.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    app = create_app(_config())
     with TestClient(app) as c:
         anonymous = c.get("/whoami")
         alice = c.get("/whoami", headers=_bearer(ALICE_KEY))
@@ -520,7 +527,7 @@ def test_with_a_provider_and_no_fleet_key_routes_are_open_and_it_warns(
     assert anonymous.json() == {"kind": "fleet", "tenant_id": None}
     assert alice.json() == {"kind": "tenant", "tenant_id": "alice"}
     assert foreign.status_code == 403
-    assert "without a fleet key" in caplog.text
+    assert any("without a fleet key" in w for w in warnings)
 
 
 # -- Wiring ------------------------------------------------------------------------
