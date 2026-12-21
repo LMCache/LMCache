@@ -82,7 +82,7 @@ dividing the logical one, so backends advertising fixed ints sub-page
 
 Registering the raw kernel-paged tensor makes LMCache discover
 `block_size == kernel < logical`, and `_derive_compression_metadata`
-(`lmcache/v1/kv_layer_groups.py`) misclassifies the group as compressed:
+(`lmcache/v1/common/kv_layer_groups.py`) misclassifies the group as compressed:
 only `1/k` of each chunk's KV is transferred, addressed against the kernel
 page space. The edit re-views the tensor as
 `(num_kernel_pages / k, 2, logical_block_size, 1, head_size)` — a pure
@@ -113,16 +113,13 @@ range in memory order, so the **rank-4** branch of `_SubpagedAttentionViewEdit`
 re-views in descending-stride order. That path is mainline vLLM only; the
 vLLM-Ascend `(K, V)` plane edits below do not use it.
 
-**Rank 5 deliberately keeps the stricter logical-order contiguity guard.** The
-edited view is NHD-shaped by construction, so under an HND hint the detector
-selects `NL_X_NB_TWO_NH_BS_HS`, whose `block_size()` reads the synthetic
-`num_heads` axis and resolves 1 — extending the rank-4 memory-order
-normalization to rank 5 would replace a loud startup failure with exactly that
-silent wrong block size. This is a **general limitation** of the edits, not a
-rank-5 one: under an explicit `VLLM_KV_CACHE_LAYOUT=HND` every edited group,
-Mamba included, resolves `block_size` to 1. Not reached by default
-(`get_required_kvcache_layout` returns `None`, so vLLM falls back to NHD);
-tracked separately.
+**The edited view follows the `kv_layout` hint.** Under an HND or BLHNC hint
+the detector selects `NL_X_NB_TWO_NH_BS_HS`, so `_synthetic_attention_page_view`
+returns `(num_blocks, 2, 1, block_size, head_size)` there and the NHD shape
+otherwise. With one synthetic head both orders cover the same bytes. This
+matters on Blackwell, where FlashInfer defaults to HND. **Rank 5 still keeps
+the stricter logical-order contiguity guard**, so a permuted rank-5 tensor
+(vLLM <= 0.25.x under HND) fails loudly at startup.
 
 vLLM-Ascend registers the same scheduler-versus-kernel mismatch as a `(K, V)`
 pair of rank-4 planes at the kernel block size. Both releases use the same
@@ -182,7 +179,7 @@ with one aggregated error: `CrossAttentionSpec`, and Mamba with
 `mamba_cache_mode != "align"` (no reusable snapshots). Declared slot
 compression (`compress_ratio > 1` / `tq_slot_size > 0`, e.g. DeepSeek-V4) is
 *not* rejected — those groups are served by the compression path in
-`lmcache/v1/kv_layer_groups.py` and only skipped by the edits here. Note the
+`lmcache/v1/common/kv_layer_groups.py` and only skipped by the edits here. Note the
 compression path still derives per-group ratios from the unified vLLM block
 size; switching it to per-group block sizes is pending in a separate PR.
 
@@ -199,7 +196,7 @@ Groups whose spec *declares* slot compression — `tokens_per_state > 1`
 (DeepSeek-V4 slot packing; `compress_ratio` on older vLLM) or
 `TQFullAttentionSpec.tq_slot_size > 0` — genuinely store fewer physical
 slots than logical tokens. They must reach the compression path in
-`lmcache/v1/kv_layer_groups.py` with their slot count intact; only the MLA
+`lmcache/v1/common/kv_layer_groups.py` with their slot count intact; only the MLA
 rule (3) views them, and it preserves that count. (DeepSeek-V3.2's `fp8_ds_mla` cache
 packs *bytes per slot*, not slots per block: its specs keep
 `block_size == scheduler block size` and `compress_ratio == 1`, so it never
@@ -226,8 +223,8 @@ opaque page as the fused edit (format 2, `NL_X_NB_TWO_BS_NH_HS`). Its axis 1
 mixes true K and V at kernel-page granularity: each synthetic plane is one
 half of the logical page, not a pure K or V plane. The v0.29 contiguous
 reshape keeps K, V, dtype, and heads, and only changes the block axis
-(format 16). The synthetic output is NHD-shaped, like
-`_SubpagedAttentionViewEdit`, and is not an HND layout.
+(format 16). The synthetic output follows the `kv_layout` hint, like
+`_SubpagedAttentionViewEdit`.
 
 Byte transport round-trips correctly because store and retrieve share the same
 bijective block-id → bytes mapping. Consequences:
@@ -263,15 +260,15 @@ bijective block-id → bytes mapping. Consequences:
 |---|---|
 | Edits (this doc) | `lmcache/integration/vllm/kv_cache_group_edits.py` |
 | Caller | `lmcache/integration/vllm/lmcache_mp_connector.py` (`register_kv_caches`) |
-| Compression-ratio derivation (downstream consumer) | `lmcache/v1/kv_layer_groups.py` |
+| Compression-ratio derivation (downstream consumer) | `lmcache/v1/common/kv_layer_groups.py` |
 | vLLM block-size inflation | `vllm/platforms/interface.py` (`_align_hybrid_block_size`) |
 | vLLM kernel-page split + block-table expansion | `vllm/v1/worker/utils.py`, `vllm/v1/worker/block_table.py` |
-| Unit tests | `tests/v1/test_vllm_kv_cache_group_edits.py` |
+| Unit tests | `tests/integration/vllm/test_vllm_kv_cache_group_edits.py` |
 | End-to-end test | `.buildkite/k3_tests/multiprocess/scripts/run-single-test.sh` (`hma_lm_eval_qwen3_5`) |
 
 The end-to-end `hma_lm_eval_qwen3_5` gsm8k store-vs-retrieve check pins the
 observable contract — faithful retrieve — but needs a GPU, so it cannot gate
 *which rules fire* for a given vLLM version; the 0.26.0 regression was exactly
-that. `tests/v1/test_vllm_kv_cache_group_edits.py` covers the gap on CPU: it
-pins the matching gate per registered layout and the block-granularity
-invariant, not internal view shapes.
+that. `tests/integration/vllm/test_vllm_kv_cache_group_edits.py` covers the
+gap on CPU: it pins the matching gate per registered layout and the
+block-granularity invariant, not internal view shapes.

@@ -17,14 +17,21 @@ from unittest.mock import MagicMock, call
 import pytest
 
 # First Party
-from lmcache.v1.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+    ContextEntry,
     LMCacheDrivenTransferModule,
     all_null_chunk_masks,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
+    DeferredBlockIds,
     downsample_and_stage_block_ids,
+)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
+    UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.streaming import FSStreamingReader, StreamingLoadTimeout
 
@@ -151,10 +158,15 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.kv_layer_groups_manager = kvlgm
     cache_context.calculate_num_blocks.return_value = 1  # 1 block per chunk
     cache_context.max_batch_size = 8
+    cache_context.lmcache_tokens_per_chunk = 256
 
     event_backend = MagicMock()
-    entry = SimpleNamespace(
-        cache_context=cache_context, model_name="m", event_backend=event_backend
+    entry = ContextEntry(
+        cache_context=cache_context,
+        model_name="m",
+        world_size=1,
+        event_backend=event_backend,
+        token_hasher=TokenHasher(256),
     )
     module.get_and_touch_context_entry = MagicMock(return_value=entry)
 
@@ -164,9 +176,10 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     ]
     ctx = MagicMock()
     ctx.get_read_owners.return_value = None
-    ctx.chunk_size = 256
+    ctx.default_chunk_size = 128
     ctx.null_block_id = 0
     ctx.resolve_obj_keys.return_value = obj_keys
+    ctx.layout_desc_registry.get_chunk_size.return_value = 256
 
     read_calls: list[list[str]] = []
 
@@ -216,12 +229,15 @@ def _make_checkpoint_module(
     # Keep recording the copies made through the replacement context.
     context.transfer_object_group = entry.cache_context.transfer_object_group
     entry.cache_context = context
-    module.context.chunk_size = 2
+    entry.token_hasher = TokenHasher(2)
+    module.context.default_chunk_size = 1
+    module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
-    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
-        key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
-    }
+    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: (
+        {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys},
+        dict.fromkeys(keys, 0),
+    )
     monkeypatch.setattr(
         mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
     )
@@ -273,7 +289,7 @@ def test_streaming_retrieve_batches_windows_and_releases_on_failure(
         1,
         [[1, 2, 3]],
         b"producer",
-    )
+    ).result()
 
     assert ok is load_success
     assert reads == []
@@ -320,7 +336,7 @@ def test_streaming_retrieve_leaves_timed_out_windows_with_reader(monkeypatch):
         1,
         [[1]],
         b"producer",
-    )
+    ).result()
 
     assert not ok
     reader.pool.release.assert_not_called()
@@ -340,8 +356,6 @@ def test_mixed_streaming_reads_l1_and_fs_in_order_and_releases_l1(monkeypatch):
     session = module.context.session_manager.get.return_value
     owners = {"g0c0": 7, "g0c2": 7}
     session.current_streaming_range_owners.return_value = owners
-    completion = [(7, ["g0c0", "g0c2"])]
-    module.context.storage_manager.prepare_read_completion.return_value = completion
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     monkeypatch.setattr(mod, "get_layout_desc", lambda *a: object())
@@ -366,7 +380,7 @@ def test_mixed_streaming_reads_l1_and_fs_in_order_and_releases_l1(monkeypatch):
         1,
         [[1, 2, 3]],
         b"producer",
-    )
+    ).result()
 
     assert ok
     assert reads == [["g0c0"], ["g0c2"]]
@@ -374,12 +388,10 @@ def test_mixed_streaming_reads_l1_and_fs_in_order_and_releases_l1(monkeypatch):
     assert reader.load_many.call_count == 1
     assert reader.load_many.call_args.args[0] == ["g0c1"]
     assert transfers[1][1] == [window.memory_obj]
-    module.context.storage_manager.prepare_read_completion.assert_called_once_with(
-        ["g0c0", "g0c2"], owners
-    )
-    assert any(
-        call.args[1:] == ("finish_read_by_owner", completion)
-        for call in callback.call_args_list
+    callback.assert_any_call(
+        module.get_and_touch_context_entry.return_value.cache_context.cupy_stream,
+        "finish_read",
+        owners,
     )
 
 
@@ -398,6 +410,8 @@ def test_mixed_streaming_retrieves_and_releases_unfull_l1_tail(monkeypatch):
     owners = {"g0c0": 7, "tail": 7}
     session = module.context.session_manager.get.return_value
     session.current_streaming_range_owners.return_value = owners
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     tail_transfer = MagicMock(return_value=10)
     monkeypatch.setattr(module, "_retrieve_unfull_chunk_objects", tail_transfer)
     monkeypatch.setattr(mod, "get_layout_desc", lambda *a: object())
@@ -422,14 +436,16 @@ def test_mixed_streaming_retrieves_and_releases_unfull_l1_tail(monkeypatch):
         1,
         [[1, 2, 3]],
         b"producer",
-    )
+    ).result()
 
     assert ok
     assert reads == [["g0c0"]]
     assert reader.load_many.call_args.args[0] == ["g0c1"]
     tail_transfer.assert_called_once()
-    module.context.storage_manager.prepare_read_completion.assert_called_once_with(
-        ["g0c0", "tail"], owners
+    callback.assert_any_call(
+        module.get_and_touch_context_entry.return_value.cache_context.cupy_stream,
+        "finish_read",
+        owners,
     )
 
 
@@ -455,6 +471,11 @@ def test_store_reserves_real_page_zero_and_only_present_state_objects(
         [0, 1, 2, 3],
         [-1, -1, 0, 1],
         [-1, -1, 2, 3],
+    ]
+    assert context.calculate_num_blocks.call_args_list[:3] == [
+        call(2, 0),
+        call(2, 1),
+        call(2, 2),
     ]
 
 
@@ -531,7 +552,7 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
 
     # Full-attention group reads all 5 keys; mamba group reads only the last.
@@ -560,11 +581,15 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
         instance_id=1,
         gpu_block_ids=[[1, 2, 3]],
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
     assert read_calls == [["g0c0", "g0c1", "g0c2"]]
     _grp, mem = transfer_calls[0]
     assert len(mem) == 3 and all(o is not None for o in mem)
+    entry = module.get_and_touch_context_entry(1)
+    assert entry is not None
+    cache_context = entry.cache_context
+    assert cache_context.calculate_num_blocks.call_args_list[0] == call(256, 0)
 
 
 def test_retrieve_never_reads_aux_groups(monkeypatch):
@@ -590,7 +615,7 @@ def test_retrieve_never_reads_aux_groups(monkeypatch):
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
 
     # Recurrent group reads its one-block window; attention reads everything;
@@ -604,9 +629,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     cache_context = module.get_and_touch_context_entry(1).cache_context
     cache_context.hold_imported_event.return_value = 7
     owners = {"g0c0": 10, "g0c1": 10, "g1c1": 20}
-    completion = [(10, ["g0c0", "g0c1"]), (20, ["g1c1"])]
     module.context.get_read_owners.return_value = owners
-    module.context.storage_manager.prepare_read_completion.return_value = completion
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     cache_context.transfer_object_group.side_effect = RuntimeError(
@@ -619,17 +642,58 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
         1,
         [[1, 2], [0, 3]],
         b"producer",
-    )
+    ).result()
     assert not ok
     assert reads == [["g0c0", "g0c1"]]
-    module.context.storage_manager.prepare_read_completion.assert_called_once_with(
-        ["g0c0", "g0c1", "g1c1"], owners
-    )
+    # Every retained key is released with the prefetch owners, including the
+    # group the failed transfer never reached.
     assert callback.call_args_list == [
         call(cache_context.cupy_stream, "release_imported_event", (1, 7)),
-        call(cache_context.cupy_stream, "finish_read_by_owner", completion),
+        call(cache_context.cupy_stream, "finish_read", owners),
     ]
-    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+    module.context.storage_manager.finish_read.assert_not_called()
+
+
+def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
+    """The engine gets an error, not a completion event, and the read locks
+    stay: the objects and the blocks may still be in use."""
+    module, _, _ = _make_module(monkeypatch, 2, [-1])
+    cache_context = module.get_and_touch_context_entry(1).cache_context
+    module.context.get_read_owners.return_value = {"g0c0": 10, "g0c1": 10}
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    cache_context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.retrieve(
+            SimpleNamespace(
+                request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+            ),
+            1,
+            [[1, 2]],
+            b"producer",
+        ).result()
+    assert "finish_read" not in [c.args[1] for c in callback.call_args_list]
+
+
+def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
+    """Aborting would free slab space a write may still land in."""
+    module, context, _reads, _transfers = _make_checkpoint_module(monkeypatch)
+    callback = MagicMock()
+    monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
+    context.transfer_object_group.side_effect = UnconfirmedDMAError(
+        "slot stream did not drain"
+    )
+    with pytest.raises(UnconfirmedDMAError):
+        module.store(
+            SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
+            1,
+            [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
+            b"producer",
+        )
+    queued = [c.args[1] for c in callback.call_args_list]
+    assert "abort_write" not in queued and "finish_write" not in queued
 
 
 # ------------------------------------------------------------------ #
@@ -657,7 +721,6 @@ def _dsv4_swa_cache_context(chunk_tokens: int, sw_tokens: int, tpb: int):
     return ctx
 
 
-@pytest.mark.no_shared_allocator
 def test_downsample_keeps_last_window_of_each_chunk_dsv4_swa():
     """DSv4 SWA: chunk 4096, window 128, tpb 32 → keep last 4 block ids / chunk."""
     chunk, sw, tpb, n_chunks = 4096, 128, 32, 19
@@ -676,7 +739,6 @@ def test_downsample_keeps_last_window_of_each_chunk_dsv4_swa():
     assert out[0][start:] == original[-keep:]
 
 
-@pytest.mark.no_shared_allocator
 def test_downsample_full_attention_keeps_every_block():
     chunk, tpb, n_chunks = 4096, 128, 19
     ctx = _dsv4_swa_cache_context(chunk, sw_tokens=chunk, tpb=tpb)
@@ -691,9 +753,30 @@ def test_downsample_full_attention_keeps_every_block():
 # ------------------------------------------------------------------ #
 
 
+# What the ``transfer_unfull_chunk`` doubles below report as copied, per call.
+_UNFULL_COPIED_BYTES = 7
+
+
+def _end_marker_bytes(event_type: EventType) -> int:
+    """``total_bytes`` of the last end marker of ``event_type``.
+
+    ``_make_module`` replaces the module's ``Event`` with a mock, so the
+    markers are read from its calls.
+    """
+    markers = [
+        built.kwargs
+        for built in cast(MagicMock, mod.Event).call_args_list
+        if built.kwargs.get("event_type") == event_type
+    ]
+    assert markers, f"no {event_type} marker was built"
+    return markers[-1]["metadata"]["total_bytes"]
+
+
 def _unfull_key(**kwargs):
     return SimpleNamespace(
         request_id="req",
+        model_name="m",
+        world_size=1,
         worker_id=1,
         cache_salt="salt",
         end=3,
@@ -713,17 +796,33 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     def reserve_write(keys, layout, is_temporary=False):
         reserved.append((list(keys), is_temporary))
-        return {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        objects = {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        return objects, dict.fromkeys(keys, 0)
 
     module.context.storage_manager.reserve_write.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []
-    monkeypatch.setattr(
-        mod,
-        "transfer_unfull_chunk",
-        lambda cc, block_ids, skips, leads, memory_obj, group, buffer, direction: (
-            unfull_transfers.append((group, list(block_ids), list(skips)))
-        ),
-    )
+
+    def transfer_unfull_chunk(
+        cc,
+        block_ids,
+        skips,
+        leads,
+        memory_obj,
+        group,
+        buffer,
+        direction,
+    ):
+        # The handler hands over the fitted lists unstaged: only the staged
+        # path copies them to the GPU.
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert all(
+            staged.args[0] is not block_ids.host
+            for staged in cc.stage_block_ids.call_args_list
+        )
+        unfull_transfers.append((group, list(block_ids.host), list(skips)))
+        return _UNFULL_COPIED_BYTES
+
+    monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
     monkeypatch.setattr(mod, "get_unfull_chunk_layout_desc", lambda *a: object())
     monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
     return module, reserved, unfull_transfers
@@ -791,6 +890,38 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     assert (["g0c0"], False) in reserved and (["g0u"], False) in reserved
     assert [group for group, _, _ in unfull_transfers] == [0, 1]
     assert unfull_transfers[0][1:] == ([[5, 5], [6, 6], [7, 7]], [1, 1, 1])
+    # The end marker counts the bytes that crossed: each full chunk's object
+    # (10 bytes in this double) and what each unfull-chunk copy reports, not
+    # the unfull chunk's object size.
+    full_chunk_bytes = 10 * sum(
+        1 for keys, _ in reserved if keys in (["g0c0"], ["g1c0"])
+    )
+    assert _end_marker_bytes(EventType.MP_STORE_END) == (
+        full_chunk_bytes + 2 * _UNFULL_COPIED_BYTES
+    )
+
+
+def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
+    monkeypatch,
+):
+    """Without an unfull-chunk L1 the server stores no tails, so the tail is
+    not written; the full chunks of the same store still are."""
+    module, reserved, unfull_transfers = _make_unfull_store_module(
+        monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
+    )
+    module.context.stores_unfull_chunks = False
+
+    _handle, ok, mask = module.store_with_chunk_mask(
+        _unfull_key(request_configs=None),
+        1,
+        [[0, 1, 5], [-1, 1, 6], [-1, 1, 7]],
+        b"producer",
+    )
+
+    assert ok and mask == [True, False]
+    assert (["g0c0"], False) in reserved
+    assert all(keys not in (["g0u"], ["g1u"]) for keys, _ in reserved)
+    assert unfull_transfers == []
 
 
 def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
@@ -804,25 +935,37 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     module.context.resolve_unfull_chunk_obj_keys.return_value = ["g0u", "g1u", "g2u"]
     monkeypatch.setattr(
         mod,
-        "trim_and_stage_unfull_chunk_block_ids",
-        lambda cc, b, num_tokens, skip_tokens: (b, [0] * len(b), [0] * len(b)),
+        "trim_unfull_chunk_block_ids",
+        lambda cc, b, num_tokens, skip_tokens: ([0] * len(b), [0] * len(b)),
     )
     monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
     unfull_transfers: list[int] = []
-    monkeypatch.setattr(
-        mod,
-        "transfer_unfull_chunk",
-        lambda cc, block_ids, skips, leads, memory_obj, group, buffer, direction: (
-            unfull_transfers.append(group)
-        ),
-    )
 
-    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x")
+    def transfer_unfull_chunk(
+        cc,
+        block_ids,
+        skips,
+        leads,
+        memory_obj,
+        group,
+        buffer,
+        direction,
+    ):
+        assert isinstance(block_ids, DeferredBlockIds)
+        assert block_ids.host == [[4], [5], [6]]
+        unfull_transfers.append(group)
+        return _UNFULL_COPIED_BYTES
+
+    monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
+
+    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x").result()
 
     assert ok is True
     assert read_calls == [["g0u", "g1u"]]
     assert transfer_calls == []
     assert unfull_transfers == [0, 1]
+    # The bytes of the load are what the two copies report.
+    assert _end_marker_bytes(EventType.MP_RETRIEVE_END) == (2 * _UNFULL_COPIED_BYTES)
 
 
 def _no_unfull(chunk_size: int) -> bool:

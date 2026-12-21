@@ -6,8 +6,8 @@ import threading
 
 # First Party
 from lmcache import torch_dev
-from lmcache.utils import lmcache_deprecate
 from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.common.frozen_interface import deprecated_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -172,9 +172,8 @@ class MessagingFuture(Generic[T]):
         """Set a request exception and mark this future as complete.
 
         Note:
-            The ZMQ client uses this method for local outbound failures before a
-            request reaches the server. Asynchronous transports such as gRPC can
-            also use it to propagate RPC failures.
+            Asynchronous request transports use this method to propagate local
+            and remote RPC failures.
 
         Args:
             exception: Failure raised while processing the request.
@@ -227,7 +226,7 @@ class MessagingFuture(Generic[T]):
             event_backend,
         )
 
-    @lmcache_deprecate("Use to_device_future() instead")
+    @deprecated_interface("to_device_future()")
     def to_cuda_future(
         self,
         device: Any | None = None,

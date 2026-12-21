@@ -19,7 +19,10 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 
 logger = init_logger(__name__)
 
@@ -53,7 +56,7 @@ class BackgroundLoopStats:
     seconds_since_last_success: float | None = None
 
 
-class BackgroundLoops:
+class BackgroundLoops(MetricSource):
     """Runs the coordinator's periodic work and keeps each loop's stats.
 
     Each loop sleeps its interval, then runs one pass. A pass that raises
@@ -145,7 +148,7 @@ class EventLoopStats:
     blocked_seconds: float
 
 
-class EventLoopMonitor:
+class EventLoopMonitor(MetricSource):
     """Measures how long the event loop was blocked.
 
     Sleeps half a second at a time and adds up how late each wake-up was.

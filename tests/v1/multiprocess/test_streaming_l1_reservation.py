@@ -16,8 +16,6 @@ from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.multiprocess.streaming import FSStreamingReader
 import lmcache.v1.memory_management as memory_management
 
-pytestmark = pytest.mark.no_shared_allocator
-
 
 @pytest.mark.parametrize("l1_bytes", [8192, 12288, 16384])
 def test_streaming_reservation_leaves_one_aligned_hot_allocation(

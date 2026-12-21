@@ -4,6 +4,7 @@
 # Standard
 from contextlib import ExitStack
 from unittest.mock import Mock
+import time
 
 # Third Party
 import pytest
@@ -16,7 +17,6 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchLockMode,
     PrefetchResult,
-    PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
@@ -26,6 +26,7 @@ from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
 )
+from lmcache.v1.distributed.prefetch_spec import DeferredL2PrefetchTaskSpec
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
 )
@@ -36,10 +37,8 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L1ManagerDescriptor,
     L2AdapterDescriptor,
 )
+from lmcache.v1.mp_observability.trace.codecs import decode_value, encode_value
 import lmcache.v1.memory_management as memory_management
-
-pytestmark = pytest.mark.no_shared_allocator
-
 
 LAYOUT = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
 
@@ -96,10 +95,13 @@ def _key(index: int, rank: int = 0) -> ObjectKey:
 
 
 def _query(ctrl: PrefetchController, request: int) -> PrefetchResult:
-    assert ctrl.wait_prefetch_result(request, timeout=5)
-    result = ctrl.query_prefetch_result(request)
-    assert result is not None
-    return result
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = ctrl.query_prefetch_result(request)
+        if result is not None:
+            return result
+        time.sleep(0.01)
+    raise AssertionError("deferred prefetch did not complete")
 
 
 @pytest.mark.parametrize("num_requests", [1, 8])
@@ -107,9 +109,7 @@ def test_full_l1_maps_only_missing_keys_to_fs_without_admission(prefetch, num_re
     hot, cold = _key(1), _key(2)
     ctrl, owner, lookup = prefetch([hot], [hot, cold], 1)
     assert owner.get_memory_usage() == (4096, 4096)
-    spec = PrefetchTaskSpec(
-        [GroupedObjectKeys([hot, cold], 0, LAYOUT)], defer_l2_load=True
-    )
+    spec = DeferredL2PrefetchTaskSpec([GroupedObjectKeys([hot, cold], 0, LAYOUT)])
     requests = [ctrl.submit_prefetch_request(spec) for _ in range(num_requests)]
     for req in requests:
         result = _query(ctrl, req)
@@ -128,9 +128,8 @@ def test_lookup_trims_after_gap_and_releases_late_hot_lock(prefetch):
     hot, cold, missing, later = [_key(i) for i in range(1, 5)]
     ctrl, owner, _ = prefetch([hot, later], [cold], 2)
     req = ctrl.submit_prefetch_request(
-        PrefetchTaskSpec(
+        DeferredL2PrefetchTaskSpec(
             [GroupedObjectKeys([hot, cold, missing, later], 0, LAYOUT)],
-            defer_l2_load=True,
         )
     )
     result = _query(ctrl, req)
@@ -144,9 +143,16 @@ def test_lookup_trims_after_gap_and_releases_late_hot_lock(prefetch):
 def test_deferred_lookup_requires_prefix_and_read_locks():
     row = GroupedObjectKeys([_key(1)], 0, LAYOUT)
     with pytest.raises(ValueError, match="requires prefix"):
-        PrefetchTaskSpec([row], fetching_policy="full", defer_l2_load=True)
+        DeferredL2PrefetchTaskSpec([row], fetching_policy="full")
     with pytest.raises(ValueError, match="read locks"):
-        PrefetchTaskSpec([row], lock_mode=PrefetchLockMode.NO_LOCK, defer_l2_load=True)
+        DeferredL2PrefetchTaskSpec([row], lock_mode=PrefetchLockMode.NO_LOCK)
+
+
+def test_trace_round_trip_preserves_deferred_prefetch_mode():
+    spec = DeferredL2PrefetchTaskSpec([GroupedObjectKeys([_key(1)], 0, LAYOUT)])
+    decoded = decode_value(encode_value(spec))
+    assert isinstance(decoded, DeferredL2PrefetchTaskSpec)
+    assert decoded == spec
 
 
 @pytest.mark.parametrize("hot_positions", [[(0, 0), (1, 1)], [(0, 0), (0, 1), (1, 1)]])
@@ -158,7 +164,7 @@ def test_multi_rank_lookup_stops_at_missing_shard_and_releases_locks(
     cold = [key for row in rows for key in row[:2] if key not in hot]
     ctrl, owner, lookup = prefetch(hot, cold + [rows[0][2]], 3)
     groups = [GroupedObjectKeys(row, 0, LAYOUT, num_kv_readers=2) for row in rows]
-    req = ctrl.submit_prefetch_request(PrefetchTaskSpec(groups, defer_l2_load=True))
+    req = ctrl.submit_prefetch_request(DeferredL2PrefetchTaskSpec(groups))
     result = _query(ctrl, req)
     assert [row.get_indices_list() for row in result.hit_cells] == [[0, 1], [0, 1]]
     assert result.l1_owners == {k: owner.l1_manager_id for k in hot}

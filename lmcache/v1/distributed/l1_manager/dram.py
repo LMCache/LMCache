@@ -19,8 +19,8 @@ from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import L1MemoryManager
-from lmcache.v1.memory_allocators.lazy_memory_allocator import align_to
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import align_to
 
 
 class DramL1Manager(BaseL1Manager):

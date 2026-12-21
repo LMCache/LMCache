@@ -72,7 +72,7 @@ PrefetchController(l1_managers, l1_manager_descriptors,
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
-wait_prefetch_result(request_id, timeout) -> bool            # does not consume
+abandon_prefetch_request(request_id) -> dict[ObjectKey, L1ManagerId]  # read locks to release
 add_adapter(adapter_id, adapter, descriptor) / request_remove_adapter(adapter_id)
 start() / stop()
 ```
@@ -84,15 +84,44 @@ its result is queryable when the call returns. Otherwise it is queued for the
 background loop and admitted in arrival order under the in-flight watermark
 (see [Admission](#admission)).
 
-`PrefetchResult` from ordinary prefetch carries `hit_cells` (one bitmap per key group, in
+A caller that wants to be told when a request progresses, instead of polling
+`query_prefetch_result`, sets the spec's completion callbacks:
+
+| Callback | Called | Arguments |
+|---|---|---|
+| `on_lookup_finished` | once every L1 lock pass and L2 lookup of the request has reported | `request.found_cells`: one bitmap per key group, a set bit meaning the key was found in an allowed L1 or L2 |
+| `on_prefetch_finished` | right after the result is stored | the result's `hit_cells` and `l1_owners` |
+
+- **Thread.** The callbacks run on the loop thread, or on the calling thread
+  for a request served inline (then before `submit_prefetch_request`
+  returns). They must not block: the loop serves nothing else meanwhile.
+- **Abandon.** The callbacks run under the results lock, which
+  `abandon_prefetch_request` also takes, so no callback starts after an
+  abandon has returned. The lock is reentrant, so a callback may query or
+  abandon its own request.
+- **Failure.** A request aborted after an internal error reports a miss: a
+  callback not called yet is called with all-zero bitmaps and no owners, so a
+  caller waiting on it is still woken. A request still in flight at `stop()`
+  calls nothing.
+- **Exceptions** raised by a callback are logged and dropped; they do not
+  abort the request or the loop.
+
+`PrefetchResult` carries `hit_cells` (one bitmap per key group, in
 `key_groups` order), split into the disjoint `l1_hit_cells` (L1 already held
 them) and `l2_hit_cells` (loaded by this request). Under `LOCK` every hit cell
 is read-locked its row's `num_kv_readers` times for the caller.
 
+`abandon_prefetch_request` is thread-safe and gives up a request whose result
+nobody will query. A finished request loses its result, and the call returns
+the read locks it retained (key to L1 manager id) for the caller to release. A
+request still in progress publishes no result when it finishes and releases
+its own locks then; the call returns an empty map. A request whose result was
+already queried is left unchanged, and the call returns an empty map.
+
 ### Deferred L2 loads for FS streaming
 
 The MP lookup for [reserved FS streaming windows](../../multiprocess/fs_streaming.md)
-uses `defer_l2_load` with prefix fetching and `LOCK`. It asks the FS adapter
+uses `DeferredL2PrefetchTaskSpec` with prefix fetching and `LOCK`. It asks the FS adapter
 about L1 misses and uses the same prefix planning policy. The controller skips
 the L1 staging watermark and the L2 load phase. The result's `l2_hit_cells`
 are planned FS hits. At completion the controller returns L2 locks and
@@ -107,7 +136,8 @@ queue when, for every L1 manager that receives loads from a non-draining L2
 adapter, both conditions hold:
 
 ```
-(1) staging_bytes + lookup_bytes < inflight_watermark * total_bytes
+(1) staging_bytes + lookup_bytes + prefetch_locked_bytes + request_bytes
+        <= inflight_watermark * total_bytes
 (2) total_bytes - used_bytes - lookup_bytes >= request_bytes
 ```
 
@@ -120,21 +150,44 @@ adapter, both conditions hold:
 - `request_bytes` is the same worst case for the head request.
 - `used_bytes, total_bytes` come from `get_memory_usage()`, the same numbers
   eviction uses (the total is the grown heap on the lazy tier).
-- With no request in flight the head request is admitted regardless, so a
-  request that can never fit does not block the queue; its reservations then
-  fail per cell as before (`l1_oom`).
+- `prefetch_locked_bytes` is `get_prefetch_locked_bytes()`: objects this
+  controller read-locked for a request that has not consumed them yet, both L1
+  hits and loads from L2 (`track_prefetch_locked`). An object leaves the count
+  when its last reader finishes or it leaves L1; a read lock that expires (read
+  TTL) is dropped at the next check. Read locks the store path takes while
+  writing to L2 are not counted: they are short-lived and belong to no waiting
+  request.
+- With no request in flight and no prefetch-locked bytes, the head request is
+  admitted regardless, so a request that can never fit does not block the
+  queue; its reservations then fail per cell as before (`l1_oom`).
 
-Condition (1) bounds how much of L1 prefetch may occupy; condition (2) keeps a
-request from starting when L1, full of resident data, could not hold its loads.
+Condition (1) bounds everything prefetch holds for requests that have not run
+yet. Prefetch-locked bytes must count: an engine looks up its whole waiting
+queue at once, so without them a burst fills L1 with locked data for requests
+minutes from running, and later prefetches fail. Condition (2) keeps a request from
+starting when L1, full of resident data, could not hold its loads.
+
+**Priority.** `PrefetchPriority.HIGH` (the CacheBlend sparse leg after its
+prefix leg) waits in its own queue, and no `NORMAL` request starts while one
+waits. It passes the same checks, except that `spec.held_bytes` are left out of
+`prefetch_locked_bytes`: the bytes its lookup's earlier legs hold read-locked.
+The lookup releases them only after this leg has run, so counting them would
+make the leg wait for its own locks until the read TTL expires, and the
+retrieve would then miss the expired objects. Locks of other lookups still
+count, so a burst stays inside the budget.
+
+Its prefix leg was charged at the worst case of the whole prompt, so it fits
+once in-flight lookups settle, provided the caller submits only what it will
+use: CacheBlend resolves overlapping matches before it submits.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by
 stores is re-checked at the poll timeout (500 ms) at the latest.
 
 Example: a 16 GiB L1 with the default 0.5 watermark (an 8 GiB budget) and
-requests of 288 MiB (2048 tokens of Qwen3-8B KV). 28 requests stage 7.9 GiB,
-still under the budget, so a 29th starts: 29 requests run at once, where the
-old fixed limit was 8.
+requests of 288 MiB (2048 tokens of Qwen3-8B KV). 28 requests hold 7.9 GiB, so
+a 29th waits: 28 are loading or loaded-but-unconsumed at once, where the old
+fixed limit was 8.
 
 ## Flow
 
@@ -151,8 +204,12 @@ afterwards.
    chunk, under `"full"` and `"whole_chunk"` L1 holds every cell), plan from
    L1 alone and finish (steps 3 and 7 with an empty L2 map).
    Otherwise, submit one `lookup_and_lock` task per
-   non-draining adapter, over the full key list. As each result arrives
-   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`.
+   non-draining adapter, over the full key list. The controller uses the
+   adapter's 2D pair (`submit_lookup_and_lock_2d_task(key_groups)` with no
+   skip mask, `query_lookup_and_lock_2d_result(task_id, key_groups)`), so the
+   rows reach the adapter as they are. As each result arrives
+   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`:
+   every set bit is a lock the adapter holds.
 3. **Plan** (`_plan_load`). Call `policy.plan_load` on the two maps. Release
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
@@ -282,8 +339,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_prefetch_controller.py` drives the public interface
-with a real `DramL1Manager` and `MockL2Adapter`:
+`tests/v1/distributed/storage_controllers/test_prefetch_controller.py`
+drives the public interface with a real `DramL1Manager` and `MockL2Adapter`:
 
 - `TestL1AndL2` — an L1 suffix extends an L2 prefix into one hit; resident
   keys are not reloaded; L1 hits outside the prefix are released.
@@ -292,6 +349,10 @@ with a real `DramL1Manager` and `MockL2Adapter`:
   cells, `"whole_chunk"` keeps only the columns every row reserved); a key
   another writer admits after the lock pass is still served under both
   `"prefix"` and `"full"`; an L1 hit survives a racing evictor.
+- `TestAbandonPrefetchRequest` — abandoning a finished request hands its
+  read locks to the caller and drops its result; abandoning one still loading
+  hands over nothing, and the request releases its locks and publishes no
+  result when it finishes.
 - `TestLockModeAndRetention` — `NO_LOCK` releases every L1 lock at finish and
   leaves loaded objects permanent; `"skip_l1"` deletes loaded keys after the
   retrieve, `"default"` keeps them.
@@ -303,10 +364,10 @@ with a real `DramL1Manager` and `MockL2Adapter`:
 - `TestRuntimeAdapters`, `TestShutdown` — draining adapters are not planned
   and detach once unreferenced; `stop()` releases what the maps record.
 
-`tests/v1/distributed/test_prefetch_prefix_retention.py` runs on CPU with
-native bitmaps, a real L1 manager and LRU, and a mock L2. It checks reusable
-prefixes after eviction, sparse/windowed chunk positions, and per-L1 touch
-ownership, including an unselected duplicate in another L1.
+`tests/v1/distributed/storage_controllers/test_prefetch_prefix_retention.py`
+runs on CPU with native bitmaps, a real L1 manager and LRU, and a mock L2. It
+checks reusable prefixes after eviction, sparse/windowed chunk positions, and
+per-L1 touch ownership, including an unselected duplicate in another L1.
 
-`tests/v1/distributed/test_prefetch_policy.py` tests the policies black-box
-against their docstrings.
+`tests/v1/distributed/storage_controllers/test_prefetch_policy.py`
+tests the policies black-box against their docstrings.

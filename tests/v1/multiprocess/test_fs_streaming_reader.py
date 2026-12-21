@@ -17,8 +17,6 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.multiprocess.streaming import FSStreamingReader, StreamingLoadTimeout
 import lmcache.v1.memory_management as memory_management
 
-pytestmark = pytest.mark.no_shared_allocator
-
 
 @pytest.fixture
 def make_reader(monkeypatch):

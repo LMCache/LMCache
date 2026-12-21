@@ -1,7 +1,7 @@
 # Memory Tags for L1 Managers and L2 Adapters
 
 > **Scope — read before using these types.**
-> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly three
+> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly five
 > purposes:
 >
 > 1. **L1-L2 affinity**: choosing the L1 manager whose buffers an L2 adapter
@@ -13,6 +13,13 @@
 >    needs a particular L1 (the P2P controller registering the local DRAM
 >    buffer with the transfer channel, the Device-DAX reconfigure routes)
 >    asks for it by what it is, not by position.
+> 4. **Transfer engine selection**: the LMCache-driven transfer picks the
+>    engine that moves an L1 object from the tags of the object's L1
+>    (`ENGINE_BY_MEMORY_TAGS` in
+>    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
+>    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
+> 5. **Delete targeting**: `StorageManager.delete_keys` deletes from the L1
+>    managers and L2 adapters whose tags the caller names.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
@@ -55,10 +62,12 @@ class MemoryTags:
 Tags are compared by exact equality. `MemoryTags` is frozen, so it is hashable
 and can be put in sets.
 
-`LOCAL` and `REMOTE` objects carry an accessible tensor; a `SHADOW` object
-does not. Its bytes stay with the owner, and a reader reads them with
-`read_into` into a device region it registered, so code that handles L1
-objects generically must not assume a tensor (`raw_tensor` is `None`).
+`LOCAL` and `REMOTE` objects carry an accessible tensor; a `(DRAM, SHADOW)`
+object does not. Its bytes stay with the owner, and a reader reads them with
+its `read_many` into a device region it registered, so code that handles L1
+objects generically must not assume a tensor (`raw_tensor` is `None`). A
+`(CXL, SHADOW)` object is a borrow from CXL memory this host maps too, so it
+has a host pointer; no L1 reports those tags yet.
 
 There is deliberately no free-form `extra_attrs` field. Neither use case reads
 one, string matching has no defined semantics (exact? subset?), and an open bag
@@ -100,6 +109,8 @@ L1 managers that own payload are `LOCAL`. The segment names the primary pool:
 | `DEVDAX` (pure Device-DAX) | `(CXL, LOCAL)` |
 | `GDS` slab | `(GDS, LOCAL)` |
 | `SHADOW` (for borrowing L2 adapters) | the borrowed segment, `SHADOW` |
+
+The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`.
 
 ### L2 own tags
 
@@ -204,3 +215,29 @@ already holds in its DRAM L1, the L1 registered with the transfer channel, and
 never recurses into this node's L2 adapters (including its own P2P adapters). Serving peers from local L2 is a
 follow-up: it moves P2P lookups onto the asynchronous L2 path, which interacts
 with the requester-side lookup timeouts.
+
+## Delete targeting
+
+`StorageManager.delete_keys` takes one tag set per tier, for the same reason
+the prefetch filters are separate:
+
+```python
+sm.delete_keys(
+    keys,
+    l1_memory_tags=frozenset({MemoryTags(DRAM, LOCAL)}),  # delete from DRAM L1s
+    l2_memory_tags=None,                                  # leave L2 alone
+)
+```
+
+| Value | Meaning |
+|---|---|
+| `None` or empty `frozenset()` | no L1 manager / L2 adapter is selected |
+| non-empty set | every manager / adapter whose tags are in the set |
+
+Unlike the prefetch filters, `None` selects nothing here: a delete must name
+what it removes, and both arguments are required. Adapters with equal tags
+cannot be told apart, so a delete reaches all of them: on a node with S3 and
+Valkey, both `(STORAGE, REMOTE)`, a delete aimed at S3 also deletes from
+Valkey. This is intended for now. The tag system is planned to grow, for
+example with custom extra tags, so that a delete can select one adapter
+exactly.

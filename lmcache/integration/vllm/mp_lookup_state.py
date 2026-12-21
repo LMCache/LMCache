@@ -10,15 +10,15 @@ import threading
 import time
 
 # First Party
-from lmcache.utils import init_logger
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
-_QueryPrefetchStatusFuture = MessagingFuture[int | None]
+_QueryPrefetchStatusFuture = MessagingFuture[PrefetchStatus]
 _RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
 
 
@@ -32,8 +32,8 @@ class _Phase(enum.Enum):
     """QUERY_PREFETCH_STATUS sent; its reply has not been handled."""
 
     NEEDS_REQUERY = enum.auto()
-    """The last QUERY_PREFETCH_STATUS reply was None or failed; the next
-    scheduler check re-sends it."""
+    """The last QUERY_PREFETCH_STATUS was pending or failed; the next scheduler
+    check re-sends it."""
 
     RESOLVED = enum.auto()
     """The server reported its final hit."""
@@ -67,14 +67,17 @@ class _Server:
     hit_tokens: int = 0
     """Final hit token count, set in RESOLVED."""
 
+    full_hit_tokens: int = 0
+    """FULL coverage, at least the hit; set in RESOLVED."""
+
 
 class LookupState:
     """One request's lookup on every LMCache server, from LOOKUP to the
     matched token count.
 
     Each server runs its own chain: LOOKUP, then QUERY_PREFETCH_STATUS as soon
-    as that server acknowledges the LOOKUP, re-queried while the server answers
-    None. Once every server reports a hit (in tokens; it may end with an
+    as that server acknowledges the LOOKUP, re-queried while prefetch is
+    pending. Once every server reports a hit (in tokens; it may end with an
     unfull chunk), the result is the minimum across servers; servers that
     reported more acknowledge release of their excess tail before the
     scheduler can start a replacement lookup.
@@ -87,7 +90,7 @@ class LookupState:
     Note:
         - A QUERY_PREFETCH_STATUS is sent to a server **only after** that
           server's LOOKUP completed, and at most one is in flight per server.
-        - After a None or failed reply, the query is re-sent from the reply
+        - After a pending or failed reply, the query is re-sent from the reply
           callback only if a scheduler check ran since it was sent; otherwise
           the next check re-sends it. So each server gets **at most one** new
           QUERY_PREFETCH_STATUS per scheduler check.
@@ -109,6 +112,7 @@ class LookupState:
         tokens_per_chunk: int,
         timeout: float,
         blocking_lookup: bool,
+        engine_id: str | None = None,
     ) -> None:
         """
         Args:
@@ -122,6 +126,7 @@ class LookupState:
                 never waited for.
         """
         self._key = key
+        self._engine_id = engine_id
         self._tp_size = tp_size
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
@@ -135,6 +140,9 @@ class LookupState:
         # Common hit calculated before any excess-tail FREEs are acknowledged.
         self._common_hit: int | None = None
 
+        # FULL coverage common to all servers; 0 until every server resolved.
+        self._full_hit_tokens = 0
+
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
 
@@ -144,7 +152,7 @@ class LookupState:
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size)
+                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -208,9 +216,9 @@ class LookupState:
     ) -> None:
         """Handle a completed QUERY_PREFETCH_STATUS.
 
-        An int reply resolves the server, and the last one resolves the
-        lookup. A None or failed reply is re-queried. Stale futures and calls
-        after the result is final are ignored.
+        A restorable token count resolves the server, and the last one
+        resolves the lookup. A pending or failed reply is re-queried. Stale
+        futures and calls after the result is final are ignored.
 
         Args:
             url: The server the query went to.
@@ -296,6 +304,18 @@ class LookupState:
         with self._lock:
             return self._result
 
+    def get_full_hit_tokens(self) -> int:
+        """Return the attention prefix every server holds, in whole chunks.
+
+        It can be past get_result() where a recurrent state is missing. It is
+        advisory: nothing past get_result() is locked or loadable.
+
+        Returns:
+            The token count; 0 unless every server resolved.
+        """
+        with self._lock:
+            return self._full_hit_tokens
+
     def _handle_completed_rpcs(self) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Handle every in-flight RPC that has completed; caller holds the lock."""
         sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]] = []
@@ -349,10 +369,11 @@ class LookupState:
             )
         else:
             reply = future.result(timeout=0)
-            if reply is not None:
+            if reply is not None and reply.restorable_hit_tokens is not None:
                 server.phase = _Phase.RESOLVED
                 server.future = None
-                server.hit_tokens = int(reply)
+                server.hit_tokens = reply.restorable_hit_tokens
+                server.full_hit_tokens = reply.full_hit_tokens or server.hit_tokens
                 self._maybe_resolve_lookup_result()
                 return []
 
@@ -380,45 +401,46 @@ class LookupState:
         hold the lock."""
         if any(s.phase is not _Phase.RESOLVED for s in self._servers.values()):
             return
-        if self._common_hit is not None:
-            self._result = self._common_hit
-            return
-
-        hit_tokens = {url: server.hit_tokens for url, server in self._servers.items()}
-        common_tokens = min(hit_tokens.values())
-        if common_tokens != max(hit_tokens.values()):
-            # Servers that hit different unfull chunks share only the full
-            # chunks below them.
-            common_tokens -= common_tokens % self._tokens_per_chunk
-            logger.warning(
-                "[req=%s] LMCache hit mismatch across servers: %s → take %d tokens",
-                self._key.request_id,
-                hit_tokens,
-                common_tokens,
-            )
-
-            # Chunks (and an unfull chunk) past the common hit stay locked on
-            # the servers that reported them but will never be retrieved.
-            for url, server in self._servers.items():
-                if server.hit_tokens <= common_tokens:
-                    continue
-
-                tail_key = replace(
-                    self._key,
-                    start=common_tokens,
-                    end=min(
-                        server.hit_tokens, num_packed_tokens(self._key.token_bytes)
-                    ),
+        if self._common_hit is None:
+            hit_tokens = {
+                url: server.hit_tokens for url, server in self._servers.items()
+            }
+            common_tokens = min(hit_tokens.values())
+            if common_tokens != max(hit_tokens.values()):
+                # Servers that hit different unfull chunks share only the full
+                # chunks below them.
+                common_tokens -= common_tokens % self._tokens_per_chunk
+                logger.warning(
+                    "[req=%s] LMCache hit mismatch across servers: %s → take %d tokens",
+                    self._key.request_id,
+                    hit_tokens,
+                    common_tokens,
                 )
-                future = server.client.free_lookup_locks(tail_key, self._tp_size)
-                if not future.query() or future.exception_ is not None:
-                    server.future = future
-                    server.phase = _Phase.FREE_TAIL_IN_FLIGHT
-                    server.deadline = time.monotonic() + self._timeout
 
-        self._common_hit = common_tokens
+                # Chunks (and an unfull chunk) past the common hit stay locked on
+                # the servers that reported them but will never be retrieved.
+                for url, server in self._servers.items():
+                    if server.hit_tokens <= common_tokens:
+                        continue
+
+                    tail_key = replace(
+                        self._key,
+                        start=common_tokens,
+                        end=min(
+                            server.hit_tokens, num_packed_tokens(self._key.token_bytes)
+                        ),
+                    )
+                    future = server.client.free_lookup_locks(tail_key, self._tp_size)
+                    if not future.query() or future.exception_ is not None:
+                        server.future = future
+                        server.phase = _Phase.FREE_TAIL_IN_FLIGHT
+                        server.deadline = time.monotonic() + self._timeout
+            self._common_hit = common_tokens
+
         if all(s.phase is _Phase.RESOLVED for s in self._servers.values()):
-            self._result = common_tokens
+            full_tokens = min(s.full_hit_tokens for s in self._servers.values())
+            self._full_hit_tokens = full_tokens - full_tokens % self._tokens_per_chunk
+            self._result = self._common_hit
 
     def _get_failed_servers(self, now: float) -> list[str]:
         """Return servers with an overdue RPC or failing tail FREE."""

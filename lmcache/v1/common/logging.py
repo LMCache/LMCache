@@ -4,6 +4,9 @@ from logging import Logger
 import logging
 import os
 
+# The log levels uvicorn accepts for an HTTP server.
+HTTP_LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
+
 
 def build_format(color):
     reset = "\x1b[0m"
@@ -92,6 +95,9 @@ def init_logger(name: str) -> Logger:
 
     logger.setLevel(log_level)
     return logger
+
+
+logger = init_logger(__name__)
 
 
 if __name__ == "__main__":

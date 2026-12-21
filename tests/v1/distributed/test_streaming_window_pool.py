@@ -17,8 +17,6 @@ from lmcache.v1.distributed.storage_controllers.streaming_window_pool import (
     StreamingWindowPool,
 )
 
-pytestmark = pytest.mark.no_shared_allocator
-
 
 def layout(size: int) -> MemoryLayoutDesc:
     return MemoryLayoutDesc(shapes=[torch.Size([size])], dtypes=[torch.uint8])

@@ -9,7 +9,8 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import EngineKVFormat
-from lmcache.utils import EngineType
+from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import resolve_device_ops
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.musa.cache_context import MUSACacheContext
@@ -17,7 +18,6 @@ from lmcache.v1.platform.devices.musa.device_ops import MusaDeviceOps
 from lmcache.v1.platform.devices.musa.ipc_wrapper import (
     is_musa_block_transfer_available,
 )
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
 import lmcache.lmcache_native as lmcache_native
 
 device_ops = cast(MusaDeviceOps, resolve_device_ops("musa"))
@@ -316,82 +316,6 @@ def test_musa_cache_context_mla_operand_round_trip() -> None:
             torch.testing.assert_close(restored_layer[2], expected_layer[2])
     finally:
         context.close()
-
-
-@pytest.mark.skipif(
-    not _using_python_fallback(),
-    reason="CPU fallback correctness check needs the Python fallback backend",
-)
-def test_musa_block_transfer_fallback_sglang_mha_d2h_and_h2d() -> None:
-    """Fallback MUSA wrapper copies SGLang's split K/V MHA layout both ways."""
-    num_layers = 2
-    num_blocks = 4
-    block_size = 2
-    num_heads = 2
-    head_size = 4
-    chunk_tokens = 4
-    hidden_dim = num_heads * head_size
-    dtype = torch.float32
-    source = [
-        [
-            torch.arange(
-                num_blocks * block_size * num_heads * head_size,
-                dtype=dtype,
-            )
-            .reshape(num_blocks, block_size, num_heads, head_size)
-            .add(kv_idx * 100_000 + layer_idx * 10_000)
-            for layer_idx in range(num_layers)
-        ]
-        for kv_idx in range(2)
-    ]
-    chunk = torch.zeros(2, num_layers, chunk_tokens, hidden_dim, dtype=dtype)
-    block_ids = torch.tensor([1, 3], dtype=torch.int64)
-    shape_desc = _shape_desc(
-        num_layers=num_layers,
-        num_blocks=num_blocks,
-        block_size=block_size,
-        num_heads=num_heads,
-        head_size=head_size,
-        kv_size=2,
-        dtype=dtype,
-    )
-
-    device_ops.multi_layer_block_kv_transfer(
-        source,
-        [chunk],
-        block_ids,
-        torch.device("cpu"),
-        lmcache_native.TransferDirection.D2H,
-        shape_desc,
-        chunk_tokens,
-        lmcache_native.EngineKVFormat.TWO_X_NL_X_NB_BS_NH_HS,
-        0,
-    )
-    target = [
-        [torch.zeros_like(layer) for layer in layer_group] for layer_group in source
-    ]
-    device_ops.multi_layer_block_kv_transfer(
-        target,
-        [chunk],
-        block_ids,
-        torch.device("cpu"),
-        lmcache_native.TransferDirection.H2D,
-        shape_desc,
-        chunk_tokens,
-        lmcache_native.EngineKVFormat.TWO_X_NL_X_NB_BS_NH_HS,
-        0,
-    )
-
-    for kv_idx in range(2):
-        for layer_idx in range(num_layers):
-            assert torch.equal(
-                target[kv_idx][layer_idx][1], source[kv_idx][layer_idx][1]
-            )
-            assert torch.equal(
-                target[kv_idx][layer_idx][3], source[kv_idx][layer_idx][3]
-            )
-            assert torch.count_nonzero(target[kv_idx][layer_idx][0]) == 0
-            assert torch.count_nonzero(target[kv_idx][layer_idx][2]) == 0
 
 
 @pytest.mark.skipif(

@@ -31,7 +31,10 @@ from lmcache.v1.mp_coordinator.schemas import (
     decode_tokens,
 )
 from lmcache.v1.mp_coordinator.views.key_directory import DirectoryStats, KeyDirectory
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 
 router = APIRouter()
 
@@ -69,12 +72,11 @@ async def lookup_placements(
         chunks = len(obj_keys)
     else:
         try:
-            obj_keys, chunks = resolve_object_keys(
-                token_hasher=ctx.token_hasher,
-                model_name=body.model_name,
-                world_size=body.world_size,
-                token_ids=body.token_ids,
-                cache_salt=body.cache_salt,
+            obj_keys, chunks = resolve_chunk_object_keys(
+                hash_token_ids(ctx.token_hasher, body.token_ids),
+                body.model_name,
+                body.world_size,
+                body.cache_salt,
                 tags=body.tags,
             )
         except ValueError as exc:

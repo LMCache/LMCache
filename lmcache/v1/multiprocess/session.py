@@ -7,7 +7,7 @@ in the multiprocess cache server.
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import TYPE_CHECKING, Any, Optional, overload
 import threading
 import time
 
@@ -23,7 +23,11 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 logger = init_logger(__name__)
 
@@ -32,7 +36,7 @@ logger = init_logger(__name__)
 class _StreamingLookup:
     start: int
     end: int
-    owners: dict[ObjectKey, int]
+    owners: dict[ObjectKey, L1ManagerId]
     finished: bool = False
 
     def contains(self, start: int, end: int) -> bool:
@@ -57,11 +61,16 @@ class Session:
     chunk_hashes: list = field(default_factory=list)
     last_prefix_hash: Any = None
     num_chunks_processed: int = 0
+    #: Tokens covered by client-computed chunk hashes (see ``update_from_key``);
+    #: hashes for them are available without the tokens.
+    client_hashed_tokens: int = 0
     created_at: float = field(default_factory=time.time)
     lookup_ipc_key: Optional[IPCCacheServerKey] = None
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
-    _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    _prefetch_owners: dict[ObjectKey, L1ManagerId] = field(
+        default_factory=dict, repr=False
+    )
     _streaming_lookup: _StreamingLookup | None = field(default=None, repr=False)
     _abandoned_streaming: list[_StreamingLookup] = field(
         default_factory=list, repr=False
@@ -71,16 +80,51 @@ class Session:
     )
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
-        """Update the token sequence (idempotent, replaces not extends).
+        """Update the token sequence without rolling back to an older prefix.
 
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
         """
         with self._lock:
+            # TP stores can arrive out of order. A late prefix must not
+            # shrink the session while another rank reads its parent hash.
+            if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
+                packed_token_ids
+            ):
+                return
             self.tokens = packed_token_ids
+
+    def update_from_key(self, key: IPCCacheServerKey) -> None:
+        """Take the request's prompt from ``key``: its tokens or its hashes.
+
+        For a key carrying client-computed chunk hashes of ``[0, key.end)``,
+        the hashes of chunks not hashed yet are appended, as hashing the
+        tokens would have; chunks already hashed keep their hashes, matching
+        the token path, where :meth:`set_tokens` never rehashes them.
+
+        Args:
+            key: Key carrying ``token_bytes`` or ``chunk_hashes``.
+
+        Raises:
+            ValueError: If the key's hashes cannot be used (see
+                :meth:`TokenHasher.client_chunk_hashes`).
+        """
+        if not key.chunk_hashes:
+            self.set_tokens(key.token_bytes)
+            return
+        hashes = self.hasher.client_chunk_hashes(key)
+        with self._lock:
+            if len(hashes) > self.num_chunks_processed:
+                self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
+                self.num_chunks_processed = len(hashes)
+                self.last_prefix_hash = hashes[-1]
+            self.client_hashed_tokens = max(
+                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
+            )
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -119,7 +163,7 @@ class Session:
         start_chunk = start // chunk_size
 
         with self._lock:
-            held = num_packed_tokens(self.tokens)
+            held = max(num_packed_tokens(self.tokens), self.client_hashed_tokens)
             if end is not None and end > held:
                 raise ValueError(
                     f"get_hashes end ({end}) exceeds the session's "
@@ -213,7 +257,9 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey) -> None:
+    def begin_lookup(
+        self, key: IPCCacheServerKey, layout: "LayoutDescEntry | None" = None
+    ) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
             current = self._streaming_lookup
@@ -222,6 +268,7 @@ class Session:
             self._streaming_lookup = None
             self._released_abandoned_ranges.clear()
             self.lookup_ipc_key = key
+            self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()
@@ -230,7 +277,7 @@ class Session:
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
@@ -238,13 +285,16 @@ class Session:
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
 
-    def get_prefetch_owners(self) -> dict[ObjectKey, int]:
+    def get_prefetch_owners(self) -> dict[ObjectKey, L1ManagerId]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
 
     def add_streaming_range(
-        self, start: int, end: int, l1_owners: dict[ObjectKey, int] | None = None
+        self,
+        start: int,
+        end: int,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
         """Record a mixed range and its L1 read-lock owners."""
         with self._lock:
@@ -252,7 +302,7 @@ class Session:
 
     def take_current_streaming_owners(
         self, start: int, end: int, keys: list[ObjectKey]
-    ) -> dict[ObjectKey, int] | None:
+    ) -> dict[ObjectKey, L1ManagerId] | None:
         """Transfer ownership of the current range's still-held L1 read locks.
 
         Args:
@@ -282,7 +332,7 @@ class Session:
 
     def take_abandoned_streaming_owners(
         self, start: int, end: int
-    ) -> dict[ObjectKey, int] | None:
+    ) -> dict[ObjectKey, L1ManagerId] | None:
         """Take the remaining L1 read locks of one abandoned streaming lookup.
 
         Prefer an exact match. A multi-server caller may pass the shorter
@@ -314,7 +364,7 @@ class Session:
 
     def current_streaming_range_owners(
         self, start: int, end: int
-    ) -> dict[ObjectKey, int] | None:
+    ) -> dict[ObjectKey, L1ManagerId] | None:
         """Snapshot the L1 owners if the current streaming lookup covers this range.
 
         Args:
@@ -332,7 +382,7 @@ class Session:
             return current.owners.copy()
 
     def extend_current_streaming_range(
-        self, end: int, l1_owners: dict[ObjectKey, int]
+        self, end: int, l1_owners: dict[ObjectKey, L1ManagerId]
     ) -> None:
         """Include a read-locked partial L1 chunk in the current mixed range."""
         with self._lock:
@@ -357,7 +407,7 @@ class SessionManager:
         ttl: float = DEFAULT_SESSION_TTL,
         cleanup_interval: float | None = DEFAULT_CLEANUP_INTERVAL,
     ) -> None:
-        self._hasher = hasher
+        self._default_hasher = hasher
         self._ttl = ttl
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
@@ -379,7 +429,7 @@ class SessionManager:
         Args:
             request_id: Unique request identifier.
             hasher: Token hasher for a newly created session. Defaults to the
-                manager's legacy single-size hasher.
+                manager's default hasher.
 
         Returns:
             The Session for this request_id.
@@ -387,7 +437,7 @@ class SessionManager:
         with self._lock:
             if request_id not in self._sessions:
                 self._sessions[request_id] = Session(
-                    request_id=request_id, hasher=hasher or self._hasher
+                    request_id=request_id, hasher=hasher or self._default_hasher
                 )
                 logger.debug("Created session for request_id=%s", request_id)
             return self._sessions[request_id]

@@ -18,6 +18,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    L1ManagerId,
     ObjectKey,
     PrefetchHandle,
     PrefetchResult,
@@ -35,12 +36,10 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_request_client,
     make_scheduler_adapter,
 )
-from tests.v1.multiprocess.test_mq import (
-    create_cache_key,
-)
 from tests.v1.multiprocess.transport_test_utils import (
     REQUEST_TRANSPORTS,
     RequestTransport,
+    create_cache_key,
     request_server_url,
     start_lookup_request_server,
 )
@@ -93,7 +92,7 @@ def test_free_locks_request_transport(request_transport: RequestTransport) -> No
     handler = _FreeLocksHandler()
     server_url = request_server_url(
         request_transport,
-        15570 if request_transport == "zmq" else 15571,
+        15571,
     )
     server = start_lookup_request_server(request_transport, server_url, handler)
     client = RequestClientFactory.create(server_url)
@@ -146,13 +145,15 @@ def _make_free_locks_ctx(
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
     ctx.layout_desc_registry.get_chunk_size.return_value = 256
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
+    session = ctx.session_manager.get.return_value
+    ctx.session_manager.get_or_create.return_value = session
+    session.hasher = token_hasher
+    ctx.layout_desc_registry.require_registration.return_value = session.lookup_layout
+    session.lookup_layout.token_hasher = token_hasher
+    session.lookup_layout.attn_desc = AttnWindowDesc(
         num_chunks_in_sw=windows, world_size=world_size
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        shard_replication_desc
-    )
-    session = ctx.session_manager.get_or_create.return_value
+    session.lookup_layout.shard_replication_desc = shard_replication_desc
     session.prefetch_hit_chunks = hit_chunks
     session.prefetch_locked_gids = tuple(locked_gids)
     session.take_current_streaming_owners.return_value = None
@@ -161,9 +162,9 @@ def _make_free_locks_ctx(
     return ctx
 
 
-def test_server_free_lookup_locks_calls_finish_read_prefetched():
+def test_server_free_lookup_locks_calls_finish_read():
     """LookupModule.free_lookup_locks should resolve hash keys and call
-    finish_read_prefetched on the storage manager."""
+    finish_read on the storage manager."""
     # First Party
     from lmcache.v1.multiprocess.modules.lookup import LookupModule
 
@@ -181,7 +182,7 @@ def test_server_free_lookup_locks_calls_finish_read_prefetched():
     ):
         module.free_lookup_locks(key, 1)
 
-    module.context.storage_manager.finish_read_prefetched.assert_called_once_with(
+    module.context.storage_manager.finish_read.assert_called_once_with(
         sentinel_obj_keys, read_locks=1, l1_owners=None
     )
 
@@ -224,7 +225,7 @@ def test_server_free_lookup_locks_sliding_window_skips_unlocked_chunks():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    released = _released_chunks(ctx.storage_manager.finish_read_prefetched)
+    released = _released_chunks(ctx.storage_manager.finish_read)
     assert released == {(1, b"h0"), (1, b"h1"), (1, b"h2")}
 
 
@@ -243,7 +244,7 @@ def test_server_free_lookup_locks_sliding_window_releases_locked_suffix():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=1024), 1)
 
-    released = _released_chunks(ctx.storage_manager.finish_read_prefetched)
+    released = _released_chunks(ctx.storage_manager.finish_read)
     assert released == {
         (0, b"h3"),
         (1, b"h0"),
@@ -264,7 +265,7 @@ def test_server_free_lookup_locks_caps_release_at_hit_length():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=1024), 1)
 
-    released = _released_chunks(ctx.storage_manager.finish_read_prefetched)
+    released = _released_chunks(ctx.storage_manager.finish_read)
     assert released == {(0, b"h0"), (0, b"h1")}
 
 
@@ -285,7 +286,7 @@ def test_server_free_lookup_locks_floors_release_to_the_lookup_start():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=1024), 1)
 
-    released = _released_chunks(ctx.storage_manager.finish_read_prefetched)
+    released = _released_chunks(ctx.storage_manager.finish_read)
     assert released == {(0, b"h2"), (0, b"h3")}
     # The range was floored before hashing: [512, 1024), not [0, 1024).
     token_hasher = ctx.layout_desc_registry.get_token_hasher.return_value
@@ -313,7 +314,7 @@ def test_server_free_lookup_locks_extra_range_resolves_with_its_own_hit():
         _free_locks_key(1024, start=0, end=0), 1, extra_ranges=((512, 1024),)
     )
 
-    released = _released_chunks(ctx.storage_manager.finish_read_prefetched)
+    released = _released_chunks(ctx.storage_manager.finish_read)
     # Window 1 with hit=4 (the range end): only chunk 3; full attention:
     # chunks 2-3 (floored to the range start).
     assert released == {(0, b"h3"), (1, b"h2"), (1, b"h3")}
@@ -323,6 +324,7 @@ def test_completed_streaming_lookup_does_not_mask_later_normal_release():
     ctx = _make_free_locks_ctx([b"h0"], windows=[-1], hit_chunks=1)
     session = Session("req-sw", ctx.layout_desc_registry.get_token_hasher.return_value)
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     key = _free_locks_key(256, 0, 256)
     session.begin_lookup(key)
     session.add_streaming_range(0, 256, {})
@@ -334,7 +336,7 @@ def test_completed_streaming_lookup_does_not_mask_later_normal_release():
     session.record_prefetch_result(1, (0,), {})
     module.free_lookup_locks(_free_locks_key(256, 0, 0), 1, extra_ranges=((0, 256),))
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once()
+    ctx.storage_manager.finish_read.assert_called_once()
     assert session.current_streaming_range_owners(0, 256) is None
     assert session.take_abandoned_streaming_owners(0, 256) is None
 
@@ -343,6 +345,7 @@ def test_abandoned_streaming_range_is_released_once_after_relookup():
     ctx = _make_free_locks_ctx([b"h0"], windows=[-1], hit_chunks=1)
     session = Session("req-sw", ctx.layout_desc_registry.get_token_hasher.return_value)
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     key = _free_locks_key(256, 0, 256)
     obj = ipc_key_to_object_keys(key, [b"h0"], [0], DEFAULT_SHARD_REPLICATION_DESC)[0][
         0
@@ -358,7 +361,7 @@ def test_abandoned_streaming_range_is_released_once_after_relookup():
         _free_locks_key(256, 0, 0), 1, extra_ranges=((0, 256),)
     )
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    ctx.storage_manager.finish_read.assert_called_once_with(
         [obj], read_locks=1, l1_owners=owners
     )
     assert session.take_abandoned_streaming_owners(0, 256) == {}
@@ -378,6 +381,7 @@ def test_clipped_abandoned_streaming_range_releases_only_remaining_l1_owners():
     )[0]
     session = Session(old_key.request_id, hasher)
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     session.begin_lookup(old_key)
     session.add_streaming_range(256, 1024, {hot: 7, tail: 7})
     session.record_prefetch_result(4, (0,), {hot: 7, tail: 7})
@@ -387,13 +391,13 @@ def test_clipped_abandoned_streaming_range_releases_only_remaining_l1_owners():
     session.begin_lookup(_free_locks_key(1024, 0, 1024))
     # The new lookup owns the block that was FS-only in the abandoned one.
     session.record_prefetch_result(2, (0,), {cold: 7})
-    ctx.storage_manager.finish_read_prefetched.reset_mock()
+    ctx.storage_manager.finish_read.reset_mock()
     for _ in range(2):
         module.free_lookup_locks(
             _free_locks_key(1024, 0, 0), 1, extra_ranges=((256, 768),)
         )
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    ctx.storage_manager.finish_read.assert_called_once_with(
         [hot], read_locks=1, l1_owners={hot: 7}
     )
 
@@ -408,6 +412,7 @@ def test_repeated_current_streaming_free_releases_each_read_lock_once():
         key.request_id, ctx.layout_desc_registry.get_token_hasher.return_value
     )
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     session.begin_lookup(_free_locks_key(512, 0, 512))
     session.add_streaming_range(0, 512, {tail: 7})
     session.record_prefetch_result(2, (0,), {tail: 7})
@@ -416,7 +421,7 @@ def test_repeated_current_streaming_free_releases_each_read_lock_once():
     module.free_lookup_locks(key, 1)
     module.free_lookup_locks(key, 1)
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
+    ctx.storage_manager.finish_read.assert_called_once_with(
         [tail], read_locks=1, l1_owners={tail: 7}
     )
 
@@ -425,6 +430,7 @@ def test_identical_abandoned_streaming_ranges_release_in_lookup_order():
     ctx = _make_free_locks_ctx([b"h0"], windows=[-1], hit_chunks=1)
     session = Session("req-sw", ctx.layout_desc_registry.get_token_hasher.return_value)
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     key = _free_locks_key(256, 0, 256)
     obj = ipc_key_to_object_keys(key, [b"h0"], [0], DEFAULT_SHARD_REPLICATION_DESC)[0][
         0
@@ -442,7 +448,7 @@ def test_identical_abandoned_streaming_ranges_release_in_lookup_order():
 
     assert [
         call.kwargs["l1_owners"]
-        for call in ctx.storage_manager.finish_read_prefetched.call_args_list
+        for call in ctx.storage_manager.finish_read.call_args_list
     ] == [{obj: 7}, {obj: 8}]
 
 
@@ -457,19 +463,20 @@ def test_current_streaming_free_uses_current_owners_when_old_range_matches() -> 
         key.request_id, ctx.layout_desc_registry.get_token_hasher.return_value
     )
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     session.begin_lookup(_free_locks_key(512, 0, 256))
     session.add_streaming_range(0, 256, {})
     session.record_prefetch_result(1, (0,), {})
     session.begin_lookup(key)
-    session.add_streaming_range(0, 512, {obj: 7})
-    session.record_prefetch_result(2, (0,), {obj: 7})
+    session.add_streaming_range(0, 512, {obj: L1ManagerId(7)})
+    session.record_prefetch_result(2, (0,), {obj: L1ManagerId(7)})
 
     LookupModule(ctx).free_lookup_locks(
         _free_locks_key(512, 0, 256), 1, extra_ranges=((0, 256),)
     )
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
-        [obj], read_locks=1, l1_owners={obj: 7}
+    ctx.storage_manager.finish_read.assert_called_once_with(
+        [obj], read_locks=1, l1_owners={obj: L1ManagerId(7)}
     )
 
 
@@ -485,10 +492,11 @@ def test_abandoned_streaming_free_releases_its_unfull_tail() -> None:
         old_key.request_id, ctx.layout_desc_registry.get_token_hasher.return_value
     )
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
     session.begin_lookup(old_key)
     session.add_streaming_range(256, 512, {})
-    session.extend_current_streaming_range(700, {tail: 7})
-    session.record_prefetch_result(2, (0,), {tail: 7})
+    session.extend_current_streaming_range(700, {tail: L1ManagerId(7)})
+    session.record_prefetch_result(2, (0,), {tail: L1ManagerId(7)})
     session.begin_lookup(new_key)
     session.record_prefetch_result(2, (0,), {})
 
@@ -496,8 +504,8 @@ def test_abandoned_streaming_free_releases_its_unfull_tail() -> None:
         _free_locks_key(700, 0, 0), 1, extra_ranges=((256, 700),)
     )
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
-        [tail], read_locks=1, l1_owners={tail: 7}
+    ctx.storage_manager.finish_read.assert_called_once_with(
+        [tail], read_locks=1, l1_owners={tail: L1ManagerId(7)}
     )
 
 
@@ -527,6 +535,7 @@ def test_freeing_exact_abandoned_range_keeps_a_shorter_prior_range():
     session.begin_lookup(key)
     session.record_prefetch_result(2, (0,), {})
     ctx.session_manager.get_or_create.return_value = session
+    ctx.session_manager.get.return_value = session
 
     LookupModule(ctx).free_lookup_locks(
         _free_locks_key(512, 0, 0), 1, extra_ranges=((0, 512),)
@@ -551,18 +560,25 @@ def test_server_free_lookup_locks_without_result_releases_nothing():
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def test_server_free_lookup_locks_consumes_pending_result_first():
     """An unconsumed result supplies the exact hit length and retained owners."""
     ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[-1], hit_chunks=-1)
-    session = ctx.session_manager.get_or_create.return_value
+    session = ctx.session_manager.get.return_value
     session.record_prefetch_result.side_effect = lambda hit, gids, owners=None: (
         setattr(session, "prefetch_hit_chunks", hit),
         setattr(session, "prefetch_locked_gids", gids),
     )
-    owners = {"owner-map": 1}
+    free_key = _free_locks_key(1024, start=0, end=768)
+    # The L1 of each key the lookup locked (the hit's two chunks).
+    owners = {
+        obj_key: 1
+        for obj_key in ipc_key_to_object_keys(
+            free_key, [b"h0", b"h1"], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+    }
     ctx.get_read_owners.return_value = owners
     ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
         hit_cells=[Bitmap(3, 2)],
@@ -581,10 +597,10 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
-    module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
+    module.free_lookup_locks(free_key, 1)
 
     session.record_prefetch_result.assert_called_once_with(2, (0,), owners)
     assert "req-sw" not in module._prefetch_jobs
@@ -593,8 +609,8 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
         ctx.event_bus.publish.call_args.args[0].event_type
         == EventType.MP_LOOKUP_PREFETCH_END
     )
-    ctx.storage_manager.finish_read_prefetched.assert_called_once()
-    (obj_keys,), kwargs = ctx.storage_manager.finish_read_prefetched.call_args
+    ctx.storage_manager.finish_read.assert_called_once()
+    (obj_keys,), kwargs = ctx.storage_manager.finish_read.call_args
     assert {(k.object_group_id, k.chunk_hash) for k in obj_keys} == {
         (0, b"h0"),
         (0, b"h1"),
@@ -617,12 +633,12 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
         row_windows=(-1,),
         request_id="req-sw",
         requested_tokens=768,
-        chunk_size=256,
+        token_hasher=ctx.layout_desc_registry.get_token_hasher.return_value,
     )
 
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=768), 1)
 
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
     assert "req-sw" in module._prefetch_jobs
     (
         ctx.session_manager.get_or_create.return_value.record_prefetch_result
@@ -636,8 +652,8 @@ def test_server_free_lookup_locks_no_matching_chunks():
 
     ctx = MagicMock()
     ctx.get_read_owners.return_value = None
-    ctx.token_hasher.chunk_size = 256
-    ctx.token_hasher.compute_packed_chunk_hashes.return_value = []
+    ctx.default_token_hasher.chunk_size = 256
+    ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
 
     module = LookupModule(ctx)
 
@@ -654,7 +670,7 @@ def test_server_free_lookup_locks_no_matching_chunks():
 
     module.free_lookup_locks(key, 1)
 
-    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+    module.context.storage_manager.finish_read.assert_not_called()
 
 
 def test_server_handler_registered():
@@ -770,7 +786,7 @@ def test_server_free_lookup_locks_honors_the_session_lock_model():
     ):
         module.free_lookup_locks(key, 1)
 
-    released = ctx.storage_manager.finish_read_prefetched.call_args[0][0]
+    released = ctx.storage_manager.finish_read.call_args[0][0]
     # Group 0 (recurrent, window 1): only the boundary chunk. Group 1
     # (attention): the whole hit prefix. Group 2 (standalone aux): NOTHING.
     assert released == ["g0-h2", "g1-h0", "g1-h1", "g1-h2"]
@@ -793,7 +809,7 @@ def test_server_free_lookup_locks_releases_replicated_groups_per_reader():
 
     released = {
         kwargs["read_locks"]: {(k.object_group_id, k.kv_rank) for k in args[0]}
-        for args, kwargs in ctx.storage_manager.finish_read_prefetched.call_args_list
+        for args, kwargs in ctx.storage_manager.finish_read.call_args_list
     }
     rank0, rank1 = (
         ObjectKey.ComputeKVRank(
@@ -824,7 +840,7 @@ def test_server_free_lookup_locks_releases_dcp_shards_per_shard_reader():
 
     released = {
         kwargs["read_locks"]: {k.kv_rank for k in args[0]}
-        for args, kwargs in ctx.storage_manager.finish_read_prefetched.call_args_list
+        for args, kwargs in ctx.storage_manager.finish_read.call_args_list
     }
     shard0, shard1 = (
         ObjectKey.ComputeKVRank(
@@ -849,4 +865,4 @@ def test_disjoint_frees_for_one_lookup_both_land():
     module.free_lookup_locks(_free_locks_key(1024, start=512, end=1024), 1)
     module.free_lookup_locks(_free_locks_key(1024, start=0, end=512), 1)
 
-    assert ctx.storage_manager.finish_read_prefetched.call_count == 2
+    assert ctx.storage_manager.finish_read.call_count == 2

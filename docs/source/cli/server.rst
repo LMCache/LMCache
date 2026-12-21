@@ -1,11 +1,11 @@
 lmcache server
 ==============
 
-The ``lmcache server`` command launches the standalone LMCache
-Multi-Process (MP) server, which exposes a configurable ZMQ or gRPC request
-endpoint and an HTTP frontend (status, healthcheck, cache-clear, checksum
-APIs). It is the server that ``lmcache describe``, ``lmcache ping kvcache``,
-``lmcache kvcache``, and ``lmcache bench server`` talk to.
+The ``lmcache server`` command launches the standalone LMCache Multi-Process
+(MP) server, which exposes a gRPC request endpoint and an HTTP frontend (status,
+healthcheck, cache-clear, checksum APIs). It is the server that
+``lmcache describe``, ``lmcache ping kvcache``, ``lmcache kvcache``, and
+``lmcache bench server`` talk to.
 
 .. note::
 
@@ -47,15 +47,18 @@ Commonly used flags include:
 
    * - Flag
      - Description
-   * - ``--transport {zmq,grpc}``
-     - Request transport exposed by the server (default: ``zmq``).
+   * - ``--transport``
+     - Request transport exposed by the server (default: ``grpc``).
+       See :doc:`/mp/request_transport`.
    * - ``--host HOST``
      - Bind address for the server.
    * - ``--port PORT``
      - Request-transport port.
    * - ``--chunk-size N``
-     - Minimum KV cache chunk size in tokens. The vLLM MP connector may
-       negotiate it upward; see :doc:`/mp/chunk_size_negotiation`.
+     - Minimum KV cache chunk size in tokens. MP integrations can resolve a
+       larger effective size per model and world size. CacheBlend and
+       Coordinator require the configured size to match every model's
+       effective size. See :doc:`/mp/chunk_size_negotiation`.
    * - ``--l1-size-gb GB``
      - L1 (CPU/DRAM) cache capacity in GB.
    * - ``--eviction-policy POLICY``
@@ -75,7 +78,7 @@ Commonly used flags include:
        ``pygrpc-native`` package is installed and ``aio`` otherwise.
    * - ``--api-key-file PATH``
      - Read a key accepted by the HTTP API and the request transport. Repeat
-       during key rotation. Both ZMQ and gRPC enforce it; see
+       during key rotation. The gRPC server enforces it; see
        :doc:`/mp/request_transport`.
    * - ``--coordinator-url URL``
      - Register with an MP coordinator at this base URL (e.g.
@@ -126,6 +129,12 @@ Commonly used flags include:
        (default ``30``).
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation for P2P reads (default ``nixl``).
+   * - ``--p2p-load-mode MODE``
+     - How a peer's KV is loaded (default ``l1``). ``l1`` copies it into the
+       local DRAM L1 at lookup. ``gdr`` borrows it and reads it straight into
+       GPU memory at retrieve; requires ``--p2p-transfer-engine nixl``,
+       excludes ``--enable-p2p-write`` and ``--grpc-server-mode sync``. See
+       :ref:`p2p-gpu-direct-borrowing`.
    * - ``--server-module JSON``
      - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
        See :doc:`/developer_guide/extending_lmcache/server_modules`.
