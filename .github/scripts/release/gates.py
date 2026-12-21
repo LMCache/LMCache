@@ -13,8 +13,8 @@ import sys
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 DEFAULT_RC_WAIT_TIMEOUT_SEC = 2400
 DEFAULT_REQUIRED_RC_CHECKS = (
-    "Build main / Build artifacts (amd64)",
-    "Run code quality checks / Check code quality",
+    "Build main",
+    "Check code quality",
 )
 
 

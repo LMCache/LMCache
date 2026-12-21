@@ -133,9 +133,8 @@ RC vs. Stable Quality Gates
 ---------------------------
 
 - **Minimum RC Gate:** Evaluates required checks on the exact ``target_sha``.
-  Built-in defaults are ``Build main / Build artifacts (amd64)`` and
-  ``Run code quality checks / Check code quality`` (overridable via
-  ``vars.RC_REQUIRED_CHECKS``).
+  Built-in defaults are ``Build main`` and ``Check code quality`` (overridable
+  via ``vars.RC_REQUIRED_CHECKS``).
 
   - Missing or pending required checks wait up to a bounded timeout (default
     **2400 s / 40 minutes**, matching CUDA build duration; overridable via

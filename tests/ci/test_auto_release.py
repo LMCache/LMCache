@@ -253,6 +253,7 @@ def test_parse_manifest_roundtrip_and_rejects_removed_states() -> None:
 def test_evaluate_rc_gate_missing_waits_skipped_passes_and_timeout() -> None:
     """Missing checks WAIT until 2400s timeout; skipped checks pass with warning."""
     assert gates.DEFAULT_RC_WAIT_TIMEOUT_SEC == 2400
+    assert gates.DEFAULT_REQUIRED_RC_CHECKS == ("Build main", "Check code quality")
     checks = list(gates.DEFAULT_REQUIRED_RC_CHECKS)
 
     # Missing check immediately after merge -> WAIT, not BLOCK
@@ -729,3 +730,28 @@ def test_publish_rc_closes_superseded_tracker_and_avoids_git_tag_push(
     assert created_releases[0]["target_commitish"] == SHA_B
     assert created_releases[0]["prerelease"] is True
     assert closed_issues == [(77, True)]
+
+
+def test_release_target_base_version_ignores_untagged_draft_placeholder() -> None:
+    """Draft releases use GitHub's 'untagged-<hex>' tag_name; read name/manifest."""
+    draft_with_name = {
+        "tag_name": "untagged-631bf4e3e630f9222e20",
+        "name": "v0.5.10",
+        "draft": True,
+        "body": "",
+    }
+    assert cli._release_target_base_version(draft_with_name) == "0.5.10"
+
+    draft_manifest_only = {
+        "tag_name": "untagged-deadbeef",
+        "name": "",
+        "draft": True,
+        "body": sv.render_manifest(
+            {
+                "schema_version": 1,
+                "target_version": "0.6.0",
+                "state": "RC_ACTIVE",
+            }
+        ),
+    }
+    assert cli._release_target_base_version(draft_manifest_only) == "0.6.0"

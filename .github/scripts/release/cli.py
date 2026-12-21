@@ -181,7 +181,13 @@ def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
     """Read the actual target base version from a GitHub release object."""
     if not rel:
         return None
-    raw = str(rel.get("tag_name") or rel.get("name") or "").strip()
+    raw_tag = str(rel.get("tag_name") or "").strip()
+    if raw_tag.startswith("untagged-"):
+        raw_tag = ""
+    raw = raw_tag or str(rel.get("name") or "").strip()
+    if not raw:
+        manifest = _safe_parse_manifest(rel.get("body"))
+        raw = str((manifest or {}).get("target_version") or "").strip()
     if not raw:
         return None
     try:
