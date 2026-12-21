@@ -59,8 +59,12 @@ def _done(value: Any) -> MessagingFuture:
     return future
 
 
-def _ctx(client: _Client) -> EngineDrivenContextInline:
-    layout = SimpleNamespace(shapes=[torch.Size(SHAPE)], dtypes=[torch.float32])
+def _ctx(
+    client: _Client,
+    shape: tuple[int, ...] = SHAPE,
+    dtype: torch.dtype = torch.float32,
+) -> EngineDrivenContextInline:
+    layout = SimpleNamespace(shapes=[torch.Size(shape)], dtypes=[dtype])
     metadata = SimpleNamespace(layout_desc=layout)
     return EngineDrivenContextInline(cast(Any, metadata), cast(Any, client), 1.0)
 
@@ -119,3 +123,24 @@ def test_retrieve_reassembles_pages() -> None:
         for (_, got), (_, want) in zip(merged, groups, strict=True)
         for a, b in zip(got, want, strict=True)
     )
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype"),
+    [
+        # Same bytes per chunk, arranged as two K/V planes instead of one.
+        ((2, 2, 8), torch.float32),
+        ((4, 8), torch.float16),
+    ],
+)
+def test_retrieve_of_chunks_in_another_layout_is_a_miss(
+    shape: tuple[int, ...], dtype: torch.dtype
+) -> None:
+    # Engines sharing a server can store one key in different KV layouts. The
+    # reader cannot load such chunks and reports a miss instead of raising.
+    ctx = _ctx(_Client(None), shape, dtype)
+    assert ctx.prepare_retrieve(cast(Any, None), 1, 5) is None
+
+    ctx = _ctx(_Client([([0, 1, 2, 3, 4], CHUNK)]), shape, dtype)
+    expected = [(torch.Size(shape), dtype, 5)]
+    assert ctx.prepare_retrieve_multigroup(cast(Any, None), 1, expected) is None
