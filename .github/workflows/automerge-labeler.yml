@@ -1,8 +1,14 @@
 name: Label auto-merge PRs
 
+# This workflow only reads PR metadata and updates the `full` label.
+# It never checks out or executes code from the pull request.
 on:
   pull_request_target:
-    types: [ auto_merge_enabled, auto_merge_disabled ]
+    types: [auto_merge_enabled, auto_merge_disabled]
+
+concurrency:
+  group: automerge-labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 permissions:
   pull-requests: write
@@ -11,7 +17,46 @@ jobs:
   add_remove_labels:
     runs-on: ubuntu-24.04
     steps:
-      - uses: ubuntudroid/automerge-labeler@v1
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          label: 'full'
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Add or remove auto-merge label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          LABEL: full
+        run: |
+          set -euo pipefail
+          case "${EVENT_ACTION}" in
+            auto_merge_enabled)
+              gh api --method POST \
+                "repos/${REPOSITORY}/issues/${PR_NUMBER}/labels" \
+                -f "labels[]=${LABEL}" >/dev/null
+              echo "Added label '${LABEL}' to PR #${PR_NUMBER}."
+              ;;
+            auto_merge_disabled)
+              if ! err="$(
+                gh api --method DELETE \
+                  "repos/${REPOSITORY}/issues/${PR_NUMBER}/labels/${LABEL}" \
+                  2>&1 >/dev/null
+              )"; then
+                if [[ "${err}" == *"HTTP 404"* ]]; then
+                  echo "Label '${LABEL}' is not present on PR #${PR_NUMBER}; nothing to remove."
+                else
+                  printf '%s\n' "${err}" >&2
+                  exit 1
+                fi
+              else
+                echo "Removed label '${LABEL}' from PR #${PR_NUMBER}."
+              fi
+              ;;
+            *)
+              echo "Unexpected pull_request_target action: ${EVENT_ACTION}" >&2
+              exit 1
+              ;;
+          esac
