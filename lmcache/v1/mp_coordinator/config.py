@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 # First Party
+from lmcache.v1.common.logging import HTTP_LOG_LEVELS
 from lmcache.v1.multiprocess.config import DEFAULT_KAFKA_CACHE_EVENT_TOPIC
 
 
@@ -123,6 +124,11 @@ class MPCoordinatorConfig:
             envelope per record, the same body ``POST /events`` accepts --
             and ``POST /events`` then answers 404. Kafka needs the
             ``lmcache[kafka]`` extra.
+        http_log_level: Log level of the HTTP server (uvicorn), including
+            its access log; one of ``HTTP_LOG_LEVELS``. ``LMCACHE_LOG_LEVEL``
+            does not affect it.
+        http_access_log: Whether the HTTP server logs one line per request,
+            including heartbeats and polled endpoints.
     """
 
     host: str = "127.0.0.1"
@@ -147,13 +153,16 @@ class MPCoordinatorConfig:
     event_source_config: HttpCacheEventSourceConfig | KafkaCacheEventSourceConfig = (
         field(default_factory=HttpCacheEventSourceConfig)
     )
+    http_log_level: str = "info"
+    http_access_log: bool = True
 
     def __post_init__(self) -> None:
         """Validate timing parameters.
 
         Raises:
-            ValueError: If a timing parameter is non-positive/negative, or a
-                public endpoint is not an absolute path.
+            ValueError: If a timing parameter is non-positive/negative, the
+                HTTP log level is unknown, or a public endpoint is not an
+                absolute path.
         """
         if self.instance_timeout <= 0:
             raise ValueError("instance_timeout must be positive")
@@ -177,6 +186,10 @@ class MPCoordinatorConfig:
             raise ValueError("checkpoint_interval must be non-negative")
         if self.timeout_keep_alive <= 0:
             raise ValueError("timeout_keep_alive must be positive")
+        if self.http_log_level not in HTTP_LOG_LEVELS:
+            raise ValueError(
+                f"http_log_level must be one of {', '.join(HTTP_LOG_LEVELS)}"
+            )
         for endpoint in self.public_endpoints or ():
             if not endpoint.startswith("/"):
                 raise ValueError(

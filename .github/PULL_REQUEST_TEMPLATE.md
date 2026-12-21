@@ -7,17 +7,20 @@
 
 **Special notes for your reviewers**:
 
-**AI-generated PR explainer** (required when AI-generated code is included):
-<!-- Link the current .html attachment here. It must provide complete English and Chinese
-views with a one-click language switch, detailed annotated code and call-chain explanations,
-and multiple substantive diagrams for non-trivial changes. Use controlled animation or a
-step-through view when it materially clarifies the flow. Do not post a separate comment or
-zip one file. -->
+**AI-generated PR explainer** (for AI-assisted PRs):
+<!-- Follow .claude/skills/create-pr-explainer/SKILL.md. Link the bilingual HTML
+attachment and identify the SHA it explains. If the PR is documentation-only
+or straightforward to review, give the current head SHA and the reason for
+skipping. If keeping a guide from an earlier head, also give the current head
+SHA and explain why the cumulative changes did not require a new guide. -->
 
 **If applicable**:
 
 - [ ] this PR contains user facing changes - docs added
 - [ ] this PR contains unit tests
+- [ ] this PR adds a public class or function, or changes the arguments of an
+      existing public function (coding standard Section 4.7) - approved issue or
+      design doc: <!-- link; the approver must be a CODEOWNER of the path -->
 
 **CI scope after "Ready for review"**:
 <!-- While the PR is a draft, CI runs only the CPU unit tests on Python 3.12.
@@ -53,9 +56,9 @@ run them anyway.
       or compatibility concerns.
 - [ ] I confirmed every commit has a DCO `Signed-off-by` trailer.
 - [ ] I stated whether AI assistance was used in **Special notes for your reviewers**.
-- [ ] If AI-generated code is included, this PR is a draft and its title, description, and
-      bilingual HTML explainer all match the current head.
-- [ ] The HTML explainer is detailed enough for a reviewer without prior context, and its
-      diagrams, optional motion, code walkthrough, and test rationale match the implementation.
+- [ ] If AI assistance was used, this PR is a draft and the explainer section
+      records the decision for the current head.
+- [ ] If an HTML guide is linked, it gives a reviewer enough context and its
+      walkthrough, diagrams, and test rationale still apply to the current diff.
 
 </details>

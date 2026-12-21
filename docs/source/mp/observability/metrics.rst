@@ -133,7 +133,7 @@ StorageManager Real-Reuse Metrics
 
 Workload-level reuse histograms emitted by ``SMLifecycleSubscriber``,
 driven by caller-facing StorageManager events
-(``SM_READ_PREFETCHED_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
+(``SM_READ_FINISHED``, ``SM_WRITE_FINISHED``).  Internal
 read-lock releases by the store/prefetch controllers are excluded so
 the signal reflects user-driven access only.
 
@@ -184,6 +184,11 @@ L2 Metrics
    * - ``lmcache_mp.l2_store_completed_objects``
      - Counter (attr: ``cache_salt``)
      - Number of chunks successfully stored to L2, grouped by tenant.
+   * - ``lmcache_mp.l2_store_bytes``
+     - Counter (attr: ``l2_name``)
+     - Bytes written to L2, as reported by the adapter. Keys the adapter
+       skips because they are already stored add nothing; a failed task adds
+       only the bytes written before it failed.
    * - ``lmcache_mp.l2_prefetch_lookup``
      - Counter
      - Number of L2 prefetch lookup requests.
@@ -212,6 +217,13 @@ The ``l2_name``-labeled counters (``l2_store_completed`` and
 demand via ``rate(lmcache_mp_l2_store_completed_requests_total{l2_name="..."}[1m])``
 (and the equivalent for loads).  No separate ``*_iops`` metric is exported;
 keeping the raw counter lets dashboard users pick their own window.
+
+``lmcache_mp.l2_store_bytes`` gives the write volume per backend. For a
+backend on a flash device of ``C`` bytes, drive writes per day (DWPD) is:
+
+.. code-block:: text
+
+   increase(lmcache_mp_l2_store_bytes_total{l2_name="fs"}[1d]) / C
 
 Failure & Health Counters
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -811,13 +823,14 @@ each metric see ``docs/design/v1/mp_observability/METRICS.md`` and
 gRPC Runtime Metrics
 ~~~~~~~~~~~~~~~~~~~~
 
-When metrics are enabled and the MP request transport is gRPC (the default),
-LMCache also registers gRPC Python's OpenTelemetry observability plugin
-against the same OTel ``MeterProvider``. ZMQ mode does not register this plugin, so the
-existing LMCache EventBus metrics remain unchanged. The plugin is provided by
+When metrics are enabled, LMCache also registers gRPC Python's OpenTelemetry
+observability plugin against the same OTel ``MeterProvider``. The plugin is provided by
 ``grpcio-observability`` and is installed only on Linux, which is the platform
 currently supported by that upstream package. On non-Linux developer hosts the
-integration is skipped unless the package is available locally. Use
+integration is skipped unless the package is available locally. It is also
+skipped with a warning when the installed ``grpcio-observability`` version
+differs from ``grpcio`` or cannot be read, since a mismatched pair can crash
+the server. Use
 ``--disable-grpc-metrics`` to suppress the integration explicitly while
 keeping LMCache's EventBus metrics enabled.
 

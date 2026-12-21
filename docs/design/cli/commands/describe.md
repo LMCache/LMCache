@@ -21,7 +21,7 @@ $ lmcache describe kvcache --url http://localhost:8000
 
 ============ LMCache KV Cache Service ============
 Health:                                  OK
-ZMQ endpoint:                            tcp://localhost:5555
+gRPC endpoint:                           grpc://localhost:5555
 HTTP endpoint:                           http://localhost:8000
 Engine type:                             blend
 Chunk size:                              256
@@ -158,6 +158,13 @@ Model:                  meta-llama/Llama-3.1-8B-Instruct
 Max context (tokens):   131072
 Status:                 OK
 Running requests:       3
+-------- Cache hits (since engine start) ---------
+Prefix cache queries (tokens):                1088
+Prefix cache hits (tokens):                    512
+Prefix cache hit rate (%):                   47.10
+External cache queries (tokens):               576
+External cache hits (tokens):                  544
+External cache hit rate (%):                 94.40
 ==================================================
 ```
 
@@ -168,7 +175,15 @@ Running requests:       3
     "model": "meta-llama/Llama-3.1-8B-Instruct",
     "max_context": 131072,
     "status": "OK",
-    "running_requests": 3
+    "running_requests": 3,
+    "cache_hits": {
+      "prefix_cache_query_tokens": 1088,
+      "prefix_cache_hit_tokens": 512,
+      "prefix_cache_hit_rate": 47.1,
+      "external_cache_query_tokens": 576,
+      "external_cache_hit_tokens": 544,
+      "external_cache_hit_rate": 94.4
+    }
   }
 }
 ```
@@ -184,6 +199,23 @@ endpoints, so no LMCache-server cooperation is required:
 | Max context (tokens) | `max_context` | `/v1/models` → `data[0].max_model_len` |
 | Status | `status` | `/health` HTTP 200 → `"OK"` / `"UNHEALTHY"` |
 | Running requests | `running_requests` | `/metrics` → sum of `vllm:num_requests_running` series |
+| Prefix cache queries (tokens) | `cache_hits.prefix_cache_query_tokens` | `/metrics` → sum of `vllm:prefix_cache_queries_total` |
+| Prefix cache hits (tokens) | `cache_hits.prefix_cache_hit_tokens` | `/metrics` → sum of `vllm:prefix_cache_hits_total` |
+| Prefix cache hit rate (%) | `cache_hits.prefix_cache_hit_rate` | hits / queries × 100, one decimal |
+| External cache queries (tokens) | `cache_hits.external_cache_query_tokens` | `/metrics` → sum of `vllm:external_prefix_cache_queries_total` |
+| External cache hits (tokens) | `cache_hits.external_cache_hit_tokens` | `/metrics` → sum of `vllm:external_prefix_cache_hits_total` |
+| External cache hit rate (%) | `cache_hits.external_cache_hit_rate` | hits / queries × 100, one decimal |
+
+All `/metrics` rows come from **one** fetch, summed over the `model_name` and
+`engine` series:
+
+- **Prefix cache** is vLLM's own GPU prefix cache.
+- **External cache** is the KV connector (LMCache). vLLM queries it only for the
+  tokens its prefix cache missed, so its queries are usually fewer than the
+  prefix cache's. vLLM registers these counters even without a KV connector
+  (verified on vLLM 0.32), where they stay at 0 and the external hit rate is
+  `N/A`. An engine that does not export them (older vLLM) gets `N/A` rows.
+- **"Since engine start".** Both are cumulative vLLM counters.
 
 `--url` defaults to `http://localhost:8000` (the engine default; `kvcache`
 defaults to `http://localhost:8080`).
@@ -194,13 +226,26 @@ defaults to `http://localhost:8080`).
 |---|---|
 | `/v1/models` unreachable / errors | Print error to stderr, exit 1 (same as `kvcache`) |
 | `/health` not reachable or non-200 | `Status: UNHEALTHY` (does not fail the command) |
-| `/metrics` unreachable or metric absent | `Running requests: N/A` (best-effort; metric is informational) |
+| `/metrics` unreachable, silent for 2 s, or a metric absent | Affected rows (`Running requests`, `cache_hits.*`) are `N/A` (best-effort; metrics are informational) |
+| A hit counter is 0 queries (no traffic yet) | That hit rate is `N/A`; token counts show `0` |
 | Empty model list | `Model` / `Max context` render as `N/A` |
 
 The `/health` and `/metrics` lookups are intentionally non-fatal: an engine that
 is up but has metrics disabled, or is momentarily unhealthy, still yields a
 useful report rather than a hard failure. Only the primary `/v1/models` fetch
 exits non-zero on failure.
+
+Because `/metrics` is optional, it is fetched with a 2 s timeout instead of the
+10 s used for `/v1/models` and `/status`. `describe kvcache` uses the same short
+timeout. It is a socket timeout, so it bounds **inactivity** (connecting and
+each read), not the whole fetch:
+
+- A `/metrics` that hangs is cut off after about 2 s, and its rows are `N/A`.
+- A `/metrics` that keeps trickling bytes can take longer, because each read
+  resets the timeout. A hard deadline on the whole fetch would need a worker
+  thread (or a chunked read that can still overshoot by one timeout); a real
+  metrics page is a few KB served in milliseconds, so that machinery is not
+  worth it for this case.
 
 ---
 
@@ -220,11 +265,11 @@ matching the `describe {kvcache,engine}` pattern in
 
 ### 2. `--url` points to the HTTP endpoint
 
-The original design doc example shows `--url localhost:5555` (ZMQ port), but also
+The original design doc example shows `--url localhost:5555` (gRPC port), but also
 states that `describe kvcache` "gathers data from ... `/status` (HTTP)". The
 HTTP `/status` endpoint already exposes **all** data needed (engine type, chunk
 size, L1 memory, eviction policy, cached objects, health, sessions, etc.). Using
-HTTP as the sole data source keeps the CLI simple — no ZMQ client needed.
+HTTP as the sole data source keeps the CLI simple — no request client needed.
 
 `--url` accepts the HTTP base URL (e.g., `http://localhost:8000`). The command
 normalizes it (adds `http://` if missing) and appends `/status`.
@@ -234,7 +279,7 @@ normalizes it (adds `http://` if missing) and appends `/status`.
 | Display label | Machine key | Source in `/status` response |
 |---|---|---|
 | Health | `health` | `is_healthy` → `"OK"` / `"UNHEALTHY"` |
-| ZMQ endpoint | `zmq_endpoint` | `zmq_endpoint` **(new — see Server-Side Changes)** |
+| gRPC endpoint | `grpc_endpoint` | `grpc_endpoint` **(new — see Server-Side Changes)** |
 | HTTP endpoint | `http_endpoint` | `http_endpoint` **(new — see Server-Side Changes)** |
 | Engine type | `engine_type` | `engine_type` |
 | Chunk size | `chunk_size` | `chunk_size` |
@@ -304,7 +349,7 @@ existing `lmcache/tools/mp_status_viewer/__main__.py`.
 | Connection refused / timeout | Print error to stderr, exit 1 |
 | HTTP 503 (engine not initialized) | Print "Server unhealthy: engine not initialized", exit 1 |
 | Missing fields in response | Display as `N/A` (Metrics default for `None` values) |
-| `/metrics` unreachable, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
+| `/metrics` unreachable, silent for 2 s, truncated, unparsable, missing a hit counter, or reporting `NaN`/`Inf` | Affected `cache_hits` rows are `N/A`; exit code unchanged |
 
 ---
 
@@ -330,11 +375,11 @@ The CLI formats this as a human-readable string (e.g., `2h 14m 32s`).
 
 **File:** `lmcache/v1/multiprocess/server.py`
 
-Currently `MPCacheServer` does not know the ZMQ or HTTP addresses — those live in
+Currently `MPCacheServer` does not know the gRPC or HTTP addresses — those live in
 `MPServerConfig` and `HTTPFrontendConfig`, which are only available in
 `run_cache_server()` / `run_http_server()`.
 
-**Option A — engine constructor params:** Add optional `zmq_endpoint: str | None`
+**Option A — engine constructor params:** Add optional `grpc_endpoint: str | None`
 and `http_endpoint: str | None` kwargs to `MPCacheServer.__init__()`. Callers
 (`run_cache_server` at line 787, and the blend variant) pass these when available.
 `report_status()` includes them.
@@ -351,7 +396,7 @@ engine = MPCacheServer(
     storage_manager_config=storage_manager_config,
     chunk_size=mp_config.chunk_size,
     hash_algorithm=mp_config.hash_algorithm,
-    zmq_endpoint=f"tcp://{mp_config.host}:{mp_config.port}",
+    grpc_endpoint=f"grpc://{mp_config.host}:{mp_config.port}",
 )
 
 # In run_http_server() lifespan (line 77):
@@ -359,18 +404,18 @@ engine = MPCacheServer(
 engine.http_endpoint = f"http://{http_config.http_host}:{http_config.http_port}"
 ```
 
-Note: The ZMQ endpoint is known at `run_cache_server()` time, but the HTTP
+Note: The gRPC endpoint is known at `run_cache_server()` time, but the HTTP
 endpoint is only known in `run_http_server()`. Since `run_http_server()` calls
 `run_cache_server(return_engine=True)` and gets back the engine, it can set
 `http_endpoint` after construction. So a hybrid approach works:
-- `zmq_endpoint` passed via constructor (always available)
+- `grpc_endpoint` passed via constructor (always available)
 - `http_endpoint` set as an attribute after construction (only when HTTP frontend
   is enabled)
 
 `report_status()` returns both:
 
 ```python
-"zmq_endpoint": self.zmq_endpoint,
+"grpc_endpoint": self.grpc_endpoint,
 "http_endpoint": getattr(self, "http_endpoint", None),
 ```
 
@@ -378,7 +423,7 @@ endpoint is only known in `run_http_server()`. Since `run_http_server()` calls
 
 The blend server is not a separate server: `--engine-type blend` composes
 `BlendModule` (`lmcache/v1/multiprocess/modules/blend.py`) into the same
-`MPCacheServer`, so the `start_time`, `zmq_endpoint`, and `http_endpoint`
+`MPCacheServer`, so the `start_time`, `grpc_endpoint`, and `http_endpoint`
 additions above cover it. `BlendModule.report_status()` only contributes the
 module's own fields.
 
@@ -387,7 +432,7 @@ module's own fields.
 | Field | Where | Change |
 |---|---|---|
 | `uptime_seconds` | `MPCacheServer.__init__` + `report_status()` | Record `time.monotonic()` at init, compute delta in status |
-| `zmq_endpoint` | `MPCacheServer.__init__` + `run_cache_server()` | New constructor kwarg, passed from `MPServerConfig` |
+| `grpc_endpoint` | `MPCacheServer.__init__` + `run_cache_server()` | New constructor kwarg, passed from `MPServerConfig` |
 | `http_endpoint` | `run_http_server()` lifespan + `report_status()` | Set on engine after construction when HTTP is enabled |
 
 ### 4. Expose engine KV format, shape, and attention backend in `kv_cache_layout`

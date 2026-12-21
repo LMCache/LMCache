@@ -289,5 +289,5 @@ Python eventfd.
 - [ ] `setup.py` entry for the new `CppExtension`
 - [ ] Python client inheriting `ConnectorClientBase` (non-MP mode)
 - [ ] L2 adapter config class + factory registration (MP mode)
-- [ ] Unit tests (see `tests/v1/distributed/test_native_connector_l2_adapter.py`)
-- [ ] Optional: Aerospike integration (`RUN_AEROSPIKE_INTEGRATION=1`, see `tests/v1/distributed/test_aerospike_l2_integration.py`)
+- [ ] Unit tests (see `tests/v1/distributed/l2_adapters/native_connector/test_native_connector_l2_adapter.py`)
+- [ ] Optional: Aerospike integration (`RUN_AEROSPIKE_INTEGRATION=1`, see `tests/v1/distributed/l2_adapters/aerospike/test_aerospike_l2_integration.py`)

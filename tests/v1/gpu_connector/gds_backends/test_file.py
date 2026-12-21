@@ -3,6 +3,7 @@
 
 # Standard
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 import os
 
@@ -39,7 +40,7 @@ def test_handle_closes_fd_once(
         os.fstat(fd)
 
 
-@pytest.mark.parametrize("name", ["cufile", "hipfile", "ugds", "phx"])
+@pytest.mark.parametrize("name", ["cufile", "hipfile", "ugds", "phx", "nds"])
 def test_registration_failure_closes_owned_descriptor(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -47,6 +48,12 @@ def test_registration_failure_closes_owned_descriptor(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", "12.9")
     monkeypatch.setattr(torch.version, "hip", "6.3")
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
     backend = create_backend(name)
     assert isinstance(backend, FDGDSBackend)
     fd = os.open(tmp_path / "slab", os.O_CREAT | os.O_RDWR, 0o600)

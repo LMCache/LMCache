@@ -153,7 +153,7 @@ To add a capability (e.g. a new domain resource):
 
 1. `http_apis/<domain>_api.py` — a module-level `router` (FastAPI
    `APIRouter`). `create_app` auto-discovers it (via
-   `lmcache/v1/utils/router_discovery.py`, the same convention as the mp
+   `lmcache/v1/server_common/router_discovery.py`, the same convention as the mp
    server's HTTP API). No edits elsewhere for the route to appear; the router
    reads what it needs from `app.state`, and to push it resolves an instance's
    `ip`/`http_port` and calls that mp server's endpoint.
@@ -337,7 +337,8 @@ lmcache coordinator [--host HOST] [--port PORT] \
     [--trigger-watermark FRACTION] \
     [--chunk-size TOKENS] [--hash-algorithm ALGO] \
     [--blend-probe-stride POSITIONS] \
-    [--timeout-keep-alive SECS]
+    [--timeout-keep-alive SECS] \
+    [--http-log-level LEVEL] [--[no-]http-access-log]
 ```
 
 (or, equivalently, `python -m lmcache.v1.mp_coordinator`).

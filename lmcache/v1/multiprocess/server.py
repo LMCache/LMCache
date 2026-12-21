@@ -21,12 +21,17 @@ from lmcache.usage_telemetry.l2_usage import InitializeL2ConnectorUsage
 from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
+    with_shadow_l1,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
+from lmcache.v1.distributed.transfer_channel import (
+    delete_transfer_channel_context,
+)
 from lmcache.v1.mp_observability.config import (
     ObservabilityConfig,
     add_observability_args,
@@ -63,6 +68,9 @@ from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     load_server_module_classes,
 )
+from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+    EngineDrivenTransferModule,
+)
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -71,7 +79,6 @@ from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.ipc_policy import set_isolated_ipc
-from lmcache.v1.transport.zmq import ZMQ_MIGRATION_DOC_URL
 
 if TYPE_CHECKING:
     # First Party
@@ -80,6 +87,31 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+class _WorkerSets:
+    """Bind the local worker-set operations for the HTTP API."""
+
+    def __init__(self, modules: list[EngineModule]) -> None:
+        self._management = next(
+            (m for m in modules if isinstance(m, ManagementModule)), None
+        )
+        self._transfers = [
+            m
+            for m in modules
+            if isinstance(m, (LMCacheDrivenTransferModule, EngineDrivenTransferModule))
+        ]
+
+    def list_ids(self) -> list[str]:
+        """List registered sets without refreshing heartbeats."""
+        if self._management is None:
+            raise RuntimeError("No ManagementModule registered")
+        return self._management.list_worker_sets()
+
+    def unregister(self, worker_set_id: str) -> None:
+        """Remove current registrations after all workers in the set stop."""
+        for module in self._transfers:
+            module.unregister_kv_cache(worker_set_id=worker_set_id)
 
 
 class MPCacheServer:
@@ -103,6 +135,7 @@ class MPCacheServer:
     ) -> None:
         self._context = context
         self._modules = modules
+        self.worker_sets = _WorkerSets(modules)
         self._p2p_server = p2p_server
 
     @property
@@ -146,6 +179,9 @@ class MPCacheServer:
         for module in reversed(self._modules):
             module.close()
         self._context.close()
+        # Last: the modules' cache contexts and the storage manager's peer
+        # adapters hold registrations on the transfer channel.
+        delete_transfer_channel_context()
         logger.info("MPCacheServer closed")
 
     # HTTP-layer passthroughs lost in the engine refactor.
@@ -430,6 +466,12 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
+    if mp_config.p2p_config.is_borrowing:
+        # Borrowed peer chunks are indexed by a DRAM shadow L1.
+        storage_manager_config = with_shadow_l1(
+            storage_manager_config, MemorySegment.DRAM
+        )
+
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary
     # positions). full_sw_kv widens attention groups only; recurrent groups
     # keep their one-block restore window, so a blend server also serves
@@ -476,14 +518,6 @@ def _start_cache_server(
         InitializeL2ConnectorUsage(event_bus, ctx.storage_manager)
         InitializeL1Usage(event_bus, ctx.storage_manager)
 
-        transport = mp_config.transport
-        if transport == "zmq":
-            logger.warning(
-                "The zmq request transport is deprecated and will be removed "
-                "in a future release. Start the server with --transport grpc "
-                "and point clients at grpc://host:port. See %s",
-                ZMQ_MIGRATION_DOC_URL,
-            )
         server: RequestServer = create_request_server(
             modules_for_service(components.modules, "worker"),
             mp_config,
@@ -491,8 +525,7 @@ def _start_cache_server(
         startup_resources.callback(server.close)
 
         logger.info(
-            "LMCache %s cache server is running on %s:%d",
-            transport,
+            "LMCache gRPC cache server is running on %s:%d",
             mp_config.host,
             mp_config.port,
         )

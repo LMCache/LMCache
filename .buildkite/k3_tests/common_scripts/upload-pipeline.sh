@@ -34,7 +34,7 @@ if [[ "${BUILDKITE_BRANCH:-}" == "ci-weekly-full" && "${CI_WEEKLY_FULL:-0}" != "
 fi
 
 case "${PIPELINE_FILE}" in
-    *k3_tests/multiprocess/pipeline.yml|*k3_tests/multiprocess/smoke-pipeline.yml)
+    *k3_tests/multiprocess/pipeline.yml)
         expensive_pipeline_name="multiprocess"
         ;;
     *)
@@ -69,18 +69,6 @@ if [[ "${XPU_CANDIDATE_VALIDATION:-0}" != "1" ]] && should_skip_ci "${PIPELINE_F
     exit 0
 fi
 
-if should_skip_multiprocess_heavy "${PIPELINE_FILE}"; then
-    echo "+++ :fast_forward: Bypassing heavy multiprocess tier on PR (covered by PR-smoke)"
-    if command -v buildkite-agent >/dev/null 2>&1; then
-        buildkite-agent annotate \
-            --style success \
-            --context "mp-heavy-skip" \
-            "Bypassed heavy multiprocess tier on PR; PR-smoke runs independently in parallel. Add \`force-ci\` label (or set \`MP_FULL_ON_PR=true\`) to run heavy." \
-            || true
-    fi
-    exit 0
-fi
-
 if [[ "${PIPELINE_FILE}" == */xpu/*/pipeline.yml ]]; then
     if [[ "${PIPELINE_FILE}" == */xpu/multiprocess/pipeline.yml ]]; then
         export XPU_RELEASE_IMAGE="${XPU_RELEASE_IMAGE:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:ee0da84ab9e04ac7610e28580af62c365e898389-xpu}"
@@ -105,7 +93,7 @@ fi
 
 echo "--- :pipeline: Uploading ${PIPELINE_FILE}"
 # Enable intra-build fast-fail only for PR builds (never dev or weekly-full).
-if [[ ( "${PIPELINE_FILE}" == *k3_tests/multiprocess/pipeline.yml || "${PIPELINE_FILE}" == *k3_tests/multiprocess/smoke-pipeline.yml ) && \
+if [[ "${PIPELINE_FILE}" == *k3_tests/multiprocess/pipeline.yml && \
       "${BUILDKITE_PULL_REQUEST:-false}" != "false" && "${CI_WEEKLY_FULL:-0}" != "1" ]]; then
     tmp_pipeline="$(mktemp)"
     trap 'rm -f "${tmp_pipeline}"' EXIT

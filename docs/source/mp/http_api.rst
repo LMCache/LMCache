@@ -2,8 +2,8 @@ HTTP API
 ========
 
 When the MP server is started via ``lmcache server`` (the recommended entry
-point), a FastAPI-based HTTP frontend is exposed alongside the selected ZMQ or
-gRPC request endpoint used by vLLM. This HTTP API is intended for operators,
+point), a FastAPI-based HTTP frontend is exposed alongside the gRPC request
+endpoint used by vLLM. This HTTP API is intended for operators,
 orchestrators (e.g. Kubernetes), and debugging tools — it is **not** on the
 inference data path.
 
@@ -53,6 +53,12 @@ Server Configuration
    * - ``--http-port``
      - ``8080``
      - Port to bind the HTTP server.
+   * - ``--http-log-level``
+     - ``info``
+     - Log level of the HTTP server (uvicorn), including its access log.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - on
+     - Log one line per HTTP request, e.g. every ``/metrics`` scrape.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
@@ -177,6 +183,15 @@ server.
    * - Method
      - Path
      - Purpose
+   * - GET
+     - ``/worker-sets``
+     - List registered sets, e.g. ``{"worker_set_ids":["p1","p2"]}``.
+   * - DELETE
+     - ``/worker-sets/{worker_set_id}``
+     - Unregister a set across enabled transfer modes **only after all
+       its workers have stopped** (see :doc:`request_transport`). URL-encode
+       the ID. Returns ``204`` even if the set is already absent. Retry if a
+       pending registration makes the set reappear.
    * - GET
      - ``/cache/objects``
      - Paginate objects resident in a tier/adapter (query: ``tier``,
@@ -739,7 +754,8 @@ parameter on ``GET /cache/objects`` (``?adapter=<type_name>``) and a body
 field on ``DELETE /cache/objects``. Omit it to target the **primary**
 (first-configured) adapter. When multiple adapters share a ``type_name``,
 the first match wins. Use ``GET /config/adapters`` to learn the valid
-selectors.
+selectors. A delete is addressed by the adapter's medium rather than by the
+adapter itself: see ``DELETE /cache/objects`` below.
 
 Both are intended for operator / admin workflows ("purge this
 user's keys", "show me what's resident", "garbage-collect orphans
@@ -761,6 +777,20 @@ in-flight store/load tasks so an active transfer is never corrupted; L1 deletes
 skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
 off the event loop. When the tier includes L2 the primary (or selected) L2
 adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
+
+An L1 delete covers every L1 manager. An L2 delete is addressed by the memory
+tags (segment and residency, for example local storage or remote storage) of
+the primary or selected adapter, and reaches **every** configured adapter that
+reports the same tags. With one adapter per medium this is the selected
+adapter only; two adapters on the same kind of medium both receive the delete.
+For example, on a node with S3 and Valkey (both remote storage), a delete with
+``"adapter": "s3"`` also deletes the keys from Valkey. A later release is
+planned to extend memory tags, for example with custom extra tags, so that a
+delete can select one adapter exactly. An adapter whose delete fails is logged
+and skipped; the others still receive the delete.
+
+The call only accepts the delete: it does not report which keys were removed.
+Read the outcome from the delete events described below.
 
 Deletion is best effort. It does not wait for or cancel store or write-back
 tasks already in flight for these keys, so such a task can make a key resident
@@ -822,19 +852,24 @@ values must be strings.
 .. code-block:: json
 
     {
-      "deleted": 4,
-      "skipped": 0,
+      "accepted": 4,
       "ok": true
     }
 
-``deleted`` is the total keys removed across the requested tiers (L1 removals
-plus the L2 batch size); ``skipped`` is the L1 keys refused because they were
-locked (non-force only). On an L2 adapter failure the response is still ``200``
-with ``ok=false`` and an ``error`` field carrying the reason.
+``accepted`` is the number of keys handed to the storage for deletion. It is
+not a count of removed keys: a key that is absent, or kept because it is
+locked, is still counted. If the delete raises, the response is still ``200``
+with ``ok=false``, ``accepted`` ``0`` and an ``error`` field carrying the
+reason.
+
+.. note::
+
+   Earlier releases returned ``deleted`` and ``skipped`` counts here. They are
+   gone: deletions are reported only by the delete events.
 
 **HTTP status codes:**
 
-- ``200``: request processed (check ``ok`` for the L2 adapter outcome).
+- ``200``: request accepted (check ``ok``; ``false`` means the delete raised).
 - ``400``: batch exceeds the limit, or a key payload violates an
   ``ObjectKey`` invariant (bad hex, ``@`` in ``model_name``, forbidden
   ``cache_salt`` character).
@@ -858,7 +893,7 @@ with ``ok=false`` and an ``error`` field carrying the reason.
                "tags": {"adapter_revision": "abc123"}}
             ]
         }'
-    # -> {"deleted": 2, "skipped": 0, "ok": true}
+    # -> {"accepted": 1, "ok": true}
 
 ``GET /cache/objects``
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -973,6 +1008,11 @@ configured L2 adapters, so there is no ``?adapter=`` selector.
    * - Field
      - Type
      - Description
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout matching the model and world
+       size. Without an ID, the server prefers the legacy registration, then
+       a single match or equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each ``{"chunk_hash_hex", "model_name", "kv_rank",
@@ -1022,9 +1062,10 @@ no ``request_id`` to poll:
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
   ``world_size`` in the tokens form, or carries more than 10,000 keys.
-- ``503``: engine not initialized, or no layout registered for
-  ``(model_name, world_size)`` — the model has not allocated KV cache on this
-  node yet (start vLLM first).
+- ``503``: engine not initialized, no usable layout, or an unknown or
+  mismatched ``engine_id``. If registrations conflict and there is no legacy
+  entry, pass ``engine_id`` to select one. An explicit ID never falls back
+  to a legacy registration.
 
 .. note::
 

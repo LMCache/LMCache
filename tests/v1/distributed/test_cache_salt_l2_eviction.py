@@ -13,7 +13,6 @@ Drives :class:`L2EvictionController` end-to-end against a real
 """
 
 # Standard
-import os
 import select
 
 # Third Party
@@ -41,6 +40,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import consume_fd
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -78,10 +78,7 @@ def _wait_fd(fd: int, timeout: float = 5.0) -> bool:
     events = poll.poll(timeout * 1000)
     if not events:
         return False
-    try:
-        os.eventfd_read(fd)
-    except BlockingIOError:
-        pass
+    consume_fd(fd)
     return True
 
 
