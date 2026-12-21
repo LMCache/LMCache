@@ -159,16 +159,29 @@ class CPUCacheContext(BaseCacheContext):
         )
 
         # Temporary buffer for transfers (same layout as
-        # GPUCacheContext but on CPU).
+        # GPUCacheContext but on CPU): each object group owns one contiguous
+        # region holding the regions of its kernel groups, in member order.
         self._max_batch_size = 4
-        self.tmp_chunk_group_offsets_: list[int] = [0]
-        for group_idx, group in enumerate(self.kv_layer_groups_manager_.kernel_groups):
-            shape = self.get_kv_buffer_shape(lmcache_tokens_per_chunk, group_idx)
-            byte_size = shape.numel() * group.dtype.itemsize
-            self.tmp_chunk_group_offsets_.append(
-                self.tmp_chunk_group_offsets_[-1] + byte_size
+        manager = self.kv_layer_groups_manager_
+        self.tmp_chunk_group_offsets_: list[int] = [0] * manager.num_kernel_groups
+        self.tmp_chunk_group_sizes_: list[int] = [0] * manager.num_kernel_groups
+        self.tmp_object_group_offsets_: list[tuple[int, int]] = []
+        offset = 0
+        for object_group in manager.object_groups:
+            object_group_start = offset
+            for kernel_group_idx in object_group.kernel_group_indices:
+                group = manager.kernel_groups[kernel_group_idx]
+                shape = self.get_kv_buffer_shape(
+                    lmcache_tokens_per_chunk, kernel_group_idx
+                )
+                byte_size = shape.numel() * group.dtype.itemsize
+                self.tmp_chunk_group_offsets_[kernel_group_idx] = offset
+                self.tmp_chunk_group_sizes_[kernel_group_idx] = byte_size
+                offset += byte_size
+            self.tmp_object_group_offsets_.append(
+                (object_group_start, offset - object_group_start)
             )
-        self.tmp_chunk_bytes_ = self.tmp_chunk_group_offsets_[-1]
+        self.tmp_chunk_bytes_ = offset
         # Buffer lives on CPU; keep the attribute name aligned with the
         # context to avoid GPU-prefixed naming bleeding into a CPU-only
         # class. The public ``get_tmp_gpu_buffer_flat`` method name is
@@ -377,7 +390,7 @@ class CPUCacheContext(BaseCacheContext):
             self.lmcache_tokens_per_chunk, kernel_group_idx
         )
         g_start = self.tmp_chunk_group_offsets_[kernel_group_idx]
-        g_end = self.tmp_chunk_group_offsets_[kernel_group_idx + 1]
+        g_end = g_start + self.tmp_chunk_group_sizes_[kernel_group_idx]
         chunk = self.tmp_chunk_bytes_
         return (
             self.tmp_cpu_buffer_[
@@ -406,23 +419,17 @@ class CPUCacheContext(BaseCacheContext):
             raise ValueError(
                 "batch_idx %d >= max_batch_size %d" % (batch_idx, self.max_batch_size)
             )
-        manager = self.kv_layer_groups_manager_
-        object_group = manager.object_groups[object_group_idx]
-        kg_indices = object_group.kernel_group_indices
-        # Object group spans from the first to the last kernel group's range.
-        g_start = self.tmp_chunk_group_offsets_[kg_indices[0]]
-        g_end = self.tmp_chunk_group_offsets_[kg_indices[-1] + 1]
+        g_start, g_size = self.tmp_object_group_offsets_[object_group_idx]
         chunk = self.tmp_chunk_bytes_
-        return self.tmp_cpu_buffer_[
-            batch_idx * chunk + g_start : batch_idx * chunk + g_end
-        ]
+        start = batch_idx * chunk + g_start
+        return self.tmp_cpu_buffer_[start : start + g_size]
 
     def get_tmp_chunk_gpu_buffer(self, group_idx: int = 0) -> torch.Tensor:
         """Returns a typed view of the temp buffer for one chunk."""
         group = self.kv_layer_groups_manager_.kernel_groups[group_idx]
         shape = self.get_kv_buffer_shape(self.lmcache_tokens_per_chunk, group_idx)
         start = self.tmp_chunk_group_offsets_[group_idx]
-        end = self.tmp_chunk_group_offsets_[group_idx + 1]
+        end = start + self.tmp_chunk_group_sizes_[group_idx]
         return self.tmp_cpu_buffer_[start:end].view(group.dtype).view(shape)
 
     def get_tmp_chunk_gpu_buffer_batched(
@@ -436,7 +443,7 @@ class CPUCacheContext(BaseCacheContext):
         group = self.kv_layer_groups_manager_.kernel_groups[group_idx]
         shape = self.get_kv_buffer_shape(self.lmcache_tokens_per_chunk, group_idx)
         g_start = self.tmp_chunk_group_offsets_[group_idx]
-        g_end = self.tmp_chunk_group_offsets_[group_idx + 1]
+        g_end = g_start + self.tmp_chunk_group_sizes_[group_idx]
         chunk = self.tmp_chunk_bytes_
         return [
             self.tmp_cpu_buffer_[i * chunk + g_start : i * chunk + g_end]
