@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Optional, cast
 import asyncio
 import threading
+import time
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
@@ -296,10 +297,19 @@ class BigtableL2Adapter(L2AdapterInterface):
     daemon thread.
 
     Locking: client-side refcount in ``_locked_keys``.
-    Circuit breaker: disables the adapter after consecutive connection failures.
+    Circuit breaker: after ``max_connection_failures`` consecutive
+    connection-class errors, ``connection_disabled`` is set and tasks
+    short-circuit for ``circuit_cooldown_s`` seconds. Once the cooldown
+    elapses, one store/lookup/load task is admitted as a half-open probe
+    while concurrent callers continue to fail fast; a successful backend
+    response closes the circuit and restores health, while a connection
+    error re-arms the cooldown.
     """
 
-    max_connection_failures = 3
+    #: Consecutive connection-class failures before the circuit opens.
+    max_connection_failures: int = 3
+    #: Seconds between half-open probe requests while the circuit is open.
+    circuit_cooldown_s: float = 30.0
 
     def __init__(self, config: BigtableL2AdapterConfig):
         """Initializes the instance.
@@ -343,9 +353,15 @@ class BigtableL2Adapter(L2AdapterInterface):
         self._key_sizes: dict[ObjectKey, int] = {}
         self._object_size_cache: dict[str, int] = {}
 
-        # Circuit breaker
+        # Circuit breaker state (guarded by ``self._lock``).
+        # Invariant: when ``_connection_disabled`` is False,
+        # ``_disabled_until`` is 0.0. When True, ``_disabled_until`` is the
+        # ``time.monotonic()`` deadline before which tasks fail fast; once
+        # elapsed, one store/lookup/load task re-arms the deadline and runs
+        # as a half-open probe.
         self._connection_failures = 0
         self._connection_disabled = False
+        self._disabled_until = 0.0
 
         self._lock = threading.Lock()
 
@@ -429,7 +445,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
                 disabled = True
             else:
@@ -465,7 +481,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
                 disabled = True
             else:
@@ -510,7 +526,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
                 disabled = True
             else:
@@ -636,13 +652,31 @@ class BigtableL2Adapter(L2AdapterInterface):
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
+    def _should_short_circuit_locked(self) -> bool:
+        """Return whether the caller should fail fast under the circuit breaker.
+
+        Caller must hold ``self._lock``. When the circuit is open and the
+        cooldown has elapsed, re-arms ``_disabled_until`` and returns ``False``
+        so a single caller proceeds as a half-open probe while concurrent
+        callers continue failing fast.
+        """
+        if not self._connection_disabled:
+            return False
+        now = time.monotonic()
+        if now < self._disabled_until:
+            return True
+        self._disabled_until = now + self.circuit_cooldown_s
+        return False
+
     def _record_connection_outcome(self, exc: Optional[BaseException]) -> None:
         """Update circuit breaker status based on operation outcome."""
         with self._lock:
             if exc is None:
-                if self._connection_failures > 0:
+                if self._connection_failures > 0 or self._connection_disabled:
                     logger.info("BigtableL2Adapter connection recovered")
                 self._connection_failures = 0
+                self._connection_disabled = False
+                self._disabled_until = 0.0
                 return
             if not _is_connection_error(exc):
                 return
@@ -653,12 +687,20 @@ class BigtableL2Adapter(L2AdapterInterface):
                 self.max_connection_failures,
                 exc,
             )
-            if self._connection_failures >= self.max_connection_failures:
+            if (
+                self._connection_failures >= self.max_connection_failures
+                or self._connection_disabled
+            ):
+                was_disabled = self._connection_disabled
                 self._connection_disabled = True
-                logger.error(
-                    "BigtableL2Adapter disabled after %d consecutive failures",
-                    self.max_connection_failures,
-                )
+                self._disabled_until = time.monotonic() + self.circuit_cooldown_s
+                if not was_disabled:
+                    logger.error(
+                        "BigtableL2Adapter disabled after %d consecutive "
+                        "failures; probing every %.1fs",
+                        self._connection_failures,
+                        self.circuit_cooldown_s,
+                    )
 
     # ------------------------------------------------------------------
     # Internal Coroutines
@@ -686,6 +728,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         newly_stored_keys = []
         newly_stored_sizes = []
         last_error: Optional[BaseException] = None
+        performed_remote_io = False
 
         try:
             table = await self._get_table()
@@ -737,6 +780,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                 valid_keys_data.append((row_key, obj.byte_array))
 
             if indexed:
+                performed_remote_io = True
                 if sharding_enabled:
 
                     async def write_sharded_key(rk, byte_array):
@@ -756,9 +800,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                                 rk_str,
                             )
                             return ValueError("Shard size exceeds cell limit")
-
-                        # Standard
-                        import time
 
                         timestamp = (time.time_ns() // 1000000) * 1000
 
@@ -892,7 +933,8 @@ class BigtableL2Adapter(L2AdapterInterface):
             success = False
             last_error = e
 
-        self._record_connection_outcome(last_error)
+        if performed_remote_io or last_error is not None:
+            self._record_connection_outcome(last_error)
 
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(

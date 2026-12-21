@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 import asyncio
 import ctypes
 import threading
+import time
 import xml.etree.ElementTree as ET
 
 if TYPE_CHECKING:
@@ -379,9 +380,12 @@ class S3L2Adapter(L2AdapterInterface):
     a concurrent load is about to read.
 
     Circuit breaker: after ``max_connection_failures`` consecutive
-    connection-class errors, ``connection_disabled`` is set; all
-    subsequent submits short-circuit and record failure without
-    touching S3.
+    connection-class errors, ``connection_disabled`` is set and requests
+    short-circuit for ``circuit_cooldown_s`` seconds. Once the cooldown
+    elapses, one store/lookup/load task is admitted as a half-open probe
+    while concurrent callers continue to fail fast; a successful backend
+    response closes the circuit and restores health, while a connection
+    error re-arms the cooldown.
 
     Load sizes: a key counts as loaded only when the object delivered
     exactly ``obj.get_size()`` bytes. A GET body that would run past the
@@ -390,7 +394,10 @@ class S3L2Adapter(L2AdapterInterface):
     alone; the adapter only forgets its cached size for that key.
     """
 
-    max_connection_failures = 3
+    #: Consecutive connection-class failures before the circuit opens.
+    max_connection_failures: int = 3
+    #: Seconds between half-open probe requests while the circuit is open.
+    circuit_cooldown_s: float = 30.0
 
     def __init__(self, config: S3L2AdapterConfig):
         super().__init__(max_capacity_bytes=int(config.max_capacity_gb * (1024**3)))
@@ -466,9 +473,15 @@ class S3L2Adapter(L2AdapterInterface):
         # Cached HEAD-verified object sizes (keyed by S3 object name).
         self._object_size_cache: dict[str, int] = {}
 
-        # Circuit breaker state.
+        # Circuit breaker state (guarded by ``self._lock``).
+        # Invariant: when ``_connection_disabled`` is False,
+        # ``_disabled_until`` is 0.0. When True, ``_disabled_until`` is the
+        # ``time.monotonic()`` deadline before which tasks fail fast; once
+        # elapsed, one store/lookup/load task re-arms the deadline and runs
+        # as a half-open probe.
         self._connection_failures = 0
         self._connection_disabled = False
+        self._disabled_until = 0.0
 
         self._lock = threading.Lock()
 
@@ -519,7 +532,7 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
                 disabled = True
             else:
@@ -551,7 +564,7 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
                 disabled = True
             else:
@@ -593,7 +606,7 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._should_short_circuit_locked():
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
                 disabled = True
             else:
@@ -982,13 +995,31 @@ class S3L2Adapter(L2AdapterInterface):
         )
         return s3_req, body_chunks, captured
 
+    def _should_short_circuit_locked(self) -> bool:
+        """Return whether the caller should fail fast under the circuit breaker.
+
+        Caller must hold ``self._lock``. When the circuit is open and the
+        cooldown has elapsed, re-arms ``_disabled_until`` and returns ``False``
+        so a single caller proceeds as a half-open probe while concurrent
+        callers continue failing fast.
+        """
+        if not self._connection_disabled:
+            return False
+        now = time.monotonic()
+        if now < self._disabled_until:
+            return True
+        self._disabled_until = now + self.circuit_cooldown_s
+        return False
+
     def _record_connection_outcome(self, error_msg: Optional[str]) -> None:
         """Update the circuit breaker under the lock."""
         with self._lock:
             if error_msg is None:
-                if self._connection_failures > 0:
+                if self._connection_failures > 0 or self._connection_disabled:
                     logger.info("S3L2Adapter connection recovered")
                 self._connection_failures = 0
+                self._connection_disabled = False
+                self._disabled_until = 0.0
                 return
             if not _is_connection_error(error_msg):
                 return
@@ -999,12 +1030,20 @@ class S3L2Adapter(L2AdapterInterface):
                 self.max_connection_failures,
                 error_msg,
             )
-            if self._connection_failures >= self.max_connection_failures:
+            if (
+                self._connection_failures >= self.max_connection_failures
+                or self._connection_disabled
+            ):
+                was_disabled = self._connection_disabled
                 self._connection_disabled = True
-                logger.error(
-                    "S3L2Adapter disabled after %d consecutive connection failures",
-                    self.max_connection_failures,
-                )
+                self._disabled_until = time.monotonic() + self.circuit_cooldown_s
+                if not was_disabled:
+                    logger.error(
+                        "S3L2Adapter disabled after %d consecutive connection "
+                        "failures; probing every %.1fs",
+                        self._connection_failures,
+                        self.circuit_cooldown_s,
+                    )
 
     # ------------------------------------------------------------------
     # Internal: coroutines
@@ -1071,7 +1110,8 @@ class S3L2Adapter(L2AdapterInterface):
                 newly_stored_keys.append(key)
                 newly_stored_sizes.append(size)
 
-        self._record_connection_outcome(last_error if not success else None)
+        if indexed:
+            self._record_connection_outcome(last_error if not success else None)
 
         bytes_transferred = sum(newly_stored_sizes)
         with self._lock:
@@ -1127,29 +1167,31 @@ class S3L2Adapter(L2AdapterInterface):
                 combined.append(next(real_iter))
 
         last_error: Optional[str] = None
-        any_success = False
+        any_remote_response = False
 
-        for i, (key, key_str, captured, result) in enumerate(
-            zip(keys, key_strings, captured_list, combined, strict=True)
+        for i, (key, key_str, fut, captured, result) in enumerate(
+            zip(keys, key_strings, futures, captured_list, combined, strict=True)
         ):
             status = captured.get("status")
             length = captured.get("len")
             if isinstance(result, Exception):
                 # Non-200 surfaces as finished_future exception.
-                # 404 is an expected not-found.
+                # 404 is an expected not-found, and still proves S3 responded.
                 if status == 404:
+                    any_remote_response = True
                     continue
                 last_error = str(result)
                 continue
             # result is None (cached) or None (success returned by future).
             if status == 200 and length is not None and length > 0:
                 bitmap.set(i)
-                any_success = True
+                if fut is not None:
+                    any_remote_response = True
                 with self._lock:
                     self._object_size_cache[key_str] = length
                     self._locked_keys[key] += 1
 
-        if any_success:
+        if any_remote_response:
             self._record_connection_outcome(None)
         elif last_error is not None:
             self._record_connection_outcome(last_error)
