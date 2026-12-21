@@ -8,7 +8,7 @@ These files back two Buildkite pipelines on the maintainer-provisioned
 | `unit-tests-musa` | `unittests/buildkite-pipeline.yml` | `unittests/pipeline.yml` |
 | `musa-mp-test` | `multiprocess/buildkite-pipeline.yml` | `multiprocess/pipeline.yml` |
 
-The unit, vLLM, and SGLang steps use the MUSA container wrapper at
+The unit and multiprocess matrix steps use the MUSA container wrapper at
 `.buildkite/k3_tests/musa/run-in-container.sh`. Serving checks deliberately
 run through the shared multiprocess harness. There is no MUSA-specific serving
 client or server lifecycle.
@@ -27,10 +27,10 @@ The unit and multiprocess hardware jobs share the
 device to a job unless the pipeline and workload are explicitly updated for
 multi-device coverage.
 
-The multiprocess pipeline contains:
-
-- a vLLM serving step using the shared `lm_eval` workload;
-- an SGLang serving step using the same workload and the SGLang adapter.
+The multiprocess pipeline contains one matrix step with `vllm` and `sglang`
+engine values. Both matrix jobs use the shared `lm_eval` workload and the same
+MUSA container wrapper; the matrix value selects the vendor image and engine
+adapter.
 
 The vLLM and SGLang steps use separate images because their engine
 dependencies differ. The test contract is shared:
@@ -62,7 +62,7 @@ trivial unless `force-ci` is used.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MUSA_CI_IMAGE` | vendor vLLM image | Override the unit/vLLM image |
+| `MUSA_CI_IMAGE` | `registry.mthreads.com/mcctest/vllm-openai:v0.32.0-amd64-ph1-musa5.2.0-daily-20261219` | Override the unit/vLLM image |
 | `MUSA_CI_PYTHON` | `python3` | Python executable inside the image |
 | `TEST_SELECTOR` | unset | Pytest `-k` selector for unit tests |
 | `MODEL` | `/models/Qwen3-0.6B` | Model used by shared multiprocess workloads |
@@ -88,9 +88,10 @@ The agent must provide:
 
 The wrapper mounts the checkout read-only, copies it to an ephemeral container
 directory, installs the current requirements around the image's pinned
-TorchMUSA stack, and rebuilds LMCache with `BUILD_WITH_MUSA=1`. Artifacts are
-written under `musa-ci-artifacts/`. Serving logs are copied there on container
-exit, including on startup failure, before ownership is restored.
+TorchMUSA stack, installs `musa-aiter==0.5.0`, and rebuilds LMCache with
+`BUILD_WITH_MUSA=1`. Artifacts are written under `musa-ci-artifacts/`. Serving
+logs are copied there on container exit, including on startup failure, before
+ownership is restored.
 
 ## Buildkite UI snippets
 

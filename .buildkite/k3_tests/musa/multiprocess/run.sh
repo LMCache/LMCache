@@ -35,7 +35,7 @@ export MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-${MUSA_E2E_STARTUP_TIMEOUT:-600}}"
 unset CUDA_VISIBLE_DEVICES || true
 
 bootstrap_musa_ci
-"${INSTALL_CMD[@]}" 'lm-eval[api]'
+"${INSTALL_CMD[@]}" 'lm-eval[api]' 'musa-aiter==0.5.0'
 
 # Skip the shared entry point's engine installation; the vendor image owns it.
 exec bash "${REPO_ROOT}/.buildkite/k3_tests/multiprocess/scripts/run-single-test.sh" "${MODE}"

@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 MODE="${1:-}"
-VLLM_IMAGE="${MUSA_CI_IMAGE:-sh-harbor.mthreads.com/ai-kv/kuae-lmcache-vllm-ci:latest}"
+VLLM_IMAGE="${MUSA_CI_IMAGE:-registry.mthreads.com/mcctest/vllm-openai:v0.32.0-amd64-ph1-musa5.2.0-daily-20261219}"
 SGLANG_IMAGE="sh-harbor.mthreads.com/ai-kv/kuae-lmcache-sglang-ci:latest"
 IMAGE=""
 ARTIFACT_PATH="${MUSA_CI_ARTIFACT_DIR:-musa-ci-artifacts}"
@@ -95,7 +95,6 @@ for optional_variable in \
     SGLANG_MEM_FRACTION_STATIC \
     LMCACHE_METRIC_SETTLE_TIMEOUT_SECONDS \
     LMCACHE_METRIC_POLL_INTERVAL_SECONDS; do
->>>>>>> 21dfa0963 (ci: reuse shared serving tests for MUSA)
     if [[ -n "${!optional_variable:-}" ]]; then
         DOCKER_ENV_ARGS+=(-e "${optional_variable}=${!optional_variable}")
     fi
