@@ -17,7 +17,9 @@ import urllib.error
 import urllib.request
 
 PROTECTED_BRANCHES = {"dev", "main", "master"}
+CANCELLABLE_GHA_STATES = {"in_progress", "queued", "waiting", "pending", "requested"}
 CANCELLABLE_BK_STATES = {"running", "scheduled", "failing", "creating"}
+MAX_API_PAGES = 20
 JsonValue = dict[str, object] | list[object] | str | None
 
 
@@ -159,6 +161,8 @@ def cancel_github_actions(
     token: str,
     current_run_id: str | None,
     pr_number: str | None = None,
+    head_repo: str | None = None,
+    head_branch: str | None = None,
     dry_run: bool = False,
     reason: str = "",
 ) -> list[dict[str, object]]:
@@ -170,6 +174,8 @@ def cancel_github_actions(
         token: GitHub token with actions:write permission.
         current_run_id: Current workflow run ID to exclude from cancellation.
         pr_number: Optional PR number to filter matching runs.
+        head_repo: Expected head repository full_name when pull_requests is empty.
+        head_branch: Expected head branch name when pull_requests is empty.
         dry_run: When True, log planned cancellations without mutating.
         reason: Human-readable cancellation reason for logs.
 
@@ -183,31 +189,44 @@ def cancel_github_actions(
     cancelled: list[dict[str, object]] = []
     runs: list[dict[str, object]] = []
     norm_pr = _normalize_pr_number(pr_number)
+    norm_head_repo = head_repo.strip() if head_repo else None
+    norm_head_branch = head_branch.strip() if head_branch else None
 
-    for status in ("in_progress", "queued"):
+    # Query once without status filter so runs transitioning queued -> in_progress
+    # between paginated requests are not missed; filter status client-side.
+    for page in range(1, MAX_API_PAGES + 1):
         url = (
             f"https://api.github.com/repos/{repo}/actions/runs"
-            f"?head_sha={commit_sha}&status={status}&per_page=100"
+            f"?head_sha={commit_sha}&event=pull_request&per_page=100&page={page}"
         )
         status_code, resp = _http_request(url, token=token, auth_header_prefix="token ")
         if status_code in (401, 403):
             _emit_warning(
-                f"GitHub token unauthorized (HTTP {status_code}) listing {status} runs."
+                f"GitHub token unauthorized (HTTP {status_code}) listing PR runs."
             )
-            continue
+            break
         if status_code != 200 or not isinstance(resp, dict):
             print(
-                f"  [WARN] Failed to list GHA {status} runs "
+                f"  [WARN] Failed to list GHA runs page {page} "
                 f"(HTTP {status_code}): {resp}"
             )
-            continue
+            break
         raw_runs = resp.get("workflow_runs")
-        if isinstance(raw_runs, list):
-            runs.extend(r for r in raw_runs if isinstance(r, dict))
+        if not isinstance(raw_runs, list):
+            break
+        runs.extend(r for r in raw_runs if isinstance(r, dict))
+        total_count = resp.get("total_count")
+        if len(raw_runs) < 100 or (
+            isinstance(total_count, int) and len(runs) >= total_count
+        ):
+            break
 
     unique_runs = {str(r.get("id")): r for r in runs if r.get("id")}
 
     for run_id_str, run in unique_runs.items():
+        if run.get("status") not in CANCELLABLE_GHA_STATES:
+            continue
+
         if current_run_id and run_id_str == str(current_run_id):
             print(
                 f"  -> Skipping current runner run ID: {run_id_str} ({run.get('name')})"
@@ -229,18 +248,43 @@ def cancel_github_actions(
             if isinstance(raw_prs, list)
             else []
         )
-        if norm_pr and run_prs:
-            pr_nums = {
-                str(p.get("number")) for p in run_prs if p.get("number") is not None
-            }
-            if pr_nums and norm_pr not in pr_nums:
-                print(
-                    f"  -> Skipping run {run_id_str} for PR(s) {sorted(pr_nums)} "
-                    f"(expected PR #{norm_pr})"
-                )
-                continue
-
         branch = run.get("head_branch")
+        head_repo_obj = run.get("head_repository")
+        run_head_repo = (
+            head_repo_obj.get("full_name") if isinstance(head_repo_obj, dict) else None
+        )
+
+        if norm_pr:
+            if run_prs:
+                pr_nums = {
+                    str(p.get("number")) for p in run_prs if p.get("number") is not None
+                }
+                if pr_nums and norm_pr not in pr_nums:
+                    print(
+                        f"  -> Skipping run {run_id_str} for PR(s) {sorted(pr_nums)} "
+                        f"(expected PR #{norm_pr})"
+                    )
+                    continue
+                if not pr_nums:
+                    print(
+                        f"  -> Skipping run {run_id_str}: pull_requests missing numbers"
+                    )
+                    continue
+            else:
+                # GitHub often returns pull_requests: [] even for pull_request runs.
+                # Verify exact head_repository + head_branch match or fail closed.
+                if (
+                    not norm_head_repo
+                    or not norm_head_branch
+                    or run_head_repo != norm_head_repo
+                    or branch != norm_head_branch
+                ):
+                    print(
+                        f"  -> Skipping run {run_id_str}: cannot verify PR #{norm_pr} "
+                        f"(head_repo={run_head_repo!r}, head_branch={branch!r})"
+                    )
+                    continue
+
         if branch in PROTECTED_BRANCHES and not run_prs:
             print(f"  -> Skipping protected branch {branch}: run {run_id_str}")
             continue
@@ -317,23 +361,32 @@ def cancel_buildkite_builds(
     cancelled: list[dict[str, object]] = []
     norm_pr = _normalize_pr_number(pr_number)
 
-    url = (
-        f"https://api.buildkite.com/v2/organizations/{org}/builds"
-        f"?commit={commit_sha}&per_page=100"
+    state_params = "&".join(
+        f"state[]={state}" for state in sorted(CANCELLABLE_BK_STATES)
     )
-    status_code, resp = _http_request(url, token=token)
-    if status_code in (401, 403):
-        _emit_warning(
-            f"Buildkite token unauthorized (HTTP {status_code}) listing builds."
+    builds: list[dict[str, object]] = []
+    for page in range(1, MAX_API_PAGES + 1):
+        url = (
+            f"https://api.buildkite.com/v2/organizations/{org}/builds"
+            f"?commit={commit_sha}&{state_params}&per_page=100&page={page}"
         )
-        return cancelled
-    if status_code != 200 or not isinstance(resp, list):
-        print(f"  [WARN] Failed to list Buildkite builds (HTTP {status_code}): {resp}")
-        return cancelled
+        status_code, resp = _http_request(url, token=token)
+        if status_code in (401, 403):
+            _emit_warning(
+                f"Buildkite token unauthorized (HTTP {status_code}) listing builds."
+            )
+            return cancelled
+        if status_code != 200 or not isinstance(resp, list):
+            print(
+                f"  [WARN] Failed to list Buildkite builds page {page} "
+                f"(HTTP {status_code}): {resp}"
+            )
+            break
+        builds.extend(b for b in resp if isinstance(b, dict))
+        if len(resp) < 100:
+            break
 
-    for build in resp:
-        if not isinstance(build, dict):
-            continue
+    for build in builds:
         state = build.get("state")
         if state not in CANCELLABLE_BK_STATES:
             continue
@@ -429,6 +482,16 @@ def main() -> int:
         help="Pull request number to scope GHA and Buildkite cancellation",
     )
     parser.add_argument(
+        "--head-repo",
+        default=os.environ.get("HEAD_REPOSITORY"),
+        help="Expected PR head repository full_name (fallback when pull_requests=[])",
+    )
+    parser.add_argument(
+        "--head-branch",
+        default=os.environ.get("HEAD_BRANCH") or os.environ.get("GITHUB_HEAD_REF"),
+        help="Expected PR head branch name (fallback when pull_requests=[])",
+    )
+    parser.add_argument(
         "--repo",
         default=os.environ.get("GITHUB_REPOSITORY", "LMCache/LMCache"),
         help="GitHub repository owner/name (default: LMCache/LMCache)",
@@ -502,6 +565,8 @@ def main() -> int:
                 token=gh_token,
                 current_run_id=args.current_run_id,
                 pr_number=args.pr_number,
+                head_repo=args.head_repo,
+                head_branch=args.head_branch,
                 dry_run=args.dry_run,
                 reason=args.reason,
             )
