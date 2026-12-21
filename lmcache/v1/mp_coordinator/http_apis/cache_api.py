@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 # First Party
+from lmcache.v1.mp_coordinator.access import require_salts
 from lmcache.v1.mp_coordinator.controllers.prefetch_manager import PrefetchManager
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
@@ -56,9 +57,11 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
         sequence was shorter than one chunk -- ``status`` ``"noop"``).
 
     Raises:
-        HTTPException: 404 if ``instance_id`` is not registered; 502 if the
+        HTTPException: 403 if the caller may not use a salt the request
+            names; 404 if ``instance_id`` is not registered; 502 if the
             target server is unreachable or rejects the submit.
     """
+    require_salts(request, body.cache_salts())
     ctx = get_context(request)
     prefetch = ctx.controllers.get(PrefetchManager)
     target = ctx.views.get(InstanceRegistry).get(body.instance_id)
@@ -74,6 +77,7 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
             target=target,
             http_client=get_outbound_client(request),
             body=_forwarded_prefetch_body(body),
+            cache_salts=frozenset(body.cache_salts()),
         )
     except httpx.HTTPError as exc:
         raise HTTPException(
@@ -97,7 +101,8 @@ async def get_prefetch_status(
 
     The warm holds no lock, so this poll only reports progress; the first poll
     that observes completion drops the job on the server (exactly-once). Poll
-    until ``"completed"``.
+    until ``"completed"``. A tracked prefetch may be polled only by a caller
+    allowed on its salts; an untracked one is left to the server.
 
     Args:
         instance_id: The MP server the prefetch was submitted to.
@@ -108,11 +113,15 @@ async def get_prefetch_status(
         ``pending`` / ``completed``, or 404 for an unknown id).
 
     Raises:
-        HTTPException: 404 if ``instance_id`` is not registered; 502 if the
-            target server is unreachable.
+        HTTPException: 403 if the caller may not use the prefetch's salts;
+            404 if ``instance_id`` is not registered; 502 if the target
+            server is unreachable.
     """
     ctx = get_context(request)
     prefetch = ctx.controllers.get(PrefetchManager)
+    cache_salts = prefetch.submitted_salts(instance_id, request_id)
+    if cache_salts is not None:
+        require_salts(request, cache_salts)
     target = ctx.views.get(InstanceRegistry).get(instance_id)
     if target is None:
         raise HTTPException(

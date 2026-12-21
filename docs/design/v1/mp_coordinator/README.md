@@ -52,6 +52,11 @@ and POSTs / DELETEs to that mp server's **specific** existing endpoint
 command channel and no per-instance connection state — just an HTTP call to
 the relevant resource.
 
+With `--api-key-file` set, every route except the public ones (`/healthz` by
+default) needs the fleet key. A controller that implements `AccessProvider` can
+also admit per-tenant keys, only on the routes it lists and only on the
+tenant's own `cache_salt`. See [tenant_access.md](tenant_access.md).
+
 ## Layout
 
 ```
@@ -86,6 +91,7 @@ lmcache/v1/mp_coordinator/
     eviction_http_api.py    # the /quota, /cache/pins and /cache/delete endpoints it owns
     prefetch_manager.py # dispatches warm prefetch to a named MP server
   http_routes.py        # HttpRoutes: a controller registering its own endpoints
+  access.py             # Caller, AccessProvider, route checks (see tenant_access.md)
   http_apis/
     __init__.py
     dependencies.py     # shared FastAPI dependencies (registry, key directory, ...)

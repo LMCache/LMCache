@@ -20,6 +20,7 @@ structurally:
 | `consume` | `CacheEventConsumer` | subscribes you to the cache-event fan-out |
 | `get_durable_components` | `Durability` | routes your state to an artifact |
 | `get_routers` | `HttpRoutes` | mounts your endpoints on the coordinator |
+| `resolve_key`, `tenant_routes`, `allows_salt`, `can_manage` | `AccessProvider` | lets keys other than the fleet key in ([tenant_access.md](../tenant_access.md)); at most one |
 
 A controller implementing none of them declares none, and a class outside
 these packages can still satisfy any -- which is why the ingest gate is
