@@ -1178,3 +1178,44 @@ def test_the_spec_salt_reaches_the_key(worker_with_transfer_context):
     )
 
     assert key.cache_salt == "tenant-a"
+
+
+def test_atom_create_recorded_event_comes_from_the_transfer_context(
+    worker_with_transfer_context: tuple[
+        AtomMPWorkerAdapter, MagicMock, dict[str, torch.Tensor]
+    ],
+) -> None:
+    """ATOM records on the context's events, so it gets the reusable ones."""
+    worker, transfer_context, caches = worker_with_transfer_context
+    worker.register_kv_caches(caches, engine_group_infos=_atom_groups())
+    event = _FakeEvent()
+    transfer_context.create_recorded_event.return_value = event
+
+    assert worker.create_recorded_event() is event
+    transfer_context.create_recorded_event.assert_called_once_with()
+
+
+def test_atom_create_recorded_event_while_unhealthy_returns_none(
+    worker_with_transfer_context: tuple[
+        AtomMPWorkerAdapter, MagicMock, dict[str, torch.Tensor]
+    ],
+) -> None:
+    """No event while the submit methods would drop the request anyway."""
+    worker, transfer_context, caches = worker_with_transfer_context
+    worker.register_kv_caches(caches, engine_group_infos=_atom_groups())
+    _FakeHeartbeatThread.instances[0].mark_unhealthy()
+
+    assert worker.create_recorded_event() is None
+    transfer_context.create_recorded_event.assert_not_called()
+
+
+def test_atom_create_recorded_event_requires_registration(
+    worker_with_transfer_context: tuple[
+        AtomMPWorkerAdapter, MagicMock, dict[str, torch.Tensor]
+    ],
+) -> None:
+    """Before registration the adapter is not healthy and hands out nothing."""
+    worker, transfer_context, _ = worker_with_transfer_context
+
+    assert worker.create_recorded_event() is None
+    transfer_context.create_recorded_event.assert_not_called()

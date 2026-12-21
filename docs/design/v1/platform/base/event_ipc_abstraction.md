@@ -137,6 +137,21 @@ backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
 
+`export_event` keeps the last 2048 exported events alive, so that a peer can
+still import a handle after the exporter dropped its own reference. An event
+that leaves this ring is dropped on a background thread
+(`lmcache-event-release`), not on the thread that exports the next event:
+destroying an interprocess event can block until all of the process's work on
+the device has drained (ROCm 7.2, `~IPCEvent` -> `ihipHostUnregister` ->
+`SyncAllStreams`, ROCm/rocm-systems#7520), and that thread is the engine's
+forward thread on the worker and a transfer thread on the server. The destroy
+still waits for the device, and other threads' HIP calls can wait behind it, so
+this removes the stall only where the device has idle gaps. With reuse on
+(`event_reuse.py`), a pooled event that leaves the ring is not destroyed,
+because the pool still holds it. At interpreter exit the release thread drops what it holds
+and is joined, so no event is destroyed on it while the device runtime shuts
+down.
+
 ### ROCm backend
 
 ROCm uses `RocmEventIPCBackend` by default, which reuses events where the
@@ -203,6 +218,8 @@ Reuse needs both processes, so it is agreed at registration:
 
 The server's completion events, the events of the SDK ring and the events an
 engine creates without its transfer context stay one per transfer.
+The vLLM and SGLang connectors take their events from the transfer context,
+and so can ATOM through `AtomMPWorkerAdapter.create_recorded_event()`.
 
 Invariants:
 
