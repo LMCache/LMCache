@@ -20,6 +20,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig, get_configured_capacity_bytes
+from lmcache.v1.distributed import pending_fill
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
@@ -459,7 +460,7 @@ class BaseL1Manager(L1ManagerInterface):
             successful_keys.append(key)
 
         freed_meta = [self._object_meta(obj) for obj in need_to_free]
-        self._memory_manager.free(need_to_free)
+        self._free(need_to_free)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_read_finished(successful_keys)
@@ -575,7 +576,7 @@ class BaseL1Manager(L1ManagerInterface):
 
             # Free the memory if partial allocation succeeded
             if allocated_objs:
-                self._memory_manager.free(allocated_objs)
+                self._free(allocated_objs)
 
         else:
             for (key, is_temp), mem_obj in zip(
@@ -664,7 +665,7 @@ class BaseL1Manager(L1ManagerInterface):
                 notification_keys.append(key)
                 notification_keys_meta.append(self._object_meta(entry.memory_obj))
 
-        self._memory_manager.free(discarded)
+        self._free(discarded)
 
         if notification_keys:
             for listener in self._registered_listeners:
@@ -749,7 +750,7 @@ class BaseL1Manager(L1ManagerInterface):
                 entry.read_lock.lock()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
 
-        self._memory_manager.free(discarded)
+        self._free(discarded)
         if resident_keys:
             self._report_read_reserved(resident_keys)
 
@@ -874,7 +875,7 @@ class BaseL1Manager(L1ManagerInterface):
             if key not in self._objects and key not in self._staging:
                 gone_keys.append(key)
 
-        self._memory_manager.free(discarded)
+        self._free(discarded)
         self._report_staging_gone(gone_keys)
         return ret
 
@@ -918,7 +919,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_keys = list(self._objects.keys())
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             all_meta = [self._object_meta(obj) for obj in all_memory_objs]
-            self._memory_manager.free(all_memory_objs)
+            self._free(all_memory_objs)
             self._objects.clear()
             self._prefetch_locked.clear()
             for listener in self._registered_listeners:
@@ -1103,7 +1104,7 @@ class BaseL1Manager(L1ManagerInterface):
             all_memory_objs = [entry.memory_obj for entry in self._objects.values()]
             for per_tag in self._staging.values():
                 all_memory_objs.extend(staged.memory_obj for staged in per_tag.values())
-            self._memory_manager.free(all_memory_objs)
+            self._free(all_memory_objs)
             self._objects.clear()
             self._staging.clear()
             self._staging_bytes = 0
@@ -1295,7 +1296,7 @@ class BaseL1Manager(L1ManagerInterface):
                     tag,
                 )
             freed.append(self._pop_staging(key, tag).memory_obj)
-        self._memory_manager.free(freed)
+        self._free(freed)
         return len(freed)
 
     def _report_read_reserved(self, keys: list[ObjectKey]) -> None:
@@ -1328,7 +1329,7 @@ class BaseL1Manager(L1ManagerInterface):
         """Free ``objs`` and report ``keys`` as deleted to listeners and
         the event bus."""
         freed_meta = [self._object_meta(obj) for obj in objs]
-        self._memory_manager.free(objs)
+        self._free(objs)
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_deleted_by_manager(keys)
@@ -1338,6 +1339,10 @@ class BaseL1Manager(L1ManagerInterface):
                 metadata={"l1_tag": self._config.tag, "keys": keys, "meta": freed_meta},
             )
         )
+
+    def _free(self, objs: list[MemoryObj]) -> None:
+        # A pipelined L2 load may still be writing a discarded staging object.
+        pending_fill.free_after_fill(objs, self._memory_manager.free)
 
     def _object_meta(self, memory_obj: MemoryObj) -> L1ObjectMeta:
         """Build the listener-facing metadata for one resident object."""
