@@ -8,11 +8,14 @@ C++ IStorageConnector interface, so no Redis or C++ build is needed.
 
 # Standard
 from types import ModuleType
+from typing import Iterator
 import ctypes
+import logging
 import os
 import select
 import sys
 import threading
+import time
 
 # Third Party
 import pytest
@@ -43,6 +46,61 @@ from lmcache.v1.platform import consume_fd, create_event_notifier
 _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
+
+_FS_NATIVE_LOGGER = "lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter"
+
+
+def _install_fake_fs_client(
+    monkeypatch: pytest.MonkeyPatch, disk_block_size: int = 0
+) -> None:
+    """Make the fs_native factory build a fake client that reports
+    ``disk_block_size``."""
+
+    class _FakeFSClient:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+            self.read_fd, self.write_fd = os.pipe()
+
+        def event_fd(self) -> int:
+            return self.read_fd
+
+        def read_budget_bytes(self) -> int:
+            """Report what the real client does with no read pool."""
+            return 0
+
+        def disk_block_size(self) -> int:
+            return disk_block_size
+
+        def close(self) -> None:
+            os.close(self.read_fd)
+            os.close(self.write_fd)
+
+    fake_module = ModuleType("lmcache.lmcache_fs")
+    monkeypatch.setattr(fake_module, "LMCacheFSClient", _FakeFSClient, raising=False)
+    monkeypatch.setitem(sys.modules, "lmcache.lmcache_fs", fake_module)
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.fixture
+def fs_native_warnings() -> Iterator[list[logging.LogRecord]]:
+    """Collect WARNING records from the fs_native adapter's logger, which
+    does not propagate to pytest's caplog."""
+    handler = _CaptureHandler()
+    lg = logging.getLogger(_FS_NATIVE_LOGGER)
+    lg.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        lg.removeHandler(handler)
+
 
 # =============================================================================
 # Mock Native Connector (simulates the pybind C++ IStorageConnector interface)
@@ -1184,26 +1242,7 @@ class TestFSNativeL2AdapterConfig:
             FSNativeL2AdapterConfig,
         )
 
-        class _FakeFSClient:
-            def __init__(self, *args, **kwargs):
-                del args, kwargs
-                self.read_fd, self.write_fd = os.pipe()
-
-            def event_fd(self) -> int:
-                return self.read_fd
-
-            def read_budget_bytes(self) -> int:
-                """Report what the real client does with no read pool."""
-                return 0
-
-            def close(self) -> None:
-                os.close(self.read_fd)
-                os.close(self.write_fd)
-
-        fake_module = ModuleType("lmcache.lmcache_fs")
-        fake_module.LMCacheFSClient = _FakeFSClient
-        monkeypatch.setitem(sys.modules, "lmcache.lmcache_fs", fake_module)
-
+        _install_fake_fs_client(monkeypatch)
         config = FSNativeL2AdapterConfig.from_dict(
             {
                 "type": "fs_native",
@@ -1217,10 +1256,104 @@ class TestFSNativeL2AdapterConfig:
         finally:
             adapter.close()
 
+    @pytest.mark.parametrize(
+        ("use_odirect", "disk_block_size", "l1_ptr", "l1_align_bytes", "warning"),
+        [
+            (True, 16384, 0, 4096, "--l1-align-bytes (4096)"),
+            (True, 1 << 20, 0, 4096, "--l1-align-bytes (4096)"),
+            (True, 1 << 20, 4096, 1 << 20, "L1 base address"),
+            (True, 4096, 0, 4096, None),
+            (True, 4096, 4096, 1 << 20, None),
+            (True, 1 << 20, 1 << 30, 1 << 20, None),
+            (False, 0, 4096, 4096, None),
+        ],
+    )
+    def test_factory_warns_when_l1_misaligned_for_odirect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fs_native_warnings: list[logging.LogRecord],
+        use_odirect: bool,
+        disk_block_size: int,
+        l1_ptr: int,
+        l1_align_bytes: int,
+        warning: str | None,
+    ) -> None:
+        """With O_DIRECT on, an L1 arena whose base address or alignment is
+        not a multiple of the connector's block size logs a warning at
+        creation; the adapter is created either way."""
+        # First Party
+        from lmcache.v1.distributed.internal_api import L1MemoryDesc
+        from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        _install_fake_fs_client(monkeypatch, disk_block_size)
+        config = FSNativeL2AdapterConfig.from_dict(
+            {
+                "type": "fs_native",
+                "base_path": "/tmp/lmcache_test",
+                "use_odirect": use_odirect,
+            }
+        )
+        desc = L1MemoryDesc(ptr=l1_ptr, size=1 << 30, align_bytes=l1_align_bytes)
+        adapter = create_l2_adapter(config, desc)
+        try:
+            messages = [r.getMessage() for r in fs_native_warnings]
+            if warning is None:
+                assert messages == []
+            else:
+                assert len(messages) == 1
+                assert warning in messages[0]
+                assert str(disk_block_size) in messages[0]
+        finally:
+            adapter.close()
+
+    def test_factory_skips_odirect_alignment_check_without_l1_desc(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fs_native_warnings: list[logging.LogRecord],
+    ) -> None:
+        """Without an L1 description there is nothing to check, so O_DIRECT
+        on logs no alignment warning."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        _install_fake_fs_client(monkeypatch, 1 << 20)
+        config = FSNativeL2AdapterConfig.from_dict(
+            {
+                "type": "fs_native",
+                "base_path": "/tmp/lmcache_test",
+                "use_odirect": True,
+            }
+        )
+        adapter = create_l2_adapter(config, None)
+        try:
+            assert fs_native_warnings == []
+        finally:
+            adapter.close()
+
 
 # =============================================================================
 # Delete Interface Tests
 # =============================================================================
+
+
+class _DeleteRecorder(L2AdapterListener):
+    def __init__(self) -> None:
+        self.deleted: list[ObjectKey] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        pass
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        self.deleted.extend(keys)
 
 
 class TestDeleteInterface:
@@ -1282,6 +1415,135 @@ class TestDeleteInterface:
             assert bitmap.test(i) is True
         adapter.submit_unlock(keys[3:])
 
+    def test_delete_skips_locked_key(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(10)
+        obj = create_memory_obj(size=100, fill_value=3.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True
+
+        # Delete while locked must be skipped cleanly.
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock, then delete succeeds.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
+        tid2 = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm2 = adp.query_lookup_and_lock_result(tid2)
+        assert bm2 is not None and bm2.test(0) is False
+
+    def test_delete_skips_locked_keys_in_mixed_batch(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        keys = [create_object_key(i) for i in range(20, 23)]
+        objs = [create_memory_obj(size=100, fill_value=float(i + 1)) for i in range(3)]
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task(keys, objs)
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Lock k0 and k2; leave k1 unlocked.
+        tid = adp.submit_lookup_and_lock_task([keys[0], keys[2]], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True and bm.test(1) is True
+
+        adp.delete(keys)
+        assert recorder.deleted == [keys[1]]
+        assert adp.get_usage().total_bytes_used == 800
+
+        dsts = [create_memory_obj(size=100, fill_value=0.0) for _ in range(3)]
+        load_kept_tid = adp.submit_load_task([keys[0], keys[2]], [dsts[0], dsts[2]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        kept_bm = adp.query_load_result(load_kept_tid)
+        assert (
+            kept_bm is not None and kept_bm.test(0) is True and kept_bm.test(1) is True
+        )
+        assert torch.equal(dsts[0].tensor, objs[0].tensor)
+        assert torch.equal(dsts[2].tensor, objs[2].tensor)
+
+        load_deleted_tid = adp.submit_load_task([keys[1]], [dsts[1]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        deleted_bm = adp.query_load_result(load_deleted_tid)
+        assert deleted_bm is not None and deleted_bm.test(0) is False
+
+        adp.submit_unlock([keys[0], keys[2]])
+        adp.delete([keys[0], keys[2]])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [keys[1], keys[0], keys[2]]
+
+    def test_delete_respects_multiple_lock_refcounts(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(30)
+        obj = create_memory_obj(size=100, fill_value=7.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Acquire lock twice (refcount = 2).
+        for _ in range(2):
+            tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            bm = adp.query_lookup_and_lock_result(tid)
+            assert bm is not None and bm.test(0) is True
+
+        # Unlock once (refcount = 1): key must still remain protected.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock second time (refcount = 0): delete now removes the key.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
 
 # =============================================================================
 # Delete Backward Compatibility Tests
@@ -1331,20 +1593,6 @@ class TestDeleteBackwardCompatibility:
 # =============================================================================
 # Delete After Restart Tests
 # =============================================================================
-
-
-class _DeleteRecorder(L2AdapterListener):
-    def __init__(self) -> None:
-        self.deleted: list[ObjectKey] = []
-
-    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-        pass
-
-    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
-        pass
-
-    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
-        self.deleted.extend(keys)
 
 
 class TestDeleteAfterRestart:
@@ -1489,6 +1737,52 @@ class TestUsageTracking:
         assert adp.get_usage().usage_fraction == pytest.approx(0.0)
         assert adp.get_usage().total_bytes_used == 0
 
+    def test_delete_that_outlives_the_wait_is_still_accounted(self):
+        """A delete still running when ``delete()`` stops waiting releases its
+        keys' usage when the backend completes it."""
+
+        class SlowDeleteConnector(MockNativeConnector):
+            """Holds delete completions back, like a backend still unlinking."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.held: list[tuple[int, bool, str, list[bool] | None]] = []
+
+            def submit_batch_delete(self, keys: list[str]) -> int:
+                with self._lock:
+                    fid = self._next_id
+                    self._next_id += 1
+                results = [self._store.pop(key, None) is not None for key in keys]
+                self.held.append((fid, True, "", results))
+                return fid
+
+            def finish_deletes(self) -> None:
+                for completion in self.held:
+                    self._push_completion(*completion)
+                self.held.clear()
+
+        client = SlowDeleteConnector()
+        adp = NativeConnectorL2Adapter(
+            client, _MEMORY_TAGS, max_capacity_gb=2000 / (1024**3)
+        )
+        adp._DELETE_WAIT_S = 0.05
+        try:
+            key = create_object_key(1)
+            adp.submit_store_task([key], [create_memory_obj(size=100)])
+            assert wait_for_event_fd(adp.get_store_event_fd())
+            assert adp.get_usage().total_bytes_used == 400
+
+            adp.delete([key])  # stops waiting; the backend is still deleting
+            assert adp.get_usage().total_bytes_used == 400
+
+            client.finish_deletes()
+            deadline = time.monotonic() + 5.0
+            while adp.get_usage().total_bytes_used and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert adp.get_usage().total_bytes_used == 0
+        finally:
+            adp.close()
+
     def test_get_usage_store_delete_cycle(self, adapter_with_capacity):
         adp = adapter_with_capacity
         store_fd = adp.get_store_event_fd()
@@ -1562,7 +1856,7 @@ class RecordingNativeConnector(MockNativeConnector):
 
 
 def create_unaligned_memory_obj(
-    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7
+    logical_size: int = 4000, phy_size: int = 4096, fill: int = 7, alignment: int = 1
 ) -> tuple[TensorMemoryObj, torch.Tensor]:
     """Build an arena-backed TensorMemoryObj with alignment padding.
 
@@ -1571,7 +1865,9 @@ def create_unaligned_memory_obj(
     at the start of a ``phy_size``-byte physical slot. Returns the object and
     the backing arena (kept alive and inspected by round-trip tests).
     """
-    arena = torch.full((phy_size,), fill, dtype=torch.uint8)
+    backing = torch.full((phy_size + alignment - 1,), fill, dtype=torch.uint8)
+    offset = -backing.data_ptr() % alignment
+    arena = backing[offset : offset + phy_size]
     raw_data = arena[:logical_size]
     metadata = MemoryObjMetadata(
         shape=torch.Size([logical_size]),
@@ -1606,6 +1902,29 @@ def padded_adapter():
 
 class TestPadBuffersToAlignment:
     """Tests for the pad_buffers_to_alignment mode of submit_store/load."""
+
+    @pytest.mark.parametrize(
+        ("alignment", "expected_bytes"), [(512, 4608), (4096, 8192), (0, 8192)]
+    )
+    def test_store_alignment_rounds_frame_within_slot(
+        self, alignment: int, expected_bytes: int
+    ) -> None:
+        client = RecordingNativeConnector()
+        adapter = NativeConnectorL2Adapter(
+            client,
+            _MEMORY_TAGS,
+            pad_buffers_to_alignment=True,
+            store_alignment=alignment,
+        )
+        try:
+            obj, slot = create_unaligned_memory_obj(4125, 8192, fill=7, alignment=4096)
+            adapter.submit_store_task([create_object_key(1)], [obj])
+            assert client.set_lengths == [expected_bytes]
+            assert torch.all(slot[:4125] == 7)
+            assert not slot[4125:expected_bytes].any()
+            assert torch.all(slot[expected_bytes:] == 7)
+        finally:
+            adapter.close()
 
     def test_padded_view_covers_physical_size_and_is_zero_copy(self):
         """The padded view spans phy_size and shares the logical prefix."""

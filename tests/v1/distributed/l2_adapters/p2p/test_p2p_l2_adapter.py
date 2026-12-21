@@ -4,6 +4,8 @@
 # Standard
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
+import logging
+import os
 import queue
 import select
 import threading
@@ -33,7 +35,10 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
-from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.errors import (
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingFuture
 
 _LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
@@ -95,6 +100,12 @@ def _fd_ready(fd: int, timeout_s: float = 0.0) -> bool:
     return bool(select.select([fd], [], [], timeout_s)[0])
 
 
+def _drain(fd: int) -> None:
+    """Consume every pending notification on ``fd``."""
+    while _fd_ready(fd):
+        os.read(fd, 4096)
+
+
 def _answered(outcome) -> MessagingFuture:
     """A request future the peer already answered, with a value or a failure."""
     future: MessagingFuture = MessagingFuture()
@@ -129,6 +140,24 @@ def _poll_store_result(adapter: P2PL2Adapter, task_id: int):
         if task_id in completed:
             return completed[task_id]
     raise AssertionError("the store task did not complete")
+
+
+def _lock_on_peer(
+    adapter: P2PL2Adapter,
+    req_client: MagicMock,
+    keys: list[ObjectKey],
+    sizes: list[int],
+) -> None:
+    """Look up and lock ``keys`` on the mocked peer, which holds each of them."""
+    addresses = [
+        TransferChannelAddress(offset=100 * (i + 1), size=size)
+        for i, size in enumerate(sizes)
+    ]
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=1)
+    req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+    task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+    bitmap = adapter.query_lookup_and_lock_result(task_id)
+    assert bitmap is not None and bitmap.popcount() == len(keys)
 
 
 @contextmanager
@@ -656,7 +685,7 @@ def test_unacknowledged_lookup_is_a_miss_at_the_rpc_timeout():
     """A peer that never acknowledges costs the RPC timeout, not the much
     longer lookup deadline."""
     with (
-        patch.object(p2p_mod, "_LOOKUP_RPC_TIMEOUT_S", 0.05),
+        patch.object(p2p_mod, "LOOKUP_RPC_TIMEOUT_S", 0.05),
         _adapter(lookup_timeout_s=30.0) as (adapter, req_client, *_),
     ):
         req_client.p2p_lookup_and_lock.return_value = _PendingFuture()
@@ -754,6 +783,57 @@ def test_load_reads_into_local_objects():
         assert bitmap.test(1) is False
 
 
+def test_status_counts_only_the_objects_read() -> None:
+    keys = [_key(0), _key(1)]
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+        _lock_on_peer(adapter, req_client, keys, [10, 20])
+        objects = [
+            MagicMock(shm_offset=1000, shm_byte_length=10),
+            MagicMock(shm_offset=2000, shm_byte_length=20),
+        ]
+        task_id = adapter.submit_load_task(keys, objects)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False, succeeded_mask=[False, False]
+        )
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 0
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False, True]
+        )
+        adapter.query_load_result(task_id)
+        assert adapter.report_status()["loaded_bytes"] == 20
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True, True]
+        )
+        adapter.query_load_result(adapter.submit_load_task(keys, objects))
+
+        status = adapter.report_status()
+        assert status["loaded_objects"] == 3
+        assert status["loaded_bytes"] == 50
+        assert adapter.query_load_result(task_id) is None
+        assert adapter.report_status()["loaded_objects"] == 3
+        assert adapter.report_status()["loaded_bytes"] == 50
+
+
+def test_status_does_not_count_a_timed_out_load() -> None:
+    keys = [_key(0)]
+    with _adapter(load_timeout_s=0.0) as (adapter, req_client, _tc_ctx, tc_client, _n):
+        _lock_on_peer(adapter, req_client, keys, [10])
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        objects = [MagicMock(shm_offset=1000, shm_byte_length=10)]
+        task_id = adapter.submit_load_task(keys, objects)
+        time.sleep(0.01)
+
+        assert adapter.query_load_result(task_id).test(0) is False
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+
+
 def test_load_not_finished_returns_none():
     keys = [_key(0)]
     with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
@@ -773,13 +853,13 @@ def test_load_deadline_expired_yields_failure():
     with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_client, _notifier):
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
         tc_client.submit_read.return_value = 1
-        task_id = adapter.submit_load_task(
-            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
-        )
+        destination = MagicMock(shm_offset=0, shm_byte_length=10)
+        task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
         assert bitmap.popcount() == 0
+        destination.pin.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1177,3 +1257,353 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
         assert not pending
         assert all(adapter.query_lookup_and_lock_result(t) is None for t in task_ids)
         assert adapter.report_status()["in_flight_lookups"] == 0
+
+
+# ---------------------------------------------------------------------------
+# A failed load pins nothing: L1 frees the destination buffers on discard
+# ---------------------------------------------------------------------------
+
+
+def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
+    """Build a real BaseL1Manager backed by a CPU TensorMemoryAllocator."""
+    # First Party
+    from lmcache.v1.distributed.api import L1BackendType
+    from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+    from lmcache.v1.distributed.error import L1Error
+    from lmcache.v1.distributed.internal_api import L1MemoryDesc
+    from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
+    from lmcache.v1.memory_management import MemoryFormat
+    from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+        TensorMemoryAllocator,
+    )
+
+    class _CpuPoolMemoryManager:
+        def __init__(self) -> None:
+            self._pool = torch.empty(total_bytes, dtype=torch.uint8)
+            self._alloc = TensorMemoryAllocator(self._pool, align_bytes=align_bytes)
+            self._desc = L1MemoryDesc(
+                ptr=self._pool.data_ptr(), size=total_bytes, align_bytes=align_bytes
+            )
+
+        def allocate(self, layout_desc: MemoryLayoutDesc, count: int):
+            objs = self._alloc.batched_allocate(
+                layout_desc.shapes,
+                layout_desc.dtypes,
+                count,
+                fmt=MemoryFormat.KV_2LTD,
+            )
+            if objs is None:
+                return L1Error.OUT_OF_MEMORY, []
+            return L1Error.SUCCESS, objs
+
+        def free(self, mem_objs) -> L1Error:
+            self._alloc.batched_free(mem_objs)
+            return L1Error.SUCCESS
+
+        def get_memory_usage(self) -> tuple[int, int]:
+            free = self._alloc.address_manager.get_free_size()
+            total = self._alloc.address_manager.get_heap_size()
+            return total - free, total
+
+        def get_l1_memory_desc(self) -> L1MemoryDesc:
+            return self._desc
+
+        def close(self) -> None:
+            pass
+
+        def memcheck(self) -> bool:
+            return self._alloc.memcheck()
+
+    class _CpuL1Manager(BaseL1Manager):
+        @property
+        def backend_type(self) -> L1BackendType:
+            return L1BackendType.DRAM
+
+        def get_memory_tags(self) -> MemoryTags:
+            return MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+
+    l1_cfg = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=total_bytes,
+            use_lazy=False,
+            align_bytes=align_bytes,
+        ),
+    )
+    return _CpuL1Manager(l1_cfg, _CpuPoolMemoryManager())
+
+
+def test_load_failed_with_mooncake_minus_two_pins_nothing() -> None:
+    """Mooncake status -2 is a plain failed load: nothing is pinned or retained."""
+    # First Party
+    from lmcache.v1.distributed.error import L1Error
+    from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
+        MooncakeTeTransferChannelClient,
+    )
+
+    class _FakeMooncakeOneFailedOneInFlight:
+        def __init__(self) -> None:
+            self.freed_batches: list[int] = []
+            self.check_calls: list[int] = []
+
+        def batch_transfer_check_status(self, batch_ids: list[int]) -> list[int]:
+            raise AssertionError("query_status must poll via transfer_check_status")
+
+        def batch_transfer_async_read(
+            self, _peer: str, _local: list[int], _remote: list[int], _lens: list[int]
+        ) -> int:
+            return 701
+
+        def transfer_check_status(self, batch_id: int) -> int:
+            self.check_calls.append(batch_id)
+            assert batch_id not in self.freed_batches
+            self.freed_batches.append(batch_id)
+            # Models real Mooncake when one task failed (-1) and one is in flight (0).
+            return -2
+
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    keys = [_key(0), _key(1)]
+    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-1")
+    reserved_objs = [res[k][1] for k in keys]
+    assert all(obj is not None for obj in reserved_objs)
+    non_null_objs = [obj for obj in reserved_objs if obj is not None]
+
+    engine = _FakeMooncakeOneFailedOneInFlight()
+    tc_ctx_for_client = MagicMock()
+    tc_ctx_for_client.l1_memory_desc = l1_mgr.get_l1_memory_desc()
+    tc_ctx_for_client.mooncake_te_engine = engine
+    real_tc_client = MooncakeTeTransferChannelClient(
+        context=tc_ctx_for_client,
+        remote_session_id="peer:7600",
+        remote_buffer_ptr=0x2000_0000,
+    )
+
+    try:
+        with _adapter() as (adapter, _mq, _tc_ctx, tc_mock, _notifier):
+            tc_mock.submit_read.side_effect = real_tc_client.submit_read
+            tc_mock.query_status.side_effect = real_tc_client.query_status
+            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+
+            task_id = adapter.submit_load_task(keys, non_null_objs)
+            bitmap = adapter.query_load_result(task_id)
+            assert bitmap is not None
+            assert bitmap.popcount() == 0
+            assert engine.check_calls == [701]
+            assert not any(obj.is_pinned for obj in non_null_objs)
+
+            del_res = l1_mgr.finish_write_and_delete(keys, tag="prefetch-1")
+            assert del_res == {keys[0]: L1Error.SUCCESS, keys[1]: L1Error.SUCCESS}
+            assert l1_mgr.get_staging_memory_usage() == 0
+            assert l1_mgr.get_memory_usage() == (0, 1024)
+            assert l1_mgr.memcheck() is True
+    finally:
+        l1_mgr.close()
+
+
+def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
+    """Clean drained -1 failure releases destination buffers back to L1."""
+    l1_mgr = _make_cpu_l1_manager(1024, 256)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
+    keys = [_key(0), _key(1)]
+    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-clean")
+    reserved_objs = [res[k][1] for k in keys]
+    assert all(obj is not None for obj in reserved_objs)
+    non_null_objs = [obj for obj in reserved_objs if obj is not None]
+
+    try:
+        with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
+            tc_client.submit_read.return_value = 9
+            tc_client.query_status.return_value = TransferChannelTransferResult(
+                finished=True,
+                succeeded_mask=[False, False],
+            )
+            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
+                offset=100, size=256
+            )
+            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
+                offset=400, size=256
+            )
+
+            task_id = adapter.submit_load_task(keys, non_null_objs)
+            bitmap = adapter.query_load_result(task_id)
+            assert bitmap is not None
+            assert bitmap.popcount() == 0
+            assert not any(obj.is_pinned for obj in non_null_objs)
+
+            l1_mgr.finish_write_and_delete(keys, tag="prefetch-clean")
+            assert l1_mgr.get_memory_usage() == (0, 1024)
+            assert l1_mgr.memcheck() is True
+    finally:
+        l1_mgr.close()
+
+
+def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
+    """Two lookups hit one key; after the first unlock the second still loads."""
+    key = _key(0)
+    address = TransferChannelAddress(offset=100, size=10)
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=[address])
+        for _ in range(2):
+            task_id = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(task_id) is not None
+        adapter.submit_unlock([key])
+
+        adapter.submit_load_task([key], [MagicMock(shm_offset=0, shm_byte_length=10)])
+        tc_client.submit_read.assert_called_once()
+        assert tc_client.submit_read.call_args.args[1] == [address]
+
+
+@pytest.mark.parametrize(
+    "ack_error",
+    [
+        MPServerUnavailableError("UNAVAILABLE", "peer down"),
+        MPRequestError("DEADLINE_EXCEEDED", "peer frozen"),
+    ],
+    ids=["down", "frozen"],
+)
+def test_unacknowledged_peer_is_skipped_until_a_probe_is_answered(ack_error):
+    """After a lookup is not acknowledged, every lookup to the peer is a
+    signalled miss at once with no RPC, and the adapter reports itself
+    unhealthy. The first of them sends a probe that no request waits on, one
+    at a time; a failed probe keeps the peer skipped and the next lookup
+    probes again; an answered probe ends it."""
+    addresses = [TransferChannelAddress(offset=100, size=10)]
+    first_ack, straggler_ack = _PendingFuture(), _PendingFuture()
+    probes = [_PendingFuture() for _ in range(2)]
+    with _adapter(lookup_timeout_s=30.0) as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.side_effect = [
+            first_ack,
+            straggler_ack,
+            _FakeFuture(value=7),
+        ]
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+        req_client.probe.side_effect = probes
+        lookup_fd = adapter.get_lookup_and_lock_event_fd()
+
+        def submit() -> int:
+            return adapter.submit_lookup_and_lock_task([_key(9)], {0: _LAYOUT})
+
+        def assert_skipped() -> None:
+            _drain(lookup_fd)
+            task_id = submit()
+            assert _fd_ready(lookup_fd)
+            assert adapter.query_lookup_and_lock_result(task_id).popcount() == 0
+            assert req_client.p2p_lookup_and_lock.call_count == 2
+            assert adapter.report_status()["is_healthy"] is False
+
+        first = submit()
+        submit()
+        assert adapter.report_status()["is_healthy"] is True
+        first_ack.resolve(exc=ack_error)
+        assert adapter.query_lookup_and_lock_result(first).popcount() == 0
+
+        # The first lookup after the failure probes at once, even with
+        # another lookup from before the failure still unacknowledged.
+        assert_skipped()
+        assert req_client.probe.call_count == 1
+        straggler_ack.resolve(exc=ack_error)
+        assert_skipped()  # the probe is still pending: no second one
+        assert req_client.probe.call_count == 1
+        probes[0].resolve(exc=ack_error)  # the peer is still out
+        assert_skipped()
+        assert req_client.probe.call_count == 2
+
+        probes[1].resolve()  # answered: the peer is back
+        assert adapter.report_status()["is_healthy"] is True
+        assert adapter.query_lookup_and_lock_result(submit()).popcount() == 1
+        assert req_client.p2p_lookup_and_lock.call_count == 3
+        assert req_client.probe.call_count == 2
+
+
+def test_a_peer_error_on_an_ack_does_not_skip_the_peer():
+    """An ack the peer answered with an error is a miss for that lookup only:
+    the next lookup is still sent and no probe goes out."""
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.side_effect = [
+            _FakeFuture(exc=MPRequestError("INTERNAL", "boom")),
+            _PendingFuture(),
+        ]
+        task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(task_id).popcount() == 0
+        adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert req_client.p2p_lookup_and_lock.call_count == 2
+        req_client.probe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ack_error",
+    [
+        MPServerUnavailableError("UNAVAILABLE", "peer down"),
+        MPRequestError("DEADLINE_EXCEEDED", "peer frozen"),
+    ],
+    ids=["down", "frozen"],
+)
+def test_one_error_log_per_outage(ack_error, caplog, monkeypatch):
+    """A run of failed acks to an unreachable peer logs one error for the
+    outage, a probe that fails adds none, and the next outage after the peer
+    recovers logs one again."""
+    acks: list[_PendingFuture] = []
+    probes: list[_PendingFuture] = []
+
+    def send_lookup(*_args) -> _PendingFuture:
+        acks.append(_PendingFuture())
+        return acks[-1]
+
+    def send_probe() -> _PendingFuture:
+        probes.append(_PendingFuture())
+        return probes[-1]
+
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.side_effect = send_lookup
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(
+            value=[TransferChannelAddress(offset=100, size=10)]
+        )
+        req_client.probe.side_effect = send_probe
+        # The lmcache logger does not propagate, so caplog would see nothing.
+        monkeypatch.setattr(p2p_mod.logger, "handlers", [caplog.handler])
+
+        def submit() -> int:
+            return adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+
+        def errors() -> int:
+            return sum(r.levelno >= logging.ERROR for r in caplog.records)
+
+        for outage in (1, 2):
+            run = [submit() for _ in range(5)]
+            for ack in acks[-5:]:
+                ack.resolve(exc=ack_error)
+            assert all(
+                adapter.query_lookup_and_lock_result(t).popcount() == 0 for t in run
+            )
+            assert errors() == outage
+
+            submit()  # skipped; sends a probe
+            probes[-1].resolve(exc=ack_error)  # the peer is still out
+            assert errors() == outage
+
+            submit()  # probe again
+            probes[-1].resolve()  # the peer is back
+            task_id = submit()
+            acks[-1].resolve(value=7)
+            assert adapter.query_lookup_and_lock_result(task_id).popcount() == 1
+            assert errors() == outage
+
+
+def test_closing_with_a_lookup_in_flight_logs_no_error(caplog, monkeypatch):
+    """Closing the adapter cancels its calls; the cancelled ack of a lookup
+    in flight neither logs an error nor marks the peer."""
+    ack = _PendingFuture()
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = ack
+        monkeypatch.setattr(p2p_mod.logger, "handlers", [caplog.handler])
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        adapter.close()
+        ack.resolve(exc=MPServerUnavailableError("CANCELLED", "channel closed"))
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert adapter.report_status()["is_healthy"] is True

@@ -13,10 +13,26 @@ from lmcache.v1.gpu_connector.gpu_ops import (
     lmcache_memcpy_async_h2d,
 )
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import (
+    BulkyTransfer,
+    UnfullChunkBulkyTransfer,
+)
+from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
+from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
+    batch_memcpy_available,
+    direct_transfer_supported,
+    run_direct_transfer,
+    run_unfull_chunk_direct_transfer,
+)
+from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
+    native_plan_available,
+    run_object_group_transfer_plan,
+)
 import lmcache.lmcache_native as lmcache_native
 
 
-class GpuDmaEngine:
+class GpuDmaEngine(DMAEngine):
     """Stages host-memory objects with host/GPU copies."""
 
     def stage(
@@ -41,3 +57,78 @@ class GpuDmaEngine:
                 lmcache_memcpy_async_h2d(memory_obj, buffer)
             else:
                 lmcache_memcpy_async_d2h(buffer, memory_obj)
+
+
+class GpuDmaContext(DMAContext):
+    """Host memory is addressable, so a run or an unfull-chunk object can
+    skip the staged path."""
+
+    def maybe_execute_bulky_transfer(self, transfer: BulkyTransfer) -> bool:
+        """Move the run by the direct copy if usable, else the native plan.
+
+        Args:
+            transfer: A run of host-memory objects.
+
+        Returns:
+            False if the build has neither path.
+
+        Raises:
+            ValueError: If a retrieve finds a None object.
+        """
+        start, end = transfer.chunk_range
+        if batch_memcpy_available() and direct_transfer_supported(
+            self._cache_context,
+            transfer.object_group_id,
+            transfer.memory_objs[start:end],
+            transfer.block_ids_host,
+        ):
+            run_direct_transfer(
+                self._cache_context,
+                transfer.block_ids_host,
+                transfer.memory_objs,
+                transfer.object_group_id,
+                transfer.skip_first_n_tokens,
+                transfer.direction,
+                chunk_range=transfer.chunk_range,
+            )
+            return True
+        if native_plan_available():
+            run_object_group_transfer_plan(
+                self._cache_context,
+                transfer.block_ids_gpu,
+                transfer.memory_objs,
+                transfer.object_group_id,
+                transfer.batch_size,
+                transfer.skip_first_n_tokens,
+                transfer.direction,
+                transfer_key=transfer.transfer_key,
+                chunk_range=transfer.chunk_range,
+            )
+            return True
+        return False
+
+    def maybe_execute_unfull_chunk_transfer(
+        self, transfer: UnfullChunkBulkyTransfer
+    ) -> int | None:
+        """Move an unfull-chunk object by the direct copy a full chunk takes.
+
+        The same conditions as for a run of full chunks: the build has the
+        batched copy and every kernel group's layout is eligible.
+
+        Args:
+            transfer: A host-memory unfull-chunk object.
+
+        Returns:
+            The bytes copied, or None if the direct copy cannot serve it.
+        """
+        if batch_memcpy_available() and direct_transfer_supported(
+            self._cache_context,
+            transfer.object_group_id,
+            [transfer.memory_obj],
+            transfer.block_ids_host,
+        ):
+            return run_unfull_chunk_direct_transfer(self._cache_context, transfer)
+        return None
+
+    def close(self) -> None:
+        """Nothing to release: it uses the cache context's stream and slots."""

@@ -35,16 +35,15 @@ Pure agent submissions without this human review are not allowed.
 
 Every time AI-assisted code is added to an existing pull request, move the PR
 back to draft before requesting review. Refresh the title and description for
-the new head, regenerate the reviewer HTML explainer described below, and rerun
+the new head, record the reviewer explainer decision described below, and rerun
 the relevant validation. The submitting human must then review the new diff and
 explicitly mark the PR ready again. An earlier human review does not cover later
 AI-generated changes.
 
-AI-assisted PRs must include a self-contained reviewer HTML that stays
-synchronized with the current head. Before creating or updating that artifact,
-read and follow `.claude/skills/create-pr-explainer/SKILL.md`; it is the
-authoritative workflow for content depth, bilingual presentation, diagrams,
-optional motion, validation, and publication in the PR description.
+For AI-assisted PRs, follow `.claude/skills/create-pr-explainer/SKILL.md` before
+opening the PR or updating it for a new head. The skill defines when to generate
+a bilingual reviewer guide, retain an accurate guide, or skip the HTML, and how
+to record the decision for the current head in the PR description.
 
 ## Python Environment
 
@@ -132,7 +131,7 @@ bindings. Before running multiprocess tests in a fresh checkout, install
 `python lmcache/v1/transport/grpc/_proto_gen/_generate.py` from the repo root;
 this generates both transport and memory-orchestrator bindings in dependency
 order. For focused CPU layout and shared API checks, run
-`python -m pytest -q tests/v1/gpu_connector/ tests/v1/inprocess_contract/`
+`python -m pytest -q tests/v1/gpu_connector/ tests/v1/common/ tests/v1/inprocess_contract/`
 in the CPU-only environment. Accelerator CI also runs the hardware-gated cases.
 
 ### Test-First Workflow
@@ -157,8 +156,12 @@ it. Report both the failing run (step 5) and the passing run (step 6) in chat.
 ### Testing Practices
 
 - All new features and bug fixes should include corresponding tests.
-- Before adding tests, inspect the existing suite and do not duplicate behavior
-  that is already covered.
+- Before writing a test, read the relevant design docs and call sites to
+  understand the behavior being exercised. Inspect nearby tests for existing
+  coverage, fixtures, and conventions.
+- Add new coverage only for a concrete gap. For a regression, write the smallest
+  test that would have caught it. Extend an existing test where possible, and
+  place any new test file under `tests/` at the path mirroring the production code.
 - Every new test must protect a distinct public contract, regression, or
   meaningful failure mode. Focus coverage on the core workflow and relevant
   boundary cases; do not add cases solely to increase test count or coverage.
@@ -267,7 +270,7 @@ Never access private members (prefixed with `_`) of other classes. Interact only
 
 ## AI Coding Discipline
 
-Hard rules (details: `docs/coding_standards.md` Section 10):
+Hard rules (details: `docs/coding_standards.md` Sections 4.7 and 10):
 
 - No handling for failures that cannot occur; no speculative `None` checks or fallback defaults.
 - Narrow `try/except` with specific types; `logger.exception` inside `except` blocks.
@@ -285,6 +288,19 @@ Hard rules (details: `docs/coding_standards.md` Section 10):
 - On non-critical paths, prefer explicit typed structures and direct dispatch.
   Avoid opaque data structures, reflection, or metaprogramming unless they solve
   a demonstrated requirement and are documented and tested.
+- Keep interfaces stable and general (`docs/coding_standards.md` Section 4.7).
+  Do not add a public function or public class, or change the arguments of an
+  existing public function, unless the PR links an issue or design doc approved
+  by a CODEOWNER of that path. Interface semantics must make sense without
+  knowing another module's implementation; never shape them around one caller's
+  special case or a bug elsewhere.
+- Do not add a branch on the concrete type of an input (for example a specific
+  L1 manager or L2 adapter) to a general workflow such as the storage manager or
+  a controller main loop. Specialized logic goes in a policy class behind a
+  general contract. Do not build catch-all data classes that carry fields for
+  unrelated modules.
+- If a task seems to need an interface change or a type branch, stop and ask
+  the user; do not choose the smaller violation yourself.
 
 ## Code Review Rules
 

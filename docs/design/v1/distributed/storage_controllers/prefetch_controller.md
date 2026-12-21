@@ -69,8 +69,7 @@ PrefetchController(l1_managers, l1_manager_descriptors,
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
-wait_prefetch_result(request_id, timeout) -> bool            # does not consume
-abandon_prefetch_request(request_id) -> dict[ObjectKey, int]  # read locks to release
+abandon_prefetch_request(request_id) -> dict[ObjectKey, L1ManagerId]  # read locks to release
 add_adapter(adapter_id, adapter, descriptor) / request_remove_adapter(adapter_id)
 start() / stop()
 ```
@@ -81,6 +80,28 @@ is served from L1 on the calling thread and
 its result is queryable when the call returns. Otherwise it is queued for the
 background loop and admitted in arrival order under the in-flight watermark
 (see [Admission](#admission)).
+
+A caller that wants to be told when a request progresses, instead of polling
+`query_prefetch_result`, sets the spec's completion callbacks:
+
+| Callback | Called | Arguments |
+|---|---|---|
+| `on_lookup_finished` | once every L1 lock pass and L2 lookup of the request has reported | `request.found_cells`: one bitmap per key group, a set bit meaning the key was found in an allowed L1 or L2 |
+| `on_prefetch_finished` | right after the result is stored | the result's `hit_cells` and `l1_owners` |
+
+- **Thread.** The callbacks run on the loop thread, or on the calling thread
+  for a request served inline (then before `submit_prefetch_request`
+  returns). They must not block: the loop serves nothing else meanwhile.
+- **Abandon.** The callbacks run under the results lock, which
+  `abandon_prefetch_request` also takes, so no callback starts after an
+  abandon has returned. The lock is reentrant, so a callback may query or
+  abandon its own request.
+- **Failure.** A request aborted after an internal error reports a miss: a
+  callback not called yet is called with all-zero bitmaps and no owners, so a
+  caller waiting on it is still woken. A request still in flight at `stop()`
+  calls nothing.
+- **Exceptions** raised by a callback are logged and dropped; they do not
+  abort the request or the loop.
 
 `PrefetchResult` carries `hit_cells` (one bitmap per key group, in
 `key_groups` order), split into the disjoint `l1_hit_cells` (L1 already held
@@ -170,8 +191,12 @@ afterwards.
    chunk, under `"full"` and `"whole_chunk"` L1 holds every cell), plan from
    L1 alone and finish (steps 3 and 7 with an empty L2 map).
    Otherwise, submit one `lookup_and_lock` task per
-   non-draining adapter, over the full key list. As each result arrives
-   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`.
+   non-draining adapter, over the full key list. The controller uses the
+   adapter's 2D pair (`submit_lookup_and_lock_2d_task(key_groups)` with no
+   skip mask, `query_lookup_and_lock_2d_result(task_id, key_groups)`), so the
+   rows reach the adapter as they are. As each result arrives
+   (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`:
+   every set bit is a lock the adapter holds.
 3. **Plan** (`_plan_load`). Call `policy.plan_load` on the two maps. Release
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
@@ -301,8 +326,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_prefetch_controller.py` drives the public interface
-with a real `DramL1Manager` and `MockL2Adapter`:
+`tests/v1/distributed/storage_controllers/test_prefetch_controller.py`
+drives the public interface with a real `DramL1Manager` and `MockL2Adapter`:
 
 - `TestL1AndL2` — an L1 suffix extends an L2 prefix into one hit; resident
   keys are not reloaded; L1 hits outside the prefix are released.
@@ -326,10 +351,10 @@ with a real `DramL1Manager` and `MockL2Adapter`:
 - `TestRuntimeAdapters`, `TestShutdown` — draining adapters are not planned
   and detach once unreferenced; `stop()` releases what the maps record.
 
-`tests/v1/distributed/test_prefetch_prefix_retention.py` runs on CPU with
-native bitmaps, a real L1 manager and LRU, and a mock L2. It checks reusable
-prefixes after eviction, sparse/windowed chunk positions, and per-L1 touch
-ownership, including an unselected duplicate in another L1.
+`tests/v1/distributed/storage_controllers/test_prefetch_prefix_retention.py`
+runs on CPU with native bitmaps, a real L1 manager and LRU, and a mock L2. It
+checks reusable prefixes after eviction, sparse/windowed chunk positions, and
+per-L1 touch ownership, including an unselected duplicate in another L1.
 
-`tests/v1/distributed/test_prefetch_policy.py` tests the policies black-box
-against their docstrings.
+`tests/v1/distributed/storage_controllers/test_prefetch_policy.py`
+tests the policies black-box against their docstrings.

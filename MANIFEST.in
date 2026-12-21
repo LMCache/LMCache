@@ -10,3 +10,6 @@ recursive-include csrc *
 include lmcache/lmcache_frontend/config.json
 include lmcache/lmcache_frontend/run_mp_server_with_frontend.sh
 recursive-include lmcache/lmcache_frontend/static *
+
+include rust/core/Cargo.toml rust/core/Cargo.lock rust/core/build.rs
+recursive-include rust/core/src *.rs

@@ -50,6 +50,9 @@ class _Buf:
     def __init__(self, data: bytes) -> None:
         self._data = bytearray(data)
 
+    def get_size(self) -> int:
+        return len(self._data)
+
     @property
     def byte_array(self) -> memoryview:
         return memoryview(self._data)

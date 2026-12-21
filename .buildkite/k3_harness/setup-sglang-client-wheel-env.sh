@@ -12,6 +12,7 @@ trap 'echo "ERROR: setup-sglang-client-wheel-env.sh failed at line $LINENO (exit
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
 check_gpu_health 80
+export_runtime_cuda_arch_list
 merge_pr_base_branch
 source "${REPO_ROOT}/.buildkite/k3_harness/resolve-pinned-sglang.sh"
 
@@ -19,12 +20,12 @@ if [[ -z "${PINNED_SGLANG_VERSION:-}" ]]; then
     echo "No pinned SGLang nightly version resolved; see resolve-pinned-sglang.sh" >&2
     exit 1
 fi
-index_args=()
-if [[ -n "${PINNED_SGLANG_INDEX_URL:-}" ]]; then
-    index_args+=(--extra-index-url "${PINNED_SGLANG_INDEX_URL}")
-fi
-# torch's CUDA dependencies live on the PyTorch index, as in setup-env.sh.
-index_args+=(--extra-index-url https://download.pytorch.org/whl/cu130)
+index_args=(
+    --only-binary sglang
+    --extra-index-url "${PINNED_SGLANG_INDEX_URL:-${SGLANG_NIGHTLY_INDEX_URL}}"
+    # torch's CUDA dependencies live on the PyTorch index, as in setup-env.sh.
+    --extra-index-url https://download.pytorch.org/whl/cu130
+)
 echo "--- :package: SGLang ${PINNED_SGLANG_VERSION} from the nightly wheel"
 uv pip install "sglang==${PINNED_SGLANG_VERSION}" "${index_args[@]}" \
     --index-strategy unsafe-best-match

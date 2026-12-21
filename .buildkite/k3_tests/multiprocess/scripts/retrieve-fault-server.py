@@ -12,6 +12,7 @@ import sys
 # First Party
 from lmcache.cli.main import main
 from lmcache.v1.common.custom_types import IPCCacheServerKey, PrepareRetrieveResponse
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
     EngineDrivenTransferModule,
 )
@@ -56,7 +57,7 @@ def serve(fault_dir: Path, server_args: list[str]) -> None:
         gpu_block_ids: list[list[int]],
         event_ipc_handle: bytes,
         skip_first_n_tokens: int = 0,
-    ) -> tuple[bytes, bool]:
+    ) -> Deferred[tuple[bytes, bool]]:
         pause_if_armed("RETRIEVE", key)
         return original_retrieve(
             module,

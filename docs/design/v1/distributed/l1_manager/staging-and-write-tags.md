@@ -44,7 +44,10 @@ staging object `(key, tag)`:
   L1 either way). `finish_write_and_reserve_read` takes its read locks on the
   resident object and returns *that* `MemoryObj`, so the caller always ends
   up holding what readers see.
-- `finish_write_and_delete` never admits; it frees the staging object.
+- `finish_write_and_delete` never admits; it frees the staging object, in
+  every case. Pins apply to resident objects only: a pin on a staging object
+  does not keep it out of the allocator, so a writer must have stopped writing
+  into the buffer before it discards the reservation.
 
 **Expiry and eviction.** A staging object keeps its write TTL lock. Once the
 lock expires the reservation is abandoned:
@@ -103,5 +106,5 @@ engine stores rely on.
 
 ## Contract-anchoring tests
 
-`tests/v1/distributed/test_l1_manager.py` (`TestStaging*` classes) and
-`tests/v1/distributed/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.
+`tests/v1/distributed/l1_manager/test_l1_manager.py` (`TestStaging*` classes)
+and `tests/v1/distributed/storage_controllers/test_prefetch_controller.py::TestConcurrentPrefetchSameKeys`.

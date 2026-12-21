@@ -27,7 +27,7 @@ reclaimed without becoming resident publishes **no** event (it is logged at
 debug level): `L1_KEYS_EVICTED` is reserved for admitted objects, which is
 what the coordinator cache-event reporter and the L1 byte metrics assume.
 
-`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController.eviction_loop`
+`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController._eviction_loop`
 iteration (default ~1Hz).  `triggered` is `True` when `usage >= watermark`
 and the policy ran this cycle, `False` otherwise.
 
@@ -37,7 +37,8 @@ and the policy ran this cycle, `False` otherwise.
 
 Published at the caller of the L1 API — **not** inside `BaseL1Manager` — so the
 caller context (`during`) can be attached without leaking caller identity
-into the manager. See LM-291 for the health-monitoring rationale.
+into the manager. These events feed the L1 health-monitoring counters in
+[METRICS.md](METRICS.md#l1-failure-metrics-health-monitoring).
 
 Producers split keys by `(during[, reason])` and publish one event per
 non-empty bucket; `keys` is the list of ObjectKeys that failed for that
@@ -66,7 +67,7 @@ Producers:
 
 | EventType | Metadata keys | Types |
 |---|---|---|
-| `SM_READ_PREFETCHED_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
+| `SM_READ_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_WRITE_RESERVED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_WRITE_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_CAPACITY_CHANGED` | `snapshot` | `CapacitySnapshot` |
@@ -129,7 +130,8 @@ evicted. `key_count_per_salt` enables per-tenant eviction dashboards.
 
 ## L2 Failure Events
 
-Health-monitoring event for the L2 prefetch path. See LM-291.
+Health-monitoring event for the L2 prefetch path. It feeds the L2 failure
+counters in [METRICS.md](METRICS.md#l2-failure-metrics-health-monitoring).
 
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
@@ -205,6 +207,7 @@ to correlate START/END pairs.
 | `MP_LOOKUP` | `request_id`, `chunk_hashes`, `model_name`, `chunk_size`, `seq_len`, `dtypes`, `shapes`, `token_ids` | `str`, `list[str]`, `str`, `int`, `int`, `list[str]`, `list[list[int]]`, `tuple[int, ...]` (the IPC key's prompt token ids, shared by reference) |
 | `MP_VLLM_BLOCK_ALLOCATION` | `instance_id`, `model_name`, `records` | `int`, `str`, `list[BlockAllocationRecord]` (each has `req_id: str`, `new_block_ids: list[int]`, `new_token_ids: list[int]`) |
 | `MP_VLLM_END_SESSION` | `request_id` | `str` |
+| `MP_REQUEST_SNAPSHOT` | `snapshot` | [`RequestSnapshot`](../../integration/vllm/request_snapshot.md) |
 
 ### `MP_TRANSFER_PHASE_SAMPLES`
 

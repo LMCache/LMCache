@@ -3,7 +3,8 @@
 File-system based L2 adapter using aiofiles for async I/O.
 
 Stores KV cache objects as raw tensor bytes on disk (no metadata
-header).  Each ObjectKey maps to a separate ``.data`` file whose
+header), optionally followed by a CRC32 trailer (``checksum="crc32"``).
+Each ObjectKey maps to a separate ``.data`` file whose
 name encodes all key fields so it can be reversed on startup.
 """
 
@@ -12,12 +13,13 @@ from __future__ import annotations
 
 # Standard
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
 import ctypes
 import errno
 import os
 import threading
+import zlib
 
 if TYPE_CHECKING:
     # First Party
@@ -61,6 +63,9 @@ logger = init_logger(__name__)
 # at the transfer itself. Any of these means "use buffered I/O instead",
 # not "this key is lost". (ENOTSUP equals EOPNOTSUPP on Linux.)
 _DIRECT_IO_REFUSED_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP})
+
+# With checksum="crc32" each file ends with this magic and the payload's CRC32.
+_CRC32_MAGIC = b"LMC1"
 
 
 def _device_logical_block_size(path: Path) -> int:
@@ -160,6 +165,10 @@ async def _async_readinto_full(
     return total
 
 
+def _crc32_trailer(payload: Union[bytearray, memoryview, bytes]) -> bytes:
+    return _CRC32_MAGIC + zlib.crc32(payload).to_bytes(4, "little")
+
+
 class FSL2AdapterConfig(L2AdapterConfigBase):
     """
     Config for the filesystem-backed L2 adapter.
@@ -168,6 +177,7 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
     - base_path: directory for storing KV cache files.
     - relative_tmp_dir: optional relative sub-dir for
       temp files (same as fs_connector_relative_tmp_dir).
+    - checksum: ``"none"`` (default) or ``"crc32"``.
     """
 
     def __init__(
@@ -176,6 +186,7 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
         relative_tmp_dir: Optional[str] = None,
         read_ahead_size: Optional[int] = None,
         use_odirect: bool = False,
+        checksum: str = "none",
     ):
         """Initialize FSL2AdapterConfig.
 
@@ -190,11 +201,16 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
                 using O_DIRECT for both reads and writes.
                 Requires buffer sizes aligned to the
                 filesystem block size.
+            checksum: ``"crc32"`` appends a CRC32 of the payload to each
+                file and verifies it on load; a mismatch is a miss.
         """
+        if checksum not in ("none", "crc32"):
+            raise ValueError(f"checksum must be 'none' or 'crc32', got {checksum!r}")
         self.base_path = base_path
         self.relative_tmp_dir = relative_tmp_dir
         self.read_ahead_size = read_ahead_size
         self.use_odirect = use_odirect
+        self.checksum = checksum
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSL2AdapterConfig":
@@ -217,6 +233,7 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
             relative_tmp_dir=relative_tmp_dir,
             read_ahead_size=read_ahead_size,
             use_odirect=use_odirect,
+            checksum=d.get("checksum", "none"),
         )
 
     @classmethod
@@ -232,7 +249,9 @@ class FSL2AdapterConfig(L2AdapterConfigBase):
             "readahead by reading this many bytes first "
             "(optional)\n"
             "- use_odirect (bool): bypass page cache "
-            "via O_DIRECT (optional, default false)"
+            "via O_DIRECT (optional, default false)\n"
+            "- checksum (str): 'none' (default) or 'crc32', which "
+            "verifies every load and treats a mismatch as a miss"
         )
 
 
@@ -241,7 +260,8 @@ class FSL2Adapter(L2AdapterInterface):
     File-system backed L2 adapter with async I/O via *aiofiles*.
 
     Each file stores **only** the raw tensor bytes (no metadata
-    header), which gives maximum I/O throughput.  The file name
+    header), which gives maximum I/O throughput; ``checksum="crc32"``
+    appends an 8-byte trailer.  The file name
     itself encodes the full ``ObjectKey`` so it is reversible.
 
     Thread safety is ensured via a lock for shared bookkeeping
@@ -250,6 +270,12 @@ class FSL2Adapter(L2AdapterInterface):
     """
 
     _DELETE_CONCURRENCY = 64
+
+    # One executor job stores up to this many keys or bytes, whichever comes
+    # first, so a batch cannot monopolise a worker while large objects are
+    # written and small-object batches still amortise the handoff.
+    _STORE_JOB_MAX_KEYS = 32
+    _STORE_JOB_MAX_BYTES = 8 * 1024 * 1024
 
     def __init__(self, config: FSL2AdapterConfig):
         super().__init__()
@@ -276,6 +302,7 @@ class FSL2Adapter(L2AdapterInterface):
         # I/O tuning options aligned with FSConnector
         self._read_ahead_size = config.read_ahead_size
         self._use_odirect = config.use_odirect
+        self._use_crc32 = config.checksum == "crc32"
         self._os_disk_bs = 0
         # O_DIRECT fallbacks repeat for every object of a misaligned or
         # refusing deployment, so each kind is logged once per adapter.
@@ -640,60 +667,113 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- store ----------------------------------------------------------
 
+    def _store_keys_sync(
+        self,
+        pairs: list[tuple[ObjectKey, "MemoryObj"]],
+    ) -> tuple[list[ObjectKey], list[int], bool]:
+        """Store a bounded batch in one executor job.
+
+        Runs on the executor thread: one open/write/replace per key, with the
+        same skip-existing and failure-isolation rules as the per-key path.
+        The file-exists check runs before ``byte_array`` is touched, so a key
+        that is already on disk never depends on the source object.
+
+        Returns the stored keys, their sizes, and whether any key failed.
+        """
+        stored: list[ObjectKey] = []
+        sizes: list[int] = []
+        failed = False
+        for key, obj in pairs:
+            file_path, tmp_path = self._key_to_file_and_tmp_path(key)
+            if os.path.exists(file_path):
+                continue
+            try:
+                buf = obj.byte_array
+                size = len(buf)
+                if self._use_odirect:
+                    self._write_with_odirect(tmp_path, buf)
+                else:
+                    fd = os.open(
+                        tmp_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o644,
+                    )
+                    try:
+                        _write_full(fd, buf)
+                    finally:
+                        os.close(fd)
+                if self._use_crc32:
+                    # A buffered append also works after an O_DIRECT write.
+                    trailer = _crc32_trailer(buf)
+                    with open(tmp_path, "ab") as f:
+                        f.write(trailer)
+                    size += len(trailer)  # the file length, as delete() reports
+                os.replace(tmp_path, file_path)
+            except Exception:
+                logger.exception("FSL2Adapter failed to store %s", file_path)
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    # Best-effort cleanup: the temp path may not exist, or a
+                    # pre-existing directory may occupy it. Never let cleanup
+                    # abort the rest of the batch.
+                    pass
+                failed = True
+                continue
+            stored.append(key)
+            sizes.append(size)
+            logger.debug("FSL2Adapter stored key %s (%d bytes)", file_path.name, size)
+        return stored, sizes, failed
+
+    def _store_batches(
+        self,
+        keys: list[ObjectKey],
+        objects: list["MemoryObj"],
+    ) -> Iterator[list[tuple[ObjectKey, "MemoryObj"]]]:
+        """Yield bounded batches, checking the byte limit before each add."""
+        batch: list[tuple[ObjectKey, "MemoryObj"]] = []
+        batch_bytes = 0
+        for key, obj in zip(keys, objects, strict=True):
+            size = obj.get_size()
+            if batch and (
+                len(batch) >= self._STORE_JOB_MAX_KEYS
+                or batch_bytes + size > self._STORE_JOB_MAX_BYTES
+            ):
+                yield batch
+                batch = []
+                batch_bytes = 0
+            batch.append((key, obj))
+            batch_bytes += size
+        if batch:
+            yield batch
+
     async def _execute_store(
         self,
         keys: list[ObjectKey],
-        objects: list[MemoryObj],
+        objects: list["MemoryObj"],
         task_id: L2TaskId,
     ) -> None:
         success = True
         bytes_written = 0
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
+
         try:
-            for key, obj in zip(keys, objects, strict=True):
-                file_path, tmp_path = self._key_to_file_and_tmp_path(key)
-
-                # Skip if already stored on disk
-                if await aiofiles.os.path.exists(file_path):
-                    continue
-                buf = obj.byte_array
-                size = len(buf)
-
+            for batch in self._store_batches(keys, objects):
                 try:
-                    if self._use_odirect:
-                        await self._loop.run_in_executor(
-                            None,
-                            self._write_with_odirect,
-                            tmp_path,
-                            buf,
-                        )
-                    else:
-                        async with aiofiles.open(tmp_path, "wb") as f:
-                            await f.write(buf)
-
-                    await aiofiles.os.replace(tmp_path, file_path)
-                    bytes_written += size
-                    stored_keys.append(key)
-                    stored_sizes.append(size)
-                    logger.debug(
-                        "FSL2Adapter stored key %s (%d bytes)",
-                        file_path.name,
-                        size,
+                    stored, sizes, failed = await self._loop.run_in_executor(
+                        None, self._store_keys_sync, batch
                     )
                 except Exception:
-                    logger.exception(
-                        "FSL2Adapter failed to store %s",
-                        file_path,
-                    )
-                    if await aiofiles.os.path.exists(tmp_path):
-                        await aiofiles.os.unlink(tmp_path)
+                    logger.exception("FSL2Adapter store task %s failed", task_id)
                     success = False
+                    continue
+                stored_keys.extend(stored)
+                stored_sizes.extend(sizes)
+                bytes_written += sum(sizes)
+                success = success and not failed
         except Exception:
-            logger.exception(
-                "FSL2Adapter store task %s failed",
-                task_id,
-            )
+            logger.exception("FSL2Adapter store task %s failed", task_id)
             success = False
 
         if stored_keys:
@@ -722,6 +802,33 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- load -----------------------------------------------------------
 
+    def _crc32_matches(
+        self, file_path: Path, payload: Union[bytearray, memoryview, bytes]
+    ) -> bool:
+        """Whether *file_path* is *payload* followed by its CRC32 trailer.
+
+        Always True with checksums off. On a mismatch the load is a miss and
+        the file is left as is. Runs in an executor (not on the event loop).
+        """
+        if not self._use_crc32:
+            return True
+        trailer = _crc32_trailer(payload)
+        with open(file_path, "rb") as f:
+            f.seek(len(payload))
+            ok = f.read(len(trailer) + 1) == trailer  # nothing may follow it
+        if not ok:
+            logger.warning("FSL2Adapter checksum mismatch for %s", file_path.name)
+        return ok
+
+    def _read_with_odirect_verified(
+        self, file_path: Path, dst_buf: Union[bytearray, memoryview, bytes]
+    ) -> tuple[int, bool]:
+        """Read and verify in one executor job: one round trip per key."""
+        num_read = self._read_with_odirect(file_path, dst_buf)
+        return num_read, (
+            num_read == len(dst_buf) and self._crc32_matches(file_path, dst_buf)
+        )
+
     async def _execute_load(
         self,
         keys: list[ObjectKey],
@@ -732,15 +839,15 @@ class FSL2Adapter(L2AdapterInterface):
         for i, key in enumerate(keys):
             file_path = self._key_to_path(key)
             try:
-                dst_buf = objects[i].byte_array
+                dst_buf: Union[bytes, memoryview] = objects[i].byte_array
                 expected = len(dst_buf)
                 num_read: Optional[int] = None
 
                 # O_DIRECT path (sync, via executor)
                 if self._use_odirect:
-                    num_read = await self._loop.run_in_executor(
+                    num_read, verified = await self._loop.run_in_executor(
                         None,
-                        self._read_with_odirect,
+                        self._read_with_odirect_verified,
                         file_path,
                         dst_buf,
                     )
@@ -751,7 +858,7 @@ class FSL2Adapter(L2AdapterInterface):
                             expected,
                             num_read or 0,
                         )
-                    else:
+                    elif verified:
                         bitmap.set(i)
                         logger.debug(
                             "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
@@ -786,6 +893,10 @@ class FSL2Adapter(L2AdapterInterface):
                             expected,
                             num_read,
                         )
+                        continue
+                    if self._use_crc32 and not await self._loop.run_in_executor(
+                        None, self._crc32_matches, file_path, dst_buf
+                    ):
                         continue
 
                     bitmap.set(i)

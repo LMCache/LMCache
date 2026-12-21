@@ -391,6 +391,17 @@ hashes to prove that buffered data still occupies the same GPU blocks; the
 connector therefore fails construction when lazy offload is enabled without
 `enable_prefix_caching=True`.
 
+Under speculative decoding, vLLM versions that have
+`VllmConfig.num_hash_lookahead_tokens` (`L`) hash block `[s, e)` only once
+`e <= num_tokens - L`, and the manager drops a chunk whose blocks have no
+hash. In lazy mode `GetStoreMetadata` therefore takes `num_hash_lookahead_tokens=L` and
+offers a chunk only once `L` tokens follow it. Eager mode reads no hashes and
+stores at once; older vLLM without the field hashes with no lookahead (`L = 0`).
+A chunk ending within `L` tokens of a finished request's last token is never
+stored under lazy offload. For example, a `max_tokens=1` request (a
+disaggregated prefill) whose prompt length is a multiple of the chunk size
+loses its last chunk.
+
 ### 2.1 Scheduler-step flow
 
 1. `GetStoreMetadata` produces each newly storable contiguous token range.
