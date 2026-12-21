@@ -160,10 +160,11 @@ module lmcache/v1/distributed/internal_api.py
     align_bytes: int
     stable_registration_size: int | None = None
     use_hugepages: bool = False
-  frozen class L1MemoryInfo doc=085748bce4ef
+  frozen class L1MemoryInfo doc=9e278d81acc7
     decorators: @dataclass(frozen=True)
     memory_tags: MemoryTags
     memory_desc: L1MemoryDesc | None
+    read_ttl_seconds: int
   non-frozen class L1ObjectMeta
   frozen class L2AdapterListener(EventListener) doc=9fbd48e2f14e
     @abstractmethod def on_l2_keys_accessed(self, keys: list[ObjectKey]) doc=8770e61b7063
@@ -337,7 +338,7 @@ module lmcache/v1/distributed/storage_manager.py
     def close(self) -> None doc=e38f075141f5
     def delete_keys(self, keys: list[ObjectKey], *, l1_memory_tags: frozenset[MemoryTags] | None, l2_memory_tags: frozenset[MemoryTags] | None, force: bool=False) -> None doc=b88ec4789c61
     def delete_l2_adapter(self, adapter_id: int, timeout: float=30.0) -> None doc=491d177ea3d5
-    def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo] doc=5ba1ba831f2d
+    def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo] doc=da50bd688095
     @enable_tracing(redact=('l1_owners',)) def finish_read(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=03b35689e25b
     @enable_tracing(redact=('l1_owners',)) def finish_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=42b52aa3cda0
     @deprecated_interface() def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus] doc=4befd5b53023

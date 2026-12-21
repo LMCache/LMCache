@@ -58,7 +58,7 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
 ## Addressing a particular L1
 
 Callers never hold a "the L1" reference. `StorageManager.describe_l1_memory()`
-returns the memory tags and buffer of every L1, in placement order, keyed by
+returns the memory tags, buffer and read TTL of every L1, in placement order, keyed by
 L1 owner id; the P2P controller finds the local DRAM pool whose buffer the
 transfer channel registers in it. `StorageManager.get_l1_manager_by_tags(tags)`
 returns the one manager whose `get_memory_tags()` equal `tags` (`ValueError`

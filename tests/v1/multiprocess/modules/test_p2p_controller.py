@@ -90,12 +90,13 @@ def test_transfer_channel_address_validity():
 # ============================================================================
 
 
-def _describe_p2p_l1(ctx: MagicMock) -> None:
+def _describe_p2p_l1(ctx: MagicMock, read_ttl_seconds: int = _READ_TTL) -> None:
     """Make the storage manager describe one local DRAM L1 with a buffer."""
     ctx.storage_manager.describe_l1_memory.return_value = {
         L1ManagerId(_L1_ID): L1MemoryInfo(
             memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
             memory_desc=MagicMock(),
+            read_ttl_seconds=read_ttl_seconds,
         )
     }
 
@@ -104,9 +105,6 @@ def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
     # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
-    ctx.storage_manager.get_l1_manager_by_tags.return_value.config.read_ttl_seconds = (
-        _READ_TTL
-    )
     _describe_p2p_l1(ctx)
     controller = P2PController(
         ctx,
@@ -683,6 +681,7 @@ def test_reconcile_adds_new_peer(
 def test_new_peer_adapter_follows_the_p2p_write_settings():
     """The adapter created for a peer carries this server's write settings."""
     ctx = MagicMock()
+    _describe_p2p_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(enable_write=True, store_timeout=12.0, write_l1_usage_threshold=0.5),
@@ -803,9 +802,7 @@ def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     """A lease must leave time for one read: the controller closes the
     transfer channel it opened and raises."""
     ctx = MagicMock()
-    _describe_p2p_l1(ctx)
-    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
-    l1_manager.config.read_ttl_seconds = 10.0
+    _describe_p2p_l1(ctx, read_ttl_seconds=10)
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
     with (
         patch.object(p2p_controller, "initialize_transfer_channel_context") as init,

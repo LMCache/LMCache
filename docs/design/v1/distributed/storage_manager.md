@@ -162,20 +162,23 @@ code outside the package reads one read-only description instead,
 ```python
 described = storage_manager.describe_l1_memory()
 # {L1ManagerId(0): L1MemoryInfo(memory_tags=MemoryTags(DRAM, LOCAL),
-#                               memory_desc=L1MemoryDesc(ptr=..., size=...)),
+#                               memory_desc=L1MemoryDesc(ptr=..., size=...),
+#                               read_ttl_seconds=300),
 #  L1ManagerId(1): L1MemoryInfo(memory_tags=MemoryTags(GDS, LOCAL),
-#                               memory_desc=None)}
+#                               memory_desc=None, read_ttl_seconds=300)}
 ```
 
 It answers the one question callers outside the package have about L1:
-which L1 memories exist, under which owner id, with which memory tags and
-which registerable buffer. That covers the DMA contexts (tags by owner id),
-the P2P transfer channel (the buffer of the one `(DRAM, LOCAL)` L1) and the
-cache-control delete (the set of L1 tags). Entries are in placement order and
+which L1 memories exist, under which owner id, with which memory tags,
+registerable buffer and read-lock lifetime. That covers the DMA contexts
+(tags by owner id), the P2P controller (the buffer and read TTL of the one
+`(DRAM, LOCAL)` L1) and the cache-control delete (the set of L1 tags). The
+read TTL is per L1 because an `--l1-manager` entry can override
+`--l1-read-ttl-seconds`. Entries are in placement order and
 keyed by the owner id that `reserve_write`, `PrefetchResult.l1_owners` and
 `MemoryObj.get_l1_manager()` report. L1s are never added or removed at
 runtime (`add_l1_devdax_device` grows the existing Device-DAX L1), so the
-ids and tags do not change and callers may keep them; `memory_desc` is read
+ids, tags and read TTLs do not change and callers may keep them; `memory_desc` is read
 at call time, and the `stable_registration_size` of a lazily growing L1 can
 be larger on a later call. `get_l1_manager_by_tags(tags)` still returns the
 one manager with the given memory tags (`ValueError` for zero or several
@@ -362,7 +365,7 @@ tracks `(tag, key)` so one copy's eviction cannot end another copy's lifetime.
 Single-L1 status aliases remain. P2P startup still requires a single DRAM L1
 (`l1_exposes_single_memory_region`); the P2P controller finds it as the
 `(DRAM, LOCAL)` entry of `describe_l1_memory()`, registers its `memory_desc`
-with the transfer channel, and passes its id as the L1 owner of the keys its
-lookups read and unlock. The
+with the transfer channel, bounds peer reads by its `read_ttl_seconds`, and
+passes its id as the L1 owner of the keys its lookups read and unlock. The
 `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
 (`_devdax_l1()`), answering `409` when there is none or more than one.

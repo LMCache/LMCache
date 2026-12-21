@@ -9,7 +9,7 @@
 > 2. **Prefetch target filtering**: restricting a prefetch to part of L1/L2
 >    (e.g. P2P serving looks only at local DRAM L1 and local L2).
 > 3. **Addressing an L1**: `StorageManager.describe_l1_memory()` reports the
->    tags and buffer of every L1 by owner id, so a component that needs a
+>    tags, buffer and read TTL of every L1 by owner id, so a component that needs a
 >    particular L1 (the P2P controller registering the local DRAM buffer with
 >    the transfer channel) finds it by what it is, not by position. Inside
 >    the storage manager, `get_l1_manager_by_tags(tags)` returns the manager
@@ -168,13 +168,15 @@ Consequences:
 ## Addressing an L1
 
 `StorageManager.describe_l1_memory()` returns one `L1MemoryInfo`
-(`memory_tags`, `memory_desc`) per L1, keyed by the owner id that
+(`memory_tags`, `memory_desc`, `read_ttl_seconds`) per L1, keyed by the owner id that
 `reserve_write` and `PrefetchResult.l1_owners` report. Code outside
 `lmcache/v1/distributed/` addresses an L1 through it:
 
 - `p2p_controller.py` looks for the one entry tagged `MemoryTags(DRAM, LOCAL)`
   at start and registers its `memory_desc` with the transfer channel (zero
-  or several such entries, or a `None` descriptor, fail startup). Its lookups
+  or several such entries, or a `None` descriptor, fail startup). It checks
+  the load timeout against that entry's `read_ttl_seconds` and passes the TTL
+  to each peer adapter. Its lookups
   and unlocks pass that entry's id as the L1 owner of every key.
 
 `StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose

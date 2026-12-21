@@ -60,10 +60,13 @@ class L1MemoryInfo:
         memory_tags: The memory tags of this L1 (see ``memory_tags.md``).
         memory_desc: The registerable buffer of this L1, or ``None`` when
             this L1 has no buffer that can be registered.
+        read_ttl_seconds: How long a read lock taken on this L1 stays valid,
+            in seconds.
     """
 
     memory_tags: MemoryTags
     memory_desc: L1MemoryDesc | None
+    read_ttl_seconds: int
 
 
 @dataclass(frozen=True)

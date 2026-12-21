@@ -825,14 +825,16 @@ class StorageManager:
             report for objects in that L1.
 
         Note:
-            The ids and memory tags are the same on every call for the
-            lifetime of this storage manager. Each ``memory_desc`` is read
+            The ids, memory tags and read TTLs are the same on every call for
+            the lifetime of this storage manager. Each ``memory_desc`` is read
             at call time: the ``stable_registration_size`` of an L1 that
             grows lazily can be larger on a later call.
         """
         return {
             m.l1_manager_id: L1MemoryInfo(
-                memory_tags=m.get_memory_tags(), memory_desc=m.get_l1_memory_desc()
+                memory_tags=m.get_memory_tags(),
+                memory_desc=m.get_l1_memory_desc(),
+                read_ttl_seconds=m.config.read_ttl_seconds,
             )
             for m in self._l1_managers
         }

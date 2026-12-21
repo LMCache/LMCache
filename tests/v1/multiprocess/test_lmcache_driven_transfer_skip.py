@@ -186,6 +186,7 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         L1ManagerId(0): L1MemoryInfo(
             memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
             memory_desc=None,
+            read_ttl_seconds=300,
         )
     }
     ctx.default_chunk_size = 128

@@ -101,7 +101,11 @@ class _FakeStorageManager:
     delete_raises: Optional[BaseException] = None
 
     def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo]:
-        return {L1ManagerId(0): L1MemoryInfo(memory_tags=L1_TAGS, memory_desc=None)}
+        return {
+            L1ManagerId(0): L1MemoryInfo(
+                memory_tags=L1_TAGS, memory_desc=None, read_ttl_seconds=300
+            )
+        }
 
     def l2_adapters(self) -> list[tuple[_FakeDescriptor, _FakeAdapter]]:
         return [(_FakeDescriptor(type_name=n), a) for n, a in self.adapters]

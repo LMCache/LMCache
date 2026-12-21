@@ -82,13 +82,16 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
     def create(
         sizes: tuple[int, ...] = (4096, 4096),
         write_policy: str = "default",
+        read_ttls: tuple[int, ...] | None = None,
     ) -> tuple[StorageManager, tuple[BaseL1Manager, ...]]:
+        ttls = read_ttls or (300,) * len(sizes)
         configs = [
             L1ManagerConfig(
                 L1MemoryManagerConfig(size_in_bytes=size, use_lazy=False, shm_name=""),
                 tag="_default" if index == 0 else f"l1-{index}",
+                read_ttl_seconds=ttl,
             )
-            for index, size in enumerate(sizes)
+            for index, (size, ttl) in enumerate(zip(sizes, ttls, strict=True))
         ]
         store = StorageManager(
             StorageManagerConfig(
@@ -382,6 +385,16 @@ def test_describe_l1_memory_reports_the_tags_and_buffer_of_each_l1(
     store.abort_write(list(objects), owners)
 
 
+def test_describe_l1_memory_reports_the_read_ttl_of_each_l1(
+    storage_factory: StorageFactory,
+) -> None:
+    """L1s configured with different read TTLs are described with their own."""
+    store, (primary, second) = storage_factory((4096, 4096), read_ttls=(120, 45))
+    described = store.describe_l1_memory()
+    assert described[primary.l1_manager_id].read_ttl_seconds == 120
+    assert described[second.l1_manager_id].read_ttl_seconds == 45
+
+
 def test_describe_l1_memory_reports_an_l1_without_a_buffer_as_none(
     storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -403,7 +416,7 @@ def test_describe_l1_memory_reports_an_l1_without_a_buffer_as_none(
     store, (primary, second) = storage_factory((8192, 8192))
     described = store.describe_l1_memory()
     assert described[second.l1_manager_id] == L1MemoryInfo(
-        memory_tags=cxl, memory_desc=None
+        memory_tags=cxl, memory_desc=None, read_ttl_seconds=300
     )
     assert described[primary.l1_manager_id].memory_tags == DRAM_LOCAL
     assert described[primary.l1_manager_id].memory_desc is not None

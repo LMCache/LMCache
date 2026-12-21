@@ -293,7 +293,7 @@ class P2PController(DiscoverableModule, EngineModule):
         )
         try:
             self._peer_config_type().check_timeouts(
-                self._p2p_l1().config.read_ttl_seconds, self._p2p_config.load_timeout
+                l1_info.read_ttl_seconds, self._p2p_config.load_timeout
             )
         except ValueError:
             delete_transfer_channel_context()
@@ -846,6 +846,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 inst.p2p_advertised_url,
             )
             return False
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
         config = self._peer_config_type()(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
@@ -855,7 +856,7 @@ class P2PController(DiscoverableModule, EngineModule):
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
             # Every node uses the same L1 read TTL, so the local one is the peer's.
-            read_ttl_s=self._p2p_l1().config.read_ttl_seconds,
+            read_ttl_s=l1_info.read_ttl_seconds,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
