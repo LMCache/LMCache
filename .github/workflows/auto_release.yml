@@ -55,7 +55,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true') ||
-      (github.event_name == 'issues' && github.repository == 'LMCache/LMCache' && contains(github.event.issue.labels.*.name, 'release-tracker') && (github.event.label.name == 'lgtm' || github.event.label.name == 'release:lgtm'))
+      (github.event_name == 'issues' && github.repository == 'LMCache/LMCache' && contains(github.event.issue.labels.*.name, 'release-tracker') && (github.event.label.name == 'lgtm' || github.event.label.name == 'release:lgtm' || github.event.label.name == 'cut-rc' || github.event.label.name == 'release:rc'))
     runs-on: ubuntu-24.04
     permissions:
       # GitHub REST API requires contents:write to return draft releases.
@@ -185,7 +185,7 @@ jobs:
       needs.plan.outputs.should_cut_rc == 'true' &&
       needs.plan.outputs.rc_gate_verdict == 'PASS' &&
       github.repository == 'LMCache/LMCache' &&
-      (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE_ENABLED == 'true')
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'issues' || vars.AUTO_RELEASE_ENABLED == 'true')
     environment: rc-release
     concurrency:
       group: release-${{ github.repository }}
@@ -232,6 +232,8 @@ jobs:
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
           INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
           RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
+          TRACKER_ISSUE_NUMBER: ${{ needs.plan.outputs.tracker_issue_number }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
         run: python3 -m release.cli publish-rc
 
   stable-approve:

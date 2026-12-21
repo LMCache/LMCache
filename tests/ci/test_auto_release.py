@@ -964,6 +964,7 @@ def test_workflow_yaml_structure_and_safety_invariants() -> None:
         "stable-promote",
     ]
     assert "AUTO_RELEASE_ENABLED" in jobs["plan"]["if"]
+    assert "cut-rc" in jobs["plan"]["if"]
     assert jobs["plan"]["permissions"]["contents"] == "write"
     assert "actions" not in jobs["plan"]["permissions"]
     assert any(
@@ -1982,6 +1983,7 @@ def test_tracker_issue_skip_and_lgtm_label_controls(
     )
     releases = [
         {"id": 1, "tag_name": "v0.5.9", "draft": False, "prerelease": False},
+        {"id": 2, "tag_name": "v0.6.0rc2", "draft": False, "prerelease": True},
         {
             "id": 42,
             "tag_name": "v0.6.0",
@@ -2076,6 +2078,33 @@ def test_tracker_issue_skip_and_lgtm_label_controls(
     assert lgtm_res["next_rc_tag"] == "v0.6.0rc2"
     assert lgtm_res["target_sha"] == SHA_A
     assert lgtm_res["tracker_issue_number"] == "777"
+
+    # 5) cut-rc label by non-maintainer is rejected; by maintain triggers run_rc.
+    monkeypatch.setenv("EVENT_NAME", "issues")
+    monkeypatch.setenv("ISSUE_LABEL", "cut-rc")
+    monkeypatch.setenv("ISSUE_NUMBER", "777")
+    monkeypatch.setenv("ACTOR", "outsider")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "write")
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 1
+
+    monkeypatch.setenv("ACTOR", "maintainer-user")
+    monkeypatch.setattr(github_api, "check_actor_role", lambda r, a: "maintain")
+    monkeypatch.setattr(
+        github_api,
+        "list_open_release_trackers",
+        lambda r, tracker_label="release-tracker": [
+            {
+                "number": 777,
+                "title": "[Release] v0.6.0",
+                "labels": [{"name": "release-tracker"}, {"name": "cut-rc"}],
+            }
+        ],
+    )
+    assert cli.cmd_plan(plan_out=plan_out, prs_out=prs_out) == 0
+    cut_res = json.loads(plan_out.read_text(encoding="utf-8"))
+    assert cut_res["mode"] == "run_rc"
+    assert cut_res["should_cut_rc"] is True
+    assert cut_res["next_rc_tag"] == "v0.6.0rc3"
 
 
 def test_release_skills_present_and_sanitized() -> None:

@@ -58,6 +58,7 @@ PYPI_RELEASE_PACKAGES = (
 TRACKER_LABEL = "release-tracker"
 SKIP_LABELS = frozenset({"skip", "release:skip"})
 LGTM_LABELS = frozenset({"lgtm", "release:lgtm"})
+CUT_RC_LABELS = frozenset({"cut-rc", "release:rc"})
 
 
 def _find_tracker_issue(
@@ -205,12 +206,14 @@ def _resolve_mode(event_name: str, input_action: str | None) -> str:
     """Resolve workflow action mode and fail closed on unknown actions."""
     if event_name == "issues":
         label = os.environ.get("ISSUE_LABEL", "").strip().lower()
-        if label not in LGTM_LABELS:
-            raise ValueError(
-                f"Unsupported issue label {label!r}; expected one of "
-                f"{sorted(LGTM_LABELS)}"
-            )
-        return "promote_stable"
+        if label in LGTM_LABELS:
+            return "promote_stable"
+        if label in CUT_RC_LABELS:
+            return "run_rc"
+        raise ValueError(
+            f"Unsupported issue label {label!r}; expected one of "
+            f"{sorted(LGTM_LABELS | CUT_RC_LABELS)}"
+        )
     mode = "run_rc"
     if event_name == "workflow_dispatch":
         mode = (input_action or "dry_run").strip() or "dry_run"
@@ -508,6 +511,18 @@ def cmd_plan(
         _write_github_output(outputs)
         return 0
 
+    if os.environ.get("EVENT_NAME") == "issues" and mode == "run_rc":
+        actor = os.environ.get("ACTOR", "").strip()
+        role = github_api.check_actor_role(repo, actor)
+        if role not in {"admin", "maintain"}:
+            msg = (
+                f"Actor {actor!r} role_name {role!r} lacks admin/maintain "
+                "permission to trigger immediate RC cut via label"
+            )
+            _write_step_summary(["### RC Label Trigger Rejected", "", f"- {msg}"])
+            print(msg, file=sys.stderr)
+            return 1
+
     ctrl = parse_release_control((draft_rel or {}).get("body"))
     draft_ver_hint = _release_target_base_version(draft_rel)
     tracker_skipped = _tracker_has_skip_label(repo, target_version=draft_ver_hint)
@@ -738,7 +753,7 @@ def cmd_plan(
             "prev_rc_tag": out_prev_rc_tag,
             "is_dry_run": "true" if is_dry_run else "false",
             "draft_release_id": str((draft_rel or {}).get("id") or ""),
-            "tracker_issue_number": "",
+            "tracker_issue_number": os.environ.get("ISSUE_NUMBER", "").strip(),
         }
     )
     return 0
@@ -998,6 +1013,10 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         rc_tag=next_rc_tag,
         target_sha=target_sha,
     )
+    tracker_num = os.environ.get("TRACKER_ISSUE_NUMBER", "").strip()
+    trigger_label = os.environ.get("TRIGGER_LABEL", "").strip()
+    if tracker_num and trigger_label.lower() in CUT_RC_LABELS:
+        github_api.remove_issue_label(repo, tracker_num, trigger_label)
     return 0
 
 

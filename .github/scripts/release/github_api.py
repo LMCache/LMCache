@@ -474,7 +474,10 @@ def upsert_release_tracker(
             "generation every 3 days.",
             "- Add label **`lgtm`** (or `release:lgtm`, Admin/Maintainer only) "
             "to trigger Stable promotion for the active RC above.",
-            "- To cut an RC immediately without waiting for the 3-day schedule, "
+            "- Add label **`cut-rc`** (or `release:rc`, Admin/Maintainer only) "
+            "to cut a new RC immediately without waiting for the 3-day schedule "
+            "(auto-removed after the RC is created).",
+            "- To cut an RC before a tracker issue exists, "
             "run `Actions -> Automated RC and Stable Release -> Run workflow -> "
             "run_rc`.",
         ]
@@ -543,3 +546,25 @@ def comment_release_tracker(
             ],
             input_payload={"state": "closed"},
         )
+
+
+def remove_issue_label(repo: str, issue_number: int | str, label: str) -> None:
+    """Remove a label from a GitHub issue, ignoring missing-label errors.
+
+    Args:
+        repo: Repository slug ``owner/name``.
+        issue_number: GitHub issue number.
+        label: Exact label name to remove.
+    """
+    subprocess.run(
+        [
+            "gh",
+            "api",
+            "-X",
+            "DELETE",
+            f"repos/{repo}/issues/{issue_number}/labels/{label}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )

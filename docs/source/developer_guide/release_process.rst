@@ -16,11 +16,14 @@ Release Period and Cadence
 - **Skip-if-unchanged:** If ``origin/dev`` has no new commits since the active
   RC and the resolved target version has not changed (and no unfinished stable
   publication requires recovery), the cycle is skipped.
-- **Release Tracking Issue labels (``skip`` & ``lgtm``):** Cutting an RC
-  creates/updates an open Release Tracking Issue (``[Release] vX.Y.Z``, labeled
-  ``release-tracker``):
+- **Release Tracking Issue labels (``skip``, ``cut-rc``, & ``lgtm``):** Cutting
+  an RC creates/updates an open Release Tracking Issue (``[Release] vX.Y.Z``,
+  labeled ``release-tracker``):
   - Adding label ``skip`` (or ``release:skip``) pauses automatic RC generation
     (equivalent to checking ``[x] Freeze automatic RC generation`` in the Draft).
+  - Adding label ``cut-rc`` (or ``release:rc``) by an ``admin`` or ``maintain``
+    collaborator cuts a new RC immediately without waiting for the 3-day
+    schedule (the label is automatically removed after the RC is published).
   - Adding label ``lgtm`` (or ``release:lgtm``) by an ``admin`` or ``maintain``
     collaborator triggers Stable promotion for the active RC recorded in the
     Draft manifest, still passing through ``stable-release`` Environment
