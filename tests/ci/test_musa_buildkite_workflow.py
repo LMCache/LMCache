@@ -51,6 +51,12 @@ def test_musa_wrapper_uses_requested_vllm_image() -> None:
     assert _VLLM_IMAGE in wrapper
 
 
+def test_musa_wrapper_mounts_host_models() -> None:
+    wrapper = _WRAPPER.read_text()
+    assert 'MUSA_CI_MODEL_DIR="${MUSA_CI_MODEL_DIR:-/data/models}"' in wrapper
+    assert '-v "${MUSA_CI_MODEL_DIR}:/models:ro"' in wrapper
+
+
 def test_musa_wrapper_contains_no_merge_markers() -> None:
     wrapper = _WRAPPER.read_text()
     assert "<<<<<<<" not in wrapper

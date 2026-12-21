@@ -65,6 +65,7 @@ trivial unless `force-ci` is used.
 | `MUSA_CI_IMAGE` | `registry.mthreads.com/mcctest/vllm-openai:v0.32.0-amd64-ph1-musa5.2.0-daily-20261219` | Override the unit/vLLM image |
 | `MUSA_CI_PYTHON` | `python3` | Python executable inside the image |
 | `TEST_SELECTOR` | unset | Pytest `-k` selector for unit tests |
+| `MUSA_CI_MODEL_DIR` | `/data/models` | Host model directory mounted at `/models` in the serving container |
 | `MODEL` | `/models/Qwen3-0.6B` | Model used by shared multiprocess workloads |
 | `LIMIT` | `4` in MUSA pipeline | Number of `lm_eval` examples |
 | `NUM_CONCURRENT` | `2` in MUSA pipeline | Concurrent `lm_eval` requests |
@@ -83,7 +84,7 @@ The agent must provide:
 3. the vendor vLLM image and the dedicated SGLang image;
 4. compatible `torch`, `torch_musa`, `libmusart.so`, pip, curl, and engine
    dependencies;
-5. `/models/Qwen3-0.6B` in both serving images;
+5. `/data/models/Qwen3-0.6B` on the agent host;
 6. package-index access for the current LMCache build and test requirements.
 
 The wrapper mounts the checkout read-only, copies it to an ephemeral container

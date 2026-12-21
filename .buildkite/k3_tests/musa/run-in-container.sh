@@ -25,6 +25,7 @@ DOCKER_ENV_ARGS=(
 )
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
+MUSA_CI_MODEL_DIR="${MUSA_CI_MODEL_DIR:-/data/models}"
 DOCKER_ENV_ARGS+=(
     -e "MUSA_CI_HOST_UID=${HOST_UID}"
     -e "MUSA_CI_HOST_GID=${HOST_GID}"
@@ -135,6 +136,7 @@ docker run --rm \
     --ipc=host \
     --network=host \
     "${DOCKER_ENV_ARGS[@]}" \
+    -v "${MUSA_CI_MODEL_DIR}:/models:ro" \
     -v "${REPO_ROOT}:/mnt/LMCache-src:ro" \
     -v "${ARTIFACT_DIR}:/musa-ci-artifacts" \
     -w /tmp \
