@@ -2,6 +2,7 @@
 """Serving ownership, backend configuration and automatic L2 affinity contracts."""
 
 # Standard
+from collections.abc import Callable
 from pathlib import Path
 import json
 import time
@@ -159,14 +160,8 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
         storage.close()
 
 
-def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DRAM L1 + GDS shadow L1 + the two gds L2 entries of one slab: stores
-    land in DRAM and move to the slab; a later request gets views in the
-    shadow L1, which the NVMe DMA engine reads from the slab."""
-    monkeypatch.setattr(gds_context, "create_backend", lambda name: FileSlabBackend())
-    use_fake_streams(monkeypatch, Streams())
+def _gds_storage(tmp_path: Path, *policy_args: str) -> StorageManager:
+    """DRAM L1 + GDS shadow L1 + the two gds L2 entries of one slab."""
     slab_gb = 16 * 4096 / (1 << 30)
     config = parse_args(
         [
@@ -189,27 +184,60 @@ def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
             json.dumps(
                 {"type": "gds", "file_location": str(tmp_path), "load_mode": "borrow"}
             ),
-            # DRAM is only a buffer, so every later request is served from L2.
-            "--l2-store-policy",
-            "skip_l1",
-            "--l2-prefetch-policy",
-            "skip_l1",
+            *policy_args,
         ]
     )
-    storage = StorageManager(config)
+    return StorageManager(config)
+
+
+def _store_filled(storage: StorageManager, keys: list[ObjectKey]) -> None:
+    """Store key i with every byte set to i + 1."""
+    for index, key in enumerate(keys):
+        objects, key_owners = storage.reserve_write([key], LAYOUT)
+        tensor = objects[key].tensor
+        assert tensor is not None
+        tensor.fill_(index + 1)
+        del tensor
+        storage.finish_write(list(objects), key_owners)
+
+
+def _wait(condition: Callable[[], bool], message: str) -> None:
+    """Poll condition until it holds, failing after 10 s."""
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.02)
+
+
+def _read_view(view: BorrowedMemoryObj) -> torch.Tensor:
+    """Read a slab view's bytes as the NVMe DMA engine does."""
+    region = torch.zeros(view.get_size(), dtype=torch.uint8)
+    gds_context.register_gds_gpu_buffer(region)
+    NvmeDmaEngine().stage([view], [region], lmcache_native.TransferDirection.H2D)
+    gds_context.deregister_gds_gpu_buffer(region)
+    return region
+
+
+def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stores land in DRAM and move to the slab; a later request gets views
+    in the shadow L1, which the NVMe DMA engine reads from the slab."""
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: FileSlabBackend())
+    use_fake_streams(monkeypatch, Streams())
+    # DRAM is only a buffer, so every later request is served from L2.
+    storage = _gds_storage(
+        tmp_path, "--l2-store-policy", "skip_l1", "--l2-prefetch-policy", "skip_l1"
+    )
     keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "gds-serving", 0) for i in range(3)]
     try:
-        for index, key in enumerate(keys):
-            objects, key_owners = storage.reserve_write([key], LAYOUT)
-            tensor = objects[key].tensor
-            assert tensor is not None
-            tensor.fill_(index + 1)
-            del tensor
-            storage.finish_write(list(objects), key_owners)
-        deadline = time.monotonic() + 10
-        while storage.report_status()["l1_managers"]["_default"]["total_object_count"]:
-            assert time.monotonic() < deadline, "the stores never left DRAM"
-            time.sleep(0.02)
+        _store_filled(storage, keys)
+        _wait(
+            lambda: not storage.report_status()["l1_managers"]["_default"][
+                "total_object_count"
+            ],
+            "the stores never left DRAM",
+        )
 
         handle = storage.submit_prefetch_task(single_row_spec(keys, LAYOUT))
         result = wait_for_prefetch_result(storage, handle, timeout=5)
@@ -221,18 +249,64 @@ def test_a_dram_l1_offloads_to_a_gds_slab_and_serves_it_as_views(
             assert views is not None
             for index, view in enumerate(views):
                 assert isinstance(view, BorrowedMemoryObj)
-                region = torch.zeros(view.get_size(), dtype=torch.uint8)
-                gds_context.register_gds_gpu_buffer(region)
-                NvmeDmaEngine().stage(
-                    [view], [region], lmcache_native.TransferDirection.H2D
-                )
-                gds_context.deregister_gds_gpu_buffer(region)
-                assert bool(torch.all(region == index + 1))
+                assert bool(torch.all(_read_view(view) == index + 1))
         storage.finish_read(keys, l1_owners=result.l1_owners)
         assert (
             storage.report_status()["l1_managers"]["gds-views"]["read_locked_count"]
             == 0
         )
+    finally:
+        storage.close()
+
+
+def test_one_request_reads_some_chunks_from_dram_and_the_rest_from_the_slab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunks still in DRAM are served from DRAM and chunks only in the slab
+    as views, in one prefetch, each with its own L1 owner."""
+    monkeypatch.setattr(gds_context, "create_backend", lambda name: FileSlabBackend())
+    use_fake_streams(monkeypatch, Streams())
+    storage = _gds_storage(tmp_path)
+    keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "gds-mixed", 0) for i in range(4)]
+    dram = next(
+        m
+        for m in storage.l1_managers()
+        if m.get_memory_tags().segment == MemorySegment.DRAM
+    )
+    try:
+        _store_filled(storage, keys)
+        _wait(
+            lambda: storage.report_status()["l2_adapters"][0]["stored_object_count"]
+            == len(keys),
+            "the stores never reached the slab",
+        )
+        slab_only = [keys[1], keys[3]]
+        storage.delete_keys(
+            slab_only,
+            l1_memory_tags=frozenset({dram.get_memory_tags()}),
+            l2_memory_tags=None,
+        )
+
+        handle = storage.submit_prefetch_task(single_row_spec(keys, LAYOUT))
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
+        assert result is not None and result.hit_cells[0].popcount() == len(keys)
+        assert {k: result.l1_owners[k] == dram.l1_manager_id for k in keys} == {
+            k: k not in slab_only for k in keys
+        }
+        with storage.read_prefetched_results(keys, result.l1_owners) as objects:
+            assert objects is not None
+            for index, (key, obj) in enumerate(zip(keys, objects, strict=True)):
+                if key in slab_only:
+                    assert isinstance(obj, BorrowedMemoryObj)
+                    data = _read_view(obj)
+                else:
+                    assert obj.tensor is not None
+                    data = obj.tensor
+                assert bool(torch.all(data == index + 1))
+        storage.finish_read(keys, l1_owners=result.l1_owners)
+        statuses = storage.report_status()["l1_managers"]
+        assert statuses["gds-views"]["read_locked_count"] == 0
+        assert statuses["_default"]["read_locked_count"] == 0
     finally:
         storage.close()
 
