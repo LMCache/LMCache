@@ -15,7 +15,7 @@
 //   - 2-D nd_range: dim 0 = layer, dim 1 = channel (BLOCK_SIZE per WG).
 //   - Each work-item owns one channel (no atomic contention).
 //   - Histogram lives in Shared Local Memory (SLM) as a 2-D tile of
-//     [MAX_BINS_SUPPORTED+1][BLOCK_SIZE] uint16s -- one column per
+//     [MAX_BINS_SUPPORTED+1][BLOCK_SIZE] uint32s -- one column per
 //     channel.  All traffic stays local; no cross work-item sync in the
 //     inner increment loop.
 //   - sub_group_size locked to 16 (native SIMD on Intel discrete GPUs).
@@ -35,6 +35,7 @@
 #include "cachegen_kernels_sycl.h"
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -43,12 +44,15 @@ constexpr int MAX_BINS_SUPPORTED = 64;
 constexpr int INTEL_SUB_GROUP_SIZE = 16;
 
 // Linear remap into [0, 0xFFFF - max_bins].
-inline uint16_t normalize_cdf_value(uint16_t cdf_value, uint16_t total_count,
+inline uint16_t normalize_cdf_value(uint32_t cdf_value, uint32_t total_count,
                                     int max_bins) {
+  if (total_count == 0) {
+    return 0;
+  }
   const uint32_t MAX_UINT16_VALUE = 0xFFFFu - static_cast<uint32_t>(max_bins);
-  return static_cast<uint16_t>(MAX_UINT16_VALUE *
-                               static_cast<uint32_t>(cdf_value) /
-                               static_cast<uint32_t>(total_count));
+  return static_cast<uint16_t>(static_cast<uint64_t>(MAX_UINT16_VALUE) *
+                               static_cast<uint64_t>(cdf_value) /
+                               static_cast<uint64_t>(total_count));
 }
 
 template <int BLOCK_SIZE>
@@ -63,8 +67,8 @@ void launch_calculate_cdf(sycl::queue& queue, const uint8_t* input,
   sycl::range<2> local_range(1, BLOCK_SIZE);
 
   queue.submit([&](sycl::handler& cgh) {
-    // SLM histogram: [MAX_BINS_SUPPORTED + 1][BLOCK_SIZE] uint16.
-    sycl::local_accessor<uint16_t, 2> hist(
+    // SLM histogram: [MAX_BINS_SUPPORTED + 1][BLOCK_SIZE] uint32.
+    sycl::local_accessor<uint32_t, 2> hist(
         sycl::range<2>(MAX_BINS_SUPPORTED + 1, BLOCK_SIZE), cgh);
 
     cgh.parallel_for(
@@ -101,9 +105,9 @@ void launch_calculate_cdf(sycl::queue& queue, const uint8_t* input,
 
                 // Inclusive prefix sum so hist[i] = sum of counts of
                 // bins [0..i-1].
-                uint16_t total = 0;
+                uint32_t total = 0;
                 for (int i = 0; i < max_bins; ++i) {
-                  uint16_t value = hist[i + 1][tx];
+                  uint32_t value = hist[i + 1][tx];
                   hist[i + 1][tx] = total + value;
                   total += value;
                 }
@@ -111,13 +115,13 @@ void launch_calculate_cdf(sycl::queue& queue, const uint8_t* input,
                 // Normalise + add bin index for strict monotonicity.
                 if (total > 0) {
                   for (int i = 0; i <= max_bins; ++i) {
-                    hist[i][tx] =
-                        normalize_cdf_value(hist[i][tx], total, max_bins) +
-                        static_cast<uint16_t>(i);
+                    hist[i][tx] = static_cast<uint32_t>(normalize_cdf_value(
+                                      hist[i][tx], total, max_bins)) +
+                                  static_cast<uint32_t>(i);
                   }
                 } else {
                   for (int i = 0; i <= max_bins; ++i) {
-                    hist[i][tx] = static_cast<uint16_t>(i);
+                    hist[i][tx] = static_cast<uint32_t>(i);
                   }
                 }
               }
@@ -158,6 +162,10 @@ at::Tensor calculate_cdf_xpu(const at::Tensor& input, int64_t max_bins) {
   }
 
   const auto sizes = input.sizes();
+  if (sizes[1] < 0 || sizes[1] > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(
+        "calculate_cdf_xpu: ntokens exceeds supported int range");
+  }
   const int nlayers = static_cast<int>(sizes[0]);
   const int ntokens = static_cast<int>(sizes[1]);
   const int nchannels = static_cast<int>(sizes[2]);

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdint>
 #include <iostream>
 #include <cstdio>
+#include <limits>
 #include <cuda_runtime.h>
 #include <torch/torch.h>
 #include <ATen/ATen.h>
@@ -10,11 +12,15 @@
 
 extern int get_block_size(int);
 
-__inline__ __device__ uint16_t normalize_cdf_value(uint16_t cdf_value,
-                                                   uint16_t max_cdf_value,
+__inline__ __device__ uint16_t normalize_cdf_value(uint32_t cdf_value,
+                                                   uint32_t max_cdf_value,
                                                    const int max_bins) {
+  if (max_cdf_value == 0) {
+    return 0;
+  }
   uint32_t MAX_UINT16_VALUE = 0xFFFF - max_bins;
-  return (uint16_t)(MAX_UINT16_VALUE * (uint32_t)cdf_value / max_cdf_value);
+  return (uint16_t)((uint64_t)MAX_UINT16_VALUE * (uint64_t)cdf_value /
+                    (uint64_t)max_cdf_value);
 }
 
 // BLOCK_SIZE should be equal to blockDim.x, and blockDim.y should be equal to 1
@@ -22,7 +28,7 @@ template <int BLOCK_SIZE, int MAXBINS, typename INPUT_ACC_T,
           typename OUTPUT_ACC_T>
 __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
                                      const int max_bins, const int ntokens) {
-  __shared__ uint16_t hist[MAXBINS][BLOCK_SIZE];
+  __shared__ uint32_t hist[MAXBINS][BLOCK_SIZE];
 
   const int channel_id = blockIdx.x * BLOCK_SIZE + threadIdx.x;
   const int layer_id = blockIdx.y;
@@ -38,9 +44,9 @@ __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
     hist[value + 1][threadIdx.x]++;
   }
 
-  uint16_t local_sum = 0;
+  uint32_t local_sum = 0;
   for (int i = 0; i < max_bins; i++) {
-    uint16_t value = hist[i + 1][threadIdx.x];
+    uint32_t value = hist[i + 1][threadIdx.x];
     hist[i + 1][threadIdx.x] += local_sum;
     local_sum += value;
   }
@@ -56,7 +62,8 @@ __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
   for (int i = threadIdx.x; i < num_elements; i += BLOCK_SIZE) {
     int bin_id = i % (max_bins + 1);
     int cid = i / (max_bins + 1);
-    output[layer_id][start_channel + cid][bin_id] = hist[bin_id][cid];
+    output[layer_id][start_channel + cid][bin_id] =
+        static_cast<int16_t>(hist[bin_id][cid]);
   }
 }
 
@@ -72,6 +79,9 @@ __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
  */
 at::Tensor calculate_cdf(const at::Tensor& input, const int max_bins) {
   TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+  TORCH_CHECK(input.dim() == 3, "Input must be a 3-D tensor");
+  TORCH_CHECK(input.size(1) <= std::numeric_limits<int>::max(),
+              "ntokens exceeds int max");
   TORCH_CHECK(max_bins < MAX_BINS_SUPPORTED, "Max bins must be less than ",
               MAX_BINS_SUPPORTED);
 
