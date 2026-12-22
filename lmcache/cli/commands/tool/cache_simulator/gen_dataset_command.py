@@ -20,7 +20,7 @@ class GenDatasetCommand(BaseCommand):
     def help(self) -> str:
         return (
             "Generate a vllm bench serve custom dataset (JSONL) from "
-            "lookup-hash JSONL logs, preserving prefix-sharing structure."
+            "lookup-hash JSONL logs using synthetic prompts."
         )
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:

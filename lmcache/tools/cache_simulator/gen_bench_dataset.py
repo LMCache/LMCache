@@ -3,25 +3,20 @@
 Convert LMCache lookup-hash JSONL logs into a ``vllm bench serve`` custom
 dataset (JSONL with ``"prompt"`` and ``"output_tokens"`` fields).
 
-The conversion preserves the **prefix-sharing structure** of the original
-requests: requests that shared a chunk hash in the lookup logs will share the
-same token prefix in the generated prompts.  This allows the synthetic
-benchmark to exercise LMCache prefix caching in the same pattern as the
-original production workload.
+The generator reuses synthetic token IDs for shared chunks before decoding
+each request to text. Re-tokenizing the resulting prompts can change token
+counts and shared prefixes, even with the same tokenizer.
 
 Algorithm
 ---------
 1. Build a *safe vocabulary*: token IDs from the tokenizer whose single-token
    round-trip is stable (``decode([id])`` re-encodes back to exactly ``[id]``).
-   Tokens that start with a leading space are preferred to avoid BPE merges at
-   chunk boundaries.
-2. For each unique chunk hash, deterministically seed an RNG from
-   ``SHA-256(hash)`` and sample ``chunk_size`` token IDs from the safe vocab.
-   The same hash always produces the same token sequence.
-3. Per request: concatenate the token sequences for each full chunk, add
-   ``tail_len = seq_len mod chunk_size`` tail tokens (unique per request so
-   they are never accidentally cached), decode the whole list to text, and
-   write ``{"prompt": <text>, "output_tokens": <N>}``.
+   Space-prefixed tokens are listed first. Sampling is uniform over the list.
+2. Deterministically sample ``chunk_size`` token IDs for each chunk hash
+   and reuse that sequence throughout the conversion.
+3. Per request: concatenate the token sequences for each full chunk, sample
+   any remaining tokens from a per-request seed, decode the whole list to
+   text, and write ``{"prompt": <text>, "output_tokens": <N>}``.
 
 Usage (module mode)::
 
@@ -61,13 +56,9 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
 
         tokenizer.encode(tokenizer.decode([id]), add_special_tokens=False) == [id]
 
-    These tokens can be concatenated safely — decoding a list of safe tokens
-    and re-tokenizing it will reproduce the same token IDs as long as each
-    token starts with a leading space (preventing BPE merges at boundaries).
-
-    Tokens that begin with a space (``Ġ``, ``▁``, or ``" "``) are placed
-    first so that ``hash_to_tokens`` preferentially picks space-prefixed
-    tokens, making BPE boundary merges much less likely.
+    This check applies to each token in isolation. Re-tokenizing a decoded
+    sequence can change the token IDs. Space-prefixed entries are placed first,
+    and ``hash_to_tokens`` samples uniformly from the entire list.
 
     Args:
         tokenizer: A HuggingFace ``PreTrainedTokenizer`` or
@@ -98,7 +89,7 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
             continue
         if re_encoded != [token_id]:
             continue
-        # Prefer tokens that start with whitespace (prevents inter-chunk merges)
+        # Keep space-prefixed tokens first in the vocabulary order.
         if decoded[0] in (" ", "\u0120", "\u2581"):
             safe_with_space.append(token_id)
         else:
@@ -147,9 +138,9 @@ def gen_bench_dataset(
     """Convert lookup-hash events into a vllm bench serve custom dataset.
 
     Each event becomes one JSONL line with fields ``"prompt"`` (text) and
-    ``"output_tokens"`` (int).  Chunk hashes are deterministically mapped to
-    token sequences so that prefix-sharing in the original workload is
-    reproduced in the synthetic prompts.
+    ``"output_tokens"`` (int). A chunk hash maps to the same synthetic token
+    sequence within the conversion. The tokenizer can change the sequence
+    when the decoded prompt is encoded again.
 
     Args:
         events: Lookup-hash events as returned by
@@ -190,8 +181,7 @@ def gen_bench_dataset(
 
             # --- Tail tokens ----------------------------------------------
             # seq_len mod chunk_size tail tokens; always a miss in LMCache.
-            # Use a per-request unique seed so tails are never accidentally
-            # shared across requests.
+            # Sample tail tokens using a per-request seed.
             tail_len = seq_len - len(chunk_hashes) * chunk_size
             if tail_len > 0:
                 # Build a per-request identifier: prefer request_id, fall back
