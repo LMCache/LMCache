@@ -8,9 +8,11 @@ from __future__ import annotations
 
 # Standard
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, TypeVar
 import threading
 
 if TYPE_CHECKING:
@@ -38,6 +40,57 @@ from lmcache.v1.mp_observability.event_bus import get_event_bus
 logger = init_logger(__name__)
 
 L2TaskId = int
+
+T = TypeVar("T")
+
+
+class _FanOut(threading.local):
+    """What the adapters asked in this thread's lookup fan-out share, by name.
+
+    Not a ``ContextVar``: a task that an adapter starts copies the context and
+    would keep the shared values until it ends.
+    """
+
+    shared: dict[str, Any] | None = None
+
+
+_fan_out = _FanOut()
+
+
+@contextmanager
+def lookup_fan_out() -> Iterator[None]:
+    """Submit one request's lookup to several adapters in this block.
+
+    Every lookup submitted in the block must be for the same keys and layouts.
+    That lets adapters of one kind do their common work once, through
+    :func:`share_in_fan_out`, on the thread that runs the block. What they
+    share is dropped at the end of the block.
+    """
+    outer = _fan_out.shared
+    _fan_out.shared = {}
+    try:
+        yield
+    finally:
+        _fan_out.shared = outer
+
+
+def share_in_fan_out(name: str, build: Callable[[], T]) -> T:
+    """Return a value that the adapters of the current fan-out share.
+
+    Args:
+        name: Names the value; adapters that pass the same name share it.
+        build: Builds the value from the keys and layouts of the lookup.
+
+    Returns:
+        The value built by the first caller in the :func:`lookup_fan_out`
+        block, or a new one outside of such a block.
+    """
+    shared = _fan_out.shared
+    if shared is None:
+        return build()
+    if name not in shared:
+        shared[name] = build()
+    return shared[name]
 
 
 _EMPTY_BY_CACHE_SALT: Mapping[str, int] = MappingProxyType({})
