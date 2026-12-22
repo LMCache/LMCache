@@ -180,9 +180,7 @@ keyed by the owner id that `reserve_write`, `PrefetchResult.l1_owners` and
 runtime (`add_l1_devdax_device` grows the existing Device-DAX L1), so the
 ids, tags and read TTLs do not change and callers may keep them; `memory_desc` is read
 at call time, and the `stable_registration_size` of a lazily growing L1 can
-be larger on a later call. `get_l1_manager_by_tags(tags)` still returns the
-one manager with the given memory tags (`ValueError` for zero or several
-matches) for the P2P write path. Reporting and memory checks include every
+be larger on a later call. Reporting and memory checks include every
 configured manager, a shadow L1 of borrowed views among them
 (`l1_manager/l1-manager-types.md`, "Shadow L1").
 
@@ -192,7 +190,26 @@ flag yet) for a mapping `l1_manager_id -> keys`, validates it (registered
 ids, every key placed exactly once) before touching any L1, and reserves each
 group in its selected manager. It returns two dicts with the same keys: the
 reserved objects and the L1 manager that holds each reservation. A key its L1
-cannot allocate is omitted from both: there is no overflow to another L1. The default policy sends every
+cannot allocate is omitted from both: there is no overflow to another L1.
+`reserve_write(keys, layout, allowed_l1_memory_tags={...})` offers the policy only
+the L1 managers whose memory tags are in the set, still in placement order, and
+rejects an answer that names another one. A caller uses it when the objects
+must live in a particular kind of memory: the P2P controller restricts peer
+writes to the local DRAM L1 that is registered with the transfer channel,
+because that is the memory peers write into. With no allowed L1 the keys are
+not reserved, like keys an L1 cannot allocate. `None` (the default) offers
+every L1 manager.
+
+`reserve_write`, `finish_write` and `abort_write` take a `writer_tag`, and a
+reservation is completed with the tag it was made with. Writers with one tag
+exclude each other from a key. Writers with different tags can reserve the same
+key at once, each with its own buffer, and completing one never touches the
+other's: the first commit admits the key and the later one drops its copy.
+Engine stores use the default tag. The P2P controller passes `"p2p"`, because a
+peer's commit can arrive after its reservation expired and must not act on a
+local store that reserved the key since.
+
+The default policy sends every
 key to the first L1 in placement order, except unfull-chunk keys
 (`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
 `StorageManagerConfig` appends that L1 to `l1_manager_configs` when
@@ -266,9 +283,9 @@ storage_manager.finish_read(list(release), l1_owners=release)
 ```
 
 When tracing is enabled, `finish_write` and `finish_read` redact
-`l1_owners` and record key-only calls, so process-local owner ids never reach
+`l1_owners`, so process-local owner ids never reach
 the trace. The replay dispatcher keeps the owners of its own `reserve_write`
-replays in `ReplayContext.write_owners` and hands them to the matching
+replays in `ReplayContext.write_owners`, by writer tag and key, and hands them to the matching
 `finish_write`; reads replay without owners, which fan out. A trace therefore
 replays against a fresh manager and against a multi-L1 target alike.
 

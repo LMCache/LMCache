@@ -32,19 +32,12 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import (
-    L1ManagerId,
-    L1ManagerInterface,
-    L1MemoryInfo,
-)
+from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
 from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -71,12 +64,14 @@ _MAX_MISSES = 3
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
-# L1 writer tag of objects a peer writes into this instance.
-_P2P_WRITE_TAG = "p2p"
+# Keeps peer writes apart from this server's own stores. A peer's commit can
+# arrive after its reservation expired, and must not act on a local store that
+# reserved the key since.
+_P2P_WRITER_TAG = "p2p"
 
 
 def _find_p2p_l1(storage_manager: "StorageManager") -> tuple[L1ManagerId, L1MemoryInfo]:
-    """Find the L1 that peers read: the one local DRAM L1.
+    """Find the L1 that peers read and write: the one local DRAM L1.
 
     Args:
         storage_manager: The storage manager whose L1s are searched.
@@ -499,30 +494,20 @@ class P2PController(DiscoverableModule, EngineModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
-        results = self._p2p_l1().reserve_write(
+        objects, _ = self._ctx.storage_manager.reserve_write(
             keys,
-            is_temporary=[False] * len(keys),
-            layout_desc=layout_desc,
-            tag=_P2P_WRITE_TAG,
+            layout_desc,
+            allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+            writer_tag=_P2P_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
-        oom_keys: list[ObjectKey] = []
         for key in keys:
-            err, obj = results[key]
+            obj = objects.get(key)
             if obj is None:
                 addresses.append(_INVALID_ADDRESS)
-                if err == L1Error.OUT_OF_MEMORY:
-                    oom_keys.append(key)
                 continue
             addresses.append(
                 TransferChannelAddress(offset=obj.shm_offset, size=obj.shm_byte_length)
-            )
-        if oom_keys:
-            get_event_bus().publish(
-                Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "p2p_store", "keys": oom_keys},
-                )
             )
         return addresses
 
@@ -539,14 +524,13 @@ class P2PController(DiscoverableModule, EngineModule):
             succeeded: Parallel to ``keys``: whether the requester's write of
                 that key completed. ``True`` commits the reservation, so the
                 object becomes readable here. ``False`` discards it and frees
-                its memory; the object never becomes readable.
+                its memory. The object never becomes readable.
 
         Returns:
-            Exactly one flag per key, in request order: ``True`` iff the key
-            was committed, so it is resident here when this call returns. It
-            is ``False`` for every key passed with ``succeeded=False``, and
-            for a key passed with ``succeeded=True`` that has no live
-            reservation (never reserved, or expired with the L1 write TTL).
+            The ``succeeded`` flags, one per key in request order. A key
+            whose reservation was already gone (expired with the L1 write
+            TTL, or deleted) is not detected: it is still reported ``True``
+            although it is not resident here.
 
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
@@ -556,28 +540,23 @@ class P2PController(DiscoverableModule, EngineModule):
         for key, ok in zip(keys, succeeded, strict=True):
             (written if ok else failed).append(key)
 
-        l1_manager = self._p2p_l1()
-        commit_results = l1_manager.finish_write(written, tag=_P2P_WRITE_TAG)
-        l1_manager.finish_write_and_delete(failed, tag=_P2P_WRITE_TAG)
-        return [
-            ok and commit_results[key] == L1Error.SUCCESS
-            for key, ok in zip(keys, succeeded, strict=True)
-        ]
+        # Every reservation of this controller is in the P2P L1.
+        storage_manager = self._ctx.storage_manager
+        storage_manager.finish_write(
+            written,
+            l1_owners=dict.fromkeys(written, self._p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        storage_manager.abort_write(
+            failed,
+            l1_owners=dict.fromkeys(failed, self._p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        return list(succeeded)
 
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
-
-    def _p2p_l1(self) -> L1ManagerInterface:
-        """Return the local DRAM L1, the only L1 peers read and write.
-
-        Raises:
-            ValueError: There is not exactly one local DRAM L1.
-        """
-        # TODO(ApostaC): go through StorageManager once it can reserve in an
-        # L1 chosen by memory tags, discard a reservation without admitting
-        # it, and report per-key commit results.
-        return self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
 
     @cached_property
     def _p2p_l1_id(self) -> L1ManagerId:

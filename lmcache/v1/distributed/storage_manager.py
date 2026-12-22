@@ -91,9 +91,9 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 
 logger = init_logger(__name__)
 
-# L1 write tag for every object reserved through this manager. Sharing one
-# tag makes concurrent stores of the same key exclude each other.
-_L1_WRITE_TAG = "storage_manager"
+# Writer tag of every write that names none. Sharing one tag makes concurrent
+# stores of the same key exclude each other.
+_DEFAULT_WRITER_TAG = "storage_manager"
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
@@ -101,18 +101,20 @@ _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidenc
 def _validate_write_targets(
     keys: list[ObjectKey],
     targets: dict[L1ManagerId, list[ObjectKey]],
-    registered: Mapping[L1ManagerId, L1ManagerInterface],
+    candidates: Mapping[L1ManagerId, L1ManagerInterface],
 ) -> None:
     """Check a write policy answer before any L1 is touched.
 
     Raises:
-        ValueError: A target is not a registered L1 manager id, or the
-            targets do not contain every key exactly once.
+        ValueError: A target is not one of the candidate L1 manager ids the
+            policy was offered, or the targets do not contain every key
+            exactly once.
     """
-    unknown = [owner for owner in targets if owner not in registered]
+    unknown = [owner for owner in targets if owner not in candidates]
     if unknown:
         raise ValueError(
-            f"The write policy selected unregistered L1 managers: {unknown}"
+            "The write policy selected L1 managers that are not registered "
+            f"or not allowed: {unknown}"
         )
     placed = [key for group in targets.values() for key in group]
     if Counter(placed) != Counter(keys):
@@ -282,6 +284,9 @@ class StorageManager:
         keys: list[ObjectKey],
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool = False,
+        *,
+        allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
@@ -293,6 +298,13 @@ class StorageManager:
             is_temporary: Store the objects as temporary: L1 deletes each one
                 when its last read lock is released, and never offloads it
                 to L2.
+            allowed_l1_memory_tags: Reserve only in L1 managers whose memory tags are
+                in this set. ``None`` allows every L1 manager. A key that no
+                allowed L1 manager can hold is not reserved.
+            writer_tag: Identifies the writer. A key that a writer with the
+                same tag is still writing is not reserved. Writers with
+                different tags can reserve one key at the same time, each with
+                its own memory object. Callers that omit it share one tag.
         Returns:
             A pair of dictionaries with the same keys:
 
@@ -305,12 +317,26 @@ class StorageManager:
             conflict) are in neither dictionary.
 
         Raises:
-            ValueError: The write policy selected an unregistered L1 manager
-                or did not place every key exactly once.
+            ValueError: The write policy selected an L1 manager that is not
+                registered or not allowed, or did not place every key exactly
+                once.
         """
-        targets = self._write_policy.select_write_targets(keys, self._l1_managers)
-        _validate_write_targets(keys, targets, self._l1_managers_by_id)
-        reserve_result: dict[ObjectKey, L1OperationResult] = {}
+        candidates = [
+            m
+            for m in self._l1_managers
+            if allowed_l1_memory_tags is None
+            or m.get_memory_tags() in allowed_l1_memory_tags
+        ]
+        targets: dict[L1ManagerId, list[ObjectKey]] = {}
+        if candidates:
+            targets = self._write_policy.select_write_targets(keys, candidates)
+            _validate_write_targets(
+                keys, targets, {m.l1_manager_id: m for m in candidates}
+            )
+        # A key with no allowed L1 fails like any other unreservable key.
+        reserve_result: dict[ObjectKey, L1OperationResult] = dict.fromkeys(
+            keys, (L1Error.KEY_NOT_WRITABLE, None)
+        )
         target_of: dict[ObjectKey, L1ManagerId] = {}
         for owner, group in targets.items():
             target_of.update(dict.fromkeys(group, owner))
@@ -319,7 +345,7 @@ class StorageManager:
                     keys=group,
                     is_temporary=[is_temporary] * len(group),
                     layout_desc=layout_desc,
-                    tag=_L1_WRITE_TAG,
+                    tag=writer_tag,
                 )
             )
 
@@ -354,6 +380,8 @@ class StorageManager:
         self,
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> None:
         """
         Finish writing the objects into the storage manager.
@@ -366,6 +394,8 @@ class StorageManager:
             keys (list[ObjectKey]): List of object keys that have been written.
             l1_owners: The L1 manager each key was reserved in, as returned
                 by :meth:`reserve_write`.
+            writer_tag: The tag the keys were reserved with. Reservations made
+                with another tag are left alone.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -374,7 +404,7 @@ class StorageManager:
         finish_result: dict[ObjectKey, L1Error] = {}
         for owner, group in self._group_by_owner(keys, l1_owners).items():
             finish_result.update(
-                self._l1_managers_by_id[owner].finish_write(group, tag=_L1_WRITE_TAG)
+                self._l1_managers_by_id[owner].finish_write(group, tag=writer_tag)
             )
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
         failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
@@ -391,7 +421,11 @@ class StorageManager:
         # TODO: global key states update
 
     def abort_write(
-        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]
+        self,
+        keys: list[ObjectKey],
+        l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> None:
         """Discard reserved objects whose store failed, once their copies drained.
 
@@ -404,6 +438,8 @@ class StorageManager:
             keys: Keys reserved by :meth:`reserve_write`.
             l1_owners: The L1 manager each key was reserved in, as returned
                 by :meth:`reserve_write`.
+            writer_tag: The tag the keys were reserved with. Reservations made
+                with another tag are left alone.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -411,7 +447,7 @@ class StorageManager:
         """
         for owner, group in self._group_by_owner(keys, l1_owners).items():
             self._l1_managers_by_id[owner].finish_write_and_delete(
-                group, tag=_L1_WRITE_TAG
+                group, tag=writer_tag
             )
 
     @enable_tracing(redact=("l1_owners",))
@@ -734,26 +770,6 @@ class StorageManager:
             )
             for m in self._l1_managers
         }
-
-    def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface:
-        """Return the one L1 manager with the given memory tags.
-
-        Args:
-            tags: Memory tags to match exactly (see ``memory_tags.md``).
-
-        Returns:
-            The matching L1 manager.
-
-        Raises:
-            ValueError: No L1 manager, or more than one, has ``tags``.
-        """
-        matches = [m for m in self._l1_managers if m.get_memory_tags() == tags]
-        if len(matches) != 1:
-            raise ValueError(
-                f"Expected exactly one L1 with memory tags {tags.segment.value}/"
-                f"{tags.residency.value}, found {len(matches)}"
-            )
-        return matches[0]
 
     def _get_l2_usages(
         self,
@@ -1492,16 +1508,17 @@ class StorageManager:
             L1ReconfigureError: 409 unless exactly one Device-DAX L1 is
                 configured.
         """
-        try:
-            manager = self.get_l1_manager_by_tags(_DEVDAX_L1_TAGS)
-        except ValueError as exc:
+        matches = [
+            m for m in self._l1_managers if m.get_memory_tags() == _DEVDAX_L1_TAGS
+        ]
+        if len(matches) != 1:
             raise L1ReconfigureError(
                 409,
                 "L1 is not Device-DAX backed (--l1-devdax-path not set), or "
-                f"more than one Device-DAX L1 is configured: {exc}",
-            ) from exc
+                f"more than one Device-DAX L1 is configured: found {len(matches)}",
+            )
         # Only DevDaxL1Manager reports CXL tags.
-        return cast(DevDaxL1Manager, manager)
+        return cast(DevDaxL1Manager, matches[0])
 
     def _snapshot_adapters(
         self, include_closing: bool = False

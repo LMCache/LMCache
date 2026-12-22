@@ -9,11 +9,10 @@
 > 2. **Prefetch target filtering**: restricting a prefetch to part of L1/L2
 >    (e.g. P2P serving looks only at local DRAM L1 and local L2).
 > 3. **Addressing an L1**: `StorageManager.describe_l1_memory()` reports the
->    tags, buffer and read TTL of every L1 by owner id, so a component that needs a
->    particular L1 (the P2P controller registering the local DRAM buffer with
->    the transfer channel) finds it by what it is, not by position. Inside
->    the storage manager, `get_l1_manager_by_tags(tags)` returns the manager
->    itself (the Device-DAX reconfigure routes).
+>    tags, buffer and read TTL of every L1 by owner id, so a component that
+>    needs a particular L1 (the P2P controller registering the local DRAM
+>    buffer with the transfer channel) finds it by what it is, not by
+>    position. The storage manager finds its Device-DAX L1 by tags too.
 > 4. **Transfer engine selection**: the LMCache-driven transfer picks the
 >    engine that moves an L1 object from the tags of the object's L1
 >    (`ENGINE_BY_MEMORY_TAGS` in
@@ -176,15 +175,11 @@ Consequences:
   at start and registers its `memory_desc` with the transfer channel (zero
   or several such entries, or a `None` descriptor, fail startup). It checks
   the load timeout against that entry's `read_ttl_seconds` and passes the TTL
-  to each peer adapter. Its lookups
-  and unlocks pass that entry's id as the L1 owner of every key.
+  to each peer adapter. Its lookups, unlocks and write commits pass that
+  entry's id as the L1 owner of every key.
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose
-tags equal `tags` and raises `ValueError` when there is none or more than
-one. Callers:
+Inside the package, the storage manager holds the managers:
 
-- The P2P controller's write path (reserve and commit of peer writes) still
-  calls the local DRAM L1 directly through it.
 - The `/reconfigure/dax/l1/*` routes resolve `MemoryTags(CXL, LOCAL)`
   (`StorageManager._devdax_l1()`), narrow it to `DevDaxL1Manager`, and answer
   `409` when there is no Device-DAX L1 or more than one.

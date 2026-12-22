@@ -147,6 +147,22 @@ class TestDefaultDispatcher:
         )
         assert ctx.write_owners == {}
 
+    def test_overlapping_writers_of_one_key_each_finish_their_own_write(self):
+        sm = _FakeSM(owner=7)
+        ctx = ReplayContext(sm=sm)
+        d = build_default_dispatcher()
+        for name in ("reserve_write", "finish_write"):
+            for tag in ("a", "b"):
+                args = {"keys": [_key(1)], "writer_tag": tag}
+                d.dispatch(f"{_SM_PREFIX}.{name}", ctx, args)
+        assert sm.calls[2:] == [
+            (
+                "finish_write",
+                {"keys": [_key(1)], "l1_owners": {_key(1): 7}, "writer_tag": tag},
+            )
+            for tag in ("a", "b")
+        ]
+
     def test_finish_write_without_reservation_is_warning_only(self):
         """Keys with no replayed reservation are skipped; the rest still finish."""
         sm = _FakeSM(owner=7)
