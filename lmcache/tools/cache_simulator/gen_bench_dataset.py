@@ -12,11 +12,11 @@ Algorithm
 1. Build a *safe vocabulary*: token IDs from the tokenizer whose single-token
    round-trip is stable (``decode([id])`` re-encodes back to exactly ``[id]``).
    Space-prefixed tokens are listed first. Sampling is uniform over the list.
-2. Deterministically sample ``chunk_size`` token IDs for each chunk hash
-   and reuse that sequence throughout the conversion.
-3. Per request: concatenate the token sequences for each full chunk, sample
-   any remaining tokens from a per-request seed, decode the whole list to
-   text, and write ``{"prompt": <text>, "output_tokens": <N>}``.
+2. Seed a PRNG from ``SHA-256(hash)`` and sample ``chunk_size`` token IDs
+   for each unique chunk hash. Reuse the sequence across requests.
+3. Concatenate the chunks and use a per-request seed to sample any tokens
+   not covered by the logged hashes. Decode to text and write
+   ``{"prompt": <text>, "output_tokens": <N>}``.
 
 Usage (module mode)::
 
@@ -107,8 +107,7 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
 def hash_to_tokens(chunk_hash: str, n_tokens: int, vocab_ids: list[int]) -> list[int]:
     """Deterministically map *chunk_hash* to *n_tokens* token IDs.
 
-    The mapping is a pure function of ``chunk_hash`` and ``n_tokens`` — the
-    same inputs always produce the same output regardless of call order.
+    With the same ordered vocabulary, the mapping is independent of call order.
 
     Args:
         chunk_hash: Hex string identifying the chunk (e.g. ``"0xabcd1234"``).
@@ -138,9 +137,8 @@ def gen_bench_dataset(
     """Convert lookup-hash events into a vllm bench serve custom dataset.
 
     Each event becomes one JSONL line with fields ``"prompt"`` (text) and
-    ``"output_tokens"`` (int). A chunk hash maps to the same synthetic token
-    sequence within the conversion. The tokenizer can change the sequence
-    when the decoded prompt is encoded again.
+    ``"output_tokens"`` (int). Shared chunk hashes reuse synthetic token IDs
+    before decoding. Re-tokenization can change lengths and shared prefixes.
 
     Args:
         events: Lookup-hash events as returned by
@@ -180,12 +178,10 @@ def gen_bench_dataset(
                 all_token_ids.extend(hash_cache[h])
 
             # --- Tail tokens ----------------------------------------------
-            # seq_len mod chunk_size tail tokens; always a miss in LMCache.
-            # Sample tail tokens using a per-request seed.
+            # Sample any tokens not covered by the logged hashes.
             tail_len = seq_len - len(chunk_hashes) * chunk_size
             if tail_len > 0:
-                # Build a per-request identifier: prefer request_id, fall back
-                # to timestamp+index to ensure uniqueness.
+                # Use request_id, falling back to timestamp and output index.
                 req_id = event.get(
                     "request_id", f"{event.get('timestamp', n_written)}_{n_written}"
                 )

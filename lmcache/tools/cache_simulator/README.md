@@ -33,7 +33,7 @@ token_hit_rate = total_hit_tokens / total_tokens
 
 Where:
 
-- `total_tokens` is the sum of `seq_len` across all requests — this includes **tail tokens** (the partial chunk at the end of each sequence that does not fill a complete chunk). Tail tokens are always a miss because LMCache only caches complete chunks.
+- `total_tokens` is the sum of `seq_len` across all requests. It includes **tail tokens** not covered by the logged chunk hashes. The simulator counts these as misses.
 - `total_hit_tokens` is the number of tokens covered by a **continuous hit prefix** at the start of each request: if the first *k* chunks are all cache hits, that contributes `k × chunk_size` hit tokens.
 
 This is the same definition used by the LMCache server itself.
@@ -114,7 +114,7 @@ The server will write rotating JSONL files to that directory. Each line is one r
 | `shapes` | KV tensor shapes (used to compute bytes/chunk) |
 | `chunk_hashes` | Ordered list of full-chunk hashes (hex strings) |
 
-Note: `chunk_hashes` only covers **complete** chunks. The tail tokens (`seq_len mod chunk_size`) are not represented — they are implicitly always a miss.
+Note: Each logged hash covers one **complete** chunk. The remaining `seq_len - len(chunk_hashes) * chunk_size` tokens form the tail.
 
 ---
 
@@ -297,53 +297,20 @@ lmcache tool cache-simulator gen-dataset [OPTIONS]
 
 ### How token generation works
 
-1. The generator builds a *safe vocabulary* of IDs whose decoded text is
-   printable and re-encodes to the same single ID with special tokens disabled.
-   Space-prefixed tokens are listed first. Sampling is uniform over the list.
-2. The generator deterministically samples `chunk_size` token IDs for each
-   chunk hash and reuses that sequence within the dataset.
-3. The generator samples the remaining tokens using a per-request seed.
-4. The full token list is decoded to text and written as `"prompt"`.
-   `"output_tokens"` is set to `--output-len`.
+The generator approximates the lookup log's prefix sharing by reusing
+synthetic token sequences for shared chunks. Re-tokenizing the decoded
+prompts can change their lengths and shared prefixes, even with the same
+tokenizer. Before interpreting prefix-cache results, check token counts and
+shared full chunks with the benchmark's tokenizer and settings.
 
-The single-token check does not guarantee a round trip for a whole prompt.
-Even with the same tokenizer, re-tokenizing the text can change prompt lengths
-and common prefixes. Check both with the tokenizer and settings used for your
-benchmark before interpreting prefix-cache results.
-
-### Check re-tokenized prompts
-
-For a minimal example, save these two events as `lookup.jsonl`. Both requests
-have two tokens and share a one-token chunk.
-
-```jsonl
-{"timestamp":1,"request_id":"req-1","model_name":"gpt2","chunk_size":1,"seq_len":2,"chunk_hashes":["0x0001","0x000a"]}
-{"timestamp":2,"request_id":"req-2","model_name":"gpt2","chunk_size":1,"seq_len":2,"chunk_hashes":["0x0001","0x000d"]}
-```
-
-Put the [GPT-2 tokenizer files](https://huggingface.co/openai-community/gpt2/tree/607a30d783dfa663caf39e06633721c8d4cfcd7e)
-in `./gpt2`, then generate the dataset:
-
-```bash
-lmcache tool cache-simulator gen-dataset -i lookup.jsonl --tokenizer ./gpt2 --output-len 8 -o bench.jsonl
-```
-
-Then run:
-
-```python
-import json
-from pathlib import Path
-
-from transformers import AutoTokenizer
-
-tokenizer = AutoTokenizer.from_pretrained("./gpt2", local_files_only=True)
-rows = [json.loads(line) for line in Path("bench.jsonl").read_text().splitlines()]
-ids = [tokenizer.encode(row["prompt"], add_special_tokens=False) for row in rows]
-print([len(row) for row in ids], ids[0][:1] == ids[1][:1])
-```
-
-With the GPT-2 tokenizer, this prints `[3, 2] False`. The first prompt grows
-by one token and the two prompts no longer share their first token.
+1. Build a *safe vocabulary* of IDs that decode to printable text and
+   re-encode to the same ID with special tokens disabled. Space-prefixed
+   entries come first. Sampling is uniform over the full list.
+2. Seed a PRNG from `SHA-256(hash)` and sample `chunk_size` IDs for each unique
+   chunk hash. Reuse the resulting sequence across requests.
+3. Use a per-request seed to sample any tokens not covered by the logged hashes.
+4. Decode the full token list into `"prompt"` and set `"output_tokens"`
+   to `--output-len`.
 
 ---
 
