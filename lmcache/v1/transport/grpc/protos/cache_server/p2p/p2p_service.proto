@@ -26,6 +26,8 @@ message MemoryLayoutDesc {
 message TransferChannelAddress {
   int64 offset = 1;
   int64 size = 2;
+  // Empty for peers that predate registration checks.
+  string registration_id = 3;
 }
 
 message P2pLookupAndLockRequest {
@@ -69,6 +71,8 @@ message P2pFinishWriteRequest {
   repeated ObjectKey keys = 1;
   // Parallel to keys: whether the requester's write of that key completed.
   repeated bool succeeded = 2;
+  // Registration that issued this batch of reservations.
+  string registration_id = 3;
 }
 
 message P2pFinishWriteResponse {

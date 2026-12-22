@@ -34,12 +34,14 @@ class MemoryLayoutDesc(_message.Message):
     def __init__(self, shapes: _Optional[_Iterable[_Union[TensorShape, _Mapping]]] = ..., dtypes: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class TransferChannelAddress(_message.Message):
-    __slots__ = ("offset", "size")
+    __slots__ = ("offset", "size", "registration_id")
     OFFSET_FIELD_NUMBER: _ClassVar[int]
     SIZE_FIELD_NUMBER: _ClassVar[int]
+    REGISTRATION_ID_FIELD_NUMBER: _ClassVar[int]
     offset: int
     size: int
-    def __init__(self, offset: _Optional[int] = ..., size: _Optional[int] = ...) -> None: ...
+    registration_id: str
+    def __init__(self, offset: _Optional[int] = ..., size: _Optional[int] = ..., registration_id: _Optional[str] = ...) -> None: ...
 
 class P2pLookupAndLockRequest(_message.Message):
     __slots__ = ("keys", "group_layout_descs")
@@ -105,12 +107,14 @@ class P2pReserveWriteResponse(_message.Message):
     def __init__(self, addresses: _Optional[_Iterable[_Union[TransferChannelAddress, _Mapping]]] = ...) -> None: ...
 
 class P2pFinishWriteRequest(_message.Message):
-    __slots__ = ("keys", "succeeded")
+    __slots__ = ("keys", "succeeded", "registration_id")
     KEYS_FIELD_NUMBER: _ClassVar[int]
     SUCCEEDED_FIELD_NUMBER: _ClassVar[int]
+    REGISTRATION_ID_FIELD_NUMBER: _ClassVar[int]
     keys: _containers.RepeatedCompositeFieldContainer[ObjectKey]
     succeeded: _containers.RepeatedScalarFieldContainer[bool]
-    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., succeeded: _Optional[_Iterable[bool]] = ...) -> None: ...
+    registration_id: str
+    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., succeeded: _Optional[_Iterable[bool]] = ..., registration_id: _Optional[str] = ...) -> None: ...
 
 class P2pFinishWriteResponse(_message.Message):
     __slots__ = ("committed",)

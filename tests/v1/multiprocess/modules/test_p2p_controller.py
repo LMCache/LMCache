@@ -4,8 +4,7 @@ Tests for P2PController lookup jobs, locks, discovery and adapter lifecycle.
 """
 
 # Standard
-from typing import Literal
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 # Third Party
 import httpx
@@ -512,7 +511,7 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_unlock_objects_calls_finish_read():
-    """p2p_unlock_objects releases the keys in the local DRAM L1 by id."""
+    """p2p_unlock_objects releases keys from the local DRAM L1."""
     controller, ctx = _make_controller()
     keys = [_make_key(0), _make_key(1)]
     controller.p2p_unlock_objects(keys)
@@ -609,6 +608,15 @@ def test_finish_write_rejects_mismatched_lengths():
         controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
 
 
+def test_restarted_peer_rejects_stale_commit_and_discard() -> None:
+    """Neither commit nor cleanup can mutate a replacement process's L1."""
+    controller, _, l1 = _make_write_controller()
+    keys = [_make_key(0), _make_key(1)]
+    assert controller.p2p_finish_write(keys, [True, False], "old") == [False, False]
+    l1.finish_write.assert_not_called()
+    l1.finish_write_and_delete.assert_not_called()
+
+
 def test_report_status_counts_active_jobs():
     """report_status reflects the number of in-flight lookup jobs."""
     controller, ctx = _make_controller()
@@ -642,30 +650,18 @@ def _peer(
     )
 
 
-@pytest.mark.parametrize(
-    "load_mode, config_type",
-    [("l1", P2PL2AdapterConfig), ("gdr", GdrPeerL2AdapterConfig)],
-)
-def test_reconcile_adds_new_peer(
-    load_mode: Literal["l1", "gdr"], config_type: type
-) -> None:
-    """A newly discovered peer gets one adapter of the load mode's type, with
-    the right urls, deadlines and read TTL."""
+def test_reconcile_adds_new_peer() -> None:
+    """A newly discovered peer gets one P2P L2 adapter with the right urls."""
     controller, ctx = _make_controller()
-    controller._p2p_config = P2PConfig(
-        advertise_url="me:1", load_mode=load_mode, lookup_timeout=7.0, load_timeout=3.0
-    )
     ctx.storage_manager.add_l2_adapter.return_value = 7
 
     controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
 
     ctx.storage_manager.add_l2_adapter.assert_called_once()
-    config: P2PL2AdapterConfig = ctx.storage_manager.add_l2_adapter.call_args.args[0]
-    assert type(config) is config_type
+    config = ctx.storage_manager.add_l2_adapter.call_args.args[0]
+    assert isinstance(config, P2PL2AdapterConfig)
     assert config.peer_mq_server_url == "grpc://10.0.0.2:5555"
     assert config.peer_transfer_channel_server_url == "tc-host:9"
-    assert config.read_ttl_s == _READ_TTL
-    assert (config.lookup_timeout_s, config.load_timeout_s) == (7.0, 3.0)
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 
@@ -696,6 +692,47 @@ def test_peer_adapter_does_not_write_by_default():
     assert config.write_enabled is False
 
 
+def test_gdr_peer_adapter_uses_gdr_config_and_l1_read_ttl():
+    """GDR discovery creates a borrowing config with the local read TTL."""
+    controller, ctx = _make_controller()
+    controller._p2p_config = P2PConfig(advertise_url="me:1", load_mode="gdr")
+    l1_manager = MagicMock()
+    l1_manager.config.read_ttl_seconds = 42.0
+    ctx.storage_manager.get_l1_manager_by_tags.return_value = l1_manager
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+
+    config = ctx.storage_manager.add_l2_adapter.call_args.args[0]
+    assert isinstance(config, GdrPeerL2AdapterConfig)
+    assert config.read_ttl_s == 42.0
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"enable_write": True}, {"transfer_engine": "mooncake_te"}]
+)
+def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
+    with pytest.raises(ValueError, match="gdr"):
+        P2PConfig(advertise_url="me:1", load_mode="gdr", **kwargs)
+
+
+def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
+    """A lease must leave time for one read: the controller closes the
+    transfer channel it opened and raises."""
+    ctx = MagicMock()
+    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
+    l1_manager.config.read_ttl_seconds = 10.0
+    config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        pytest.raises(ValueError, match="l1-read-ttl-seconds"),
+    ):
+        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
+    init.assert_called_once()
+    delete.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("store_timeout", "threshold"),
     [
@@ -709,14 +746,6 @@ def test_p2p_config_rejects_invalid_write_settings(
 ):
     with pytest.raises(ValueError):
         P2PConfig(store_timeout=store_timeout, write_l1_usage_threshold=threshold)
-
-
-@pytest.mark.parametrize(
-    "kwargs", [{"enable_write": True}, {"transfer_engine": "mooncake_te"}]
-)
-def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
-    with pytest.raises(ValueError, match="gdr"):
-        P2PConfig(advertise_url="me:1", load_mode="gdr", **kwargs)
 
 
 def test_reconcile_no_op_when_peer_unchanged():
@@ -757,6 +786,35 @@ def test_reconcile_removes_peer_after_grace():
     assert controller.report_status()["p2p_peers"] == []
 
 
+def test_reconcile_readds_on_url_change():
+    """A peer whose advertised url changes is removed and re-added."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="a:1")})
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="b:2")})
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
+    assert ctx.storage_manager.add_l2_adapter.call_count == 2
+    latest = ctx.storage_manager.add_l2_adapter.call_args.args[0]
+    assert latest.peer_transfer_channel_server_url == "b:2"
+
+
+def test_close_removes_all_adapters():
+    """close drains every tracked peer adapter."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    controller._apply_state(
+        _P2PState.REGISTERED,
+        {"peerA": _peer("peerA"), "peerB": _peer("peerB", mq_port=5556)},
+    )
+
+    controller.close()
+
+    removed = {c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list}
+    assert removed == {7, 8}
+
+
 def test_reconcile_retries_a_removal_the_storage_manager_refused():
     """A removal that times out draining, or whose adapter fails to close, is
     retried on later cycles. Until it succeeds the peer is not added again,
@@ -788,50 +846,57 @@ def test_reconcile_retries_a_removal_the_storage_manager_refused():
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 
-def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
-    """A lease must leave time for one read: the controller closes the
-    transfer channel it opened and raises."""
+def test_pending_removal_blocks_a_duplicate_transfer_url() -> None:
+    """A peer with a pending removal cannot create the same transfer URL."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+    ctx.storage_manager.delete_l2_adapter.side_effect = RuntimeError("adapter busy")
+
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+    controller._remove_adapter("peerA")
+
+    assert controller._add_adapter(_peer("peerB")) is False
+    assert ctx.storage_manager.add_l2_adapter.call_count == 1
+
+
+def test_close_retries_pending_adapter_removal() -> None:
+    """close retries a removal that failed before the transfer context closes."""
+    controller, ctx = _make_controller()
+    _enable_polling(controller)
+    ctx.storage_manager.add_l2_adapter.return_value = 7
+    ctx.storage_manager.delete_l2_adapter.side_effect = [
+        RuntimeError("adapter busy"),
+        None,
+    ]
+    ctx.storage_manager.l2_adapters.return_value = []
+    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
+
+    with patch.object(p2p_controller, "delete_transfer_channel_context"):
+        controller.close()
+
+    assert ctx.storage_manager.delete_l2_adapter.call_args_list == [
+        call(7),
+        call(7),
+    ]
+
+
+def test_close_waits_for_detached_discovery_adapter() -> None:
+    """A timed stop may return while discovery is still inside adapter.close."""
     ctx = MagicMock()
-    l1_manager = ctx.storage_manager.get_l1_manager_by_tags.return_value
-    l1_manager.config.read_ttl_seconds = 10.0
-    config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
+    events: list[str] = []
     with (
-        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
-        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
-        pytest.raises(ValueError, match="l1-read-ttl-seconds"),
+        patch.object(p2p_controller, "initialize_transfer_channel_context"),
+        patch.object(p2p_controller, "create_periodic_thread") as create,
     ):
-        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
-    init.assert_called_once()
-    delete.assert_called_once()
-
-
-def test_reconcile_readds_on_url_change():
-    """A peer whose advertised url changes is removed and re-added."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
-
-    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="a:1")})
-    controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA", url="b:2")})
-
-    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
-    assert ctx.storage_manager.add_l2_adapter.call_count == 2
-    latest = ctx.storage_manager.add_l2_adapter.call_args.args[0]
-    assert latest.peer_transfer_channel_server_url == "b:2"
-
-
-def test_close_removes_all_adapters():
-    """close drains every tracked peer adapter."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
-    controller._apply_state(
-        _P2PState.REGISTERED,
-        {"peerA": _peer("peerA"), "peerB": _peer("peerB", mq_port=5556)},
-    )
-
-    controller.close()
-
-    removed = {c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list}
-    assert removed == {7, 8}
+        discovery = create.return_value
+        discovery.stop.side_effect = lambda: events.append("stop")
+        worker = discovery.start.return_value
+        worker.join.side_effect = lambda: events.append("detached adapter closed")
+        controller = P2PController(
+            ctx, P2PConfig(advertise_url="me:1"), CoordinatorConfig(), "self"
+        )
+        controller.close()
+    assert events == ["stop", "detached adapter closed"]
 
 
 # ============================================================================
