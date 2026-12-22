@@ -47,27 +47,25 @@ I/O queue depth on a single Python thread.
    ``O_DIRECT`` has two independent alignment requirements:
 
    1. **Length alignment.**  The transfer length must be a multiple of
-      the filesystem's block size.  With ``use_odirect: true`` the adapter
+      the block size.  With ``use_odirect: true`` the adapter
       automatically transfers each object's full alignment-padded L1 slot
       (logical bytes plus padding up to ``--l1-align-bytes``), so this
       requirement holds even when KV chunk byte sizes are not multiples of
       the block size; on-disk files are correspondingly padded, and loads
       must run with the same ``use_odirect`` and ``--l1-align-bytes``
-      settings as the stores.  Raise ``--l1-align-bytes`` to match the
-      block size on filesystems with large blocks (GPFS and similar
-      parallel filesystems often use several MiB).
+      settings as the stores.
 
    2. **Memory-buffer alignment.**  The I/O buffer pointer itself must
-      also be aligned (typically to 4096 bytes on local disks, or to the
-      FS block size on parallel filesystems).  This is controlled by
-      ``--l1-align-bytes`` (default ``4096``) -- raise it to match the
-      FS block size when running on a filesystem with larger blocks.  If
-      the buffer is misaligned, the connector reports a runtime error instead
-      of silently falling back to buffered I/O.  This protects real-disk
-      benchmark runs from accidentally measuring the page cache.
+      also be a multiple of the block size.  This is controlled by
+      ``--l1-align-bytes`` (default ``4096``).  If the buffer is misaligned,
+      the connector reports a runtime error instead of silently falling back
+      to buffered I/O.  This protects real-disk benchmark runs from
+      accidentally measuring the page cache.
 
-   The block size here is ``statvfs().f_bsize`` of ``base_path``; on NFS,
-   mounting with ``bsize=4096`` sets it to 4096.  With ``use_odirect: true``
+   The block size here is ``statvfs().f_bsize`` of ``base_path``, but at most
+   4096 bytes, or the disk's logical block size if that is larger.  The cap
+   matters on 3FS and NFS, which report a large preferred I/O size there but
+   accept ``O_DIRECT`` with 4096-byte alignment.  With ``use_odirect: true``
    the adapter logs a warning at startup unless both ``--l1-align-bytes``
    and the L1 base address are multiples of it.  Only the lazy L1 allocator
    (``--l1-use-lazy``, the default) aligns its base to ``--l1-align-bytes``;
