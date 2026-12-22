@@ -190,9 +190,7 @@ class FakeCacheContext:
         self._own = self._slots(max_batch_size, 1)
         self._attached: dict[Any, Any] = {}
 
-    def allocate_dma_staging(
-        self, slots: int, alignment: int = 1, device: torch.device | None = None
-    ) -> SlotStaging:
+    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
         staging = self._slots(slots, alignment)
         self.allocated.append(staging)
         return staging

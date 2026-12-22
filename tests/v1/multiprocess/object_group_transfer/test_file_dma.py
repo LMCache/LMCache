@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The file DMA reads real files: into host memory, and into GPU memory when
-there is a GPU and LMCACHE_GDS_TEST_DIR."""
+"""The file DMA's reads into GPU memory, and its waves with the reads faked."""
 
 # Standard
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 import os
 import tempfile
 
@@ -31,21 +31,19 @@ from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
 PAGE = file_dma.PAGE_BYTES
 MIB = 1 << 20
 
-pytestmark = pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="needs O_DIRECT")
 
-
-@pytest.mark.parametrize("on_gpu", [False, True], ids=["host", "gpu"])
-def test_files_land_at_their_offsets_and_bad_files_fail(tmp_path: Path, on_gpu) -> None:
-    folder = os.environ.get("LMCACHE_GDS_TEST_DIR")
-    if on_gpu and (torch_device_type != "cuda" or folder is None):
-        pytest.skip("needs a GPU and LMCACHE_GDS_TEST_DIR")
-    device = torch_dev.current_device() if on_gpu else "cpu"
+@pytest.mark.skipif(
+    torch_device_type != "cuda" or "LMCACHE_GDS_TEST_DIR" not in os.environ,
+    reason="needs a GPU and LMCACHE_GDS_TEST_DIR",
+)
+def test_files_land_at_their_offsets_and_bad_files_fail() -> None:
+    device = torch_dev.current_device()
     raw = torch.zeros(48 * MIB + PAGE, dtype=torch.uint8, device=device)
     buffer = raw[-raw.data_ptr() % PAGE :][: 48 * MIB]
-    parts = buffer.split(16 * MIB) if on_gpu else ()
+    parts = buffer.split(16 * MIB)
     for part in parts:
         Backend().register_buffer(part)
-    with tempfile.TemporaryDirectory(dir=folder if on_gpu else tmp_path) as temp:
+    with tempfile.TemporaryDirectory(dir=os.environ["LMCACHE_GDS_TEST_DIR"]) as temp:
         path = Path(temp, "kv")
         for size, offset in [(100, PAGE), (5 * PAGE + 7, 0), (33 * MIB + 5, 3 * PAGE)]:
             data = os.urandom(size)
@@ -64,9 +62,13 @@ def test_files_land_at_their_offsets_and_bad_files_fail(tmp_path: Path, on_gpu) 
 def test_kernels_run_only_after_every_file_was_read(
     monkeypatch, tmp_path: Path, missing: bool
 ) -> None:
-    """On a device with unified memory, whose staging is host memory."""
-    spec = SimpleNamespace(has_unified_memory=lambda device: True)
-    monkeypatch.setattr(file_dma, "get_device_spec", lambda device_type: spec)
+    def read_file(path: str, size: int, buffer: torch.Tensor, offset: int) -> None:
+        content = bytearray(Path(path).read_bytes())
+        buffer[offset : offset + size] = torch.frombuffer(content, dtype=torch.uint8)
+
+    # The fake cache context's staging is host memory, which cuFile refuses.
+    monkeypatch.setattr(file_dma, "read_file", read_file)
+    monkeypatch.setattr(file_dma, "_cufile", MagicMock())
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     event = SimpleNamespace(is_complete=lambda: True)
     monkeypatch.setattr(nic_dma, "record_completion_event", lambda *args: event)

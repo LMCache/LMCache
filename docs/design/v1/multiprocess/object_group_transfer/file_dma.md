@@ -1,17 +1,15 @@
 # FILE_DMA
 
-`FILE_DMA` reads files into the KV cache at retrieve, so an L2 hit needs no owned
-L1 buffer. It serves `(STORAGE, SHADOW)` L1 views and only reads. Any L2 adapter
-can bind such views, by giving each the `source` `file://<path>`; `fs_native` does.
+`FILE_DMA` reads files into GPU staging at retrieve, and kernels copy them into the
+KV cache, so an L2 hit needs no owned L1 buffer. It serves `(STORAGE, SHADOW)` L1
+views and only reads. Any L2 adapter can bind such views, by giving each the
+`source` `file://<path>`; `fs_native` does.
 
 ```mermaid
 flowchart TD
   prefetch["Prefetch (LOCK): bind a view<br/>file path + lease, no I/O"]
-  prefetch --> retrieve["Retrieve"] --> device{"Unified memory?"}
-  device -- "yes: O_DIRECT read" --> host["Pinned host staging"]
-  device -- "no: cuFile read" --> gpu["GPU staging"]
-  host --> ok{"Every read succeeded?"}
-  gpu --> ok
+  prefetch --> retrieve["Retrieve"] -- "cuFile read" --> gpu["GPU staging"]
+  gpu --> ok{"Every read succeeded?"}
   ok -- "yes" --> kernels["Queue kernels: staging to KV cache"]
   ok -- "no" --> failed["No kernels; the retrieve fails"]
 ```

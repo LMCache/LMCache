@@ -214,9 +214,7 @@ class BaseCacheContext(ABC):
         """
         return None
 
-    def allocate_dma_staging(
-        self, slots: int, alignment: int = 1, device: torch.device | None = None
-    ) -> SlotStaging:
+    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
         """Allocate staging slots for a DMA that does not share the context's.
 
         Args:
@@ -224,24 +222,20 @@ class BaseCacheContext(ABC):
                 context's own slots.
             alignment: Byte boundary each object group starts on, e.g. 4096
                 for page-aligned I/O. 1 packs them with no padding.
-            device: Where the slots live, by default the context's device.
-                An accelerator context's host slots are pinned.
 
         Returns:
             The slots, in one allocation the DMA may register with its driver.
         """
         manager = self.kv_layer_groups_manager
-        device = self.device if device is None else device
         return SlotStaging(
             [
                 self.get_kernel_group_shape_dtype(self.lmcache_tokens_per_chunk, idx)
                 for idx in range(manager.num_kernel_groups)
             ],
             [group.kernel_group_indices for group in manager.object_groups],
-            device,
+            self.device,
             slots,
             alignment,
-            pin_memory=device.type == "cpu" and self.device.type != "cpu",
         )
 
     def create_dma_stream(self) -> Any:

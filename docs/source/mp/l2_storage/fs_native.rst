@@ -119,6 +119,6 @@ prefetches still go through the DRAM L1:
         --l2-store-policy skip_l1 \
         --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2"}'
 
-The file system must support ``O_DIRECT``, and a GPU without unified memory needs
-cuFile, which GPUDirect Storage installs.  An adapter with a ``serde`` always
+This needs an NVIDIA GPU with cuFile, which GPUDirect Storage installs, and a file
+system that supports ``O_DIRECT``.  An adapter with a ``serde`` always
 loads through the DRAM L1.
