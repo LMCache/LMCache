@@ -1695,16 +1695,28 @@ class PrefetchController(StorageControllerInterface):
             request.allowed_l2_memory_tags,
         )
 
-    def _get_load_l1(self, l2_adapter_idx: int, lock_mode: PrefetchLockMode) -> int:
-        """Get the index of the L1 manager a request loads into.
+    def _get_l2_affinity_manager(self, l2_adapter_idx: int) -> int:
+        """Get the L1 manager index that has affinity with the given L2 adapter index.
 
         Args:
-            l2_adapter_idx: The index of the L2 adapter it loads from.
+            l2_adapter_idx: The index of the L2 adapter.
+
+        Returns:
+            The index of the L1 manager that has affinity with the given L2 adapter
+            index.
+        """
+        return self._l2_affinity[l2_adapter_idx]
+
+    def _get_load_l1(self, l2_adapter_idx: int, lock_mode: PrefetchLockMode) -> int:
+        """Get the L1 manager index a request loads into from an L2 adapter.
+
+        Args:
+            l2_adapter_idx: The index of the L2 adapter.
             lock_mode: The request's lock mode.
 
         Returns:
-            Under ``LOCK``, a shadow L1 the adapter can borrow into, if one is
-            configured; else the L1 manager with affinity to the adapter.
+            Under ``LOCK``, a configured shadow L1 the adapter can borrow into;
+            else the L1 manager that has affinity with the adapter.
         """
         if lock_mode == PrefetchLockMode.LOCK:
             config = self._adapter_descriptors[l2_adapter_idx].config
@@ -1712,7 +1724,7 @@ class PrefetchController(StorageControllerInterface):
             for l1_idx, manager in self._l1_managers.items():
                 if manager.get_memory_tags() in borrowed:
                     return l1_idx
-        return self._l2_affinity[l2_adapter_idx]
+        return self._get_l2_affinity_manager(l2_adapter_idx)
 
     def _poll_load_results(
         self,
