@@ -1137,3 +1137,71 @@ def test_reporting_without_http_frontend_records_only_the_trace(
 
     create_sink.assert_not_called()
     assert isinstance(factory.call_args.kwargs["sink"], TraceCacheEventSink)
+
+
+def test_maybe_create_uses_supplied_incarnation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """When the caller supplies a process incarnation, both the subscriber and
+    the trace start mark use that exact value."""
+    recorder = EventsTraceRecorder(str(tmp_path / "e.lct"), level_meta={})
+    monkeypatch.setattr(
+        cache_events,
+        "get_active_trace_recorder",
+        MagicMock(return_value=recorder),
+    )
+    factory = _capture_subscriber(monkeypatch)
+
+    cache_events.maybe_create_cache_event_subscriber(
+        MPServerConfig(instance_id="node-a"),
+        HTTPFrontendConfig(http_port=8123),
+        CoordinatorConfig(),
+        mq_port=0,
+        incarnation=1_700_000_000_000_000_123,
+    )
+    recorder.close()
+
+    assert factory.call_args.kwargs["incarnation"] == 1_700_000_000_000_000_123
+    with TraceReader(str(tmp_path / "e.lct")) as reader:
+        records = list(reader.records())
+    assert records[0].args["incarnation"] == 1_700_000_000_000_000_123
+
+
+def test_maybe_create_defaults_to_nanosecond_incarnation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default incarnation uses time.time_ns() so same-second restarts stay
+    distinct."""
+    monkeypatch.setattr(
+        cache_events, "get_active_trace_recorder", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        cache_events,
+        "create_cache_event_sink",
+        MagicMock(return_value=MagicMock(spec=CacheEventSink)),
+    )
+    ticks = iter([1_700_000_000_000_000_001, 1_700_000_000_000_000_002])
+    monkeypatch.setattr(cache_events.time, "time_ns", lambda: next(ticks))
+    factory = _capture_subscriber(monkeypatch)
+
+    for _ in range(2):
+        cache_events.maybe_create_cache_event_subscriber(
+            MPServerConfig(instance_id="node-a"),
+            HTTPFrontendConfig(),
+            CoordinatorConfig(url="http://coordinator:9300", event_reporting=True),
+            mq_port=0,
+        )
+
+    incarnations = [call.kwargs["incarnation"] for call in factory.call_args_list]
+    assert incarnations == [1_700_000_000_000_000_001, 1_700_000_000_000_000_002]
+
+
+def test_maybe_create_rejects_negative_incarnation() -> None:
+    with pytest.raises(ValueError, match="incarnation"):
+        cache_events.maybe_create_cache_event_subscriber(
+            MPServerConfig(),
+            HTTPFrontendConfig(),
+            CoordinatorConfig(),
+            mq_port=0,
+            incarnation=-1,
+        )

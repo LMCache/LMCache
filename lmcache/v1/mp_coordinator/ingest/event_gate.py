@@ -166,6 +166,7 @@ class EventGate(DurableComponent, MetricSource):
         self._broadcaster = broadcaster
         self._cursors: dict[str, _StreamCursor] = {}
         self._departed: dict[str, int] = {}
+        self._registered_incarnations: dict[str, int] = {}
         # Acquired outside self._lock on every mutating path, so a capture
         # and an ingest take the two locks in the same order.
         self._quiesce = quiesce
@@ -226,29 +227,142 @@ class EventGate(DurableComponent, MetricSource):
             stale=stale,
         )
 
-    def drop_instance(self, instance_id: str) -> None:
-        """Fence ``instance_id`` and forget its cursor, so a later
-        reconnect starts fresh at any incarnation.
+    def drop_instance(self, instance_id: str, incarnation: int | None = None) -> bool:
+        """Fence ``instance_id`` and forget its cursor, remembering its
+        incarnation so late L1 batches from the departed process are dropped.
 
-        For deregistration and heartbeat-timeout eviction.
+        For deregistration and heartbeat-timeout eviction. When ``incarnation``
+        is supplied (process-originated shutdown) and is older than what the
+        gate already knows for ``instance_id``, the call is ignored and returns
+        ``False`` so a departing process cannot fence a newer replacement.
 
         Args:
             instance_id: The departing instance.
+            incarnation: Optional incarnation of the departing process, or
+                ``None`` for unconditional eviction/admin deregistration.
+
+        Returns:
+            ``True`` if the instance was fenced/dropped, ``False`` if
+            ``incarnation`` was older than the gate's current incarnation.
+
+        Raises:
+            ValueError: If ``incarnation`` is negative.
         """
+        if incarnation is not None and incarnation < 0:
+            raise ValueError(f"incarnation must be >= 0 (got {incarnation})")
         with self._quiesce.applying(), self._lock:
+            cursor = self._cursors.get(instance_id)
+            departed = self._departed.get(instance_id)
+            registered = self._registered_incarnations.get(instance_id)
+            floor = max(
+                (
+                    v
+                    for v in (
+                        cursor.incarnation if cursor is not None else None,
+                        departed,
+                        registered,
+                    )
+                    if v is not None
+                ),
+                default=None,
+            )
+            if incarnation is not None and floor is not None and incarnation < floor:
+                return False
             self._broadcaster.fence_instance(instance_id)
-            cursor = self._cursors.pop(instance_id, None)
-            if cursor is not None:
-                self._departed[instance_id] = cursor.incarnation
+            self._cursors.pop(instance_id, None)
+            dropped_incarnation = max(
+                (v for v in (floor, incarnation) if v is not None),
+                default=None,
+            )
+            if dropped_incarnation is not None:
+                self._departed[instance_id] = dropped_incarnation
+            return True
 
-    def readmit_instance(self, instance_id: str) -> None:
-        """Take L1 batches from ``instance_id`` again after it re-registers.
+    def tracked_instances(self) -> set[str]:
+        """Return instance ids with an active cursor or registered incarnation.
 
-        Args:
-            instance_id: The instance that registered again.
+        Used at startup after checkpoint restore to identify instances that
+        must re-register within ``instance_timeout`` or be evicted, including
+        replacements checkpointed before emitting their first batch.
         """
         with self._lock:
-            self._departed.pop(instance_id, None)
+            return set(self._cursors) | set(self._registered_incarnations)
+
+    def readmit_instance(
+        self, instance_id: str, incarnation: int | None = None
+    ) -> bool:
+        """Update the L1 fence for ``instance_id`` on (re-)registration.
+
+        When ``incarnation`` is supplied:
+        - A stale registration (older than the active cursor, last departed
+          incarnation, or highest registered incarnation) is rejected and
+          returns ``False``.
+        - A same-incarnation re-registration (the live process reconnecting
+          after being forgotten) lifts the departure fence so its stream can
+          resume, while still fencing any older active cursor (such as one
+          created by a late L2 batch).
+        - A newer incarnation records the replacement floor while keeping any
+          departure fence intact so late L1 batches from the departed process
+          stay rejected, and immediately fences an older active cursor if the
+          previous process has not yet departed.
+
+        When ``incarnation`` is ``None`` (legacy callers that do not report a
+        process incarnation), the departure fence is lifted unconditionally.
+
+        Args:
+            instance_id: The instance that registered.
+            incarnation: The registering process's incarnation, or ``None`` for
+                legacy callers.
+
+        Returns:
+            ``True`` if the registration was accepted, ``False`` if it carried
+            a stale incarnation older than what the gate already knows for
+            ``instance_id``.
+
+        Raises:
+            ValueError: If ``incarnation`` is negative.
+        """
+        if incarnation is not None and incarnation < 0:
+            raise ValueError(f"incarnation must be >= 0 (got {incarnation})")
+        with self._quiesce.applying(), self._lock:
+            if incarnation is None:
+                self._departed.pop(instance_id, None)
+                self._registered_incarnations.pop(instance_id, None)
+                return True
+
+            cursor = self._cursors.get(instance_id)
+            departed = self._departed.get(instance_id)
+            registered = self._registered_incarnations.get(instance_id)
+            floor = max(
+                (
+                    v
+                    for v in (
+                        cursor.incarnation if cursor is not None else None,
+                        departed,
+                        registered,
+                    )
+                    if v is not None
+                ),
+                default=None,
+            )
+            if floor is not None and incarnation < floor:
+                return False
+
+            self._registered_incarnations[instance_id] = incarnation
+            if cursor is not None and incarnation > cursor.incarnation:
+                self._broadcaster.fence_instance(instance_id)
+                del self._cursors[instance_id]
+                if departed is not None and incarnation == departed:
+                    del self._departed[instance_id]
+                else:
+                    self._departed[instance_id] = (
+                        cursor.incarnation
+                        if departed is None
+                        else max(departed, cursor.incarnation)
+                    )
+            elif departed is not None and incarnation == departed:
+                del self._departed[instance_id]
+            return True
 
     @property
     def name(self) -> str:
@@ -276,10 +390,12 @@ class EventGate(DurableComponent, MetricSource):
         Returns:
             ``{"cursors": {instance_id: (incarnation, last_seq,
             gap_detected, last_dropped_events)}}``; ``last_dropped_events`` is
-            ``None`` when not yet known.
+            ``None`` when not yet known. When non-empty, ``departed`` and
+            ``registered_incarnations`` are included so departure and
+            replacement fences survive coordinator restarts.
         """
         with self._lock:
-            return {
+            state: dict[str, object] = {
                 "cursors": {
                     instance_id: (
                         cursor.incarnation,
@@ -290,37 +406,57 @@ class EventGate(DurableComponent, MetricSource):
                     for instance_id, cursor in self._cursors.items()
                 }
             }
+            if self._departed:
+                state["departed"] = dict(self._departed)
+            if self._registered_incarnations:
+                state["registered_incarnations"] = dict(self._registered_incarnations)
+            return state
 
     def restore(self, state: Mapping[str, object]) -> None:
-        """Load captured cursors into a gate that has admitted nothing.
+        """Load captured cursors and admission fences into an empty gate.
 
         Args:
             state: A :meth:`capture` value. Cursors captured before the
                 ``last_dropped_events`` existed hold three fields; they
-                restore with it unknown.
+                restore with it unknown. Checkpoints without ``departed`` or
+                ``registered_incarnations`` restore with empty fence maps.
 
         Raises:
-            ValueError: If the gate already holds cursors -- a batch was
-                admitted before the restore and would be overwritten.
+            ValueError: If the gate already holds cursors or fences, or if
+                any restored incarnation is negative.
+            TypeError: If ``departed`` or ``registered_incarnations`` has an
+                invalid shape or element type.
         """
         cursors = cast(
             "Mapping[str, tuple[int, int, bool] | tuple[int, int, bool, int | None]]",
             state["cursors"],
         )
+        restored_cursors = {
+            instance_id: _StreamCursor(
+                incarnation=fields[0],
+                last_seq=fields[1],
+                gap_detected=fields[2],
+                last_dropped_events=fields[3] if len(fields) > 3 else None,
+            )
+            for instance_id, fields in cursors.items()
+        }
+        restored_departed = self._parse_incarnation_map(
+            state.get("departed"), "departed"
+        )
+        restored_registered = self._parse_incarnation_map(
+            state.get("registered_incarnations"), "registered_incarnations"
+        )
         with self._lock:
-            if self._cursors:
+            if self._cursors or self._departed or self._registered_incarnations:
                 raise ValueError(
                     "restore() requires a gate that has admitted nothing "
-                    f"(holds {len(self._cursors)} cursors)"
+                    f"(holds {len(self._cursors)} cursors, "
+                    f"{len(self._departed)} departed fences, "
+                    f"{len(self._registered_incarnations)} registered incarnations)"
                 )
-            for instance_id, fields in cursors.items():
-                incarnation, last_seq, gap_detected = fields[:3]
-                self._cursors[instance_id] = _StreamCursor(
-                    incarnation=incarnation,
-                    last_seq=last_seq,
-                    gap_detected=gap_detected,
-                    last_dropped_events=fields[3] if len(fields) > 3 else None,
-                )
+            self._cursors.update(restored_cursors)
+            self._departed.update(restored_departed)
+            self._registered_incarnations.update(restored_registered)
 
     def stats(self) -> EventGateStats:
         """Return a snapshot of the totals and every emitter's cursor."""
@@ -349,9 +485,15 @@ class EventGate(DurableComponent, MetricSource):
     def _admit(self, batch: CacheEventBatch) -> IngestResult:
         """Decide ``batch``'s fate and, if admitted, account its loss and
         broadcast it. Call holding the quiesce and ``self._lock``."""
+        registered = self._registered_incarnations.get(batch.instance_id)
+        if registered is not None and batch.incarnation < registered:
+            if batch.tier == Tier.L1:
+                return IngestResult.STALE_INCARNATION
         departed = self._departed.get(batch.instance_id)
         if departed is not None:
-            if batch.incarnation > departed:
+            if batch.incarnation > departed and (
+                registered is None or batch.incarnation >= registered
+            ):
                 del self._departed[batch.instance_id]
             elif batch.tier == Tier.L1:
                 return IngestResult.STALE_INCARNATION
@@ -404,6 +546,31 @@ class EventGate(DurableComponent, MetricSource):
             cursor.event_delivery_delay_seconds = time.time() - batch.ts
         self._broadcaster.broadcast(batch)
         return IngestResult.ADMITTED
+
+    @staticmethod
+    def _parse_incarnation_map(raw: object, field_name: str) -> dict[str, int]:
+        """Validate an optional ``{instance_id: incarnation}`` checkpoint map."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"{field_name} must be a mapping, got {type(raw).__name__}")
+        parsed: dict[str, int] = {}
+        for instance_id, incarnation in raw.items():
+            if not isinstance(instance_id, str):
+                raise TypeError(
+                    f"{field_name} keys must be str, got {type(instance_id).__name__}"
+                )
+            if isinstance(incarnation, bool) or not isinstance(incarnation, int):
+                raise TypeError(
+                    f"{field_name}[{instance_id!r}] must be int, "
+                    f"got {type(incarnation).__name__}"
+                )
+            if incarnation < 0:
+                raise ValueError(
+                    f"{field_name}[{instance_id!r}] must be >= 0 (got {incarnation})"
+                )
+            parsed[instance_id] = incarnation
+        return parsed
 
     @staticmethod
     def _mark_gap(cursor: _StreamCursor, batch: CacheEventBatch, reason: str) -> None:

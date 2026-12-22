@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import time
 
 # Third Party
 from fastapi import FastAPI
@@ -193,6 +194,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # coordinator config has a URL). A generic HTTP client sends the requests;
     # the keep_registered task registers, heartbeats, and deregisters on
     # shutdown. Best-effort: failures are logged and retried, never fatal.
+    # One nanosecond-resolution incarnation shared between registration and
+    # cache-event batches so the coordinator can distinguish a live reconnect
+    # from a replacement process even across same-second restarts.
+    incarnation = time.time_ns()
     http_config = _configs.get("http")
     coordinator_client = None
     coordinator_registration_task = None
@@ -222,6 +227,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
+                incarnation=incarnation,
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -231,6 +237,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         http_config,
         coordinator_config,
         mq_port=engine.mq_port,
+        incarnation=incarnation,
     )
     if subscriber is not None:
         get_event_bus().register_subscriber(subscriber)

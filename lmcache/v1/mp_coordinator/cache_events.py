@@ -834,24 +834,33 @@ def maybe_create_cache_event_subscriber(
     coordinator_config: CoordinatorConfig,
     *,
     mq_port: int,
+    incarnation: int | None = None,
 ) -> CacheEventSubscriber | None:
     """Create the cache-event subscriber, or ``None`` if nothing wants the stream.
 
     Destinations, either or both: the coordinator (``--coordinator-url`` with
     ``--coordinator-event-reporting``, when the HTTP frontend exists) and an
     ``events``-level trace file (``--trace-level events``). The trace needs no
-    coordinator. The incarnation is the server start time; the trace opens
-    with a ``start`` mark carrying it and the server's identity.
+    coordinator. The incarnation is the server start time in nanoseconds unless
+    supplied by the caller (so registration and cache events share one value);
+    the trace opens with a ``start`` mark carrying it and the server's identity.
 
     Args:
         mp_config: The server's identity and event-sink configuration.
         http_config: The HTTP frontend, or ``None`` when it is not running.
         coordinator_config: Coordinator connection and event-sink settings.
         mq_port: The bound P2P control RPC port, or ``0`` when P2P is disabled.
+        incarnation: Optional process incarnation shared with coordinator
+            registration. Defaults to ``time.time_ns()``.
 
     Returns:
         The subscriber to register on the event bus, or ``None``.
+
+    Raises:
+        ValueError: If ``incarnation`` is negative.
     """
+    if incarnation is not None and incarnation < 0:
+        raise ValueError(f"incarnation must be >= 0 (got {incarnation})")
     sinks: list[CacheEventSink] = []
     if (
         http_config is not None
@@ -869,12 +878,12 @@ def maybe_create_cache_event_subscriber(
     if not sinks:
         return None
 
-    incarnation = int(time.time())
+    resolved_incarnation = time.time_ns() if incarnation is None else incarnation
     if trace_sink is not None:
         trace_sink.record_lifecycle(
             TraceLifecyclePhase.START,
             instance_id=mp_config.instance_id,
-            incarnation=incarnation,
+            incarnation=resolved_incarnation,
             ip=coordinator_config.advertise_ip,
             http_port=http_config.http_port if http_config is not None else 0,
             mq_port=mq_port,
@@ -882,7 +891,7 @@ def maybe_create_cache_event_subscriber(
     return CacheEventSubscriber(
         sink=sinks[0] if len(sinks) == 1 else MultiCacheEventSink(sinks),
         instance_id=mp_config.instance_id,
-        incarnation=incarnation,
+        incarnation=resolved_incarnation,
         flush_interval=coordinator_config.event_flush_interval,
     )
 

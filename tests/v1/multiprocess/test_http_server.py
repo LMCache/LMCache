@@ -184,6 +184,47 @@ def test_http_event_reporting_without_coordinator_url_registers_no_subscriber(
     asyncio.run(exercise_lifespan())
 
 
+def test_lifespan_shares_incarnation_between_registration_and_event_subscriber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registration and cache-event reporting receive the same process
+    incarnation so the coordinator can match reconnects against departures."""
+    coordinator_config = CoordinatorConfig(
+        url="http://coordinator:9300",
+        event_reporting=True,
+    )
+    event_bus = MagicMock()
+    _patch_lifespan_dependencies(
+        monkeypatch, coordinator_config, MagicMock(), MagicMock(), event_bus
+    )
+    seen: dict[str, object] = {}
+
+    async def _capture_keep_registered(*args: object, **kwargs: object) -> None:
+        seen["registration"] = kwargs["incarnation"]
+        await asyncio.Event().wait()
+
+    def _capture_subscriber(*args: object, **kwargs: object) -> None:
+        seen["subscriber"] = kwargs["incarnation"]
+        return None
+
+    monkeypatch.setattr(http_server_module, "keep_registered", _capture_keep_registered)
+    monkeypatch.setattr(
+        http_server_module,
+        "maybe_create_cache_event_subscriber",
+        _capture_subscriber,
+    )
+
+    async def exercise_lifespan() -> None:
+        async with http_server_module.lifespan(FastAPI()):
+            await asyncio.sleep(0)
+
+    asyncio.run(exercise_lifespan())
+
+    assert isinstance(seen["registration"], int)
+    assert seen["registration"] > 0
+    assert seen["registration"] == seen["subscriber"]
+
+
 def _start_server_with_p2p(
     monkeypatch: pytest.MonkeyPatch,
     p2p_config: P2PConfig,
