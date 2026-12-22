@@ -616,7 +616,6 @@ discarded with `abort_write`.
 
 ```python
     def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo]: ...
-    def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface: ...
     def get_l1_usage(self) -> tuple[int, int]: ...
 ```
 
@@ -641,9 +640,6 @@ dram_l1 = next(
     if info.memory_tags == MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 )
 ```
-
-**`get_l1_manager_by_tags`** returns the one L1 manager whose memory tags equal
-`tags`. Raises `ValueError` when no L1 manager, or more than one, has them.
 
 **`get_l1_usage`** returns `(used_bytes, total_bytes)` of L1.
 
