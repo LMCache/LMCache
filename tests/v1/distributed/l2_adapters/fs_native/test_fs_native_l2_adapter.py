@@ -497,9 +497,10 @@ def borrowed(tmp_path: Path):
     copy.close()
 
 
-def test_borrowed_view_reads_its_file_until_released(borrowed) -> None:
-    _, _, borrow, load = borrowed
+def test_borrowed_view_reads_its_file_until_released(borrowed, tmp_path: Path) -> None:
+    key, _, borrow, load = borrowed
     view, _ = load()
+    assert view.source == f"file://{tmp_path / encode_fs_filename(key)}"
     staging = torch.zeros(1024)
     read = view.read_many(staging.data_ptr(), [(view, 0)])
     _wait_for(read.is_finished)

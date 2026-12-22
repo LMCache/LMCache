@@ -42,11 +42,6 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
-from lmcache.v1.gpu_connector.file_reader import (
-    CuFileReader,
-    FileTarget,
-    get_gpu_file_reader,
-)
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     Lease,
@@ -200,11 +195,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         extra_status: dict[str, Any] | None = None,
         pad_buffers_to_alignment: bool = False,
         store_alignment: int = 0,
-        borrow_source: str = "",
+        borrow_source: Callable[[ObjectKey], str] | None = None,
         read_align_bytes: int = 1,
         borrowed: BorrowedKeys | None = None,
         is_stored: Callable[[ObjectKey], bool] = lambda key: True,
-        file_path: Callable[[ObjectKey], str] | None = None,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -227,12 +221,11 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 ``_obj_to_memoryview``.
             store_alignment: When padding is enabled, round stores to this
                 byte boundary. Zero uses the full physical slot.
-            borrow_source: Selects borrow mode; the source views are bound
-                with, e.g. file://<base_path>.
+            borrow_source: Selects borrow mode; the source a key's view is
+                bound with, e.g. file://<path>.
             read_align_bytes: Borrow mode rounds read lengths up to this.
             borrowed: Shared by the adapters of one store; None if it is alone.
             is_stored: Whether a key still exists, asked before it is bound.
-            file_path: A key's file, for reads straight into GPU memory.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -290,7 +283,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._addresses: dict[ObjectKey, int] = {}
         self._keys_by_address: dict[int, ObjectKey] = {}
         self._is_stored = is_stored
-        self._file_path = file_path
         self._borrowed = borrowed or BorrowedKeys()
         self._borrowed.adapters.add(self)
 
@@ -416,7 +408,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        if self._borrow_source:
+        if self._borrow_source is not None:
             return self._bind(keys, objects)
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
@@ -441,20 +433,16 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
     def read_many(
         self, region_id: int, targets: Sequence[tuple[BorrowedMemoryObj, int]]
-    ) -> PendingRead:
-        """Read bound views into host memory or a GPU file region.
+    ) -> NativeRead:
+        """Read bound views into host memory.
 
         Args:
-            region_id: The region's host address, or a GPU file reader's id.
+            region_id: The region's host address.
             targets: (view, byte offset in the region) pairs.
 
         Returns:
             The read; failed, with no I/O, if a lease has ended.
         """
-        if self._file_path is not None:
-            reader = get_gpu_file_reader()
-            if reader.has_region(region_id):
-                return self._read_to_gpu(reader, region_id, targets)
         read = NativeRead()
         align = self._read_align_bytes
         buffers = [
@@ -605,6 +593,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def _bind(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> L2TaskId:
         """Bind shadow placeholders to their keys instead of reading them; a
         key deleted since its lookup is a miss."""
+        assert self._borrow_source is not None
         bitmap = Bitmap(len(keys))
         with self._borrowed.lock, self._lock:
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
@@ -616,7 +605,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                     self._lease(key),
                     read_many=self.read_many,
                     address=address,
-                    source=self._borrow_source,
+                    source=self._borrow_source(key),
                 )
                 bitmap.set(i)
             task_id = self._get_next_task_id()
@@ -627,28 +616,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 adapter.submit_touch(bitmap.gather(keys))
         self._load_efd.notify()
         return task_id
-
-    def _read_to_gpu(
-        self,
-        reader: CuFileReader,
-        region_id: int,
-        targets: Sequence[tuple[BorrowedMemoryObj, int]],
-    ) -> PendingRead:
-        assert self._file_path is not None
-        with self._lock:
-            if not all(obj.is_valid() for obj, _ in targets):
-                read = NativeRead()
-                read.ok = False
-                return read
-            files = [
-                FileTarget(
-                    self._file_path(self._keys_by_address[obj.meta.address]),
-                    obj.get_size(),
-                    offset,
-                )
-                for obj, offset in targets
-            ]
-        return reader.read_many(region_id, files)
 
     def _lease(self, key: ObjectKey) -> Lease:
         """Keep key from deletion until the lease ends."""

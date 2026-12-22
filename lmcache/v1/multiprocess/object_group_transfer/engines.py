@@ -35,8 +35,6 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
 from lmcache.v1.multiprocess.object_group_transfer.file_dma import (
     FileDmaContext,
     FileDmaEngine,
-)
-from lmcache.v1.multiprocess.object_group_transfer.file_gpu_dma import (
     FileGpuDmaContext,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (

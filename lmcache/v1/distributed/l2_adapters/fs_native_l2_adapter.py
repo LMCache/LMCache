@@ -24,7 +24,12 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+    ObjectKey,
+)
 from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
@@ -312,6 +317,10 @@ def _create_fs_native_l2_adapter(
         raise ValueError(
             f"fs_native borrow mode: {align}-byte disk blocks, over 64 KiB"
         )
+
+    def path_of(key: ObjectKey) -> str:
+        return os.path.join(config.base_path, encode_fs_filename(key))
+
     return NativeConnectorL2Adapter(
         native_client,
         memory_tags,
@@ -327,15 +336,12 @@ def _create_fs_native_l2_adapter(
             "read_max_bytes_in_flight": effective_read_budget,
             "pad_buffers_to_alignment": config.use_odirect,
         },
-        borrow_source=f"file://{config.base_path}" if borrow else "",
+        borrow_source=(lambda key: f"file://{path_of(key)}") if borrow else None,
         read_align_bytes=align,
         borrowed=_BORROWED.setdefault(
             os.path.realpath(config.base_path), BorrowedKeys()
         ),
-        is_stored=lambda key: os.path.exists(
-            os.path.join(config.base_path, encode_fs_filename(key))
-        ),
-        file_path=lambda key: os.path.join(config.base_path, encode_fs_filename(key)),
+        is_stored=lambda key: os.path.exists(path_of(key)),
     )
 
 

@@ -14,7 +14,8 @@ release:  L1 frees the view -> lease ends -> hold released
   turn so a step's reads overlap the last step's kernels.
 - **Other file systems:** `FILE_DMA` knows no file system. Another adapter,
   e.g. for a remote one, reuses it by binding `(STORAGE, SHADOW)` views whose
-  `read_many(region_id, targets)` takes a host address as `region_id`. Regions
+  `source` is `file://<path>` and whose `read_many(region_id, targets)` takes a
+  host address as `region_id`. Regions
   start on 64 KiB and may be read past their end up to the next 64 KiB.
 - **Stores** need a copy adapter on the same path, listed after the borrower:
   an adapter has one L1 affinity, and prefetch takes the lowest index first.

@@ -247,7 +247,7 @@ class NicDmaContext(DMAContext):
         self._slots = cache_context.allocate_dma_staging(
             2 * self._half_slots, self._staging_align_bytes()
         )
-        self._region_id = self._register_staging(self._slots.buffer)
+        self._register_staging(self._slots.buffer)
         self._slot_stride = _slot_start(self._slots, 1) - _slot_start(self._slots, 0)
         self._kept: list[_KeptStep] = []
         # Block ids last kept and their copy, shared by one staging's batches.
@@ -409,15 +409,22 @@ class NicDmaContext(DMAContext):
         """The alignment the reads need of a staging region."""
         return get_transfer_channel_context().align_bytes
 
-    def _register_staging(self, buffer: torch.Tensor) -> int:
-        """Register the staging with what reads into it; return its id."""
-        return get_transfer_channel_context().register_memory_region(
+    def _register_staging(self, buffer: torch.Tensor) -> None:
+        """Register the staging with what reads into it."""
+        self._region_id = get_transfer_channel_context().register_memory_region(
             buffer.data_ptr(), buffer.numel(), buffer.device.index
         )
 
     def _deregister_staging(self) -> None:
         """Undo _register_staging; no read may be running."""
         get_transfer_channel_context().deregister_memory_region(self._region_id)
+
+    def _start_read(
+        self, targets: Sequence[tuple[BorrowedMemoryObj, int]]
+    ) -> PendingRead:
+        """Start reading objects of one source to their staging offsets."""
+        # Any object of a source reads for all of them.
+        return targets[0][0].read_many(self._region_id, targets)
 
     def _release_after_close(self, waves: list[_Wave]) -> None:
         """Deregister and free the staging once the reads close left
@@ -475,8 +482,7 @@ class NicDmaContext(DMAContext):
                 self._halves[half] = wave
                 try:
                     for targets in per_source.values():
-                        # Any object of a source reads for all of them.
-                        read = targets[0][0].read_many(self._region_id, targets)
+                        read = self._start_read(targets)
                         wave.reads.append((read, [obj for obj, _ in targets]))
                     started = True
                 except Exception:
