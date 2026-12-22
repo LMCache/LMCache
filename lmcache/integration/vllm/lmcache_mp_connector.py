@@ -272,6 +272,36 @@ def _has_preemption_reqs(scheduler_output: SchedulerOutput) -> bool:
     return False
 
 
+def _pia_needs_state(model: Any, cache: "KVCacheConfig | None") -> bool:
+    """Block legacy selector reports when model or cache indicates extra state."""
+    for config in (
+        model,
+        getattr(model, "hf_text_config", None),
+        getattr(model, "hf_config", None),
+    ):
+        if config is None:
+            continue
+        layers = getattr(config, "layer_types", None)
+        if (
+            getattr(config, "is_hybrid", False) is True
+            or getattr(config, "sliding_window", None)
+            or (layers and any(kind != "full_attention" for kind in layers))
+        ):
+            return True
+    if cache is None:
+        return False
+    groups = cache.kv_cache_groups
+    return (
+        len(groups) > 1
+        or any(is_windowed_group(group) for group in groups)
+        or bool(get_prefix_replay_tokens(cache))
+        or any(
+            hasattr(spec, "mamba_type") or getattr(spec, "sliding_window", None)
+            for spec in _iter_kv_cache_specs(cache)
+        )
+    )
+
+
 def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[Any]:
     """Yield leaf KV cache specs without depending on a vLLM helper API."""
     if kv_cache_config is None:
@@ -765,7 +795,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     Path(policy_path),
                     vllm_config.model_config.model,
                     options.get("lmcache.mp.pia_restore_sha256"),
+                    requires_continuation=_pia_needs_state(
+                        vllm_config.model_config, kv_cache_config
+                    ),
                 )
+                if self._pia_report.requires_continuation:
+                    logger.info(
+                        "PIA requires private recomputation %s",
+                        self._pia_report.diagnostics,
+                    )
                 logger.info(
                     "PIA policy %s admits %d read-only selectors",
                     self._pia_report.digest,

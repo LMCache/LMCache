@@ -1859,3 +1859,52 @@ def test_pia_requires_private_local_blocks(
     )
     with pytest.raises(ValueError, match="prefix caching"):
         LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_pia_hybrid_report(
+    mock_io: SimpleNamespace, tmp_path: Path, legacy: bool
+) -> None:
+    """Either the runtime or the report alone can block hybrid cache I/O."""
+    path = tmp_path / "pia.json"
+    report = pia_example()
+    if not legacy:
+        report.update(
+            schema="lmcache.pia.v2",
+            continuation={
+                "action": "recompute",
+                "components": ["positions", "recurrent"],
+                "observations": [],
+            },
+        )
+    path.write_text(json.dumps(report))
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.pia_manifest": str(path),
+                "lmcache.mp.eager_prefetch": True,
+            },
+        )
+    )
+    config.cache_config.enable_prefix_caching = False
+    if legacy:
+        config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=["linear_attention", "full_attention"]
+        )
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        req = _request("hybrid")
+        connector.on_new_request(req)
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        mock_io.scheduler.maybe_submit_lookup_request.assert_not_called()
+        connector.update_state_after_alloc(
+            req, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
+        )
+        assert (
+            connector.build_connector_meta(_schedule("hybrid", 12, new=True)).requests
+            == []
+        )
+    finally:
+        connector.shutdown()

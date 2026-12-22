@@ -33,6 +33,8 @@ def prefix_route(
         Dense for ordinary requests, read-only on a pinned rule match, or
         private recompute for every other selection, including invalid ones.
     """
+    if report.requires_continuation:
+        return PrefixRoute.PRIVATE
     if not configs:
         return PrefixRoute.DENSE
     if "lmcache.mp.rkv_budget" in configs:

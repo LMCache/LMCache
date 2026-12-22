@@ -89,3 +89,45 @@ def test_unstable_and_ambiguous_rules(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         PIAReport.load(path, "test-model")
+
+
+def test_hybrid_route(tmp_path: Path) -> None:
+    """Even a plain request must recompute when one state can expire."""
+    report = pia_example()
+    report.update(
+        schema="lmcache.pia.v2",
+        continuation={
+            "action": "recompute",
+            "components": ["global_kv", "positions", "recurrent"],
+            "observations": [
+                {
+                    "sha256": "a" * 64,
+                    "replay": "drift",
+                    "checkpoint": "exact_on_sample",
+                    "serving": "recomputed",
+                }
+            ],
+        },
+    )
+    path = tmp_path / "report"
+    path.write_text(json.dumps(report))
+    policy = PIAReport.load(
+        path, "test-model", hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert not policy.candidates
+    for req in (
+        None,
+        {},
+        {"lmcache.tag.pia_base": "spoof"},
+        {"lmcache.token_drop": {"algorithm": "selector", "config": {"budget_k": 2}}},
+    ):
+        assert prefix_route(policy, req) is PrefixRoute.PRIVATE
+    for field, bad in (
+        ("action", "restore"),
+        ("components", []),
+        ("observations", [{}]),
+    ):
+        invalid = dict(report, continuation={**report["continuation"], field: bad})
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            PIAReport.load(path, "test-model")

@@ -123,3 +123,30 @@ its first request. The reader configures the client only.
 For a reviewed read-only trial supply `--restore-sha256` explicitly.
 Preflight does not grant permission based on a file it just read. Keep
 ordinary producers and selected consumers on the same report bytes.
+
+## Hybrid continuation
+
+A complete dense prefix may outlive a sliding window, convolution
+buffer or recurrent state. Until a consumer can attest to all of
+them at the same hit, the PIA guard keeps the entire request private.
+This applies before eager lookup, including ordinary requests. A dense
+read pin never overrides this restriction.
+
+The existing preflight command also accepts `lmcache.pia.v2`. It adds
+one top-level `continuation` object. Its required fields are
+`action: recompute`, a sorted nonempty list of `components`, and a
+list of `observations` with the probe SHA-256, checkpoint, replay and
+serving results. It reports the action, replay drift, checkpoint mismatches and
+exact sample counts on stderr. It emits the same
+connector configuration on stdout. Invalid reports exit 2. An old
+reader rejects v2. A new scheduler also checks the resolved cache
+groups and text configuration independently of the report. If they
+indicate hybrid state, even v1 restricts the request to recomputation.
+
+An offline checkpoint test uses a trusted, immutable boundary with
+the execution, namespace, prefix, generation and complete inventory.
+Each tensor declares its group, rank, absolute token interval and
+layout. Keep the manifest outside the tested tier. Capture only a
+known exact parent. Restore all components and verify the destination
+before resuming. On missing, stale or damaged data recompute.
+The checkpoint API alone cannot enable remote hits on a running server.

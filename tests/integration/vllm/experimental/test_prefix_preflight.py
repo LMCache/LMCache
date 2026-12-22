@@ -66,3 +66,31 @@ def test_pia_preflight_refuses_bad_launch(tmp_path: Path) -> None:
     run = _run(path, "--model", "test-model")
     assert run.returncode == 2
     assert not run.stdout
+
+
+def test_hybrid_preflight(tmp_path: Path) -> None:
+    """A dense read pin cannot authorize incomplete hybrid reuse."""
+    path = tmp_path / "report"
+    report = pia_example()
+    report.update(
+        schema="lmcache.pia.v2",
+        continuation={
+            "action": "recompute",
+            "components": ["global_kv", "local_kv", "positions"],
+            "observations": [
+                {
+                    "sha256": "1" * 64,
+                    "replay": "drift",
+                    "checkpoint": "mismatch",
+                    "serving": "untested",
+                }
+            ],
+        },
+    )
+    path.write_text(json.dumps(report))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    run = _run(path, "--model", "test-model", "--restore-sha256", pin)
+    assert run.returncode == 0, run.stderr
+    assert "read_only=0" in run.stderr and "continuation=recompute" in run.stderr
+    assert "replay_drift=1/1" in run.stderr and "checkpoint_mismatch=1/1" in run.stderr
+    assert json.loads(run.stdout)["kv_load_failure_policy"] == "recompute"

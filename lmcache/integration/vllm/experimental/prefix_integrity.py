@@ -41,7 +41,7 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _validate_rule(rule: object) -> tuple[str, str, bool]:
+def _validate_rule(rule: object, hybrid: bool) -> tuple[str, str, bool]:
     """Return a validated algorithm, config digest and repeatability flag.
 
     Args:
@@ -63,7 +63,10 @@ def _validate_rule(rule: object) -> tuple[str, str, bool]:
         or rule["budget_k"] < 1
         or type(rule["repeatable"]) is not bool
         or rule["status"] not in {"PASS", "FAIL", "WARN"}
-        or rule["classification"] not in _VERDICTS
+        or (
+            rule["classification"] not in _VERDICTS
+            and not (hybrid and rule["classification"] == "UNVERIFIED_CONTINUATION")
+        )
         or rule["evidence_kind"]
         not in {"synthetic_control", "design_emulation", "implementation"}
         or not re.fullmatch("run-[0-9a-f]{32}", rule["run_id"])
@@ -72,16 +75,67 @@ def _validate_rule(rule: object) -> tuple[str, str, bool]:
     return rule["algorithm"], rule["config_sha256"], rule["repeatable"]
 
 
+def _validate_continuation(value: object) -> None:
+    """Validate diagnostic evidence without treating it as a restore grant."""
+    if not isinstance(value, dict) or set(value) != {
+        "action",
+        "components",
+        "observations",
+    }:
+        raise ValueError("Invalid continuation fields")
+    components = value["components"]
+    rows = value["observations"]
+    if (
+        value["action"] != "recompute"
+        or not isinstance(components, list)
+        or not 1 <= len(components) <= 64
+        or any(
+            not isinstance(c, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", c)
+            for c in components
+        )
+        or components != sorted(set(components))
+        or not isinstance(rows, list)
+        or len(rows) > 32
+    ):
+        raise ValueError("Invalid continuation policy")
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"sha256", "replay", "checkpoint", "serving"}
+            or not isinstance(row["sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+            or row["replay"] not in ("drift", "no_drift_observed", "inconclusive")
+            or row["checkpoint"]
+            not in ("unverified", "exact_on_sample", "mismatch", "inconclusive")
+            or row["serving"]
+            not in (
+                "untested",
+                "inconclusive",
+                "inspect_continuation",
+                "shortened",
+                "recomputed",
+            )
+        ):
+            raise ValueError("Invalid continuation observation")
+
+
 @dataclass(frozen=True)
 class PIAReport:
     """Immutable report identity and approved read candidates, never write grants."""
 
     digest: str
     candidates: frozenset[tuple[str, str, int]]
+    requires_continuation: bool = False
+    diagnostics: str = ""
 
     @classmethod
     def load(
-        cls, path: Path, model: str, restore_sha256: str | None = None
+        cls,
+        path: Path,
+        model: str,
+        restore_sha256: str | None = None,
+        *,
+        requires_continuation: bool = False,
     ) -> "PIAReport":
         """Check the report and optionally approve repeatable dense-input trials.
 
@@ -89,6 +143,7 @@ class PIAReport:
             path: Local JSON manifest controlled by the operator.
             model: Exact vLLM model identifier.
             restore_sha256: Optional operator pin over the whole file.
+            requires_continuation: Runtime evidence of additional cache state.
 
         Returns:
             File digest and eligible algorithm, config digest and budget tuples.
@@ -105,10 +160,15 @@ class PIAReport:
         if restore_sha256 is not None and digest != restore_sha256:
             raise ValueError("PIA restore pin does not match file digest")
         report = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+        hybrid = isinstance(report, dict) and report.get("schema") == "lmcache.pia.v2"
+        fields = {"schema", "model", "rules"}
+        if hybrid:
+            _validate_continuation(report.get("continuation"))
+            fields.add("continuation")
         if (
             not isinstance(report, dict)
-            or set(report) != {"schema", "model", "rules"}
-            or report["schema"] != "lmcache.pia.v1"
+            or set(report) != fields
+            or (not hybrid and report["schema"] != "lmcache.pia.v1")
             or not model
             or report["model"] != model
             or not isinstance(report["rules"], list)
@@ -117,14 +177,33 @@ class PIAReport:
         seen: set[tuple[str, str]] = set()
         candidates: set[tuple[str, str, int]] = set()
         for rule in report["rules"]:
-            algorithm, config, repeatable = _validate_rule(rule)
+            algorithm, config, repeatable = _validate_rule(rule, hybrid)
             key = (algorithm, config)
             if key in seen:
                 raise ValueError("Duplicate PIA algorithm/config")
             seen.add(key)
-            if restore_sha256 is not None and repeatable:
+            if (
+                restore_sha256 is not None
+                and repeatable
+                and not (hybrid or requires_continuation)
+            ):
                 candidates.add((algorithm, config, rule["budget_k"]))
-        return cls(digest, frozenset(candidates))
+        diagnostics = ""
+        if hybrid:
+            rows = report["continuation"]["observations"]
+            drift = sum(row["replay"] == "drift" for row in rows)
+            mismatch = sum(row["checkpoint"] == "mismatch" for row in rows)
+            exact = sum(row["checkpoint"] == "exact_on_sample" for row in rows)
+            diagnostics = (
+                f"replay_drift={drift}/{len(rows)} "
+                f"checkpoint_mismatch={mismatch}/{len(rows)}"
+                f" exact_on_sample={exact}/{len(rows)}"
+                if rows
+                else "probes=0"
+            )
+        return cls(
+            digest, frozenset(candidates), hybrid or requires_continuation, diagnostics
+        )
 
 
 def main() -> None:
@@ -165,7 +244,12 @@ def main() -> None:
         "kv_connector_extra_config": extra,
     }
     print(
-        f"PIA sha256={report.digest} read_only={len(report.candidates)}",
+        f"PIA sha256={report.digest} read_only={len(report.candidates)}"
+        + (
+            f" continuation=recompute {report.diagnostics}"
+            if report.requires_continuation
+            else ""
+        ),
         file=sys.stderr,
     )
     print(json.dumps(config, sort_keys=True))
