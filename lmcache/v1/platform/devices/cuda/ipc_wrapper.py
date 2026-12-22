@@ -52,6 +52,7 @@ from lmcache.v1.platform.devices.cuda.utils import (
     cuda_ipc_handle_to_bytes,
 )
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc
+from lmcache.v1.platform.torch_ops.ipc import preopen_ipc_mapping
 
 logger = init_logger(__name__)
 
@@ -182,17 +183,33 @@ class CudaIPCWrapper(DeviceIPCWrapper):
         return obj
 
     def to_tensor(self) -> torch.Tensor:
-        """
+        """Rebuild the shared tensor, preopening the native IPC mapping if available.
+
+        Returns:
+            A CUDA tensor with the exported dtype, storage offset, and strides.
+
+        Raises:
+            RuntimeError: If device resolution or CUDA IPC import fails.
+
         Note:
-            This function may break if the accelerator is not initialized.
-            We should call ``torch_dev.init()`` before using this function
-            (guarded by hasattr since not all backends expose init()).
+            The accelerator should already be initialized. PyTorch still
+            owns storage construction, readiness events, and IPC refcounts.
         """
         device_index = self._get_device_index_from_uuid(self.device_uuid)
 
-        storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
-            device_index, *self.handle[1:]
+        memory_handle = self.handle[1]
+        mapping = (
+            preopen_ipc_mapping(self.device_type, device_index, memory_handle)
+            if memory_handle
+            else None
         )
+        try:
+            storage = torch.UntypedStorage._new_shared_cuda(  # noqa: SLF001
+                device_index, *self.handle[1:]
+            )
+        finally:
+            if mapping is not None:
+                mapping.close()
 
         t = torch.empty(
             (), device=f"{torch_device_type}:{device_index}", dtype=self.dtype

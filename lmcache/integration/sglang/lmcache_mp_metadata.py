@@ -18,8 +18,10 @@ if TYPE_CHECKING:
 
 @dataclass
 class LMCacheLookupOperation:
+    """Track lookup state with a token list snapshot or a packed prefix."""
+
     request_id: str
-    token_ids: list[int]
+    token_ids: list[int] | bytes
     local_hit_tokens: int
     cache_salt: str
     submission_future: Any = None
@@ -27,6 +29,7 @@ class LMCacheLookupOperation:
     total_hit_tokens: Optional[int] = None
     locks_held: bool = False
     lock_start: int = 0
+    full_hit_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,7 @@ class SGLangKVComponentGroup:
 @dataclass
 class LMCacheLoadOperation:
     request_id: str
-    token_ids: list[int]
+    token_ids: list[int] | bytes
     start: int
     end: int
     local_hit_tokens: int

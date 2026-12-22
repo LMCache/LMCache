@@ -837,8 +837,13 @@ def test_raw_block_core_io_uring_put_many_round_trip(tmp_path: Path) -> None:
         core.close()
 
 
-def test_raw_block_core_load_many_rejects_undersized_destination(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("size_delta", "size_factor"),
+    [(-1, 1), (1, 1), (0, 2)],
+    ids=["undersized", "oversized", "doubled"],
+)
+def test_raw_block_core_load_many_rejects_size_mismatched_destination(
+    tmp_path: Path, size_delta: int, size_factor: int
 ) -> None:
     path = make_raw_block_file(tmp_path)
     fake = _RecordingRawDevice(size=128 * 1024 * 1024)
@@ -852,16 +857,16 @@ def test_raw_block_core_load_many_rejects_undersized_destination(
         ).results == [True, True]
 
         valid = make_empty_memory_obj(len(payloads[0]))
-        sentinel = b"\xa5" * (len(payloads[1]) - 1)
-        undersized = make_memory_obj(sentinel)
+        sentinel = b"\xa5" * (len(payloads[1]) * size_factor + size_delta)
+        mismatched = make_memory_obj(sentinel)
 
         result = core.load_many_into(
-            [spec.encoded for spec in specs], [valid, undersized]
+            [spec.encoded for spec in specs], [valid, mismatched]
         )
 
         assert result == [True, False]
         assert memory_obj_bytes(valid) == payloads[0]
-        assert memory_obj_bytes(undersized) == sentinel
+        assert memory_obj_bytes(mismatched) == sentinel
     finally:
         core.close()
 

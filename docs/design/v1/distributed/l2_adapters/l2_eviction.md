@@ -49,9 +49,10 @@ The controller and each adapter communicate through two channels:
    policy to keep its key tracking up-to-date.
 
 2. **`delete(keys)`** — when the eviction policy decides to evict, the
-   controller calls `adapter.delete(keys)` directly. The adapter removes those
-   keys from its storage and fires an `on_l2_keys_deleted` callback, which the
-   bridge forwards to the policy so it removes them from its tracking state.
+   controller calls `adapter.delete(keys)` directly. The call submits the
+   deletion and returns no result. Once keys are removed from storage, the
+   adapter fires an `on_l2_keys_deleted` callback, which the bridge forwards to
+   the policy so it removes them from its tracking state.
 
 ## Configuration
 
@@ -198,9 +199,11 @@ To support eviction in a new adapter:
 4. **Fire `_notify_keys_accessed(keys)`** when a lookup or load marks a key as
    recently used (optional — improves LRU accuracy).
 
-5. **Implement `delete(keys)`** to remove keys from storage. Pinned keys (in use
+5. **Implement `delete(keys)`** to submit the removal of keys from storage
+   without waiting for the backend. Deletion is best-effort. Pinned keys (in use
    by an in-flight load) should be skipped; the eviction controller will retry
-   them on the next cycle.
+   them on the next cycle. Some existing adapters (for example FS and S3) still
+   wait for the backend inside `delete()`; do not copy that.
 
 6. **Implement `get_usage() -> (current, projected)`** to return the current
    storage utilization as a fraction in [0, 1]. `projected` may equal `current`
@@ -312,8 +315,8 @@ for each L2AdapterEvictionState:
          ▼
     state.adapter.delete(eviction_action.keys)
          │
-         ├─ removes keys from storage
-         └─ calls _notify_keys_deleted(deleted_keys)
+         ├─ submits removal of keys from storage
+         └─ once removed: calls _notify_keys_deleted(deleted_keys)
               │
               ▼
          L2EvictionPolicy bridge → policy.on_keys_removed

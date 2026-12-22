@@ -63,7 +63,7 @@ These docs describe LMCache's multiprocess (MP) architecture, the current recomm
 - [Developer Guide](https://docs.lmcache.ai/developer_guide/index.html): Index for contributors and integrators.
 - [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html): Development environment setup, coding standards, testing, and how to build the docs.
 - [Integration](https://docs.lmcache.ai/developer_guide/integration.html): Integrate LMCache with a serving engine or framework.
-- [Extending LMCache](https://docs.lmcache.ai/developer_guide/extending_lmcache/storage_plugins.html): Write storage plugins, runtime plugins, remote storage plugins, native connectors, and new device backends.
+- [Extending LMCache](https://docs.lmcache.ai/developer_guide/extending_lmcache/storage_plugins.html): Write storage plugins, runtime plugins, remote storage plugins, native connectors, and new device backends. Follow the L2-agnostic Core rules when adding or changing an L2 adapter.
 - [Platform](https://docs.lmcache.ai/platform/index.html): Built-in device backends and their vendor-maintained documentation.
 - [SERDE](https://docs.lmcache.ai/mp/serde.html): The serialization interface for compression, token dropping, and custom KV transformation.
 

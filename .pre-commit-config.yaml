@@ -32,6 +32,12 @@ repos:
     additional_dependencies: ['pyyaml']
     pass_filenames: false
     files: ^(lmcache/.*\.py|tools/check_module_deps\.py|tools/module_deps\.yaml|docs/design/MODULE_DEPENDENCIES\.md)$
+  - id: check-frozen-interfaces
+    name: Check frozen interfaces against the snapshot
+    entry: python tools/check_frozen_interfaces.py
+    language: python
+    pass_filenames: false
+    files: ^(lmcache/.*\.py|tools/check_frozen_interfaces\.py|tools/frozen_interfaces\.lock)$
   - id: ban-cuda-host-register
     name: Ban cudaHostRegister/Unregister outside platform
     entry: >-
@@ -125,3 +131,15 @@ repos:
     language: system
     types: [text]
     files: ^rust/raw_block/.*\.rs$
+  - id: rust-core-fmt
+    name: Rust Core Format Check
+    entry: cargo fmt --manifest-path rust/core/Cargo.toml --check
+    language: system
+    pass_filenames: false
+    files: ^rust/core/(.*\.rs|Cargo\.(toml|lock))$
+  - id: rust-core-clippy
+    name: Rust Core Clippy Check
+    entry: cargo clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
+    language: system
+    pass_filenames: false
+    files: ^rust/core/(.*\.rs|Cargo\.(toml|lock))$

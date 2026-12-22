@@ -296,9 +296,9 @@ class NixlTransferChannelServer(TransferChannelServer):
     """
     Note:
         The server uses a ZMQ REP socket for the metadata handshake.
-        It's not using LMCache MQ because we think that's an overkill
+        It's not using the LMCache request transport because we think that's an overkill
         and we don't want to register the transfer-channel specific
-        functions into the global LMCache MQ.
+        functions into the global LMCache request transport.
     """
 
     def __init__(
@@ -469,6 +469,11 @@ class NixlTransferChannelContext(TransferChannelContext):
                 )
             out.append(TransferChannelAddress(offset=offset, size=obj_size))
         return out
+
+    @property
+    def align_bytes(self) -> int:
+        """The L1 alignment."""
+        return self._align
 
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None

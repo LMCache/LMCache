@@ -6,6 +6,7 @@ Sub-commands:
 """
 
 # Standard
+from collections.abc import Mapping
 from typing import Any, Optional
 import argparse
 import json
@@ -15,13 +16,21 @@ import urllib.request
 
 # First Party
 from lmcache.cli.commands.base import BaseCommand
+from lmcache.cli.http import (
+    UNAUTHORIZED_HINT,
+    add_api_key_file_arg,
+    lmcache_auth_headers,
+)
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
 
 def _http_request(
-    method: str, url: str, data: Optional[dict[str, Any]] = None
+    method: str,
+    url: str,
+    data: Optional[dict[str, Any]] = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send an HTTP request and return the parsed JSON response.
 
@@ -29,6 +38,7 @@ def _http_request(
         method: HTTP method (GET, POST, PUT, DELETE).
         url: Full URL to request.
         data: Optional JSON body to send.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         Parsed JSON response as a dict.
@@ -37,16 +47,19 @@ def _http_request(
         SystemExit: On connection error or non-2xx HTTP response.
     """
     body = None
-    headers: dict[str, str] = {}
+    request_headers = dict(headers or {})
     if data is not None:
         body = json.dumps(data).encode()
-        headers["Content-Type"] = "application/json"
+        request_headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            logger.error("Server error: HTTP 401 from %s: %s", url, UNAUTHORIZED_HINT)
+            sys.exit(1)
         try:
             error_body = json.loads(e.read().decode())
             msg = error_body.get("message") or error_body.get("error") or str(e)
@@ -99,6 +112,7 @@ class KVCacheCommand(BaseCommand):
             required=True,
             help="Target MP HTTP endpoint (e.g. http://localhost:8000).",
         )
+        add_api_key_file_arg(p_clear)
 
     def execute(self, args: argparse.Namespace) -> None:
         """Dispatch to the appropriate sub-command handler.
@@ -122,7 +136,12 @@ class KVCacheCommand(BaseCommand):
         url = args.url.rstrip("/")
 
         # MP HTTP server endpoint: POST /cache/clear
-        _http_request("POST", f"{url}/cache/clear", {"tier": "l1"})
+        _http_request(
+            "POST",
+            f"{url}/cache/clear",
+            {"tier": "l1"},
+            headers=lmcache_auth_headers(args),
+        )
 
         quiet = getattr(args, "quiet", False)
         if quiet:
