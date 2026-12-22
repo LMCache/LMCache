@@ -16,9 +16,7 @@ from nixl._api import nixl_agent as NixlAgent
 from nixl._api import nixl_agent_config as NixlAgentConfig
 from nixl._api import nixl_prepped_dlist_handle as NixlDlistHandle
 from nixl._api import nixl_xfer_handle as NixlXferHandle
-from nixl._api import (
-    nixlBind,
-)
+from nixl._api import nixlBind
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -40,6 +38,8 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+_CLOSE_DRAIN_TIMEOUT_S: float = 5.0
 
 
 def _remove_storage_files(fds: list[int], paths: list[str]) -> None:
@@ -200,6 +200,8 @@ class NixlStorageAgent:
         # Only file backends fill these; object backends keep them empty.
         self.storage_fds: list[int] = []
         self.storage_paths: list[str] = []
+        self._active_xfer_handles: dict[int, NixlXferHandle] = {}
+        self._unreleased_xfer_error: Exception | None = None
 
         self.agent_name = "NixlAgent_" + str(uuid.uuid4())
         nixl_conf = NixlAgentConfig(backends=[])
@@ -418,8 +420,9 @@ class NixlStorageAgent:
         immediately without paying an extra sleep on the way out.
         """
         state = self.nixl_agent.transfer(handle)
-        # Fast path: spin-check without yielding for io_uring-backed backends.
         if state != "DONE" and state != "ERR":
+            self._active_xfer_handles[id(handle)] = handle
+            # Fast path: spin-check without yielding for io_uring-backed backends.
             for _ in range(20):
                 try:
                     state = self.nixl_agent.check_xfer_state(handle)
@@ -427,14 +430,15 @@ class NixlStorageAgent:
                     raise
                 if state == "DONE" or state == "ERR":
                     break
-        # Back-off path: sleep *before* each check so we exit immediately
-        # once "DONE" is returned without paying an extra sleep on the way out.
-        while state != "DONE" and state != "ERR":
-            await asyncio.sleep(0.001)
-            try:
-                state = self.nixl_agent.check_xfer_state(handle)
-            except nixlBind.nixlBackendError:
-                raise
+            # Back-off path: sleep *before* each check so we exit immediately
+            # once "DONE" is returned without paying an extra sleep on the way out.
+            while state != "DONE" and state != "ERR":
+                await asyncio.sleep(0.001)
+                try:
+                    state = self.nixl_agent.check_xfer_state(handle)
+                except nixlBind.nixlBackendError:
+                    raise
+            self._active_xfer_handles.pop(id(handle), None)
         if state == "ERR":
             raise RuntimeError("NIXL transfer failed")
 
@@ -459,8 +463,39 @@ class NixlStorageAgent:
         num_pages = mem_size // self.l1_align_bytes
         return [(raw_addr // self.l1_align_bytes + i) for i in range(num_pages)]
 
-    def release_handle(self, handle):
-        self.nixl_agent.release_xfer_handle(handle)
+    def is_transfer_active(self, handle: NixlXferHandle) -> bool:
+        """Return whether ``handle`` has not yet reached a terminal state."""
+        return id(handle) in self._active_xfer_handles
+
+    def has_active_transfers(self) -> bool:
+        """Return whether any NIXL transfer handle has not reached a terminal state."""
+        return bool(self._active_xfer_handles)
+
+    def unreleased_transfer_error(self) -> Exception | None:
+        """Return the first transfer-handle release error recorded, if any."""
+        return self._unreleased_xfer_error
+
+    def release_handle(self, handle: NixlXferHandle) -> None:
+        """Release a completed NIXL transfer handle.
+
+        Refuses to release a handle whose transfer has not reached ``"DONE"`` or
+        ``"ERR"``, and records any release error (such as
+        ``NIXL_ERR_REPOST_ACTIVE``) so ``close()`` does not deregister memory
+        underneath active I/O.
+        """
+        if id(handle) in self._active_xfer_handles:
+            err = RuntimeError(
+                "Cannot release NIXL transfer handle while transfer is still active"
+            )
+            if self._unreleased_xfer_error is None:
+                self._unreleased_xfer_error = err
+            raise err
+        try:
+            self.nixl_agent.release_xfer_handle(handle)
+        except Exception as exc:
+            if self._unreleased_xfer_error is None:
+                self._unreleased_xfer_error = exc
+            raise
 
     def close(self) -> None:
         """Release NIXL handles and registrations, then delete the pool files.
@@ -647,19 +682,36 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
     def close(self) -> None:
-        """Close the adapter and release its event-loop and NIXL resources."""
+        """Drain in-flight NIXL transfers and release event-loop and NIXL resources.
 
-        # Stop the event loop and wait for the thread to finish
-        async def _stop_tasks():
+        Raises:
+            RuntimeError: If an in-flight transfer does not finish within the
+                drain timeout or a transfer handle fails to release. In that
+                case NIXL memory registrations and backing files are left
+                intact so ``StorageManager.close()`` keeps the L1 arena open.
+        """
+
+        async def _drain_tasks() -> tuple[int, list[BaseException]]:
             tasks = [
                 t
                 for t in asyncio.all_tasks(self._loop)
                 if t is not asyncio.current_task()
             ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            if not tasks:
+                return 0, []
+            done, pending = await asyncio.wait(tasks, timeout=_CLOSE_DRAIN_TIMEOUT_S)
+            errors: list[BaseException] = []
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    errors.append(exc)
+            return len(pending), errors
+
+        pending_count = 0
+        task_errors: list[BaseException] = []
+        drain_timed_out = False
 
         # Gate on is_closed() rather than is_running(): the loop thread may not
         # have reached run_forever() yet, and skipping the stop below would leave
@@ -667,15 +719,41 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         # has not started; their callbacks run once it does.
         if not self._loop.is_closed():
             try:
-                future = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
-
-                # Wait for tasks to be cancelled, with a timeout
-                future.result(timeout=5)
+                future = asyncio.run_coroutine_threadsafe(_drain_tasks(), self._loop)
+                try:
+                    pending_count, task_errors = future.result(
+                        timeout=_CLOSE_DRAIN_TIMEOUT_S + 1.0
+                    )
+                except TimeoutError:
+                    drain_timed_out = True
             finally:
                 self._loop.call_soon_threadsafe(self._loop.stop)
 
         self._loop_thread.join()
+        unreleased_err = self.nixl_agent.unreleased_transfer_error()
+        has_active = self.nixl_agent.has_active_transfers()
         try:
+            if (
+                drain_timed_out
+                or pending_count > 0
+                or has_active
+                or unreleased_err is not None
+                or task_errors
+            ):
+                if unreleased_err is not None:
+                    raise RuntimeError(
+                        "NixlStoreL2Adapter failed to release an in-flight NIXL "
+                        "transfer handle during close()"
+                    ) from unreleased_err
+                if task_errors:
+                    raise RuntimeError(
+                        "NixlStoreL2Adapter task failed during close()"
+                    ) from task_errors[0]
+                raise RuntimeError(
+                    "NixlStoreL2Adapter close() timed out waiting to drain "
+                    f"in-flight transfers (pending_tasks={pending_count}, "
+                    f"active_handles={has_active})"
+                )
             self.nixl_agent.close()
         finally:
             self._loop.close()
@@ -867,7 +945,8 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             try:
                 await self.nixl_agent.post_non_blocking(handle)
             finally:
-                self.nixl_agent.release_handle(handle)
+                if not self.nixl_agent.is_transfer_active(handle):
+                    self.nixl_agent.release_handle(handle)
 
             with self._lock:
                 for key, storage_obj in zip(stored_keys, storage_objs, strict=False):
@@ -998,7 +1077,8 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                 try:
                     await self.nixl_agent.post_non_blocking(handle)
                 finally:
-                    self.nixl_agent.release_handle(handle)
+                    if not self.nixl_agent.is_transfer_active(handle):
+                        self.nixl_agent.release_handle(handle)
 
                 for i in loaded_indices:
                     bitmap.set(i)

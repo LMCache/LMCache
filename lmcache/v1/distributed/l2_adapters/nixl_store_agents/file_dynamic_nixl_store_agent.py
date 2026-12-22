@@ -89,23 +89,34 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
                 os.makedirs(subdir, exist_ok=True)
                 self._created_subdirs.add(subdir)
         fd = os.open(tmp_path, self._open_flags(create=True))
+        keep_open_for_active_xfer = False
         try:
             reg_descs, xfer_handler = self._register_single_file(
                 fd, file_size, page_size
             )
             try:
                 await self._transfer("WRITE", mem_indices, xfer_handler)
+            except BaseException:
+                if (
+                    self.has_active_transfers()
+                    or self.unreleased_transfer_error() is not None
+                ):
+                    keep_open_for_active_xfer = True
+                raise
             finally:
-                self._deregister_file(reg_descs, xfer_handler)
+                if not keep_open_for_active_xfer:
+                    self._deregister_file(reg_descs, xfer_handler)
         except BaseException:
-            # Best-effort cleanup of the temp file on failure.
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+            if not keep_open_for_active_xfer:
+                # Best-effort cleanup of the temp file on failure.
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
             raise
         finally:
-            os.close(fd)
+            if not keep_open_for_active_xfer:
+                os.close(fd)
 
         # Atomic publish: readers only ever see a complete file at file_path.
         # TODO(Jiayi): Only guaranteed to be atomic within the local posix filesystems.
@@ -117,16 +128,26 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         page_size = self.l1_align_bytes
         file_size = len(mem_indices) * page_size
         fd = os.open(file_path, self._open_flags(create=False))
+        keep_open_for_active_xfer = False
         try:
             reg_descs, xfer_handler = self._register_single_file(
                 fd, file_size, page_size
             )
             try:
                 await self._transfer("READ", mem_indices, xfer_handler)
+            except BaseException:
+                if (
+                    self.has_active_transfers()
+                    or self.unreleased_transfer_error() is not None
+                ):
+                    keep_open_for_active_xfer = True
+                raise
             finally:
-                self._deregister_file(reg_descs, xfer_handler)
+                if not keep_open_for_active_xfer:
+                    self._deregister_file(reg_descs, xfer_handler)
         finally:
-            os.close(fd)
+            if not keep_open_for_active_xfer:
+                os.close(fd)
 
     def dynamic_delete(self, key: ObjectKey) -> None:
         """Delete a storage file from disk."""
