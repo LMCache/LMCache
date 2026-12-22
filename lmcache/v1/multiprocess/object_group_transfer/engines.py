@@ -62,7 +62,7 @@ class TransferEngine(enum.Enum):
     NVME_DMA = "nvme_dma"
     """GDS slab object: a file read or write against GPU memory."""
     FILE_DMA = "file_dma"
-    """Borrowed file, on any file system: a read into host memory the GPU shares."""
+    """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory."""
 
@@ -175,7 +175,6 @@ def build_dma_contexts(
             id; select_engine looks an object's L1 up in it.
 
     Raises:
-        ValueError: If an L1's engine needs unified memory the device lacks.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
