@@ -88,6 +88,17 @@ def _devdax_file(tmp_path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def test_id_names_a_location_without_changing_what_tags_match() -> None:
+    default_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+    unfull_l1 = MemoryTags(
+        MemorySegment.DRAM, MemoryResidency.LOCAL, id="_unfull_chunks"
+    )
+
+    assert default_l1 == unfull_l1 == DRAM
+    assert default_l1 in frozenset({DRAM})
+    assert (default_l1.id, unfull_l1.id, DRAM.id) == ("_default", "_unfull_chunks", "")
+
+
 def test_resolve_picks_first_matching_l1_in_placement_order() -> None:
     l1s = {"cxl": _l1(CXL), "first": _l1(DRAM), "second": _l1(DRAM)}
     assert resolve_l1_affinity(_mock_config(), l1s) == "first"

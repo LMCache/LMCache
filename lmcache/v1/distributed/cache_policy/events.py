@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Events a cache policy receives.
 
-Events are a policy's only input. Every event has the same shape: something
-happened to, or is asked for, some keys at some location. An event mirrors a
-``Move``: an action says where keys should go, an event says where they are or
-what is wanted.
+An event reports what happened to some keys at one location. A policy keeps
+its history of keys from events (recency order, counts); an event is not the
+input of a decision.
 """
 
 # Standard
@@ -12,39 +11,32 @@ from dataclasses import dataclass
 import enum
 
 # First Party
-from lmcache.v1.distributed.cache_policy.actions import KeySet, Location
+from lmcache.v1.distributed.api import MemoryTags, ObjectKey
 
 
-class EventKind(enum.Enum):
-    """What a ``CacheEvent`` reports or asks.
+class CacheEventType(str, enum.Enum):
+    """What a ``CacheEvent`` reports.
 
-    Lists the kinds the write, store, load and eviction decisions need. A
-    further kind is added together with the code that delivers it.
+    ``STORE``, ``DELETE``, ``ACCESS`` and ``CONFIG`` have the values of the
+    event types a server already reports to the coordinator.
     """
 
-    WRITE_STARTED = enum.auto()
-    """The engine is about to write new keys; no location is reserved yet."""
+    RESERVE = "reserve"
+    """Keys got a write reservation at the location."""
 
-    KEYS_STORED = enum.auto()
-    """Keys are now held at a location."""
+    STORE = "store"
+    """Keys became readable at the location."""
 
-    READ_RESERVED = enum.auto()
-    """A lookup found keys at a location and holds read locks on them."""
+    ACCESS = "access"
+    """Keys were used at the location."""
 
-    LOOKUP_COMPLETED = enum.auto()
-    """A lookup has probed every location for the requested keys."""
+    DELETE = "delete"
+    """Keys left the location."""
 
-    WATERMARK_EXCEEDED = enum.auto()
-    """A location's usage is over its eviction watermark."""
-
-    KEYS_ACCESSED = enum.auto()
-    """Keys were read at a location."""
-
-    KEYS_EVICTED = enum.auto()
-    """Keys left a location because an eviction removed them."""
-
-    KEYS_DELETED = enum.auto()
-    """Keys left a location because a delete request or a move removed them."""
+    CONFIG = "config"
+    """The location was attached, started draining or was removed, or its
+    capacity or a setting changed. The event does not say what changed: the
+    current values are read from the ``CacheView``."""
 
 
 @dataclass(frozen=True)
@@ -52,11 +44,26 @@ class CacheEvent:
     """One event delivered to a cache policy.
 
     Attributes:
-        kind: What happened, or what is asked.
-        keys: The keys the event is about, if any.
-        location: Where it happened, if anywhere.
+        type: What happened.
+        location: Where it happened.
+        keys: The keys it happened to. Empty for ``CONFIG``.
+        sizes: Bytes of each key, in the order of ``keys``; ``0`` where the
+            size is not reported.
+
+    Raises:
+        ValueError: If ``sizes`` and ``keys`` differ in length, or a
+            ``CONFIG`` event carries keys.
     """
 
-    kind: EventKind
-    keys: KeySet | None = None
-    location: Location | None = None
+    type: CacheEventType
+    location: MemoryTags
+    keys: list[ObjectKey]
+    sizes: list[int]
+
+    def __post_init__(self) -> None:
+        if len(self.sizes) != len(self.keys):
+            raise ValueError(
+                f"CacheEvent has {len(self.keys)} keys and {len(self.sizes)} sizes"
+            )
+        if self.type is CacheEventType.CONFIG and self.keys:
+            raise ValueError("A CONFIG event is about a location and carries no keys")

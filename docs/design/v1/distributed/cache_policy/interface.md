@@ -1,0 +1,149 @@
+# Cache Policy Interface
+
+`lmcache/v1/distributed/cache_policy/`: `actions.py`, `events.py`, `view.py`,
+`policy.py`
+
+The types of the unified cache policy: the view a policy reads, the actions it
+returns and the events it receives. This module only defines them. No
+controller asks a `CachePolicy` yet; the lookup, write, store, load and
+eviction stages move to it one at a time (see
+[#6958](https://github.com/LMCache/LMCache/issues/6958)).
+
+## Why
+
+Today the server decides through five policy interfaces (`WritePolicy`,
+`StorePolicy`, `PrefetchPolicy`, `EvictionPolicy`, `KVLoadPolicy`). Each
+returns its own type and gets its own description of the same L1 managers and
+L2 adapters, so a decision that spans two of them (evict to L2, drop from L1
+without storing, refuse a write) cannot be expressed, and a policy that spans
+stages is split across classes that share nothing.
+
+One policy reads one view and answers every stage with the same four actions:
+
+```
+ L1 managers ─┐
+ L2 adapters ─┴─► CacheView (one, read-only, live)
+                     ▲
+                     │ reads
+ controllers ──ask──► CachePolicy (one) ──actions──► controllers
+```
+
+## Locations
+
+A policy names a location by its `MemoryTags`. Segment and residency say what
+kind of place it is; `id` says which one.
+
+```python
+l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+L0 = MemoryTags(MemorySegment.VRAM, MemoryResidency.LOCAL, id="L0")
+```
+
+- `L0` is the serving engine's own KV cache; the id `"L0"` is reserved.
+- `id` is not part of tag equality, so the existing filters that match tags by
+  kind keep working. Two locations can therefore have equal tags: key a
+  mapping by `tags.id`, never by the tags.
+
+## Actions
+
+```python
+Move(keys, src, dst, keep_src)                     # keep_src=True is a copy
+Delete(keys, location)
+Pin(keys, location, pinned=True, ttl_s=math.inf)   # pinned=False unpins
+Lookup(keys, location)                             # probe these keys there
+```
+
+| Operation | Action |
+|---|---|
+| look up | `Lookup(keys, x)` for each location `x` to probe |
+| engine write | `Move(keys, L0, l1, keep_src=True)` |
+| offload, L1 keeps the keys | `Move(keys, l1, l2, keep_src=True)` |
+| offload, L1 drops the keys; evict to L2 | `Move(keys, l1, l2, keep_src=False)` |
+| load, then serve | `Move(keys, l2, l1, keep_src=True)`, `Move(keys, l1, L0, keep_src=True)` |
+| evict | `Delete(keys, l1)` |
+| refuse (do not look up, write or store) | no action for the key |
+
+- `keys` is `list[ObjectKey]`; `src`, `dst` and `location` are `MemoryTags`.
+  No field is optional.
+- A move drops its source only for the keys that reached the destination. One
+  action instead of a copy and a delete, so a partly failed copy never leaves
+  a delete guessing.
+- The engine owns its KV cache: `Delete(keys, L0)` and
+  `Move(keys, L0, x, keep_src=False)` raise `ValueError`.
+
+## The view
+
+```python
+class CacheView(ABC):
+    def locations(self, tier: Tier = Tier.ALL) -> list[LocationInfo]: ...
+    def info(self, location: MemoryTags) -> LocationInfo: ...
+    def status(self, location: MemoryTags) -> LocationStatus: ...
+
+LocationInfo(lmcache_server_id, tags, config)
+LocationStatus(used_bytes, capacity_bytes, draining)
+```
+
+- **Always current.** A policy reads the view in each decision and keeps only
+  location ids, so it never waits for an event to learn that an adapter was
+  added, drained or resized.
+- `capacity_bytes` is `0` when the capacity is unknown or unlimited.
+- The view knows nothing about single keys: not where a key is, not whether it
+  is locked.
+
+## The policy
+
+```python
+class CachePolicy(ABC):
+    def __init__(self, view: CacheView, params: Mapping[str, object]) -> None: ...
+
+    def get_lookup_actions(self, key_groups, request) -> list[PolicyAction]: ...
+    def get_write_actions(self, keys) -> list[PolicyAction]: ...
+    def get_store_actions(self, keys, l1) -> list[PolicyAction]: ...
+    def get_load_actions(self, key_groups, hits, fetching_policy) -> list[PolicyAction]: ...
+    def get_eviction_actions(self) -> list[PolicyAction]: ...
+
+    def get_actions(self) -> list[PolicyAction]: ...     # coordinator only
+
+    def on_event(self, event: CacheEvent) -> None: ...
+```
+
+| Method | Asked when | Arguments |
+|---|---|---|
+| `get_lookup_actions` | a request arrives, before the cache is probed | `key_groups`: the chunks the request covers. `request`: a `LookupRequest` (request id, model, the request's `lmcache.*` settings) |
+| `get_write_actions` | the engine offers chunks to save | `keys`: the chunks offered |
+| `get_store_actions` | chunks became readable in an L1 | `keys`: those chunks. `l1`: the tags of the L1 holding them |
+| `get_load_actions` | the lookup has probed its locations | `key_groups`: the requested grid. `hits`: per location id, one bitmap per row of the chunks found there. `fetching_policy`: `prefix`, `full` or `whole_chunk` |
+| `get_eviction_actions` | on a server's timer | none: the policy reads each location's status from the view |
+| `get_actions` | on the coordinator's timer | none |
+
+- A decision takes as arguments only what belongs to that one call, because
+  one policy object serves many requests at once. Settings are the policy's
+  `params`; everything about locations is read from the view.
+- A key that no returned action names is left alone.
+
+## Events
+
+```python
+CacheEvent(type, location, keys, sizes)
+```
+
+| `type` | Meaning |
+|---|---|
+| `RESERVE` | keys got a write reservation |
+| `STORE` | keys became readable |
+| `ACCESS` | keys were used |
+| `DELETE` | keys left the location |
+| `CONFIG` | the location was attached, started draining, was removed, or its capacity or a setting changed |
+
+- Events feed `on_event`, where a policy keeps its history of keys (recency
+  order, counts). They are not the input of a decision.
+- `sizes[i]` is the size in bytes of `keys[i]`, `0` where it is not reported.
+- `CONFIG` carries no keys and does not say what changed: the policy reads
+  the current values from the view, so there is one copy of the configuration.
+- `STORE`, `ACCESS`, `DELETE` and `CONFIG` have the values of the event types
+  a server already reports to the coordinator, so both can share one event.
+
+## Not in this module yet
+
+- A `CacheView` and a default `CachePolicy` built by `StorageManager`.
+- The helpers that turn actions into each controller's plan.
+- Selecting a policy (`--cache-policy`, `--cache-policy-params`).

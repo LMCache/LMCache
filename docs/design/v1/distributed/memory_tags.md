@@ -57,10 +57,26 @@ class MemoryResidency(str, enum.Enum):
 class MemoryTags:
     segment: MemorySegment
     residency: MemoryResidency
+    id: str = ""         # names one location; not compared
 ```
 
-Tags are compared by exact equality. `MemoryTags` is frozen, so it is hashable
-and can be put in sets.
+Tags are compared by exact equality of `segment` and `residency`.
+`MemoryTags` is frozen, so it is hashable and can be put in sets.
+
+`id` names the one location the tags belong to, so that a cache policy action
+can say which L1 manager or L2 adapter it means (see
+[cache_policy/interface.md](cache_policy/interface.md)). It is left out of
+equality and hashing on purpose: two L1 managers of the same kind still have
+equal tags, and every filter that matches tags by kind works as before.
+
+```python
+default_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+default_l1 == MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)   # True
+```
+
+Key a mapping of locations by `tags.id`, never by the tags. No L1 manager or
+L2 adapter reports an `id` yet; tags that only describe a kind of memory have
+an empty one.
 
 `LOCAL` and `REMOTE` objects carry an accessible tensor; a `(DRAM, SHADOW)`
 object does not. Its bytes stay with the owner, and a reader reads them with

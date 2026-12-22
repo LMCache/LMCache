@@ -118,12 +118,9 @@ class Tier(str, enum.Enum):
 
     Subclasses ``str`` so it validates from / compares equal to the bare wire
     value (``Tier.L2 == "l2"``) and serializes as that value. ``ALL`` is only
-    valid for operations that explicitly support multiple tiers. ``L0`` is the
-    inference engine's own memory: cache policy actions name it as a source or
-    destination, and no storage operation addresses it.
+    valid for operations that explicitly support multiple tiers.
     """
 
-    L0 = "l0"
     L1 = "l1"
     L2 = "l2"
     ALL = "all"
@@ -194,7 +191,7 @@ class MemoryTags:
     Note:
         Only for prefetch target filtering and L1-L2 affinity. Any other
         use needs agreement from @ApostaC first. Tags are compared by exact
-        equality.
+        equality of ``segment`` and ``residency``; ``id`` is not compared.
     """
 
     segment: MemorySegment
@@ -202,6 +199,10 @@ class MemoryTags:
 
     residency: MemoryResidency
     """Where the bytes reside relative to this host."""
+
+    id: str = field(default="", compare=False)
+    """Names the one location the tags belong to. Empty for tags that only
+    describe a kind of memory, such as the L1 tags an adapter wants."""
 
 
 @dataclass(frozen=True)

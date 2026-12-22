@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared vocabulary of cache policies: the actions a policy returns and the
-events it receives."""
+"""The cache policy interface: the view a policy reads, the actions it
+returns and the events it receives."""
