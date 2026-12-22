@@ -194,7 +194,7 @@ class L1MemoryManager(L1MemoryManagerProtocol):
         used_size = total_size - free_size
         return used_size, total_size
 
-    def get_l1_memory_desc(self) -> L1MemoryDesc:
+    def get_l1_memory_desc(self) -> L1MemoryDesc | None:
         """
         Return an L1MemoryDesc describing the underlying memory buffer.
 
@@ -213,6 +213,11 @@ class L1MemoryManager(L1MemoryManagerProtocol):
                 None if self._allocator.shm_name else self._size_in_bytes
             )
         elif isinstance(self._allocator, LazyMemoryAllocator):
+            # Virtual memory aliasing places scattered objects past the pool,
+            # at addresses remapped on each allocation, which no one-time
+            # registration can cover.
+            if self._allocator.has_virtual:
+                return None
             # TODO(ApostaC): need to test if the RDMA registration works
             # before the lazy expansion is finished
             buffer = self._allocator.get_underlying_buffer()

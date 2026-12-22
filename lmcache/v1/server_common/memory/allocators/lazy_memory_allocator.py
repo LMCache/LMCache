@@ -2,8 +2,11 @@
 # Standard
 from typing import List, Optional, Union
 import ctypes
+import mmap
 import os
+import sys
 import threading
+import weakref
 
 # Third Party
 import torch
@@ -14,6 +17,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.memory_management import (
     AddressManager,
+    FreeBlock,
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
@@ -75,6 +79,189 @@ def align_to(size: int, align_size: int) -> int:
     return (size + align_size - 1) & (~(align_size - 1))
 
 
+class _VirtualAddressManager(AddressManager):
+    """First-fit over a memfd, with virtual memory aliasing for split objects.
+
+    When no free block holds an object, its pieces are mapped side by side past
+    the pool, so the object still reads as one contiguous range. That extra range
+    is address space only: all memory comes from the memfd, and only the tensor
+    used for slicing spans it. The heap grows via sbrk as usual. All virtual
+    mapping state shares the heap lock.
+    """
+
+    def __init__(self, init_size: int, capacity: int, align_bytes: int) -> None:
+        super().__init__(init_size, align_bytes)
+        # Batch rollback and coalesced frees call the locked base methods.
+        self._lock = threading.RLock()  # type: ignore[assignment]
+        self._capacity = capacity
+        # Only reserve the address range, not the physical memory
+        # So, address range: 2 * capacity + align_bytes,
+        #     physical memory: capacity
+        self._virtual_slots = AddressManager(capacity, align_bytes)
+        self._live: dict[int, list[tuple[int, int]]] = {}
+        self._closed = False
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._mmap = libc.mmap
+        self._mmap.restype = ctypes.c_void_p
+        self._mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        ]
+        munmap = libc.munmap
+        munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        span = capacity + self._virtual_slots.get_heap_size()
+        size = span + align_bytes
+        # Inaccessible until mapped, so the kernel does not count it as used.
+        ptr = self._mmap(None, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+        if ptr is None or ptr == ctypes.c_void_p(-1).value:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        region = (ctypes.c_uint8 * size).from_address(ptr)
+        # torch.frombuffer keeps region alive for all tensor views; the
+        # reservation is unmapped when the last of them is gone.
+        weakref.finalize(region, munmap, ptr, size)
+        backing = torch.frombuffer(region, dtype=torch.uint8)
+        offset = -backing.data_ptr() % align_bytes
+        self.buffer = backing[offset : offset + span]
+        self._base = self.buffer.data_ptr()
+        self._fd = os.memfd_create("lmcache-l1")
+        os.ftruncate(self._fd, capacity)
+        self._map(0, capacity, 0)
+
+    def allocate(self, size: int) -> tuple[int, int]:
+        return self.batched_allocate(size, 1)[0]
+
+    def batched_allocate(self, size: int, batch_size: int) -> list[tuple[int, int]]:
+        if size <= 0 or batch_size <= 0:
+            return super().batched_allocate(size, batch_size)
+        aligned_size = self.compute_aligned_size(size)
+        with self._lock:
+            if self.get_free_size() < aligned_size * batch_size:
+                raise RuntimeError("insufficient committed L1 capacity")
+            remaining = batch_size
+            for block in self._explicit_list:
+                remaining -= block.size // aligned_size
+                if remaining <= 0:
+                    return super().batched_allocate(size, batch_size)
+
+            result: list[tuple[int, int]] = []
+            try:
+                for _ in range(batch_size):
+                    pieces = self._take(aligned_size)
+                    if len(pieces) == 1:
+                        result.append(pieces[0])
+                    else:
+                        address = self._register(pieces, aligned_size)
+                        result.append((address, aligned_size))
+                return result
+            except OSError as exc:
+                logger.exception("Could not map a fragmented L1 allocation")
+                raise RuntimeError("L1 alias mapping failed") from exc
+            finally:
+                if len(result) != batch_size:
+                    for address, nbytes in result:
+                        if address < self._capacity:
+                            super().free(address, nbytes)
+                        else:
+                            self._release(address)
+
+    def free(self, address: int, size: int) -> None:
+        with self._lock:
+            # TensorMemoryObj's destructor can run after the pool is closed.
+            if self._closed:
+                return
+            end = address + size
+            if address < self._capacity:
+                stop = min(end, self._capacity)
+                super().free(address, stop - address)
+                address = stop
+            while address < end:
+                address += self._release(address)
+
+    def close(self) -> None:
+        """Unregister all aliases before the original pool is unpinned."""
+        with self._lock:
+            for address in self._live:
+                current_device_spec.unpin_memory(self._base + address)
+            self._live.clear()
+            self._closed = True
+            os.close(self._fd)
+
+    def _take(self, length: int) -> list[tuple[int, int]]:
+        # One first-fit block if any holds the object, else the largest blocks.
+        for block in self._explicit_list:
+            if block.size >= length:
+                blocks = [block]
+                break
+        else:
+            blocks = sorted(self._explicit_list, key=lambda b: -b.size)
+        pieces = []
+        for block in blocks:
+            used = min(block.size, length)
+            self._explicit_list.remove(block)
+            if block.size > used:
+                self._explicit_list.add(
+                    FreeBlock(block.start + used, block.size - used)
+                )
+            pieces.append((block.start, used))
+            self.total_allocated_size += used
+            length -= used
+            if not length:
+                break
+        return pieces
+
+    def _map(self, address: int, length: int, offset: int | None) -> None:
+        # MAP_FIXED is safe only within the reservation we own.
+        if address < 0 or length <= 0 or address + length > self.buffer.numel():
+            raise ValueError("L1 mapping outside reserved span")
+        fixed = 0x10  # Linux MAP_FIXED
+        if offset is None:
+            args = (0, fixed | mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE, -1, 0)
+        else:
+            prot = mmap.PROT_READ | mmap.PROT_WRITE
+            args = (prot, fixed | mmap.MAP_SHARED, self._fd, offset)
+        if self._mmap(self._base + address, length, *args) != self._base + address:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    def _register(self, pieces: list[tuple[int, int]], length: int) -> int:
+        address = None
+        try:
+            address = self._capacity + self._virtual_slots.allocate(length)[0]
+            cursor = address
+            for offset, nbytes in pieces:
+                self._map(cursor, nbytes, offset)
+                cursor += nbytes
+            if not current_device_spec.pin_memory(self._base + address, length, 2):
+                raise OSError("failed to pin L1 alias")
+        except BaseException:
+            if address is not None:
+                self._unmap(address, length)
+            for piece in pieces:
+                super().free(*piece)
+            raise
+        self._live[address] = pieces
+        return address
+
+    def _unmap(self, address: int, length: int) -> None:
+        self._map(address, length, None)
+        self._virtual_slots.free(address - self._capacity, length)
+
+    def _release(self, address: int) -> int:
+        # Unregister before the mapping changes.
+        pieces = self._live.pop(address)
+        length = sum(n for _, n in pieces)
+        current_device_spec.unpin_memory(self._base + address)
+        self._unmap(address, length)
+        for piece in pieces:
+            super().free(*piece)
+        return length
+
+
 # Main class
 class LazyMemoryAllocator(MemoryAllocatorInterface):
     """
@@ -86,6 +273,8 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
     - Once everything is registered, the background thread stops
     """
 
+    # A fixed external registration cannot cover dynamically mapped offsets.
+    has_virtual = False
     PIN_CHUNK_SIZE = 1 << 26  # 64 MB pin chunk
     COMMIT_SIZE = 1 << 30  # Do a commit every 1 GB
     LOG_INTERVAL = 10 << 30  # Log expansion progress every 10 GB
@@ -133,8 +322,30 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         # List of (ptr, size) for pinned memory chunks
         self._pin_record: list[tuple[int, int]] = []
 
+        self._virtual: _VirtualAddressManager | None = None
+        if os.environ.get("LMCACHE_FIRST_FIT_VIRTUAL") == "1":
+            # Still behind an environment variable because get_l1_memory_desc()
+            # returns None, so P2P (and p2p_gdr), nixl_store, nixl_store_dynamic,
+            # nixl_native, mooncake_store with L1 registration and valkey with
+            # transport=rdma refuse to start.
+            if (
+                sys.platform != "linux"
+                or current_device_spec.backend_name != "cuda"
+                or numa_mapping is not None
+                or mlock
+                or align_bytes % mmap.PAGESIZE
+            ):
+                raise ValueError(
+                    "LMCACHE_FIRST_FIT_VIRTUAL needs Linux, CUDA, page-aligned "
+                    "objects, and no NUMA mapping or mlock"
+                )
+            self._virtual = _VirtualAddressManager(
+                self._curr_size, self._final_size, align_bytes
+            )
+            self.has_virtual = True
+            self._buffer = self._virtual.buffer[: self._final_size]
         # Detect numa mapping
-        if numa_mapping is not None:
+        elif numa_mapping is not None:
             numa_id = get_numa_id(numa_mapping)
             ptr = device_ops.alloc_numa_ptr(self._final_size, numa_id)
             arr_type = ctypes.c_uint8 * self._final_size
@@ -178,6 +389,9 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
             align_bytes=align_bytes,
             init_address_space=self._curr_size,
         )
+        if self._virtual is not None:
+            self._allocator.buffer = self._virtual.buffer
+            self._allocator.address_manager = self._virtual
 
         # Get the address manager
         # NOTE(ApostaC): this assumes the tensor memory allocator owns the address
@@ -287,6 +501,9 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
         # Stop the background expansion thread
         self._stop_expand.set()
         self._expand_thread.join()
+
+        if self._virtual is not None:
+            self._virtual.close()
 
         # Unpin all pinned memory chunks
         for ptr, size in self._pin_record:
