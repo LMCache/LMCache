@@ -178,6 +178,30 @@ sequenceDiagram
     W-->>Controller: final bitmap
 ```
 
+### Zero-copy with `dram` L2
+
+When the inner adapter is a `DramL2Adapter` and
+`serde.supports_bytes_io` is true (`accel_kv_compress`), the wrapper
+allocates no temps:
+
+- **Store.** `submit_store_task` calls
+  `serde.submit_serialize_to_bytes(objs, keys)`, which returns the serde
+  task id and a list that the serde fills with one exact-size `bytes`
+  object per key before it reports completion. On success the internal
+  thread passes the list to `inner.submit_store_bytes(keys, payloads)`,
+  which keeps the objects without copying. The rest of the flow is
+  unchanged.
+- **Load.** `submit_load_task` calls `inner.load_bytes(keys)` on the
+  caller's thread. The hits become the bitmap, and each stored object is
+  wrapped in a `BytesBufferMemoryObj` as the deserialize source. The
+  deserialize is submitted from the caller's thread
+  under the wrapper lock, so its completion always finds the task.
+
+The sources hold references to the stored objects, so a key deleted from
+L2 mid-load stays readable until deserialize completes. Failures follow
+the policy below. With any other inner adapter, or a serde without
+`supports_bytes_io`, the temp flows above apply.
+
 ## Lookup / Unlock / Eviction
 
 These paths don't involve any transform, so the wrapper delegates
@@ -203,7 +227,7 @@ they see the inner adapter's byte totals through the wrapper's
 
 Temp byte buffers are the only new L1 state the wrapper introduces.
 They exist entirely within the wrapper's knowledge — the caller never
-sees the temp keys.
+sees the temp keys. The zero-copy path with `dram` L2 uses none.
 
 **Store path:**
 
