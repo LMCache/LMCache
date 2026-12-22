@@ -297,6 +297,13 @@ def test_raw_block_l2_adapter_config_rejects_discard_with_uring_cmd():
         )
 
 
+@pytest.mark.parametrize("value", ["false", 1])
+def test_raw_block_l2_adapter_config_rejects_non_bool_discard(value: object) -> None:
+    """from_dict does not coerce discard_unused_on_init to a boolean."""
+    with pytest.raises(ValueError, match="discard_unused_on_init must be a boolean"):
+        RawBlockL2AdapterConfig.from_dict(_config_dict(discard_unused_on_init=value))
+
+
 def test_raw_block_l2_adapter_uring_cmd_rejects_regular_file():
     with tempfile.TemporaryDirectory() as td:
         dev_path = os.path.join(td, "dev.bin")

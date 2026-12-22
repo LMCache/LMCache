@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 import ctypes
+import errno
 import os
 import re
 import stat
@@ -333,20 +334,24 @@ class RawBlockIO(ABC):
     def capacity_bytes(self) -> int:
         """Return the usable raw-device capacity in bytes."""
 
-    @abstractmethod
     def discard(self, offset: int, length: int) -> None:
         """Tell the device that a byte range no longer holds data.
 
         A block device gets ``BLKDISCARD``; a regular file gets a punched
-        hole, which reads back as zeros.
+        hole, which reads back as zeros. Engines that do not override this
+        raise ``EOPNOTSUPP``.
 
         Args:
             offset: Start of the range in bytes.
             length: Length of the range in bytes.
 
         Raises:
-            OSError: If the device type or the device rejects the discard.
+            OSError: If the engine, the device type or the device rejects the
+                discard.
         """
+        raise OSError(
+            errno.EOPNOTSUPP, f"{type(self).__name__} does not support discard"
+        )
 
     @abstractmethod
     def fetch_fdp_status(self) -> list[tuple[int, int]]:

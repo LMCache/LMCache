@@ -97,6 +97,23 @@ def test_raw_block_device_discard_zeroes_only_the_file_range(tmp_path: Path) -> 
     assert data[start + length :].count(0xAB) == len(data) - start - length
 
 
+def test_raw_block_device_discard_rejects_character_device() -> None:
+    dev = RawBlockDevice(
+        os.devnull,
+        writable=True,
+        use_odirect=False,
+        alignment=RAW_BLOCK_CI_BLOCK_ALIGN,
+        io_engine="posix",
+        iouring_queue_depth=8,
+    )
+    try:
+        with pytest.raises(OSError) as exc_info:
+            dev.discard(0, RAW_BLOCK_CI_BLOCK_ALIGN)
+    finally:
+        dev.close()
+    assert exc_info.value.errno == errno.EOPNOTSUPP
+
+
 def test_raw_block_device_read_past_capacity_raises(tmp_path):
     path = make_raw_block_file(tmp_path)
     dev = RawBlockDevice(

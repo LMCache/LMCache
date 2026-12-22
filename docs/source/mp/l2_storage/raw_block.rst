@@ -56,7 +56,8 @@ for ``io_engine="spdk"``, where SPDK connects the NVMe target from
   layout, metadata included, is discarded; after a checkpoint load only the
   slots that were never allocated are, so recovered entries are kept. Block
   devices get ``BLKDISCARD`` and regular files a punched hole. Startup waits
-  for the discard to finish. Not supported with ``use_uring_cmd=true``.
+  for the discard to finish. Not supported with ``use_uring_cmd=true``; the
+  ``spdk`` engine skips it with a warning.
 - ``enable_zero_copy``: Try aligned direct-buffer I/O when possible. With
   ``io_engine="io_uring"``, also try to register eligible L1 memory as fixed
   buffers.

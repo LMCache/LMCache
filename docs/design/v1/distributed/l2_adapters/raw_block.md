@@ -246,12 +246,16 @@ metadata region keeps its checkpoint copies, so neither is touched. Free slots
 are not discarded; they are reused first. When nothing is recovered, the
 metadata region goes too: a checkpoint rejected for a layout or `device_path`
 mismatch would otherwise survive and point a later run at discarded slots.
+`BLKDISCARD` does not promise that discarded blocks read back as zeros; on a
+device that keeps returning old data, the old checkpoint stays readable, as it
+does with the key off.
 
 The discard runs synchronously inside `RawBlockCore` construction, before the
 checkpoint thread starts and before the adapter accepts requests, so no write
 can land in the range while it is being discarded. `RawBlockIO.discard()`
-issues `BLKDISCARD` for a block device and punches a hole in a regular file. A
-discard the device rejects is logged as a warning and startup continues.
+issues `BLKDISCARD` for a block device and punches a hole in a regular file;
+an engine without discard support, such as the SPDK engine, raises
+`EOPNOTSUPP`. A rejected discard is logged as a warning and startup continues.
 
 ## Configuration
 

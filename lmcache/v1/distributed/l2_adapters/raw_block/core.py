@@ -1657,11 +1657,12 @@ class RawBlockCore:
         """Discard the range the allocator hands out as never-used slots.
 
         When nothing was recovered (no load, or no usable checkpoint), the
-        whole layout is discarded, metadata included, so an old checkpoint
-        cannot outlive the slots it points to. After a load, recovered entries
-        and free slots all sit below ``next_slot``, so only the range from
-        ``next_slot`` on is discarded. A failed discard only logs a warning:
-        it is a hint to the device.
+        whole layout is discarded, metadata included, so on a device that
+        stops returning discarded data an old checkpoint cannot outlive the
+        slots it points to. After a load, recovered entries and free slots
+        all sit below ``next_slot``, so only the range from ``next_slot`` on
+        is discarded. A failed discard only logs a warning: it is a hint to
+        the device.
         """
         start = self._slot_to_offset(self._next_slot) if self._next_slot else 0
         length = self._slot_to_offset(self._max_slots) - start

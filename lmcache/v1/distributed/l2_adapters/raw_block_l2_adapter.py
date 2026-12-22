@@ -424,6 +424,9 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             d.get("iouring_queue_depth", DEFAULT_IOURING_QUEUE_DEPTH)
         )
         use_uring_cmd = bool(d.get("use_uring_cmd", False))
+        discard_unused_on_init = d.get("discard_unused_on_init", False)
+        if not isinstance(discard_unused_on_init, bool):
+            raise ValueError("discard_unused_on_init must be a boolean")
         max_data_transfer_size = int(d.get("max_data_transfer_size", 0))
         fdp_enabled = bool(d.get("fdp_enabled", False))
         meta_checkpoint_placement_id = d.get("meta_checkpoint_placement_id")
@@ -490,7 +493,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             meta_idle_quiet_ms=int(d.get("meta_idle_quiet_ms", 100)),
             meta_enable_periodic=bool(d.get("meta_enable_periodic", True)),
             load_checkpoint_on_init=bool(d.get("load_checkpoint_on_init", True)),
-            discard_unused_on_init=bool(d.get("discard_unused_on_init", False)),
+            discard_unused_on_init=discard_unused_on_init,
             meta_verify_on_load=bool(d.get("meta_verify_on_load", True)),
             enable_zero_copy=bool(d.get("enable_zero_copy", True)),
             io_engine=io_engine,
