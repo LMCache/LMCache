@@ -54,13 +54,13 @@ def add_l2_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--num-keys",
-        type=int,
+        type=positive_int,
         default=32,
         help="Keys per submit (default: 32).",
     )
     parser.add_argument(
         "--in-flight",
-        type=int,
+        type=positive_int,
         default=1,
         help=(
             "In-flight submits per round. Each round issues this many "
@@ -70,7 +70,7 @@ def add_l2_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--data-size-kb",
-        type=int,
+        type=positive_int,
         default=256,
         help="Data size per key in KB (default: 256).",
     )

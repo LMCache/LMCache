@@ -236,3 +236,31 @@ def test_invalid_round_counts_are_usage_errors(
 
     assert exc_info.value.code == 2
     assert f"argument {option}:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--num-keys", "0"),
+        ("--num-keys", "-1"),
+        ("--num-keys", "abc"),
+        ("--in-flight", "0"),
+        ("--in-flight", "-1"),
+        ("--in-flight", "1.5"),
+        ("--data-size-kb", "0"),
+        ("--data-size-kb", "-3"),
+        ("--data-size-kb", "abc"),
+    ],
+)
+def test_invalid_workload_counts_are_usage_errors(
+    option: str, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reject non-positive key, submit, and payload counts at the parser."""
+    parser = argparse.ArgumentParser()
+    L2AdapterBenchCommand().register(parser.add_subparsers())
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["l2", option, value])
+
+    assert exc_info.value.code == 2
+    assert f"argument {option}:" in capsys.readouterr().err
