@@ -100,6 +100,30 @@ class TestLoadTraceRecords:
         (rec,) = load_trace_records([path])
         assert rec == TraceRecord(5, "m", [7], "x")
 
+    def test_dynamo_ignores_extra_structured_attributes(self, tmp_path: Path) -> None:
+        fixture = FIXTURE.with_name("dynamo.jsonl")
+        lines = fixture.read_text(encoding="utf-8").splitlines()
+        batch = json.loads(lines[0])
+        record = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+        record["attributes"].append(
+            {
+                "key": "example.context",
+                "value": {
+                    "kvlistValue": {
+                        "values": [
+                            {"key": "source", "value": {"stringValue": "collector"}}
+                        ]
+                    }
+                },
+            }
+        )
+        lines[0] = json.dumps(batch)
+        path = tmp_path / "enriched.jsonl"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        expected = load_trace_records([fixture], trace_format="dynamo")
+        assert load_trace_records([path], trace_format="dynamo") == expected
+
     def test_dynamo_format(self) -> None:
         records = load_trace_records(
             [FIXTURE.with_name("dynamo.jsonl")], trace_format="dynamo"
