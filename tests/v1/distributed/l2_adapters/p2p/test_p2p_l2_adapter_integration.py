@@ -553,12 +553,11 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
             result = wait_for_prefetch_result(main_sm, handle, timeout=10.0)
             assert result is not None
             assert result.l2_hit_cells[0].popcount() == len(spilled)
-            with main_sm.read_prefetched_results(spilled) as objects:
-                assert objects is not None
-                for obj, value in zip(objects, spilled_values, strict=True):
-                    tensor = obj.tensor
-                    assert tensor is not None
-                    assert torch.all(tensor == value)
+            _, objects = main_sm.unsafe_read(spilled)
+            for obj, value in zip(objects, spilled_values, strict=True):
+                tensor = obj.tensor
+                assert tensor is not None
+                assert torch.all(tensor == value)
             del objects
             main_sm.finish_read(spilled)
         finally:

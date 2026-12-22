@@ -352,7 +352,6 @@ module lmcache/v1/distributed/storage_manager.py
     def publish_capacity(self) -> None doc=75565922be04
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None doc=b154f178ad94
     @property def quota_manager(self) -> QuotaManager doc=0f8d082c5221
-    @contextmanager def read_prefetched_results(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> Iterator[list[MemoryObj] | None] doc=92602173b908
     @deprecated_interface() def reconfigurable_l2_backends(self) -> set[str] doc=5c997a341809
     @deprecated_interface() def reconfigure_l2_adapter(self, adapter_index: int, operation: str, payload: dict[str, object]) -> dict doc=be11118fc0b5
     @deprecated_interface() def remove_l1_devdax_device(self, device_path: str, mode: DevDaxRemoveMode=DevDaxRemoveMode.DRAIN, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=8ac9c49058fe
@@ -360,4 +359,4 @@ module lmcache/v1/distributed/storage_manager.py
     @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]] doc=cbf552d671c9
     @enable_tracing() def submit_prefetch_task(self, spec: PrefetchTaskSpec, external_request_id: str='') -> PrefetchHandle doc=e3d46430ce4f
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None doc=e42f6c128160
-    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=00b15c8f9dc3
+    def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=53127b54daa1

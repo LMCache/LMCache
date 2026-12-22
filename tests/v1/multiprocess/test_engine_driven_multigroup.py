@@ -549,11 +549,10 @@ class _FakeStorageManager:
         for key in keys:
             self.objs.pop(key, None)
 
-    @contextmanager
-    def read_prefetched_results(self, obj_keys, l1_owners=None):
+    def unsafe_read(self, obj_keys, l1_owners=None):
         self.read_owners.append(l1_owners)
-        objs = [self.objs[k] for k in obj_keys if k in self.objs]
-        yield objs if len(objs) == len(obj_keys) else []
+        found = [k for k in obj_keys if k in self.objs]
+        return found, [self.objs[k] for k in found]
 
     def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
@@ -634,8 +633,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
 
 
 def test_inline_strategy_group_miss_releases_later_groups() -> None:
-    """A group that misses ends the retrieve without leaving the groups after
-    it read-locked."""
+    """A group that misses ends the retrieve without leaving its read keys or
+    the groups after it read-locked."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -667,7 +666,7 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
         group_keys=missing_first,
     )
     assert ret.success is False
-    assert sm.finished_reads == group_keys[1]
+    assert sm.finished_reads == [_obj_key(1, 0), *group_keys[1]]
 
 
 def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:

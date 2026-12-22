@@ -1370,11 +1370,10 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         # The key came back from the DAX adapter, not from L1.
         assert result.l2_hit_cells[0].count_leading_ones() == 1
 
-        with sm.read_prefetched_results([key]) as results:
-            assert results is not None
-            assert len(results) == 1
-            assert results[0].tensor is not None
-            assert torch.all(results[0].tensor == 11)
+        _, results = sm.unsafe_read([key])
+        assert len(results) == 1
+        assert results[0].tensor is not None
+        assert torch.all(results[0].tensor == 11)
 
         assert adapter.report_status()["locked_key_count"] == 0
         # Still read-locked: the delete keeps it.
