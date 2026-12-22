@@ -5,7 +5,9 @@ registered compression backend. The built-in `iaxl` backend uses the kv_zip
 codec of intel-accel-for-llm (iaxl), which runs on Intel QAT, IAA or CPU
 workers. It is a serde, so it plugs into any L2 adapter through
 `SerdeL2AdapterWrapper` (see
-[`serde_wrapper.md`](../l2_adapters/serde_wrapper.md)).
+[`serde_wrapper.md`](../l2_adapters/serde_wrapper.md)). The optional
+[pipelined load](#pipelined-load) overlaps decompression with a layer-wise
+retrieve.
 
 Two pairings are intended:
 
@@ -38,7 +40,9 @@ prefetch: L2 adapter ──► L1 temp (compressed) ──deserialize──► L
   the adapter's stored bytes into its L1 destination. With other adapters,
   the inner adapter first loads the compressed bytes into an L1 temp buffer.
   Retrieval to the GPU then reads raw KV from L1 as usual. This includes
-  layer-wise retrieval of N layers at a time.
+  layer-wise retrieval of N layers at a time. With `pipelined_load`, the
+  prefetch completes as soon as decompression starts, and decompression
+  continues in the background (see [Pipelined load](#pipelined-load)).
 
 ## Configuration
 
@@ -55,9 +59,10 @@ lmcache server \
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `backend` | `"iaxl"` | Registered compression backend (see [Backend](#backend)). Keys other than `backend`, `num_groups` and `max_workers` go to the backend's factory. |
+| `backend` | `"iaxl"` | Registered compression backend (see [Backend](#backend)). Keys other than `backend`, `num_groups`, `max_workers` and `pipelined_load` go to the backend's factory. |
 | `dtype` | `"bfloat16"` | torch dtype name of the KV cache. iaxl uses it to select BF16 data shuffling and the lossy truncation mask. |
 | `num_groups` | `1` | Independently decodable groups per object (see [Blocked container](#blocked-container)). |
+| `pipelined_load` | `false` | Report loads done before decompressing them, and decompress group by group across a load's objects (see [Pipelined load](#pipelined-load)). |
 | `max_workers` | `1` | Threads in the `AsyncSerdeProcessor` pool. Each issues one batched iaxl call per object with the GIL released. iaxl spreads a call across its own workers, and concurrent calls take turns on one pipeline mutex, so extra threads mainly overlap the Python-side work. |
 
 iaxl reads its settings from environment variables at load time. The ones
@@ -89,7 +94,8 @@ All code lives in `lmcache/v1/distributed/`.
 | `compress_adapters/backend.py` | `AccelCompressBackend` ABC: `codec`, `lossy_bits`, `compress`, `decompress`, `max_compressed_length`, batched `compress_blocks` / `decompress_blocks`, and an optional `max_block_size`. The backend registry: `register_compress_backend()`, `create_compress_backend()`. |
 | `compress_adapters/iaxl_backend.py` | `IaxlBackend`, registered as `"iaxl"`: calls `zip_compress_into`, `zip_decompress_into` and `zip_max_block_size` from `iaxl.torch_ext`. |
 | `compress_adapters/blocked.py` | Blocked container format. |
-| `compress_adapters/serde.py` | `AccelCompressSerializer`, `AccelCompressDeserializer` (whole object, or one group with `deserialize_group()`), and `AccelCompressSerdeProcessor`. |
+| `compress_adapters/serde.py` | `AccelCompressSerializer`, `AccelCompressDeserializer` (whole object, or one group with `deserialize_group()`), `GroupwiseDecode`, and `AccelCompressSerdeProcessor` with the pipelined load. |
+| `pending_fill.py` | `FillTracker`: how far a pipelined load has written its L1 objects; a registry readers query by object. |
 | `l2_adapters/dram_l2_adapter.py` | `DramL2Adapter`, L2 type `"dram"`; `submit_store_bytes()` and `load_bytes()` pass `bytes` objects without copying. |
 | `l2_adapters/serde_wrapper.py` | `SerdeL2AdapterWrapper`; skips the L1 temps when the inner adapter is `DramL2Adapter` and the serde `supports_bytes_io`. |
 | `l2_adapters/fs_l2_adapter.py` | Accepts short reads when the serde is `accel_kv_compress`. |
@@ -108,8 +114,8 @@ register_compress_backend("my_codec", lambda kwargs: MyBackend(**kwargs))
 ```
 
 The serde calls the batch methods, `compress_blocks()` and
-`decompress_blocks()`, once per object, so a backend can keep every block
-of a call in flight. The
+`decompress_blocks()`, once per object (or once per group round in the
+pipelined load), so a backend can keep every block of a call in flight. The
 defaults loop over `compress()` / `decompress()`.
 
 Each backend names its block format with `codec` (at most 8 ASCII bytes) and
@@ -202,8 +208,53 @@ decodes that slice into its own offset of a full-size destination.
 By default prefetch calls `deserialize()` on the whole object, and the
 scheduler sees the hit only after every chunk is decompressed. Attention for
 layer group g needs group g of every chunk, so per-chunk decompression
-cannot overlap the forward pass. The groups are what lets a later
-group-by-group load overlap it.
+cannot overlap the forward pass. The groups make the pipelined load
+possible.
+
+### Pipelined load
+
+With `"pipelined_load": true`, decompression overlaps the layer-wise
+retrieve instead of preceding it:
+
+1. `SerdeL2AdapterWrapper` asks the serde for
+   `submit_pipelined_deserialize()` once the inner adapter has loaded the
+   compressed bytes. `AccelCompressSerdeProcessor` validates every header,
+   registers a `FillTracker` on the destination L1 objects, and starts a
+   `GroupwiseDecode`: group 0 of every object in one backend call, then
+   group 1, and so on, advancing the tracker's byte watermark after each.
+2. The wrapper reports the load done right away, and hands the tracker to
+   `PrefetchController` through `take_load_fill()`. The controller commits
+   the objects with one extra read lock, which it drops when the fill
+   succeeds, so the objects outlive the decompression even if the request
+   is aborted. The compressed sources (L1 temps, or references to the
+   `dram` L2 bytes) are released when decompression ends.
+3. Readers wait for the bytes they need. `StorageManager.unsafe_read()` and
+   `read_prefetched_results()` wait for whole objects. The layer-wise
+   plugin, whose `GPULayerwiseCacheContext` sets `reads_filling_objects`,
+   reads inside `deferred_fill_waits()` and gets the objects at once; its
+   `transfer_kv_layerwise()` waits for each layer batch's bytes before
+   enqueuing that batch, so group g+1 decompresses while group g is copied
+   and its attention runs.
+
+Requirements and behavior:
+
+- Set `num_groups` to the number of layers divided by the layer-wise
+  plugin's `batch_layers`, so one group is one batch. With fewer groups a
+  batch waits for a larger group; with `num_groups: 1` nothing overlaps.
+- Objects must be layer-major, as the layer-wise plugin stores them. Other
+  retrieves still work: they wait for whole objects.
+- **Failure.** A header that does not parse fails the whole load before it is
+  reported, as today. A decode that fails later leaves the tracker
+  registered as failed: readers waiting past the failure raise
+  `FillFailedError` (the retrieve fails) or skip the object. The controller
+  deletes the objects once no one else reads them, then unregisters the
+  tracker. A layer batch whose bytes were written before the failure is
+  still copied.
+
+Decompressing in place lets decompression run ahead into the gap between
+prefetch and the forward pass, and keeps the raw KV in L1 for repeat hits.
+Decompression stays hidden only while one group across all chunks
+decompresses no slower than its H2D copy plus attention.
 
 ### `dram` L2 adapter
 
@@ -274,8 +325,10 @@ each prefetch pays a decompression that a plain L1 hit would not.
 
 For TTFT, compare against the alternative:
 
-- **Against an uncompressed L1 hit**, decompression is pure overhead: it adds
-  the whole decompression time.
+- **Against an uncompressed L1 hit**, decompression is pure overhead. Without
+  `pipelined_load` it adds the whole decompression time. With it, a load
+  costs about $\max(\text{decompress}, \text{H2D} + \text{attention})$ per
+  layer group instead of the sum, plus the first group's decompression.
 - **Against a miss**, the extra capacity turns recomputed prefill into hits,
   which is usually far cheaper than recomputing.
 
@@ -284,8 +337,11 @@ For TTFT, compare against the alternative:
 | File | Covers |
 | --- | --- |
 | `tests/v1/distributed/test_compress_iaxl.py` | Factory and dtype handling; serde round trips with 1 and 3 groups; StorageManager store with `skip_l1` then prefetch through `dram` L2. |
-| `tests/v1/distributed/test_compress_blocked.py` | Container header, codec checks, block planning, group decode, the backend registry, `serialize_to_bytes()`. |
-| `tests/v1/distributed/l2_adapters/test_serde_wrapper.py` | The zero-copy path over `DramL2Adapter`, among the wrapper's other paths. |
+| `tests/v1/distributed/test_compress_blocked.py` | Container header, block planning, group decode, `GroupwiseDecode` rounds and watermarks, the pipelined processor, `serialize_to_bytes()`. |
+| `tests/v1/distributed/test_pending_fill.py` | `FillTracker` waits, settling, registry. |
+| `tests/v1/distributed/test_prefetch_pipelined_fill.py` | The controller's extra read lock, and deleting a failed fill's objects. |
+| `tests/v1/distributed/l2_adapters/test_serde_wrapper.py` | Pipelined loads in the wrapper, among its other paths; the zero-copy path over `DramL2Adapter`. |
+| `tests/v1/distributed/test_multi_l1.py` | `StorageManager.unsafe_read()` waiting for a fill. |
 | `tests/v1/distributed/test_dram_l2_adapter.py` | `DramL2Adapter` on its own, including `submit_store_bytes()` and `load_bytes()`. |
 | `tests/v1/distributed/test_dram_l2_serde_flow.py` | Serde wrapper over `DramL2Adapter`. |
 

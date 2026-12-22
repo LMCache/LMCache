@@ -14,11 +14,16 @@ interface automatically.
 
 # Standard
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 import abc
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.memory_management import MemoryObj
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.pending_fill import FillTracker
 
 SerdeTaskId = int
 
@@ -205,6 +210,26 @@ class SerdeProcessor(abc.ABC):
         Non-idempotent: only returns a non-None value once per task.
         """
         raise NotImplementedError
+
+    def submit_pipelined_deserialize(
+        self,
+        src_objs: list[MemoryObj],
+        dst_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> "tuple[SerdeTaskId, FillTracker] | None":
+        """Submit a deserialization whose destinations may be read while it
+        runs, front to back as its tracker reports.
+
+        The task still completes through :meth:`query_deserialize_result`;
+        the tracker settles with the same outcome. Processors that cannot
+        fill destinations in order return None, the default.
+
+        Raises:
+            ValueError: If a source cannot be decoded into its destination;
+                nothing was submitted.
+        """
+        del src_objs, dst_objs, keys
+        return None
 
     # ----- Bytes I/O -----
 

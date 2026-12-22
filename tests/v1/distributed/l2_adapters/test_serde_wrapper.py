@@ -26,6 +26,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.distributed import pending_fill
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     KeyListPage,
@@ -51,6 +52,7 @@ from lmcache.v1.distributed.l2_adapters.dram_l2_adapter import (
     DramL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
+from lmcache.v1.distributed.pending_fill import FillTracker
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import consume_fd, create_event_notifier
@@ -160,6 +162,9 @@ class FakeInnerAdapter(L2AdapterInterface):
         self.load_hits: list[int] | None = None
         self.fail_submit_store = False
         self.fail_submit_load = False
+        # Report loads while a fill still writes the objects.
+        self.pipelined_load = False
+        self.load_fills: dict[L2TaskId, FillTracker] = {}
 
         self.store_calls: list[list[ObjectKey]] = []
         self.load_calls: list[list[ObjectKey]] = []
@@ -226,6 +231,8 @@ class FakeInnerAdapter(L2AdapterInterface):
         if self.fail_submit_load:
             raise RuntimeError("injected inner submit_load_task failure")
         task_id = self._new_task_id()
+        if self.pipelined_load:
+            self.load_fills[task_id] = FillTracker(objects)
         if self.load_hits is not None:
             bitmap = Bitmap(len(keys))
             for index in self.load_hits:
@@ -238,6 +245,9 @@ class FakeInnerAdapter(L2AdapterInterface):
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._task_lock:
             return self._completed_load.pop(task_id, None)
+
+    def take_load_fill(self, task_id: L2TaskId) -> FillTracker | None:
+        return self.load_fills.get(task_id)
 
     def delete(self, keys: list[ObjectKey]) -> None:
         self.passthrough_calls.append(("delete", (keys,)))
@@ -292,6 +302,10 @@ class FakeSerde(SerdeProcessor):
         self.serialize_calls: list[list[ObjectKey]] = []
         self.deserialize_calls: list[list[ObjectKey]] = []
         self.deserialize_submitted = threading.Event()
+        # With ``pipelined``, deserializes go through the pipelined path and
+        # stay pending until :meth:`finish_pipelined`.
+        self.pipelined = False
+        self.fills: list[tuple[SerdeTaskId, FillTracker]] = []
 
         self._serialize_notifier = create_event_notifier()
         self._deserialize_notifier = create_event_notifier()
@@ -346,6 +360,28 @@ class FakeSerde(SerdeProcessor):
     def query_deserialize_result(self, task_id: SerdeTaskId) -> bool | None:
         with self._task_lock:
             return self._deserialize_done.pop(task_id, None)
+
+    def submit_pipelined_deserialize(
+        self,
+        src_objs: list[MemoryObj],
+        dst_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> tuple[SerdeTaskId, FillTracker] | None:
+        if not self.pipelined:
+            return None
+        self.deserialize_calls.append(list(keys))
+        task_id = self._new_task_id()
+        fill = FillTracker(dst_objs)
+        self.fills.append((task_id, fill))
+        return task_id, fill
+
+    def finish_pipelined(self, ok: bool) -> None:
+        """Settle every pipelined deserialize and report it done."""
+        for task_id, fill in self.fills:
+            fill.settle(ok)
+            with self._task_lock:
+                self._deserialize_done[task_id] = ok
+        self._deserialize_notifier.notify()
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         return SERIALIZED_BYTES
@@ -569,6 +605,120 @@ def wait_for_l1_usage(l1: DramL1Manager, expected: tuple[int, int]) -> None:
         time.sleep(0.01)
 
 
+def test_non_pipelined_load_has_no_fill(
+    l1: DramL1Manager, inner: FakeInnerAdapter, wrapper: SerdeL2AdapterWrapper
+) -> None:
+    inner.load_hits = [0]
+    keys, objs = commit_objects(l1, 1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+
+    assert wait_for_load_result(wrapper, task_id).get_indices_list() == [0]
+    assert wrapper.take_load_fill(task_id) is None
+
+
+def test_pipelined_load_reports_hits_before_the_fill_settles(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    serde.pipelined = True
+    inner.load_hits = [0, 2]
+    keys, objs = commit_objects(l1, 3)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+
+    assert wait_for_load_result(wrapper, task_id).get_indices_list() == [0, 2]
+    fill = wrapper.take_load_fill(task_id)
+    assert fill is not None and not fill.settled
+    assert wrapper.take_load_fill(task_id) is None
+    assert pending_fill.find(objs[0]) is fill
+    assert pending_fill.find(objs[1]) is None
+    # The compressed temps live until decompression ends.
+    assert l1_usage(l1) != baseline
+
+    serde.finish_pipelined(True)
+
+    assert pending_fill.find(objs[0]) is None
+    wait_for_l1_usage(l1, baseline)
+    # The load was published once, at the start of decompression.
+    assert wrapper.query_load_result(task_id) is None
+
+
+def test_failed_pipelined_load_keeps_its_fill_registered(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    serde.pipelined = True
+    inner.load_hits = [0, 1]
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+    assert wait_for_load_result(wrapper, task_id).get_indices_list() == [0, 1]
+    fill = wrapper.take_load_fill(task_id)
+    assert fill is not None
+
+    serde.finish_pipelined(False)
+
+    assert fill.failed
+    assert pending_fill.find(objs[1]) is fill
+    wait_for_l1_usage(l1, baseline)
+    fill.release()
+
+
+def test_load_waits_for_the_inner_fill_before_deserializing(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    inner.pipelined_load = True
+    inner.load_hits = [0, 1]
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+    time.sleep(0.1)
+
+    # The temps are still being written: nothing is deserialized yet.
+    assert serde.deserialize_calls == []
+    assert wrapper.query_load_result(task_id) is None
+
+    (inner_fill,) = inner.load_fills.values()
+    inner_fill.settle(True)
+
+    assert wait_for_load_result(wrapper, task_id).get_indices_list() == [0, 1]
+    assert serde.deserialize_calls == [keys]
+    wait_for_l1_usage(l1, baseline)
+
+
+def test_failed_inner_fill_loads_nothing(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    inner.pipelined_load = True
+    inner.load_hits = [0, 1]
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+    (inner_fill,) = inner.load_fills.values()
+    inner_fill.settle(False)
+
+    assert wait_for_load_result(wrapper, task_id).popcount() == 0
+    assert serde.deserialize_calls == []
+    wait_for_l1_usage(l1, baseline)
+    # The failed fill no longer claims the freed temps.
+    assert pending_fill._fills == {}
+
+
 # =============================================================================
 # Shutdown with work in flight
 # =============================================================================
@@ -767,11 +917,14 @@ class ZlibBackend(AccelCompressBackend):
         pass
 
 
-def make_accel_serde(fail_compress: bool = False) -> AccelCompressSerdeProcessor:
+def make_accel_serde(
+    pipelined_load: bool = False, fail_compress: bool = False
+) -> AccelCompressSerdeProcessor:
     backend = ZlibBackend(fail_compress)
     return AccelCompressSerdeProcessor(
         AccelCompressSerializer(backend=backend, num_groups=4),
         AccelCompressDeserializer(backend),
+        pipelined_load=pipelined_load,
     )
 
 
@@ -802,8 +955,11 @@ def fill_compressible(objs: list[MemoryObj]) -> list[bytes]:
     return contents
 
 
-def test_zero_copy_round_trip_needs_no_room_in_l1(l1: DramL1Manager) -> None:
-    with dram_wrapper(l1, make_accel_serde()) as (wrapper, dram):
+@pytest.mark.parametrize("pipelined_load", [False, True])
+def test_zero_copy_round_trip_needs_no_room_in_l1(
+    l1: DramL1Manager, pipelined_load: bool
+) -> None:
+    with dram_wrapper(l1, make_accel_serde(pipelined_load)) as (wrapper, dram):
         # Every slot is taken, so the temp-buffer path could not run.
         keys, objs = commit_objects(l1, L1_SLOTS)
         contents = fill_compressible(objs)
@@ -825,6 +981,10 @@ def test_zero_copy_round_trip_needs_no_room_in_l1(l1: DramL1Manager) -> None:
 
         hits = wait_for_load_result(wrapper, task_id).get_indices_list()
         assert hits == [0, 1, 2]
+        fill = wrapper.take_load_fill(task_id)
+        assert (fill is not None) == pipelined_load
+        if fill is not None:
+            fill.wait()
         assert [bytes(o.byte_array) for o in objs[:3]] == contents[:3]
         assert bytes(objs[3].byte_array) == bytes(SERIALIZED_BYTES)
 
@@ -848,16 +1008,18 @@ def test_zero_copy_store_reports_a_failed_serialize(l1: DramL1Manager) -> None:
         assert dram.load_bytes(keys) == [None, None]
 
 
+@pytest.mark.parametrize("pipelined_load", [False, True])
 def test_zero_copy_load_of_a_corrupt_payload_reports_no_hits(
-    l1: DramL1Manager,
+    l1: DramL1Manager, pipelined_load: bool
 ) -> None:
-    with dram_wrapper(l1, make_accel_serde()) as (wrapper, dram):
+    with dram_wrapper(l1, make_accel_serde(pipelined_load)) as (wrapper, dram):
         keys, objs = commit_objects(l1, 1)
         dram.submit_store_bytes(keys, [b"not a compressed object" * 8])
 
         task_id = wrapper.submit_load_task(keys, objs)
 
         assert wait_for_load_result(wrapper, task_id).get_indices_list() == []
+        assert wrapper.take_load_fill(task_id) is None
 
 
 @pytest.mark.parametrize("dram_inner", [False, True])
