@@ -8,8 +8,18 @@ import json
 import logging
 import subprocess
 
+# Local
+from .gates import DEFAULT_REQUIRED_RC_CHECKS, REQUIRED_RC_PARENT_JOBS
+
 logger = logging.getLogger(__name__)
 MAX_PR_PAGES = 50
+_RESERVED_SCOPED_CHECKS = frozenset(
+    {
+        *DEFAULT_REQUIRED_RC_CHECKS,
+        *REQUIRED_RC_PARENT_JOBS.values(),
+        "Detect changes",
+    }
+)
 
 
 def run_git(args: list[str]) -> str:
@@ -348,17 +358,81 @@ def list_merged_prs_in_range(
     return prs
 
 
-def collect_ci_results(repo: str, sha: str) -> dict[str, dict[str, str]]:
+def collect_ci_results(
+    repo: str,
+    sha: str,
+    *,
+    workflow_path: str | None = ".github/workflows/publish.yml",
+    event: str | None = "push",
+    head_branch: str | None = "dev",
+) -> dict[str, dict[str, str]]:
     """Collect check-runs and legacy commit statuses for a commit SHA.
+
+    When ``workflow_path`` is provided and workflow runs for ``sha`` exist,
+    selects the latest matching workflow run (further filtered by ``event``
+    and ``head_branch`` when provided) and collects check runs strictly from
+    that run's ``check_suite_id`` so checks from unrelated workflows or
+    release-tag runs cannot leak into the RC gate. Duplicate check names are
+    ordered strictly by monotonically increasing check-run ID so newer
+    ``queued`` or ``in_progress`` runs always override older completed ones.
+    Legacy commit statuses never overwrite scoped check-run entries.
 
     Args:
         repo: Repository slug ``owner/name``.
         sha: 40-char commit SHA.
+        workflow_path: Optional workflow path used to isolate check suites.
+        event: Optional workflow trigger event filter (default ``"push"``).
+        head_branch: Optional workflow branch filter (default ``"dev"``).
 
     Returns:
-        Mapping of check name to ``{"status": ..., "sha": ...}``.
+        Mapping of check name to ``{"status": ..., "sha": ...}`` (plus
+        ``check_suite_id``, ``run_id``, and ``run_attempt`` when available).
     """
     ci_map: dict[str, dict[str, str]] = {}
+    suite_to_run: dict[int, tuple[int, int]] = {}
+    has_workflow_listing = False
+    if workflow_path:
+        runs_pages = run_gh_json(
+            [
+                "api",
+                "--paginate",
+                "--slurp",
+                f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100",
+            ]
+        )
+        if runs_pages is not None:
+            has_workflow_listing = True
+            matching_runs: list[dict[str, Any]] = []
+            for page in runs_pages:
+                for run in page.get("workflow_runs", []):
+                    if str(run.get("path") or "").strip() != workflow_path:
+                        continue
+                    if (
+                        event is not None
+                        and str(run.get("event") or "").strip() != event
+                    ):
+                        continue
+                    if (
+                        head_branch is not None
+                        and str(run.get("head_branch") or "").strip() != head_branch
+                    ):
+                        continue
+                    if run.get("check_suite_id") is None or run.get("id") is None:
+                        continue
+                    matching_runs.append(run)
+            if matching_runs:
+                selected_run = max(
+                    matching_runs,
+                    key=lambda r: (
+                        int(r.get("id") or 0),
+                        int(r.get("run_attempt") or 0),
+                    ),
+                )
+                suite_to_run[int(selected_run["check_suite_id"])] = (
+                    int(selected_run["id"]),
+                    int(selected_run.get("run_attempt") or 1),
+                )
+
     cr_pages = run_gh_json(
         [
             "api",
@@ -372,22 +446,30 @@ def collect_ci_results(repo: str, sha: str) -> dict[str, dict[str, str]]:
         key=lambda c: int(c.get("id") or 0),
     )
     for cr in all_crs:
+        suite_obj = cr.get("check_suite") or {}
+        suite_id = suite_obj.get("id") if isinstance(suite_obj, dict) else None
+        if workflow_path and has_workflow_listing:
+            if suite_id is None or int(suite_id) not in suite_to_run:
+                continue
         name = str(cr["name"])
         status = str(cr.get("conclusion") or cr.get("status") or "pending")
         head_sha = str(cr.get("head_sha") or sha)
-        prev = ci_map.get(name)
-        if (
-            prev
-            and prev.get("sha") == head_sha
-            and prev.get("status") == "success"
-            and status in ("skipped", "cancelled")
-        ):
-            continue
-        ci_map[name] = {"status": status, "sha": head_sha}
+        entry: dict[str, str] = {"status": status, "sha": head_sha}
+        if suite_id is not None:
+            suite_id_int = int(suite_id)
+            entry["check_suite_id"] = str(suite_id_int)
+            if suite_id_int in suite_to_run:
+                run_id_int, run_attempt_int = suite_to_run[suite_id_int]
+                entry["run_id"] = str(run_id_int)
+                entry["run_attempt"] = str(run_attempt_int)
+        ci_map[name] = entry
 
     st_obj = run_gh_json(["api", f"repos/{repo}/commits/{sha}/status"]) or {}
     for cs in st_obj.get("statuses", []):
-        ci_map[str(cs["context"])] = {
+        ctx = str(cs["context"])
+        if ctx in ci_map or (workflow_path and ctx in _RESERVED_SCOPED_CHECKS):
+            continue
+        ci_map[ctx] = {
             "status": str(cs.get("state") or "pending"),
             "sha": sha,
         }

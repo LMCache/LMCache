@@ -600,8 +600,14 @@ def merge_draft_dashboard(
         )
 
     _validate_draft_markers(existing_body)
+    updated = re.sub(
+        r"(?m)^#\s+v[^\s—-]+\s+[—-]\s+Release Candidate Dashboard\s*$",
+        f"# v{target_version} — Release Candidate Dashboard",
+        existing_body,
+        count=1,
+    )
     updated = _replace_marker_interior(
-        existing_body, AUTO_NOTES_START, AUTO_NOTES_END, clean_notes
+        updated, AUTO_NOTES_START, AUTO_NOTES_END, clean_notes
     )
     updated = _replace_marker_interior(
         updated, AUTO_STATUS_START, AUTO_STATUS_END, clean_status

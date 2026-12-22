@@ -1012,11 +1012,19 @@ def _validate_resume_manifest(
             )
         return errors
 
+    orphan_recovery = (
+        existing_stable_tag_sha is not None
+        and existing_stable_tag_sha.strip().lower() == approved_norm
+        and rc_tag.to_stable() > stable_latest
+    )
     state = manifest.get("state")
-    if state not in {
+    allowed_states = {
         ReleaseState.STABLE_PUBLISHING.value,
         ReleaseState.STABLE_PARTIAL.value,
-    } and not _is_incomplete_released_manifest(manifest):
+    }
+    if orphan_recovery:
+        allowed_states.add(ReleaseState.RC_ACTIVE.value)
+    if state not in allowed_states and not _is_incomplete_released_manifest(manifest):
         errors.append(
             "resume_stable requires STABLE_PUBLISHING, STABLE_PARTIAL, "
             f"or incomplete STABLE_RELEASED, got {state!r}"
@@ -1040,7 +1048,12 @@ def _validate_resume_manifest(
             f"Manifest candidate.source_sha {cand_source_sha!r} mismatch: "
             f"{approved_norm!r}"
         )
-    if cand_approved_sha != approved_norm:
+    allow_empty_approved = (
+        state == ReleaseState.RC_ACTIVE.value
+        and orphan_recovery
+        and not cand_approved_sha
+    )
+    if not allow_empty_approved and cand_approved_sha != approved_norm:
         errors.append(
             f"Manifest approved_sha {cand_approved_sha!r} mismatch: {approved_norm!r}"
         )

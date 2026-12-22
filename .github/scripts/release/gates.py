@@ -91,6 +91,21 @@ def _extract_check_status(
     return str(entry).strip().lower()
 
 
+def _check_same_suite(parent_entry: Any, detect_entry: Any) -> bool:
+    """Return True when two check entries share a suite/run ID or carry neither."""
+    parent_dict = parent_entry if isinstance(parent_entry, dict) else {}
+    detect_dict = detect_entry if isinstance(detect_entry, dict) else {}
+    parent_run = str(parent_dict.get("run_id") or "").strip()
+    detect_run = str(detect_dict.get("run_id") or "").strip()
+    if parent_run or detect_run:
+        return bool(parent_run and detect_run and parent_run == detect_run)
+    parent_suite = str(parent_dict.get("check_suite_id") or "").strip()
+    detect_suite = str(detect_dict.get("check_suite_id") or "").strip()
+    if parent_suite or detect_suite:
+        return bool(parent_suite and detect_suite and parent_suite == detect_suite)
+    return True
+
+
 def evaluate_rc_gate(
     *,
     ci_results: dict[str, Any],
@@ -155,7 +170,14 @@ def evaluate_rc_gate(
                 if parent_name
                 else "missing"
             )
-            if parent_status == "skipped" and detect_status == "success":
+            if (
+                parent_status == "skipped"
+                and detect_status == "success"
+                and parent_name
+                and _check_same_suite(
+                    ci_results.get(parent_name), ci_results.get(detect_changes_check)
+                )
+            ):
                 per_check[check] = "SKIPPED"
                 warnings.append(
                     f"Required RC check {check!r} was not created because parent "

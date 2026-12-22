@@ -905,7 +905,9 @@ def test_confirmed_downgrade_vs_stale_draft_in_promotion(
     monkeypatch.setattr(gh, "is_ancestor", lambda sha, ref: True)
     tags = {"v0.5.9": SHA_A, "v0.5.10rc1": SHA_B, "v0.6.0rc1": SHA_C}
 
-    def _draft_release(*, confirmed_downgrade: bool) -> dict[str, Any]:
+    def _draft_release(
+        *, confirmed_downgrade: bool, downgraded_from_rc_tag: str = ""
+    ) -> dict[str, Any]:
         manifest: dict[str, Any] = {
             "schema_version": 1,
             "release_id": "101",
@@ -913,6 +915,7 @@ def test_confirmed_downgrade_vs_stale_draft_in_promotion(
             "version": "0.5.10",
             "previous_stable": "0.5.9",
             "confirmed_downgrade": confirmed_downgrade,
+            "downgraded_from_rc_tag": downgraded_from_rc_tag,
             "candidate": {
                 "tag": "v0.5.10rc1",
                 "source_sha": SHA_B,
@@ -959,12 +962,38 @@ def test_confirmed_downgrade_vs_stale_draft_in_promotion(
         candidate_rc_tag="v0.5.10rc1",
         approved_sha=SHA_B,
         tags=tags,
-        releases=[base_rel, _draft_release(confirmed_downgrade=True)],
+        releases=[
+            base_rel,
+            _draft_release(
+                confirmed_downgrade=True, downgraded_from_rc_tag="v0.6.0rc1"
+            ),
+        ],
         latest_stable="v0.5.9",
         expected_release_id="101",
         newest_rc_tag="v0.6.0rc1",
     )
     assert confirmed_val.valid is True
+
+    for newer_rc in ("v0.6.0rc2", "v0.7.0rc1"):
+        advanced_tags = {**tags, newer_rc: SHA_A}
+        _, _, _, _, advanced_val = cli.resolve_and_validate_promotion(
+            repo="LMCache/LMCache",
+            mode="promote_stable",
+            candidate_rc_tag="v0.5.10rc1",
+            approved_sha=SHA_B,
+            tags=advanced_tags,
+            releases=[
+                base_rel,
+                _draft_release(
+                    confirmed_downgrade=True, downgraded_from_rc_tag="v0.6.0rc1"
+                ),
+            ],
+            latest_stable="v0.5.9",
+            expected_release_id="101",
+            newest_rc_tag=newer_rc,
+        )
+        assert advanced_val.valid is False
+        assert any("not the newest RC tag" in e for e in advanced_val.errors)
 
 
 def test_plan_context_and_removed_manifest_fields() -> None:
@@ -1010,3 +1039,651 @@ def test_auto_release_workflow_concurrency_config() -> None:
     }
     assert jobs["rc-publish"]["concurrency"] == expected
     assert jobs["stable-promote"]["concurrency"] == expected
+
+
+def test_resume_preflight_allows_finalize_on_optional_vendor_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real _resume_preflight allows finalizing when only optional vendor failed."""
+    rerun_called = False
+    monkeypatch.setattr(
+        cli,
+        "_probe_all_pypi_packages",
+        lambda ver: (
+            reg.RegistryStatus.PRESENT,
+            {pkg: reg.RegistryStatus.PRESENT for pkg in cli.PYPI_RELEASE_PACKAGES},
+        ),
+    )
+    monkeypatch.setattr(
+        reg,
+        "verify_docker_latest_parity",
+        lambda repo, tag: (reg.RegistryStatus.PRESENT, "ok"),
+    )
+    monkeypatch.setattr(
+        gh,
+        "get_workflow_run_by_id",
+        lambda repo, rid: {
+            "id": 46877665948,
+            "event": "release",
+            "head_branch": "v0.5.9",
+            "head_sha": SHA_B,
+            "path": ".github/workflows/publish.yml",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+        },
+    )
+    core_jobs = [
+        {"name": name, "conclusion": "success", "html_url": ""}
+        for name in sorted(cli.CORE_PUBLISH_JOB_NAMES)
+    ]
+    core_jobs.append(
+        {
+            "name": "Build MUSA",
+            "conclusion": "failure",
+            "html_url": "https://example.invalid/musa",
+        }
+    )
+    monkeypatch.setattr(gh, "list_run_jobs", lambda repo, rid: core_jobs)
+
+    def _fail_rerun(repo: str, rid: int | str) -> None:
+        nonlocal rerun_called
+        rerun_called = True
+
+    monkeypatch.setattr(gh, "rerun_failed_jobs", _fail_rerun)
+    pub_manifest: dict[str, Any] = {"publication": {}}
+    ok, min_attempt, saved_run_id = cli._resume_preflight(
+        repo="LMCache/LMCache",
+        stable_tag="v0.5.9",
+        target_version="0.5.9",
+        approved_sha=SHA_B,
+        existing_stable_sha=SHA_B,
+        manifest={"state": "STABLE_PARTIAL"},
+        pub_manifest=pub_manifest,
+        saved_run_id="46877665948",
+    )
+    assert ok is True
+    assert min_attempt == 1
+    assert saved_run_id == "46877665948"
+    assert rerun_called is False
+    assert pub_manifest["warnings"]
+    assert "Build MUSA" in pub_manifest["warnings"][0]
+
+
+def test_collect_ci_results_isolates_workflow_and_latest_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC gate isolates publish.yml suite and lets newer cancelled beat success."""
+
+    def _fake_gh_json(args: list[str]) -> Any:
+        endpoint = args[-1]
+        if "actions/runs?" in endpoint:
+            return [
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 1001,
+                            "run_attempt": 1,
+                            "check_suite_id": 5001,
+                            "path": ".github/workflows/publish.yml",
+                            "event": "push",
+                            "head_branch": "dev",
+                        },
+                        {
+                            "id": 2002,
+                            "run_attempt": 1,
+                            "check_suite_id": 6002,
+                            "path": ".github/workflows/operator_ci.yml",
+                            "event": "push",
+                            "head_branch": "dev",
+                        },
+                    ]
+                }
+            ]
+        if "check-runs?" in endpoint:
+            return [
+                {
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "name": "Detect changes",
+                            "conclusion": "success",
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "completed_at": "2026-01-01T00:01:00Z",
+                            "check_suite": {"id": 5001},
+                        },
+                        {
+                            "id": 2,
+                            "name": "Detect changes",
+                            "conclusion": "cancelled",
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:02:00Z",
+                            "completed_at": "2026-01-01T00:03:00Z",
+                            "check_suite": {"id": 5001},
+                        },
+                        {
+                            "id": 3,
+                            "name": "Detect changes",
+                            "conclusion": "success",
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:04:00Z",
+                            "completed_at": "2026-01-01T00:05:00Z",
+                            "check_suite": {"id": 6002},
+                        },
+                        {
+                            "id": 4,
+                            "name": "Build main",
+                            "conclusion": "skipped",
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:02:00Z",
+                            "completed_at": "2026-01-01T00:03:00Z",
+                            "check_suite": {"id": 5001},
+                        },
+                    ]
+                }
+            ]
+        return {"statuses": []}
+
+    monkeypatch.setattr(gh, "run_gh_json", _fake_gh_json)
+    ci_map = gh.collect_ci_results("LMCache/LMCache", SHA_B)
+    assert ci_map["Detect changes"]["status"] == "cancelled"
+    assert ci_map["Detect changes"]["run_id"] == "1001"
+    assert ci_map["Detect changes"]["run_attempt"] == "1"
+    res_cancelled = gates.evaluate_rc_gate(
+        ci_results=ci_map,
+        required_checks=["Build main / Build artifacts (amd64)"],
+        expected_sha=SHA_B,
+    )
+    assert res_cancelled.verdict != "PASS"
+
+    res_diff_suite = gates.evaluate_rc_gate(
+        ci_results={
+            "Detect changes": {
+                "status": "success",
+                "sha": SHA_B,
+                "check_suite_id": "6002",
+                "run_id": "2002",
+            },
+            "Build main": {
+                "status": "skipped",
+                "sha": SHA_B,
+                "check_suite_id": "5001",
+                "run_id": "1001",
+            },
+        },
+        required_checks=["Build main / Build artifacts (amd64)"],
+        expected_sha=SHA_B,
+    )
+    assert res_diff_suite.verdict != "PASS"
+
+    res_same_suite = gates.evaluate_rc_gate(
+        ci_results={
+            "Detect changes": {
+                "status": "success",
+                "sha": SHA_B,
+                "check_suite_id": "5001",
+                "run_id": "1001",
+            },
+            "Build main": {
+                "status": "skipped",
+                "sha": SHA_B,
+                "check_suite_id": "5001",
+                "run_id": "1001",
+            },
+        },
+        required_checks=["Build main / Build artifacts (amd64)"],
+        expected_sha=SHA_B,
+    )
+    assert res_same_suite.verdict == "PASS"
+    assert res_same_suite.warnings
+
+
+@pytest.mark.parametrize("newer_status", ["queued", "in_progress"])
+def test_collect_ci_results_newer_incomplete_overrides_older_success(
+    monkeypatch: pytest.MonkeyPatch, newer_status: str
+) -> None:
+    """Newer queued/in_progress check run overrides older completed success."""
+
+    def _fake_gh_json(args: list[str]) -> Any:
+        endpoint = args[-1]
+        if "actions/runs?" in endpoint:
+            return [
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 3001,
+                            "run_attempt": 2,
+                            "check_suite_id": 7001,
+                            "path": ".github/workflows/publish.yml",
+                            "event": "push",
+                            "head_branch": "dev",
+                        }
+                    ]
+                }
+            ]
+        if "check-runs?" in endpoint:
+            return [
+                {
+                    "check_runs": [
+                        {
+                            "id": 10,
+                            "name": "Build main / Build artifacts (amd64)",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "completed_at": "2026-01-01T00:05:00Z",
+                            "check_suite": {"id": 7001},
+                        },
+                        {
+                            "id": 20,
+                            "name": "Build main / Build artifacts (amd64)",
+                            "status": newer_status,
+                            "conclusion": None,
+                            "head_sha": SHA_B,
+                            "started_at": "2026-01-01T00:10:00Z",
+                            "completed_at": None,
+                            "check_suite": {"id": 7001},
+                        },
+                    ]
+                }
+            ]
+        return {"statuses": []}
+
+    monkeypatch.setattr(gh, "run_gh_json", _fake_gh_json)
+    ci_map = gh.collect_ci_results("LMCache/LMCache", SHA_B)
+    entry = ci_map["Build main / Build artifacts (amd64)"]
+    assert entry["status"] == newer_status
+    assert entry["run_id"] == "3001"
+    assert entry["run_attempt"] == "2"
+
+
+def test_collect_ci_results_scopes_dev_push_and_protects_from_legacy_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selects dev push publish.yml run over release run; legacy status no-overwrite."""
+
+    def _fake_gh_json(args: list[str]) -> Any:
+        endpoint = args[-1]
+        if "actions/runs?" in endpoint:
+            return [
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 4001,
+                            "run_attempt": 1,
+                            "check_suite_id": 8001,
+                            "path": ".github/workflows/publish.yml",
+                            "event": "push",
+                            "head_branch": "dev",
+                        },
+                        {
+                            "id": 4002,
+                            "run_attempt": 1,
+                            "check_suite_id": 8002,
+                            "path": ".github/workflows/publish.yml",
+                            "event": "release",
+                            "head_branch": "v0.5.9",
+                        },
+                    ]
+                }
+            ]
+        if "check-runs?" in endpoint:
+            return [
+                {
+                    "check_runs": [
+                        {
+                            "id": 100,
+                            "name": "Build main / Build artifacts (amd64)",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "head_sha": SHA_B,
+                            "check_suite": {"id": 8001},
+                        },
+                        {
+                            "id": 101,
+                            "name": "Run code quality checks / Check code quality",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "head_sha": SHA_B,
+                            "check_suite": {"id": 8001},
+                        },
+                        {
+                            "id": 200,
+                            "name": "Build main / Build artifacts (amd64)",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_sha": SHA_B,
+                            "check_suite": {"id": 8002},
+                        },
+                    ]
+                }
+            ]
+        return {
+            "statuses": [
+                {
+                    "context": "Build main / Build artifacts (amd64)",
+                    "state": "success",
+                },
+                {
+                    "context": "Run code quality checks / Check code quality",
+                    "state": "success",
+                },
+                {
+                    "context": "legacy/extra-check",
+                    "state": "success",
+                },
+            ]
+        }
+
+    monkeypatch.setattr(gh, "run_gh_json", _fake_gh_json)
+    ci_map = gh.collect_ci_results("LMCache/LMCache", SHA_B)
+    build = ci_map["Build main / Build artifacts (amd64)"]
+    assert build["status"] == "failure"
+    assert build["run_id"] == "4001"
+    assert build["check_suite_id"] == "8001"
+    quality = ci_map["Run code quality checks / Check code quality"]
+    assert quality["status"] == "in_progress"
+    assert quality["run_id"] == "4001"
+    assert ci_map["legacy/extra-check"]["status"] == "success"
+
+
+def test_collect_ci_results_blocks_legacy_status_for_missing_scoped_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy statuses cannot satisfy absent default required/parent/detect checks."""
+
+    def _fake_gh_json(args: list[str], *, input_payload: Any | None = None) -> Any:
+        url = args[-1]
+        if "/actions/runs?" in url:
+            return [
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 5001,
+                            "run_attempt": 1,
+                            "path": ".github/workflows/publish.yml",
+                            "event": "push",
+                            "head_branch": "dev",
+                            "check_suite_id": 9001,
+                        }
+                    ]
+                }
+            ]
+        if "/check-runs?" in url:
+            return [{"check_runs": []}]
+        return {
+            "statuses": [
+                {
+                    "context": "Build main / Build artifacts (amd64)",
+                    "state": "success",
+                },
+                {
+                    "context": "Run code quality checks / Check code quality",
+                    "state": "success",
+                },
+                {"context": "Build main", "state": "success"},
+                {"context": "Run code quality checks", "state": "success"},
+                {"context": "Detect changes", "state": "success"},
+                {"context": "legacy/extra-check", "state": "success"},
+            ]
+        }
+
+    monkeypatch.setattr(gh, "run_gh_json", _fake_gh_json)
+    ci_map = gh.collect_ci_results("LMCache/LMCache", SHA_B)
+    assert "Build main / Build artifacts (amd64)" not in ci_map
+    assert "Run code quality checks / Check code quality" not in ci_map
+    assert "Build main" not in ci_map
+    assert "Run code quality checks" not in ci_map
+    assert "Detect changes" not in ci_map
+    assert ci_map["legacy/extra-check"]["status"] == "success"
+
+    gate = gates.evaluate_rc_gate(
+        ci_results=ci_map,
+        required_checks=list(gates.DEFAULT_REQUIRED_RC_CHECKS),
+        expected_sha=SHA_B,
+        wait_elapsed_sec=0,
+    )
+    assert gate.verdict == "WAIT"
+
+
+def test_orphan_stable_tag_recovery_with_rc_active_manifest() -> None:
+    """resume_stable allows RC_ACTIVE manifest with empty approved_sha on orphan tag."""
+    manifest = {
+        "schema_version": 1,
+        "release_id": "101",
+        "state": sv.ReleaseState.RC_ACTIVE.value,
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {
+            "tag": "v0.6.0rc1",
+            "source_sha": SHA_B,
+            "approved_sha": "",
+            "frozen": False,
+        },
+        "artifacts": {},
+        "publication": {},
+    }
+    ok = sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_B,
+        rc_tag_sha=SHA_B,
+        draft_target_version="0.6.0",
+        latest_stable="v0.5.9",
+        trusted_branch_contains_sha=True,
+        existing_stable_tag_sha=SHA_B,
+        manifest=manifest,
+    )
+    assert ok.valid is True
+
+    no_tag = sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_B,
+        rc_tag_sha=SHA_B,
+        draft_target_version="0.6.0",
+        latest_stable="v0.5.9",
+        trusted_branch_contains_sha=True,
+        existing_stable_tag_sha=None,
+        manifest=manifest,
+    )
+    assert no_tag.valid is False
+
+    mismatch = sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_B,
+        rc_tag_sha=SHA_B,
+        draft_target_version="0.6.0",
+        latest_stable="v0.5.9",
+        trusted_branch_contains_sha=True,
+        existing_stable_tag_sha=SHA_C,
+        manifest=manifest,
+    )
+    assert mismatch.valid is False
+
+    source_mismatch_manifest = {
+        **manifest,
+        "candidate": {**manifest["candidate"], "source_sha": SHA_C},
+    }
+    source_mismatch = sv.validate_promotion_candidate(
+        action="resume_stable",
+        candidate_rc_tag="v0.6.0rc1",
+        approved_sha=SHA_B,
+        rc_tag_sha=SHA_B,
+        draft_target_version="0.6.0",
+        latest_stable="v0.5.9",
+        trusted_branch_contains_sha=True,
+        existing_stable_tag_sha=SHA_B,
+        manifest=source_mismatch_manifest,
+    )
+    assert source_mismatch.valid is False
+
+    for strict_state in (
+        sv.ReleaseState.STABLE_PUBLISHING.value,
+        sv.ReleaseState.STABLE_PARTIAL.value,
+        sv.ReleaseState.STABLE_RELEASED.value,
+    ):
+        strict_manifest = {**manifest, "state": strict_state}
+        strict_res = sv.validate_promotion_candidate(
+            action="resume_stable",
+            candidate_rc_tag="v0.6.0rc1",
+            approved_sha=SHA_B,
+            rc_tag_sha=SHA_B,
+            draft_target_version="0.6.0",
+            latest_stable="v0.5.9",
+            trusted_branch_contains_sha=True,
+            existing_stable_tag_sha=SHA_B,
+            manifest=strict_manifest,
+        )
+        assert strict_res.valid is False
+        assert any("approved_sha" in e for e in strict_res.errors)
+
+
+def test_stable_publish_and_finalize_preserve_maintainer_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual Maintainer Notes survive initial publish and post-poll finalize."""
+    draft_body = notes.merge_draft_dashboard(
+        existing_body=None,
+        target_version="0.6.0",
+        auto_notes="### Notes\n- Auto change (#1)",
+        auto_status="## Release Status\n- State: RC_ACTIVE",
+        manifest_block=sv.render_manifest(
+            {
+                "schema_version": 1,
+                "release_id": "500",
+                "state": "STABLE_PUBLISHING",
+                "version": "0.6.0",
+                "previous_stable": "0.5.9",
+                "candidate": {
+                    "tag": "v0.6.0rc1",
+                    "source_sha": SHA_B,
+                    "approved_sha": SHA_B,
+                },
+                "artifacts": {},
+                "publication": {},
+            }
+        ),
+    ).replace(
+        "<!-- Edit manual release notes below; "
+        "automation will not overwrite this section. -->",
+        "<!-- Edit manual release notes below; "
+        "automation will not overwrite this section. -->\n"
+        "Important upgrade caveat from maintainer.",
+    )
+    manual = cli._extract_maintainer_notes(draft_body)
+    assert manual == "Important upgrade caveat from maintainer."
+
+    patched_bodies: list[str] = []
+    pub_manifest = {
+        "schema_version": 1,
+        "release_id": "500",
+        "state": "STABLE_PUBLISHING",
+        "version": "0.6.0",
+        "previous_stable": "0.5.9",
+        "candidate": {
+            "tag": "v0.6.0rc1",
+            "source_sha": SHA_B,
+            "approved_sha": SHA_B,
+        },
+        "artifacts": {},
+        "publication": {"pypi": True, "docker_latest": True},
+    }
+    monkeypatch.setattr(
+        gh,
+        "patch_release",
+        lambda repo, rid, payload: patched_bodies.append(payload["body"]),
+    )
+    cli._publish_stable_release_atomically(
+        repo="LMCache/LMCache",
+        target_rel={"id": 500, "draft": True},
+        rel_id="500",
+        stable_tag="v0.6.0",
+        target_version="0.6.0",
+        approved_sha=SHA_B,
+        notes_data={"stable_notes": "### Notes\n- Auto change (#1)"},
+        pub_manifest=pub_manifest,
+        maintainer_notes=manual,
+    )
+    assert "## Maintainer Notes" in patched_bodies[0]
+    assert "Important upgrade caveat from maintainer." in patched_bodies[0]
+
+    edited_during_poll = patched_bodies[0].replace(
+        "Important upgrade caveat from maintainer.",
+        "Updated manual note during polling.",
+    )
+    monkeypatch.setattr(
+        gh,
+        "get_release_by_id",
+        lambda repo, rid: {"id": 500, "body": edited_during_poll},
+    )
+    monkeypatch.setattr(cli, "resolve_active_tracker", lambda *a, **kw: None)
+    final_manifest = {**pub_manifest, "state": "STABLE_RELEASED"}
+    cli._finalize_stable_release(
+        repo="LMCache/LMCache",
+        rel_id="500",
+        stable_tag="v0.6.0",
+        target_version="0.6.0",
+        final_stable_sha=SHA_B,
+        actual_build_sha=SHA_B,
+        final_state="STABLE_RELEASED",
+        publish_ok=True,
+        pypi_status=reg.RegistryStatus.PRESENT,
+        docker_status=reg.RegistryStatus.PRESENT,
+        note="",
+        vendor_warnings=[],
+        notes_data={"stable_notes": "### Notes\n- Auto change (#1)"},
+        pub_manifest=final_manifest,
+    )
+    assert "Updated manual note during polling." in patched_bodies[-1]
+    assert '"STABLE_RELEASED"' in patched_bodies[-1]
+
+
+def test_merge_draft_dashboard_updates_heading_on_version_change() -> None:
+    """Upgrading target version updates the dashboard heading and keeps manual notes."""
+    initial = notes.merge_draft_dashboard(
+        existing_body=None,
+        target_version="0.5.10",
+        auto_notes="### Notes\n- Old",
+        auto_status="## Release Status\n- State: RC_ACTIVE",
+        manifest_block=sv.render_manifest(
+            {
+                "schema_version": 1,
+                "release_id": "101",
+                "state": "RC_ACTIVE",
+                "version": "0.5.10",
+                "previous_stable": "0.5.9",
+                "candidate": {"tag": "v0.5.10rc1", "source_sha": SHA_B},
+                "artifacts": {},
+                "publication": {},
+            }
+        ),
+    ).replace(
+        "<!-- Edit manual release notes below; "
+        "automation will not overwrite this section. -->",
+        "Keep this maintainer note.",
+    )
+    updated = notes.merge_draft_dashboard(
+        existing_body=initial,
+        target_version="0.6.0",
+        auto_notes="### Notes\n- New",
+        auto_status="## Release Status\n- State: RC_ACTIVE",
+        manifest_block=sv.render_manifest(
+            {
+                "schema_version": 1,
+                "release_id": "101",
+                "state": "RC_ACTIVE",
+                "version": "0.6.0",
+                "previous_stable": "0.5.9",
+                "candidate": {"tag": "v0.6.0rc1", "source_sha": SHA_C},
+                "artifacts": {},
+                "publication": {},
+            }
+        ),
+    )
+    assert "# v0.6.0 — Release Candidate Dashboard" in updated
+    assert "# v0.5.10 — Release Candidate Dashboard" not in updated
+    assert "Keep this maintainer note." in updated

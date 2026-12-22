@@ -9,6 +9,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +34,7 @@ from .notes_and_draft import (
 )
 from .registry import RegistryStatus
 from .state_and_version import (
+    MANIFEST_END,
     MANIFEST_START,
     CandidateValidationResult,
     CyclePlan,
@@ -180,6 +182,35 @@ def _extract_auto_notes(body: str | None) -> str:
     if MANIFEST_START in body:
         return body[: body.index(MANIFEST_START)].strip()
     return body.strip()
+
+
+def _extract_maintainer_notes(body: str | None) -> str:
+    """Extract non-empty manual ``## Maintainer Notes`` text from a release body."""
+    if not body:
+        return ""
+    heading = re.search(r"(?im)^##\s+Maintainer Notes\s*$", body)
+    if not heading:
+        return ""
+    tail = body[heading.end() :]
+    end_match = re.search(
+        r"(?im)^(?:##\s+|<!--\s*(?:RELEASE_CONTROL|AUTO_NOTES|AUTO_STATUS|"
+        r"RELEASE_MANIFEST)_START\s*-->)",
+        tail,
+    )
+    section = tail[: end_match.start()] if end_match else tail
+    cleaned = re.sub(r"<!--.*?-->", "", section, flags=re.DOTALL).strip()
+    return cleaned
+
+
+def _replace_manifest_block(body: str, pub_manifest: dict[str, Any]) -> str | None:
+    """Replace only the embedded manifest comment block in ``body``."""
+    if MANIFEST_START not in body or MANIFEST_END not in body:
+        return None
+    start = body.index(MANIFEST_START)
+    end = body.index(MANIFEST_END) + len(MANIFEST_END)
+    if end <= start:
+        return None
+    return f"{body[:start]}{render_manifest(pub_manifest)}{body[end:]}"
 
 
 def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
@@ -378,6 +409,9 @@ def resolve_and_validate_promotion(
         and draft_ver
         and draft_ver == cand_base
         and bool((manifest or {}).get("confirmed_downgrade"))
+        and bool(newest_rc_tag)
+        and str((manifest or {}).get("downgraded_from_rc_tag") or "").strip()
+        == str(newest_rc_tag).strip()
     ):
         same_base_rcs = [
             parsed
@@ -1436,13 +1470,24 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         )
         return 1
 
+    active_rc_tag = anchors.active_rc_tag
+    is_actual_downgrade = False
+    downgraded_from_rc_tag = ""
+    if confirm_dg and active_rc_tag:
+        next_parsed = ReleaseTag.parse(next_rc_tag)
+        active_parsed = ReleaseTag.parse(active_rc_tag)
+        if next_parsed.to_stable() < active_parsed.to_stable():
+            is_actual_downgrade = True
+            downgraded_from_rc_tag = active_rc_tag
+
     draft_manifest = {
         "schema_version": 1,
         "release_id": str((draft_rel or {}).get("id") or "pending"),
         "state": ReleaseState.RC_ACTIVE.value,
         "version": target_version,
         "previous_stable": latest_stable.lstrip("v"),
-        "confirmed_downgrade": bool(confirm_dg),
+        "confirmed_downgrade": is_actual_downgrade,
+        "downgraded_from_rc_tag": downgraded_from_rc_tag,
         "candidate": {
             "tag": next_rc_tag,
             "source_sha": target_sha,
@@ -1581,6 +1626,25 @@ def _resume_preflight(
         and existing_run.get("status") == "completed"
         and existing_run.get("conclusion") != "success"
     ):
+        sha_matches = bool(
+            existing_stable_sha
+            and existing_stable_sha.strip().lower() == approved_sha.strip().lower()
+        )
+        core_ok, vendor_warnings, _ = evaluate_core_publish_success(
+            repo=repo,
+            run_obj=existing_run,
+            stable_tag=stable_tag,
+            min_attempt=1,
+            sha_gate_passed=sha_matches,
+        )
+        if (
+            core_ok
+            and pypi_status == RegistryStatus.PRESENT
+            and docker_pre == RegistryStatus.PRESENT
+        ):
+            if vendor_warnings:
+                pub_manifest["warnings"] = vendor_warnings
+            return True, int(existing_run.get("run_attempt") or 1), saved_run_id
         present_or_unknown = [
             f"{pkg}={st.value}"
             for pkg, st in pkg_statuses.items()
@@ -1685,8 +1749,16 @@ def _finalize_stable_release(
                 file=sys.stderr,
             )
             return 1
-        final_body = _render_stable_release_body(
-            notes_data["stable_notes"], pub_manifest
+        fresh_body = fresh_rel.get("body") or ""
+        patched_body = _replace_manifest_block(fresh_body, pub_manifest)
+        final_body = (
+            patched_body
+            if patched_body is not None
+            else _render_stable_release_body(
+                notes_data["stable_notes"],
+                pub_manifest,
+                maintainer_notes=_extract_maintainer_notes(fresh_body),
+            )
         )
         github_api.patch_release(repo, rel_id, {"body": final_body})
 
@@ -1742,11 +1814,22 @@ def _finalize_stable_release(
     return 0 if final_state == ReleaseState.STABLE_RELEASED.value else 1
 
 
-def _render_stable_release_body(stable_notes: str, pub_manifest: dict[str, Any]) -> str:
-    """Render clean public stable notes with a hidden manifest comment block."""
+def _render_stable_release_body(
+    stable_notes: str,
+    pub_manifest: dict[str, Any],
+    *,
+    maintainer_notes: str = "",
+) -> str:
+    """Render clean public stable notes with optional manual notes and manifest."""
+    sections: list[str] = []
     clean_notes = stable_notes.strip()
-    manifest_block = render_manifest(pub_manifest)
-    return f"{clean_notes}\n\n{manifest_block}" if clean_notes else manifest_block
+    clean_manual = maintainer_notes.strip()
+    if clean_manual and not re.search(r"(?im)^##\s+Maintainer Notes\s*$", clean_notes):
+        sections.append(f"## Maintainer Notes\n{clean_manual}")
+    if clean_notes:
+        sections.append(clean_notes)
+    sections.append(render_manifest(pub_manifest))
+    return "\n\n".join(sections)
 
 
 def _publish_stable_release_atomically(
@@ -1759,9 +1842,14 @@ def _publish_stable_release_atomically(
     approved_sha: str,
     notes_data: dict[str, Any],
     pub_manifest: dict[str, Any],
+    maintainer_notes: str = "",
 ) -> tuple[str, bool]:
     """Publish the stable GitHub Release so the Release API creates the tag once."""
-    clean_body = _render_stable_release_body(notes_data["stable_notes"], pub_manifest)
+    clean_body = _render_stable_release_body(
+        notes_data["stable_notes"],
+        pub_manifest,
+        maintainer_notes=maintainer_notes,
+    )
     if target_rel and target_rel.get("draft"):
         github_api.patch_release(
             repo,
@@ -2025,6 +2113,7 @@ def cmd_promote_stable(
             return 1
         resume_preflight_done = True
 
+    maintainer_notes = _extract_maintainer_notes((target_rel or {}).get("body"))
     if target_rel:
         if target_rel.get("draft"):
             publishing_body = merge_draft_dashboard(
@@ -2040,7 +2129,9 @@ def cmd_promote_stable(
             )
         else:
             publishing_body = _render_stable_release_body(
-                notes_data["stable_notes"], pub_manifest
+                notes_data["stable_notes"],
+                pub_manifest,
+                maintainer_notes=maintainer_notes,
             )
         github_api.patch_release(repo, rel_id, {"body": publishing_body})
 
@@ -2053,6 +2144,7 @@ def cmd_promote_stable(
         approved_sha=approved_sha,
         notes_data=notes_data,
         pub_manifest=pub_manifest,
+        maintainer_notes=maintainer_notes,
     )
     final_stable_sha = (
         github_api.get_remote_commit_sha(repo, stable_tag)
