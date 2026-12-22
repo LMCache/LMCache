@@ -33,6 +33,7 @@ import argparse
 import html
 import json
 import logging
+import math
 import struct
 
 # First Party
@@ -180,9 +181,14 @@ def parse_size(text: str) -> int:
         value = float(s)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"not a size: {text!r}") from exc
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"size must be finite: {text!r}")
     if value <= 0:
         raise argparse.ArgumentTypeError(f"size must be positive: {text!r}")
-    return int(value * multiplier)
+    scaled = value * multiplier
+    if not math.isfinite(scaled):
+        raise argparse.ArgumentTypeError(f"size is too large: {text!r}")
+    return int(scaled)
 
 
 def _attribute_value(value: dict[str, Any]) -> Any:
