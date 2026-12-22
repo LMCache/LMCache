@@ -6,7 +6,7 @@ covers unified-memory hosts; other GPUs read into GPU staging, see
 
 ```text
 prefetch: lookup (L2 lock) -> bind a (STORAGE, SHADOW) L1 view, which holds the key
-retrieve: FILE_DMA: read_many (O_DIRECT) -> pinned host slots -> kernels -> paged KV
+retrieve: FILE_DMA: read_many (O_DIRECT if use_odirect) -> pinned host slots -> kernels -> paged KV
 release:  L1 frees the view -> lease ends -> hold released
 ```
 
