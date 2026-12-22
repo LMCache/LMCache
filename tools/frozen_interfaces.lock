@@ -295,6 +295,7 @@ module lmcache/v1/distributed/storage_controllers/store_controller.py
 module lmcache/v1/distributed/storage_controllers/store_policy.py
   non-frozen class BufferOnlyStorePolicy
   non-frozen class DefaultStorePolicy
+  non-frozen class NoWriteL2StorePolicy
   frozen class StorePolicy(ABC) doc=e416310b0144
     def __init__(self, l1_managers: list[L1ManagerInterface]) -> None doc=-
     @abstractmethod def select_l1_deletions(self, keys: list[ObjectKey], adapter: L2AdapterDescriptor) -> list[ObjectKey] doc=5dcfeca4ef59

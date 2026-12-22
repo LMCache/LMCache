@@ -199,5 +199,35 @@ class BufferOnlyStorePolicy(DefaultStorePolicy):
         return list(keys)
 
 
+class NoWriteL2StorePolicy(DefaultStorePolicy):
+    """
+    No-write-L2 store policy: store nothing to L2 when a key is written,
+    and doesn't delete from L1 either.
+
+    For proactive cache management that decides which keys reach L2.
+
+    Inherits ``select_l1_deletions`` from ``DefaultStorePolicy`` (never
+    delete from L1) and only overrides the store targets.
+    """
+
+    def select_store_targets(
+        self,
+        keys: list[ObjectKey],
+        adapters: list[L2AdapterDescriptor],
+    ) -> dict[int, list[ObjectKey]]:
+        """
+        Store nothing at write time.
+
+        Args:
+            keys: Keys that were just written to L1.
+            adapters: Descriptors of available L2 adapters.
+
+        Returns:
+            Empty mapping (no adapter receives any key).
+        """
+        return {}
+
+
 register_store_policy("default", DefaultStorePolicy)
 register_store_policy("skip_l1", BufferOnlyStorePolicy)
+register_store_policy("no_write_l2", NoWriteL2StorePolicy)

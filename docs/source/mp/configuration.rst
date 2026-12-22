@@ -912,7 +912,10 @@ Source: ``lmcache/v1/distributed/config.py``
        ``--p2p-write-l1-usage-threshold``, then stores new keys into one P2P
        peer and deletes them from L1; ``--enable-p2p-write`` selects it
        automatically (see :doc:`p2p_deployment`).
-       Choices: ``default``, ``skip_l1``, ``p2p``.
+       The ``no_write_l2`` policy stores nothing to L2 when a key is
+       written and keeps L1, for proactive cache management that decides
+       which keys reach L2.
+       Choices: ``default``, ``skip_l1``, ``p2p``, ``no_write_l2``.
    * - ``--l2-prefetch-policy``
      - ``default``
      - L2 prefetch policy.  Determines which adapter loads each key
