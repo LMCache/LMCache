@@ -14,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.distributed import pending_fill
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.compress_adapters.backend import (
     AccelCompressBackend,
@@ -35,6 +36,7 @@ from lmcache.v1.distributed.compress_adapters.serde import (
     AccelCompressSerdeProcessor,
     AccelCompressSerializer,
 )
+from lmcache.v1.distributed.pending_fill import FillFailedError
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
@@ -303,6 +305,128 @@ def _blobs(payloads: list[bytes], num_groups: int, backend: AccelCompressBackend
     return blobs
 
 
+class TestGroupwiseDecode:
+    def test_rounds_fill_every_object_front_to_back(self):
+        backend = ZlibBackend()
+        payloads = [os.urandom(40 * 1024) for _ in range(3)]
+        outs = [_empty(len(d)) for d in payloads]
+        decode = AccelCompressDeserializer(backend).groupwise(
+            _blobs(payloads, 4, backend), outs
+        )
+
+        assert decode.num_rounds == 4
+        filled = 0
+        for group_index in range(decode.num_rounds):
+            previous, filled = filled, decode.run_round(group_index)
+            assert filled > previous
+            for data, out in zip(payloads, outs, strict=True):
+                written = bytes(out.tensor.numpy().tobytes())
+                assert written[:filled] == data[:filled]
+                assert written[filled:] == bytes(len(data) - filled)
+        assert filled == 40 * 1024
+
+    def test_watermark_is_the_least_filled_object(self):
+        backend = ZlibBackend()
+        payloads = [os.urandom(8192), os.urandom(8192)]
+        blobs = _blobs(payloads[:1], 4, backend) + _blobs(payloads[1:], 1, backend)
+        outs = [_empty(8192), _empty(8192)]
+        decode = AccelCompressDeserializer(backend).groupwise(blobs, outs)
+
+        assert decode.num_rounds == 4
+        # The single-group object is whole after round 0; the other is not.
+        assert decode.run_round(0) == 2048
+        assert bytes(outs[1].tensor.numpy().tobytes()) == payloads[1]
+        assert [decode.run_round(g) for g in (1, 2, 3)] == [4096, 6144, 8192]
+        assert bytes(outs[0].tensor.numpy().tobytes()) == payloads[0]
+
+    def test_rejects_a_small_destination(self):
+        backend = ZlibBackend()
+        blobs = _blobs([os.urandom(8192)], 2, backend)
+        with pytest.raises(ValueError, match="destination too small"):
+            AccelCompressDeserializer(backend).groupwise(blobs, [_empty(4096)])
+
+
+def _wait_deserialize_result(processor, task_id) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = processor.query_deserialize_result(task_id)
+        if result is not None:
+            return result
+        time.sleep(0.01)
+    raise AssertionError("deserialize task never completed")
+
+
+class TestPipelinedProcessor:
+    def _processor(self, pipelined_load: bool = True):
+        backend = ZlibBackend()
+        return backend, AccelCompressSerdeProcessor(
+            AccelCompressSerializer(backend=backend, num_groups=4),
+            AccelCompressDeserializer(backend),
+            pipelined_load=pipelined_load,
+        )
+
+    def test_disabled_offers_no_pipelined_path(self):
+        backend, processor = self._processor(pipelined_load=False)
+        try:
+            blobs = _blobs([os.urandom(8192)], 4, backend)
+            outs = [_empty(8192)]
+            assert processor.submit_pipelined_deserialize(blobs, outs, [_KEY]) is None
+        finally:
+            processor.close()
+
+    def test_fill_settles_after_the_last_round(self):
+        backend, processor = self._processor()
+        try:
+            payloads = [os.urandom(40 * 1024) for _ in range(2)]
+            outs = [_empty(len(d)) for d in payloads]
+            submitted = processor.submit_pipelined_deserialize(
+                _blobs(payloads, 4, backend), outs, [_KEY, _KEY]
+            )
+            assert submitted is not None
+            task_id, fill = submitted
+
+            fill.wait()
+            assert pending_fill.find(outs[0]) is None
+            assert _wait_deserialize_result(processor, task_id) is True
+            assert [bytes(o.tensor.numpy().tobytes()) for o in outs] == payloads
+        finally:
+            processor.close()
+
+    def test_failed_round_fails_the_rest_and_keeps_the_prefix(self):
+        backend, processor = self._processor()
+        try:
+            data = os.urandom(8192)
+            (blob,) = _blobs([data], 4, backend)
+            # Corrupt the tail: only the last group's block fails to inflate.
+            blob.tensor[-8:] ^= 0xFF
+            out = _empty(len(data))
+            submitted = processor.submit_pipelined_deserialize([blob], [out], [_KEY])
+            assert submitted is not None
+            task_id, fill = submitted
+
+            assert _wait_deserialize_result(processor, task_id) is False
+            assert fill.failed
+            assert pending_fill.find(out) is fill
+            fill.wait(6144)
+            with pytest.raises(FillFailedError):
+                fill.wait()
+            assert bytes(out.tensor.numpy().tobytes())[:6144] == data[:6144]
+            fill.release()
+        finally:
+            processor.close()
+
+    def test_bad_header_raises_at_submit(self):
+        _, processor = self._processor()
+        try:
+            blob = _obj(b"not a compressed object" * 8)
+            out = _empty(4096)
+            with pytest.raises(ValueError):
+                processor.submit_pipelined_deserialize([blob], [out], [_KEY])
+            assert pending_fill.find(out) is None
+        finally:
+            processor.close()
+
+
 class TestSerializeToBytes:
     @pytest.mark.parametrize("num_groups", [1, 4])
     def test_matches_serialize(self, num_groups):
@@ -342,16 +466,6 @@ def _wait_serialize_result(processor, task_id) -> bool:
     raise AssertionError("serialize task never completed")
 
 
-def _wait_deserialize_result(processor, task_id) -> bool:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        result = processor.query_deserialize_result(task_id)
-        if result is not None:
-            return result
-        time.sleep(0.01)
-    raise AssertionError("deserialize task never completed")
-
-
 class _FailingZlibBackend(ZlibBackend):
     def compress(self, src: memoryview, dst: memoryview) -> int:
         raise RuntimeError("compress failed")
@@ -362,9 +476,10 @@ class TestBytesProcessor:
         return AccelCompressSerdeProcessor(
             AccelCompressSerializer(backend=backend, num_groups=4),
             AccelCompressDeserializer(backend),
+            pipelined_load=True,
         )
 
-    def test_serialized_bytes_decode(self):
+    def test_serialized_bytes_decode_group_by_group(self):
         processor = self._processor(ZlibBackend())
         try:
             assert processor.supports_bytes_io
@@ -376,9 +491,12 @@ class TestBytesProcessor:
             assert len(blobs) == 2
 
             outs = [_empty(len(d)) for d in payloads]
-            task_id = processor.submit_deserialize(
+            submitted = processor.submit_pipelined_deserialize(
                 [BytesBufferMemoryObj(b) for b in blobs], outs, [_KEY, _KEY]
             )
+            assert submitted is not None
+            task_id, fill = submitted
+            fill.wait()
             assert _wait_deserialize_result(processor, task_id) is True
             assert [bytes(o.byte_array) for o in outs] == payloads
         finally:

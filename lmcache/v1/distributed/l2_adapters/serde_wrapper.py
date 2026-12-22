@@ -10,6 +10,10 @@ inner-adapter and serde event notifiers and chains
     store : caller → serialize → inner.store            → signal store_efd
     load  : caller → inner.load → deserialize           → signal load_efd
 
+When the serde pipelines loads (``submit_pipelined_deserialize``), a load
+signals ``load_efd`` once inner.load is done and deserializes in the
+background; the caller picks up the fill tracker with ``take_load_fill``.
+
 Lookup / unlock / delete / eviction pass straight through to the inner
 adapter (no serde transform involved).
 
@@ -65,6 +69,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2TaskId,
 )
 from lmcache.v1.distributed.l2_adapters.dram_l2_adapter import DramL2Adapter
+from lmcache.v1.distributed.pending_fill import FillTracker, take_load_fill
 from lmcache.v1.distributed.serde import (
     SerdeProcessor,
     SerdeTaskId,
@@ -116,6 +121,9 @@ class _LoadTaskState:
     stage. ``Bitmap(0)`` means "not populated yet" — by the time
     ``_drain_deserialize`` reads it, this placeholder has been
     overwritten with the real bitmap."""
+    pipelined: bool = False
+    """The result was reported before deserialize finished; on its
+    completion only the temps are released."""
 
 
 class SerdeL2AdapterWrapper(L2AdapterInterface):
@@ -149,6 +157,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         # inner adapter's fd straight through (no chaining needed there).
         self._store_efd = create_event_notifier()
         self._load_efd = create_event_notifier()
+        # Wakes the internal thread when the fill of a held inner load
+        # settles.
+        self._inner_fill_efd = create_event_notifier()
 
         # Task-id space separate from inner's. Reverse maps let the
         # internal thread pair inner / serde completions back to our
@@ -165,6 +176,11 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         # User-visible completion queues (drained by controller polls).
         self._completed_store: dict[L2TaskId, L2StoreResult] = {}
         self._completed_load: dict[L2TaskId, Bitmap] = {}
+        # Fills of pipelined loads whose result was reported, until taken.
+        self._load_fills: dict[L2TaskId, FillTracker] = {}
+        # Inner loads reported while the inner adapter still writes the
+        # temps, held until their fill settles. Internal thread only.
+        self._held_inner_loads: dict[L2TaskId, tuple[Bitmap, FillTracker]] = {}
 
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
@@ -427,6 +443,11 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         with self._lock:
             return self._completed_load.pop(task_id, None)
 
+    def take_load_fill(self, task_id: L2TaskId) -> FillTracker | None:
+        """Take a pipelined load's fill; see the base class."""
+        with self._lock:
+            return self._load_fills.pop(task_id, None)
+
     # ------------------------------------------------------------------
     # Eviction / metadata / listeners (delegate to inner)
     # ------------------------------------------------------------------
@@ -491,6 +512,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         # (use-after-free).
         self._inner.close()
         self._serde.close()
+        for _, inner_fill in self._held_inner_loads.values():
+            inner_fill.release()
+        self._held_inner_loads.clear()
 
         # Now safe to release leftover temp buffers. Store tasks in
         # SERIALIZE phase hold write locks on their temps; tasks in
@@ -512,6 +536,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             self._inner_to_store.clear()
             self._inner_to_load.clear()
             self._serde_to_load.clear()
+            self._load_fills.clear()
 
         if write_locked:
             try:
@@ -532,6 +557,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
         self._store_efd.close()
         self._load_efd.close()
+        self._inner_fill_efd.close()
 
     # ------------------------------------------------------------------
     # Internal loop
@@ -543,11 +569,13 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         inner_load_efd = self._inner.get_load_event_fd()
         serialize_efd = self._serde.get_serialize_event_fd()
         deserialize_efd = self._serde.get_deserialize_event_fd()
+        inner_fill_efd = self._inner_fill_efd.fileno()
 
         poller.register(inner_store_efd, select.POLLIN)
         poller.register(inner_load_efd, select.POLLIN)
         poller.register(serialize_efd, select.POLLIN)
         poller.register(deserialize_efd, select.POLLIN)
+        poller.register(inner_fill_efd, select.POLLIN)
 
         while not self._stop_flag.is_set():
             ready = poller.poll(_POLL_TIMEOUT_MS)
@@ -563,7 +591,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                         self._drain_serialize()
                     elif fd == inner_store_efd:
                         self._drain_inner_store()
-                    elif fd == inner_load_efd:
+                    elif fd in (inner_load_efd, inner_fill_efd):
                         self._drain_inner_load()
                     elif fd == deserialize_efd:
                         self._drain_deserialize()
@@ -655,18 +683,39 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
     def _drain_inner_load(self) -> None:
         """Drain inner load completions; on per-key success submit
-        deserialize, otherwise fail the keys immediately."""
+        deserialize, otherwise fail the keys immediately.
+
+        An inner load reported while its temps are still being written is
+        held until its fill settles; a failed fill loads nothing.
+        """
         with self._lock:
             pending = list(self._inner_to_load.keys())
         for inner_id in pending:
-            bitmap = self._inner.query_load_result(inner_id)
-            if bitmap is None:
-                continue
+            held = self._held_inner_loads.pop(inner_id, None)
+            if held is None:
+                bitmap = self._inner.query_load_result(inner_id)
+                if bitmap is None:
+                    continue
+                inner_fill = take_load_fill(self._inner, inner_id)
+                if inner_fill is not None and not inner_fill.settled:
+                    self._held_inner_loads[inner_id] = (bitmap, inner_fill)
+                    inner_fill.on_settled(lambda _ok: self._inner_fill_efd.notify())
+                    continue
+            else:
+                bitmap, inner_fill = held
+                if not inner_fill.settled:
+                    self._held_inner_loads[inner_id] = held
+                    continue
             with self._lock:
                 wrapped_id = self._inner_to_load.pop(inner_id, None)
                 state = (
                     self._load_tasks.get(wrapped_id) if wrapped_id is not None else None
                 )
+            if inner_fill is not None and inner_fill.failed:
+                # Unregister the temps before they can be freed.
+                inner_fill.release()
+                if state is not None:
+                    bitmap = Bitmap(len(state.keys))
             if wrapped_id is None or state is None:
                 continue
 
@@ -697,17 +746,33 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     ) -> None:
         """Submit the deserialize of a registered load task's loaded keys.
 
-        On a submit error the temps are released and the load fails as a
-        whole.
+        A pipelined load is reported at once. On a submit error the temps
+        are released and the load fails as a whole.
         """
         wrapped_id = state.wrapped_id
         state.load_bitmap = bitmap
+        pipelined: tuple[SerdeTaskId, FillTracker] | None = None
         try:
             # Held across submit and registration so a completion drained
             # on the internal thread always finds its wrapped task.
             with self._lock:
-                serde_id = self._serde.submit_deserialize(src_objs, dst_objs, sel_keys)
+                pipelined = self._serde.submit_pipelined_deserialize(
+                    src_objs, dst_objs, sel_keys
+                )
+                if pipelined is None:
+                    serde_id = self._serde.submit_deserialize(
+                        src_objs, dst_objs, sel_keys
+                    )
+                else:
+                    serde_id, fill = pipelined
                 self._serde_to_load[serde_id] = wrapped_id
+                if pipelined is not None:
+                    # Report the load now; the sources stay until
+                    # deserialize completes. The fill is published before
+                    # the result so the caller always finds it.
+                    state.pipelined = True
+                    self._load_fills[wrapped_id] = fill
+                    self._completed_load[wrapped_id] = bitmap
         except Exception:
             logger.exception(
                 "Serde wrapper: submit_deserialize raised for task %d",
@@ -715,6 +780,9 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             )
             self._release_write_temps(state.temp_keys)
             self._finalize_load(wrapped_id, Bitmap(len(state.keys)))
+            return
+        if pipelined is not None:
+            self._notify_load()
 
     def _drain_deserialize(self) -> None:
         """Drain deserialize completions; report inner's load bitmap on
@@ -731,6 +799,13 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                     self._load_tasks.get(wrapped_id) if wrapped_id is not None else None
                 )
             if wrapped_id is None or state is None:
+                continue
+
+            if state.pipelined:
+                # Already reported; readers learn the outcome from the fill.
+                self._release_write_temps(state.temp_keys)
+                with self._lock:
+                    self._load_tasks.pop(wrapped_id, None)
                 continue
 
             if result:

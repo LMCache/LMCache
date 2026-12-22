@@ -18,6 +18,7 @@ from lmcache.v1.distributed.compress_adapters.blocked import (
     plan_blocks,
     unpack_header,
 )
+from lmcache.v1.distributed.pending_fill import FillTracker
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import Deserializer, SerdeTaskId, Serializer
 from lmcache.v1.memory_management import MemoryObj
@@ -164,6 +165,71 @@ class AccelCompressSerializer(Serializer):
         )
 
 
+class GroupwiseDecode:
+    """Decompresses a batch of serialized objects one group index at a time.
+
+    Round ``g`` decompresses group ``g`` of every object in one backend call.
+    Groups are byte ranges in order, so after a round the leading bytes of
+    each object up to the end of its group ``g`` are final.
+
+    Args:
+        backend: Accelerated compression backend.
+        srcs: Serialized objects.
+        dsts: Full-size destinations, one per source.
+
+    Raises:
+        ValueError: If a header is invalid or a destination is too small.
+    """
+
+    def __init__(
+        self,
+        backend: AccelCompressBackend,
+        srcs: list[MemoryObj],
+        dsts: list[MemoryObj],
+    ) -> None:
+        self._backend = backend
+        # The byte views below do not keep their objects alive.
+        self._keepalive = (list(srcs), list(dsts))
+        self._objects = []
+        for src, dst in zip(srcs, dsts, strict=True):
+            src_buf = as_bytes(cast(memoryview, src.byte_array))
+            dst_buf = as_bytes(cast(memoryview, dst.byte_array))
+            plan, sizes = unpack_header(src_buf, self._backend.codec)
+            if len(dst_buf) < plan.total_size:
+                raise ValueError(
+                    f"destination too small: {len(dst_buf)} < {plan.total_size}"
+                )
+            offsets = compressed_offsets(plan, sizes)
+            self._objects.append((src_buf, dst_buf, plan, sizes, offsets))
+        self.num_rounds = max((obj[2].num_groups for obj in self._objects), default=0)
+        """Rounds to run; the largest group count among the objects."""
+
+    def run_round(self, group_index: int) -> int:
+        """Decompress group ``group_index`` of every object that has it.
+
+        Returns:
+            Bytes from the start that are final in every object.
+        """
+        srcs: list[memoryview] = []
+        dsts: list[memoryview] = []
+        filled = None
+        for src_buf, dst_buf, plan, sizes, offsets in self._objects:
+            if group_index < plan.num_groups:
+                for i in plan.group_blocks(group_index):
+                    srcs.append(src_buf[offsets[i] : offsets[i] + sizes[i]])
+                    start = plan.block_offsets[i]
+                    dsts.append(dst_buf[start : start + plan.block_lengths[i]])
+            if group_index + 1 < plan.num_groups:
+                offset, length = plan.group_range(group_index)
+                end = offset + length
+            else:
+                end = plan.total_size
+            filled = end if filled is None else min(filled, end)
+        if srcs:
+            self._backend.decompress_blocks(srcs, dsts)
+        return filled or 0
+
+
 class AccelCompressDeserializer(Deserializer):
     """Deserializer that decompresses objects with an accelerated backend.
 
@@ -186,6 +252,16 @@ class AccelCompressDeserializer(Deserializer):
             )
 
         self._decompress_blocks(src_buf, dst_buf, plan, sizes, range(plan.num_blocks))
+
+    def groupwise(
+        self, srcs: list[MemoryObj], dsts: list[MemoryObj]
+    ) -> GroupwiseDecode:
+        """Prepare decompressing ``srcs`` into ``dsts`` group by group.
+
+        Raises:
+            ValueError: If a header is invalid or a destination is too small.
+        """
+        return GroupwiseDecode(self._backend, srcs, dsts)
 
     def group_count(self, src: MemoryObj) -> int:
         """Return the number of independently decodable groups in src."""
@@ -252,10 +328,17 @@ class AccelCompressDeserializer(Deserializer):
 class AccelCompressSerdeProcessor(AsyncSerdeProcessor):
     """Async processor for the accelerated compression serde.
 
+    With ``pipelined_load``, a load's objects are decompressed group by group
+    across the whole batch: group 0 of every object, then group 1, and so on,
+    advancing a :class:`FillTracker` after each. A layer-wise retrieve can
+    then copy a layer group to the GPU while later groups are still being
+    decompressed.
+
     Args:
         serializer: Compressing serializer.
         deserializer: Decompressing deserializer.
         max_workers: Thread pool size.
+        pipelined_load: Offer :meth:`submit_pipelined_deserialize`.
     """
 
     def __init__(
@@ -263,9 +346,12 @@ class AccelCompressSerdeProcessor(AsyncSerdeProcessor):
         serializer: AccelCompressSerializer,
         deserializer: AccelCompressDeserializer,
         max_workers: int = 1,
+        pipelined_load: bool = False,
     ) -> None:
         super().__init__(serializer, deserializer, max_workers=max_workers)
         self._compressor = serializer
+        self._groupwise = deserializer
+        self._pipelined_load = pipelined_load
 
     @property
     def supports_bytes_io(self) -> bool:
@@ -300,5 +386,46 @@ class AccelCompressSerdeProcessor(AsyncSerdeProcessor):
             self._completed_serialize[task_id] = ok
         try:
             self._serialize_efd.notify()
+        except OSError:
+            logger.exception("Failed to signal notifier for serde task %d", task_id)
+
+    def submit_pipelined_deserialize(
+        self,
+        src_objs: list[MemoryObj],
+        dst_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> tuple[SerdeTaskId, FillTracker] | None:
+        """Submit a group-major decompression; see the base class.
+
+        Returns:
+            The task ID and its tracker, or None without ``pipelined_load``.
+
+        Raises:
+            ValueError: If a header is invalid or a destination too small.
+        """
+        del keys
+        if not self._pipelined_load:
+            return None
+        decode = self._groupwise.groupwise(src_objs, dst_objs)
+        fill = FillTracker(dst_objs)
+        task_id = self._alloc_task_id()
+        self._pool.submit(self._run_pipelined, task_id, decode, fill)
+        return task_id, fill
+
+    def _run_pipelined(
+        self, task_id: SerdeTaskId, decode: GroupwiseDecode, fill: FillTracker
+    ) -> None:
+        ok = True
+        try:
+            for group_index in range(decode.num_rounds):
+                fill.advance(decode.run_round(group_index))
+        except Exception:
+            logger.exception("Pipelined deserialize task %d failed", task_id)
+            ok = False
+        fill.settle(ok)
+        with self._lock:
+            self._completed_deserialize[task_id] = ok
+        try:
+            self._deserialize_efd.notify()
         except OSError:
             logger.exception("Failed to signal notifier for serde task %d", task_id)
