@@ -16,7 +16,7 @@ Architecture:
   - Locking is client-side (refcount dict) since remote backends don't have
     our eviction concept.
   - Borrow mode (borrow_source set): a load binds STORAGE shadow L1 views,
-    each holding its key against deletion; the NVMe DMA reads them at retrieve.
+    each holding its key against deletion; the file DMA reads them at retrieve.
 """
 
 # Future

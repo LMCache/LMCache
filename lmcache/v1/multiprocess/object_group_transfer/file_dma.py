@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NVMe DMA engine for unified memory: objects that read themselves from NVMe
-into pinned host staging, which the kernels read directly. It only reads."""
+"""File DMA engine: objects that read themselves from a file system into pinned
+host staging, which the kernels read directly. It only reads.
+
+The engine knows no file system. Any L2 adapter, local or remote, can use it by
+binding STORAGE shadow L1 views with a read_many that takes a host address as
+its region id.
+"""
 
 # Standard
 from collections.abc import Callable, Sequence
@@ -37,7 +42,7 @@ _abandoned_slots: list[SlotStaging] = []
 
 
 class _SelfReading(Protocol):
-    """An object that can read itself into host memory."""
+    """An object that can read its file into host memory."""
 
     def get_size(self) -> int: ...
 
@@ -50,7 +55,7 @@ class _StalledReads(RuntimeError):
     """Reads that may still write to their regions."""
 
     def __init__(self, reads: list[PendingRead]) -> None:
-        super().__init__("NVMe reads did not finish")
+        super().__init__("File reads did not finish")
         self.reads = reads
 
 
@@ -60,12 +65,12 @@ def _wait(checks: Sequence[Callable[[], bool]]) -> None:
     pause = 20e-6
     while not all(check() for check in checks):
         if time.monotonic() > deadline:
-            raise RuntimeError("NVMe staging is still in use")
+            raise RuntimeError("File staging is still in use")
         time.sleep(pause)
         pause = min(2 * pause, 500e-6)
 
 
-class NvmeUmaDmaEngine(DMAEngine):
+class FileDmaEngine(DMAEngine):
     """Stages objects by having each read itself into its region."""
 
     def stage(
@@ -87,7 +92,7 @@ class NvmeUmaDmaEngine(DMAEngine):
             RuntimeError: If a read failed or did not finish in time.
         """
         if direction != lmcache_native.TransferDirection.H2D:
-            raise NotImplementedError("The unified-memory NVMe engine only reads")
+            raise NotImplementedError("The file DMA engine only reads")
         reads: list[PendingRead] = []
         try:
             objs = cast(Sequence[_SelfReading], memory_objs)
@@ -101,10 +106,10 @@ class NvmeUmaDmaEngine(DMAEngine):
                 raise _StalledReads(reads) from error
             raise
         if not all(read.succeeded() for read in reads):
-            raise RuntimeError("An NVMe read failed")
+            raise RuntimeError("A file read failed")
 
 
-class NvmeUmaDmaContext(DMAContext):
+class FileDmaContext(DMAContext):
     """Objects staged in pinned host slots of its own, allocated on first use.
 
     Two sets of slots take turns, so a step's reads overlap the last step's
@@ -113,9 +118,7 @@ class NvmeUmaDmaContext(DMAContext):
 
     needs_unified_memory = True
 
-    def __init__(
-        self, engine: NvmeUmaDmaEngine, cache_context: BaseCacheContext
-    ) -> None:
+    def __init__(self, engine: FileDmaEngine, cache_context: BaseCacheContext) -> None:
         """
         Args:
             engine: Reads the objects.
@@ -165,5 +168,5 @@ class NvmeUmaDmaContext(DMAContext):
                 _wait(uses)
             except RuntimeError:
                 _abandoned_slots.append(slots)
-                logger.exception("NVMe host staging slots kept")
+                logger.exception("File DMA host staging slots kept")
         self._slot_sets = []

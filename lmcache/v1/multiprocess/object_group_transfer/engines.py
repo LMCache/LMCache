@@ -32,6 +32,10 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAFlushResult,
     current_dma_contexts,
 )
+from lmcache.v1.multiprocess.object_group_transfer.file_dma import (
+    FileDmaContext,
+    FileDmaEngine,
+)
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
     GpuDmaEngine,
@@ -44,10 +48,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
     NvmeDmaEngine,
 )
-from lmcache.v1.multiprocess.object_group_transfer.nvme_uma_dma import (
-    NvmeUmaDmaContext,
-    NvmeUmaDmaEngine,
-)
 from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -59,9 +59,9 @@ class TransferEngine(enum.Enum):
     GPU_DMA = "gpu_dma"
     """Host memory (DRAM, DevDAX): a host/GPU copy."""
     NVME_DMA = "nvme_dma"
-    """Storage-backed object: a file read or write against GPU memory."""
-    NVME_UMA_DMA = "nvme_uma_dma"
-    """Storage-backed object: a file read into host memory the GPU shares."""
+    """GDS slab object: a file read or write against GPU memory."""
+    FILE_DMA = "file_dma"
+    """Borrowed file, on any file system: a read into host memory the GPU shares."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory."""
 
@@ -74,9 +74,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
-    MemoryTags(
-        MemorySegment.STORAGE, MemoryResidency.SHADOW
-    ): TransferEngine.NVME_UMA_DMA,
+    MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.FILE_DMA,
 }
 
 
@@ -120,7 +118,7 @@ def select_engine(
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.NVME_UMA_DMA: NvmeUmaDmaEngine(),
+    TransferEngine.FILE_DMA: FileDmaEngine(),
     TransferEngine.NIC_DMA: NicDmaEngine(),
 }
 
@@ -152,7 +150,7 @@ def stage(
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
-    TransferEngine.NVME_UMA_DMA: NvmeUmaDmaContext,
+    TransferEngine.FILE_DMA: FileDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""

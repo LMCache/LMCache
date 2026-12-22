@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The unified-memory NVMe engine, with fake objects, kernels and events."""
+"""The file DMA engine, with fake objects, kernels and events."""
 
 # Standard
 from types import SimpleNamespace
@@ -11,7 +11,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.multiprocess.object_group_transfer import nvme_uma_dma
+from lmcache.v1.multiprocess.object_group_transfer import file_dma
 from lmcache.v1.multiprocess.object_group_transfer.api import StepTransfer
 from lmcache.v1.platform.base.dma_resources import SlotStaging
 import lmcache.lmcache_native as lmcache_native
@@ -28,22 +28,20 @@ class Transfer:
         self.reads: list[int] = []
         self.kv: dict[int, torch.Tensor] = {}
         self._step = 0
-        monkeypatch.setattr(nvme_uma_dma, "TIMEOUT_S", 0.01)
-        monkeypatch.setattr(nvme_uma_dma, "_abandoned_slots", [])
+        monkeypatch.setattr(file_dma, "TIMEOUT_S", 0.01)
+        monkeypatch.setattr(file_dma, "_abandoned_slots", [])
         stream = SimpleNamespace(
             current_stream=lambda device: None,
             record_completion_event=lambda device, stream: SimpleNamespace(
                 is_complete=self._ready(-self._step)
             ),
         )
-        monkeypatch.setattr(nvme_uma_dma, "platform_stream", stream)
+        monkeypatch.setattr(file_dma, "platform_stream", stream)
         context = MagicMock(max_batch_size=1)
         context.allocate_dma_staging = lambda slots, alignment, device: SlotStaging(
             [(torch.Size([SIZE]), torch.uint8)], [[0]], device, slots, alignment
         )
-        self.dma = nvme_uma_dma.NvmeUmaDmaContext(
-            nvme_uma_dma.NvmeUmaDmaEngine(), context
-        )
+        self.dma = file_dma.FileDmaContext(file_dma.FileDmaEngine(), context)
 
     def _ready(self, step: int):
         return lambda: step not in self.stalled
@@ -79,7 +77,7 @@ def test_each_object_is_read_into_staging_then_copied(monkeypatch):
         transfer.run(step)
     transfer.dma.close()
     assert all(torch.all(kv == step) for step, kv in transfer.kv.items())
-    assert list(transfer.kv) == [1, 2, 3] and not nvme_uma_dma._abandoned_slots
+    assert list(transfer.kv) == [1, 2, 3] and not file_dma._abandoned_slots
     with pytest.raises(ValueError):
         transfer.run(4, size=SIZE + 1)
 
@@ -101,4 +99,4 @@ def test_slots_in_use_are_neither_reused_nor_freed(monkeypatch, pending):
         transfer.run(4)
     assert transfer.reads == [1, 2, 3]
     transfer.dma.close()
-    assert len(nvme_uma_dma._abandoned_slots) == 1
+    assert len(file_dma._abandoned_slots) == 1

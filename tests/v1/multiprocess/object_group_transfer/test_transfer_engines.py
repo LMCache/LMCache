@@ -24,7 +24,6 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
-    build_dma_contexts,
     dispatch,
     engines,
     gpu_dma,
