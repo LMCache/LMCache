@@ -11,6 +11,9 @@ import copy
 import threading
 import time
 
+# Third Party
+import torch
+
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
@@ -493,12 +496,15 @@ class MockL2Adapter(L2AdapterInterface):
                 continue
             # load data into the provided memory object
             obj = self._memory_objects[key]
-            # ``.tensor`` fails here, it reshapes all groups' bytes to the first shape
+            # Copy bytes: ``.tensor`` reshapes all groups' bytes to the first
+            # shape, and the two raw buffers may differ in dtype and shape.
             src_tensor = obj.raw_tensor
             dst_tensor = objects[i].raw_tensor
             assert src_tensor is not None
             assert dst_tensor is not None
-            dst_tensor[: obj.get_size()].copy_(src_tensor[: obj.get_size()])
+            size = obj.get_size()
+            dst_bytes = dst_tensor.view(-1).view(torch.uint8)
+            dst_bytes[:size].copy_(src_tensor.view(-1).view(torch.uint8)[:size])
             bitmap.set(i)
             total_bytes += obj.get_size()
             accessed_keys.append(key)
