@@ -343,6 +343,20 @@ def test_lookup_asks_for_the_unfull_chunk_on_the_grid():
     assert tracker.unfull_chunk_boundaries == {TAIL_BOUNDARY}
 
 
+def test_eager_prefetch_lookup_carries_the_unfull_chunk_grid():
+    connector, scheduler_adapter = _connector(lookup_hit=TAIL_BOUNDARY)
+    connector._eager_prefetch = True
+
+    connector.on_new_request(_request())
+
+    lookup_kwargs = scheduler_adapter.maybe_submit_lookup_request.call_args.kwargs
+    assert lookup_kwargs["include_unfull_chunk"]
+    assert lookup_kwargs["request_configs"] == {
+        "lmcache.hint.unfull_chunk_grid": GRID,
+    }
+    assert connector.request_trackers["req-0"].request_configs is None
+
+
 def test_unfull_hit_overlapping_a_vllm_hit_loads_the_rest_of_the_tail():
     """vLLM already holds 288 tokens, inside the tail [256, 336): the hit
     stays at the tail's boundary and only the tokens past vLLM's hit load."""
