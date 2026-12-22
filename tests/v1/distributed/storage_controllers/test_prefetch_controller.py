@@ -2847,7 +2847,8 @@ class TestP2PPeerFailures:
     def test_every_lock_taken_by_replica_peers_is_released(self, l1_manager):
         """Several peers hold the same keys and several requests ask for them
         at once: every request is served, and each peer gets back exactly
-        the read locks its lookups took, whether it was read from or not."""
+        the read locks its lookups took, whether it was read from or not.
+        The peers of a request share one lookup message."""
         keys = [make_object_key(i) for i in range(4)]
         num_requests = 3
         with _p2p_peers(["holds", "holds", "holds"], len(keys)) as (adapters, clients):
@@ -2862,6 +2863,13 @@ class TestP2PPeerFailures:
             finally:
                 ctrl.stop()
         assert all(row_bits(r) == [0, 1, 2, 3] for r in results)
+        messages = [
+            [call.args[0] for call in client.p2p_lookup_and_lock.call_args_list]
+            for client in clients
+        ]
+        for request_messages in zip(*messages, strict=True):
+            assert all(m is request_messages[0] for m in request_messages)
+        assert len({id(m) for m in messages[0]}) == num_requests
         for client in clients:
             # Each answered query read-locked every key on that peer.
             locked = client.p2p_query_lookup_results.call_count * len(keys)

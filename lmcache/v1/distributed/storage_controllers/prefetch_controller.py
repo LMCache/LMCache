@@ -46,7 +46,11 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.base import (
+    L2AdapterInterface,
+    L2TaskId,
+    lookup_fan_out,
+)
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
@@ -1345,9 +1349,10 @@ class PrefetchController(StorageControllerInterface):
         # However, for P2P case, this will require the storage manager to
         # support unequal length of key groups. We left this as future refactor
         # TODOs.
-        for adapter_idx, adapter in active_adapters.items():
-            task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
-            request.inflight_lookup_tasks[adapter_idx] = task_id
+        with lookup_fan_out():
+            for adapter_idx, adapter in active_adapters.items():
+                task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
+                request.inflight_lookup_tasks[adapter_idx] = task_id
 
         self._event_bus.publish(
             Event(

@@ -53,7 +53,11 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2StoreResult
-from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.base import (
+    L2AdapterInterface,
+    L2TaskId,
+    share_in_fan_out,
+)
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     register_l2_adapter_type,
@@ -82,6 +86,19 @@ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 logger = init_logger(__name__)
 
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+
+
+def _lookup_request(
+    keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+) -> p2p_pb.P2pLookupAndLockRequest:
+    """Build the message that asks a peer for ``keys``, in their order."""
+    return p2p_pb.P2pLookupAndLockRequest(
+        keys=[object_key_to_proto(k) for k in keys],
+        group_layout_descs={
+            group: memory_layout_desc_to_proto(layout)
+            for group, layout in group_layout_descs.items()
+        },
+    )
 
 
 def _unlock_request(keys: list[ObjectKey]) -> p2p_pb.P2pUnlockObjectsRequest:
@@ -515,12 +532,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 self._lookup_efd.notify()
                 return task_id
             future = self._req_client.p2p_lookup_and_lock(
-                p2p_pb.P2pLookupAndLockRequest(
-                    keys=[object_key_to_proto(k) for k in keys],
-                    group_layout_descs={
-                        group: memory_layout_desc_to_proto(layout)
-                        for group, layout in group_layout_descs.items()
-                    },
+                # Every peer is sent the same message, so build it only once.
+                share_in_fan_out(
+                    "p2p_lookup_request",
+                    lambda: _lookup_request(keys, group_layout_descs),
                 )
             )
             # Before _on_lookup_ack, which logs a failure only while healthy.

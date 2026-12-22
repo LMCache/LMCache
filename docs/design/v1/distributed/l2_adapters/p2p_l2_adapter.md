@@ -76,6 +76,10 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 1. **lookup-and-lock** — send `P2P_LOOKUP_AND_LOCK([keys, group_layout_descs])` to the
    peer; it read-locks every L1-resident key (sparse; gaps allowed) and
    returns a task id.
+   Every peer is sent the same message, so it is built once per request: the
+   prefetch controller submits to all adapters inside `lookup_fan_out()`, and
+   the first P2P adapter shares the message through `share_in_fan_out()`. It
+   is dropped when the block ends.
 2. **query** — `P2P_QUERY_LOOKUP_RESULTS(task_id)`, sent as soon as the
    lookup is acknowledged; once ready the peer returns one
    `TransferChannelAddress` per key (invalid offset for keys it did not

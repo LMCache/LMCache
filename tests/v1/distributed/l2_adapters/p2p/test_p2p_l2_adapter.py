@@ -3,6 +3,7 @@
 
 # Standard
 from contextlib import contextmanager
+from contextvars import copy_context
 from unittest.mock import MagicMock, patch
 import logging
 import os
@@ -22,6 +23,7 @@ from lmcache.v1.common.transfer_channel.api import (
     TransferChannelTransferResult,
 )
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -29,6 +31,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.base import lookup_fan_out
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     P2PL2Adapter,
     P2PL2AdapterConfig,
@@ -584,6 +587,43 @@ def test_lookup_forwards_group_layout_descs_and_returns_addresses():
         assert adapter._remote_addresses[keys[0]] == addresses[0]
         assert adapter._remote_addresses[keys[1]] == addresses[1]
         assert keys[2] not in adapter._remote_addresses
+
+
+def test_peers_share_one_message_within_a_fan_out() -> None:
+    """Peers asked in one fan-out get one message; every other lookup its own."""
+    rows = [
+        GroupedObjectKeys(keys=[_key(0)], object_group_id=0, layout_desc=_LAYOUT),
+        GroupedObjectKeys(keys=[_key(1)], object_group_id=1, layout_desc=_STORE_LAYOUT),
+    ]
+    with _adapter() as (first, client, *_), _adapter() as (second, other, *_):
+        for peer in (client, other):
+            peer.p2p_lookup_and_lock.return_value = _PendingFuture()
+
+        def ask(
+            adapter: P2PL2Adapter, peer: MagicMock
+        ) -> p2p_pb.P2pLookupAndLockRequest:
+            adapter.submit_lookup_and_lock_2d_task(rows)
+            return peer.p2p_lookup_and_lock.call_args.args[0]
+
+        with lookup_fan_out():
+            message = ask(first, client)
+            assert ask(second, other) is message
+            # What a task started by another adapter in the block runs in.
+            task_context = copy_context()
+        assert request_keys(message) == [_key(0), _key(1)]
+        assert {
+            group: memory_layout_desc_from_proto(layout)
+            for group, layout in message.group_layout_descs.items()
+        } == {0: _LAYOUT, 1: _STORE_LAYOUT}
+
+        # The same rows, changed between two requests.
+        rows[0].keys[0].extra_attributes["a"] = 1
+        late = task_context.run(ask, first, client)
+        assert late.keys[0].encoded_extra_attributes
+        with lookup_fan_out():
+            assert ask(first, client).keys[0].encoded_extra_attributes
+        rows[0].keys[0].extra_attributes.clear()
+        assert not ask(first, client).keys[0].encoded_extra_attributes
 
 
 def test_lookup_query_not_ready_then_ready():
