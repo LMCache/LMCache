@@ -201,7 +201,7 @@ afterwards.
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
 4. **Reserve** (`_transition_to_load_phase`). For each L2 adapter in the plan,
-   `reserve_write` staging buffers in its affinity L1 manager under a
+   `reserve_write` staging buffers in the L1 manager it loads into under a
    per-request write tag, with retention decided per key by
    `policy.plan_l1_retention` (every key is retained under `NO_LOCK`). For an
    L1 the request may read, it passes `allow_resident=True`, so a key another
@@ -301,7 +301,7 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Known limitations
 
-- **One L1 manager.** `_get_l2_affinity_manager` returns the only manager;
+- **One L1 manager.** `_get_load_l1` returns the only manager;
   `L1ManagerDescriptor` is the hook for describing managers to the policy once
   L1-L2 affinity is configurable.
 - **Conservative multi-L1 admission.** A lookup-phase request's worst-case

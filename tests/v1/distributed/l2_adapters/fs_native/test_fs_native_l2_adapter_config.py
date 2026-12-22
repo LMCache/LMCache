@@ -14,11 +14,11 @@ from unittest.mock import patch
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.l2_adapters import fs_native_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
+from lmcache.v1.distributed.serde.base import SerdeConfig
 
 BASE = {"type": "fs_native", "base_path": "/data/lmcache"}
 
@@ -102,9 +102,9 @@ class TestFSNativeReadPoolValidation:
             FSNativeL2AdapterConfig(base_path="/data", **{field: -1})
 
 
-def test_load_mode_borrow_loads_into_the_storage_shadow():
-    shadow = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
-    assert _from_dict(load_mode="borrow")[0].get_wanted_l1_memory_tags() == (shadow,)
-    assert shadow not in _from_dict()[0].get_wanted_l1_memory_tags()
-    with pytest.raises(ValueError, match="load_mode"):
-        FSNativeL2AdapterConfig("/x", load_mode="x")
+def test_an_adapter_with_a_serde_never_borrows():
+    """Its files do not hold the raw bytes a borrowed view stands for."""
+    config, _ = _from_dict()
+    assert config.get_borrowed_l1_memory_tags()
+    config.serde_config = SerdeConfig(type="any")
+    assert config.get_borrowed_l1_memory_tags() == ()

@@ -15,8 +15,8 @@ Architecture:
     submit call boundary.
   - Locking is client-side (refcount dict) since remote backends don't have
     our eviction concept.
-  - Borrow mode (file_path set): a load binds STORAGE shadow L1 views, each
-    holding its key against deletion; the file DMA reads them at retrieve.
+  - Borrowing (file_path set): a load into shadow L1 views binds each to its
+    file and keeps its key locked; the file DMA reads them at retrieve.
 """
 
 # Future
@@ -25,13 +25,12 @@ from __future__ import annotations
 # Standard
 from collections import defaultdict
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 from typing import Any, cast
 import ctypes
 import os
 import select
 import threading
-import weakref
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -45,7 +44,6 @@ from lmcache.v1.distributed.l2_adapters.base import (
 )
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
-    Lease,
     MemoryObj,
     PendingRead,
     TensorMemoryObj,
@@ -53,27 +51,6 @@ from lmcache.v1.memory_management import (
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
-
-
-class BorrowedKeys:
-    """The keys borrowed views hold in one store, shared by its adapters."""
-
-    def __init__(self) -> None:
-        # Held by delete and bind, so a key is never bound while being deleted.
-        self.lock = threading.Lock()
-        # Per live view. Its release only pops, which needs no lock.
-        self.views: dict[object, ObjectKey] = {}
-        self.adapters: weakref.WeakSet[NativeConnectorL2Adapter] = weakref.WeakSet()
-
-    def lease(self, key: ObjectKey) -> Lease:
-        """Keep key from deletion until the lease ends."""
-        views, view = self.views, object()
-        views[view] = key
-
-        def end() -> None:
-            views.pop(view, None)
-
-        return lambda: view in views, end
 
 
 def _read_by_file_dma(region_id: int, targets: object) -> PendingRead:
@@ -196,7 +173,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         pad_buffers_to_alignment: bool = False,
         store_alignment: int = 0,
         file_path: Callable[[ObjectKey], str] | None = None,
-        borrowed: BorrowedKeys | None = None,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -219,8 +195,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 ``_obj_to_memoryview``.
             store_alignment: When padding is enabled, round stores to this
                 byte boundary. Zero uses the full physical slot.
-            file_path: Selects borrow mode; the file that holds a key.
-            borrowed: Shared by the adapters of one store; None if it is alone.
+            file_path: The file that holds a key, for loads into shadow L1
+                views; None if the backend has no files.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -271,8 +247,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._pending_store_sizes: dict[int, tuple[list[ObjectKey], list[int]]] = {}
 
         self._file_path = file_path
-        self._borrowed = borrowed or BorrowedKeys()
-        self._borrowed.adapters.add(self)
 
         # Task ID counter
         self._next_task_id: L2TaskId = 0
@@ -396,7 +370,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        if self._file_path is not None:
+        if self._file_path is not None and isinstance(objects[0], BorrowedMemoryObj):
             return self._bind(keys, objects, self._file_path)
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
@@ -437,17 +411,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
         No-op if the connector does not expose ``submit_batch_delete``,
         if the key list is empty, or if every key is currently locked.
-        Also skips keys a borrowed view holds.
         """
-        if not self._has_delete:
+        if not keys or not self._has_delete:
             return
-        with self._borrowed.lock:
-            held = set(list(self._borrowed.views.values()))
-            self._delete([key for key in keys if key not in held])
 
-    def _delete(self, keys: list[ObjectKey]) -> None:
-        if not keys:
-            return
         done_event = threading.Event()
 
         with self._lock:
@@ -540,27 +507,25 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
         file_path: Callable[[ObjectKey], str],
     ) -> L2TaskId:
-        """Bind shadow placeholders to their files instead of reading them; a
-        key deleted since its lookup is a miss."""
+        """Bind shadow L1 views to their files instead of reading them; a file
+        that is gone is a miss."""
         bitmap = Bitmap(len(keys))
-        with self._borrowed.lock:
+        with self._lock:
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
                 path = file_path(key)
-                if os.path.exists(path):
-                    cast(BorrowedMemoryObj, obj).bind(
-                        self._borrowed.lease(key),
-                        read_many=_read_by_file_dma,
-                        address=0,
-                        source=f"file://{path}",
-                    )
-                    bitmap.set(i)
-        with self._lock:
+                if not os.path.exists(path):
+                    continue
+                # The lease: one more lock on the key, so delete skips it.
+                self._locked_keys[key] += 1
+                cast(BorrowedMemoryObj, obj).bind(
+                    (lambda: True, partial(self.submit_unlock, [key])),
+                    read_many=_read_by_file_dma,
+                    address=0,
+                    source=f"file://{path}",
+                )
+                bitmap.set(i)
             task_id = self._get_next_task_id()
             self._completed_loads[task_id] = bitmap
-        # The adapter that evicts these keys must see them used.
-        for adapter in list(self._borrowed.adapters):
-            if adapter is not self:
-                adapter.submit_touch(bitmap.gather(keys))
         self._load_efd.notify()
         return task_id
 

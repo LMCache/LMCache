@@ -3,7 +3,6 @@
 
 # Standard
 from pathlib import Path
-from unittest.mock import MagicMock
 import errno
 import os
 import select
@@ -14,16 +13,14 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener
 from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
-from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
 from lmcache.v1.memory_management import (
-    BorrowedMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
@@ -457,59 +454,3 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
     finally:
         peer.close()
         adapter.close()
-
-
-def _wait_for(query):
-    deadline = time.monotonic() + 5.0
-    while not (result := query()):
-        assert time.monotonic() < deadline
-        time.sleep(0.001)
-    return result
-
-
-@pytest.fixture
-def borrowed(tmp_path: Path):
-    """A copy and a borrow adapter on one directory, a stored key, and a
-    function that looks the key up and loads it into a new view."""
-    key, source = _make_key(1), _make_memory_obj(1024)
-    source.raw_data.fill_(7)
-    copy = create_l2_adapter(FSNativeL2AdapterConfig(str(tmp_path)))
-    copy.submit_store_task([key], [source])
-    _wait_for(copy.pop_completed_store_tasks)
-    borrow = create_l2_adapter(
-        FSNativeL2AdapterConfig(str(tmp_path), load_mode="borrow")
-    )
-    layout = MemoryLayoutDesc([torch.Size([1024])], [torch.float32])
-
-    def load(before_bind=lambda: None) -> tuple[BorrowedMemoryObj, bool]:
-        lookup = borrow.submit_lookup_and_lock_task([key], {0: layout})
-        _wait_for(lambda: borrow.query_lookup_and_lock_result(lookup))
-        before_bind()
-        _, (view,) = ShadowL1MemoryManager().allocate(layout, 1)
-        assert isinstance(view, BorrowedMemoryObj)
-        task = borrow.submit_load_task([key], [view])
-        loaded = _wait_for(lambda: borrow.query_load_result(task)).test(0)
-        borrow.submit_unlock([key])
-        return view, loaded
-
-    yield key, copy, borrow, load
-    borrow.close()
-    copy.close()
-
-
-def test_a_held_file_is_not_evicted(borrowed, tmp_path: Path) -> None:
-    """The copy adapter skips a file a view holds and counts the borrow as a
-    use; a file deleted between lookup and load is a miss."""
-    key, copy, _, load = borrowed
-    path = tmp_path / encode_fs_filename(key)
-    listener = MagicMock()
-    copy.register_listener(listener)
-    views = [load()[0], load()[0]]
-    assert views[0].is_valid() and views[0].source == f"file://{path}"
-    listener.on_l2_keys_accessed.assert_called_with([key])
-    for view in views:
-        copy.delete([key])
-        assert path.exists()
-        view.release()
-    view, loaded = load(before_bind=lambda: copy.delete([key]))
-    assert not path.exists() and not loaded and not view.is_valid()

@@ -110,8 +110,7 @@ L1 managers that own payload are `LOCAL`. The segment names the primary pool:
 | `GDS` slab | `(GDS, LOCAL)` |
 | `SHADOW` (for borrowing L2 adapters) | the borrowed segment, `SHADOW` |
 
-The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`, and `fs_native` in borrow mode
-`((STORAGE, SHADOW),)`.
+The `p2p_gdr` adapter wants `((DRAM, SHADOW),)`.
 
 ### L2 own tags
 
@@ -164,6 +163,11 @@ Consequences:
 - A borrowing adapter overrides `get_wanted_l1_memory_tags()` to its segment
   with `SHADOW` residency, for example `((DRAM, SHADOW),)`, and binds to the
   configured shadow L1 of that segment.
+- An adapter that can both copy and borrow, such as `fs_native`, keeps its
+  affinity for stores and also returns shadow tags from
+  `get_borrowed_l1_memory_tags()`. If such a shadow is configured, `LOCK`
+  prefetches load into it, and `NO_LOCK` ones, whose objects are for later, into
+  the affinity L1. See `PrefetchController._get_load_l1`.
 
 ## Addressing an L1
 

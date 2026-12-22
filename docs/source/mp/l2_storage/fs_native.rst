@@ -21,13 +21,6 @@ I/O queue depth on a single Python thread.
 - ``use_odirect`` (bool, default ``false``): Bypass the page cache via
   ``O_DIRECT``.  Required to measure real disk bandwidth.  See alignment
   caveat below.
-- ``load_mode`` (str, default ``"copy"``): ``"borrow"`` reads a hit at
-  retrieve into server staging, so no L1 buffer holds it.  The file system
-  must support ``O_DIRECT``, and a GPU without unified memory needs cuFile,
-  which GPUDirect Storage installs.  Add a shadow L1
-  (``--l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}'``),
-  and a copy adapter on the same ``base_path``, listed after it, to store and
-  evict.
 - ``read_ahead_size`` (int, optional): Trigger filesystem readahead by
   issuing a warm-up read of this many bytes at open time.  This is skipped
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.
@@ -111,3 +104,21 @@ drains them to disk; nothing is retained in L1 once a store completes:
         --eviction-policy noop \
         --l2-store-policy skip_l1 \
         --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "num_workers": 32, "use_odirect": true}'
+
+**Loading without a DRAM copy.**  Add a shadow L1 for storage beside the DRAM
+L1.  A lookup's hits are then read from their files when the engine retrieves
+them, so they take no L1 memory while the request waits.  Stores and warm-up
+prefetches still go through the DRAM L1:
+
+.. code-block:: bash
+
+    lmcache server \
+        --l1-manager '{"type": "DRAM", "tag": "dram", "size_gb": 32}' \
+        --l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}' \
+        --eviction-policy LRU \
+        --l2-store-policy skip_l1 \
+        --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2"}'
+
+The file system must support ``O_DIRECT``, and a GPU without unified memory needs
+cuFile, which GPUDirect Storage installs.  An adapter with a ``serde`` always
+loads through the DRAM L1.

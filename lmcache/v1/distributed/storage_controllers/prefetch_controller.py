@@ -1278,7 +1278,7 @@ class PrefetchController(StorageControllerInterface):
         """
         request_bytes = _get_max_load_bytes(spec.key_groups)
         target_l1_indices = {
-            self._l2_affinity[adapter_idx]
+            self._get_load_l1(adapter_idx, spec.lock_mode)
             for adapter_idx in self._l2_adapters
             if adapter_idx not in self._draining
         }
@@ -1545,7 +1545,7 @@ class PrefetchController(StorageControllerInterface):
             # Step 4: drop the L2 locks whose L1 reservation failed.
             l2_locked_keys_new = MapState()
             for l2_idx, bitmap2d in states.l2_locked_keys.items():
-                l1_idx = self._get_l2_affinity_manager(l2_idx)
+                l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
                 l2_locked_keys_new[l2_idx] = bitmap2d & l1_reserved_keys[l1_idx]
 
             l2_keys_to_unlock = states.l2_locked_keys - l2_locked_keys_new
@@ -1563,7 +1563,7 @@ class PrefetchController(StorageControllerInterface):
                 keys = _gather_keys(request.key_groups, bitmaps)
                 if not keys:
                     continue
-                l1_idx = self._get_l2_affinity_manager(l2_idx)
+                l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
                 self._l1_managers[l1_idx].finish_write_and_delete(keys, tag=tag)
                 for key in keys:
                     reserved_objs.pop(key, None)
@@ -1655,7 +1655,7 @@ class PrefetchController(StorageControllerInterface):
         cells_by_l1: dict[int, Bitmap2D] = {}
         retain: dict[ObjectKey, bool] = {}
         for l2_idx, planned in request.key_states.l2_locked_keys.items():
-            l1_idx = self._get_l2_affinity_manager(l2_idx)
+            l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
             keys = _gather_keys(request.key_groups, planned)
             if request.lock_mode == PrefetchLockMode.NO_LOCK:
                 retention = [True] * len(keys)
@@ -1695,16 +1695,23 @@ class PrefetchController(StorageControllerInterface):
             request.allowed_l2_memory_tags,
         )
 
-    def _get_l2_affinity_manager(self, l2_adapter_idx: int) -> int:
-        """Get the L1 manager index that has affinity with the given L2 adapter index.
+    def _get_load_l1(self, l2_adapter_idx: int, lock_mode: PrefetchLockMode) -> int:
+        """Get the index of the L1 manager a request loads into.
 
         Args:
-            l2_adapter_idx: The index of the L2 adapter.
+            l2_adapter_idx: The index of the L2 adapter it loads from.
+            lock_mode: The request's lock mode.
 
         Returns:
-            The index of the L1 manager that has affinity with the given L2 adapter
-            index.
+            Under ``LOCK``, a shadow L1 the adapter can borrow into, if one is
+            configured; else the L1 manager with affinity to the adapter.
         """
+        if lock_mode == PrefetchLockMode.LOCK:
+            config = self._adapter_descriptors[l2_adapter_idx].config
+            borrowed = config.get_borrowed_l1_memory_tags()
+            for l1_idx, manager in self._l1_managers.items():
+                if manager.get_memory_tags() in borrowed:
+                    return l1_idx
         return self._l2_affinity[l2_adapter_idx]
 
     def _poll_load_results(
@@ -1739,7 +1746,7 @@ class PrefetchController(StorageControllerInterface):
             planned = states.l2_locked_keys[adapter_idx]
             loaded = _scatter_bitmaps(planned, result)
             failed = planned - loaded
-            l1_idx = self._get_l2_affinity_manager(adapter_idx)
+            l1_idx = self._get_load_l1(adapter_idx, request.lock_mode)
             l1_manager = self._l1_managers[l1_idx]
 
             loaded_keys = _gather_keys(request.key_groups, loaded)

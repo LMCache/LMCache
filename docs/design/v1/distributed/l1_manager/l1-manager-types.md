@@ -143,7 +143,7 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
   [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)),
-  and `fs_native` in borrow mode on a `"segment": "storage"` shadow
+  and `fs_native` on a `"segment": "storage"` shadow, beside its DRAM L1
   ([file_dma.md](../../multiprocess/object_group_transfer/file_dma.md)).
 
 ## Addressing one L1

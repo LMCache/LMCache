@@ -1,13 +1,12 @@
 # FILE_DMA
 
 `FILE_DMA` reads files into the KV cache at retrieve, so an L2 hit needs no owned
-L1 buffer. It serves `(STORAGE, SHADOW)` L1 views and only reads. `fs_native` with
-`load_mode: "borrow"` binds such views; any adapter can, by giving a view the
-`source` `file://<path>`.
+L1 buffer. It serves `(STORAGE, SHADOW)` L1 views and only reads. Any L2 adapter
+can bind such views, by giving each the `source` `file://<path>`; `fs_native` does.
 
 ```mermaid
 flowchart TD
-  prefetch["Prefetch: bind a view<br/>file path + lease, no I/O"]
+  prefetch["Prefetch (LOCK): bind a view<br/>file path + lease, no I/O"]
   prefetch --> retrieve["Retrieve"] --> device{"Unified memory?"}
   device -- "yes: O_DIRECT read" --> host["Pinned host staging"]
   device -- "no: cuFile read" --> gpu["GPU staging"]
@@ -35,10 +34,18 @@ what fills the staging differs.
 
 ## Borrowing from fs_native
 
-- An adapter has one L1 affinity, so stores need a copy adapter on the same path,
-  listed after the borrower: prefetch takes the lowest index first.
-- The adapters of one directory share their `BorrowedKeys`. `delete` skips a held
-  key, which eviction retries later, and a borrow counts as a use in the copy
-  adapter's policy. A key deleted between lookup and bind is a miss.
-- Another server sharing the directory is not covered: if it deletes a held file,
-  the retrieve fails.
+One adapter uses both L1s; configuring a storage shadow L1 is what turns
+borrowing on.
+
+| Request | L1 | Why |
+|---|---|---|
+| Store | DRAM | It holds the bytes until they are written |
+| Prefetch with `LOCK` (a lookup) | Shadow | The caller will retrieve them |
+| Prefetch with `NO_LOCK` (a warm-up) | DRAM | A view cannot outlive the request's locks |
+
+- Both L1s take the same calls. A copy unlocks its file once loaded; a view keeps
+  it locked, so `delete` skips it, until its last reader calls `finish_read` or
+  the read TTL lapses.
+- A file deleted between lookup and bind is a miss. If something else deletes a
+  locked file, such as another server or adapter, the retrieve fails.
+- An adapter with a serde always copies: its files are not the raw KV bytes.
