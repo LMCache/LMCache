@@ -192,6 +192,7 @@ jobs:
     concurrency:
       group: release-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -277,6 +278,7 @@ jobs:
     concurrency:
       group: release-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write
