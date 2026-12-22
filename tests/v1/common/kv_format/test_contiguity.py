@@ -49,6 +49,7 @@ def test_size_one_dim_does_not_take_the_identity_return() -> None:
 
     out = attempt_permute_to_contiguous_view(tensor)
 
+    assert isinstance(out, torch.Tensor)
     assert out is not tensor
     assert tuple(out.shape) == (2, 7, 1, 3, 4)
     assert out.is_contiguous()
@@ -60,6 +61,7 @@ def test_collapsed_size_one_dims_still_move_innermost() -> None:
 
     out = attempt_permute_to_contiguous_view(tensor)
 
+    assert isinstance(out, torch.Tensor)
     assert tuple(out.shape) == (8, 32, 1, 1)
     assert out.is_contiguous()
 
@@ -73,6 +75,7 @@ def test_tied_size_one_dim_moves_innermost() -> None:
 
     out = attempt_permute_to_contiguous_view(tensor)
 
+    assert isinstance(out, torch.Tensor)
     assert tuple(out.shape) == (4, 196, 1, 128)
     assert out.is_contiguous()
 
@@ -84,6 +87,7 @@ def test_non_contiguous_hnd_leaf_is_permuted() -> None:
 
     out = attempt_permute_to_contiguous_view(nhd)
 
+    assert isinstance(out, torch.Tensor)
     assert out is not nhd
     assert out.data_ptr() == nhd.data_ptr()
     assert tuple(out.shape) == (2, 7, 4, 16, 128)
@@ -98,6 +102,7 @@ def test_zero_element_leaf_keeps_existing_normalization() -> None:
 
     out = attempt_permute_to_contiguous_view(tensor)
 
+    assert isinstance(out, torch.Tensor)
     assert out is not tensor
     assert tuple(out.shape) == (0, 3, 4)
     assert tuple(out.stride()) == (12, 4, 1)
