@@ -31,7 +31,8 @@ EventBus  (async queue + drain thread)
     │                                    (bus health: queue depth, drain
     │                                    lag, drops, subscriber exceptions)
     ├──► L1LoggingSubscriber          → logger.debug(...)
-    ├──► SMLoggingSubscriber          → logger.debug(...)
+    ├──► SMLoggingSubscriber          → logger.debug(...), read
+    │                                    failures as logger.warning(...)
     ├──► MPServerLoggingSubscriber    → logger.debug(...)
     ├──► ExtraStatsLoggingSubscriber  → logger.info(...) (opt-in periodic
     │                                    per-GPU L0<->L1 transfer stats)

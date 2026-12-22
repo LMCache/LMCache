@@ -36,7 +36,12 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -499,12 +504,8 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
 
 
 class _FakeMemoryObj:
-    def __init__(self, shape, l1_manager_id: int = 0):
+    def __init__(self, shape):
         self.tensor = torch.zeros(shape)
-        self._l1_manager_id = l1_manager_id
-
-    def get_l1_manager(self) -> int:
-        return self._l1_manager_id
 
 
 class _FakeStorageManager:
@@ -521,34 +522,35 @@ class _FakeStorageManager:
         self.finished_owners: set[int] = set()
         self.finished_reads: list[ObjectKey] = []
         self.read_owners: list[Any] = []
-        self.deleted: list[ObjectKey] = []
+        self.aborted: list[ObjectKey] = []
+        self.aborted_owners: set[int] = set()
 
     def reserve_write(self, obj_keys, _layout):
+        """Reserve each key in the L1 numbered by its object group."""
         reserved = {}
         for obj_key in obj_keys:
             gid = obj_key.object_group_id
-            obj = _FakeMemoryObj(self._shapes[gid], l1_manager_id=gid)
+            obj = _FakeMemoryObj(self._shapes[gid])
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
-        return reserved
+        return reserved, {k: k.object_group_id for k in reserved}
 
     def finish_write(self, keys, l1_owners):
         self.finished_owners.update(l1_owners[k] for k in keys)
         self.finished_writes.extend(keys)
 
-    def delete_l1_keys(self, keys, force=False):
-        self.deleted.extend(keys)
+    def abort_write(self, keys, l1_owners):
+        self.aborted_owners.update(l1_owners[k] for k in keys)
+        self.aborted.extend(keys)
         for key in keys:
             self.objs.pop(key, None)
-        return len(keys), 0
 
-    @contextmanager
-    def read_prefetched_results(self, obj_keys, l1_owners=None):
+    def unsafe_read(self, obj_keys, l1_owners=None):
         self.read_owners.append(l1_owners)
-        objs = [self.objs[k] for k in obj_keys if k in self.objs]
-        yield objs if len(objs) == len(obj_keys) else []
+        found = [k for k in obj_keys if k in self.objs]
+        return found, [self.objs[k] for k in found]
 
-    def finish_read_prefetched(self, keys, l1_owners=None):
+    def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
 
 
@@ -559,7 +561,7 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     the request's L1 owners."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
-    owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    owners = {_obj_key(1, 0): L1ManagerId(0), _obj_key(1, 1): L1ManagerId(1)}
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,
@@ -627,8 +629,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
 
 
 def test_inline_strategy_group_miss_releases_later_groups() -> None:
-    """A group that misses ends the retrieve without leaving the groups after
-    it read-locked."""
+    """A group that misses ends the retrieve without leaving its read keys or
+    the groups after it read-locked."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -660,13 +662,13 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
         group_keys=missing_first,
     )
     assert ret.success is False
-    assert sm.finished_reads == group_keys[1]
+    assert sm.finished_reads == [_obj_key(1, 0), *group_keys[1]]
 
 
 def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
     """A chunk whose shape disagrees with the reserved object fails the store,
-    and the unwritten reservations are released and deleted -- they must not
-    wedge later writes or surface as garbage cache hits."""
+    and the unwritten reservations are aborted by owner, never admitted --
+    they must not wedge later writes or surface as garbage cache hits."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 4, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -697,10 +699,11 @@ def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
         )
         is False
     )
-    # Every reservation was finished (written or released) and the two
-    # mismatched group-1 objects were deleted rather than left as garbage.
-    assert set(sm.finished_writes) == set(group_keys[0]) | set(group_keys[1])
-    assert set(sm.deleted) == set(group_keys[1])
+    # The written group-0 objects were finished; the two mismatched group-1
+    # reservations were aborted in their own L1 rather than admitted.
+    assert set(sm.finished_writes) == set(group_keys[0])
+    assert set(sm.aborted) == set(group_keys[1])
+    assert sm.aborted_owners == {1}
     assert _obj_key(1, 1) not in sm.objs
     assert _obj_key(2, 1) not in sm.objs
 
@@ -1373,7 +1376,7 @@ class _FakeShmStorageManager(_FakeStorageManager):
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
         self.reserved.extend(obj_keys)
-        return reserved
+        return reserved, dict.fromkeys(reserved, 0)
 
     def finish_write(self, keys, l1_owners):
         self.finished_writes.extend(keys)

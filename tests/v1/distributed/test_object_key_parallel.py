@@ -35,7 +35,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryFormat
 
 # Test helpers
@@ -193,10 +193,10 @@ class TestStorageManagerTPLookup:
                 )
                 for i in range(num_chunks)
             ]
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler-style lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -223,8 +223,8 @@ class TestStorageManagerTPLookup:
             create_object_key(chunk_hash=i, worker_id=0, world_size=world_size)
             for i in range(num_chunks)
         ]
-        reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        reserved_dict, owners = storage_manager.reserve_write(storage_keys, test_layout)
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler-style lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -252,8 +252,8 @@ class TestStorageManagerTPLookup:
             create_object_key(chunk_hash=i, worker_id=1, world_size=world_size)
             for i in range(num_chunks)
         ]
-        reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        reserved_dict, owners = storage_manager.reserve_write(storage_keys, test_layout)
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler-style lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -284,10 +284,10 @@ class TestStorageManagerTPLookup:
                 )
                 for i in range(num_stored_chunks)
             ]
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Request 5 chunks with a scheduler-style lookup (one row per worker)
         rows = create_lookup_key_rows(num_requested_chunks, world_size)
@@ -317,16 +317,20 @@ class TestStorageManagerTPLookup:
             create_object_key(chunk_hash=i, worker_id=0, world_size=world_size)
             for i in range(5)
         ]
-        reserved_dict = storage_manager.reserve_write(storage_keys_w0, test_layout)
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        reserved_dict, owners = storage_manager.reserve_write(
+            storage_keys_w0, test_layout
+        )
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Worker 1 has only 2 chunks
         storage_keys_w1 = [
             create_object_key(chunk_hash=i, worker_id=1, world_size=world_size)
             for i in range(2)
         ]
-        reserved_dict = storage_manager.reserve_write(storage_keys_w1, test_layout)
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        reserved_dict, owners = storage_manager.reserve_write(
+            storage_keys_w1, test_layout
+        )
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Request 5 chunks with a scheduler-style lookup (one row per worker)
         rows = create_lookup_key_rows(5, world_size)
@@ -356,10 +360,10 @@ class TestStorageManagerTPLookup:
                 )
                 for i in range(num_chunks)
             ]
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler-style lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -389,10 +393,10 @@ class TestStorageManagerTPLookup:
                 )
                 for i in range(num_chunks)
             ]
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler-style lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -430,14 +434,14 @@ class TestStorageManagerTPStoreRetrieve:
         key_w1 = create_object_key(chunk_hash=100, worker_id=1, world_size=world_size)
 
         # Store worker 0's data
-        reserved_dict0 = storage_manager.reserve_write([key_w0], test_layout)
+        reserved_dict0, owners0 = storage_manager.reserve_write([key_w0], test_layout)
         assert len(reserved_dict0) == 1
-        storage_manager.finish_write(list(reserved_dict0), l1_owners_of(reserved_dict0))
+        storage_manager.finish_write(list(reserved_dict0), owners0)
 
         # Store worker 1's data
-        reserved_dict1 = storage_manager.reserve_write([key_w1], test_layout)
+        reserved_dict1, owners1 = storage_manager.reserve_write([key_w1], test_layout)
         assert len(reserved_dict1) == 1
-        storage_manager.finish_write(list(reserved_dict1), l1_owners_of(reserved_dict1))
+        storage_manager.finish_write(list(reserved_dict1), owners1)
 
         # Prefetch to secure both entries
         handle = storage_manager.submit_prefetch_task(
@@ -446,11 +450,11 @@ class TestStorageManagerTPStoreRetrieve:
         _ = storage_manager.query_prefetch_status(handle)
 
         # Both should be retrievable independently
-        with storage_manager.read_prefetched_results([key_w0]) as objs:
-            assert len(objs) == 1
+        _, objs = storage_manager.unsafe_read([key_w0])
+        assert len(objs) == 1
 
-        with storage_manager.read_prefetched_results([key_w1]) as objs:
-            assert len(objs) == 1
+        _, objs = storage_manager.unsafe_read([key_w1])
+        assert len(objs) == 1
 
     def test_tp2_retrieve_specific_worker(self, storage_manager, test_layout):
         """
@@ -467,10 +471,8 @@ class TestStorageManagerTPStoreRetrieve:
                 )
                 for i in range(3)
             ]
-            reserved_dict = storage_manager.reserve_write(keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
-            )
+            reserved_dict, owners = storage_manager.reserve_write(keys, test_layout)
+            storage_manager.finish_write(list(reserved_dict), owners)
             all_keys.extend(keys)
 
         # Prefetch to secure all entries
@@ -484,16 +486,16 @@ class TestStorageManagerTPStoreRetrieve:
             create_object_key(chunk_hash=i, worker_id=0, world_size=world_size)
             for i in range(3)
         ]
-        with storage_manager.read_prefetched_results(keys_w0) as objs:
-            assert len(objs) == 3
+        _, objs = storage_manager.unsafe_read(keys_w0)
+        assert len(objs) == 3
 
         # Retrieve only worker 1's data
         keys_w1 = [
             create_object_key(chunk_hash=i, worker_id=1, world_size=world_size)
             for i in range(3)
         ]
-        with storage_manager.read_prefetched_results(keys_w1) as objs:
-            assert len(objs) == 3
+        _, objs = storage_manager.unsafe_read(keys_w1)
+        assert len(objs) == 3
 
 
 # ==============================================================================
@@ -521,8 +523,8 @@ class TestTPEdgeCases:
             create_object_key(chunk_hash=i, worker_id=0, world_size=world_size)
             for i in range(num_chunks)
         ]
-        reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        reserved_dict, owners = storage_manager.reserve_write(storage_keys, test_layout)
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Lookup should find all chunks
         handle = storage_manager.submit_prefetch_task(
@@ -536,8 +538,8 @@ class TestTPEdgeCases:
         assert found_count == num_chunks
 
         # Retrieve should work
-        with storage_manager.read_prefetched_results(storage_keys) as objs:
-            assert len(objs) == num_chunks
+        _, objs = storage_manager.unsafe_read(storage_keys)
+        assert len(objs) == num_chunks
 
     def test_large_world_size_tp8(self, storage_manager, test_layout):
         """
@@ -557,10 +559,10 @@ class TestTPEdgeCases:
                 for i in range(num_chunks)
             ]
             all_keys.extend(storage_keys)
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Scheduler lookup: one key row per worker
         rows = create_lookup_key_rows(num_chunks, world_size)
@@ -580,8 +582,8 @@ class TestTPEdgeCases:
                 )
                 for i in range(num_chunks)
             ]
-            with storage_manager.read_prefetched_results(worker_keys) as objs:
-                assert len(objs) == num_chunks
+            _, objs = storage_manager.unsafe_read(worker_keys)
+            assert len(objs) == num_chunks
 
     def test_all_workers_same_chunk_different_keys(self, storage_manager, test_layout):
         """
@@ -601,9 +603,9 @@ class TestTPEdgeCases:
         assert len(set(storage_keys)) == world_size
 
         # Store all keys
-        reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
+        reserved_dict, owners = storage_manager.reserve_write(storage_keys, test_layout)
         assert len(reserved_dict) == world_size
-        storage_manager.finish_write(list(reserved_dict), l1_owners_of(reserved_dict))
+        storage_manager.finish_write(list(reserved_dict), owners)
 
         # Lookup all keys
         handle = storage_manager.submit_prefetch_task(
@@ -621,9 +623,9 @@ class TestTPEdgeCases:
             worker_key = create_object_key(
                 chunk_hash=chunk_hash, worker_id=worker_id, world_size=world_size
             )
-            with storage_manager.read_prefetched_results([worker_key]) as objs:
-                assert len(objs) == 1
-                assert objs[0] is not None
+            _, objs = storage_manager.unsafe_read([worker_key])
+            assert len(objs) == 1
+            assert objs[0] is not None
 
 
 # ==============================================================================
@@ -659,10 +661,10 @@ class TestTPIntegration:
                 )
                 for i in range(stored_chunks)
             ]
-            reserved_dict = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(
-                list(reserved_dict), l1_owners_of(reserved_dict)
+            reserved_dict, owners = storage_manager.reserve_write(
+                storage_keys, test_layout
             )
+            storage_manager.finish_write(list(reserved_dict), owners)
 
         # Step 3: Scheduler lookup, one key row per worker
         rows = create_lookup_key_rows(requested_chunks, world_size)
@@ -684,10 +686,10 @@ class TestTPIntegration:
                 )
                 for i in range(stored_chunks)
             ]
-            with storage_manager.read_prefetched_results(storage_keys) as objs:
-                assert len(objs) == stored_chunks
-                for obj in objs:
-                    assert obj is not None
+            _, objs = storage_manager.unsafe_read(storage_keys)
+            assert len(objs) == stored_chunks
+            for obj in objs:
+                assert obj is not None
 
     def test_concurrent_tp2_stores(self, storage_manager, test_layout):
         """
@@ -704,8 +706,8 @@ class TestTPIntegration:
                 )
                 for i in range(num_chunks)
             ]
-            reserved = storage_manager.reserve_write(storage_keys, test_layout)
-            storage_manager.finish_write(list(reserved), l1_owners_of(reserved))
+            reserved, owners = storage_manager.reserve_write(storage_keys, test_layout)
+            storage_manager.finish_write(list(reserved), owners)
             results[worker_id] = len(reserved)
 
         # Run stores concurrently

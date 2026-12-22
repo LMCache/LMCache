@@ -7,7 +7,7 @@ Could be implemented by native code in the future
 """
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, get_args
 import enum
@@ -16,9 +16,11 @@ import enum
 from lmcache.v1.common.api import MemoryLayoutDesc as MemoryLayoutDesc
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.identity import ObjectKeyIdentity as ObjectKeyIdentity
 from lmcache.v1.common.identity import validate_identity_tags as validate_identity_tags
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import L1ManagerId as L1ManagerId
 
 if TYPE_CHECKING:
     # First Party
@@ -58,6 +60,13 @@ UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.unfull_chunk"
 """``extra_attributes`` flag on the key of an unfull chunk (the trailing
 partial chunk of a prompt); see :func:`is_unfull_chunk` and
 :func:`is_l1_only`."""
+
+REPLACES_UNFULL_CHUNK_ATTRIBUTE = "_lmcache_internal.replaces_unfull_chunk"
+"""``extra_attributes`` entry on an unfull chunk's key: the ``chunk_hash``
+(bytes) of the older unfull chunk it replaces, one its own request read and
+no lookup asks for again. The unfull-chunk L1's eviction policy evicts that
+key first once this one is written. The old key has the same identity but
+for the hash."""
 
 
 def _lookup_kv_ranks(
@@ -174,6 +183,7 @@ class MemoryResidency(str, enum.Enum):
     read the bytes into a device region of their own."""
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class MemoryTags:
     """The intrinsic memory properties of an L1 manager or an L2 adapter.
@@ -329,6 +339,7 @@ class CapacitySnapshot:
     modules: tuple["ModuleMemoryCapacity", ...]
 
 
+@frozen_interface
 @dataclass(frozen=True, init=False)
 class ObjectKey:
     """
@@ -631,6 +642,7 @@ class KeyListPage:
     verbatim to the next call to fetch the next page."""
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class GroupedObjectKeys:
     """The object keys of one ``(object group, kv rank)`` row of a prefetch.
@@ -672,6 +684,7 @@ class GroupedObjectKeys:
             )
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchTaskSpec:
     """A prefetch request: which objects to make resident in L1, and how.
@@ -691,8 +704,40 @@ class PrefetchTaskSpec:
         held_bytes: L1 bytes the caller's lookup already holds read-locked
             from an earlier leg. They are not counted against this request,
             since they stay locked until it has run.
+        on_lookup_finished: Called once, as soon as the lookup phase of the
+            request is finished, with one argument: one bitmap per key group,
+            in ``key_groups`` order, where a set bit means that object key
+            was found (in an allowed L1 manager or an allowed L2 adapter).
+            ``None`` reports nothing.
+        on_prefetch_finished: Called once, as soon as the prefetch phase is
+            finished and the result can be queried, with two arguments. The
+            first is one bitmap per key group, in ``key_groups`` order, where
+            a set bit means that object is now in L1
+            (``PrefetchResult.hit_cells``). The second is the L1 owners
+            mapping (``PrefetchResult.l1_owners``): each key the request holds
+            read-locked, mapped to the id of the L1 manager holding it. It is
+            empty under ``NO_LOCK``. ``None`` reports nothing.
 
     Note:
+        The completion callbacks must not block and must not call back into
+        the StorageManager in a way that waits on the prefetch controller
+        (adding or removing an L2 adapter, closing). Until a callback
+        returns, the controller serves no other request, and
+        ``query_prefetch_status`` and ``abandon_prefetch_task`` calls from
+        other threads wait. A caller should not assume which thread runs a
+        callback.
+
+        No callback is called once ``abandon_prefetch_task`` has returned
+        for the task, nor for a task still in progress when the
+        StorageManager closes. A request that fails inside the controller
+        (an internal error, not an abandon) is reported as a miss: each
+        callback not called yet is called with all-zero bitmaps and no
+        owners. An exception raised by a callback is logged and does not
+        affect the request or the controller.
+
+        The callbacks are not recorded in traces: a replayed request has
+        none.
+
         Every key group holds the same number of keys (``group_size``). The
         groups may be listed in any order; the prefetch result is reported
         per group, in the same order as ``key_groups``.
@@ -709,6 +754,10 @@ class PrefetchTaskSpec:
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
     held_bytes: int = 0
+    on_lookup_finished: Callable[[list["Bitmap"]], None] | None = None
+    on_prefetch_finished: (
+        Callable[[list["Bitmap"], dict[ObjectKey, L1ManagerId]], None] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if not self.key_groups:
@@ -736,6 +785,7 @@ class PrefetchTaskSpec:
         return {row.object_group_id: row.layout_desc for row in self.key_groups}
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchHandle:
     """Opaque handle returned by ``StorageManager.submit_prefetch_task``.
@@ -761,7 +811,15 @@ class PrefetchHandle:
     """Sliding-window size of every key group of the request, in group
     order; ``FULL_ATTENTION_WINDOW_CHUNKS`` for a full-attention group."""
 
+    # The key rows of a LOCK task, each with the read locks it takes per
+    # hit key. Only the StorageManager reads them, to release a finished
+    # task it abandons. Not traced: a decoded handle has none.
+    _key_groups: tuple[GroupedObjectKeys, ...] = field(
+        default=(), repr=False, compare=False
+    )
 
+
+@frozen_interface
 @dataclass(frozen=True)
 class PrefetchResult:
     """The outcome of a prefetch task, one bitmap per key group of the task.
@@ -785,7 +843,7 @@ class PrefetchResult:
     l1_hit_cells: list["Bitmap"]
     l2_hit_cells: list["Bitmap"]
     found_cells: "list[Bitmap] | None" = None
-    l1_owners: dict[ObjectKey, int] = field(default_factory=dict)
+    l1_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
     """Runtime manager IDs holding this request's retained read locks.
 
     These process-local IDs match MemoryObj ownership and read/write completion;

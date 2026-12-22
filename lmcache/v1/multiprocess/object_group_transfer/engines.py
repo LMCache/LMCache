@@ -14,7 +14,12 @@ import enum
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -58,8 +63,7 @@ class TransferEngine(enum.Enum):
     NVME_UMA_DMA = "nvme_uma_dma"
     """Storage-backed object: a file read into host memory the GPU shares."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
+    """Object a peer owns: a transfer-channel read into GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -77,9 +81,9 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 
 
 class _L1TagLookup(AttachedDMA):
-    """The storage manager's L1 tags by id, held with the DMA contexts."""
+    """The memory tags of the server's L1s, held with the DMA contexts."""
 
-    def __init__(self, l1_memory_tags: Mapping[int, MemoryTags]) -> None:
+    def __init__(self, l1_memory_tags: Mapping[L1ManagerId, MemoryTags]) -> None:
         self.l1_memory_tags = l1_memory_tags
 
     def close(self) -> None:
@@ -103,8 +107,8 @@ def select_engine(
         L1 owns (host memory).
 
     Raises:
-        LookupError: The storage manager has no L1 with the owner's id.
-        KeyError: No engine moves objects with the L1's tags.
+        KeyError: The server has no L1 with the owner's id, or no engine
+            moves objects with the L1's tags.
     """
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
@@ -140,7 +144,7 @@ def stage(
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
@@ -156,39 +160,45 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    l1_memory_tags: Mapping[int, MemoryTags],
+    l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
 ) -> None:
-    """Build and attach one context per engine.
+    """Build and attach GPU DMA and each engine the server's L1s select.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.
 
     Args:
         cache_context: A cache context without DMA contexts.
-        l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
-            storage manager; select_engine looks objects' L1s up in it.
+        l1_memory_tags: The memory tags of the server's L1s by L1 manager
+            id; select_engine looks an object's L1 up in it.
 
     Raises:
         ValueError: If an L1's engine needs unified memory the device lacks.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
+    engines = {TransferEngine.GPU_DMA} | {
+        ENGINE_BY_MEMORY_TAGS[tags]
+        for tags in l1_memory_tags.values()
+        if tags in ENGINE_BY_MEMORY_TAGS
+    }
     device = cache_context.device
-    for tags in l1_memory_tags.values():
-        engine = ENGINE_BY_MEMORY_TAGS.get(tags)
-        if engine is None or not DMA_CONTEXT_TYPES[engine].needs_unified_memory:
+    for engine in engines:
+        if not DMA_CONTEXT_TYPES[engine].needs_unified_memory:
             continue
         spec = get_device_spec(device.type)
         if spec is None or not spec.has_unified_memory(device):
             raise ValueError(
-                f"A {tags.segment.value} {tags.residency.value} L1 needs unified "
-                f"memory, which {device} does not have. Use a DRAM or GDS L1"
+                f"{engine.name} needs unified memory, which {device} does not "
+                "have. Replace the L1 that selects it with a DRAM or GDS L1"
             )
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
+            if engine not in engines:
+                continue
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
@@ -261,7 +271,7 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
             queued on return.
     """

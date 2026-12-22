@@ -29,6 +29,7 @@ class LMCacheLookupOperation:
     total_hit_tokens: Optional[int] = None
     locks_held: bool = False
     lock_start: int = 0
+    full_hit_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)

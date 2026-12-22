@@ -48,6 +48,7 @@ def _make_worker_adapter(
         adapter._health_event.set()
     # A non-None sentinel makes _ensure_heartbeat_started a no-op.
     adapter._heartbeat = cast(HeartbeatThread, object())
+    adapter._engine_warming_up = False
     # Rank 1 of two replicas holding only a replicated group is not a writer.
     adapter.engine_group_infos = [EngineGroupInfo(0, (0,), tp_replicas=2)]
     adapter.parallel_strategy = SimpleNamespace(  # type: ignore[assignment]
