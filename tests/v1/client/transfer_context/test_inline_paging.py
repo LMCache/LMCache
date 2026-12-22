@@ -27,8 +27,13 @@ CHUNK = [torch.full(SHAPE, float(i)) for i in range(5)]
 class _Client:
     """Records pages and answers retrieve pages from ``chunks``."""
 
-    def __init__(self, groups: list[tuple[list[int], list[torch.Tensor]]] | None):
+    def __init__(
+        self,
+        groups: list[tuple[list[int], list[torch.Tensor]]] | None,
+        chunks: list[torch.Tensor] = CHUNK,
+    ):
         self.groups = groups
+        self.chunks = chunks
         self.pages: list[tuple[int, int, bytes]] = []
 
     def commit_store(self, _key, _iid, data, start, count) -> MessagingFuture:
@@ -39,7 +44,7 @@ class _Client:
         self.pages.append((start, count, b""))
         end = start + count if count else 5
         if self.groups is None:
-            data = encode_tensors(CHUNK[start:end])
+            data = encode_tensors(self.chunks[start:end])
         else:
             data = encode_grouped_tensors(
                 [
@@ -144,3 +149,20 @@ def test_retrieve_of_chunks_in_another_layout_is_a_miss(
     ctx = _ctx(_Client([([0, 1, 2, 3, 4], CHUNK)]), shape, dtype)
     expected = [(torch.Size(shape), dtype, 5)]
     assert ctx.prepare_retrieve_multigroup(cast(Any, None), 1, expected) is None
+
+
+def test_retrieve_with_a_later_page_in_another_layout_is_a_miss() -> None:
+    # Each chunk is stored as its own object, so the pages of one retrieve can
+    # come from engines with different layouts. Pages that decoded before the
+    # failing one must not be returned.
+    mixed = CHUNK[:2] + [torch.full((2, 2, 8), float(i)) for i in range(2, 5)]
+
+    client = _Client(None, mixed)
+    assert _ctx(client).prepare_retrieve(cast(Any, None), 1, 5) is None
+    assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 2)]
+
+    client = _Client([([0, 1, 2, 3, 4], mixed)])
+    ctx = _ctx(client)
+    expected = [(torch.Size(SHAPE), torch.float32, 5)]
+    assert ctx.prepare_retrieve_multigroup(cast(Any, None), 1, expected) is None
+    assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 2)]

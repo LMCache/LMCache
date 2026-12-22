@@ -29,9 +29,9 @@ logger = init_logger(__name__)
 # limits; 64-256 MiB pages measured as fast as one message.
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
 
-_LAYOUT_MISMATCH = (
-    "Retrieved inline chunks do not match this engine's registered KV layout; "
-    "treating the retrieve as a miss"
+_UNDECODABLE = (
+    "Retrieved inline chunks could not be decoded for this engine's registered "
+    "KV layout; treating the retrieve as a miss"
 )
 
 
@@ -163,8 +163,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
                 block IDs and blocks-per-chunk geometry.
 
         Returns:
-            Chunks on hit, or None on miss/timeout. A payload that does not
-            match the registered layout is a miss as well.
+            Chunks on hit, or None on miss/timeout. A payload that cannot be
+            decoded for the registered layout is a miss as well.
         """
         shape = self.metadata.layout_desc.shapes[0]
         dtype = self.metadata.layout_desc.dtypes[0]
@@ -183,9 +183,10 @@ class EngineDrivenContextInline(EngineDrivenContext):
                 )
             except ValueError:
                 # Engines sharing a server can store one key in different KV
-                # layouts. Such chunks cannot be loaded here; report a miss
-                # like any other failed retrieve instead of failing the worker.
-                logger.exception(_LAYOUT_MISMATCH)
+                # layouts, and a payload can be malformed. Neither can be
+                # loaded here; report a miss like any other failed retrieve
+                # instead of failing the worker.
+                logger.exception(_UNDECODABLE)
                 return None
         return chunks
 
@@ -226,8 +227,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
 
         Returns:
             Per group ``(chunk_indices, tensors)`` on hit, or None on
-            miss/timeout. A payload that does not match ``expected`` is a
-            miss as well.
+            miss/timeout. A payload that cannot be decoded as ``expected`` is
+            a miss as well.
         """
         firsts = first_chunks or [0] * len(expected)
         num_chunks = max((count for _, _, count in expected), default=0)
@@ -250,8 +251,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
             try:
                 page = decode_grouped_tensors(data, expected=expected)
             except ValueError:
-                # As in ``prepare_retrieve``: another layout is a miss.
-                logger.exception(_LAYOUT_MISMATCH)
+                # As in ``prepare_retrieve``: an undecodable page is a miss.
+                logger.exception(_UNDECODABLE)
                 return None
             for (indices, tensors), (page_indices, page_tensors) in zip(
                 merged, page, strict=True
