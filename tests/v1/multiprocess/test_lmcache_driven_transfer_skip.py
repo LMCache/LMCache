@@ -12,6 +12,7 @@
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call
+import threading
 
 # Third Party
 import pytest
@@ -499,6 +500,8 @@ def test_primary_returns_before_history_is_published(
             worker.lazy_offload = False
             worker_adapter = object.__new__(LMCacheMPWorkerAdapter)
             worker.worker_adapter = worker_adapter
+            worker_adapter._health_event = threading.Event()
+            worker_adapter._health_event.set()
             worker_adapter.history_receipts = set()
             worker_adapter._pinned_store_futures = {}
             worker_adapter._ended_pins = []
