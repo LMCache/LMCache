@@ -328,13 +328,14 @@ methods:
 - ``submit_prefetch_task()`` / ``query_prefetch_status()`` -- Async lookup +
   L2 prefetch. ``query_prefetch_status()`` is non-blocking and returns
   ``None`` while the L2 prefetch is still in flight.
-- ``wait_prefetch_status()`` -- Blocking alternative to polling
-  ``query_prefetch_status()``: waits on a controller condition variable
-  until the prefetch result is published (or a timeout expires).
-  L1-only prefetches return immediately. Used by the
-  ``WAIT_PREFETCH_STATUS`` RPC to avoid busy-polling on the load path.
-- ``read_prefetched_results()`` / ``finish_read_prefetched()`` -- Read
-  prefetched data from L1 with automatic lock management.
+  To be notified instead of polling, set the ``on_lookup_finished`` and
+  ``on_prefetch_finished`` callbacks of the ``PrefetchTaskSpec``; they run on
+  the prefetch controller's thread, or on the submitting thread for an
+  L1-only prefetch. The ``WAIT_PREFETCH_STATUS`` RPC waits on
+  ``on_prefetch_finished`` to avoid busy-polling on the load path.
+- ``unsafe_read()`` / ``finish_read()`` -- Read prefetched data from L1
+  under the read locks the prefetch took, then release exactly the keys
+  that were read.
 
 See :doc:`multi_l1` for the internal write-placement and ownership foundations.
 Normal serving still uses one L1.
@@ -465,11 +466,11 @@ RETRIEVE Flow
     vLLM                MPCacheServer          StorageManager         L1Manager
      |                       |                       |                    |
      |---RETRIEVE(key)------>|                       |                    |
-     |                       |--read_prefetched------>|                    |
+     |                       |--unsafe_read---------->|                    |
      |                       |                       |--unsafe_read------>|
-     |                       |                       |<--memory_objs------|
+     |                       |<--read keys, objs-----|<--memory_objs------|
      |                       |  (CPU->GPU copy)      |                    |
-     |                       |--finish_read_prefetch->|                    |
+     |                       |--finish_read---------->|                    |
      |                       |                       |--finish_read------>|
      |<--event_handle--------|                       |                    |
 

@@ -9,6 +9,9 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    # Third Party
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
     # First Party
     from lmcache.v1.common.utils import LayoutHints
 
@@ -43,7 +46,10 @@ def _is_mla_spec(spec: Any) -> bool:
     """Return whether the KV cache spec is a vLLM MLA spec (one latent head,
     held in full on every TP rank). Checked by class name like
     :func:`_is_attention_spec`."""
-    return any(cls.__name__ == "MLAAttentionSpec" for cls in type(spec).__mro__)
+    return any(
+        cls.__name__ in ("MLAAttentionSpec", "SlidingWindowMLASpec")
+        for cls in type(spec).__mro__
+    )
 
 
 def is_scratch_spec(spec: Any) -> bool:
@@ -250,15 +256,41 @@ def group_layer_specs(group: Any) -> dict[str, Any]:
     return {name: spec for name in group.layer_names}
 
 
-def group_specs(group: Any) -> list[Any]:
-    """Return the distinct KV cache specs of a vLLM KV cache group.
+def model_kv_cache_groups(
+    kv_cache_config: KVCacheConfig | None,
+) -> Sequence[KVCacheGroup]:
+    """Return KV cache groups for model-wide metadata decisions.
 
-    On new vLLM this is ``distinct_specs``: under pipeline parallelism a group
-    projected onto a stage can hold none of its layers in ``kv_cache_specs``.
+    Args:
+        kv_cache_config: vLLM's resolved KV cache config, or None.
+
+    Returns:
+        Groups in engine group ID order. Older vLLM provides stage-projected
+        groups whose spec metadata still describes the whole group.
+    """
+    if kv_cache_config is None:
+        return ()
+    return (
+        getattr(kv_cache_config, "global_kv_cache_groups", ())
+        or kv_cache_config.kv_cache_groups
+    )
+
+
+def group_specs(group: Any) -> list[Any]:
+    """Return the specs carried by a vLLM KV cache group.
+
+    Args:
+        group: A vLLM KV cache group, possibly projected onto a PP stage.
+
+    Returns:
+        The older whole-group ``distinct_specs`` when present, or specs for
+        the layers in this group. Use :func:`model_kv_cache_groups` when the
+        decision needs specs across all PP stages.
     """
     specs = getattr(group, "kv_cache_specs", None)
     if isinstance(specs, dict):
-        return list(group.distinct_specs)
+        distinct_specs = getattr(group, "distinct_specs", None)
+        return list(specs.values() if distinct_specs is None else distinct_specs)
     spec = group.kv_cache_spec
     inner = getattr(spec, "kv_cache_specs", None)
     if isinstance(inner, dict):
@@ -310,6 +342,29 @@ def group_mamba_cache_mode(group: Any, spec: Any) -> str:
     return "align" if getattr(params, "enable_prefix_caching", False) else "none"
 
 
+def model_has_mamba_layers(kv_cache_config: KVCacheConfig | None) -> bool:
+    """Return whether the model uses Mamba KV state on any pipeline stage.
+
+    Args:
+        kv_cache_config: vLLM's resolved KV cache config, or None.
+
+    Returns:
+        Whether a whole-model group contains Mamba. On older vLLM, keep
+        honoring the cache config's Mamba flag alongside its group specs.
+    """
+    if kv_cache_config is None:
+        return False
+    if not getattr(kv_cache_config, "global_kv_cache_groups", ()) and getattr(
+        kv_cache_config, "has_mamba_layers", False
+    ):
+        return True
+    return any(
+        _is_mamba_spec(spec)
+        for group in model_kv_cache_groups(kv_cache_config)
+        for spec in group_specs(group)
+    )
+
+
 def vllm_mamba_cache_mode(vllm_config: Any, kv_cache_config: Any) -> str:
     """Return vLLM's engine-wide Mamba cache mode.
 
@@ -330,11 +385,7 @@ def vllm_mamba_cache_mode(vllm_config: Any, kv_cache_config: Any) -> str:
     cache_config = vllm_config.cache_config
     if hasattr(cache_config, "mamba_cache_mode"):
         return cache_config.mamba_cache_mode
-    if kv_cache_config is None or not any(
-        _is_mamba_spec(spec)
-        for group in kv_cache_config.kv_cache_groups
-        for spec in group_specs(group)
-    ):
+    if not model_has_mamba_layers(kv_cache_config):
         return "none"
     return "align" if cache_config.enable_prefix_caching else "none"
 

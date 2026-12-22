@@ -113,15 +113,16 @@ def test_lookup_early_exit_preserves_registered_token_hasher(
                 "model-a", 1, None, list(range(100)), start=0, end=0, request_id="req-1"
             )
             module.lookup(short_key, tp_size=1)
-            assert module.query_prefetch_status("req-1") == 0
+            assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
             store_key = IPCCacheServerKey.from_token_ids(
                 "model-a", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-1"
             )
             expected = TokenHasher(chunk_size, "blake3").compute_packed_chunk_hashes(
                 store_key.token_bytes
             )
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-a", 1)
             assert [
-                k.chunk_hash for k in ctx.resolve_obj_keys(store_key, [0])[0]
+                k.chunk_hash for k in ctx.resolve_obj_keys(store_key, [0], hasher)[0]
             ] == expected
         finally:
             module.close()
@@ -139,8 +140,8 @@ def test_engine_driven_inline_transfer_uses_registered_token_hasher(
     ):
         mgr = storage_mgr.return_value
         mgr.is_multi_l1 = False
-        mgr.reserve_write.return_value = {}
-        mgr.read_prefetched_results.return_value.__enter__.return_value = []
+        mgr.reserve_write.return_value = ({}, {})
+        mgr.unsafe_read.return_value = ([], [])
         ctx = _context(chunk_size=256)
         module = EngineDrivenTransferModule(ctx)
         try:
@@ -180,7 +181,10 @@ def test_engine_driven_inline_transfer_uses_registered_token_hasher(
             module.prepare_retrieve(key, instance_id=1)
             ctx.session_manager.remove("req-ed")
             assert module.commit_retrieve(key, instance_id=1) is True
-            assert [k.chunk_hash for k in ctx.resolve_obj_keys(key, [0])[0]] == expected
+            hasher = ctx.layout_desc_registry.get_token_hasher("model-b", 1)
+            assert [
+                k.chunk_hash for k in ctx.resolve_obj_keys(key, [0], hasher)[0]
+            ] == expected
         finally:
             module.close()
             ctx.close()

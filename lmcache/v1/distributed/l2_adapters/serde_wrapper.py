@@ -39,6 +39,7 @@ import threading
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     KeyListPage,
     MemoryLayoutDesc,
     MemoryTags,
@@ -244,6 +245,20 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         return self._inner.query_lookup_and_lock_result(task_id)
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        return self._inner.submit_lookup_and_lock_2d_task(key_groups, skip)
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        return self._inner.query_lookup_and_lock_2d_result(task_id, key_groups)
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         self._inner.submit_unlock(keys)

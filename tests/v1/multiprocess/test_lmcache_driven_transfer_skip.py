@@ -18,9 +18,11 @@ import pytest
 
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+    ContextEntry,
     LMCacheDrivenTransferModule,
     all_null_chunk_masks,
 )
@@ -160,11 +162,12 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     cache_context.max_batch_size = 8
 
     event_backend = MagicMock()
-    entry = SimpleNamespace(
+    entry = ContextEntry(
         cache_context=cache_context,
         model_name="m",
+        world_size=1,
         event_backend=event_backend,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
     )
     module.get_and_touch_context_entry = MagicMock(return_value=entry)
 
@@ -227,14 +230,15 @@ def _make_checkpoint_module(
     # Keep recording the copies made through the replacement context.
     context.transfer_object_group = entry.cache_context.transfer_object_group
     entry.cache_context = context
-    entry.chunk_size = 2
+    entry.token_hasher = TokenHasher(2)
     module.context.default_chunk_size = 1
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
-    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
-        key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
-    }
+    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: (
+        {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys},
+        dict.fromkeys(keys, 0),
+    )
     monkeypatch.setattr(
         mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
     )
@@ -345,7 +349,7 @@ def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
 
     # Full-attention group reads all 5 keys; mamba group reads only the last.
@@ -374,7 +378,7 @@ def test_retrieve_full_attention_only_reads_everything(monkeypatch):
         instance_id=1,
         gpu_block_ids=[[1, 2, 3]],
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
     assert read_calls == [["g0c0", "g0c1", "g0c2"]]
     _grp, mem = transfer_calls[0]
@@ -408,7 +412,7 @@ def test_retrieve_never_reads_aux_groups(monkeypatch):
         instance_id=1,
         gpu_block_ids=gpu_block_ids,
         event_ipc_handle=b"x",
-    )
+    ).result()
     assert ok is True
 
     # Recurrent group reads its one-block window; attention reads everything;
@@ -422,9 +426,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     cache_context = module.get_and_touch_context_entry(1).cache_context
     cache_context.hold_imported_event.return_value = 7
     owners = {"g0c0": 10, "g0c1": 10, "g1c1": 20}
-    completion = [(10, ["g0c0", "g0c1"]), (20, ["g1c1"])]
     module.context.get_read_owners.return_value = owners
-    module.context.storage_manager.prepare_read_completion.return_value = completion
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     cache_context.transfer_object_group.side_effect = RuntimeError(
@@ -437,17 +439,16 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
         1,
         [[1, 2], [0, 3]],
         b"producer",
-    )
+    ).result()
     assert not ok
     assert reads == [["g0c0", "g0c1"]]
-    module.context.storage_manager.prepare_read_completion.assert_called_once_with(
-        ["g0c0", "g0c1", "g1c1"], owners
-    )
+    # Every retained key is released with the prefetch owners, including the
+    # group the failed transfer never reached.
     assert callback.call_args_list == [
         call(cache_context.cupy_stream, "release_imported_event", (1, 7)),
-        call(cache_context.cupy_stream, "finish_read_by_owner", completion),
+        call(cache_context.cupy_stream, "finish_read", owners),
     ]
-    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+    module.context.storage_manager.finish_read.assert_not_called()
 
 
 def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
@@ -469,8 +470,8 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
             1,
             [[1, 2]],
             b"producer",
-        )
-    assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
+        ).result()
+    assert "finish_read" not in [c.args[1] for c in callback.call_args_list]
 
 
 def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
@@ -592,7 +593,8 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     def reserve_write(keys, layout, is_temporary=False):
         reserved.append((list(keys), is_temporary))
-        return {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        objects = {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        return objects, dict.fromkeys(keys, 0)
 
     module.context.storage_manager.reserve_write.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []
@@ -699,8 +701,8 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
 def test_store_writes_no_unfull_chunk_when_the_server_does_not_store_them(
     monkeypatch,
 ):
-    """Under the ``skip_l1`` store policy nothing would free a tail from L1, so
-    the tail is not written; the full chunks of the same store still are."""
+    """Without an unfull-chunk L1 the server stores no tails, so the tail is
+    not written; the full chunks of the same store still are."""
     module, reserved, unfull_transfers = _make_unfull_store_module(
         monkeypatch, [["g0c0", "g0u"], ["g1c0", "g1u"]]
     )
@@ -753,7 +755,7 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
 
     monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
 
-    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x")
+    _handle, ok = module.retrieve(_unfull_key(), 1, [[4], [5], [6]], b"x").result()
 
     assert ok is True
     assert read_calls == [["g0u", "g1u"]]
@@ -788,7 +790,7 @@ def test_retrieve_does_not_write_a_null_lead_block(monkeypatch):
     monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
 
     # Three tokens in two blocks: group 0's lead block is the null block.
-    _handle, ok = module.retrieve(_unfull_key(), 1, [[0, 5], [6, 7]], b"x")
+    _handle, ok = module.retrieve(_unfull_key(), 1, [[0, 5], [6, 7]], b"x").result()
 
     assert ok is True
     assert transfers == [([[5], [6, 7]], [0, 0], [0, 1])] * 2

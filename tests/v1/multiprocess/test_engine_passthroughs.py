@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, call
 import pytest
 
 # First Party
+from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.multiprocess import server
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     ContextEntry,
     LMCacheDrivenTransferModule,
@@ -28,12 +30,13 @@ def test_storage_manager_returns_context_storage_manager() -> None:
 def test_cache_contexts_unwraps_entries_from_gpu_transfer_module() -> None:
     gpu0, gpu1 = MagicMock(name="gpu_ctx_0"), MagicMock(name="gpu_ctx_1")
     gpu_transfer = MagicMock(spec=LMCacheDrivenTransferModule)
+    token_hasher = TokenHasher(256)
     gpu_transfer.context_entries_snapshot.return_value = {
         0: ContextEntry(
-            cache_context=gpu0, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu0, model_name="m", world_size=1, token_hasher=token_hasher
         ),
         7: ContextEntry(
-            cache_context=gpu1, model_name="m", world_size=1, chunk_size=256
+            cache_context=gpu1, model_name="m", world_size=1, token_hasher=token_hasher
         ),
     }
 
@@ -67,13 +70,23 @@ def test_clear_raises_without_management_module() -> None:
         engine.clear()
 
 
-def test_close_reverses_module_order_before_releasing_context() -> None:
+def test_close_reverses_module_order_then_releases_context_then_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transfer channel is deleted last: cache contexts and peer adapters
+    hold registrations on it until the modules and the context closed."""
     calls = MagicMock()
     dependency, dependent, context = MagicMock(), MagicMock(), MagicMock()
     calls.attach_mock(dependency.close, "dependency")
     calls.attach_mock(dependent.close, "dependent")
     calls.attach_mock(context.close, "context")
+    monkeypatch.setattr(server, "delete_transfer_channel_context", calls.channel)
 
     MPCacheServer(context, [dependency, dependent]).close()
 
-    assert calls.mock_calls == [call.dependent(), call.dependency(), call.context()]
+    assert calls.mock_calls == [
+        call.dependent(),
+        call.dependency(),
+        call.context(),
+        call.channel(),
+    ]

@@ -51,13 +51,17 @@ from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
 )
-from tests.v1.distributed.utils import should_use_lazy_alloc, single_row_spec
+from tests.v1.distributed.utils import (
+    should_use_lazy_alloc,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 if not torch_dev.is_available():
     pytest.skip(
@@ -140,7 +144,7 @@ def lend_keys(
 ) -> tuple[BorrowingMockL2Adapter, dict[ObjectKey, int]]:
     """Store ``keys`` at a borrowing mock's fake owner and borrow them through a
     LOCK prefetch; return the borrower and the read owners the caller must
-    release with ``finish_read_prefetched``."""
+    release with ``finish_read``."""
     layout = make_layout()
     adapter = adapter_by_id(sm, adapter_id)
     assert isinstance(adapter, BorrowingMockL2Adapter)
@@ -158,8 +162,7 @@ def lend_keys(
     adapter.submit_store_task(keys, objs)
     assert wait_for_condition(lambda: all(adapter.debug_has_key(k) for k in keys))
     handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
-    assert sm.wait_prefetch_status(handle, timeout=5.0)
-    result = sm.query_prefetch_status(handle)
+    result = wait_for_prefetch_result(sm, handle, timeout=5.0)
     assert result is not None
     assert result.hit_cells[0].count_leading_ones() == len(keys)
     assert adapter.get_local_borrow_count() == len(keys)
@@ -358,8 +361,8 @@ class TestStorageManagerRuntimeAdapters:
 
             layout = make_layout()
             keys = [make_object_key(i) for i in range(4)]
-            ret = sm.reserve_write(keys, layout)
-            sm.finish_write(list(ret), l1_owners_of(ret))
+            ret, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(list(ret), owners)
 
             assert wait_for_condition(
                 lambda: all(adapter.debug_has_key(k) for k in keys),  # type: ignore
@@ -483,8 +486,8 @@ class TestStorageManagerRuntimeAdapters:
 
             layout = make_layout()
             keys = [make_object_key(i) for i in range(3)]
-            ret = sm.reserve_write(keys, layout)
-            sm.finish_write(list(ret), l1_owners_of(ret))
+            ret, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(list(ret), owners)
 
             assert wait_for_condition(
                 lambda: all(adapter.debug_has_key(k) for k in keys),  # type: ignore
@@ -570,7 +573,7 @@ class TestStorageManagerRuntimeAdapters:
                 sm.delete_l2_adapter(adapter_id, timeout=5.0)
             assert adapter_id not in active_adapter_ids(sm)
             assert adapter.get_local_borrow_count() == 2
-            sm.finish_read_prefetched(keys, l1_owners=owners)
+            sm.finish_read(keys, l1_owners=owners)
             sm.delete_l2_adapter(adapter_id, timeout=5.0)
             assert adapter.get_local_borrow_count() == 0
             assert wait_for_condition(lambda: adapter.debug_get_locked_key_count() == 0)

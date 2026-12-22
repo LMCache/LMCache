@@ -35,6 +35,7 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    PrefetchStatus,
     RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -565,7 +566,7 @@ def test_scheduler_reset_cache_keeps_lookups_in_flight(
 
     assert adapter.reset_cache() is True
 
-    client.query_prefetch_status.return_value = ready_future(512)
+    client.query_prefetch_status.return_value = ready_future(PrefetchStatus(512))
     client.lookup.return_value.set_result(None)
     assert adapter.check_lookup_result("req-1") == 512
 
@@ -1490,6 +1491,31 @@ def test_failed_receive_request_ids(
     assert adapter.get_failed_request_ids() == set()
 
 
+@pytest.mark.parametrize("unhealthy", [False, True])
+def test_failed_retrieve_does_not_report_skipped_prefix_blocks(
+    fake_adapter, unhealthy: bool
+) -> None:
+    adapter, _, _ = fake_adapter
+    adapter.transfer_ctx = MagicMock()
+    future = adapter.transfer_ctx.submit_retrieve.return_value
+    future.query.return_value = True
+    future.result.return_value = False
+    if unhealthy:
+        FakeHeartbeatThread.start_hook = lambda hb: hb.health_event.clear()
+    op = LoadStoreOp(
+        token_bytes=pack_token_ids(list(range(64))),
+        block_ids=[[3, 4, 5, 6]],
+        start=0,
+        end=64,
+        skip_first_n_tokens=32,
+    )
+
+    adapter.submit_retrieve_request("req-1", op, None)
+
+    assert adapter.get_finished(set())[1] == {"req-1"}
+    assert adapter.get_block_ids_with_load_errors() == {5, 6}
+
+
 def test_failed_full_retrieve_is_recomputed_instead_of_retried_remotely() -> None:
     """A failed full async load must not re-enter remote wait forever."""
     pytest.importorskip("vllm")
@@ -1614,14 +1640,22 @@ def test_heartbeat_lazy_start_wires_callback_before_start(fake_adapter) -> None:
 def test_worker_probes_selected_registration_and_skips_released_kv(
     fake_adapter, monkeypatch: pytest.MonkeyPatch, engine_driven: bool
 ) -> None:
-    """Sleep uses ordinary PING and never treats released KV as missing."""
+    """Active KV is checked directly and sleep uses ordinary PING."""
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
+    client.get_experimental.return_value.result.side_effect = TimeoutError(
+        "capability discovery timed out"
+    )
     if engine_driven:
         adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
     adapter.submit_store_request("start-probe", _op([[0]]), None)
     probe = FakeHeartbeatThread.instances[0].probe_callback
     assert probe is not None
+    client.ping_registered.return_value.result.return_value = True
+    assert probe() is True
+    client.get_experimental.assert_not_called()
+    client.ping_registered.reset_mock()
+
     client.ping_registered.return_value.result.return_value = False
     assert probe() is False
     expected_type = (
@@ -1676,6 +1710,60 @@ def test_worker_rebuilds_context_when_registration_is_missing(
         assert adapter.transfer_ctx is replacement
         old.close.assert_called_once()
         replacement.register.assert_called_once()
+    finally:
+        adapter.shutdown()
+
+
+@pytest.mark.parametrize("probes", [(None, True), (True, True)])
+def test_warmup_heartbeat_does_not_reregister_a_live_registration(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, probes: tuple[bool | None, bool]
+) -> None:
+    """Pings that warmup delays must not export KV memory again."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    results = iter(probes)
+    monkeypatch.setattr(
+        adapter_mod, "probe_worker_registration", lambda *a, **k: next(results)
+    )
+    monkeypatch.setattr(HeartbeatThread, "start", lambda self: None)
+    adapter.start_heartbeat(warming_up=True)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+
+    heartbeat._execute()
+    assert adapter.is_healthy is (probes[0] is True)
+    heartbeat._execute()
+    assert adapter.is_healthy
+    assert len(contexts) == 1
+
+
+def test_warmup_heartbeat_leaves_a_lost_registration_to_the_first_transfer(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker reaped in warmup recomputes its first load, then recovers."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    client = fake_adapter[1]
+    client.ping_registered.return_value.result.side_effect = lambda **kw: (
+        len(contexts) > 1
+    )
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    adapter.start_heartbeat(warming_up=True)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+    try:
+        deadline = time.monotonic() + 5
+        while heartbeat.total_runs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not adapter.is_healthy
+        assert len(contexts) == 1
+
+        # The default interval is 10 s: recovery within 5 s needs the wake.
+        adapter.submit_retrieve_request("first", _op([[0]]), None)
+        contexts[0].submit_retrieve.assert_not_called()
+        assert adapter._health_event.wait(timeout=5)
+        assert len(contexts) == 2
+        adapter.submit_retrieve_request("second", _op([[0]]), None)
+        contexts[1].submit_retrieve.assert_called_once()
     finally:
         adapter.shutdown()
 
@@ -1787,6 +1875,46 @@ def test_unexpected_transfer_error_stays_fatal(fake_adapter) -> None:
         adapter.get_finished({"store"})
 
 
+@pytest.mark.parametrize(
+    "ends_by",
+    ["done", "failed", "not_a_writer", "unhealthy_at_submit", "unhealthy_later"],
+)
+def test_pinned_store_reports_its_pin_once_when_it_ends(
+    fake_adapter, monkeypatch, ends_by: str
+) -> None:
+    """A store that reads pinned blocks reports its pin exactly once, when it
+    ends in any way ``get_finished`` would end it; a store without a pin
+    reports nothing."""
+    adapter, _send_mock, _ = fake_adapter
+    monkeypatch.setattr(adapter, "_ensure_heartbeat_started", lambda: None)
+    monkeypatch.setattr(
+        LMCacheMPWorkerAdapter,
+        "is_kv_writer",
+        property(lambda self: ends_by != "not_a_writer"),
+    )
+    running = MagicMock(name="running")
+    running.query.return_value = False
+    adapter.transfer_ctx = MagicMock()
+    adapter.transfer_ctx.submit_store.side_effect = [
+        _FailedFuture("query") if ends_by == "failed" else running,
+        MagicMock(name="unpinned"),
+    ]
+    if ends_by == "unhealthy_at_submit":
+        adapter._health_event.clear()
+
+    adapter.submit_store_request("req-0", replace(_op([[0]]), pin_id=7), None)
+    adapter.submit_store_request("req-1", _op([[1]]), None)
+
+    if ends_by in ("done", "unhealthy_later"):
+        assert adapter.pop_ended_pins() == []
+        if ends_by == "done":
+            running.query.return_value = True
+        else:
+            adapter._health_event.clear()
+    assert adapter.pop_ended_pins() == [7]
+    assert adapter.pop_ended_pins() == []
+
+
 def test_dropped_retrieve_reported_once_via_healthy_get_finished(
     fake_adapter,
 ) -> None:
@@ -1811,6 +1939,23 @@ def test_dropped_retrieve_reported_once_via_healthy_get_finished(
 
     _ret_stores, finished_retrieves = adapter.get_finished(set())
     assert finished_retrieves == set()
+
+
+def test_polls_with_no_finished_requests_report_each_transfer_once(
+    fake_adapter,
+) -> None:
+    """vLLM polls ``get_finished(set())`` between steps. A finished retrieve
+    is reported on the first poll, and a finished store only once vLLM has
+    reported its request finished."""
+    adapter, _send_mock, _ = fake_adapter
+    adapter.transfer_ctx = MagicMock()
+    adapter.submit_retrieve_request("load", _op([[1]]), MagicMock())
+    adapter.submit_store_request("store", _op([[2]]), MagicMock())
+
+    assert adapter.get_finished(set()) == (set(), {"load"})
+    assert adapter.get_finished(set()) == (set(), set())
+    assert adapter.get_finished({"store"}) == ({"store"}, set())
+    assert adapter.get_finished(set()) == (set(), set())
 
 
 def test_shutdown_stops_heartbeat_before_unregister(fake_adapter) -> None:
