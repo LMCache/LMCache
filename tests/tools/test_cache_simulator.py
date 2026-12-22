@@ -280,21 +280,89 @@ class TestLoadLookupEvents:
         assert events[0]["model_name"] == "A"
         path.unlink()
 
-    def test_max_samples(self):
-        path = self._write_jsonl(
-            [
-                {
-                    "timestamp": float(i),
-                    "chunk_hashes": [],
-                    "seq_len": 0,
-                    "chunk_size": 256,
-                }
-                for i in range(10)
-            ]
+    def test_small_sample_bounds_memory(self, tmp_path: Path) -> None:
+        """A small sample should not keep the entire decoded trace in memory."""
+        path = tmp_path / "events.jsonl"
+        hashes = ["ab" * 16] * 64
+        with path.open("w", encoding="utf-8") as stream:
+            for ts in range(1024, 0, -1):
+                row = {"timestamp": ts, "chunk_hashes": hashes}
+                stream.write(json.dumps(row) + "\n")
+
+        # tracemalloc also sees allocations from unrelated threads in this process.
+        measure = """
+from pathlib import Path
+import json
+import sys
+import tracemalloc
+
+from lmcache.tools.cache_simulator.simulator import load_lookup_events
+
+tracemalloc.start()
+tracemalloc.clear_traces()
+events = load_lookup_events([Path(sys.argv[1])], max_samples=8)
+peak = tracemalloc.get_traced_memory()[1]
+print(json.dumps([peak, [e["timestamp"] for e in events]]))
+"""
+        output = subprocess.check_output(
+            [sys.executable, "-c", measure, str(path)],
+            env=lmcache_subprocess_env(),
+            text=True,
+            timeout=60,
         )
-        events = load_lookup_events([path], max_samples=3)
-        assert len(events) == 3
-        path.unlink()
+        peak_bytes, timestamps = json.loads(output.splitlines()[-1])
+        assert timestamps == list(range(1, 9))
+        # The encoded file alone is over 2 MiB, well above eight decoded rows.
+        assert peak_bytes < path.stat().st_size
+
+    @pytest.mark.parametrize("limit", [None, 0, -1, 3, 10])
+    def test_max_samples_keeps_all(self, tmp_path: Path, limit: int | None) -> None:
+        """Disabled and non-binding limits still return every row in order."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            '{"timestamp": 2}\n{"timestamp": 1}\n{"timestamp": 3}\n',
+            encoding="utf-8",
+        )
+        events = load_lookup_events([path], max_samples=limit)
+        assert [e["timestamp"] for e in events] == [1, 2, 3]
+
+    def test_single_sample_after_malformed_line(self, tmp_path: Path) -> None:
+        """Keep scanning for earlier events and warn even after reaching the limit."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            '{"timestamp": 2}\n{"timestamp": 1}\nnot json\n{"request_id": "zero"}\n',
+            encoding="utf-8",
+        )
+        with pytest.warns(UserWarning, match=r":3: skipping malformed JSON"):
+            events = load_lookup_events([path], max_samples=1)
+        assert events == [{"request_id": "zero"}]
+
+    def test_max_samples_across_files(self, tmp_path: Path) -> None:
+        """Keep the earliest matching events, breaking ties in input order."""
+        first = tmp_path / "lookup_hashes_1.jsonl"
+        second = tmp_path / "lookup_hashes_2.jsonl"
+        first.write_text(
+            '{"timestamp": 0, "model_name": "B"}\n'
+            '{"timestamp": 8, "model_name": "A"}\n'
+            '{"timestamp": 2, "model_name": "A", "request_id": "first"}\n'
+            '{"timestamp": 4, "model_name": "A"}\n'
+            '{"timestamp": 5, "model_name": "A"}\n',
+            encoding="utf-8",
+        )
+        second.write_text(
+            '{"timestamp": 2, "model_name": "A", "request_id": "second"}\n'
+            '{"timestamp": 6, "model_name": "A"}\n'
+            '{"timestamp": 1, "model_name": "A", "request_id": "earliest"}\n',
+            encoding="utf-8",
+        )
+
+        full = load_lookup_events([tmp_path], model="A")
+        assert [e["request_id"] for e in full[:2]] == ["earliest", "first"]
+        for limit in (1, 2, 3, 4, 7, 8):
+            assert (
+                load_lookup_events([tmp_path], model="A", max_samples=limit)
+                == full[:limit]
+            )
 
     @pytest.mark.parametrize(
         "value, limit",

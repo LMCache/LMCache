@@ -123,12 +123,14 @@ def load_lookup_events(
         If given, only events whose ``model_name`` exactly matches this string
         are returned.
     max_samples:
-        If given, truncate the final sorted list to this many events.
+        A positive limit keeps the earliest matching events across all files,
+        with at most twice that many entries in the candidate list. Otherwise,
+        return all matches.
 
     Returns
     -------
     list[dict]
-        Events sorted by ``timestamp`` ascending.
+        Events sorted by ``timestamp`` ascending, with ties in input order.
 
     Raises
     ------
@@ -136,6 +138,14 @@ def load_lookup_events(
         If a matching event has a timestamp that is not a finite number.
     """
     all_events: list[dict[str, Any]] = []
+    limit = max_samples if max_samples is not None and max_samples > 0 else None
+    trim_at = 2 * limit if limit is not None else None
+    cutoff: int | float | None = None
+
+    def sort_and_trim() -> None:
+        all_events.sort(key=lambda e: e.get("timestamp", 0.0))
+        if limit is not None:
+            del all_events[limit:]
 
     for p in paths:
         files: list[Path]
@@ -176,7 +186,13 @@ def load_lookup_events(
                             raise ValueError(
                                 f"{f}:{lineno}: expected a finite numeric timestamp"
                             )
+                        # The retained K precede later ties in stable input order.
+                        if cutoff is not None and timestamp >= cutoff:
+                            continue
                         all_events.append(event)
+                        if trim_at is not None and len(all_events) == trim_at:
+                            sort_and_trim()
+                            cutoff = all_events[-1].get("timestamp", 0.0)
             except OSError as exc:
                 warnings.warn(
                     f"Could not open '{f}': {exc}",
@@ -184,11 +200,7 @@ def load_lookup_events(
                     stacklevel=2,
                 )
 
-    all_events.sort(key=lambda e: e.get("timestamp", 0.0))
-
-    if max_samples is not None and max_samples > 0:
-        all_events = all_events[:max_samples]
-
+    sort_and_trim()
     return all_events
 
 
