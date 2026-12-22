@@ -1704,6 +1704,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             key.end % chunk_size,
             skip_first_n_tokens,
         )
+        # An engine that continues at key.end instead of recomputing the last
+        # token may have dropped the lead block: nothing reads it, and the
+        # null block must not be written.
+        for group, lead in enumerate(lead_blocks):
+            if lead and block_ids[group][0] == self._ctx.null_block_id:
+                block_ids[group] = block_ids[group][lead:]
+                lead_blocks[group] = 0
         # Copied to the GPU only if an object takes the staged path.
         fitted_block_ids = DeferredBlockIds(cache_context, block_ids)
         found_keys, memory_objs = self._ctx.storage_manager.unsafe_read(

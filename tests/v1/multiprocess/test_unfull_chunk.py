@@ -341,12 +341,12 @@ def test_right_aligned_unfull_blocks_round_trip_through_the_copy_op():
 @pytest.mark.parametrize(
     ("num_tokens", "expected_ids", "expected_skip", "expected_lead"),
     [
-        # Window W=8 over blocks of T=4: the next token attends to
-        # [num_tokens - 7, num_tokens), which spans a third block when it
-        # starts in the block before the last two.
+        # Window W=8 over blocks of T=4: recomputing the last token reads
+        # from num_tokens - 8 on, which spans a third block unless the chunk
+        # ends on a block edge.
         (9, [10, 11, 12], 0, 1),
         (10, [10, 11, 12], 0, 1),
-        (11, [11, 12], 0, 0),
+        (11, [10, 11, 12], 0, 1),
         (12, [11, 12], 0, 0),
         (13, [11, 12, 13], 0, 1),
         (3, [10, 10], 1, 0),
@@ -370,6 +370,31 @@ def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
     assert block_ids[0] == expected_ids
     assert skip_blocks == [expected_skip]
     assert lead_blocks == [expected_lead]
+
+
+def test_unfull_chunk_keeps_the_page_an_exact_hit_recomputes_from() -> None:
+    """One 1024-token engine block of 128-token pages under a 128-token window:
+    an exact hit of 255 tokens recomputes token 254, which still reads token
+    127 in the first page."""
+    page_tokens = 128
+    context = cast(
+        BaseCacheContext,
+        SimpleNamespace(
+            lmcache_tokens_per_chunk=1024,
+            calculate_num_blocks=lambda num_tokens, group: num_tokens // page_tokens,
+            kv_layer_groups_manager=SimpleNamespace(
+                num_kernel_groups=1,
+                kernel_groups=[SimpleNamespace(tokens_per_block=page_tokens)],
+                get_subchunk_sw_size_tokens=lambda group: page_tokens,
+            ),
+        ),
+    )
+    block_ids = [list(range(10, 18))]
+
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(context, block_ids, 255)
+
+    assert block_ids == [[10, 11]]
+    assert (skip_blocks, lead_blocks) == ([0], [1])
 
 
 @pytest.mark.parametrize(

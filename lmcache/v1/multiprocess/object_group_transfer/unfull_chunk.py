@@ -40,9 +40,10 @@ def has_unfull_chunk_lead_block(
 
     Notes:
         Such a group keeps only the last window of blocks per chunk. An
-        unfull chunk can end inside a block, and the window of the next token
-        then also needs the block before them (the lead block; NIXL keeps the
-        same ``cdiv(W, T) + 1`` blocks for P/D).
+        unfull chunk can end inside a block, and the window of its last token,
+        which an exact hit recomputes, then also needs the block before them
+        (the lead block; NIXL keeps the same ``cdiv(W, T) + 1`` blocks for
+        P/D).
     """
     return (
         cache_context.kv_layer_groups_manager.get_subchunk_sw_size_tokens(
@@ -200,10 +201,10 @@ def trim_unfull_chunk_block_ids(
         written_blocks = -(-num_tokens // tokens_per_block)
         lead = 0
         if has_unfull_chunk_lead_block(cache_context, kernel_group_id):
-            # The next token attends to [num_tokens - W + 1, num_tokens).
+            # An exact hit recomputes token num_tokens - 1, which reads from
+            # num_tokens - W on.
             window_blocks = (
-                written_blocks
-                - max(0, num_tokens - window_tokens + 1) // tokens_per_block
+                written_blocks - max(0, num_tokens - window_tokens) // tokens_per_block
             )
             lead = int(window_blocks > keep)
         # Trailing pages of a kernel-paged engine block hold no tokens yet.
