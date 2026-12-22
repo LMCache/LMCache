@@ -40,6 +40,13 @@ from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.transport.futures import MessagingStream
 
 _KIND_LOST = "lost"
+# The bus types this channel receives; recovery only waits on these.
+_KV_EVENT_TYPES = (
+    EventType.MP_TOKENS,
+    EventType.L1_WRITE_FINISHED,
+    EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
+    EventType.L1_KEYS_EVICTED,
+)
 _TOKEN_BINDING_CACHE_SIZE = 65536
 _ChunkKey = tuple[str, int, str, tuple[tuple[str, str], ...], bytes]
 
@@ -189,12 +196,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         if not self._kv_events_enabled:
             return
         self._ctx.event_bus.subscribe_drops(self._record_kv_event_loss)
-        for event_type in (
-            EventType.MP_TOKENS,
-            EventType.L1_WRITE_FINISHED,
-            EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
-            EventType.L1_KEYS_EVICTED,
-        ):
+        for event_type in _KV_EVENT_TYPES:
             self._ctx.event_bus.subscribe(event_type, self._record_kv_event)
         register_gauge(
             "lmcache.kv_events",
@@ -380,8 +382,18 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 self._residency.clear()
                 self._announced.clear()
                 self._append_kv_event(_KIND_LOST, "", [])
+            elif not self._discard_until_empty:
+                # A repeat notification for a drop already recorded: the gap it
+                # reports is closed, so re-entering recovery here would discard
+                # events published after the reset, with no marker for them.
+                return
             # Read the drop count before the queue: later overflow stays detectable.
-            self._discard_until_empty = self._ctx.event_bus.queue_depth() > 0
+            # Only subscribed types count: an unsubscribed event is never
+            # delivered here, so it could never establish the empty boundary
+            # and would hold recovery open for good.
+            self._discard_until_empty = (
+                self._ctx.event_bus.queue_depth_of(_KV_EVENT_TYPES) > 0
+            )
 
     def _record_kv_event(self, event: Event) -> None:
         """Translate bus events to ordered records; token bindings precede writes."""

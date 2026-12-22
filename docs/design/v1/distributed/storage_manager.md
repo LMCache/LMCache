@@ -315,8 +315,8 @@ failed close.
 
 Prefetch uses synchronous L1 calls and the existing per-manager lock maps. Its
 policy discards redundant copies and returns `PrefetchResult.l1_owners` for retained
-keys. Each session keeps its own owner map. `read_prefetched_results`,
-`finish_read` and `unsafe_read` take that map as `l1_owners`;
+keys. Each session keeps its own owner map. `unsafe_read` and
+`finish_read` take that map as `l1_owners`;
 with it, each key goes exactly to its owner. Without it a single L1 serves
 every key, as before. With several L1s the storage manager probes them in
 placement order with `unsafe_read` and the first L1 holding the key

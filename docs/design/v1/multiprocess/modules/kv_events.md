@@ -44,10 +44,16 @@ EventBus loss invalidates ownership and announcement state and appends a loss
 marker. Recovery reads the drop count before checking whether the queue is
 empty. If a producer refilled the queue during loss notification, the module
 discards queued events through an observed empty boundary, including the final
-event that establishes that boundary. Any overflow after that observation has
-a newer count and triggers another reset. A surviving queued completion cannot
-reconstruct readiness across a dropped eviction. Every required object must
-subsequently report a committed copy before another Stored is emitted.
+event that establishes that boundary. Only the types this channel subscribes to
+count towards that boundary: an event it never receives cannot establish one,
+so counting it would hold recovery open for good. Any overflow after that
+observation has a newer count and triggers another reset. Only an advanced
+count enters recovery: the bus dispatches its queue before notifying, so
+recovery can end inside that drain, and a repeat notification for the same
+overflow would otherwise discard events published after the reset. A surviving
+queued completion cannot reconstruct readiness across a dropped eviction. Every
+required object must subsequently report a committed copy before another Stored
+is emitted.
 
 ## Token bindings
 
