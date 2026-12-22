@@ -2,15 +2,13 @@ name: Build and Publish to PyPI
 
 on:
     # Trigger the workflow on push to the dev and any release branches,
-    # and on release tag pushes / GitHub release publication.
+    # and on GitHub release publication (not tag push, avoiding duplicate runs).
     # Per-PR verification lives in test.yml, code_quality_checks.yml, and
     # pr_full_build.yml — this workflow is the release pipeline.
     push:
         branches:
             - dev
             - "release-**"
-        tags:
-            - "v*"
     release:
         types:
             - published

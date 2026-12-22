@@ -2,14 +2,11 @@
 """Release state machine, monotonic version resolution, and manifest tools."""
 
 # Standard
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Any
-import argparse
 import json
 import re
-import sys
 
 MANIFEST_START = "<!-- RELEASE_MANIFEST_START -->"
 MANIFEST_END = "<!-- RELEASE_MANIFEST_END -->"
@@ -49,22 +46,6 @@ def _pr_triggers_minor(pr: dict[str, Any]) -> str | None:
     if BREAKING_BODY_RE.search(body):
         return f"PR #{pr.get('number', '?')} BREAKING CHANGE footer"
     return None
-
-
-def _load_json_file(path: Path) -> dict[str, Any]:
-    """Read and parse a UTF-8 JSON object from disk.
-
-    Args:
-        path: Path to the JSON file.
-
-    Returns:
-        Decoded dictionary from ``path``.
-
-    Raises:
-        OSError: If the file cannot be read.
-        json.JSONDecodeError: If the file does not contain valid JSON.
-    """
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 class ReleaseState(str, Enum):
@@ -710,8 +691,6 @@ def reconcile_active_rc(
     pypi_published: bool,
     docker_published: bool,
     older_rc_tags: list[str] | None = None,
-    retry_count: int = 0,
-    max_retries: int = 3,
 ) -> ReconcilePlan:
     """Inspect only the active RC for missing targets; older RCs stay superseded.
 
@@ -723,12 +702,10 @@ def reconcile_active_rc(
         pypi_published: Whether PyPI has the active RC artifacts.
         docker_published: Whether Docker Hub has the active RC manifest.
         older_rc_tags: Older RC tag names marked superseded.
-        retry_count: Number of prior reconcile attempts for ``active_rc_tag``.
-        max_retries: Threshold at which to alert rather than retry.
 
     Returns:
         ``ReconcilePlan`` indicating ``NONE``, ``RETRY_ACTIVE_RC``,
-        ``ALERT_MAX_RETRIES``, or ``HARD_FAIL_SHA_CONFLICT``.
+        or ``HARD_FAIL_SHA_CONFLICT``.
     """
     superseded = sorted(older_rc_tags or [])
     if not active_rc_tag:
@@ -765,18 +742,6 @@ def reconcile_active_rc(
             active_rc_tag=active_rc_tag,
             superseded_tags=superseded,
             reason="Active RC artifacts are complete.",
-        )
-
-    if retry_count >= max_retries:
-        return ReconcilePlan(
-            action="ALERT_MAX_RETRIES",
-            active_rc_tag=active_rc_tag,
-            missing_targets=missing,
-            superseded_tags=superseded,
-            reason=(
-                f"Active RC {active_rc_tag} missing {missing} reached "
-                f"max_retries={max_retries}"
-            ),
         )
 
     return ReconcilePlan(
@@ -847,8 +812,6 @@ def plan_rc_cycle(
     pre_release_exists: bool = True,
     pypi_published: bool = True,
     docker_published: bool = True,
-    retry_count: int = 0,
-    max_retries: int = 3,
     explicit_regeneration: bool = False,
 ) -> CyclePlan:
     """Compute the deterministic action plan for an automated RC cycle.
@@ -893,8 +856,6 @@ def plan_rc_cycle(
         pypi_published=pypi_published,
         docker_published=docker_published,
         older_rc_tags=[t for t in all_rc_tags if t != active_rc_tag],
-        retry_count=retry_count,
-        max_retries=max_retries,
     )
     if reconcile.action == "HARD_FAIL_SHA_CONFLICT":
         target_ver = (
@@ -994,10 +955,12 @@ def _validate_promote_manifest(
             f"latest stable {stable_latest.base_str()}"
         )
     if newest_rc_tag and candidate_rc_tag != newest_rc_tag:
-        errors.append(
-            f"Candidate {candidate_rc_tag} is not the newest RC tag "
-            f"({newest_rc_tag}); promote the latest RC or cut a new one"
-        )
+        newest_parsed = ReleaseTag.parse(newest_rc_tag)
+        if newest_parsed.to_stable() == rc_tag.to_stable():
+            errors.append(
+                f"Candidate {candidate_rc_tag} is not the newest RC tag "
+                f"({newest_rc_tag}); promote the latest RC or cut a new one"
+            )
     if manifest is None:
         errors.append("promote_stable requires a valid Draft release manifest")
         return errors
@@ -1100,7 +1063,6 @@ def validate_promotion_candidate(
     trusted_branch_contains_sha: bool,
     existing_stable_tag_sha: str | None = None,
     manifest: dict[str, Any] | None = None,
-    revoked_candidates: list[str] | None = None,
     newest_rc_tag: str | None = None,
 ) -> CandidateValidationResult:
     """Validate candidate RC tag, Draft match, branch ancestry, and SHA integrity.
@@ -1115,7 +1077,6 @@ def validate_promotion_candidate(
         trusted_branch_contains_sha: Whether ``approved_sha`` descends into dev.
         existing_stable_tag_sha: Commit SHA if stable tag already exists.
         manifest: Existing release manifest dict, or None.
-        revoked_candidates: List of revoked RC tag names.
         newest_rc_tag: Newest active RC tag name; required to match on promote.
 
     Returns:
@@ -1164,9 +1125,6 @@ def validate_promotion_candidate(
 
     if not trusted_branch_contains_sha:
         errors.append(f"Approved SHA {approved_norm} is not in trusted branch history")
-
-    if candidate_rc_tag in set(revoked_candidates or []):
-        errors.append(f"Candidate {candidate_rc_tag} has been revoked")
 
     if draft_target_version:
         try:
@@ -1219,42 +1177,3 @@ def validate_promotion_candidate(
         approved_sha=approved_norm,
         errors=errors,
     )
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for release cycle planning and candidate validation.
-
-    Args:
-        argv: Optional argument list overriding ``sys.argv[1:]``.
-
-    Returns:
-        Zero on valid plan/candidate, non-zero on validation or SHA conflict.
-
-    Raises:
-        OSError: If the JSON input file cannot be read.
-        json.JSONDecodeError: If the JSON input file is malformed.
-    """
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_plan = sub.add_parser("plan", help="Compute RC cycle plan from JSON state.")
-    p_plan.add_argument("--input", type=Path, required=True)
-
-    p_val = sub.add_parser("validate-candidate", help="Validate promotion candidate.")
-    p_val.add_argument("--input", type=Path, required=True)
-
-    args = parser.parse_args(argv)
-    payload = _load_json_file(args.input)
-
-    if args.cmd == "plan":
-        result = plan_rc_cycle(**payload)
-        print(json.dumps(asdict(result), indent=2))
-        return 1 if result.decision.startswith("HARD_FAIL") else 0
-
-    val_result = validate_promotion_candidate(**payload)
-    print(json.dumps(asdict(val_result), indent=2))
-    return 0 if val_result.valid else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

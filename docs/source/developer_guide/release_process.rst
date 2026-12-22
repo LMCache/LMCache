@@ -133,13 +133,14 @@ RC vs. Stable Quality Gates
 ---------------------------
 
 - **Minimum RC Gate:** Evaluates required checks on the exact ``target_sha``.
-  Built-in defaults are ``Build main`` and ``Check code quality`` (overridable
-  via ``vars.RC_REQUIRED_CHECKS``).
+  Built-in defaults are ``Build main / Build artifacts (amd64)`` and
+  ``Run code quality checks / Check code quality`` (overridable via
+  ``vars.RC_REQUIRED_CHECKS``).
 
   - Missing or pending required checks wait up to a bounded timeout (default
-    **2400 s / 40 minutes**, matching CUDA build duration; overridable via
-    ``vars.RC_WAIT_TIMEOUT_SEC``) so freshly merged ``dev`` commits wait for CI
-    registration instead of blocking immediately.
+    **9000 s / 150 minutes**, matching full ``dev`` build duration; overridable
+    via ``vars.RC_WAIT_TIMEOUT_SEC``) so freshly merged ``dev`` commits wait
+    for CI registration instead of blocking immediately.
   - Skipped required checks (for example path-filtered docs-only commits) pass
     with a warning so RC cuts are not permanently blocked.
   - ``rc-publish`` re-evaluates the required checks under the concurrency lock
@@ -173,10 +174,10 @@ RC vs. Stable Quality Gates
        reported as non-blocking warnings in the Step Summary and manifest
        instead of leaving the release in ``STABLE_PARTIAL``.
 
-  5. ``stable-promote`` currently uses bounded polling (up to 3600 s) to wait
-     for ``publish.yml`` completion; decoupling post-publish verification into a
-     ``workflow_run`` listener is planned as a follow-up to eliminate runner
-     idle time.
+  5. ``stable-promote`` currently uses bounded polling (up to 18000 s / 5 h) to
+     wait for ``publish.yml`` completion; decoupling post-publish verification
+     into a ``workflow_run`` listener is planned as a follow-up to eliminate
+     runner idle time.
   6. When ``resume_stable`` detects that any of the five PyPI packages is
      already ``PRESENT`` or ``UNKNOWN``, it refuses blind
      ``gh run rerun --failed`` so operators reconcile artifacts before retrying.
@@ -209,7 +210,7 @@ The workflow keeps operational configuration intentionally small:
     array of required RC checks. When unset, built-in defaults apply; explicit
     empty or malformed values fail closed.
   - ``RC_WAIT_TIMEOUT_SEC`` *(optional override)*: positive integer timeout in
-    seconds for RC gate polling (default ``2400``).
+    seconds for RC gate polling (default ``9000``).
   - ``RELEASE_AI_ENDPOINT`` *(optional override)*: HTTPS chat-completions
     endpoint URL (default ``https://api.openai.com/v1/chat/completions``).
   - ``RELEASE_AI_MODEL`` *(optional override)*: AI model name (default

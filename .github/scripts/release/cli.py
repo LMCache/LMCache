@@ -2,6 +2,7 @@
 """CLI entry points for automated RC and manual stable release jobs."""
 
 # Standard
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 import argparse
@@ -32,7 +33,9 @@ from .notes_and_draft import (
 )
 from .registry import RegistryStatus
 from .state_and_version import (
+    MANIFEST_START,
     CandidateValidationResult,
+    CyclePlan,
     ReleaseState,
     ReleaseTag,
     detect_unfinished_stable,
@@ -49,7 +52,7 @@ from .state_and_version import (
 logger = logging.getLogger(__name__)
 
 RC_WAIT_TIMEOUT_SEC = DEFAULT_RC_WAIT_TIMEOUT_SEC
-STABLE_PUBLISH_WAIT_SEC = 3600
+STABLE_PUBLISH_WAIT_SEC = 18000
 VALID_MODES = frozenset({"dry_run", "run_rc", "promote_stable", "resume_stable"})
 DOCKER_MAIN_REPO = "lmcache/vllm-openai"
 PYPI_RELEASE_PACKAGES = (
@@ -167,14 +170,16 @@ def _require_maintainer_actor(repo: str, actor: str, context: str) -> str | None
 
 
 def _extract_auto_notes(body: str | None) -> str:
-    """Extract existing AUTO_NOTES content verbatim for resume_stable."""
+    """Extract existing release notes verbatim for ``resume_stable``."""
     if not body:
         return ""
-    if AUTO_NOTES_START not in body or AUTO_NOTES_END not in body:
-        return ""
-    start = body.index(AUTO_NOTES_START) + len(AUTO_NOTES_START)
-    end = body.index(AUTO_NOTES_END)
-    return body[start:end].strip() if end >= start else ""
+    if AUTO_NOTES_START in body and AUTO_NOTES_END in body:
+        start = body.index(AUTO_NOTES_START) + len(AUTO_NOTES_START)
+        end = body.index(AUTO_NOTES_END)
+        return body[start:end].strip() if end >= start else ""
+    if MANIFEST_START in body:
+        return body[: body.index(MANIFEST_START)].strip()
+    return body.strip()
 
 
 def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
@@ -367,6 +372,16 @@ def resolve_and_validate_promotion(
         )
     manifest = _safe_parse_manifest((target_rel or {}).get("body"))
     draft_ver = _release_target_base_version(target_rel)
+    effective_newest_rc = newest_rc_tag
+    if mode == "promote_stable" and draft_ver and draft_ver == cand_base:
+        same_base_rcs = [
+            parsed
+            for tname in tags
+            for parsed in (_parse_rc_or_none(tname),)
+            if parsed and parsed.base_str() == draft_ver
+        ]
+        if same_base_rcs:
+            effective_newest_rc = max(same_base_rcs).tag_name()
     val = validate_promotion_candidate(
         action=mode,
         candidate_rc_tag=cand_tag,
@@ -377,7 +392,7 @@ def resolve_and_validate_promotion(
         draft_target_version=draft_ver,
         existing_stable_tag_sha=tags.get(stable_tag),
         manifest=manifest,
-        newest_rc_tag=newest_rc_tag,
+        newest_rc_tag=effective_newest_rc,
     )
     return cand_tag, app_sha, target_rel, manifest, val
 
@@ -766,6 +781,21 @@ def _authorize_manual_rc_plan(
     return None
 
 
+@dataclass(frozen=True)
+class PlanContext:
+    """Typed context passed from RC plan collection to output emission."""
+
+    plan: CyclePlan
+    recover_missing: bool
+    gate_sha: str
+    should_cut_rc: bool
+    decision: str
+    next_rc_tag: str
+    target_sha: str
+    target_version: str
+    prev_rc_tag: str
+
+
 def _collect_rc_plan_and_prs(
     *,
     repo: str,
@@ -778,11 +808,12 @@ def _collect_rc_plan_and_prs(
     published_stable: dict[str, Any] | None,
     registries: dict[str, list[str]] | None,
     effective_frozen: bool,
+    explicit_regeneration: bool,
     pre_ok: bool,
     pypi_ok: bool,
     docker_ok: bool,
     prs_out: Path,
-) -> dict[str, Any]:
+) -> PlanContext:
     """Collect PR metadata and compute the RC cycle plan (including recovery)."""
     override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
     confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "").lower() == "true"
@@ -851,30 +882,31 @@ def _collect_rc_plan_and_prs(
         pre_release_exists=pre_ok,
         pypi_published=pypi_ok,
         docker_published=docker_ok,
+        explicit_regeneration=explicit_regeneration,
     )
     if recover_missing and active_rc and active_rc_sha:
-        return {
-            "plan": plan,
-            "recover_missing": True,
-            "gate_sha": active_rc_sha,
-            "should_cut_rc": True,
-            "decision": "RECOVER_RC_PRERELEASE",
-            "next_rc_tag": str(active_rc),
-            "target_sha": str(active_rc_sha),
-            "target_version": ReleaseTag.parse(active_rc).base_str(),
-            "prev_rc_tag": prev_rc_ref if prev_rcs else "",
-        }
-    return {
-        "plan": plan,
-        "recover_missing": False,
-        "gate_sha": plan.target_sha,
-        "should_cut_rc": plan.should_cut_rc,
-        "decision": plan.decision,
-        "next_rc_tag": plan.next_rc_tag or "",
-        "target_sha": plan.target_sha,
-        "target_version": plan.target_version,
-        "prev_rc_tag": plan.prev_rc_tag or "",
-    }
+        return PlanContext(
+            plan=plan,
+            recover_missing=True,
+            gate_sha=active_rc_sha,
+            should_cut_rc=True,
+            decision="RECOVER_RC_PRERELEASE",
+            next_rc_tag=str(active_rc),
+            target_sha=str(active_rc_sha),
+            target_version=ReleaseTag.parse(active_rc).base_str(),
+            prev_rc_tag=prev_rc_ref if prev_rcs else "",
+        )
+    return PlanContext(
+        plan=plan,
+        recover_missing=False,
+        gate_sha=plan.target_sha,
+        should_cut_rc=plan.should_cut_rc,
+        decision=plan.decision,
+        next_rc_tag=plan.next_rc_tag or "",
+        target_sha=plan.target_sha,
+        target_version=plan.target_version,
+        prev_rc_tag=plan.prev_rc_tag or "",
+    )
 
 
 def _parse_rc_or_none(tag_name: str) -> ReleaseTag | None:
@@ -892,14 +924,14 @@ def _emit_rc_plan_outputs(
     event_name: str,
     active_rc: str | None,
     draft_rel: dict[str, Any] | None,
-    ctx: dict[str, Any],
+    ctx: PlanContext,
     rc_gate: GateResult,
     plan_warnings: list[str],
     plan_out: Path,
 ) -> None:
     """Write RC plan summaries, artifact JSON, and GitHub Actions outputs."""
-    plan = ctx["plan"]
-    if plan.reconcile.action == "RETRY_ACTIVE_RC" and not ctx["recover_missing"]:
+    plan = ctx.plan
+    if plan.reconcile.action == "RETRY_ACTIVE_RC" and not ctx.recover_missing:
         _write_step_summary(
             [
                 f"### Active RC Missing Artifacts — `{active_rc}`",
@@ -909,24 +941,22 @@ def _emit_rc_plan_outputs(
                 f"run for `{active_rc}` before cutting a new RC.",
             ]
         )
-    if ctx["should_cut_rc"] and rc_gate.verdict != "PASS":
+    if ctx.should_cut_rc and rc_gate.verdict != "PASS":
         _write_step_summary(
             _render_rc_blocked_summary(
-                candidate_tag=ctx["next_rc_tag"] or f"v{ctx['target_version']}",
-                target_sha=ctx["target_sha"],
+                candidate_tag=ctx.next_rc_tag or f"v{ctx.target_version}",
+                target_sha=ctx.target_sha,
                 verdict=rc_gate.verdict,
                 checks=rc_gate.details.get("checks", {}),
                 blockers=rc_gate.blockers,
             )
         )
-    if event_name == "issues" and (
-        not ctx["should_cut_rc"] or rc_gate.verdict != "PASS"
-    ):
+    if event_name == "issues" and (not ctx.should_cut_rc or rc_gate.verdict != "PASS"):
         _write_step_summary(
             [
                 "### `cut-rc` Did Not Publish",
                 "",
-                f"- Decision: `{ctx['decision']}` (RC gate: `{rc_gate.verdict}`)",
+                f"- Decision: `{ctx.decision}` (RC gate: `{rc_gate.verdict}`)",
                 "- **Next action:** Remove and re-add the `cut-rc` label on "
                 "the Release Tracking Issue once ready to retry.",
             ]
@@ -934,16 +964,16 @@ def _emit_rc_plan_outputs(
 
     plan_payload = {
         "mode": mode,
-        "decision": ctx["decision"],
-        "should_cut_rc": ctx["should_cut_rc"],
+        "decision": ctx.decision,
+        "should_cut_rc": ctx.should_cut_rc,
         "rc_gate_verdict": rc_gate.verdict,
         "rc_gate_blockers": rc_gate.blockers,
         "latest_stable": plan.latest_stable,
         "notes_base_ref": plan.latest_stable,
-        "target_version": ctx["target_version"],
-        "next_rc_tag": ctx["next_rc_tag"],
-        "target_sha": ctx["target_sha"],
-        "prev_rc_tag": ctx["prev_rc_tag"],
+        "target_version": ctx.target_version,
+        "next_rc_tag": ctx.next_rc_tag,
+        "target_sha": ctx.target_sha,
+        "prev_rc_tag": ctx.prev_rc_tag,
         "warnings": plan_warnings + rc_gate.warnings,
         "reconcile": {
             "action": plan.reconcile.action,
@@ -957,15 +987,15 @@ def _emit_rc_plan_outputs(
     _write_github_output(
         {
             "mode": mode,
-            "decision": ctx["decision"],
-            "should_cut_rc": "true" if ctx["should_cut_rc"] else "false",
+            "decision": ctx.decision,
+            "should_cut_rc": "true" if ctx.should_cut_rc else "false",
             "rc_gate_verdict": rc_gate.verdict,
             "latest_stable": plan.latest_stable,
             "notes_base_ref": plan.latest_stable,
-            "target_version": ctx["target_version"],
-            "next_rc_tag": ctx["next_rc_tag"],
-            "target_sha": ctx["target_sha"],
-            "prev_rc_tag": ctx["prev_rc_tag"],
+            "target_version": ctx.target_version,
+            "next_rc_tag": ctx.next_rc_tag,
+            "target_sha": ctx.target_sha,
+            "prev_rc_tag": ctx.prev_rc_tag,
             "is_dry_run": "true" if mode == "dry_run" else "false",
             "draft_release_id": str((draft_rel or {}).get("id") or ""),
             "tracker_issue_number": os.environ.get("ISSUE_NUMBER", "").strip(),
@@ -1013,13 +1043,18 @@ def cmd_plan(
         return auth_rc
 
     _warn_draft_rc_drift(draft_rel, active_rc)
+    is_manual_rc = mode == "run_rc" and event_name in {"issues", "workflow_dispatch"}
     ctrl = parse_release_control((draft_rel or {}).get("body"))
-    try:
-        tracker_skipped = _tracker_has_skip_label(repo, target_version=draft_ver_hint)
-    except ValueError as exc:
-        _write_step_summary(["### Release Tracker Conflict", "", f"- {exc}"])
-        print(str(exc), file=sys.stderr)
-        return 1
+    tracker_skipped = False
+    if not is_manual_rc:
+        try:
+            tracker_skipped = _tracker_has_skip_label(
+                repo, target_version=draft_ver_hint
+            )
+        except ValueError as exc:
+            _write_step_summary(["### Release Tracker Conflict", "", f"- {exc}"])
+            print(str(exc), file=sys.stderr)
+            return 1
 
     plan_warnings: list[str] = []
     pypi_all = registry.probe_pypi_versions("lmcache")
@@ -1047,7 +1082,8 @@ def cmd_plan(
         registries={"pypi": pypi_all.versions}
         if pypi_all.status == RegistryStatus.PRESENT
         else None,
-        effective_frozen=ctrl.freeze_rc or tracker_skipped,
+        effective_frozen=False if is_manual_rc else (ctrl.freeze_rc or tracker_skipped),
+        explicit_regeneration=is_manual_rc,
         pre_ok=pre_ok,
         pypi_ok=pypi_ok,
         docker_ok=docker_ok,
@@ -1055,9 +1091,9 @@ def cmd_plan(
     )
     rc_gate = _poll_rc_gate(
         repo=repo,
-        gate_sha=ctx["gate_sha"],
+        gate_sha=ctx.gate_sha,
         req_checks=parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS")),
-        should_wait=(mode != "dry_run") and bool(ctx["should_cut_rc"]),
+        should_wait=(mode != "dry_run") and ctx.should_cut_rc,
         wait_timeout_sec=_resolve_rc_wait_timeout_sec(),
     )
     _emit_rc_plan_outputs(
@@ -1306,7 +1342,8 @@ def _check_rc_publish_preconditions(
         return 1
 
     event_name = os.environ.get("EVENT_NAME", "")
-    if event_name in {"issues", "workflow_dispatch"}:
+    is_manual_rc = event_name in {"issues", "workflow_dispatch"}
+    if is_manual_rc:
         actor = os.environ.get("ACTOR", "").strip()
         actor_err = _require_maintainer_actor(
             repo, actor, f"manual RC publish ({event_name})"
@@ -1314,18 +1351,18 @@ def _check_rc_publish_preconditions(
         if actor_err:
             print(actor_err, file=sys.stderr)
             return 1
-
-    if parse_release_control((draft_rel or {}).get("body")).freeze_rc:
-        print("Draft is frozen; aborting RC creation under lock.")
-        return 0
-    draft_ver_hint = _release_target_base_version(draft_rel)
-    for ver_check in sorted({v for v in (draft_ver_hint, target_version) if v}):
-        if _tracker_has_skip_label(repo, target_version=ver_check):
-            print(
-                f"Release Tracking Issue for v{ver_check} has skip label; "
-                "aborting RC creation under lock."
-            )
+    else:
+        if parse_release_control((draft_rel or {}).get("body")).freeze_rc:
+            print("Draft is frozen; aborting RC creation under lock.")
             return 0
+        draft_ver_hint = _release_target_base_version(draft_rel)
+        for ver_check in sorted({v for v in (draft_ver_hint, target_version) if v}):
+            if _tracker_has_skip_label(repo, target_version=ver_check):
+                print(
+                    f"Release Tracking Issue for v{ver_check} has skip label; "
+                    "aborting RC creation under lock."
+                )
+                return 0
 
     rc_gate = evaluate_rc_gate(
         ci_results=github_api.collect_ci_results(repo, target_sha),
@@ -1642,19 +1679,8 @@ def _finalize_stable_release(
                 file=sys.stderr,
             )
             return 1
-        final_body = merge_draft_dashboard(
-            existing_body=fresh_rel.get("body"),
-            target_version=target_version,
-            auto_notes=notes_data["stable_notes"],
-            auto_status=(
-                f"## Release Status\n- **State:** `{final_state}`\n"
-                f"- **Stable Tag:** `{stable_tag}` (`{final_stable_sha[:12]}`)\n"
-                f"- **Build SHA:** `{actual_build_sha[:12] or 'missing'}`\n"
-                f"- **Core publish:** `{'success' if publish_ok else 'failed'}`\n"
-                f"- **PyPI:** `{pypi_status.value}`\n"
-                f"- **Docker Latest:** `{docker_status.value}`"
-            ),
-            manifest_block=render_manifest(pub_manifest),
+        final_body = _render_stable_release_body(
+            notes_data["stable_notes"], pub_manifest
         )
         github_api.patch_release(repo, rel_id, {"body": final_body})
 
@@ -1710,6 +1736,13 @@ def _finalize_stable_release(
     return 0 if final_state == ReleaseState.STABLE_RELEASED.value else 1
 
 
+def _render_stable_release_body(stable_notes: str, pub_manifest: dict[str, Any]) -> str:
+    """Render clean public stable notes with a hidden manifest comment block."""
+    clean_notes = stable_notes.strip()
+    manifest_block = render_manifest(pub_manifest)
+    return f"{clean_notes}\n\n{manifest_block}" if clean_notes else manifest_block
+
+
 def _publish_stable_release_atomically(
     *,
     repo: str,
@@ -1722,6 +1755,7 @@ def _publish_stable_release_atomically(
     pub_manifest: dict[str, Any],
 ) -> tuple[str, bool]:
     """Publish the stable GitHub Release so the Release API creates the tag once."""
+    clean_body = _render_stable_release_body(notes_data["stable_notes"], pub_manifest)
     if target_rel and target_rel.get("draft"):
         github_api.patch_release(
             repo,
@@ -1730,6 +1764,7 @@ def _publish_stable_release_atomically(
                 "tag_name": stable_tag,
                 "target_commitish": approved_sha,
                 "name": stable_tag,
+                "body": clean_body,
                 "draft": False,
                 "prerelease": False,
                 "make_latest": "true",
@@ -1737,23 +1772,13 @@ def _publish_stable_release_atomically(
         )
         return rel_id, True
     if target_rel is None:
-        orphan_body = merge_draft_dashboard(
-            existing_body=None,
-            target_version=target_version,
-            auto_notes=notes_data["stable_notes"],
-            auto_status=(
-                f"## Release Status\n- **State:** "
-                f"`{ReleaseState.STABLE_PUBLISHING.value}`"
-            ),
-            manifest_block=render_manifest(pub_manifest),
-        )
         created = github_api.create_release(
             repo,
             {
                 "tag_name": stable_tag,
                 "target_commitish": approved_sha,
                 "name": stable_tag,
-                "body": orphan_body,
+                "body": clean_body,
                 "draft": False,
                 "prerelease": False,
                 "make_latest": "true",

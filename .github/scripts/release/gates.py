@@ -2,19 +2,16 @@
 """Quality gates for RC checks, stable SHA parity, and Docker manifests."""
 
 # Standard
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any
-import argparse
 import json
 import re
-import sys
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-DEFAULT_RC_WAIT_TIMEOUT_SEC = 2400
+DEFAULT_RC_WAIT_TIMEOUT_SEC = 9000
 DEFAULT_REQUIRED_RC_CHECKS = (
-    "Build main",
-    "Check code quality",
+    "Build main / Build artifacts (amd64)",
+    "Run code quality checks / Check code quality",
 )
 
 
@@ -245,41 +242,3 @@ def verify_docker_manifest(
         blockers=blockers,
         details={"platforms": found},
     )
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for release gate subcommands.
-
-    Args:
-        argv: Optional argument list overriding ``sys.argv[1:]``.
-
-    Returns:
-        Zero on pass, non-zero on gate failure.
-
-    Raises:
-        OSError: If a JSON input file cannot be read.
-        json.JSONDecodeError: If a JSON input file is malformed.
-    """
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_rc = sub.add_parser("rc-gate", help="Evaluate Minimum RC Gate.")
-    p_rc.add_argument("--input", type=Path, required=True)
-
-    p_doc = sub.add_parser("verify-docker-manifest", help="Check multi-arch index.")
-    p_doc.add_argument("--input", type=Path, required=True)
-
-    args = parser.parse_args(argv)
-    payload = json.loads(args.input.read_text(encoding="utf-8"))
-    if args.cmd == "rc-gate":
-        res = evaluate_rc_gate(**payload)
-        print(json.dumps(asdict(res), indent=2))
-        return 0 if res.passed else 1
-
-    d_res = verify_docker_manifest(payload)
-    print(json.dumps(asdict(d_res), indent=2))
-    return 0 if d_res.passed else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

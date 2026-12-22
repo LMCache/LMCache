@@ -103,7 +103,6 @@ jobs:
           ACTOR: ${{ github.triggering_actor }}
           ISSUE_LABEL: ${{ github.event.label.name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
           INPUT_APPROVED_SHA: ${{ inputs.approved_sha }}
@@ -191,7 +190,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || github.event_name == 'issues' || vars.AUTO_RELEASE_ENABLED == 'true')
     environment: rc-release
     concurrency:
-      group: release-${{ github.repository }}
+      group: rc-release-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
@@ -276,7 +275,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || github.event_name == 'issues') &&
       github.repository == 'LMCache/LMCache'
     concurrency:
-      group: release-${{ github.repository }}
+      group: stable-release-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:

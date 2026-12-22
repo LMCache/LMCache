@@ -2,19 +2,19 @@
 """Release note generation, sanitization, and Draft Dashboard management."""
 
 # Standard
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
-import argparse
 import json
+import logging
 import re
-import sys
 import urllib.error
 import urllib.request
 
 # Local
 from .state_and_version import MANIFEST_END, MANIFEST_START, MINOR_LABELS
+
+logger = logging.getLogger(__name__)
 
 RELEASE_CONTROL_START = "<!-- RELEASE_CONTROL_START -->"
 RELEASE_CONTROL_END = "<!-- RELEASE_CONTROL_END -->"
@@ -542,6 +542,11 @@ def generate_release_notes(
         ValueError,
         json.JSONDecodeError,
     ) as exc:
+        logger.warning(
+            "AI release notes generation failed, falling back to deterministic "
+            "notes: %s",
+            exc,
+        )
         return GeneratedNotesResult(
             rc_notes=sanitize_notes(fallback_rc),
             stable_notes=sanitize_notes(fallback_stable),
@@ -605,41 +610,3 @@ def merge_draft_dashboard(
     manifest_start = updated.index(RELEASE_MANIFEST_START)
     manifest_end = updated.index(RELEASE_MANIFEST_END) + len(RELEASE_MANIFEST_END)
     return f"{updated[:manifest_start]}{manifest_block.strip()}{updated[manifest_end:]}"
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for rendering notes and merging Draft Dashboard.
-
-    Args:
-        argv: Optional argument list overriding ``sys.argv[1:]``.
-
-    Returns:
-        Zero on success.
-
-    Raises:
-        DraftStructureError: If ``merge-draft`` receives malformed markers.
-    """
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_notes = sub.add_parser("render-notes", help="Generate sanitized notes.")
-    p_notes.add_argument("--input", type=Path, required=True)
-
-    p_merge = sub.add_parser("merge-draft", help="Merge sections into Draft body.")
-    p_merge.add_argument("--input", type=Path, required=True)
-
-    args = parser.parse_args(argv)
-    payload = json.loads(args.input.read_text(encoding="utf-8"))
-
-    if args.cmd == "render-notes":
-        res = generate_release_notes(**payload)
-        print(json.dumps(asdict(res), indent=2))
-        return 0
-
-    merged = merge_draft_dashboard(**payload)
-    print(merged)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

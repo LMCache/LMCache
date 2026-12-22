@@ -237,7 +237,13 @@ def _commit_timestamp_utc(sha: str) -> datetime | None:
     try:
         dt = datetime.fromisoformat(proc.stdout.strip().replace("Z", "+00:00"))
         return dt.astimezone(timezone.utc)
-    except ValueError:
+    except ValueError as exc:
+        logger.warning(
+            "Failed to parse commit timestamp %r for %s: %s",
+            proc.stdout.strip(),
+            sha,
+            exc,
+        )
         return None
 
 
@@ -249,7 +255,8 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).astimezone(
             timezone.utc
         )
-    except ValueError:
+    except ValueError as exc:
+        logger.warning("Failed to parse ISO-8601 timestamp %r: %s", raw, exc)
         return None
 
 
