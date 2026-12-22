@@ -9,7 +9,7 @@ Could be implemented by native code in the future
 # Standard
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, ClassVar, Literal, get_args
 import enum
 
 # First Party
@@ -162,6 +162,10 @@ class MemorySegment(str, enum.Enum):
     STORAGE = "storage"
     """Any other storage medium."""
 
+    ANY = "any"
+    """Every segment, in :meth:`MemoryTags.matches`. No L1 manager or L2
+    adapter reports it."""
+
 
 class MemoryResidency(str, enum.Enum):
     """Where the bytes of an L1 or L2 reside relative to this host.
@@ -182,6 +186,10 @@ class MemoryResidency(str, enum.Enum):
     local host. Unlike LOCAL and REMOTE, the objects carry no tensor: readers
     read the bytes into a device region of their own."""
 
+    ANY = "any"
+    """Every residency, in :meth:`MemoryTags.matches`. No L1 manager or L2
+    adapter reports it."""
+
 
 @frozen_interface
 @dataclass(frozen=True)
@@ -191,8 +199,13 @@ class MemoryTags:
     Note:
         Only for prefetch target filtering and L1-L2 affinity. Any other
         use needs agreement from @ApostaC first. Tags are compared by exact
-        equality of ``segment`` and ``residency``; ``id`` is not compared.
+        equality of ``segment``, ``residency`` and ``id``. To select by part
+        of the tags, set the other fields to ``ANY`` and use :meth:`matches`.
     """
+
+    ANY_ID: ClassVar[str] = "any"
+    """The ``id`` that stands for every location in :meth:`matches`. Not a
+    name a location can have."""
 
     segment: MemorySegment
     """The kind of memory or storage that holds the bytes."""
@@ -200,9 +213,35 @@ class MemoryTags:
     residency: MemoryResidency
     """Where the bytes reside relative to this host."""
 
-    id: str = field(default="", compare=False)
-    """Names the one location the tags belong to. Empty for tags that only
-    describe a kind of memory, such as the L1 tags an adapter wants."""
+    id: str = ANY_ID
+    """Names the one location the tags belong to. ``ANY_ID`` for tags that
+    only describe a kind of memory, such as the L1 tags an adapter wants."""
+
+    def matches(self, other: "MemoryTags") -> bool:
+        """Compare with ``other``, treating ``ANY`` as a wildcard.
+
+        A field matches when both sides hold the same value or either side
+        holds ``ANY`` (``MemorySegment.ANY``, ``MemoryResidency.ANY``,
+        ``ANY_ID``). The result does not depend on which side is the
+        pattern.
+
+        Args:
+            other: The tags to compare with.
+
+        Returns:
+            True when ``segment``, ``residency`` and ``id`` all match.
+        """
+        return (
+            (
+                self.segment == other.segment
+                or MemorySegment.ANY in (self.segment, other.segment)
+            )
+            and (
+                self.residency == other.residency
+                or MemoryResidency.ANY in (self.residency, other.residency)
+            )
+            and (self.id == other.id or MemoryTags.ANY_ID in (self.id, other.id))
+        )
 
 
 @dataclass(frozen=True)

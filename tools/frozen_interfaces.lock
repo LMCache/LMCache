@@ -21,11 +21,13 @@ module lmcache/v1/distributed/api.py
   non-frozen class L1BackendType
   non-frozen class MemoryResidency
   non-frozen class MemorySegment
-  frozen class MemoryTags doc=9e8bc94f23fc
+  frozen class MemoryTags doc=967e8a6ca3b8
     decorators: @dataclass(frozen=True)
+    ANY_ID: ClassVar[str] = 'any'
     segment: MemorySegment
     residency: MemoryResidency
-    id: str = field(default='', compare=False)
+    id: str = ANY_ID
+    def matches(self, other: 'MemoryTags') -> bool doc=fd616de05fb8
   non-frozen class ModuleMemoryCapacity
   frozen class ObjectKey doc=3e334ed672a7
     decorators: @dataclass(frozen=True, init=False)

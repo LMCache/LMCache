@@ -39,9 +39,12 @@ L0 = MemoryTags(MemorySegment.VRAM, MemoryResidency.LOCAL, id="L0")
 ```
 
 - `L0` is the serving engine's own KV cache; the id `"L0"` is reserved.
-- `id` is not part of tag equality, so the existing filters that match tags by
-  kind keep working. Two locations can therefore have equal tags: key a
-  mapping by `tags.id`, never by the tags.
+- `==` is exact over `segment`, `residency` and `id`, so two locations of the
+  same kind have different tags. To select by part of the tags, set the other
+  fields to `ANY` and use `tags.matches(...)`; see
+  [memory_tags.md](../memory_tags.md).
+- The tags in an event and in a `LocationInfo` name one location and hold no
+  `ANY`.
 
 ## Actions
 
