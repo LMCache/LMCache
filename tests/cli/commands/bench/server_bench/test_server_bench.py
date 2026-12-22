@@ -36,7 +36,7 @@ from lmcache.cli.commands.bench.server_bench.helpers import (
     _send_lookup,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.kv_layer_groups import (
     DTYPE_MAP,
     KVLayerGroupInfo,
@@ -671,6 +671,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is not None
         assert result == {"layer_0": ["a" * 32, "b" * 32]}
@@ -689,6 +690,7 @@ class TestQueryChecksum:
             block_ids=[3, 1],
             blocks_per_chunk=1,
             instance_id=1000,
+            headers={},
         )
         assert result is None
 
@@ -798,13 +800,15 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
 
     class Lookup:
         @request_handler()
-        def lookup(self, key: IPCCacheServerKey, tp_size: int) -> None:
+        def lookup(
+            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+        ) -> None:
             pass
 
         @request_handler()
-        def query_prefetch_status(self, request_id: str) -> int | None:
+        def query_prefetch_status(self, request_id: str) -> PrefetchStatus:
             assert request_id == key.request_id
-            return next(polls)
+            return PrefetchStatus(next(polls))
 
     config = MPServerConfig(host="127.0.0.1", port=0, grpc_server_mode="sync")
     server = build_grpc_request_server([cast(EngineModule, Lookup())], config)
@@ -938,7 +942,7 @@ class TestClientMultiWorker:
         )
         bench = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-bench-group-support",
+                rpc_url="grpc+unix:///tmp/test-bench-group-support",
                 http_url="",
                 mode=mode,
                 transfer_mode=transfer_mode,
@@ -1020,7 +1024,7 @@ class TestClientMultiWorker:
         monkeypatch.setattr(worker_transfer, "wrap_kv_caches", lambda caches: [])
         bench_client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-runtime-rollback",
+                rpc_url="grpc+unix:///tmp/test-runtime-rollback",
                 http_url="",
                 mode="cpu",
                 transfer_mode=transfer_mode,
@@ -1079,7 +1083,7 @@ class TestClientMultiWorker:
 
             def query_prefetch_status(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("query_prefetch_status", payloads))
-                return SimpleNamespace(result=lambda timeout=None: 0)
+                return SimpleNamespace(result=lambda timeout=None: PrefetchStatus(0))
 
             def end_session(self, *payloads: Any) -> SimpleNamespace:
                 request_calls.append(("end_session", payloads))
@@ -1199,7 +1203,7 @@ class TestClientMultiWorker:
         kv_size = 1 if is_mla else 2
         bench_client = ServerBenchClient(
             BenchConfig(
-                rpc_url="ipc:///tmp/test-runtime",
+                rpc_url="grpc+unix:///tmp/test-runtime",
                 http_url="",
                 mode="cpu",
                 transfer_mode=transfer_mode,
@@ -1463,7 +1467,7 @@ def test_handle_mode_preserves_event_lifetime_through_transfer_context(
     monkeypatch.setattr(worker_transfer.torch_dev, "current_stream", lambda: None)
     bench = ServerBenchClient(
         BenchConfig(
-            rpc_url="ipc:///tmp/test-bench-event-lifetime",
+            rpc_url="grpc+unix:///tmp/test-bench-event-lifetime",
             http_url="",
             mode="cpu",
             transfer_mode="lmcache_driven",

@@ -38,6 +38,7 @@ Each server runs its own chain; no server waits for another's ack.
 When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
 Each server that reported more than the minimum gets a `free_lookup_locks` for
 `[min, hits)`, because those chunks are locked but will never be retrieved.
+`get_full_hit_tokens()` is the minimum of the servers' attention coverage.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.
@@ -90,25 +91,27 @@ reply handled during that wait re-sent. LOOKUP acks are never waited for.
 
 ## Concurrent restores of the same prefix
 
-With `lmcache.mp.shared_prefix_wait_ms` set to a positive integer and eager
-prefetch disabled, the first waiting request for a prefix starts its ordinary
-LOOKUP. The scheduler records the last complete LMCache chunk before the final
-prompt token. Requests can share the wait only when that boundary, vLLM's
-chained block hash, cache salt and LMCache matching tags agree. Streaming
-inputs, preempted requests and unrepresentable boundaries use ordinary lookups.
+With `lmcache.mp.shared_prefix_wait_ms` enabled, a follower can defer its
+first LOOKUP while another request restores all complete chunks before
+the last prompt token. The boundary, vLLM block hash, cache salt and
+LMCache identity tags must match. Preempted and resumable requests use
+independent lookups. Eager prefetch disables the wait.
 
-Requests look up their own prefixes while the earlier LOOKUP is pending, or
-while vLLM has yet to allocate GPU blocks for a full hit. The first request
-allocated a restore covering the boundary can then be reused by later arrivals.
-Several early arrivals may therefore issue independent restores.
+A full allocation or an ended full store leaves a single-use scheduling
+hint. It holds no KV or read locks. Each hint table is bounded to twice
+the configured sequence limit. A stale hint may delay a follower only
+until the earlier of the configured deadline and 16 ms after the owner's
+lookup started. This covers a typical local L1 lookup without spending
+a long transfer budget on an unresolved lookup. A full hit with allocated
+GPU blocks allows the rest of the original budget. Deadlines are checked
+on scheduler polls. A follower never joins a second attempt.
 
-A follower waits **before** submitting its own LOOKUP, so it holds no server
-read locks during the wait. It continues as soon as its vLLM prefix-cache hit
-covers the boundary. Only vLLM can publish readable GPU blocks. If the owner
-finishes or fails, the follower proceeds with ordinary lookup. The deadline
-starts at the owner's original lookup, including time spent awaiting allocation.
-Each follower stays associated with that one attempt and cannot join a later
-wait for the same prefix.
+Only vLLM can publish readable blocks. A follower can omit an empty
+lookup when the owner completed successfully and vLLM confirms exact
+local coverage of all eligible full chunks. A shorter local prefix,
+an unfull tail that can be loaded, lazy offload or decode-cache storage
+uses the ordinary lookup path. An eviction or failed write can invalidate
+a hint without making stale data readable.
 
 ## Threading
 
@@ -136,7 +139,7 @@ The scheduler thread calls everything else.
   aborted mid-lookup request.
   The server settles that lookup when the session is destroyed (END_SESSION
   or session TTL): a lookup whose result was never queried is abandoned
-  (`StorageManager.abandon_prefetch_task`) and its read locks are released,
+  (`StorageManager.abandon_prefetch_task`), which releases its read locks
   unless they are older than the read-lock TTL. A lookup whose result was
   queried is not covered: if the request is aborted before its retrieve or
   FREE_LOOKUP_LOCKS, its locks still expire with the TTL.

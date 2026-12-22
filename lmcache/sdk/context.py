@@ -19,6 +19,7 @@ import torch
 # First Party
 from lmcache.sdk.wrapper.ring_mapping import RingMapping, RingStateError
 from lmcache.sdk.wrapper.ring_transfer import (
+    RecurrentState,
     RingSDKTransferWrapper,
     SDKObjectLayout,
 )
@@ -26,6 +27,10 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.transport.auth import (
+    load_request_client_api_key,
+    request_client_auth_headers,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
@@ -35,15 +40,72 @@ class LMCacheSDKError(RuntimeError):
     """Raised when an SDK KV-cache operation fails."""
 
 
+def _model_kv_heads(hf_model_name: str, world_size: int) -> tuple[int, int]:
+    """Return one worker's ``(kv_heads, head_dim)``, from the model's config."""
+    # Third Party
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(hf_model_name)
+    # Multimodal configs (e.g. Qwen3.5) nest the language model's.
+    text_cfg = getattr(config, "text_config", None) or config
+    num_heads = int(text_cfg.num_attention_heads)
+    num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", num_heads))
+    head_dim = int(
+        getattr(text_cfg, "head_dim", None) or int(text_cfg.hidden_size) // num_heads
+    )
+    return max(1, num_kv_heads // world_size), head_dim
+
+
+def _attention_kernel_block_size(
+    group: Mapping[str, Any],
+    num_kv_heads: int,
+    head_dim: int,
+    mp_conf: Mapping[str, Any],
+) -> int:
+    """Return a hybrid model's attention kernel page size: ``tokens_per_block``,
+    or the server's ``sdk.kernel_block_size`` if vLLM registers each block as
+    one synthetic head but pages it at a smaller sub-page."""
+    tokens_per_block = int(group["tokens_per_block"])
+    if group["engine_kv_format"] != "NL_X_NB_TWO_BS_NH_HS":
+        raise LMCacheSDKError(
+            f"attention group {group['kernel_group_idx']} has format "
+            f"{group['engine_kv_shape']}; the hybrid path supports "
+            "NL x [NB, 2, BS, NH, HS] only"
+        )
+    dims = str(group["engine_kv_concrete_shape"]).partition("[")[2].rstrip("] ")
+    heads, width = [int(size) for size in dims.split(",")][3:5]
+    if (heads, width) == (num_kv_heads, head_dim):
+        return tokens_per_block
+    if heads != 1 or width != num_kv_heads * head_dim:
+        raise LMCacheSDKError(
+            f"attention group {group['kernel_group_idx']} registers {heads} heads "
+            f"x {width}, matching neither the model's {num_kv_heads} x {head_dim} "
+            f"nor a sub-paged 1 x {num_kv_heads * head_dim}"
+        )
+    extra = (mp_conf.get("runtime_plugin_config") or {}).get("extra_config") or {}
+    override = extra.get("sdk.kernel_block_size")
+    if (
+        not isinstance(override, int)
+        or not 0 < override < tokens_per_block
+        or tokens_per_block % override
+    ):
+        raise LMCacheSDKError(
+            "the attention pages are sub-paged: set the server's "
+            f"sdk.kernel_block_size (now {override!r}) to a proper divisor of "
+            f"{tokens_per_block}, e.g. "
+            "--runtime-plugin-config '{\"sdk.kernel_block_size\": 32}'"
+        )
+    return override
+
+
 class TensorDict(dict[LMCacheSDKCacheKind, torch.Tensor]):
     """The cached tensors to be passed to modify functions, keyed by cache
     kind.
 
     Query tensors are only available for the tokens that just got computed
     in the step, so they cover ``[segment_start_token_id, T)`` of the KV's
-    ``[0, T)``.
-    Later when supporting hybrid type, we will change query tensor as a
-    sliding window type, and user can specify how many windows to retrieve.
+    ``[0, T)``. With vLLM's ``lmcache.mp.q.sw_size_tokens`` set, they cover
+    only the end of that range (see `LMCacheSDKContext.windowed_range`).
 
     Attributes:
         segment_start_token_id: First token the latest generate() pass
@@ -85,9 +147,14 @@ class LMCacheSDKContext:
         model_name: str,
         kind: LMCacheSDKCacheKind = LMCacheSDKCacheKind.KV,
         timeout: float = 60.0,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         """
-        Initialize the SDK context.
+        Fetch the server configuration and status before opening the gRPC client.
+
+        The gRPC client and HTTP requests share the client key loaded from
+        ``LMCACHE_API_KEY`` or ``LMCACHE_API_KEY_FILE``.
 
         Args:
             url: Multiprocess request endpoint. The URL scheme selects the
@@ -95,25 +162,33 @@ class LMCacheSDKContext:
             http_url: HTTP endpoint URL for fetching information.
             model_name: Model name used by the running LMCache server instance.
             kind: The type of cache.
-            timeout: Timeout in seconds for blocking MQ calls. Defaults to 60.
+            timeout: Timeout in seconds for blocking server calls. Defaults to 60.
+            engine_id: Select a specific engine registration for this model.
 
         Returns:
             LMCacheSDKContext instance.
 
         Raises:
-            LMCacheSDKError: If the server cannot be reached.
+            LMCacheSDKError: If fetching the server configuration or status fails.
+            OSError: If the configured client key file cannot be read.
+            ValueError: If the request URL or client key configuration is invalid.
         """
         self._transfer_ctx: RingSDKTransferWrapper | None = None
         self._kind = kind
-        self._req_client: RequestClient = RequestClientFactory.create(url)
         self._mq_timeout = timeout
         self._model_name = kind.server_model_name(model_name)
+        self._engine_id = engine_id
         self.instance_id = uuid.uuid4().int & ((1 << 63) - 1)
         self._http_url = http_url
 
-        mp_conf = {}
+        api_key = load_request_client_api_key()
+        auth_headers = (
+            request_client_auth_headers(api_key=api_key) if api_key is not None else {}
+        )
         try:
-            response = requests.get(f"{self._http_url}/config", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/config", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             mp_conf = response.json()["mp"]
         except (requests.RequestException, KeyError, ValueError) as err:
@@ -121,15 +196,20 @@ class LMCacheSDKContext:
                 f"failed to fetch server config from {self._http_url}/config"
             ) from err
         self._chunk_size: int = int(mp_conf["chunk_size"])
+        self._mp_conf = mp_conf
+        # sw_size_tokens in chunks, or -1 for all chunks
+        self._window_chunks = -1
 
         # Engine registrations of this kind's layout, keyed by instance ID, and
         # the L1 object layouts the server stores them with.
         self._engine_meta_conf: dict[str, Any] = {}
         self._object_layouts: list[dict[str, Any]] = []
-        # L1 read-lock TTL in seconds, from /status (the server default if absent).
+        # L1 read-lock TTL in seconds, from /status or the server default.
         self._read_ttl = 300
         try:
-            response = requests.get(f"{self._http_url}/status", timeout=timeout)
+            response = requests.get(
+                f"{self._http_url}/status", timeout=timeout, headers=auth_headers
+            )
             response.raise_for_status()
             status = response.json()
             self._engine_meta_conf = status.get(kind.status_meta_field(), {})
@@ -147,6 +227,10 @@ class LMCacheSDKContext:
             raise LMCacheSDKError(
                 f"failed to fetch server config from {self._http_url}/status"
             ) from err
+
+        self._req_client: RequestClient = RequestClientFactory.create(
+            url, api_key=api_key
+        )
 
         self._pending_lookups: set[str] = set()
         self._finished_lookups: dict[str, int] = {}
@@ -193,35 +277,42 @@ class LMCacheSDKContext:
                 the model, the layout is unsupported, or no Q ring is
                 registered.
         """
-        entry = next(
-            (
-                e
-                for e in self._engine_meta_conf.values()
-                if e.get("model_name") == self._model_name
-            ),
-            None,
-        )
+        by_engine: dict[str | None, dict[str, Any]] = {}
+        for registration in self._engine_meta_conf.values():
+            if registration.get("model_name") == self._model_name:
+                by_engine.setdefault(registration.get("engine_id"), registration)
+        available = [eid for eid in by_engine if eid is not None]
+        if self._engine_id is None:
+            if len(by_engine) > 1:
+                raise LMCacheSDKError(
+                    f"Multiple engines for {self._model_name!r}; specify engine_id. "
+                    f"Available engine_ids: {available}"
+                )
+            self._engine_id = next(iter(by_engine), None)
+        entry = by_engine.get(self._engine_id)
         if entry is None:
             raise LMCacheSDKError(
                 f"no engine registered a {self._kind.name} layout for "
-                f"model_name={self._model_name!r}; start the inference engine "
-                "with query transfer enabled first."
+                f"model_name={self._model_name!r}, engine_id={self._engine_id!r}. "
+                f"Available engine_ids: {available}"
             )
         try:
             self._world_size = int(entry.get("world_size", 1))
+            self._chunk_size = int(entry.get("chunk_size", self._chunk_size))
             layout = entry.get(self._kind.status_layout_field(), {})
             if not layout:
                 raise LMCacheSDKError(
                     f"no registered {self._kind.name} layout for {self._model_name!r}."
                 )
             kernel_groups = layout.get("kernel_groups", [])
-            if len(kernel_groups) != 1:
+            is_kv = self._kind is LMCacheSDKCacheKind.KV
+            if not kernel_groups or (len(kernel_groups) != 1 and not is_kv):
                 raise LMCacheSDKError(
                     f"the {self._kind.name} layout of {self._model_name!r} "
                     f"reports {len(kernel_groups)} kernel groups; SDK mode "
                     "supports dense models (one kernel group)"
                 )
-            self._connect_sdk(kernel_groups[0])
+            self._connect_sdk(kernel_groups)
         except LMCacheSDKError:
             raise
         except Exception as err:
@@ -230,18 +321,18 @@ class LMCacheSDKContext:
                 f"model_name={self._model_name!r}"
             ) from err
 
-    def _connect_sdk(self, kernel_group: Mapping[str, Any]) -> None:
+    def _connect_sdk(self, kernel_groups: Sequence[Mapping[str, Any]]) -> None:
         """Set up the transfer context to transfer this kind through vLLM's Q
         ring as raw L1 objects.
 
         KV objects follow the engine's KV registration and can be stored. The
         query ring's objects follow its own registration and are read-only.
         The object layout comes from qstore's ``object_layouts`` report (the
-        server's layout registry).
+        server's layout registry). A hybrid model's KV also has a recurrent
+        object group (``--separate-object-groups``).
 
         Args:
-            kernel_group: The registration's only kernel group, from
-                ``/status``.
+            kernel_groups: The registration's kernel groups, from ``/status``.
 
         Raises:
             LMCacheSDKError: If the server does not report the model's object
@@ -256,6 +347,7 @@ class LMCacheSDKContext:
                 for entry in self._object_layouts
                 if entry.get("model_name") == self._model_name
                 and int(entry.get("world_size", 0)) == self._world_size
+                and entry.get("engine_id") == self._engine_id
             ),
             None,
         )
@@ -265,6 +357,22 @@ class LMCacheSDKContext:
                 f"{self._model_name!r}; SDK mode needs the qstore module's "
                 "object_layouts in /status"
             )
+        # A hybrid model's KV has one more object group: its recurrent state.
+        hybrid = is_kv and len(object_groups) == 2
+        recurrent = [g for g in object_groups if hybrid and g["kind"] == "recurrent"]
+        others = [g for g in object_groups if g not in recurrent]
+        if len(others) != 1:
+            raise LMCacheSDKError(
+                f"{self._model_name!r} has {len(object_groups)} object groups; "
+                "SDK mode supports dense models (one object group), and hybrid "
+                "models' KV (full attn and one linear attn/Mamba group)."
+            )
+        (og,) = others
+        # The attention group's kernel group (a hybrid model has two).
+        kernel_group = kernel_groups[0]
+        for group in kernel_groups:
+            if int(group.get("object_group_idx", 0)) == int(og["object_group_idx"]):
+                kernel_group = group
         tokens_per_block = int(kernel_group["tokens_per_block"])
         if int(kernel_group["slots_per_block"]) != tokens_per_block:
             raise LMCacheSDKError(
@@ -281,23 +389,47 @@ class LMCacheSDKContext:
                 f"SDK mode supports TP 1 only, the engine runs "
                 f"world_size={self._world_size}"
             )
-        if len(object_groups) != 1:
-            raise LMCacheSDKError(
-                f"{self._model_name!r} has {len(object_groups)} object groups; "
-                "SDK mode supports dense models (one object group)"
-            )
-        (og,) = object_groups
         window = int(og["num_chunks_in_sw"])
-        if og["kind"] != "attention" or window >= 0:
+        # KV must be every chunk. Query ring may be a sliding window
+        if og["kind"] != "attention" or window == 0 or (is_kv and window > 0):
             raise LMCacheSDKError(
                 f"object group {og['object_group_idx']} ({og['kind']}, {window} "
                 "chunks in window) cannot be served in SDK mode, which "
-                "supports full attention only"
+                "supports full attention (and a query window) only"
             )
+        self._window_chunks = window
         if len(og["chunk_object_shapes"]) != 1:
             raise LMCacheSDKError(
                 f"object group {og['object_group_idx']} packs "
-                f"{len(og['chunk_object_shapes'])} tensors; expected one"
+                f"{len(og['chunk_object_shapes'])} tensors; expected one (a "
+                "hybrid model needs the server's --separate-object-groups)"
+            )
+        kernel_block_size = 0
+        state_layouts: list[SDKObjectLayout] = []
+        for group in recurrent:
+            if int(group["num_chunks_in_sw"]) != 1:
+                raise LMCacheSDKError(
+                    f"recurrent object group {group['object_group_idx']} keeps "
+                    f"{group['num_chunks_in_sw']} chunks; SDK mode reads one"
+                )
+            state_layouts = [
+                SDKObjectLayout(
+                    object_group_idx=int(group["object_group_idx"]),
+                    shape=tuple(int(d) for d in shape),
+                    dtype=getattr(torch, str(dtype).replace("torch.", "")),
+                )
+                for shape, dtype in zip(
+                    group["chunk_object_shapes"],
+                    group["chunk_object_dtypes"],
+                    strict=True,
+                )
+            ]
+            kernel_block_size = _attention_kernel_block_size(
+                kernel_group,
+                *_model_kv_heads(
+                    self._kind.base_model_name(self._model_name), self._world_size
+                ),
+                self._mp_conf,
             )
         layout = SDKObjectLayout(
             object_group_idx=int(og["object_group_idx"]),
@@ -305,6 +437,8 @@ class LMCacheSDKContext:
             dtype=getattr(
                 torch, str(og["chunk_object_dtypes"][0]).replace("torch.", "")
             ),
+            tokens_per_block=tokens_per_block if recurrent else 0,
+            kernel_block_size=kernel_block_size,
         )
         ring = RingMapping(
             self._req_client,
@@ -313,6 +447,7 @@ class LMCacheSDKContext:
             ),
             self._world_size,
             self._mq_timeout,
+            engine_id=self._engine_id,
         )
         try:
             ring.connect()
@@ -324,6 +459,7 @@ class LMCacheSDKContext:
             self._chunk_size,
             self._mq_timeout,
             writable=is_kv,
+            recurrent=state_layouts,
         )
         logger.info(
             "Transferring %s through vLLM's Q ring on %s: %d bytes per chunk object",
@@ -332,6 +468,17 @@ class LMCacheSDKContext:
             layout.num_bytes,
         )
 
+    def windowed_range(self, num_tokens: int) -> tuple[int, int]:
+        """Return the ``(start, rows)`` a retrieve of ``num_tokens`` tokens
+        reads: every whole chunk, or only the trailing ones for a sliding-window
+        kind (query tensors with vLLM's ``lmcache.mp.q.sw_size_tokens``)."""
+        chunk_size = self._chunk_size
+        end = num_tokens // chunk_size * chunk_size
+        start = 0
+        if self._window_chunks > 0:
+            start = max(0, end - self._window_chunks * chunk_size)
+        return start, end - start
+
     @property
     def chunk_size(self) -> int:
         """Return the chunk size of the context."""
@@ -339,7 +486,7 @@ class LMCacheSDKContext:
 
     @property
     def mq_timeout(self) -> float:
-        """Return the message queue timeout of the context."""
+        """Return the blocking request timeout of the context."""
         return self._mq_timeout
 
     @property
@@ -396,7 +543,7 @@ class LMCacheSDKContext:
             request_configs=request_configs,
         ).no_worker_id_version()
 
-        future = self._req_client.lookup(key, self._world_size)
+        future = self._req_client.lookup(key, self._world_size, self._engine_id)
         try:
             future.result(timeout=self._mq_timeout)
         except TimeoutError:
@@ -430,7 +577,7 @@ class LMCacheSDKContext:
             return self._finished_lookups[request_id]
 
         try:
-            result = self._req_client.query_prefetch_status(request_id).result(
+            status = self._req_client.query_prefetch_status(request_id).result(
                 timeout=self._mq_timeout
             )
         except TimeoutError:
@@ -440,10 +587,10 @@ class LMCacheSDKContext:
             )
             return 0
 
-        if result is None:
+        token_count = status.restorable_hit_tokens
+        if token_count is None:
             return None
 
-        token_count = int(result)
         self._finished_lookups[request_id] = token_count
         return token_count
 
@@ -558,7 +705,7 @@ class LMCacheSDKContext:
         start_token_id: int = 0,
         *,
         request_configs: dict[str, object] | None = None,
-    ) -> tuple[torch.Tensor, None] | None:
+    ) -> tuple[torch.Tensor, RecurrentState | None] | None:
         """Retrieve cached KV or query tensors for the given token IDs.
 
         Args:
@@ -577,7 +724,7 @@ class LMCacheSDKContext:
             the cached chunks from start_token_id onwards: ``[2, L, T, D]`` K
             and V or ``[1, L, T, D]`` query rows. It stops at the first
             uncached chunk, so it may cover fewer tokens than requested.
-            ``state`` is reserved for a hybrid model's recurrent state and is
+            ``state`` is a hybrid model's recurrent state at the tensor's end and is
             None for dense models.
             None if retrieval fails, there are no tokens to retrieve, or
             nothing is cached at start_token_id.
@@ -653,9 +800,22 @@ class LMCacheSDKContext:
 
                 # Now transfer
                 end = min(total_tokens, num_prefetched_tokens)
+                start = max(start_token_id, self.windowed_range(end)[0])
+                locked_start = self.windowed_range(num_prefetched_tokens)[0]
+                if locked_start > start:
+                    logger.warning(
+                        "Token %d for request_id=%s is outside the cached sliding "
+                        "window [%d, %d); returning None.",
+                        start,
+                        request_id,
+                        locked_start,
+                        num_prefetched_tokens,
+                    )
+                    self.end_session(request_id)
+                    return None
                 key = self._create_key(
                     token_ids=list(tokens[:end]),
-                    start=start_token_id,
+                    start=start,
                     end=end,
                     request_id=request_id,
                     cache_salt=cache_salt,
@@ -663,12 +823,12 @@ class LMCacheSDKContext:
                     worker_id=0,
                 )
                 try:
-                    tensor = self.transfer_ctx.retrieve(key, self.instance_id)
+                    result = self.transfer_ctx.retrieve(key, self.instance_id)
                 except RingStateError as err:
                     raise LMCacheSDKError(str(err)) from err
                 finally:
                     self.end_session(request_id)
-                return None if tensor is None else (tensor, None)
+                return result
             finally:
                 try:
                     # Phase 2: Release the lock if not yet expired
@@ -699,6 +859,7 @@ class LMCacheSDKContext:
         tokens: Sequence[int],
         cache_salt: str = "",
         request_configs: dict[str, object] | None = None,
+        recurrent_state: RecurrentState | None = None,
     ) -> bool:
         """Store KV cache tensors for the given token IDs.
 
@@ -708,6 +869,8 @@ class LMCacheSDKContext:
             cache_salt: Optional cache salt string for the store.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+            recurrent_state: Hybrid models only, and required: the recurrent
+                state at the end of the chunk-aligned ``tokens`` (from retrieve).
 
         Returns:
             True if the store operation is successful, False otherwise.
@@ -740,7 +903,9 @@ class LMCacheSDKContext:
 
         # Phase 1: store the KV cache tensor
         try:
-            return self.transfer_ctx.store(key, self.instance_id, kv_cpu)
+            return self.transfer_ctx.store(
+                key, self.instance_id, kv_cpu, recurrent_state
+            )
         except RingStateError as err:
             raise LMCacheSDKError(str(err)) from err
         finally:

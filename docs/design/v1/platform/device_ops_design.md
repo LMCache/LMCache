@@ -59,6 +59,14 @@ The one-line base methods are intentional boilerplate: they keep the contract
 visible to type-checkers and IDEs, and `bind_native` shadows them at instance
 level when a native op exists.
 
+Wrappers that rebuild storage from a byte handle can use
+`platform.torch_ops.ipc.preopen_ipc_mapping(device_type, device_index, handle)`
+to hold a mapping through storage reconstruction. The helper resolves the
+device's `DeviceOps` and calls its `preopen_ipc_mapping()` method. The method
+defaults to `None`, and a backend may override it with a native implementation.
+The wrapper parses its own handle, rebuilds its storage, and closes the temporary
+mapping on success or failure.
+
 Note: LMCache DeviceOps is currently stateless and follows a strict one-device-per-process model—making classmethod/staticmethod a natural fit—but instancemethod is selected instead for now. This design choice balances two objectives: aligning with the current LMCache coding style and ensuring architectural flexibility for potential stateful operations in the future.
 
 ### 3.2 Base class — contract + torch baseline

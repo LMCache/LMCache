@@ -28,8 +28,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
 )
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.multiprocess.engine_context import finish_lookup_read
 from lmcache.v1.multiprocess.modules.blend.read_set import (
@@ -40,12 +39,16 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
+    _VIEW_SCALAR_ITEMSIZE,
     _cb_group_rope_geometry,
     _CBRopeState,
 )
 from lmcache.v1.multiprocess.native_completion import submit_callback_to_stream
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 
 logger = init_logger(__name__)
 
@@ -246,7 +249,9 @@ class RetrieveMixin:
                 slot_mapping_capacity=0,
                 is_neox=rope_state.is_neox_style,
             )
-            rot = rope_state.rot_for_group(group.engine_group_idx, buf0.dtype)
+            rot = rope_state.rot_for_group(
+                group.engine_group_idx, buf0.dtype, hidden_dim
+            )
             if rot is None or not rope_state.cos_sin_caches:
                 # Skipped group ([], quantized, or NoPE): staging + scatter
                 # only. cos_sin_cache == 0 disables native rope, so the dtype
@@ -262,14 +267,16 @@ class RetrieveMixin:
                     )
                 )
                 continue
-            # uint8 K planes are rope-able only with a declared fp8 flavor;
-            # the kernel then dequant-rotates-requants, scale-free (rotation
-            # commutes with the per-tensor scale).
-            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
-                _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
-                if buf0.dtype == torch.uint8
-                else None
-            )
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
+            rope_itemsize = buf0.element_size()
+            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            if buf0.dtype == torch.uint8:
+                at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
+                if at_scalar is not None:
+                    rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                else:
+                    at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
             if at_scalar is None:
                 return None
             try:
@@ -278,7 +285,7 @@ class RetrieveMixin:
                 _fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
                     group,
                     int(buf0.shape[0]),
-                    hidden_dim,
+                    hidden_dim * buf0.element_size() // rope_itemsize,
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
@@ -310,7 +317,7 @@ class RetrieveMixin:
                     rope_head_stride=per_head,
                     key_scalar_type=at_scalar,
                     cache_scalar_type=cache_at_scalar,
-                    rope_base_offset=rot_offset * buf0.element_size(),
+                    rope_base_offset=rot_offset * rope_itemsize,
                     **spec_common,
                 )
             )
@@ -549,7 +556,7 @@ class RetrieveMixin:
         all_obj_keys: list[ObjectKey],
         n_read: int,
         stream: Any,
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> int:
         """Release the sparse-prefetch read locks of the scattered matches.
 
@@ -571,16 +578,13 @@ class RetrieveMixin:
         release_keys = [k for k, ok in done.items() if ok]
         if release_keys:
             if l1_owners is None:
-                submit_callback_to_stream(
-                    stream, "finish_read_prefetched", release_keys
-                )
+                # A single L1 holds every read lock.
+                storage_manager = self._ctx.storage_manager
+                only_l1 = storage_manager.l1_managers()[0].l1_manager_id
+                release_owners = dict.fromkeys(release_keys, only_l1)
             else:
-                groups: dict[int, list[ObjectKey]] = {}
-                for key in release_keys:
-                    groups.setdefault(l1_owners[key], []).append(key)
-                submit_callback_to_stream(
-                    stream, "finish_read_by_owner", list(groups.items())
-                )
+                release_owners = {k: l1_owners[k] for k in release_keys}
+            submit_callback_to_stream(stream, "finish_read", release_owners)
         return len(release_keys)
 
     @request_handler(
@@ -771,6 +775,11 @@ class RetrieveMixin:
                     f"/{len(cb_match_result)} match(es) beyond "
                     f"slot_bound={slot_bound}",
                 )
+        # Resolve the worker before taking the stash so cleanup can still
+        # release the lookup's locks if this engine has unregistered.
+        shards = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            key.model_name, key.world_size, entry.engine_id
+        )
         # L2 opt: take the lookup's obj_keys stash (once; later calls
         # re-resolve). ``get``, not ``get_or_create``: a retrieve after
         # session end must not recreate ownership state.
@@ -794,9 +803,7 @@ class RetrieveMixin:
             key,
             [r.hash for r in cb_match_result],
             read_groups.blend_gids,
-            self._ctx.layout_desc_registry.find_shard_replication_desc(
-                key.model_name, key.world_size
-            ),
+            shards,
         )
 
         # The connector may have dropped matches after the lookup read-locked
@@ -810,7 +817,9 @@ class RetrieveMixin:
             if orphan_keys:
                 # Nothing will read these keys: release every lock the lookup
                 # took.
-                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners)
+                assert session is not None and session.lookup_layout is not None
+                desc = session.lookup_layout.shard_replication_desc
+                finish_lookup_read(self._ctx, key, orphan_keys, l1_owners, desc)
                 logger.debug(
                     "CB released %d prefetched-but-unretrieved keys (req=%s)",
                     len(orphan_keys),
@@ -916,172 +925,189 @@ class RetrieveMixin:
             _stage_t = time.perf_counter()
             # cb.scatter opens mid-try; track it so a failure closes the span.
             scatter_open = False
+            held_keys: list[ObjectKey] = []
             try:
                 # Repeated chunks share keys: read each once, expand per match.
                 unique_keys = list(dict.fromkeys(all_obj_keys))
-                with self._ctx.storage_manager.read_prefetched_results(
+                read_keys, memory_objs = self._ctx.storage_manager.unsafe_read(
                     unique_keys, l1_owners=l1_owners
-                ) as memory_objs:
-                    _stage_ms["fetch"] = (time.perf_counter() - _stage_t) * 1000
-                    if memory_objs is None:
-                        # Read failed: close the retrieve span and end the
-                        # request, else cb.retrieve leaks. Return a fresh
-                        # server event + False, never the client's own handle
-                        # (self-import crashes TP).
-                        self._event_bus.publish_on_stream(
-                            gpu_context.cupy_stream,
-                            Event(
-                                event_type=EventType.CB_RETRIEVE_END,
-                                session_id=key.request_id,
-                                metadata={
-                                    "success": False,
-                                    "worker_id": key.worker_id,
-                                },
-                            ),
-                        )
-                        self._event_bus.publish_on_stream(
-                            gpu_context.cupy_stream,
-                            Event(
-                                event_type=EventType.CB_REQUEST_END,
-                                session_id=key.request_id,
-                            ),
-                        )
-                        event_backend.record_event(event, retrieve_stream)
-                        return (
-                            event_backend.export_event(event, gpu_context.device),
-                            False,
-                        )
-
-                    obj_of = dict(zip(unique_keys, memory_objs, strict=True))
-                    memory_objs = [obj_of[k] for k in all_obj_keys]
-                    # Per-token scatter handles any cur_st. Each match owns n_read
-                    # consecutive memory objects (chunk-major).
-                    if len(memory_objs) != len(cb_match_result) * n_read:
-                        raise ValueError(
-                            f"CB retrieve: {len(memory_objs)} prefetched "
-                            f"object(s) for {len(cb_match_result)} match(es) "
-                            f"x {n_read} read group(s)."
-                        )
-                    grouped_objs = [
-                        tuple(memory_objs[i * n_read : (i + 1) * n_read])
-                        for i in range(len(cb_match_result))
-                    ]
-                    pairs: list[tuple[CBMatchResult, tuple[Any, ...]]] = []
-                    # Bound by the smallest group: under HMA the sliding group
-                    # has fewer blocks than the full group, so [0] isn't safe.
-                    num_slots = min(
-                        int(block_ids.shape[0]) * group_bs
-                        for block_ids, group_bs in cpu_block_tables
+                )
+                # Read locks this call gives back if the retrieve fails.
+                held_keys = read_keys
+                _stage_ms["fetch"] = (time.perf_counter() - _stage_t) * 1000
+                if len(read_keys) != len(unique_keys):
+                    logger.error(
+                        "CB retrieve: %d of %d prefetched object(s) not "
+                        "readable for request %s",
+                        len(unique_keys) - len(read_keys),
+                        len(unique_keys),
+                        key.request_id,
                     )
-                    for r, chunk_objs in zip(
-                        cb_match_result, grouped_objs, strict=True
-                    ):
-                        if r.cur_ed > num_slots:
-                            raise RuntimeError(
-                                f"CB scatter: match cur_st={r.cur_st} "
-                                f"cur_ed={r.cur_ed} exceeds {num_slots} slots "
-                                f"for request {key.request_id}; the full-alloc "
-                                f"gate should have deferred or failed this "
-                                f"retrieve (gpu vs cpu block-table "
-                                f"disagreement?)"
-                            )
-                        pairs.append((r, chunk_objs))
-
-                    # cb.scatter span (GPU): re-RoPE is interleaved per-batch,
-                    # so it is folded in rather than a separate span.
+                    # Read failed: give back the locks that were read, close
+                    # the retrieve span and end the request, else cb.retrieve
+                    # leaks. Return a fresh server event + False, never the
+                    # client's own handle (self-import crashes TP).
+                    held_keys = []
+                    if read_keys:
+                        self._ctx.storage_manager.finish_read(
+                            read_keys, l1_owners=l1_owners
+                        )
                     self._event_bus.publish_on_stream(
                         gpu_context.cupy_stream,
                         Event(
-                            event_type=EventType.CB_SCATTER_START,
+                            event_type=EventType.CB_RETRIEVE_END,
                             session_id=key.request_id,
                             metadata={
-                                "scattered_tokens": sum(
-                                    r.cur_ed - r.cur_st for r, _ in pairs
-                                ),
-                                "n_prefix": sum(
-                                    1 for r, _ in pairs if r.old_st == r.cur_st
-                                ),
-                                "n_shifted": sum(
-                                    1 for r, _ in pairs if r.old_st != r.cur_st
-                                ),
-                                "dropped": len(cb_match_result) - len(pairs),
+                                "success": False,
                                 "worker_id": key.worker_id,
                             },
                         ),
                     )
-                    scatter_open = True
-
-                    # Consecutive matches → one batched scatter per group.
-                    runs: list[list[tuple[CBMatchResult, Any]]] = []
-                    for r_obj in pairs:
-                        r = r_obj[0]
-                        if runs and runs[-1][-1][0].cur_ed == r.cur_st:
-                            runs[-1].append(r_obj)
-                        else:
-                            runs.append([r_obj])
-
-                    max_batch = gpu_context.max_batch_size
-
-                    # One native call for the whole request. A None plan
-                    # raises into the failure epilogue below: spans close, the
-                    # client gets False and degrades to full recompute.
-                    _stage_t = time.perf_counter()
-                    native_flat = self._build_cb_retrieve_plan_flat(
-                        gpu_context, rope_state, cpu_block_tables, runs, max_batch
-                    )
-                    _stage_ms["plan"] = (time.perf_counter() - _stage_t) * 1000
-                    if native_flat is None:
-                        raise RuntimeError(
-                            "CB retrieve: native plan unavailable (cuda_ops "
-                            "without execute_cb_retrieve_plan_flat, non-lazy "
-                            "host objects, max_batch < 2, or unsupported "
-                            "geometry); failing the retrieve — the client "
-                            "degrades this request to full recompute."
-                        )
-                    plan_group_specs, plan_tables, _plan_keepalive = native_flat
-                    _stage_t = time.perf_counter()
-                    execute_cb_retrieve_plan_flat = (
-                        device_ops.execute_cb_retrieve_plan_flat
-                    )
-                    execute_cb_retrieve_plan_flat(
-                        gpu_context.device,
-                        LazyMemoryAllocator.PIN_CHUNK_SIZE,
-                        plan_group_specs,
-                        *plan_tables,
-                    )
-                    _stage_ms["exec"] = (time.perf_counter() - _stage_t) * 1000
-
-                    applied_now = {
-                        (r.hash, r.cur_st, r.cur_ed, _dest(r)) for r, _ in pairs
-                    }
-
-                    self._release_applied_read_locks(
-                        cb_match_result,
-                        [r for r, _ in pairs],
-                        all_obj_keys,
-                        n_read,
-                        retrieve_cupy_stream,
-                        l1_owners,
-                    )
-
-                    # Record this retrieve's device work for the next
-                    # request's scoped barrier.
-                    if gpu_context.device.type == "cuda":
-                        done_ev = torch_dev.Event()
-                        done_ev.record()
-                        self._cb_plan_done_events[gpu_context] = done_ev
-
                     self._event_bus.publish_on_stream(
                         gpu_context.cupy_stream,
                         Event(
-                            event_type=EventType.CB_SCATTER_END,
+                            event_type=EventType.CB_REQUEST_END,
                             session_id=key.request_id,
-                            metadata={"success": True, "worker_id": key.worker_id},
                         ),
                     )
-                    scatter_open = False
+                    event_backend.record_event(event, retrieve_stream)
+                    return (
+                        event_backend.export_event(event, gpu_context.device),
+                        False,
+                    )
+
+                obj_of = dict(zip(unique_keys, memory_objs, strict=True))
+                memory_objs = [obj_of[k] for k in all_obj_keys]
+                # Per-token scatter handles any cur_st. Each match owns n_read
+                # consecutive memory objects (chunk-major).
+                if len(memory_objs) != len(cb_match_result) * n_read:
+                    raise ValueError(
+                        f"CB retrieve: {len(memory_objs)} prefetched "
+                        f"object(s) for {len(cb_match_result)} match(es) "
+                        f"x {n_read} read group(s)."
+                    )
+                grouped_objs = [
+                    tuple(memory_objs[i * n_read : (i + 1) * n_read])
+                    for i in range(len(cb_match_result))
+                ]
+                pairs: list[tuple[CBMatchResult, tuple[Any, ...]]] = []
+                # Bound by the smallest group: under HMA the sliding group
+                # has fewer blocks than the full group, so [0] isn't safe.
+                num_slots = min(
+                    int(block_ids.shape[0]) * group_bs
+                    for block_ids, group_bs in cpu_block_tables
+                )
+                for r, chunk_objs in zip(cb_match_result, grouped_objs, strict=True):
+                    if r.cur_ed > num_slots:
+                        raise RuntimeError(
+                            f"CB scatter: match cur_st={r.cur_st} "
+                            f"cur_ed={r.cur_ed} exceeds {num_slots} slots "
+                            f"for request {key.request_id}; the full-alloc "
+                            f"gate should have deferred or failed this "
+                            f"retrieve (gpu vs cpu block-table "
+                            f"disagreement?)"
+                        )
+                    pairs.append((r, chunk_objs))
+
+                # cb.scatter span (GPU): re-RoPE is interleaved per-batch,
+                # so it is folded in rather than a separate span.
+                self._event_bus.publish_on_stream(
+                    gpu_context.cupy_stream,
+                    Event(
+                        event_type=EventType.CB_SCATTER_START,
+                        session_id=key.request_id,
+                        metadata={
+                            "scattered_tokens": sum(
+                                r.cur_ed - r.cur_st for r, _ in pairs
+                            ),
+                            "n_prefix": sum(
+                                1 for r, _ in pairs if r.old_st == r.cur_st
+                            ),
+                            "n_shifted": sum(
+                                1 for r, _ in pairs if r.old_st != r.cur_st
+                            ),
+                            "dropped": len(cb_match_result) - len(pairs),
+                            "worker_id": key.worker_id,
+                        },
+                    ),
+                )
+                scatter_open = True
+
+                # Consecutive matches → one batched scatter per group.
+                runs: list[list[tuple[CBMatchResult, Any]]] = []
+                for r_obj in pairs:
+                    r = r_obj[0]
+                    if runs and runs[-1][-1][0].cur_ed == r.cur_st:
+                        runs[-1].append(r_obj)
+                    else:
+                        runs.append([r_obj])
+
+                max_batch = gpu_context.max_batch_size
+
+                # One native call for the whole request. A None plan
+                # raises into the failure epilogue below: spans close, the
+                # client gets False and degrades to full recompute.
+                _stage_t = time.perf_counter()
+                native_flat = self._build_cb_retrieve_plan_flat(
+                    gpu_context, rope_state, cpu_block_tables, runs, max_batch
+                )
+                _stage_ms["plan"] = (time.perf_counter() - _stage_t) * 1000
+                if native_flat is None:
+                    raise RuntimeError(
+                        "CB retrieve: native plan unavailable (cuda_ops "
+                        "without execute_cb_retrieve_plan_flat, non-lazy "
+                        "host objects, max_batch < 2, or unsupported "
+                        "geometry); failing the retrieve — the client "
+                        "degrades this request to full recompute."
+                    )
+                plan_group_specs, plan_tables, _plan_keepalive = native_flat
+                _stage_t = time.perf_counter()
+                execute_cb_retrieve_plan_flat = device_ops.execute_cb_retrieve_plan_flat
+                execute_cb_retrieve_plan_flat(
+                    gpu_context.device,
+                    LazyMemoryAllocator.PIN_CHUNK_SIZE,
+                    plan_group_specs,
+                    *plan_tables,
+                )
+                _stage_ms["exec"] = (time.perf_counter() - _stage_t) * 1000
+
+                applied_now = {(r.hash, r.cur_st, r.cur_ed, _dest(r)) for r, _ in pairs}
+
+                self._release_applied_read_locks(
+                    cb_match_result,
+                    [r for r, _ in pairs],
+                    all_obj_keys,
+                    n_read,
+                    retrieve_cupy_stream,
+                    l1_owners,
+                )
+                # The applied matches' release is queued and the rest stay
+                # locked for vLLM's full-alloc follow-up retrieve, so a later
+                # failure must not release them again.
+                held_keys = []
+
+                # Record this retrieve's device work for the next
+                # request's scoped barrier.
+                if gpu_context.device.type == "cuda":
+                    done_ev = torch_dev.Event()
+                    done_ev.record()
+                    self._cb_plan_done_events[gpu_context] = done_ev
+
+                self._event_bus.publish_on_stream(
+                    gpu_context.cupy_stream,
+                    Event(
+                        event_type=EventType.CB_SCATTER_END,
+                        session_id=key.request_id,
+                        metadata={"success": True, "worker_id": key.worker_id},
+                    ),
+                )
+                scatter_open = False
             except Exception:
                 logger.exception("Error during retrieving prefetched results")
+                if held_keys:
+                    self._ctx.storage_manager.finish_read(
+                        held_keys, l1_owners=l1_owners
+                    )
                 if scatter_open:
                     self._event_bus.publish_on_stream(
                         gpu_context.cupy_stream,

@@ -39,7 +39,7 @@ multiprocess (MP) mode.
 │                  │ │ Backends     │ │ Server / Client          │
 │ • store          │ │              │ │                          │
 │ • retrieve       │ │ • LocalCPU   │ │ • IPC futures            │
-│ • lookup         │ │ • Disk       │ │ • message queue          │
+│ • lookup         │ │ • Disk       │ │ • request transport      │
 │                  │ │ • Remote     │ │ • blend server           │
 │ torch_dev:       │ │ • PD Backend │ │                          │
 │ .synchronize()   │ │              │ │ torch_dev:               │

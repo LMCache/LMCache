@@ -399,3 +399,54 @@ flag as needed.
 
 Commands print errors to stderr and return exit code 1. The dispatcher catches
 exceptions from `args.func(args)` and prints a clean error message.
+
+### Authenticating to LMCache services
+
+An MP server or coordinator started with an API key answers `401` on every
+route except its liveness check. A command that calls one of them registers
+`--api-key-file` and sends the key on every request:
+
+```python
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
+
+def add_arguments(self, parser):
+    parser.add_argument("--url", ...)
+    add_api_key_file_arg(parser)
+
+def execute(self, args):
+    headers = lmcache_auth_headers(args)  # {} when no key is configured
+    fetch_json(f"{url}/status", headers=headers)
+```
+
+`lmcache_auth_headers` reads `--api-key-file`, then `LMCACHE_API_KEY_FILE` /
+`LMCACHE_API_KEY`, through `lmcache.v1.transport.auth.request_client_auth_headers`,
+the same loader the server and coordinator use to call each other. An
+unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
+the `401` error so users learn how to supply the key.
+
+A command that also opens a request-transport client
+(`RequestClientFactory.create`) passes `lmcache_api_key(args)` as its
+`api_key`. Without it the client reads only the environment variables, so a
+key given with `--api-key-file` would reach the HTTP requests but not the
+RPCs, which the server rejects:
+
+```python
+api_key = lmcache_api_key(args)  # None when no key is configured
+client = RequestClientFactory.create(rpc_url, api_key=api_key)
+```
+
+The LMCache key is a credential for LMCache only:
+
+- A command that calls only an inference engine (`describe engine`,
+  `query engine`, `ping engine`) does not register the option.
+- A command that calls both (`bench engine` with `--lmcache-url`,
+  `bench quality run` with `--capture-blend-metrics`) registers it and sends
+  the headers on the LMCache requests only.
+- The key never goes into a config that is written to a results directory
+  or printed. `bench server` keeps it in a `repr=False` field for that
+  reason.
+
+A request that sends no key is easy to miss in review, since it works against
+an unauthenticated server. When adding a call, check every `urlopen`,
+`httpx`, `requests` and `RequestClientFactory.create` call in `lmcache/cli`
+that reaches the same service.

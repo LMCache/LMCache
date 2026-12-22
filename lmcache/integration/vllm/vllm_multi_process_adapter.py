@@ -25,7 +25,11 @@ from lmcache.integration.vllm.mp_server_launcher import (
     wait_for_mp_server_from_url,
 )
 from lmcache.integration.vllm.utils import vllm_layout_hints
-from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
+from lmcache.v1.client.heartbeat import (
+    HeartbeatThread,
+    probe_worker_registration,
+    send_ping,
+)
 from lmcache.v1.client.kv_event_subscriber import (
     KVEventStreamClosed,
     MPKVEventSubscriber,
@@ -123,7 +127,7 @@ class ExtraConfigDefault(enum.Enum):
         obj.default = default
         return obj
 
-    # Timeout (seconds) for blocking MQ requests: initial
+    # Timeout (seconds) for blocking server requests: initial
     # chunk-size query, KV cache registration/unregistration,
     # and other synchronous operations.
     mq_timeout = 300.0
@@ -152,6 +156,7 @@ class ExtraConfigDefault(enum.Enum):
     # VMM IPC instead of legacy CUDA IPC handles; see
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
+    rebuild_sliding_window = False
 
 
 # Backward-compatible aliases for callers that still pass these as
@@ -470,7 +475,7 @@ def _normalize_adapter_init_args(
             legacy KV worker id from older vLLM MP connectors.
         legacy_block_size: The legacy vLLM block size passed positionally by
             older vLLM MP connectors.
-        mq_timeout: Timeout in seconds for synchronous message queue requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
 
     Returns:
         A tuple of normalized ``(vllm_block_size, parallel_strategy,
@@ -522,6 +527,11 @@ class LoadStoreOp:
     skip_first_n_tokens: int = 0
     """Number of tokens to skip writing at the beginning of the retrieve
     range. Used to avoid overwriting APC-shared GPU blocks during retrieve."""
+
+    pin_id: int | None = None
+    """For a store: an id the scheduler gave the blocks it holds for this
+    store, reported back by :meth:`LMCacheMPWorkerAdapter.pop_ended_pins`
+    once the store ended. None when the scheduler holds nothing for it."""
 
     @property
     def flat_block_ids(self) -> list[int]:
@@ -609,11 +619,12 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        engine_id: str | None = None,
     ):
         """
         Args:
             server_urls: LMCache multiprocess request server URLs.
-            context: Optional transport context passed to the request client factory.
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys
             vllm_block_size: The block size used in vLLM
             parallel_strategy:
@@ -622,7 +633,7 @@ class LMCacheMPSchedulerAdapter:
                 connectors pass the KV worker id here.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -648,9 +659,7 @@ class LMCacheMPSchedulerAdapter:
         self._server_urls: list[str] = list(server_urls)
         request_api_key = _connector_request_api_key(extra_config)
         self.req_clients: dict[str, RequestClient] = {
-            url: RequestClientFactory.create(
-                url, context=context, api_key=request_api_key
-            )
+            url: RequestClientFactory.create(url, api_key=request_api_key)
             for url in self._server_urls
         }
         self._nonblocking_lookup_status = (
@@ -675,6 +684,7 @@ class LMCacheMPSchedulerAdapter:
         self._lookups: dict[str, LookupState] = {}
 
         self.model_name = model_name
+        self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
@@ -909,6 +919,7 @@ class LMCacheMPSchedulerAdapter:
             tokens_per_chunk=self.lmcache_tokens_per_chunk,
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
+            engine_id=self.engine_id,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -927,7 +938,7 @@ class LMCacheMPSchedulerAdapter:
         replies in flight. Returns the matched token count once every server
         has reported, or None while the prefetch is in progress.
 
-        A LOOKUP or status RPC that is not answered within the MQ timeout
+        A LOOKUP or status RPC that is not answered within ``mq_timeout``
         marks that server unhealthy and makes this return 0 from then on,
         matching the behaviour of a timed-out synchronous submit.
 
@@ -949,6 +960,19 @@ class LMCacheMPSchedulerAdapter:
         for url in lookup.on_scheduler_check():
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
+
+    def get_full_hit_tokens(self, request_id: str) -> int:
+        """Return how far LMCache holds a looked-up prompt's attention data.
+
+        Args:
+            request_id: The ID of the lookup request.
+
+        Returns:
+            The token count, see LookupState.get_full_hit_tokens; 0 if the
+            request has no lookup.
+        """
+        lookup = self._lookups.get(request_id)
+        return lookup.get_full_hit_tokens() if lookup is not None else 0
 
     def num_blocks_per_chunk(self) -> int:
         """
@@ -1057,9 +1081,9 @@ class LMCacheMPSchedulerAdapter:
         Or use this when a request is cancelled or aborted after lookup but
         before retrieve to avoid holding read locks until TTL expiry.
 
-        When ``start`` or ``end`` is not aligned to the chunk size, the
-        entire chunk containing start boundary is freed but not end boundary.
-        It is caller's responsibility to properly align the boundaries.
+        When ``start`` is not aligned to the chunk size, the entire chunk
+        containing it is freed. ``end`` may be unaligned only at a lookup's
+        hit boundary, which also frees the unfull chunk ending there.
 
         Args:
             packed_token_ids: Packed token IDs for the key (same as used
@@ -1346,12 +1370,13 @@ class LMCacheMPWorkerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
+        engine_id: str | None = None,
     ):
         """Initialize the worker adapter for current or legacy vLLM callers.
 
         Args:
             server_url: LMCache multiprocess request server URL.
-            context: Optional transport context passed to the request client factory.
+            context: Unused. vLLM's connector still passes a ZMQ context.
             model_name: The model name used for LMCache keys.
             vllm_block_size: The block size used in vLLM, or legacy KV world
                 size when ``parallel_strategy`` is an int.
@@ -1359,7 +1384,7 @@ class LMCacheMPWorkerAdapter:
                 legacy KV worker id from older vLLM connectors.
             legacy_block_size: The vLLM block size passed positionally by
                 older vLLM connectors.
-            mq_timeout: Timeout in seconds for message queue requests.
+            mq_timeout: Timeout in seconds for blocking server requests.
                 Ignored when ``extra_config`` is provided.
             heartbeat_interval: Interval in seconds between heartbeat pings.
                 Ignored when ``extra_config`` is provided.
@@ -1400,14 +1425,12 @@ class LMCacheMPWorkerAdapter:
                 self._mp_server_launcher = maybe_start_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             elif supports_autostart:
                 wait_for_mp_server_from_url(
                     extra_config=extra_config,
                     server_url=server_url,
-                    zmq_context=context,
                     api_key=_connector_request_api_key(extra_config),
                 )
             cfg = _resolve_extra_config(extra_config)
@@ -1433,7 +1456,6 @@ class LMCacheMPWorkerAdapter:
             self._mp_transfer_mode = None
         self.req_client = RequestClientFactory.create(
             server_url,
-            context=context,
             api_key=_connector_request_api_key(extra_config),
         )
         self._mq_timeout = mq_timeout
@@ -1472,6 +1494,10 @@ class LMCacheMPWorkerAdapter:
 
         # Request futures
         self.store_futures: dict[str, MessagingFuture[StoreResult]] = {}
+        # Stores that read blocks the scheduler pinned, by ``op.pin_id``,
+        # until they end; then the pin ids until pop_ended_pins reports them.
+        self._pinned_store_futures: dict[int, MessagingFuture[StoreResult]] = {}
+        self._ended_pins: list[int] = []
         # request_id -> (future, block_ids)
         self.retrieve_futures: dict[
             str, tuple[MessagingFuture[RetrieveResult], list[int]]
@@ -1521,6 +1547,7 @@ class LMCacheMPWorkerAdapter:
                 f"decode_context_parallel_size). Set --chunk-size to a multiple "
                 f"of {vllm_block_size}."
             )
+        self.vllm_block_size = vllm_block_size
         self.blocks_in_chunk = lmcache_tokens_per_chunk // vllm_block_size
         self.lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
 
@@ -1528,17 +1555,21 @@ class LMCacheMPWorkerAdapter:
         self.experimental: set[str] = get_experimental(
             self.req_client, timeout=self._mq_timeout
         )
+        self.engine_id = engine_id
         self.dispatcher: "Dispatcher | None" = None
 
         # Health state (shared with heartbeat thread)
         self._health_event = threading.Event()
         self._health_event.set()
 
-        # The connector starts heartbeat after startup-ready registration.
-        # Old vLLM and direct adapter users retain lazy start on first transfer.
+        # The connector starts heartbeat after registering the KV caches.
+        # Direct adapter users retain lazy start on first transfer.
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
+        # While set, the heartbeat pings but does not re-register.
+        self._engine_warming_up = False
+        self._last_probe: bool | None = None
         if 3 * heartbeat_interval > _SERVER_REAP_TIMEOUT_FLOOR_SECONDS:
             logger.warning(
                 "lmcache.mp.heartbeat_interval is %.1fs, so 3 x "
@@ -1646,9 +1677,17 @@ class LMCacheMPWorkerAdapter:
         )
         self._send_register_kv_caches_request(kv_caches)
 
-    def start_heartbeat(self) -> None:
-        """Start heartbeat once after ready registration, without waiting for I/O."""
-        self._ensure_heartbeat_started()
+    def start_heartbeat(self, *, warming_up: bool = False) -> None:
+        """Start heartbeat once after registration, without waiting for I/O.
+
+        ``warming_up``: only ping; re-register from the first transfer on."""
+        if not warming_up:
+            self._ensure_heartbeat_started()
+            return
+        with self._heartbeat_lock:
+            if self._heartbeat is None:
+                self._engine_warming_up = True
+                self._start_heartbeat_locked()
 
     def unregister_kv_caches(self) -> None:
         """Drop the server's registration of the KV caches so the engine can
@@ -1717,6 +1756,12 @@ class LMCacheMPWorkerAdapter:
     def _block_ids_per_group(self, op: LoadStoreOp) -> list[list[int]]:
         return expand_engine_block_ids(self.engine_group_infos, op.block_ids)
 
+    def _load_error_block_ids(self, op: LoadStoreOp) -> list[int]:
+        block_ids = op.flat_block_ids
+        if len(op.block_ids) > 1 and not isinstance(op.block_ids[0], int):
+            return block_ids
+        return block_ids[op.skip_first_n_tokens // self.vllm_block_size :]
+
     def _create_transfer_context(self, kv_caches: dict) -> TransferContext:
         """Build the worker-side transfer context; subclasses swap transports."""
         return create_transfer_context(
@@ -1767,6 +1812,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                engine_id=self.engine_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
@@ -1818,24 +1864,38 @@ class LMCacheMPWorkerAdapter:
         """Start once, after readiness or on direct adapter users' first I/O.
 
         Registration-aware probes recover lost KV state before restoring health.
+        The first call also ends the warmup phase.
         """
-        if self._heartbeat is not None:
+        if self._heartbeat is not None and not self._engine_warming_up:
             return
         with self._heartbeat_lock:
-            if self._heartbeat is not None:
-                return
-            heartbeat = HeartbeatThread(
-                req_client=self.req_client,
-                health_event=self._health_event,
-                interval=self._heartbeat_interval,
-                instance_id=self.instance_id,
-            )
-            heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
-            heartbeat.register_probe_callback(self._probe_registration)
-            heartbeat.start()
-            self._heartbeat = heartbeat
+            if self._heartbeat is None:
+                self._start_heartbeat_locked()
+            elif self._engine_warming_up:
+                self._engine_warming_up = False
+                if not self.is_healthy:
+                    # Recover now, not at the next interval.
+                    self._heartbeat.wake()
+
+    def _start_heartbeat_locked(self) -> None:
+        """Create and start the heartbeat; the caller holds ``_heartbeat_lock``."""
+        heartbeat = HeartbeatThread(
+            req_client=self.req_client,
+            health_event=self._health_event,
+            interval=self._heartbeat_interval,
+            instance_id=self.instance_id,
+        )
+        heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+        heartbeat.register_probe_callback(self._probe_registration)
+        heartbeat.start()
+        self._heartbeat = heartbeat
 
     def _probe_registration(self) -> bool | None:
+        """Probe primary KV state and keep the result for recovery."""
+        self._last_probe = self._send_registration_probe()
+        return self._last_probe
+
+    def _send_registration_probe(self) -> bool | None:
         """Probe primary KV state, except while the engine has released it."""
         with self._registration_lock:
             context = None if self._kv_caches_released else self.transfer_ctx
@@ -1852,33 +1912,12 @@ class LMCacheMPWorkerAdapter:
             if isinstance(context, EngineDrivenTransferContext)
             else "register_kv_cache"
         )
-        deadline = time.monotonic() + self._heartbeat_interval
-        try:
-            probe = self.req_client.ping_registered(self.instance_id, registration_type)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            return probe.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker registration probe failed", exc_info=True)
-
-        if time.monotonic() >= deadline:
-            return None
-        try:
-            capabilities = self.req_client.get_experimental()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            features = capabilities.result(timeout=remaining)
-        except REQUEST_FAILURES:
-            logger.debug("Worker heartbeat capability check failed", exc_info=True)
-            return None
-        if "ping_registered" in features:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and send_ping(self.req_client, remaining, self.instance_id):
-            return True
-        return None
+        return probe_worker_registration(
+            self.req_client,
+            self._heartbeat_interval,
+            self.instance_id,
+            registration_type,
+        )
 
     def _heartbeat_stop_requested(self) -> bool:
         """Whether a created heartbeat thread has a stop requested.
@@ -1903,6 +1942,12 @@ class LMCacheMPWorkerAdapter:
         if self._heartbeat_stop_requested():
             logger.info("Heartbeat stop requested; skipping server recovery")
             return False
+
+        if self._engine_warming_up:
+            # A lost registration stays unhealthy until the first transfer.
+            with self._registration_lock:
+                expected = self._kv_caches_released or self.transfer_ctx is not None
+            return self._last_probe is True and expected
 
         if not _verify_recovered_chunk_size(
             self.req_client,
@@ -1987,7 +2032,8 @@ class LMCacheMPWorkerAdapter:
         receipt from this rank: a call that creates no store future (a
         non-writer rank, or a drop while the server is unhealthy) reports
         completion immediately, because the scheduler unpins the request's
-        blocks only after collecting one receipt per worker rank.
+        blocks only after collecting one receipt per worker rank. Likewise, a
+        store with ``op.pin_id`` ends exactly once in :meth:`pop_ended_pins`.
 
         Args:
             request_id: The ID of the request
@@ -2009,9 +2055,13 @@ class LMCacheMPWorkerAdapter:
             # server's TP ranks; the server would reserve nothing for this STORE.
             if self.lazy_offload:
                 self._completed_store_requests[request_id] = 1
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             return
 
         if not self.is_healthy:
+            if op.pin_id is not None:
+                self._ended_pins.append(op.pin_id)
             if self.lazy_offload:
                 logger.warning(
                     "Dropping store for request %s while the server is "
@@ -2043,6 +2093,31 @@ class LMCacheMPWorkerAdapter:
         self.store_futures[request_id] = future
         if event is not None:
             self.store_events[request_id] = event
+        if op.pin_id is not None:
+            self._pinned_store_futures[op.pin_id] = future
+
+    def pop_ended_pins(self) -> list[int]:
+        """Return the pins whose store ended on this rank since the last call.
+
+        A store ends as in :meth:`get_finished`: when its future is done,
+        successful or failed, or at once when this rank sends nothing (it
+        writes no group, or the server is unhealthy). Once the server is
+        unhealthy every running store ends. Each pin is returned once.
+
+        Returns:
+            The ``op.pin_id`` of each ended store submitted with one.
+        """
+        drain = not self.is_healthy
+        for pin_id, future in list(self._pinned_store_futures.items()):
+            try:
+                ended = drain or future.query()
+            except REQUEST_FAILURES:
+                ended = True
+            if ended:
+                del self._pinned_store_futures[pin_id]
+                self._ended_pins.append(pin_id)
+        ended_pins, self._ended_pins = self._ended_pins, []
+        return ended_pins
 
     @_lmcache_nvtx_annotate
     def submit_retrieve_request(
@@ -2076,7 +2151,7 @@ class LMCacheMPWorkerAdapter:
         self._ensure_heartbeat_started()
 
         if not self.is_healthy:
-            self.error_block_ids.update(op.flat_block_ids)
+            self.error_block_ids.update(self._load_error_block_ids(op))
             self._failed_request_ids.add(request_id)
             self._dropped_retrieves.add(request_id)
             return
@@ -2099,7 +2174,7 @@ class LMCacheMPWorkerAdapter:
             self.blocks_in_chunk,
             skip_first_n_tokens=op.skip_first_n_tokens,
         )
-        self.retrieve_futures[request_id] = (future, op.flat_block_ids)
+        self.retrieve_futures[request_id] = (future, self._load_error_block_ids(op))
         if event is not None:
             self.retrieve_events[request_id] = event
 
