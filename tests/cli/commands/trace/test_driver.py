@@ -41,7 +41,10 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
+from lmcache.v1.mp_observability.trace.decorator import (
+    publish_call_event,
+    set_tracing_enabled,
+)
 from lmcache.v1.mp_observability.trace.format import encode_header, encode_record
 from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
@@ -113,6 +116,27 @@ def _flush(bus: EventBus) -> None:
     bus._drain_all()
 
 
+_SM_PREFIX = "lmcache.v1.distributed.storage_manager.StorageManager"
+
+
+def _legacy_read(sm: StorageManager, keys: list[ObjectKey]) -> int:
+    """Read *keys* and record it as older StorageManagers traced a read.
+
+    Those recorded a ``read_prefetched_results`` context as one
+    ``__enter__`` and one ``__exit__`` record, which old trace files
+    still carry.
+
+    Returns:
+        The number of keys read.
+    """
+    publish_call_event(
+        f"{_SM_PREFIX}.read_prefetched_results.__enter__", {"keys": keys}
+    )
+    found_keys, _ = sm.unsafe_read(keys)
+    publish_call_event(f"{_SM_PREFIX}.read_prefetched_results.__exit__", {"keys": keys})
+    return len(found_keys)
+
+
 # ---------------------------------------------------------------------------
 # Helpers: record a scripted sequence into a trace file
 # ---------------------------------------------------------------------------
@@ -154,7 +178,7 @@ class TestRecordReplayRoundtrip:
     def test_unfinished_replay_releases_read_locks(
         self, trace_path: str, error_type: type[BaseException] | None
     ) -> None:
-        """Release unfinished reads on EOF or interruption before closing the driver."""
+        """Release an old trace's unfinished read on EOF or interruption."""
         keys = [_make_key(0)]
         layout = _make_layout()
 
@@ -163,8 +187,7 @@ class TestRecordReplayRoundtrip:
             reserved, owners = sm.reserve_write(keys, layout)
             sm.finish_write(keys, owners)
             sm.submit_prefetch_task(single_row_spec(keys, layout))
-            with sm.read_prefetched_results(keys):
-                pass
+            _legacy_read(sm, keys)
             sm.finish_read(keys)
 
         def interrupt(qualname: str, latency_s: float, failed: bool) -> None:
@@ -221,6 +244,8 @@ class TestRecordReplayRoundtrip:
         assert result.header_digest == result.replay_config_digest
 
     def test_full_prefetch_cycle_replay(self, trace_path):
+        """An old trace whose reads are ``read_prefetched_results`` records
+        replays without failures."""
         sm_config = _make_sm_config()
         layout = _make_layout()
         keys = [_make_key(i) for i in range(3)]
@@ -230,9 +255,7 @@ class TestRecordReplayRoundtrip:
             sm.finish_write(keys, owners)
             handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
             assert handle is not None
-            with sm.read_prefetched_results(keys) as objs:
-                assert objs is not None
-                assert len(objs) == 3
+            assert _legacy_read(sm, keys) == 3
 
         _record_sequence(trace_path, sm_config, script)
 
