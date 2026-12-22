@@ -244,14 +244,10 @@ class NicDmaContext(DMAContext):
         self._half_slots = max(
             cache_context.max_batch_size, NIC_STAGING_BYTES // chunk_bytes // 2
         )
-        self._transfer_channel = get_transfer_channel_context()
         self._slots = cache_context.allocate_dma_staging(
-            2 * self._half_slots, self._transfer_channel.align_bytes
+            2 * self._half_slots, self._staging_align_bytes()
         )
-        buffer = self._slots.buffer
-        self._region_id = self._transfer_channel.register_memory_region(
-            buffer.data_ptr(), buffer.numel(), buffer.device.index
-        )
+        self._region_id = self._register_staging(self._slots.buffer)
         self._slot_stride = _slot_start(self._slots, 1) - _slot_start(self._slots, 0)
         self._kept: list[_KeptStep] = []
         # Block ids last kept and their copy, shared by one staging's batches.
@@ -407,7 +403,21 @@ class NicDmaContext(DMAContext):
                     partial(self._release_after_close, waves),
                 )
             return
-        self._transfer_channel.deregister_memory_region(self._region_id)
+        self._deregister_staging()
+
+    def _staging_align_bytes(self) -> int:
+        """The alignment the reads need of a staging region."""
+        return get_transfer_channel_context().align_bytes
+
+    def _register_staging(self, buffer: torch.Tensor) -> int:
+        """Register the staging with what reads into it; return its id."""
+        return get_transfer_channel_context().register_memory_region(
+            buffer.data_ptr(), buffer.numel(), buffer.device.index
+        )
+
+    def _deregister_staging(self) -> None:
+        """Undo _register_staging; no read may be running."""
+        get_transfer_channel_context().deregister_memory_region(self._region_id)
 
     def _release_after_close(self, waves: list[_Wave]) -> None:
         """Deregister and free the staging once the reads close left
@@ -419,7 +429,7 @@ class NicDmaContext(DMAContext):
             logger.exception("Cannot tell whether the peer reads stopped")
             return
         if stopped:
-            self._transfer_channel.deregister_memory_region(self._region_id)
+            self._deregister_staging()
             _UNRELEASED_STAGING.remove(self._slots)
 
     def _start_waves(self) -> None:

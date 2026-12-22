@@ -1,7 +1,8 @@
 # fs_native borrow mode
 
-`load_mode: "borrow"` serves loads without an owned L1 buffer, for
-unified-memory hosts without GDS.
+`load_mode: "borrow"` serves loads without an owned L1 buffer. This document
+covers unified-memory hosts; other GPUs read into GPU staging, see
+[file_dma.md](../../multiprocess/object_group_transfer/file_dma.md).
 
 ```text
 prefetch: lookup (L2 lock) -> bind a (STORAGE, SHADOW) L1 view, which holds the key
@@ -17,10 +18,6 @@ release:  L1 frees the view -> lease ends -> hold released
   start on 64 KiB and may be read past their end up to the next 64 KiB.
 - **Stores** need a copy adapter on the same path, listed after the borrower:
   an adapter has one L1 affinity, and prefetch takes the lowest index first.
-- **Discrete GPUs** are refused at registration: `FILE_DMA`'s kernels read
-  host staging directly, so it needs `DeviceSpec.has_unified_memory`. A
-  discrete GPU needs an engine that ends in GPU staging, which does not exist
-  yet.
 - **Eviction:** the adapters of one directory share their `BorrowedKeys`.
   `delete` skips a held key, which eviction retries later, and a borrow counts
   as a use in the copy adapter's policy. A key deleted between lookup and bind

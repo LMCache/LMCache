@@ -36,6 +36,9 @@ from lmcache.v1.multiprocess.object_group_transfer.file_dma import (
     FileDmaContext,
     FileDmaEngine,
 )
+from lmcache.v1.multiprocess.object_group_transfer.file_gpu_dma import (
+    FileGpuDmaContext,
+)
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
     GpuDmaEngine,
@@ -147,6 +150,9 @@ def stage(
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
 
+# Polls the file reads and kernels of discrete GPUs.
+_FILE_GPU_WATCHER = NicDmaEngine()
+
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
@@ -180,16 +186,8 @@ def build_dma_contexts(
         for tags in l1_memory_tags.values()
         if tags in ENGINE_BY_MEMORY_TAGS
     }
-    device = cache_context.device
-    for engine in engines:
-        if not DMA_CONTEXT_TYPES[engine].needs_unified_memory:
-            continue
-        spec = get_device_spec(device.type)
-        if spec is None or not spec.has_unified_memory(device):
-            raise ValueError(
-                f"{engine.name} needs unified memory, which {device} does not "
-                "have. Replace the L1 that selects it with a DRAM or GDS L1"
-            )
+    spec = get_device_spec(cache_context.device.type)
+    unified = spec is not None and spec.has_unified_memory(cache_context.device)
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
@@ -197,7 +195,11 @@ def build_dma_contexts(
         for engine, context_type in DMA_CONTEXT_TYPES.items():
             if engine not in engines:
                 continue
-            context = context_type(_ENGINES[engine], cache_context)
+            context: DMAContext
+            if context_type.needs_unified_memory and not unified:
+                context = FileGpuDmaContext(_FILE_GPU_WATCHER, cache_context)
+            else:
+                context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)

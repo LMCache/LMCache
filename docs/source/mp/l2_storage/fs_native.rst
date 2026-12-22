@@ -22,8 +22,9 @@ I/O queue depth on a single Python thread.
   ``O_DIRECT``.  Required to measure real disk bandwidth.  See alignment
   caveat below.
 - ``load_mode`` (str, default ``"copy"``): ``"borrow"`` reads a hit at
-  retrieve into small server staging, so no L1 buffer holds it.  It needs a
-  GPU with unified memory (e.g. DGX Spark), a shadow L1
+  retrieve into small server staging, so no L1 buffer holds it.  A GPU without
+  unified memory reads through cuFile, which GPUDirect Storage installs.  It
+  needs a shadow L1
   (``--l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}'``),
   and a copy adapter on the same ``base_path``, listed after it, to store.
   Give both the same ``use_odirect``; an ``eviction`` block goes on the copy

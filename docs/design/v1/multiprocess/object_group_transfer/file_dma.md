@@ -1,13 +1,13 @@
 # FILE_DMA: file reads straight into GPU memory
 
-Status: **proposal**, not implemented. It changes shared interfaces, so it needs
-approval from a CODEOWNER of the paths below before any code.
+Status: implemented, tested only in cuFile's compatibility mode. It adds public
+classes, so it needs approval from a CODEOWNER of the paths below.
 
-Today `FILE_DMA` reads a borrowed file into pinned host memory that the kernels
-read directly, so it only runs on unified-memory hosts
+On unified-memory hosts `FILE_DMA` reads a borrowed file into pinned host memory
+that the kernels read directly
 ([fs_native_borrow.md](../../distributed/l2_adapters/fs_native_borrow.md)).
-This proposal makes it read into registered GPU staging through cuFile, for
-discrete GPUs and remote file systems.
+Elsewhere it reads into registered GPU staging through cuFile, which this
+document describes.
 
 ```text
 remote storage --RDMA--> local NIC --PCIe P2P--> GPU staging --kernels--> paged KV
@@ -50,8 +50,9 @@ release   free the view -> lease ends -> key can be evicted
 
 Waves, halves, lease checks, failure handling and `close` are what
 `NicDmaContext` does today. Both engines read bound objects into registered GPU
-staging with `BorrowedMemoryObj.read_many`; only registration differs. The shared
-part moves into a base class, and `NicDmaContext` keeps its behavior.
+staging with `BorrowedMemoryObj.read_many`; only registration differs. So
+`FileGpuDmaContext` extends `NicDmaContext` and overrides its three staging
+hooks: alignment, register and deregister.
 
 ### Why the reads are not queued on the CUDA stream
 
@@ -70,8 +71,6 @@ The cost is one host round trip per wave between the last read and its kernels.
 
 ## Interfaces
 
-Names are open to review.
-
 ```python
 # lmcache/v1/gpu_connector/file_reader.py
 class FileTarget(NamedTuple):
@@ -79,23 +78,25 @@ class FileTarget(NamedTuple):
     size: int            # payload bytes
     offset: int          # in the region; a multiple of ALIGN_BYTES
 
-class GpuFileReader(ABC):
-    """Reads whole files into registered GPU memory."""
+class CuFileReader:
+    """Reads files on its own threads into regions of GPU memory."""
 
-    ALIGN_BYTES = 4096
+    align_bytes = 4096
+    def has_region(self, region_id: int) -> bool: ...
     def register_region(self, buffer: torch.Tensor) -> int: ...
     def deregister_region(self, region_id: int) -> None: ...
     def read_many(self, region_id: int, targets: Sequence[FileTarget]) -> PendingRead: ...
-    def close(self) -> None: ...
+
+def get_gpu_file_reader() -> CuFileReader: ...
 ```
 
-- `CuFileReader` implements it. It shares the process-wide cuFile driver session
-  with the GDS slab through the existing `SharedDriver`.
-- There is one reader per process, reached the way the transfer channel context
-  is. The adapter's `read_many` maps views to paths and calls it; `FileDmaContext`
-  registers its staging with it. Neither knows the other.
-- `BorrowedMemoryObj.read_many(region_id, targets)` keeps its signature. For
-  `FILE_DMA`, `region_id` changes from a host address to a reader region id.
+- It uses the cuFile backend of the GDS slab.
+- There is one reader per process. The adapter's `read_many` maps views to paths
+  and calls it; `FileGpuDmaContext` registers its staging with it. Neither knows
+  the other.
+- `BorrowedMemoryObj.read_many(region_id, targets)` keeps its signature. On this
+  path `region_id` is a reader region id, not a host address; the adapter asks
+  the reader whether it knows the id.
 
 ### Alignment
 
@@ -106,16 +107,17 @@ class GpuFileReader(ABC):
   the payload size.
 - One registration covers at most 16 MiB, so a larger object is split at
   registration boundaries, as `GDSContext` does.
-- The current 64 KiB limit on `statvfs().f_bsize` goes away for this path.
-  `f_bsize` is a preferred I/O size, not a DMA alignment: VAST over NFS reports
-  1 MiB, and borrow mode refuses it today.
+- Borrow mode still refuses a file system whose `statvfs().f_bsize` is over
+  64 KiB. This path does not need that limit: `f_bsize` is a preferred I/O size,
+  not a DMA alignment, and VAST over NFS reports 1 MiB. Lifting it is follow-up
+  work.
 
 ### File handles
 
 An object is one file, so each read needs an open and a `cuFileHandleRegister`.
-The first version opens, registers, reads and closes per object. A handle cache is
-added only if phase 1 shows the cost matters; it would need a size limit and
-invalidation on delete.
+The reader opens, registers, reads and closes per object. A handle cache would
+need a size limit and invalidation on delete, so it is added only if the cost
+matters on a remote mount.
 
 ## Configuration
 
@@ -129,23 +131,23 @@ lmcache server \
   --l2-adapter '{"type":"fs_native","base_path":"/mnt/beegfs/kv"}'
 ```
 
-`build_dma_contexts` already asks whether the device has unified memory, and
-refuses `FILE_DMA` if not. It would instead choose GPU staging there. Hosts with
-unified memory keep the host staging path unchanged.
+`build_dma_contexts` asks whether the device has unified memory: with it,
+`FILE_DMA` uses host staging, and without it GPU staging.
 
 ### GPU-direct or compatibility mode
 
 cuFile can fall back to a copy through host memory without an error. That is
 useful in production and misleading in a benchmark. The fallback is controlled by
 `allow_compat_mode` in the file `CUFILE_ENV_PATH_JSON` names, and LMCache does not
-override it. At startup the reader registers a probe file in `base_path`, so a
-mount that cuFile refuses fails there and not at the first retrieve.
+override it. With it off, a GPU buffer or mount that cuFile refuses fails instead
+of falling back.
 
 ## Failures
 
 | Event | Result |
 |---|---|
-| cuFile missing, or the mount refused | Startup fails and names the path |
+| cuFile missing, or the staging cannot be registered | Registering the engine's KV cache fails |
+| Mount refused by cuFile | Same as an open failure, at the first retrieve |
 | Open fails, read error, or short read | Wave fails; no kernels for it; the request reports `FAILED` and the engine applies its load-failure policy |
 | Another server deleted the file | Same as an open failure |
 | Lease ends during a read | Wave fails; its staging half is not reused until the read stops |
@@ -160,52 +162,38 @@ Waves queued before the failure may already have written their KV blocks, as wit
 |---|---|---|
 | `NVME_DMA` | One preallocated slab file | GPU staging |
 | `NIC_DMA` | A peer server's DRAM | GPU staging |
-| `FILE_DMA`, proposed | One file per object, any cuFile file system | GPU staging |
-| `FILE_DMA`, today | One file per object | Host staging, unified memory only |
+| `FILE_DMA` | One file per object, any cuFile file system | GPU staging |
+| `FILE_DMA` on unified memory | One file per object | Host staging |
 
 A slab has one owner and is cleared at startup. Files survive a restart and
 can be shared by several servers, which is why remote storage uses files.
 
-## Test plan
+## Testing
 
-Written before the implementation (`docs/coding_standards.md` Section 5.2).
-
-- **Unit, no GPU:** a fake `GpuFileReader` drives the context. Kernels run only
-  after every read of their wave succeeded; short read, error and ended lease each
-  report `FAILED` and queue nothing for that wave; staging is not reused while a
-  read runs; `close` waits.
+- **No GPU:** which context each kind of device gets; that a cuFile error or a
+  short read is a failure.
 - **Reader, on a GPU:** payload sizes on and off a 4 KiB boundary and above
   16 MiB; missing and truncated files.
-- **End to end:** same text, logprobs and cached token count as a DRAM L1, with the
-  view as the only copy.
-- **GPU-direct proof:** `allow_compat_mode: false`, plus a rise in the
-  `nvidia-fs` counters for the run.
-- **Regression:** the unified-memory path on a DGX Spark, and the `NIC_DMA` tests
-  after the shared part moves.
+- **End to end, compatibility mode:** 12 of 12 prompts give the text, logprobs and
+  cached token count of a DRAM L1.
+- **Not tested:** GPU-direct (`allow_compat_mode: false` and a rise in the
+  `nvidia-fs` counters), a remote file system, and a stalled read.
 
-## Phases
+### Results
 
-1. `CuFileReader` alone. Measure open and register cost, thread count, and
-   `cuFileRead` against `cuFileReadAsync`.
-2. Move the shared wave code out of `NicDmaContext`, with no behavior change.
-3. `FileDmaContext` on GPU staging. Correctness in compatibility mode on local
-   NVMe, which uses the same cuFile calls.
-4. GPU-direct on a remote file system, compatibility mode off.
+One H200, one local NVMe drive, compatibility mode, Llama-3.1-8B. Median of three
+runs; under load each request reuses an 8k-token prompt.
 
-### Baseline to beat
+| | No cache | `FILE_DMA`, GPU staging |
+|---|---|---|
+| TTFT, 2k tokens | 50 ms | 67 ms |
+| TTFT, 8k tokens | 223 ms | 198 ms |
+| TTFT, 16k tokens | 496 ms | 373 ms |
+| TTFT, 32k tokens | 1222 ms | 722 ms |
+| p99 TTFT, 5 requests/s | 2956 ms | 999 ms |
 
-One H200, one local NVMe drive, Llama-3.1-8B, median time to first token.
-`FILE_DMA` ran in a test copy with its unified-memory check bypassed.
-
-| Path | 8 chunks | 32 chunks | 64 chunks |
-|---|---|---|---|
-| DRAM L1 | 26-27 ms | 47-48 ms | 75-77 ms |
-| GDS slab, compatibility mode | 64-67 ms | 193-196 ms | 366-368 ms |
-| `FILE_DMA` today | 69-70 ms | 205-208 ms | 386-389 ms |
-| No cache | 57-59 ms | 231-235 ms | 512-520 ms |
-
-The drive was the limit (about 2 GiB at 6 GiB/s for 64 chunks), so GPU-direct on
-one drive would change little. The gain has to come from storage faster than that.
+Loads ran at about 6.5 GB/s, the limit of the one drive. A gain from GPU-direct has
+to come from storage faster than that.
 
 ## Open questions
 

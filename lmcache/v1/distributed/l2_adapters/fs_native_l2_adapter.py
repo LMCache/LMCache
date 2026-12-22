@@ -335,6 +335,7 @@ def _create_fs_native_l2_adapter(
         is_stored=lambda key: os.path.exists(
             os.path.join(config.base_path, encode_fs_filename(key))
         ),
+        file_path=lambda key: os.path.join(config.base_path, encode_fs_filename(key)),
     )
 
 

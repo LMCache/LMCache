@@ -17,8 +17,7 @@
 >    engine that moves an L1 object from the tags of the object's L1
 >    (`ENGINE_BY_MEMORY_TAGS` in
 >    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
->    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA. Registering a
->    device fails if an L1's engine needs unified memory it lacks.
+>    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
 > 5. **Delete targeting**: `StorageManager.delete_keys` deletes from the L1
 >    managers and L2 adapters whose tags the caller names.
 >
