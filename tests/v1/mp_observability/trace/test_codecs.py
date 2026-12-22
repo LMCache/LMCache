@@ -17,6 +17,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchLockMode,
+    PrefetchPriority,
     PrefetchTaskSpec,
 )
 from lmcache.v1.mp_observability.trace import codecs
@@ -173,6 +174,17 @@ class TestPrefetchTaskSpec:
         assert out.on_lookup_finished is None
         assert out.on_prefetch_finished is None
 
+    def test_priority_and_held_bytes_roundtrip(self):
+        spec = PrefetchTaskSpec(
+            key_groups=[_grouped_object_keys(0)],
+            priority=PrefetchPriority.HIGH,
+            held_bytes=4096,
+        )
+        out = _roundtrip(spec)
+        assert out == spec
+        assert out.priority is PrefetchPriority.HIGH
+        assert out.held_bytes == 4096
+
     @pytest.mark.parametrize(
         "allowed",
         [
@@ -218,6 +230,16 @@ class TestAttnWindowDesc:
         out = _roundtrip(AttnWindowDesc(num_chunks_in_sw=[]))
         assert out.num_chunks_in_sw == []
         assert out.num_object_groups == 0
+
+    def test_group_kinds_roundtrip(self):
+        desc = AttnWindowDesc(
+            num_chunks_in_sw=[-1, 4],
+            world_size=4,
+            group_kinds=("attention", "recurrent"),
+        )
+        out = _roundtrip(desc)
+        assert out == desc
+        assert out.group_kinds == ("attention", "recurrent")
 
 
 class TestSet:
