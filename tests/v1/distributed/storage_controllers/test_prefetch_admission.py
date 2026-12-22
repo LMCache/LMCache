@@ -10,9 +10,17 @@ import time
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, PrefetchResult
+from lmcache.lmcache_native import Bitmap
+from lmcache.v1.distributed.api import (
+    MemoryLayoutDesc,
+    ObjectKey,
+    PrefetchLockMode,
+    PrefetchResult,
+)
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -28,7 +36,8 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L1ManagerDescriptor,
     L2AdapterDescriptor,
 )
-from tests.v1.distributed.utils import single_row_spec
+from lmcache.v1.memory_management import MemoryObjMetadata, TensorMemoryObj
+from tests.v1.distributed.utils import single_row_spec, wait_until
 
 
 def wait_for_result(
@@ -87,21 +96,9 @@ def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
             assert 0 < reads.call_count <= len(ids)
 
 
-def test_failed_admission_does_not_underflow_concurrent_read_lock() -> None:
-    """When finish_write_and_reserve_read rejects a key (e.g. force-deleted
-    staging), _poll_load_results must not record it in l1_locked_keys or
-    l2_loaded_cells, so a subsequent finish_read never underflows another
-    reader's read lock on an is_temporary entry."""
-    from unittest.mock import MagicMock
-
-    from lmcache.lmcache_native import Bitmap
-    from lmcache.v1.distributed.api import PrefetchLockMode
-    from lmcache.v1.distributed.error import L1Error
-    from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
-        Bitmap2D,
-        PrefetchKeyState,
-    )
-
+def test_failed_admission_keeps_a_concurrent_readers_lock() -> None:
+    """A load whose L1 staging is gone by the time it is admitted is a miss,
+    and the request releases no read lock that belongs to another reader."""
     config = L1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=1 << 20, use_lazy=False, shm_name=""
@@ -109,21 +106,30 @@ def test_failed_admission_does_not_underflow_concurrent_read_lock() -> None:
     )
     adapter_config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
     layout = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
-    key = ObjectKey(ObjectKey.IntHash2Bytes(42), "admission", 0, 0)
-
+    key = ObjectKey(ObjectKey.IntHash2Bytes(1), "admission", 0, 0)
     with ExitStack() as stack:
         manager = DramL1Manager(config)
         stack.callback(manager.close)
         adapter = MockL2Adapter(adapter_config)
         stack.callback(adapter.close)
-
-        # Reader B admits key as is_temporary=True and holds read_lock=1.
-        res_b = manager.reserve_write([key], [True], layout, tag="reader-b")
-        assert res_b[key][0] is L1Error.SUCCESS
-        admit_b = manager.finish_write_and_reserve_read(
-            [key], read_locks=1, tag="reader-b"
+        tensor = torch.zeros(layout.shapes[0], dtype=layout.dtypes[0])
+        metadata = MemoryObjMetadata(
+            shape=layout.shapes[0],
+            dtype=layout.dtypes[0],
+            address=0,
+            phy_size=tensor.nelement() * tensor.element_size(),
+            ref_count=0,
         )
-        assert admit_b[key][0] is L1Error.SUCCESS
+        adapter.submit_store_task([key], [TensorMemoryObj(tensor, metadata, None)])
+        assert wait_until(lambda: adapter.debug_has_key(key))
+        query_load_result = adapter.query_load_result
+
+        def lose_staging_before_admission(task_id: L2TaskId) -> Bitmap | None:
+            loaded = query_load_result(task_id)
+            manager.delete([key], force=True)
+            manager.reserve_write([key], [True], layout, tag="other")
+            manager.finish_write_and_reserve_read([key], tag="other")
+            return loaded
 
         controller = PrefetchController(
             l1_managers=[manager],
@@ -132,38 +138,17 @@ def test_failed_admission_does_not_underflow_concurrent_read_lock() -> None:
             adapter_descriptors=[L2AdapterDescriptor(index=0, config=adapter_config)],
             policy=RetainPrefetchPolicy(),
         )
+        with patch.object(
+            adapter, "query_load_result", side_effect=lose_staging_before_admission
+        ):
+            controller.start()
+            stack.callback(controller.stop)
+            # NO_LOCK makes the request release its read locks as it finishes.
+            request_id = controller.submit_prefetch_request(
+                single_row_spec([key], layout, lock_mode=PrefetchLockMode.NO_LOCK)
+            )
+            result = wait_for_result(controller, request_id)
 
-        # Request A has no staging for `key` (simulating force-delete / TTL expiry),
-        # yet its L2 load returns bit 0 = 1.
-        spec = single_row_spec([key], layout, lock_mode=PrefetchLockMode.NO_LOCK)
-        planned = Bitmap2D([Bitmap(1)])
-        planned[0].set(0)
-        states = PrefetchKeyState()
-        states.l1_reserved_keys[0] = planned.copy()
-        states.l2_locked_keys[0] = planned.copy()
-        request = InFlightPrefetchRequest(
-            request_id=7,
-            key_groups=spec.key_groups,
-            fetching_policy=spec.fetching_policy,
-            allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
-            allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
-            key_states=states,
-            lock_mode=PrefetchLockMode.NO_LOCK,
-            inflight_load_tasks={0: 99},
-        )
-        controller._in_flight_requests[7] = request
-
-        loaded_bm = Bitmap(1)
-        loaded_bm.set(0)
-        adapter.query_load_result = MagicMock(return_value=loaded_bm)
-        adapter.submit_unlock = MagicMock()
-
-        controller._poll_load_results(request, {0})
-        assert states.l1_locked_keys[0][0].popcount() == 0
-        assert request.l2_loaded_cells[0].popcount() == 0
-
-        controller._finish_request(request)
-        # Reader B's is_temporary entry must still be alive and readable.
-        read_b = manager.unsafe_read([key])
-        assert read_b[key][0] is L1Error.SUCCESS
-        manager.finish_read([key])
+        assert result is not None
+        assert result.hit_cells[0].popcount() == 0
+        assert manager.finish_read([key])[key] == L1Error.SUCCESS
