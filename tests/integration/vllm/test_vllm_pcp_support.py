@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PCP rank-local keying and group registration; no live server required."""
+"""PCP object folding, keying and topology validation; no live server required."""
 
 # Standard
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
 from lmcache.integration.vllm.vllm_multi_process_adapter import ParallelStrategy
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.group_view import is_kv_writer
-from lmcache.v1.distributed.api import ObjectKey, _lookup_kv_ranks, get_kv_worker_ids
+from lmcache.v1.distributed.api import _lookup_kv_ranks, get_kv_worker_ids
 
 requires_vllm = pytest.mark.skipif(
     importlib.util.find_spec("vllm") is None, reason="requires vLLM"
@@ -40,7 +40,6 @@ def _config(tp=4, pcp=2, dcp=8, interleave=1):
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
             pipeline_parallel_size=1,
-            data_parallel_size=1,
             world_size=tp * pcp,
             rank=0,
             cp_kv_cache_interleave_size=interleave,
@@ -67,44 +66,93 @@ def _groups():
     )
 
 
-@pytest.mark.parametrize("tp,pcp", [(4, 2), (1, 8)])
-def test_physical_rank_strategy_and_object_keys(tp, pcp):
-    strategies = [ParallelStrategy(8, rank, tp, 1, 1, 8, pcp) for rank in range(8)]
-    assert all(strategy.rank_local_cache for strategy in strategies)
-    assert all(strategy.kv_world_size == 8 for strategy in strategies)
-    assert [strategy.kv_worker_id for strategy in strategies] == list(range(8))
-    assert get_kv_worker_ids(8, 1, 1) == list(range(8))
-    key = IPCCacheServerKey.from_token_ids("test-model", 8, None, [1, 2, 3])
-    lookup_ranks = _lookup_kv_ranks(key, 1, 1)
-    assert len(set(lookup_ranks)) == 8
-    for rank in range(8):
-        worker_key = IPCCacheServerKey.from_token_ids("test-model", 8, rank, [1, 2, 3])
-        expected = ObjectKey.ComputeKVRank(8, rank, 8, rank)
-        assert _lookup_kv_ranks(worker_key, 1, 1) == [expected]
-        assert expected in lookup_ranks
-
-
-@pytest.mark.parametrize("dcp", [1, 2, 8])
-def test_rank_local_groups_keep_global_dcp_spans(dcp):
-    config = _groups()
-    caches = {
+def _caches():
+    return {
         name: torch.zeros(2, 64, 128, dtype=torch.bfloat16)
         for name in ("main", "draft")
     }
+
+
+def _writers(infos, world_size):
+    return [rank for rank in range(world_size) if is_kv_writer(infos, rank)]
+
+
+# (tp, pcp, dcp) -> expected (tp_replicas, dcp_shards) for a TP-replicated group.
+# vLLM orders PCP ranks as ``pcp_idx * tp + tp_idx``.
+_GEOMETRIES = [
+    # DCP spans the whole TP x PCP block: every rank owns a distinct shard.
+    pytest.param(4, 2, 8, (1, 1), id="dcp-spans-world"),
+    pytest.param(1, 8, 8, (1, 1), id="dcp-spans-world-tp1"),
+    # DCP spans the PCP axis: only one partition's TP ranks share bytes.
+    pytest.param(2, 4, 4, (2, 1), id="dcp-spans-pcp"),
+    pytest.param(4, 2, 2, (4, 1), id="dcp-spans-pcp-tp4"),
+    # PCP-only replicates the KV cache: one object for the whole world.
+    pytest.param(4, 2, 1, (8, 1), id="pcp-only"),
+    pytest.param(1, 8, 1, (8, 1), id="pcp-only-tp1"),
+]
+
+
+@pytest.mark.parametrize("tp,pcp,dcp,geometry", _GEOMETRIES)
+def test_pcp_groups_fold_tp_inside_a_partition(tp, pcp, dcp, geometry):
+    world_size = tp * pcp
+    config = _groups()
     infos = create_engine_group_infos_from_vllm(
-        config, caches, dcp_size=dcp, kv_tp_size=4, rank_local_cache=True
+        config,
+        _caches(),
+        dcp_size=dcp,
+        kv_tp_size=tp,
+        pcp_size=pcp,
     )
+    # Token coverage still follows the DCP layout.
     assert [info.tokens_per_block for info in infos] == [64 * dcp, 64]
-    assert [(info.tp_replicas, info.dcp_shards) for info in infos] == [(1, 1), (1, 1)]
-    assert all(is_kv_writer(infos, rank) for rank in range(8))
     assert [tokens_per_group_block(group, dcp) for group in config.kv_cache_groups] == [
         64 * dcp,
         64,
     ]
+    # Both groups are TP-replicated MLA, so both get the same folding.
+    assert [(info.tp_replicas, info.dcp_shards) for info in infos] == [
+        geometry,
+        geometry,
+    ]
+    tp_replicas, dcp_shards = geometry
+    writers = _writers(infos, world_size)
+    assert writers == [
+        rank for rank in range(world_size) if rank % tp_replicas < dcp_shards
+    ]
+    assert get_kv_worker_ids(world_size, tp_replicas, dcp_shards) == writers
+
+
+@pytest.mark.parametrize("tp,pcp,dcp,geometry", _GEOMETRIES)
+def test_lookup_addresses_one_key_per_writer(tp, pcp, dcp, geometry):
+    world_size = tp * pcp
+    tp_replicas, dcp_shards = geometry
+    key = IPCCacheServerKey.from_token_ids("test-model", world_size, None, [1, 2, 3])
+    lookup_ranks = _lookup_kv_ranks(key, tp_replicas, dcp_shards)
+    assert len(lookup_ranks) == world_size // tp_replicas * dcp_shards
+    assert len(set(lookup_ranks)) == len(lookup_ranks)
+    # Every rank resolves its own shard to one of the looked-up keys.
+    for rank in range(world_size):
+        worker_key = IPCCacheServerKey.from_token_ids(
+            "test-model", world_size, rank, [1, 2, 3]
+        )
+        resolved = _lookup_kv_ranks(worker_key, tp_replicas, dcp_shards)
+        assert len(resolved) == 1
+        assert resolved[0] in lookup_ranks
+
+
+@pytest.mark.parametrize("tp,pcp", [(4, 2), (2, 4), (1, 8)])
+def test_physical_rank_strategy_covers_the_pcp_world(tp, pcp):
+    world_size = tp * pcp
+    strategies = [
+        ParallelStrategy(world_size, rank, tp, 1, 1, 1, pcp)
+        for rank in range(world_size)
+    ]
+    assert all(strategy.pcp_size == pcp for strategy in strategies)
+    assert all(strategy.kv_world_size == world_size for strategy in strategies)
+    assert [strategy.kv_worker_id for strategy in strategies] == list(range(world_size))
 
 
 def test_without_pcp_replication_behavior_is_unchanged():
-    assert not ParallelStrategy(8, 0, 8, 1, 1, 2).rank_local_cache
     caches = {"main": torch.zeros(2, 64, 128, dtype=torch.bfloat16)}
     config = SimpleNamespace(kv_cache_groups=[_groups().kv_cache_groups[0]])
     infos = create_engine_group_infos_from_vllm(
@@ -116,7 +164,7 @@ def test_without_pcp_replication_behavior_is_unchanged():
 
 @requires_vllm
 @pytest.mark.parametrize("tp,pcp,dcp", [(4, 2, 8), (1, 8, 8), (1, 8, 1), (4, 2, 2)])
-def test_supported_topologies_build_rank_local_strategy(tp, pcp, dcp):
+def test_supported_topologies_build_pcp_strategy(tp, pcp, dcp):
     # First Party
     from lmcache.integration.vllm.lmcache_mp_connector import (
         build_parallel_strategy_from_vllm_config,
@@ -128,8 +176,16 @@ def test_supported_topologies_build_rank_local_strategy(tp, pcp, dcp):
     strategy = build_parallel_strategy_from_vllm_config(config, 1)
     assert strategy.pcp_size == pcp
     assert strategy.dcp_size == dcp
-    assert strategy.rank_local_cache
-    assert strategy.kv_world_size == 8
+    assert strategy.kv_world_size == tp * pcp
+
+
+@requires_vllm
+def test_lmcache_does_not_recheck_the_vllm_dcp_set():
+    """vLLM's ParallelConfig already rejects DCP not in {1, PCP, TP * PCP}."""
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import validate_dcp_support
+
+    validate_dcp_support(_config(tp=4, pcp=2, dcp=4), 1, _groups())
 
 
 @requires_vllm
@@ -137,10 +193,6 @@ def test_supported_topologies_build_rank_local_strategy(tp, pcp, dcp):
     "field,value",
     [
         ("pipeline_parallel_size", 2),
-        ("data_parallel_size", 2),
-        ("world_size", 4),
-        ("decode_context_parallel_size", 3),
-        ("decode_context_parallel_size", 4),
         ("cp_kv_cache_interleave_size", 3),
         ("cp_kv_cache_interleave_size", 0),
     ],

@@ -536,8 +536,9 @@ def validate_dcp_support(
 ) -> None:
     """Reject context-parallel topologies this connector cannot serve.
 
-    PCP uses rank-local objects on a single-node, single-server deployment.
-    DCP-only deployments retain their existing replicated-group validation.
+    PCP objects are folded per PCP partition on a single-node, single-server
+    deployment. DCP-only deployments retain their existing replicated-group
+    validation.
 
     Args:
         vllm_config: The active vLLM configuration.
@@ -553,27 +554,15 @@ def validate_dcp_support(
     pc = vllm_config.parallel_config
     dcp_size = getattr(pc, "decode_context_parallel_size", 1)
     pcp_size = getattr(pc, "prefill_context_parallel_size", 1)
-    if pcp_size > 1:
-        if (
-            n_servers != 1
-            or pc.pipeline_parallel_size != 1
-            or getattr(pc, "data_parallel_size", 1) != 1
-        ):
-            raise ValueError(
-                "PCP rank-local caching requires one LMCache server and PP=DP=1."
-            )
-        world_size = pc.tensor_parallel_size * pcp_size
-        if (
-            pc.world_size != world_size
-            or dcp_size < 1
-            or world_size % dcp_size
-            or dcp_size not in (1, pcp_size, world_size)
-        ):
-            raise ValueError(
-                "PCP requires physical world_size=TP*PCP divisible by DCP; "
-                f"got world_size={pc.world_size}, TP*PCP={world_size}, "
-                f"DCP={dcp_size}."
-            )
+    # vLLM's ParallelConfig already restricts DCP to {1, PCP, TP * PCP} when
+    # PCP is on, so only the constraints it cannot see are checked here: the
+    # object layout assumes one LMCache server over a single PP stage
+    # (world_size == TP * PCP).
+    if pcp_size > 1 and (n_servers != 1 or pc.pipeline_parallel_size != 1):
+        raise ValueError(
+            "PCP requires one LMCache server and PP=1; got "
+            f"n_servers={n_servers}, PP={pc.pipeline_parallel_size}."
+        )
     if dcp_size <= 1:
         return
 
@@ -928,7 +917,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._dcp_size = parallel_strategy.dcp_size
         self._kv_tp_size = parallel_strategy.kv_tp_size
-        self._rank_local_cache = getattr(parallel_strategy, "rank_local_cache", False)
+        self._pcp_size = parallel_strategy.pcp_size
 
         # Lazy offload configuration: when enabled, store operations are
         # buffered and drained by the configured policy.
@@ -2606,7 +2595,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             layout_hints=layout_hints,
             dcp_size=self._dcp_size,
             kv_tp_size=self._kv_tp_size,
-            rank_local_cache=getattr(self, "_rank_local_cache", False),
+            pcp_size=self._pcp_size,
         )
         self.worker_adapter.register_kv_caches(
             kv_caches,

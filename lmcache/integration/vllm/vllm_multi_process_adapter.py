@@ -436,12 +436,9 @@ class ParallelStrategy:
     ``dcp_size`` token shards instead of one replicated copy."""
 
     pcp_size: int = 1
-    """Prefill-context-parallel size; PCP KV is conservatively stored per rank."""
-
-    @property
-    def rank_local_cache(self) -> bool:
-        """Whether group registration must disable replicated-rank folding."""
-        return self.pcp_size > 1
+    """Prefill-context-parallel size. PCP ranks are part of the physical
+    world and of ``kv_world_size``; which of them may share one object is
+    decided per group by ``_shard_replication_geometry``."""
 
     @property
     def kv_world_size(self) -> int:

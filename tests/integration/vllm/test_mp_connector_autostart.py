@@ -42,7 +42,7 @@ def connector_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
             vllm_world_size=2,
             vllm_worker_id=0,
             kv_tp_size=2,
-            rank_local_cache=False,
+            pcp_size=1,
         ),
     )
     monkeypatch.setattr(

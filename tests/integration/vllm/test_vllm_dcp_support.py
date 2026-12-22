@@ -367,13 +367,17 @@ def test_validate_accepts_pp_with_dcp():
 
 
 @requires_vllm
-def test_validate_accepts_rank_local_pcp_with_dcp():
+def test_validate_accepts_pcp_with_dcp():
+    """The DCP size itself is vLLM's to validate, so every supported size
+    passes here."""
     _import_validate_dcp_support()(_config(tp_size=4, dcp_size=8, pcp_size=2), 1)
+    _import_validate_dcp_support()(_config(tp_size=4, dcp_size=2, pcp_size=2), 1)
+    _import_validate_dcp_support()(_config(tp_size=4, dcp_size=1, pcp_size=2), 1)
 
 
 @requires_vllm
 def test_validate_rejects_pcp_with_pipeline_parallelism():
-    with pytest.raises(ValueError, match="PP=DP=1"):
+    with pytest.raises(ValueError, match="PP=1"):
         _import_validate_dcp_support()(_config(dcp_size=2, pcp_size=2, pp_size=2), 1)
 
 

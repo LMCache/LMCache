@@ -523,13 +523,65 @@ def _merge_layer_sw_sizes(per_layer_sw_size: list[int], indices: list[int]) -> i
     return sw_sizes.pop()
 
 
+def _shard_replication_geometry(
+    *,
+    pcp_size: int,
+    kv_tp_size: int,
+    dcp_size: int,
+    replicated: bool,
+) -> tuple[int, int]:
+    """Return ``(tp_replicas, dcp_shards)`` for one LMCache group.
+
+    The two fields describe a run of ``tp_replicas`` consecutive kv ranks that
+    hold the same group, split into ``dcp_shards`` token shards: rank ``w``
+    keys object ``w - w % tp_replicas + w % dcp_shards`` and stores it iff
+    ``w % tp_replicas < dcp_shards`` (see
+    :func:`lmcache.v1.distributed.api._lookup_kv_ranks` and
+    :func:`lmcache.v1.common.group_view.is_kv_writer`).
+
+    With PCP, vLLM orders the ranks ``rank = pcp_idx * tp_size + tp_idx``, so
+    one PCP partition's TP ranks are consecutive while the same TP slice
+    across partitions sits at a stride of ``tp_size``:
+
+    * ``pcp_size == 1``: the legacy contiguous TP fold.
+    * ``dcp_size == 1``: PCP-only replicates the KV cache across partitions
+      (vLLM's ``pcp_shard_decode_requests``), so one run over the whole world
+      shares a single object per TP slice.
+    * ``dcp_size == pcp_size``: DCP spans the PCP axis, so only the TP ranks
+      inside one partition hold the same bytes.
+    * ``dcp_size == kv_tp_size * pcp_size``: every rank holds a distinct token
+      shard.
+
+    vLLM's ``ParallelConfig`` rejects every other DCP size when PCP is on, so
+    the last branch is the per-rank fallback.
+
+    Args:
+        pcp_size: Prefill context parallel size.
+        kv_tp_size: Tensor-parallel ranks attached to one LMCache server.
+        dcp_size: Decode context parallel size.
+        replicated: Whether every layer of the group is TP-replicated
+            (byte-identical across the TP ranks of one PCP partition).
+
+    Returns:
+        The ``(tp_replicas, dcp_shards)`` pair for ``EngineGroupInfo``.
+    """
+    if pcp_size <= 1:
+        return (kv_tp_size, dcp_size) if replicated else (1, 1)
+    if dcp_size <= 1:
+        world_size = kv_tp_size * pcp_size
+        return (world_size, 1) if replicated else (world_size, kv_tp_size)
+    if dcp_size == pcp_size:
+        return (kv_tp_size, 1) if replicated else (1, 1)
+    return 1, 1
+
+
 def create_engine_group_infos_from_vllm(
     kv_cache_config: Any,
     kv_caches: Mapping[str, Any],
     layout_hints: "LayoutHints | None" = None,
     dcp_size: int = 1,
     kv_tp_size: int = 1,
-    rank_local_cache: bool = False,
+    pcp_size: int = 1,
 ) -> list[EngineGroupInfo]:
     """Build the LMCache engine group infos from vLLM metadata and registered tensors.
 
@@ -555,9 +607,10 @@ def create_engine_group_infos_from_vllm(
             an MLA spec that leaves it unset) is tagged
             ``EngineGroupInfo.tp_replicas = kv_tp_size`` and
             ``dcp_shards = dcp_size``; every other group stays ``(1, 1)``.
-        rank_local_cache: Store every physical rank independently for PCP.
-            Both replica fields remain ``1`` even for replicated layers;
-            token coverage still uses the actual DCP layout.
+        pcp_size: Prefill context parallel size. PCP only changes which
+            ranks may share one object (see
+            :func:`_shard_replication_geometry`); token coverage still uses
+            the actual DCP layout.
 
     Note:
         Under DCP each attention group's ``tokens_per_block`` is scaled by
@@ -686,8 +739,12 @@ def create_engine_group_infos_from_vllm(
     ):
         # A group's object is stored once per TP group only if every layer in
         # it is replicated: one sharded layer makes the object differ per rank.
-        replicated = not rank_local_cache and all(
-            per_layer_tp_replicated[idx] for idx in indices
+        replicated = all(per_layer_tp_replicated[idx] for idx in indices)
+        tp_replicas, dcp_shards = _shard_replication_geometry(
+            pcp_size=pcp_size,
+            kv_tp_size=kv_tp_size,
+            dcp_size=dcp_size,
+            replicated=replicated,
         )
         infos.append(
             EngineGroupInfo(
@@ -701,9 +758,8 @@ def create_engine_group_infos_from_vllm(
                 # --separate-object-groups, after the regular groups.
                 extra_object_group_tag=aux_group_tags.get(identity.engine_group_idx, 0),
                 recurrent_state=_merge_layer_recurrent(per_layer_recurrent, indices),
-                tp_replicas=kv_tp_size if replicated else 1,
-                # DCP splits a replicated group's tokens across its replicas.
-                dcp_shards=dcp_size if replicated else 1,
+                tp_replicas=tp_replicas,
+                dcp_shards=dcp_shards,
             )
         )
     return infos
