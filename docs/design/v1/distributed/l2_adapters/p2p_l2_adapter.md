@@ -84,7 +84,11 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 3. **load** — for the found keys, translate the local destination objects'
    `(shm_offset, shm_byte_length)` into transfer-channel addresses, pair them
    with the stashed remote addresses, and issue `submit_read`. `query_load_result`
-   maps the read's `succeeded_mask` to a `Bitmap`.
+   maps the read's `succeeded_mask` to a `Bitmap`, and adds the successful
+   objects and their payload size (`shm_byte_length`) to the adapter's
+   `loaded_objects` and `loaded_bytes` in `report_status`. Only results it
+   reports as successful count: a load that times out, fails, or is never
+   polled adds nothing. The counters live as long as the adapter.
 4. **unlock** — `P2P_UNLOCK_OBJECTS([keys])` releases the peer's read locks and
    drops the stashed addresses. Fire-and-forget: the result future is not awaited.
    An address stays until every lookup that hit its key has been unlocked.
@@ -166,9 +170,8 @@ does not know were locked, so those locks also expire by TTL.
 
 A load polls the transfer channel before applying its deadline. A completed
 read returns the bitmap of successful keys, even if first observed after the
-deadline. The adapter quarantines destinations the transport marks undrained.
-If the read is still active past its deadline, it quarantines all destinations
-and returns an all-zero bitmap. The prefetch controller then trims those keys.
+deadline. If the read is still active past its deadline, the adapter returns
+an all-zero bitmap. The prefetch controller then trims those keys.
 
 On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 `--p2p-lookup-timeout` that the requester never queried, scanning at most once

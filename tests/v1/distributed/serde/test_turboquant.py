@@ -39,7 +39,7 @@ from lmcache.v1.distributed.serde.turboquant import (
     TurboQuantSerdeConfig,
     TurboQuantSerializer,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import current_device_spec
 
@@ -350,7 +350,7 @@ def _wait_for_fs_l2_store(
     return _wait_for_condition(store_completed, timeout=timeout)
 
 
-def _finish_read_prefetched_until_clean(
+def _finish_read_until_clean(
     sm: StorageManager,
     keys: list[ObjectKey],
     timeout: float = 30.0,
@@ -361,7 +361,7 @@ def _finish_read_prefetched_until_clean(
     on temporary prefetched objects. Release repeatedly until L1 is clean.
     """
     for _ in range(4):
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
         ok = _wait_for_condition(
             lambda: (
                 sm.report_status()["l1_manager"]["memory_used_bytes"] == 0
@@ -432,7 +432,7 @@ def test_turboquant_storage_manager_roundtrip(
     reserve_write -> finish_write -> StoreController
     -> SerdeL2AdapterWrapper serialize -> MockL2Adapter store
     -> clear L1 -> prefetch -> MockL2Adapter load
-    -> SerdeL2AdapterWrapper deserialize -> read_prefetched_results.
+    -> SerdeL2AdapterWrapper deserialize -> unsafe_read.
     """
     sm = _make_turboquant_storage_manager(preset)
     layout = _make_turboquant_layout()
@@ -442,7 +442,7 @@ def test_turboquant_storage_manager_roundtrip(
     )
 
     try:
-        ret = sm.reserve_write(keys, layout)
+        ret, owners = sm.reserve_write(keys, layout)
         assert len(ret) == len(keys), f"reserve_write got {len(ret)} / {len(keys)}"
 
         original_by_key = {}
@@ -461,7 +461,7 @@ def test_turboquant_storage_manager_roundtrip(
             obj.tensor.copy_(data)
             original_by_key[key] = data.detach().clone()
 
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        sm.finish_write(list(ret), owners)
 
         ok = _wait_for_mock_l2_store(
             sm,
@@ -489,29 +489,28 @@ def test_turboquant_storage_manager_roundtrip(
         hits = hit_bitmap[0].count_leading_ones()
         assert hits == len(keys), f"Expected {len(keys)} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == len(keys)
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == len(keys)
 
-            for key, obj in zip(keys, objs, strict=True):
-                assert obj.tensor is not None
+        for key, obj in zip(keys, objs, strict=True):
+            assert obj.tensor is not None
 
-                recovered = obj.tensor
-                original = original_by_key[key]
+            recovered = obj.tensor
+            original = original_by_key[key]
 
-                orig_f = original.float().flatten()
-                rec_f = recovered.float().flatten()
+            orig_f = original.float().flatten()
+            rec_f = recovered.float().flatten()
 
-                corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
-                mae = torch.mean(torch.abs(orig_f - rec_f)).item()
-                mse = torch.mean((orig_f - rec_f) ** 2).item()
+            corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
+            mae = torch.mean(torch.abs(orig_f - rec_f)).item()
+            mse = torch.mean((orig_f - rec_f) ** 2).item()
 
-                assert corr > corr_lower_bound, (
-                    f"low corr for preset={preset}, key={key}: "
-                    f"corr={corr}, mae={mae}, mse={mse}"
-                )
+            assert corr > corr_lower_bound, (
+                f"low corr for preset={preset}, key={key}: "
+                f"corr={corr}, mae={mae}, mse={mse}"
+            )
 
-        _finish_read_prefetched_until_clean(sm, keys)
+        _finish_read_until_clean(sm, keys)
     finally:
         sm.close()
 
@@ -674,7 +673,7 @@ def test_turboquant_fs_storage_manager_roundtrip(
         layout = _make_turboquant_layout()
         keys = [_make_turboquant_object_key(i) for i in range(3)]
 
-        ret = sm.reserve_write(keys, layout)
+        ret, owners = sm.reserve_write(keys, layout)
         assert len(ret) == len(keys), f"reserve_write got {len(ret)} / {len(keys)}"
 
         original_by_key = {}
@@ -693,7 +692,7 @@ def test_turboquant_fs_storage_manager_roundtrip(
             obj.tensor.copy_(data)
             original_by_key[key] = data.detach().clone()
 
-        sm.finish_write(list(ret), l1_owners_of(ret))
+        sm.finish_write(list(ret), owners)
 
         ok = _wait_for_fs_l2_store(
             sm,
@@ -724,29 +723,28 @@ def test_turboquant_fs_storage_manager_roundtrip(
         hits = hit_bitmap[0].count_leading_ones()
         assert hits == len(keys), f"Expected {len(keys)} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == len(keys)
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == len(keys)
 
-            for key, obj in zip(keys, objs, strict=True):
-                assert obj.tensor is not None
+        for key, obj in zip(keys, objs, strict=True):
+            assert obj.tensor is not None
 
-                recovered = obj.tensor
-                original = original_by_key[key]
+            recovered = obj.tensor
+            original = original_by_key[key]
 
-                orig_f = original.float().flatten()
-                rec_f = recovered.float().flatten()
+            orig_f = original.float().flatten()
+            rec_f = recovered.float().flatten()
 
-                corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
-                mae = torch.mean(torch.abs(orig_f - rec_f)).item()
-                mse = torch.mean((orig_f - rec_f) ** 2).item()
+            corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
+            mae = torch.mean(torch.abs(orig_f - rec_f)).item()
+            mse = torch.mean((orig_f - rec_f) ** 2).item()
 
-                assert corr > corr_lower_bound, (
-                    f"low corr for preset={preset}, key={key}: "
-                    f"corr={corr}, mae={mae}, mse={mse}"
-                )
+            assert corr > corr_lower_bound, (
+                f"low corr for preset={preset}, key={key}: "
+                f"corr={corr}, mae={mae}, mse={mse}"
+            )
 
-        _finish_read_prefetched_until_clean(sm, keys)
+        _finish_read_until_clean(sm, keys)
 
     finally:
         if sm is not None:

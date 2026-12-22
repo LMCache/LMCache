@@ -716,9 +716,11 @@ class PrefetchRequest(KeysOrTokensRequest):
 
     Attributes:
         instance_id: Identifier of the target MP server (must be registered).
+        engine_id: Optional layout registration to select on that server.
     """
 
     instance_id: str
+    engine_id: str | None = None
 
     @model_validator(mode="after")
     def _validate_one_setup(self) -> "PrefetchRequest":
@@ -861,12 +863,12 @@ class DeleteResponse(BaseModel):
         instance_id: The target MP server the request was dispatched to.
         requested: Number of whole chunks the request named: those the token
             sequence resolved to, or the distinct chunks the keys name.
-        affected: Total keys removed across the tiers acted on -- L1 keys deleted
-            by the node plus L2 keys deleted by the coordinator. A chunk resident
-            in both tiers (``tier=all``) contributes to both, so ``affected`` may
-            exceed ``requested`` (which counts chunks, not per-tier keys).
-        skipped: Total keys refused because they were locked/pinned (non-force
-            only) -- L1 keys the node refused plus L2 keys held back for an L2 pin.
+        affected: Keys the node accepted for deletion. It is not a count of
+            removed keys: the node reports removals only through its delete
+            events. A chunk expands to one key per object group and kv rank,
+            so ``affected`` may exceed ``requested`` (which counts chunks).
+        skipped: Keys held back for an L2 pin (non-force only). Keys the node
+            keeps because they are locked in L1 are not counted.
         status: ``"deleted"`` / ``"noop"``.
     """
 

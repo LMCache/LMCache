@@ -13,11 +13,13 @@ The scheduled nightly builds an XPU CI candidate from the current
 `requirements/common.txt`, `requirements/test.txt`, and MP extras
 (`lm-eval[api]`, pandas, matplotlib), but does not install LMCache.
 Job setup still resolves requirements so PR dependency changes are applied.
-During nightly validation, both XPU pipelines install the wheel
+During nightly validation, both XPU pipelines install a wheel
 built by this run. They download the GitHub Actions artifact by ID, verify
-its SHA-256, and install it with its declared runtime dependencies using
-`uv pip install` in the same immutable candidate image. Dependency resolution
-may change installed package versions, as with source installs.
+its SHA-256, take the wheel built for the candidate image's Python (the
+artifact holds one per CPython ABI), and install it with its declared runtime
+dependencies using `uv pip install` in the same immutable candidate image.
+Dependency resolution may change installed package versions, as with source
+installs.
 Wheel validation uses a temporary import directory linking the repository's
 `tests`, `benchmarks`, and `setup_extensions`, followed by site-packages;
 the checkout itself is not on `PYTHONPATH`. Spawned workers can import test
@@ -101,8 +103,18 @@ steps:
 - Uses the latest Buildkite-verified XPU `image@sha256:...` from
   `tested_runtimes.jsonl`; until the first pin, UT uses
   `vllm/vllm-openai-xpu:v0.26.0` and MP retains its previous public ECR image.
+- Before installing dependencies or running tests, verifies that PyTorch sees
+  exactly one XPU, matching the pod's request, and can read its Level Zero UUID.
+  As a one-time troubleshooting exception, it logs only the canonical UUID
+  (`level_zero_uuid=...`) when Buildkite reports the `intel-xpu` agent queue
+  and the current time is strictly before **2026-12-29 05:34 UTC**. If the
+  queue is missing or different, or the deadline has passed, the same checks
+  still run without printing the UUID. Unexpected UUID formats are not logged.
+  The probe does not collect the Kubernetes node name or PCI BDF. The UUID is
+  a runtime identifier, not a board serial number; the cutoff does not remove
+  UUIDs from previously published logs. This gate controls the probe's output,
+  not what PR code can log.
 - Installs LMCache from source via `setup-lmcache-only-env.sh`
-- Verifies `torch.xpu.is_available()` inside the job pod
 
 ## TODO
 

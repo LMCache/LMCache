@@ -15,12 +15,12 @@ from dataclasses import replace
 from typing import Any
 
 # First Party
-from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
-    ShardReplicationDesc,
     Tier,
     ipc_key_to_grouped_object_keys,
 )
@@ -34,6 +34,7 @@ from lmcache.v1.multiprocess.cache_control.key_resolver import (
     lookup_ipc_key,
     named_chunks_of_keys,
 )
+from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 from lmcache.v1.multiprocess.warm_prefetch import (
     COMPLETED,
     UNKNOWN,
@@ -43,6 +44,23 @@ from lmcache.v1.multiprocess.warm_prefetch import (
 # Warm prefetch loads from L2 into L1; other directions are rejected.
 _SOURCE_TIER = Tier.L2
 _TARGET_TIER = Tier.L1
+
+
+def _prefetch_groups(
+    key: IPCCacheServerKey,
+    entry: LayoutDescEntry,
+    layouts: dict[int, MemoryLayoutDesc],
+    chunk_hashes: list[bytes],
+) -> list[GroupedObjectKeys]:
+    """Expand chunk hashes across the selected registration's groups and ranks."""
+    return ipc_key_to_grouped_object_keys(
+        key,
+        chunk_hashes,
+        list(range(entry.attn_desc.num_object_groups)),
+        layouts,
+        entry.attn_desc,
+        entry.shard_replication_desc,
+    )
 
 
 class PrefetchService:
@@ -66,8 +84,23 @@ class PrefetchService:
         target_tier: Tier,
         *,
         tags: Mapping[str, str] | None = None,
+        engine_id: str | None = None,
     ) -> dict[str, object]:
         """Submit a warm prefetch of a token sequence's chunks from L2 into L1.
+
+        The selected engine registration supplies both the token hasher
+        and the layout, even if the engine re-registers during the request.
+
+        Args:
+            model_name: Registered model name.
+            world_size: Number of ranks in the registration.
+            token_ids: Prompt tokens in prefix order.
+            cache_salt: Tenant salt used when the chunks were stored.
+            source_tier: Tier to load from (only ``l2``).
+            target_tier: Tier to load into (only ``l1``).
+            tags: Identity tags used when the chunks were stored.
+            engine_id: Optional engine whose registration to use. An explicit
+                ID must match the model and world size.
 
         Returns:
             ``{"request_id", "chunks", "status": "submitted"}``, or
@@ -76,27 +109,16 @@ class PrefetchService:
         Raises:
             InvalidRequest: unsupported direction, token cap exceeded, or an
                 invalid key field.
-            Unavailable: no layout registered for the model (not on this node).
+            Unavailable: no matching layout could be selected.
         """
         _check_direction(source_tier, target_tier)
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            model_name, world_size
-        )
-        registry = self._engine.context.layout_desc_registry
+        entry, layouts = self._resolve_layout(model_name, world_size, engine_id)
         try:
-            chunk_hashes = hash_token_ids(
-                registry.get_token_hasher(model_name, world_size), token_ids
-            )
+            chunk_hashes = hash_token_ids(entry.token_hasher, token_ids)
             if not chunk_hashes:
                 return {"chunks": 0, "status": "noop"}
-            key_groups = ipc_key_to_grouped_object_keys(
-                lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
-                chunk_hashes,
-                list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
-            )
+            key = lookup_ipc_key(model_name, world_size, cache_salt, tags=tags)
+            key_groups = _prefetch_groups(key, entry, layouts, chunk_hashes)
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
@@ -107,7 +129,12 @@ class PrefetchService:
         }
 
     def submit_keys(
-        self, keys: list[ObjectKey], source_tier: Tier, target_tier: Tier
+        self,
+        keys: list[ObjectKey],
+        source_tier: Tier,
+        target_tier: Tier,
+        *,
+        engine_id: str | None = None,
     ) -> dict[str, object]:
         """Submit a warm prefetch of the chunks ``keys`` name, from L2 into L1.
 
@@ -122,6 +149,7 @@ class PrefetchService:
                 must agree on model, world size, cache salt and tags.
             source_tier: Tier to load from (only ``l2``).
             target_tier: Tier to load into (only ``l1``).
+            engine_id: Optional engine whose layout to use.
 
         Returns:
             ``{"request_id", "chunks", "status": "submitted"}``.
@@ -130,29 +158,22 @@ class PrefetchService:
             InvalidRequest: unsupported direction, keys that disagree on
                 model, world size, cache salt or tags, keys whose ``kv_rank``
                 packs no world size, or a registered group without a layout.
-            Unavailable: no layout registered for the model (not on this node).
+            Unavailable: no matching layout could be selected.
         """
         _check_direction(source_tier, target_tier)
         try:
             chunks_to_warm = named_chunks_of_keys(keys)
-        except ValueError as exc:
-            raise InvalidRequest(str(exc)) from None
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            chunks_to_warm.model_name, chunks_to_warm.world_size
-        )
-        try:
-            key_groups = ipc_key_to_grouped_object_keys(
-                lookup_ipc_key(
-                    chunks_to_warm.model_name,
-                    chunks_to_warm.world_size,
-                    chunks_to_warm.cache_salt,
-                    tags=chunks_to_warm.tags,
-                ),
-                chunks_to_warm.chunk_hashes,
-                list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
+            entry, layouts = self._resolve_layout(
+                chunks_to_warm.model_name, chunks_to_warm.world_size, engine_id
+            )
+            key = lookup_ipc_key(
+                chunks_to_warm.model_name,
+                chunks_to_warm.world_size,
+                chunks_to_warm.cache_salt,
+                tags=chunks_to_warm.tags,
+            )
+            key_groups = _prefetch_groups(
+                key, entry, layouts, chunks_to_warm.chunk_hashes
             )
         except ValueError as exc:
             raise InvalidRequest(str(exc)) from None
@@ -195,38 +216,23 @@ class PrefetchService:
             }
         return {"request_id": request_id, "status": status.state}
 
-    def _registered_descs(
-        self, model_name: str, world_size: int
-    ) -> tuple[dict[int, MemoryLayoutDesc], AttnWindowDesc, ShardReplicationDesc]:
-        """Read the layouts, attention windows and shard replication the model
-        registered on this node.
-
-        Raises:
-            Unavailable: no layout registered for the model.
-        """
+    def _resolve_layout(
+        self, model_name: str, world_size: int, engine_id: str | None
+    ) -> tuple[LayoutDescEntry, dict[int, MemoryLayoutDesc]]:
+        """Resolve one registration and its nonempty group layouts before hashing."""
         registry = self._engine.context.layout_desc_registry
-        # Every object group the model registered, each with its own layout
-        # and attention window -- the same rows the lookup path submits. One
-        # layout for group 0 would warm a fraction of each chunk under
-        # --separate-object-groups and report success.
-        unregistered = Unavailable(
-            f"no layout registered for model_name={model_name!r} "
-            f"world_size={world_size}; the model has not allocated "
-            f"KV cache on this node yet"
-        )
-        group_layout_descs = registry.find_group_layout_descs(model_name, world_size)
-        if not group_layout_descs:
-            raise unregistered
-        try:
-            attn_desc = registry.find_attn_desc(model_name, world_size)
-            shard_replication_desc = registry.find_shard_replication_desc(
-                model_name, world_size
+        registration = registry.get_registration(model_name, world_size, engine_id)
+        if registration is None or not registration.group_layout_descs:
+            target = f"model_name={model_name!r} world_size={world_size}"
+            if engine_id is not None:
+                raise Unavailable(
+                    f"no matching layout for engine_id={engine_id!r} {target}"
+                )
+            raise Unavailable(
+                f"no layout registered or conflicting layouts for {target}. "
+                "If layouts conflict, pass engine_id to select one."
             )
-        except ValueError:
-            # Unregistered between the two reads: the same answer, not a
-            # malformed request.
-            raise unregistered from None
-        return group_layout_descs, attn_desc, shard_replication_desc
+        return registration, registration.group_layout_descs
 
 
 def _check_direction(source_tier: Tier, target_tier: Tier) -> None:

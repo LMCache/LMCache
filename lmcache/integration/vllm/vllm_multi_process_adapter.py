@@ -961,6 +961,19 @@ class LMCacheMPSchedulerAdapter:
             self._mark_lookup_timed_out(url)
         return lookup.get_result()
 
+    def get_full_hit_tokens(self, request_id: str) -> int:
+        """Return how far LMCache holds a looked-up prompt's attention data.
+
+        Args:
+            request_id: The ID of the lookup request.
+
+        Returns:
+            The token count, see LookupState.get_full_hit_tokens; 0 if the
+            request has no lookup.
+        """
+        lookup = self._lookups.get(request_id)
+        return lookup.get_full_hit_tokens() if lookup is not None else 0
+
     def num_blocks_per_chunk(self) -> int:
         """
         Returns:
@@ -1068,9 +1081,9 @@ class LMCacheMPSchedulerAdapter:
         Or use this when a request is cancelled or aborted after lookup but
         before retrieve to avoid holding read locks until TTL expiry.
 
-        When ``start`` or ``end`` is not aligned to the chunk size, the
-        entire chunk containing start boundary is freed but not end boundary.
-        It is caller's responsibility to properly align the boundaries.
+        When ``start`` is not aligned to the chunk size, the entire chunk
+        containing it is freed. ``end`` may be unaligned only at a lookup's
+        hit boundary, which also frees the unfull chunk ending there.
 
         Args:
             packed_token_ids: Packed token IDs for the key (same as used
@@ -1549,11 +1562,14 @@ class LMCacheMPWorkerAdapter:
         self._health_event = threading.Event()
         self._health_event.set()
 
-        # The connector starts heartbeat after startup-ready registration.
-        # Old vLLM and direct adapter users retain lazy start on first transfer.
+        # The connector starts heartbeat after registering the KV caches.
+        # Direct adapter users retain lazy start on first transfer.
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat: HeartbeatThread | None = None
         self._heartbeat_lock = threading.Lock()
+        # While set, the heartbeat pings but does not re-register.
+        self._engine_warming_up = False
+        self._last_probe: bool | None = None
         if 3 * heartbeat_interval > _SERVER_REAP_TIMEOUT_FLOOR_SECONDS:
             logger.warning(
                 "lmcache.mp.heartbeat_interval is %.1fs, so 3 x "
@@ -1661,9 +1677,17 @@ class LMCacheMPWorkerAdapter:
         )
         self._send_register_kv_caches_request(kv_caches)
 
-    def start_heartbeat(self) -> None:
-        """Start heartbeat once after ready registration, without waiting for I/O."""
-        self._ensure_heartbeat_started()
+    def start_heartbeat(self, *, warming_up: bool = False) -> None:
+        """Start heartbeat once after registration, without waiting for I/O.
+
+        ``warming_up``: only ping; re-register from the first transfer on."""
+        if not warming_up:
+            self._ensure_heartbeat_started()
+            return
+        with self._heartbeat_lock:
+            if self._heartbeat is None:
+                self._engine_warming_up = True
+                self._start_heartbeat_locked()
 
     def unregister_kv_caches(self) -> None:
         """Drop the server's registration of the KV caches so the engine can
@@ -1840,24 +1864,38 @@ class LMCacheMPWorkerAdapter:
         """Start once, after readiness or on direct adapter users' first I/O.
 
         Registration-aware probes recover lost KV state before restoring health.
+        The first call also ends the warmup phase.
         """
-        if self._heartbeat is not None:
+        if self._heartbeat is not None and not self._engine_warming_up:
             return
         with self._heartbeat_lock:
-            if self._heartbeat is not None:
-                return
-            heartbeat = HeartbeatThread(
-                req_client=self.req_client,
-                health_event=self._health_event,
-                interval=self._heartbeat_interval,
-                instance_id=self.instance_id,
-            )
-            heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
-            heartbeat.register_probe_callback(self._probe_registration)
-            heartbeat.start()
-            self._heartbeat = heartbeat
+            if self._heartbeat is None:
+                self._start_heartbeat_locked()
+            elif self._engine_warming_up:
+                self._engine_warming_up = False
+                if not self.is_healthy:
+                    # Recover now, not at the next interval.
+                    self._heartbeat.wake()
+
+    def _start_heartbeat_locked(self) -> None:
+        """Create and start the heartbeat; the caller holds ``_heartbeat_lock``."""
+        heartbeat = HeartbeatThread(
+            req_client=self.req_client,
+            health_event=self._health_event,
+            interval=self._heartbeat_interval,
+            instance_id=self.instance_id,
+        )
+        heartbeat.register_recover_callback(self._reregister_kv_caches_callback)
+        heartbeat.register_probe_callback(self._probe_registration)
+        heartbeat.start()
+        self._heartbeat = heartbeat
 
     def _probe_registration(self) -> bool | None:
+        """Probe primary KV state and keep the result for recovery."""
+        self._last_probe = self._send_registration_probe()
+        return self._last_probe
+
+    def _send_registration_probe(self) -> bool | None:
         """Probe primary KV state, except while the engine has released it."""
         with self._registration_lock:
             context = None if self._kv_caches_released else self.transfer_ctx
@@ -1904,6 +1942,12 @@ class LMCacheMPWorkerAdapter:
         if self._heartbeat_stop_requested():
             logger.info("Heartbeat stop requested; skipping server recovery")
             return False
+
+        if self._engine_warming_up:
+            # A lost registration stays unhealthy until the first transfer.
+            with self._registration_lock:
+                expected = self._kv_caches_released or self.transfer_ctx is not None
+            return self._last_probe is True and expected
 
         if not _verify_recovered_chunk_size(
             self.req_client,

@@ -554,3 +554,12 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+@dataclass(frozen=True)
+class PrefetchStatus:
+    """Restorable and advisory FULL coverage in tokens for a prefetch job."""
+
+    # None while prefetch is pending.
+    restorable_hit_tokens: int | None = None
+    full_hit_tokens: int | None = None
