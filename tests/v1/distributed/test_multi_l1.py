@@ -497,18 +497,44 @@ def test_single_manager_write_prefetch_and_read(
     store.publish_capacity()
 
 
+@pytest.mark.parametrize("complete", ["finish_write", "abort_write"])
+def test_writer_tag_separates_reservations_of_one_key(
+    storage_factory: StorageFactory, complete: str
+) -> None:
+    """Writers with one tag exclude each other. Writers with different tags both
+    reserve the key, and completing one leaves the other's reservation alone."""
+    store, (l1,) = storage_factory((16384,))
+    keys = [key(1)]
+    _, owners = store.reserve_write(keys, LAYOUT)
+    assert store.reserve_write(keys, LAYOUT) == ({}, {})
+    objects, other_owners = store.reserve_write(keys, LAYOUT, writer_tag="other")
+    assert list(objects) == keys
+    assert store.reserve_write(keys, LAYOUT, writer_tag="other") == ({}, {})
+
+    getattr(store, complete)(keys, other_owners, writer_tag="other")
+    assert l1.report_status()["write_locked_count"] == 1
+    assert (l1.get_object_state(key(1)) is not None) == (complete == "finish_write")
+
+    store.finish_write(keys, owners)
+    assert l1.report_status()["write_locked_count"] == 0
+    assert l1.get_object_state(key(1)) is not None
+    assert store.get_l1_usage()[0] == 4096
+
+
 @pytest.mark.parametrize(
     "restriction",
     [{}, {"allowed_l1_memory_tags": frozenset({DRAM_LOCAL})}],
     ids=["without_allowed_l1_memory_tags", "with_allowed_l1_memory_tags"],
 )
+@pytest.mark.parametrize("writer", [{}, {"writer_tag": "other"}])
 def test_single_l1_completion_trace_replays_without_process_local_owners(
     storage_factory: StorageFactory,
     monkeypatch: pytest.MonkeyPatch,
     restriction: dict[str, Any],
+    writer: dict[str, Any],
 ) -> None:
-    """Completion keeps the key-only trace schema and replays on a fresh L1,
-    for reservations recorded with and without ``allowed_l1_memory_tags``."""
+    """Completion records no owners and replays on a fresh L1, for reservations
+    recorded with and without ``allowed_l1_memory_tags`` and ``writer_tag``."""
     source, (source_l1,) = storage_factory((4096,))
     events: list[Event] = []
     bus = Mock()
@@ -516,8 +542,10 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
     monkeypatch.setattr(trace_decorator, "get_event_bus", lambda: bus)
     trace_decorator.set_tracing_enabled(True)
     try:
-        objects, owners = source.reserve_write([key(1)], LAYOUT, **restriction)
-        source.finish_write(list(objects), owners)
+        objects, owners = source.reserve_write(
+            [key(1)], LAYOUT, **restriction, **writer
+        )
+        source.finish_write(list(objects), owners, **writer)
     finally:
         trace_decorator.set_tracing_enabled(False)
 
@@ -526,7 +554,8 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
         prefix + "reserve_write",
         prefix + "finish_write",
     ]
-    assert events[-1].metadata["args"] == {"keys": [key(1)]}
+    assert events[-1].metadata["args"]["keys"] == [key(1)]
+    assert "l1_owners" not in events[-1].metadata["args"]
     target, (target_l1,) = storage_factory((4096,))
     assert target_l1.l1_manager_id != source_l1.l1_manager_id
     dispatcher = build_default_dispatcher()

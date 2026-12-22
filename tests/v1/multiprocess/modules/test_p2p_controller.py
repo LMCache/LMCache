@@ -20,6 +20,7 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -635,6 +636,17 @@ def _resident_keys(
     return found
 
 
+def _reserve_local_store(
+    storage_manager: StorageManager, keys: list[ObjectKey]
+) -> dict[ObjectKey, L1ManagerId]:
+    """Reserve ``keys`` in the local DRAM L1 as this server's own engine would."""
+    objects, owners = storage_manager.reserve_write(
+        keys, _make_layout_desc(), allowed_l1_memory_tags=frozenset({_DRAM_LOCAL})
+    )
+    assert list(objects) == keys
+    return owners
+
+
 def _write_locked_counts(storage_manager: StorageManager) -> list[int]:
     """Return the live write reservations of every L1."""
     return [
@@ -697,6 +709,67 @@ def test_partial_reserve_writes_only_the_keys_not_resident(
     assert controller.p2p_finish_write(keys[1:], [True]) == [True]
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
     assert _write_locked_counts(storage_manager) == [0, 0]
+
+
+@pytest.mark.parametrize("peer_reserves_first", [True, False])
+@pytest.mark.parametrize("peer_commits_first", [True, False])
+def test_peer_write_and_local_store_of_a_key_do_not_disturb_each_other(
+    storage_with_p2p_l1_second: StorageManager,
+    peer_reserves_first: bool,
+    peer_commits_first: bool,
+):
+    """Both writers get a buffer, the first commit admits the key."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0)]
+    local_owners = {}
+
+    def reserve(peer: bool) -> None:
+        if peer:
+            address = controller.p2p_reserve_write(keys, _make_layout_desc())[0]
+            assert address.is_valid()
+        else:
+            local_owners.update(_reserve_local_store(storage_manager, keys))
+
+    def commit(peer: bool) -> None:
+        if peer:
+            assert controller.p2p_finish_write(keys, [True]) == [True]
+        else:
+            storage_manager.finish_write(keys, local_owners)
+
+    reserve(peer_reserves_first)
+    reserve(not peer_reserves_first)
+    commit(peer_commits_first)
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
+    one_copy_and_one_buffer = storage_manager.get_l1_usage()[0]
+    commit(not peer_commits_first)
+
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
+    assert _write_locked_counts(storage_manager) == [0, 0]
+    assert 2 * storage_manager.get_l1_usage()[0] == one_copy_and_one_buffer
+
+
+@pytest.mark.parametrize("peer_write_ok", [True, False])
+def test_late_peer_reply_leaves_a_local_store_of_the_key_alone(
+    storage_with_p2p_l1_second: StorageManager, peer_write_ok: bool
+):
+    """A peer whose reservation is gone neither admits nor frees the buffer of a
+    local store that reserved the key since."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0)]
+    assert controller.p2p_reserve_write(keys, _make_layout_desc())[0].is_valid()
+    storage_manager.delete_keys(
+        keys, l1_memory_tags=frozenset({_DRAM_LOCAL}), l2_memory_tags=None, force=True
+    )
+    local_owners = _reserve_local_store(storage_manager, keys)
+
+    controller.p2p_finish_write(keys, [peer_write_ok])
+
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == []
+    assert sum(_write_locked_counts(storage_manager)) == 1
+    storage_manager.finish_write(keys, local_owners)
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
 
 
 def test_finish_write_does_not_detect_a_lost_reservation(

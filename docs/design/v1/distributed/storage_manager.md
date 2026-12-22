@@ -174,7 +174,18 @@ must live in a particular kind of memory: the P2P controller restricts peer
 writes to the local DRAM L1 that is registered with the transfer channel,
 because that is the memory peers write into. With no allowed L1 the keys are
 not reserved, like keys an L1 cannot allocate. `None` (the default) offers
-every L1 manager. The default policy sends every
+every L1 manager.
+
+`reserve_write`, `finish_write` and `abort_write` take a `writer_tag`, and a
+reservation is completed with the tag it was made with. Writers with one tag
+exclude each other from a key. Writers with different tags can reserve the same
+key at once, each with its own buffer, and completing one never touches the
+other's: the first commit admits the key and the later one drops its copy.
+Engine stores use the default tag. The P2P controller passes `"p2p"`, because a
+peer's commit can arrive after its reservation expired and must not act on a
+local store that reserved the key since.
+
+The default policy sends every
 key to the first L1 in placement order, except unfull-chunk keys
 (`is_unfull_chunk`), which go to the unfull-chunk L1 (tag `_unfull_chunks`).
 `StorageManagerConfig` appends that L1 to `l1_manager_configs` when
@@ -247,9 +258,9 @@ storage_manager.finish_read(list(release), l1_owners=release)
 ```
 
 When tracing is enabled, `finish_write` and `finish_read` redact
-`l1_owners` and record key-only calls, so process-local owner ids never reach
+`l1_owners`, so process-local owner ids never reach
 the trace. The replay dispatcher keeps the owners of its own `reserve_write`
-replays in `ReplayContext.write_owners` and hands them to the matching
+replays in `ReplayContext.write_owners`, by writer tag and key, and hands them to the matching
 `finish_write`; reads replay without owners, which fan out. A trace therefore
 replays against a fresh manager and against a multi-L1 target alike.
 

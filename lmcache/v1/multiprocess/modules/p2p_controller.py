@@ -63,6 +63,11 @@ _MAX_MISSES = 3
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
+# Keeps peer writes apart from this server's own stores. A peer's commit can
+# arrive after its reservation expired, and must not act on a local store that
+# reserved the key since.
+_P2P_WRITER_TAG = "p2p"
+
 
 def _group_keys_by_object_group_and_rank(
     keys: list[ObjectKey],
@@ -464,11 +469,14 @@ class P2PController(DiscoverableModule, EngineModule):
             Exactly one address per key, in request order. A valid address
             is a buffer of ``layout_desc``'s size reserved for that key. An
             invalid address means nothing was reserved for it: the L1 is out
-            of memory, the key is already resident here, or another write of
-            the key (from a peer or from this server) is in progress.
+            of memory, the key is already resident here, or another peer
+            write of the key is in progress.
         """
         objects, _ = self._ctx.storage_manager.reserve_write(
-            keys, layout_desc, allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS})
+            keys,
+            layout_desc,
+            allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+            writer_tag=_P2P_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
         for key in keys:
@@ -514,9 +522,15 @@ class P2PController(DiscoverableModule, EngineModule):
         p2p_l1_id = self._p2p_l1().l1_manager_id
         storage_manager = self._ctx.storage_manager
         storage_manager.finish_write(
-            written, l1_owners=dict.fromkeys(written, p2p_l1_id)
+            written,
+            l1_owners=dict.fromkeys(written, p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
         )
-        storage_manager.abort_write(failed, l1_owners=dict.fromkeys(failed, p2p_l1_id))
+        storage_manager.abort_write(
+            failed,
+            l1_owners=dict.fromkeys(failed, p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
         return list(succeeded)
 
     # -----------------------------------------------------------------

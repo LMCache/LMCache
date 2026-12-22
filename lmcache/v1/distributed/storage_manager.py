@@ -90,9 +90,9 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
 
 logger = init_logger(__name__)
 
-# L1 write tag for every object reserved through this manager. Sharing one
-# tag makes concurrent stores of the same key exclude each other.
-_L1_WRITE_TAG = "storage_manager"
+# Writer tag of every write that names none. Sharing one tag makes concurrent
+# stores of the same key exclude each other.
+_DEFAULT_WRITER_TAG = "storage_manager"
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
 
@@ -285,6 +285,7 @@ class StorageManager:
         is_temporary: bool = False,
         *,
         allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
@@ -299,6 +300,10 @@ class StorageManager:
             allowed_l1_memory_tags: Reserve only in L1 managers whose memory tags are
                 in this set. ``None`` allows every L1 manager. A key that no
                 allowed L1 manager can hold is not reserved.
+            writer_tag: Identifies the writer. A key that a writer with the
+                same tag is still writing is not reserved. Writers with
+                different tags can reserve one key at the same time, each with
+                its own memory object. Callers that omit it share one tag.
         Returns:
             A pair of dictionaries with the same keys:
 
@@ -339,7 +344,7 @@ class StorageManager:
                     keys=group,
                     is_temporary=[is_temporary] * len(group),
                     layout_desc=layout_desc,
-                    tag=_L1_WRITE_TAG,
+                    tag=writer_tag,
                 )
             )
 
@@ -374,6 +379,8 @@ class StorageManager:
         self,
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> None:
         """
         Finish writing the objects into the storage manager.
@@ -386,6 +393,8 @@ class StorageManager:
             keys (list[ObjectKey]): List of object keys that have been written.
             l1_owners: The L1 manager each key was reserved in, as returned
                 by :meth:`reserve_write`.
+            writer_tag: The tag the keys were reserved with. Reservations made
+                with another tag are left alone.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -394,7 +403,7 @@ class StorageManager:
         finish_result: dict[ObjectKey, L1Error] = {}
         for owner, group in self._group_by_owner(keys, l1_owners).items():
             finish_result.update(
-                self._l1_managers_by_id[owner].finish_write(group, tag=_L1_WRITE_TAG)
+                self._l1_managers_by_id[owner].finish_write(group, tag=writer_tag)
             )
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
         failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
@@ -411,7 +420,11 @@ class StorageManager:
         # TODO: global key states update
 
     def abort_write(
-        self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]
+        self,
+        keys: list[ObjectKey],
+        l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
     ) -> None:
         """Discard reserved objects whose store failed, once their copies drained.
 
@@ -424,6 +437,8 @@ class StorageManager:
             keys: Keys reserved by :meth:`reserve_write`.
             l1_owners: The L1 manager each key was reserved in, as returned
                 by :meth:`reserve_write`.
+            writer_tag: The tag the keys were reserved with. Reservations made
+                with another tag are left alone.
 
         Raises:
             ValueError: ``l1_owners`` omits a key or names an unregistered L1
@@ -431,7 +446,7 @@ class StorageManager:
         """
         for owner, group in self._group_by_owner(keys, l1_owners).items():
             self._l1_managers_by_id[owner].finish_write_and_delete(
-                group, tag=_L1_WRITE_TAG
+                group, tag=writer_tag
             )
 
     @enable_tracing(redact=("l1_owners",))

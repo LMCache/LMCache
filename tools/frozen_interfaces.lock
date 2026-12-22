@@ -326,7 +326,7 @@ module lmcache/v1/distributed/storage_manager.py
   frozen class StorageManager doc=-
     def __init__(self, config: StorageManagerConfig) -> None doc=78a41f18feda
     def abandon_prefetch_task(self, handle: PrefetchHandle) -> None doc=de759a56e31f
-    def abort_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=9b3c5c26d0fa
+    def abort_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId], *, writer_tag: str=_DEFAULT_WRITER_TAG) -> None doc=d166038a80cc
     @deprecated_interface() def add_l1_devdax_device(self, device_path: str, size_in_bytes: int, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=853b0ef7fb11
     def add_l2_adapter(self, config: L2AdapterConfigBase) -> int doc=54e4876d6864
     def clear(self, force: bool=False) -> None doc=46d95d9e3f33
@@ -334,7 +334,7 @@ module lmcache/v1/distributed/storage_manager.py
     def delete_keys(self, keys: list[ObjectKey], *, l1_memory_tags: frozenset[MemoryTags] | None, l2_memory_tags: frozenset[MemoryTags] | None, force: bool=False) -> None doc=b88ec4789c61
     def delete_l2_adapter(self, adapter_id: int, timeout: float=30.0) -> None doc=491d177ea3d5
     @enable_tracing(redact=('l1_owners',)) def finish_read(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=03b35689e25b
-    @enable_tracing(redact=('l1_owners',)) def finish_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId]) -> None doc=42b52aa3cda0
+    @enable_tracing(redact=('l1_owners',)) def finish_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId], *, writer_tag: str=_DEFAULT_WRITER_TAG) -> None doc=4ffd5b1b41a9
     @deprecated_interface() def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus] doc=4befd5b53023
     def get_l1_manager_by_tags(self, tags: MemoryTags) -> L1ManagerInterface doc=7994445124c3
     def get_l1_memory_tags(self, l1_manager_id: L1ManagerId) -> MemoryTags doc=89f627749243
@@ -353,7 +353,7 @@ module lmcache/v1/distributed/storage_manager.py
     @deprecated_interface() def reconfigure_l2_adapter(self, adapter_index: int, operation: str, payload: dict[str, object]) -> dict doc=be11118fc0b5
     @deprecated_interface() def remove_l1_devdax_device(self, device_path: str, mode: DevDaxRemoveMode=DevDaxRemoveMode.DRAIN, offset_in_bytes: int=0) -> DevDaxArenaStatus doc=8ac9c49058fe
     def report_status(self) -> dict doc=278efb747ceb
-    @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False, *, allowed_l1_memory_tags: frozenset[MemoryTags] | None=None) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]] doc=2bedf94c095d
+    @enable_tracing() def reserve_write(self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc, is_temporary: bool=False, *, allowed_l1_memory_tags: frozenset[MemoryTags] | None=None, writer_tag: str=_DEFAULT_WRITER_TAG) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]] doc=0f185ec8c785
     @enable_tracing() def submit_prefetch_task(self, spec: PrefetchTaskSpec, external_request_id: str='') -> PrefetchHandle doc=e3d46430ce4f
     def touch_cached_keys(self, keys: list[ObjectKey]) -> None doc=e42f6c128160
     def unsafe_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> tuple[list[ObjectKey], list[MemoryObj]] doc=53127b54daa1

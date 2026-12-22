@@ -206,17 +206,18 @@ requester (P2PL2Adapter)                      peer (P2PController + StorageManag
 The peer's controller goes through its `StorageManager` like any other
 writer: `reserve_write(keys, layout, allowed_l1_memory_tags={local DRAM})` reserves in
 the local DRAM L1, the one registered with the transfer channel, and
-`finish_write` / `abort_write` commit or discard. The reservations share the
-storage manager's writer tag with the peer's own engine stores, so a peer write
-and a local store of the same key exclude each other: whichever reserves first
-writes the key, the other is refused it.
+`finish_write` / `abort_write` commit or discard. All three calls pass the
+writer tag `"p2p"`, which keeps peer writes apart from the peer's own engine
+stores. A peer write and a local store of the same key each get a buffer, the
+first commit admits the key and the later one drops its copy. A commit that
+arrives after its reservation expired finds nothing under `"p2p"`, so it never
+admits or frees the buffer of a local store that reserved the key since.
 
 - `P2P_RESERVE_WRITE` returns exactly one address per key, in request order.
   A valid address is a buffer of the layout's size, invisible to readers
   until committed. An invalid address means nothing was reserved for that
   key: the peer's L1 is out of memory, the key is already resident there, or
-  another write of the key (from a peer or from the peer's own engine) is in
-  progress.
+  another peer write of the key is in progress.
 - `P2P_FINISH_WRITE` takes the keys that got a valid address with one
   `succeeded` flag each. `True` commits the buffer, `False` discards it. It
   returns one `committed` flag per key, in request order, equal to the
@@ -295,9 +296,11 @@ is not resident on the peer.
 One deadline, `store_timeout_s`, covers the whole task from submit. It must
 stay below the peer's L1 write TTL (`--l1-write-ttl-seconds`, default 600 s),
 or the peer may hand a buffer to another writer while this one still writes.
+The `"p2p"` tag does not cover two requesters writing the same key: they share
+it, so a late commit of the first can admit the buffer the second still writes.
 
 The peer keeps no state for a write: reserve, commit and discard are single
-L1 calls under the writer tag `"p2p"`, and an unfinished reservation is
+`StorageManager` calls under the writer tag `"p2p"`, and an unfinished reservation is
 reclaimed by the L1 write TTL like any other abandoned write. A committed
 object is an ordinary L1 object on the peer, so the peer's own store
 controller offers it to the peer's L2 adapters.
