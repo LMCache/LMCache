@@ -35,8 +35,7 @@ def _opends() -> ModuleType:
         The ``opends`` package.
 
     Raises:
-        RuntimeError: If the ``opends`` package of OpenDS 0.3.0 or later is
-            not installed.
+        RuntimeError: If the ``opends`` package of OpenDS is not installed.
         OSError: If the package does not find the library.
     """
     try:
@@ -44,12 +43,12 @@ def _opends() -> ModuleType:
         import opends
     except ImportError as error:
         raise RuntimeError(
-            "opends requires the Python package of OpenDS 0.3.0 or later; "
+            "opends requires the Python package of OpenDS 0.5.0 or later; "
             "install it from the OpenDS source tree (pip install <opends>/python)"
         ) from error
     if not hasattr(opends, "STREAM_FIXED"):
         raise RuntimeError(
-            "opends requires the Python package of OpenDS 0.3.0 or later; "
+            "opends requires the Python package of OpenDS 0.5.0 or later; "
             "the installed opends package is older or another project"
         )
     return opends
@@ -88,16 +87,15 @@ class Backend(GDSBackend):
             raise ValueError("opends requires a CUDA PyTorch build")
 
     def open_slab(self, location: str, size: int, direct_io: bool) -> "AsyncHandle":
-        """Open the preallocated slab file; never create or resize it.
+        """Open the slab file, creating it when it is missing.
 
-        aisio reads through the extent index that xal-server takes when it
-        starts. Blocks allocated later are not in the index, and a read of them
-        fails or returns other data.
+        An existing slab is resized to ``size`` and keeps its blocks. aisio
+        writes by DMA only into blocks that hold data, and a new block takes
+        its kernel path on the first write.
 
         Args:
-            location: Directory that holds ``lmcache_gds_slab.bin``.
-            size: Slab size in bytes. The file must have exactly this size and
-                no holes.
+            location: Directory of ``lmcache_gds_slab.bin``, created when missing.
+            size: Slab size in bytes.
             direct_io: Must be True. OpenDS registers only ``O_DIRECT``
                 descriptors.
 
@@ -105,20 +103,24 @@ class Backend(GDSBackend):
             The owning handle of the registered slab.
 
         Raises:
-            ValueError: If ``direct_io`` is False, or the slab is missing,
-                sparse, or of another size.
-            opends.OpenDSError: If OpenDS does not register the file.
+            ValueError: If ``direct_io`` is False.
+            RuntimeError: If the OpenDS library is older than 0.5.0.
+            OSError: If the slab cannot be created or allocated.
+            opends.OpenDSError: If OpenDS does not open its driver or register the file.
         """
         if not direct_io:
             raise ValueError("opends requires --gds-l1-use-direct-io")
-        path = os.path.join(location, SLAB_FILE_NAME)
-        stat = os.stat(path) if os.path.isfile(path) else None
-        if stat is None or stat.st_size != size or stat.st_blocks * 512 < size:
-            raise ValueError(
-                f"opends requires a preallocated {size}-byte slab at {path}; "
-                "create it with fallocate before xal-server starts"
-            )
         self._ensure_driver_open()
+        # Before 0.5.0 aisio read through an index taken when its stack started,
+        # and a read of a slab created or resized here returned other data.
+        if _opends().get_version() < (0, 5, 0):
+            raise RuntimeError("opends requires OpenDS 0.5.0 or later")
+        os.makedirs(location, exist_ok=True)
+        path = os.path.join(location, SLAB_FILE_NAME)
+        # OpenDS refuses a file that another descriptor has open, so close it first.
+        with open(path, "ab") as slab:
+            os.truncate(slab.fileno(), size)
+            os.posix_fallocate(slab.fileno(), 0, size)
         return AsyncHandle(_opends().OpenDSFile(path, "r+", use_direct_io=True), path)
 
     def register_buffer(self, buf: torch.Tensor) -> None:
