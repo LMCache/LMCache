@@ -10,39 +10,23 @@ actions. The same interface runs in the coordinator, where only
 # Standard
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 # First Party
 from lmcache.v1.distributed.api import (
+    CacheEvent,
     FetchingPolicy,
     GroupedObjectKeys,
     MemoryTags,
     ObjectKey,
 )
 from lmcache.v1.distributed.cache_policy.actions import PolicyAction
-from lmcache.v1.distributed.cache_policy.events import CacheEvent
 from lmcache.v1.distributed.cache_policy.view import CacheView
+from lmcache.v1.multiprocess.kv_load_policy import KVLoadContext
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
-
-
-@dataclass(frozen=True)
-class LookupRequest:
-    """What the server knows about a request when it decides what to look up.
-
-    Attributes:
-        request_id: The engine request id.
-        model_name: The model the request is for.
-        request_configs: The request's ``lmcache.*`` entries as the engine
-            sent them. Empty when it carries none.
-    """
-
-    request_id: str
-    model_name: str
-    request_configs: Mapping[str, object]
 
 
 class CachePolicy(ABC):
@@ -70,7 +54,7 @@ class CachePolicy(ABC):
 
     @abstractmethod
     def get_lookup_actions(
-        self, key_groups: list[GroupedObjectKeys], request: LookupRequest
+        self, key_groups: list[GroupedObjectKeys], request: KVLoadContext
     ) -> list[PolicyAction]:
         """Decide which chunks of a request are looked up, and where.
 
@@ -79,7 +63,8 @@ class CachePolicy(ABC):
         Args:
             key_groups: The chunks the request covers, one row per object
                 group and kv rank.
-            request: The request the lookup is for.
+            request: What the server knows about the lookup: the request
+                id, the model and the request's ``lmcache.*`` settings.
 
         Returns:
             One ``Lookup`` per location to probe, with the keys to probe

@@ -646,6 +646,61 @@ class KeyListPage:
     verbatim to the next call to fetch the next page."""
 
 
+class CacheEventType(str, enum.Enum):
+    """What a ``CacheEvent`` reports.
+
+    Shared by cache policies and by the batches a server sends to the
+    coordinator. Subclasses ``str`` so a member serializes as its value.
+    """
+
+    RESERVE = "reserve"
+    """Keys got a write reservation at the location. Stays inside the
+    server: it is not reported to the coordinator."""
+
+    STORE = "store"
+    """Keys became readable at the location."""
+
+    ACCESS = "access"
+    """Keys were used at the location."""
+
+    DELETE = "delete"
+    """Keys left the location. An eviction is reported as a delete."""
+
+    CONFIG = "config"
+    """The location was attached, started draining or was removed, or its
+    capacity or a setting changed."""
+
+
+@dataclass(frozen=True)
+class CacheEvent:
+    """Something that happened to keys at one location.
+
+    Attributes:
+        type: What happened.
+        location: Where it happened.
+        keys: The keys it happened to. Empty for ``CONFIG``.
+        sizes: Bytes of each key, in the order of ``keys``; ``0`` where the
+            size is not reported.
+
+    Raises:
+        ValueError: If ``sizes`` and ``keys`` differ in length, or a
+            ``CONFIG`` event carries keys.
+    """
+
+    type: CacheEventType
+    location: MemoryTags
+    keys: list[ObjectKey]
+    sizes: list[int]
+
+    def __post_init__(self) -> None:
+        if len(self.sizes) != len(self.keys):
+            raise ValueError(
+                f"CacheEvent has {len(self.keys)} keys and {len(self.sizes)} sizes"
+            )
+        if self.type is CacheEventType.CONFIG and self.keys:
+            raise ValueError("A CONFIG event is about a location and carries no keys")
+
+
 @frozen_interface
 @dataclass(frozen=True)
 class GroupedObjectKeys:

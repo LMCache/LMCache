@@ -4,6 +4,8 @@
 # See docs/design/FROZEN_INTERFACES.md.
 
 module lmcache/v1/distributed/api.py
+  non-frozen class CacheEvent
+  non-frozen class CacheEventType
   non-frozen class CapacitySnapshot
   non-frozen class EncodedObjectKey
   frozen class GroupedObjectKeys doc=9adad0ef9602

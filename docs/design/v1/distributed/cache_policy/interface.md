@@ -1,7 +1,7 @@
 # Cache Policy Interface
 
-`lmcache/v1/distributed/cache_policy/`: `actions.py`, `events.py`, `view.py`,
-`policy.py`
+`lmcache/v1/distributed/cache_policy/`: `actions.py`, `view.py`, `policy.py`.
+`CacheEvent` and `MemoryTags` are in `lmcache/v1/distributed/api.py`.
 
 The types of the unified cache policy: the view a policy reads, the actions it
 returns and the events it receives. This module only defines them. No
@@ -108,7 +108,7 @@ class CachePolicy(ABC):
 
 | Method | Asked when | Arguments |
 |---|---|---|
-| `get_lookup_actions` | a request arrives, before the cache is probed | `key_groups`: the chunks the request covers. `request`: a `LookupRequest` (request id, model, the request's `lmcache.*` settings) |
+| `get_lookup_actions` | a request arrives, before the cache is probed | `key_groups`: the chunks the request covers. `request`: the `KVLoadContext` of today (request id, model, the request's `lmcache.*` settings) |
 | `get_write_actions` | the engine offers chunks to save | `keys`: the chunks offered |
 | `get_store_actions` | chunks became readable in an L1 | `keys`: those chunks. `l1`: the tags of the L1 holding them |
 | `get_load_actions` | the lookup has probed its locations | `key_groups`: the requested grid. `hits`: per location id, one bitmap per row of the chunks found there. `fetching_policy`: `prefix`, `full` or `whole_chunk` |
@@ -139,8 +139,10 @@ CacheEvent(type, location, keys, sizes)
 - `sizes[i]` is the size in bytes of `keys[i]`, `0` where it is not reported.
 - `CONFIG` carries no keys and does not say what changed: the policy reads
   the current values from the view, so there is one copy of the configuration.
-- `STORE`, `ACCESS`, `DELETE` and `CONFIG` have the values of the event types
-  a server already reports to the coordinator, so both can share one event.
+- `CacheEvent` and `CacheEventType` live in `lmcache/v1/distributed/api.py`,
+  not in this package, because the coordinator uses them too: its
+  `CacheEventBatch` has the same `CacheEventType`. `RESERVE` stays inside the
+  server, so a batch of that type is rejected.
 
 ## Not in this module yet
 
