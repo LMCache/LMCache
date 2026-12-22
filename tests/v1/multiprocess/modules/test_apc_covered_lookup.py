@@ -358,6 +358,7 @@ def test_end_session_refreshes_both_tiers():
     session.lookup_ipc_key = _make_key(4)
     session.lookup_layout = ctx.layout_desc_registry.get_registration.return_value
     session.get_hashes.return_value = [1, 2, 3, 4]
+    session.prefetch_hit_chunks = 4
     ctx.session_manager.remove.return_value = session
 
     LookupModule(ctx).end_session("r")

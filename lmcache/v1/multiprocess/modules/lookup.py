@@ -872,14 +872,21 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return
 
-        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        hit_chunks = session.prefetch_hit_chunks
+        if hit_chunks <= 0:
+            return
+
+        # Refresh only the hit prefix chunks (engine-covered + retrieved).
+        # Newly stored miss chunks must not be touched here, otherwise ARC
+        # promotes one-hit cold writes from T1 to T2 on their first request.
+        chunk_hashes = [
+            TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)[:hit_chunks]
+        ]
+        if not chunk_hashes:
+            return
         obj_keys = self._all_object_keys(
             session.lookup_ipc_key, chunk_hashes, lookup_layout=session.lookup_layout
         )
-        # unified touch of all keys, which include retrieved and stored keys
-        # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
-        #  and will be deleted after finish_read, when we touch all keys,
-        #  these keys has been deleted and will not be touched.
         self._ctx.storage_manager.touch_cached_keys(obj_keys)
 
     # -----------------------------------------------------------------
