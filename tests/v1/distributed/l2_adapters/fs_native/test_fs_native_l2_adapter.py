@@ -497,20 +497,6 @@ def borrowed(tmp_path: Path):
     copy.close()
 
 
-def test_borrowed_view_reads_its_file_until_released(borrowed, tmp_path: Path) -> None:
-    key, _, borrow, load = borrowed
-    view, _ = load()
-    assert view.source == f"file://{tmp_path / encode_fs_filename(key)}"
-    staging = torch.zeros(1024)
-    read = view.read_many(staging.data_ptr(), [(view, 0)])
-    _wait_for(read.is_finished)
-    assert read.succeeded() and torch.all(staging == 7)
-    with pytest.raises(RuntimeError, match="borrowed"):
-        borrow.close()
-    view.release()
-    assert not view.read_many(staging.data_ptr(), [(view, 0)]).succeeded()
-
-
 def test_a_held_file_is_not_evicted(borrowed, tmp_path: Path) -> None:
     """The copy adapter skips a file a view holds and counts the borrow as a
     use; a file deleted between lookup and load is a miss."""
@@ -519,6 +505,7 @@ def test_a_held_file_is_not_evicted(borrowed, tmp_path: Path) -> None:
     listener = MagicMock()
     copy.register_listener(listener)
     views = [load()[0], load()[0]]
+    assert views[0].is_valid() and views[0].source == f"file://{path}"
     listener.on_l2_keys_accessed.assert_called_with([key])
     for view in views:
         copy.delete([key])

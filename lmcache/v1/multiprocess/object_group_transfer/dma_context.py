@@ -64,9 +64,6 @@ class DMAContext(ABC, AttachedDMA):
     retrieve_dma_contexts may finish a bulky transfer after the call.
     """
 
-    needs_unified_memory = False
-    """Whether its kernels read host memory directly."""
-
     def __init__(
         self,
         engine: DMAEngine,

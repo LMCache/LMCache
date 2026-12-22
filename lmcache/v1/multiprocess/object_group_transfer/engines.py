@@ -32,11 +32,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAFlushResult,
     current_dma_contexts,
 )
-from lmcache.v1.multiprocess.object_group_transfer.file_dma import (
-    FileDmaContext,
-    FileDmaEngine,
-    FileGpuDmaContext,
-)
+from lmcache.v1.multiprocess.object_group_transfer.file_dma import FileDmaContext
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
     GpuDmaEngine,
@@ -49,7 +45,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
     NvmeDmaEngine,
 )
-from lmcache.v1.platform import get_device_spec
 from lmcache.v1.platform.base.cache_context import AttachedDMA, BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -119,7 +114,7 @@ def select_engine(
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.FILE_DMA: FileDmaEngine(),
+    TransferEngine.FILE_DMA: NicDmaEngine(),
     TransferEngine.NIC_DMA: NicDmaEngine(),
 }
 
@@ -147,9 +142,6 @@ def stage(
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
-
-# Polls the file reads and kernels of discrete GPUs.
-_FILE_GPU_WATCHER = NicDmaEngine()
 
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
@@ -183,8 +175,6 @@ def build_dma_contexts(
         for tags in l1_memory_tags.values()
         if tags in ENGINE_BY_MEMORY_TAGS
     }
-    spec = get_device_spec(cache_context.device.type)
-    unified = spec is not None and spec.has_unified_memory(cache_context.device)
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
@@ -192,11 +182,7 @@ def build_dma_contexts(
         for engine, context_type in DMA_CONTEXT_TYPES.items():
             if engine not in engines:
                 continue
-            context: DMAContext
-            if context_type.needs_unified_memory and not unified:
-                context = FileGpuDmaContext(_FILE_GPU_WATCHER, cache_context)
-            else:
-                context = context_type(_ENGINES[engine], cache_context)
+            context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)

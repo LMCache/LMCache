@@ -244,10 +244,7 @@ class NicDmaContext(DMAContext):
         self._half_slots = max(
             cache_context.max_batch_size, NIC_STAGING_BYTES // chunk_bytes // 2
         )
-        self._slots = cache_context.allocate_dma_staging(
-            2 * self._half_slots, self._staging_align_bytes()
-        )
-        self._register_staging(self._slots.buffer)
+        self._slots = self._allocate_staging(2 * self._half_slots)
         self._slot_stride = _slot_start(self._slots, 1) - _slot_start(self._slots, 0)
         self._kept: list[_KeptStep] = []
         # Block ids last kept and their copy, shared by one staging's batches.
@@ -405,19 +402,21 @@ class NicDmaContext(DMAContext):
             return
         self._deregister_staging()
 
-    def _staging_align_bytes(self) -> int:
-        """The alignment the reads need of a staging region."""
-        return get_transfer_channel_context().align_bytes
-
-    def _register_staging(self, buffer: torch.Tensor) -> None:
-        """Register the staging with what reads into it."""
-        self._region_id = get_transfer_channel_context().register_memory_region(
+    def _allocate_staging(self, slots: int) -> SlotStaging:
+        """Allocate the slots and register them with what reads into them."""
+        self._transfer_channel = get_transfer_channel_context()
+        staging = self._cache_context.allocate_dma_staging(
+            slots, self._transfer_channel.align_bytes
+        )
+        buffer = staging.buffer
+        self._region_id = self._transfer_channel.register_memory_region(
             buffer.data_ptr(), buffer.numel(), buffer.device.index
         )
+        return staging
 
     def _deregister_staging(self) -> None:
-        """Undo _register_staging; no read may be running."""
-        get_transfer_channel_context().deregister_memory_region(self._region_id)
+        """Undo the registration; no read may be running."""
+        self._transfer_channel.deregister_memory_region(self._region_id)
 
     def _start_read(
         self, targets: Sequence[tuple[BorrowedMemoryObj, int]]

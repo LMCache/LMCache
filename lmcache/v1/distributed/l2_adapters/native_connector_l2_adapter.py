@@ -15,8 +15,8 @@ Architecture:
     submit call boundary.
   - Locking is client-side (refcount dict) since remote backends don't have
     our eviction concept.
-  - Borrow mode (borrow_source set): a load binds STORAGE shadow L1 views,
-    each holding its key against deletion; the file DMA reads them at retrieve.
+  - Borrow mode (file_path set): a load binds STORAGE shadow L1 views, each
+    holding its key against deletion; the file DMA reads them at retrieve.
 """
 
 # Future
@@ -24,10 +24,11 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import cache
 from typing import Any, cast
 import ctypes
+import os
 import select
 import threading
 import weakref
@@ -61,22 +62,22 @@ class BorrowedKeys:
         # Held by delete and bind, so a key is never bound while being deleted.
         self.lock = threading.Lock()
         # Per live view. Its release only pops, which needs no lock.
-        self.views: dict[object, tuple[NativeConnectorL2Adapter, ObjectKey]] = {}
+        self.views: dict[object, ObjectKey] = {}
         self.adapters: weakref.WeakSet[NativeConnectorL2Adapter] = weakref.WeakSet()
 
+    def lease(self, key: ObjectKey) -> Lease:
+        """Keep key from deletion until the lease ends."""
+        views, view = self.views, object()
+        views[view] = key
 
-class NativeRead(PendingRead):
-    """A read whose outcome the demux thread sets."""
+        def end() -> None:
+            views.pop(view, None)
 
-    ok: bool | None = None
+        return lambda: view in views, end
 
-    def is_finished(self) -> bool:
-        """Return whether the read stopped."""
-        return self.ok is not None
 
-    def succeeded(self) -> bool:
-        """Return whether every key was read."""
-        return bool(self.ok)
+def _read_by_file_dma(region_id: int, targets: object) -> PendingRead:
+    raise NotImplementedError("The file DMA reads a file view from its source")
 
 
 @cache
@@ -180,7 +181,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     _OP_LOOKUP = "lookup"
     _OP_LOAD = "load"
     _OP_DELETE = "delete"
-    _OP_READ = "read"
 
     # How long ``delete()`` waits for its batch. A delete that outlives the
     # wait keeps running and is accounted when the backend completes it.
@@ -195,10 +195,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         extra_status: dict[str, Any] | None = None,
         pad_buffers_to_alignment: bool = False,
         store_alignment: int = 0,
-        borrow_source: Callable[[ObjectKey], str] | None = None,
-        read_align_bytes: int = 1,
+        file_path: Callable[[ObjectKey], str] | None = None,
         borrowed: BorrowedKeys | None = None,
-        is_stored: Callable[[ObjectKey], bool] = lambda key: True,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -221,11 +219,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 ``_obj_to_memoryview``.
             store_alignment: When padding is enabled, round stores to this
                 byte boundary. Zero uses the full physical slot.
-            borrow_source: Selects borrow mode; the source a key's view is
-                bound with, e.g. file://<path>.
-            read_align_bytes: Borrow mode rounds read lengths up to this.
+            file_path: Selects borrow mode; the file that holds a key.
             borrowed: Shared by the adapters of one store; None if it is alone.
-            is_stored: Whether a key still exists, asked before it is bound.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -275,14 +270,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # demux thread can fire ``_notify_keys_stored(keys, sizes)``.
         self._pending_store_sizes: dict[int, tuple[list[ObjectKey], list[int]]] = {}
 
-        # Borrow mode: reads in flight by native future_id, and a stable
-        # address per key, so two views of one key are the same bytes.
-        self._borrow_source = borrow_source
-        self._read_align_bytes = read_align_bytes
-        self._pending_reads: dict[int, NativeRead] = {}
-        self._addresses: dict[ObjectKey, int] = {}
-        self._keys_by_address: dict[int, ObjectKey] = {}
-        self._is_stored = is_stored
+        self._file_path = file_path
         self._borrowed = borrowed or BorrowedKeys()
         self._borrowed.adapters.add(self)
 
@@ -408,8 +396,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        if self._borrow_source is not None:
-            return self._bind(keys, objects)
+        if self._file_path is not None:
+            return self._bind(keys, objects, self._file_path)
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
             _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
@@ -430,40 +418,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._lock:
             return self._completed_loads.pop(task_id, None)
-
-    def read_many(
-        self, region_id: int, targets: Sequence[tuple[BorrowedMemoryObj, int]]
-    ) -> NativeRead:
-        """Read bound views into host memory.
-
-        Args:
-            region_id: The region's host address.
-            targets: (view, byte offset in the region) pairs.
-
-        Returns:
-            The read; failed, with no I/O, if a lease has ended.
-        """
-        read = NativeRead()
-        align = self._read_align_bytes
-        buffers = [
-            memoryview(
-                _cached_ubyte_array_type(
-                    -(-obj.get_size() // align) * align
-                ).from_address(region_id + offset)
-            )
-            for obj, offset in targets
-        ]
-        with self._lock:
-            # Under the lock, so close cannot stop the client in between.
-            if not all(obj.is_valid() for obj, _ in targets):
-                read.ok = False
-                return read
-            keys = [self._keys_by_address[obj.meta.address] for obj, _ in targets]
-            names = [_object_key_to_string(k) for k in keys]
-            future_id = int(self._client.submit_batch_get(names, buffers))
-            self._pending_ops[future_id] = (self._OP_READ, -1, len(keys), keys)
-            self._pending_reads[future_id] = read
-        return read
 
     # ---------------------------------------------------------------
     # Eviction Interface
@@ -488,7 +442,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         if not self._has_delete:
             return
         with self._borrowed.lock:
-            held = {key for _, key in list(self._borrowed.views.values())}
+            held = set(list(self._borrowed.views.values()))
             self._delete([key for key in keys if key not in held])
 
     def _delete(self, keys: list[ObjectKey]) -> None:
@@ -567,17 +521,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         return self._memory_tags
 
     def close(self) -> None:
-        """Stop the demux thread and the client.
-
-        Raises:
-            RuntimeError: While a borrowed view is held or being read; the
-                caller retries.
-        """
-        with self._lock:
-            views = list(self._borrowed.views.values())
-            if self._pending_reads or any(adapter is self for adapter, _ in views):
-                raise RuntimeError("Cannot close an L2 adapter with borrowed views")
-            self._stop.set()
+        self._stop.set()
         self._demux_thread.join(timeout=5)
 
         self._client.close()
@@ -590,24 +534,27 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Internal helpers
     # ---------------------------------------------------------------
 
-    def _bind(self, keys: list[ObjectKey], objects: list[MemoryObj]) -> L2TaskId:
-        """Bind shadow placeholders to their keys instead of reading them; a
+    def _bind(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        file_path: Callable[[ObjectKey], str],
+    ) -> L2TaskId:
+        """Bind shadow placeholders to their files instead of reading them; a
         key deleted since its lookup is a miss."""
-        assert self._borrow_source is not None
         bitmap = Bitmap(len(keys))
-        with self._borrowed.lock, self._lock:
+        with self._borrowed.lock:
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
-                if not self._is_stored(key):
-                    continue
-                address = self._addresses.setdefault(key, len(self._addresses))
-                self._keys_by_address[address] = key
-                cast(BorrowedMemoryObj, obj).bind(
-                    self._lease(key),
-                    read_many=self.read_many,
-                    address=address,
-                    source=self._borrow_source(key),
-                )
-                bitmap.set(i)
+                path = file_path(key)
+                if os.path.exists(path):
+                    cast(BorrowedMemoryObj, obj).bind(
+                        self._borrowed.lease(key),
+                        read_many=_read_by_file_dma,
+                        address=0,
+                        source=f"file://{path}",
+                    )
+                    bitmap.set(i)
+        with self._lock:
             task_id = self._get_next_task_id()
             self._completed_loads[task_id] = bitmap
         # The adapter that evicts these keys must see them used.
@@ -616,16 +563,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 adapter.submit_touch(bitmap.gather(keys))
         self._load_efd.notify()
         return task_id
-
-    def _lease(self, key: ObjectKey) -> Lease:
-        """Keep key from deletion until the lease ends."""
-        views, view = self._borrowed.views, object()
-        views[view] = (self, key)
-
-        def end() -> None:
-            views.pop(view, None)
-
-        return lambda: view in views, end
 
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.
@@ -747,10 +684,6 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                         keys_accessed.extend(loaded_keys)
                         self._completed_loads[task_id] = bitmap
                         self._load_efd.notify()
-
-                    elif op_type == self._OP_READ:
-                        read_ok = ok and (result_bools is None or all(result_bools))
-                        self._pending_reads.pop(fid).ok = read_ok
 
                     elif op_type == self._OP_DELETE:
                         if result_bools is not None and lookup_keys is not None:

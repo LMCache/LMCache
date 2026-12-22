@@ -312,13 +312,8 @@ def _create_fs_native_l2_adapter(
     borrow = config.load_mode == "borrow"
     if borrow and config.serde_config is not None:
         raise ValueError("fs_native borrow mode reads raw bytes: no serde")
-    align = native_client.disk_block_size() if borrow and config.use_odirect else 1
-    if align > 64 * 1024:  # staging regions start on 64 KiB
-        raise ValueError(
-            f"fs_native borrow mode: {align}-byte disk blocks, over 64 KiB"
-        )
 
-    def path_of(key: ObjectKey) -> str:
+    def file_path(key: ObjectKey) -> str:
         return os.path.join(config.base_path, encode_fs_filename(key))
 
     return NativeConnectorL2Adapter(
@@ -336,12 +331,10 @@ def _create_fs_native_l2_adapter(
             "read_max_bytes_in_flight": effective_read_budget,
             "pad_buffers_to_alignment": config.use_odirect,
         },
-        borrow_source=(lambda key: f"file://{path_of(key)}") if borrow else None,
-        read_align_bytes=align,
+        file_path=file_path if borrow else None,
         borrowed=_BORROWED.setdefault(
             os.path.realpath(config.base_path), BorrowedKeys()
         ),
-        is_stored=lambda key: os.path.exists(path_of(key)),
     )
 
 

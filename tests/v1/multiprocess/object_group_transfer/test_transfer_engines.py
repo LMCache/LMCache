@@ -24,7 +24,6 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
-    engines,
     gpu_dma,
     transfer_kv_per_object_group,
 )
@@ -136,21 +135,6 @@ def test_engine_follows_the_memory_tags_of_the_objects_l1(l1_manager_id, expecte
 def test_an_l1_with_unmapped_tags_selects_no_engine():
     with pytest.raises(KeyError):
         select_engine(_cache_context(), _owned_by(6))
-
-
-@pytest.mark.parametrize(
-    "unified, expected",
-    [(True, engines.FileDmaContext), (False, engines.FileGpuDmaContext)],
-)
-def test_files_go_to_gpu_staging_without_unified_memory(monkeypatch, unified, expected):
-    spec = MagicMock(has_unified_memory=lambda device: unified)
-    monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
-    monkeypatch.setattr(engines.FileGpuDmaContext, "__init__", lambda *args: None)
-    tags = MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
-    cache_context = MagicMock()
-    build_dma_contexts(cache_context, {1: tags})
-    contexts = cache_context.attach_dma_contexts.call_args.args[0]
-    assert type(contexts[TransferEngine.FILE_DMA]) is expected
 
 
 def test_a_cxl_borrow_is_moved_by_gpu_dma_and_keeps_its_lease(monkeypatch):
