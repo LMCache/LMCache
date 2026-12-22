@@ -340,8 +340,8 @@ def test_prefetch_finds_a_tail_only_in_the_unfull_chunk_l1(manager: StorageManag
     _write(manager, tail)
 
     assert _prefetch_hits(manager, tail) == 1
-    with manager.read_prefetched_results(tail) as objs:
-        assert objs is not None and len(objs) == 1
+    _, objs = manager.unsafe_read(tail)
+    assert len(objs) == 1
     manager.finish_read(tail)
     # Every lock was released, so the tail can be deleted.
     assert delete_l1_keys(manager, tail) == (1, 0)
