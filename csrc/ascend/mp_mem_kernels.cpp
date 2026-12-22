@@ -87,7 +87,7 @@ int64_t query_ub_budget_bytes() {
 
 struct PreparedGroup {
   kvcache_ops::BlockTransferLayout layout{};
-  bool separate_plane = false;  // format 16: (layer, plane, block) work items
+  bool separate_plane = false;  // One work item per (layer, plane, block).
   bool one_pointer_per_layer = false;  // formats 2/7: ptrs[layer] + offset
   int32_t nl = 0;
   int32_t nb = 0;
@@ -100,19 +100,22 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
                             EngineKVFormat engine_kv_format,
                             int64_t slots_per_object, int64_t ub_bytes) {
   PageBufferShapeDesc sd = shape_desc;
-  // The two axis-1 slabs share a base pointer. A single head makes
-  // [1, BS, HS] byte-identical to [BS, 1, HS], including opaque pages
-  // produced by the Mamba and interleaved attention edits.
+  // Formats 2 and 7 stack two slabs behind one base pointer per layer.
+  // Format 2 supports multiple heads. Format 7 requires nh == 1 so that
+  // [1, BS, HS] and [BS, 1, HS] have the same byte order.
+  const bool fmt2 = engine_kv_format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
   const bool fmt7 = engine_kv_format == EngineKVFormat::NL_X_NB_TWO_NH_BS_HS;
   TORCH_CHECK(!fmt7 || sd.nh == 1,
               "format 7 requires one head, got nh=", sd.nh);
-  const bool stacked =
-      engine_kv_format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS || fmt7;
+  const bool stacked = fmt2 || fmt7;
+
+  // Formats 16, 2 and 7 use separate LMC slabs for each plane.
+  // Formats 13 and 17 use a single slab with fused or packed rows.
   const bool fmt13 = engine_kv_format == EngineKVFormat::NL_X_NB_BS_NH_CS;
-  const bool separate =
-      engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS || stacked;
   const bool fmt17 = engine_kv_format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
-  TORCH_CHECK(fmt13 || separate || fmt17,
+  const bool separate_plane =
+      engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS || stacked;
+  TORCH_CHECK(fmt13 || separate_plane || fmt17,
               "The Ascend block-level MP transfer currently supports "
               "NL_X_NB_TWO_BS_NH_HS (2), NL_X_NB_TWO_NH_BS_HS (7, nh=1), "
               "NL_X_NB_BS_NH_CS (13), "
@@ -126,8 +129,8 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
   TORCH_CHECK(
       sd.element_size == 1 || sd.element_size == 2 || sd.element_size == 4,
       "element_size must be 1, 2 or 4, got ", sd.element_size);
-  TORCH_CHECK(sd.kv_size == (separate ? 2 : 1), "kv_size must be ",
-              (separate ? 2 : 1), " for format ",
+  TORCH_CHECK(sd.kv_size == (separate_plane ? 2 : 1), "kv_size must be ",
+              (separate_plane ? 2 : 1), " for format ",
               static_cast<int>(engine_kv_format), ", got ", sd.kv_size);
 
   const int64_t scalar_row =
@@ -170,7 +173,7 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
   TORCH_CHECK(sd.num_planes >= 1 && sd.num_planes <= kvcache_ops::kMaxPlanes,
               "num_planes must be in [1, ", kvcache_ops::kMaxPlanes,
               "] after resolving plane geometry, got ", sd.num_planes);
-  if (separate) {
+  if (separate_plane) {
     TORCH_CHECK(
         sd.num_planes == 2,
         "separate-plane formats require exactly 2 physical planes, got ",
@@ -254,8 +257,8 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
   const int64_t slab =
       checked_mul(sd.nl, group.layout.lmc_layer_stride_bytes, "LMC slab bytes");
   group.layout.lmc_object_bytes =
-      checked_mul(separate ? 2 : 1, slab, "LMC object bytes");
-  if (separate) {
+      checked_mul(separate_plane ? 2 : 1, slab, "LMC object bytes");
+  if (separate_plane) {
     // 2LTD: K slab first, V slab after (planes[1] base = one full slab).
     group.layout.planes[1].lmc_base_offset_bytes = slab;
   }
@@ -265,7 +268,7 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
       "BS * LMC row bytes (", sd.bs * scalar_row, ") must be a multiple of ",
       kGmAlignBytes, "; otherwise adjacent LMC pages share a 32B line");
 
-  group.separate_plane = separate;
+  group.separate_plane = separate_plane;
   group.one_pointer_per_layer = stacked;
   group.nl = sd.nl;
   group.nb = sd.nb;
