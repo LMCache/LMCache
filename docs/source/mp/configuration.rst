@@ -1060,9 +1060,33 @@ list (or comma-separated string) of server URLs via
 over the single-server ``host`` / ``port`` keys; vLLM's world size must
 be divisible by the number of servers, and each worker connects only to
 its locally-assigned server (global ranks are sliced into contiguous
-blocks, one block per server). Multi-server mode currently supports
-tensor parallelism only -- pipeline parallelism (``pp_size > 1``) and
-data parallelism (``dp_size > 1``) are rejected with a clear error.
+blocks, one block per server). For pipeline parallelism with multiple
+servers, list one distinct endpoint per stage in pipeline rank order.
+Each stage's entire TP group must share a local server for GPU transfers.
+The scheduler must be able to reach every endpoint. All stages must
+report the same hit length. If they disagree, the connector releases
+the reads and skips external reuse for that lookup. A longer hit need
+not retain recurrent state at a shorter boundary. Multi-server PP does
+not support data parallelism or context parallelism.
+
+For example, with TP=2 and PP=2 on two nodes, ranks 0 and 1 use the
+first server, and ranks 2 and 3 use the second. Pass the same ordered
+list on both nodes. For hybrid models, enable object-group separation
+and use matching chunk sizes on both servers.
+
+.. code-block:: json
+
+    {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "lmcache.mp.server_urls": ["grpc://node0:5555", "grpc://node1:5555"]
+        }
+    }
+
+To split a single TP group across servers without PP, keep the existing
+TP configuration. Multi-server mode does not support data parallelism.
 
 .. code-block:: bash
 

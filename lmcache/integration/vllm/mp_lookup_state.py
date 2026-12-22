@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Any
 import enum
 import functools
 import threading
@@ -47,6 +48,7 @@ class _Server:
     """One server's progress through a lookup."""
 
     client: RequestClient
+    key: IPCCacheServerKey
 
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
@@ -75,9 +77,9 @@ class LookupState:
 
     Each server runs its own chain: LOOKUP, then QUERY_PREFETCH_STATUS as soon
     as that server acknowledges the LOOKUP, re-queried while prefetch is
-    pending. Once every server reports a hit (in tokens; it may end with an
-    unfull chunk), the result is the minimum across servers; servers that
-    reported more get their excess tail locks released.
+    pending. TP shards reuse the common prefix and release excess tail locks.
+    Separate pipeline stages must agree on the hit boundary. A mismatch
+    releases every stage's locks and returns a miss.
 
     RPC completions advance the state through ``on_lookup_finished`` and
     ``on_query_prefetch_status_finished``, which run as future done-callbacks.
@@ -99,6 +101,8 @@ class LookupState:
         - RPC operations are thread-safe because they may happen in different
           threads.
     """
+
+    _require_equal_hits = False
 
     def __init__(
         self,
@@ -130,7 +134,7 @@ class LookupState:
         self._blocking_lookup = blocking_lookup
 
         # Progress of every server, keyed by URL.
-        self._servers = {url: _Server(client) for url, client in clients.items()}
+        self._servers = {url: _Server(client, key) for url, client in clients.items()}
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
@@ -147,7 +151,9 @@ class LookupState:
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
+                future = server.client.lookup(
+                    server.key, self._tp_size, self._engine_id
+                )
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -394,9 +400,13 @@ class LookupState:
         hit_tokens = {url: server.hit_tokens for url, server in self._servers.items()}
         common_tokens = min(hit_tokens.values())
         if common_tokens != max(hit_tokens.values()):
-            # Servers that hit different unfull chunks share only the full
-            # chunks below them.
-            common_tokens -= common_tokens % self._tokens_per_chunk
+            if self._require_equal_hits:
+                # A stage may hold recurrent state or a sliding window only
+                # at its own hit boundary. Truncating it can read unlocked KV.
+                common_tokens = 0
+            else:
+                # Different unfull chunks share only the full chunks below.
+                common_tokens -= common_tokens % self._tokens_per_chunk
             logger.warning(
                 "[req=%s] LMCache hit mismatch across servers: %s → take %d tokens",
                 self._key.request_id,
@@ -407,12 +417,14 @@ class LookupState:
             # Chunks (and an unfull chunk) past the common hit stay locked on
             # the servers that reported them but will never be retrieved.
             for url, server in self._servers.items():
-                if server.hit_tokens <= common_tokens:
+                # The prefix covered by the engine did not acquire read locks.
+                start = max(common_tokens, server.key.start)
+                if server.hit_tokens <= start:
                     continue
 
                 tail_key = replace(
-                    self._key,
-                    start=common_tokens,
+                    server.key,
+                    start=start,
                     end=min(
                         server.hit_tokens, num_packed_tokens(self._key.token_bytes)
                     ),
@@ -443,3 +455,21 @@ class LookupState:
             future.add_done_callback(
                 functools.partial(self.on_query_prefetch_status_finished, url)
             )
+
+
+class _PipelineLookupState(LookupState):
+    """Each server owns a different layer range and its own cache keys."""
+
+    _require_equal_hits = True
+
+    def __init__(
+        self,
+        key: IPCCacheServerKey,
+        clients: Mapping[str, RequestClient],
+        *,
+        stage_models: Mapping[str, str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(key, clients, **kwargs)
+        for url, server in self._servers.items():
+            server.key = replace(key, model_name=stage_models[url])

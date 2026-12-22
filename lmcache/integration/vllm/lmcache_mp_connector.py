@@ -847,8 +847,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "start multiple servers separately and disable lmcache.mp.autostart."
             )
 
-        validate_dcp_support(vllm_config, n_servers, kv_cache_config)
-
         logger.info(
             "Resolved LMCache MP geometry: group_tokens_per_block=%s, "
             "scheduler_block_size=%d, cache_model_name=%s, revision=%s",
@@ -856,11 +854,6 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             scheduler_block_size,
             cache_model_name,
             self._revision_tag or "-",
-        )
-
-        assert vllm_config.parallel_config.world_size % n_servers == 0, (
-            f"world_size ({vllm_config.parallel_config.world_size}) must be "
-            f"divisible by n_servers ({n_servers})"
         )
 
         # Multi-server + DP is not supported yet.
@@ -873,19 +866,31 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "supported in a follow-up PR."
             )
 
-        # Multi-server + MLA: only TP is supported (no PP).
-        # PP splits layers across nodes, which would cause per-piece
-        # reader counts to vary per (server, pp_stage) pair and break
-        # the single-``tp_size`` LOOKUP / FREE_LOOKUP_LOCKS protocol.
-        # Non-MLA mode is not affected by this restriction.
-        if n_servers > 1:
-            pp_size = vllm_config.parallel_config.pipeline_parallel_size
-            if pp_size > 1:
+        # A stage-local server owns all TP readers of its layers. Splitting a
+        # stage would require a different rank mapping and reader accounting.
+        pc = vllm_config.parallel_config
+        if n_servers > 1 and pc.pipeline_parallel_size > 1:
+            if (
+                getattr(pc, "prefill_context_parallel_size", 1) > 1
+                or getattr(pc, "decode_context_parallel_size", 1) > 1
+            ):
                 raise ValueError(
-                    "LMCacheMPConnector multi-server mode only supports "
-                    "tensor parallelism (TP), not pipeline parallelism (PP). "
-                    f"Got pp_size={pp_size}."
+                    "Multi-server PP does not support context parallelism."
                 )
+            if (
+                n_servers != pc.pipeline_parallel_size
+                or len(set(server_urls)) != n_servers
+                or pc.world_size != pc.tensor_parallel_size * n_servers
+            ):
+                raise ValueError(
+                    "Multi-server PP requires one distinct server per pipeline stage "
+                    "in pipeline rank order, each serving a complete TP group."
+                )
+
+        validate_dcp_support(vllm_config, n_servers, kv_cache_config)
+        assert pc.world_size % n_servers == 0, (
+            f"world_size ({pc.world_size}) must be divisible by n_servers ({n_servers})"
+        )
 
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers

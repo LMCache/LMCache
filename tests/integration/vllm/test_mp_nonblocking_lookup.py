@@ -60,7 +60,8 @@ class NoopHeartbeatThread:
 class Client:
     """Old-peer RPC surface only; no L0 capabilities or GPU API are supplied."""
 
-    def __init__(self) -> None:
+    def __init__(self, readers: int = 1) -> None:
+        self.readers = readers
         self.ack = CheckedFuture()
         self.status = CheckedFuture()
         self.replies: deque[MessagingFuture[Any]] = deque([self.status])
@@ -84,7 +85,7 @@ class Client:
         self, key: Any, tp_size: int, engine_id: str | None = None
     ) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
-        assert key.world_size == 1 and tp_size == 1
+        assert key.world_size == tp_size == self.readers
         self.lookups.append(key)
         self.lookup_engine_id = engine_id
         return self.ack
@@ -95,8 +96,11 @@ class Client:
         assert self.replies, "duplicate status RPC while previous one is pending"
         return self.replies.popleft()
 
-    def free_lookup_locks(self, key: Any, tp_size: int) -> MessagingFuture[Any]:
+    def free_lookup_locks(
+        self, key: Any, tp_size: int, extra_ranges: tuple = ()
+    ) -> MessagingFuture[Any]:
         """Record released ranges and expose their acknowledgement."""
+        assert tp_size == self.readers
         self.frees.append(key)
         return self.free_ack
 
@@ -129,9 +133,10 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
         nonblocking: bool | str | None = None,
         extra_config: dict[str, Any] | None = None,
         engine_id: str | None = None,
+        pipeline: bool = False,
     ) -> tuple[LMCacheMPSchedulerAdapter, list[Client]]:
         """Return a scheduler and its per-server RPC stubs."""
-        clients = [Client() for _ in range(count)]
+        clients = [Client(2 if pipeline else 1) for _ in range(count)]
         urls = {f"tcp://test-{index}": client for index, client in enumerate(clients)}
         monkeypatch.setattr(
             adapter_module.RequestClientFactory,
@@ -143,7 +148,9 @@ def make_adapter(monkeypatch: pytest.MonkeyPatch) -> Iterator[AdapterFactory]:
             None,
             "model",
             16,
-            ParallelStrategy(count, 0, count, 1, count),
+            ParallelStrategy(2 * count, 0, 2, count, count)
+            if pipeline
+            else ParallelStrategy(count, 0, count, 1, count),
             mq_timeout=timeout,
             extra_config=extra_config
             if nonblocking is None
@@ -476,6 +483,57 @@ def test_status_exception_is_requeried_without_raising(
     assert adapter.check_lookup_result("r") == 128
     assert client.queries == ["r", "r"]
     assert adapter.is_healthy
+
+
+def test_pipeline_miss_releases_only_the_stage_that_hit(
+    make_adapter: AdapterFactory,
+) -> None:
+    """A partial PP hit is unusable. Release it under its original stage key."""
+    adapter, clients = make_adapter(2, pipeline=True)
+    submit(adapter, clients)
+    clients[0].status.set_result(PrefetchStatus(0))
+    clients[1].status.set_result(PrefetchStatus(128))
+    assert resolved(adapter) == 0
+    first, second = (c.lookups[0].model_name for c in clients)
+    assert first != second
+    assert not clients[0].frees
+    assert [(k.model_name, k.start, k.end) for k in clients[1].frees] == [
+        (second, 0, 128)
+    ]
+
+
+def test_pipeline_different_boundaries_release_both_hits(
+    make_adapter: AdapterFactory,
+) -> None:
+    """A longer stage may retain recurrent state only at its own boundary."""
+    adapter, clients = make_adapter(2, pipeline=True)
+    adapter.maybe_submit_lookup_request(
+        "r", pack_token_ids(range(256)), start=64, cache_salt="tenant"
+    )
+    for client, end in zip(clients, (128, 192), strict=True):
+        client.ack.set_result(None)
+        client.status.set_result(PrefetchStatus(end, 256))
+    assert resolved(adapter) == 0
+    assert adapter.get_full_hit_tokens("r") == 256  # Advisory, never restored.
+    for client, end in zip(clients, (128, 192), strict=True):
+        assert [(k.model_name, k.start, k.end) for k in client.frees] == [
+            (client.lookups[0].model_name, 64, end)
+        ]
+
+
+def test_pipeline_cancellation_releases_each_stage_key(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, clients = make_adapter(2, pipeline=True, engine_id="pp-engine")
+    submit(adapter, clients)
+    for client in reversed(clients):
+        client.status.set_result(PrefetchStatus(128))
+    assert resolved(adapter) == 128
+    assert all(c.lookup_engine_id == "pp-engine" and not c.frees for c in clients)
+    adapter.free_lookup_locks(pack_token_ids(range(256)), 0, 128, "r", "tenant")
+    for client in clients:
+        assert client.frees[0].model_name == client.lookups[0].model_name
+        assert client.frees[0].cache_salt == "tenant"
 
 
 def test_unequal_hits_release_only_excess_tail_once(
