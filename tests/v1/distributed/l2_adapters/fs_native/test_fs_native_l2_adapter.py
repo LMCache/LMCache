@@ -184,6 +184,158 @@ def test_lookup_and_get_bypass_blocked_stores(tmp_path: Path) -> None:
         client.close()
 
 
+def test_store_queue_congestion_rejects_new_store_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """A blocked worker leaves one queued write; later stores fail promptly
+    through the normal adapter completion path until that queue drains."""
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    config = FSNativeL2AdapterConfig(
+        str(tmp_path),
+        num_workers=1,
+        num_read_workers=1,
+        relative_tmp_dir="tmp",
+        store_queue_max_bytes=1024,
+    )
+    adapter = create_l2_adapter(config)
+    blocked_key, queued_key, rejected_key, recovered_key = (
+        _make_key(i) for i in range(101, 105)
+    )
+    fifo = tmp_dir / encode_fs_filename(blocked_key)
+    os.mkfifo(fifo)
+    reader_fd = None
+    try:
+        initial_status = adapter.report_status()["native"]
+        assert initial_status["store_tile_stats_enabled"]
+        assert not initial_status["store_stall_tracking_enabled"]
+        assert initial_status["store_queue_max_bytes"] == 1024
+        assert initial_status["store_stall_timeout_ms"] == 0
+        assert initial_status["max_active_store_no_key_completion_ms"] is None
+        adapter.submit_store_task([blocked_key], [_make_memory_obj(128 * 1024)])
+        reader_fd = os.open(fifo, os.O_RDONLY)
+        adapter.submit_store_task([queued_key], [_make_memory_obj(256)])
+        status = adapter.report_status()["native"]
+        assert status["queued_store_tiles"] == 1
+        assert status["queued_store_bytes"] == 1024
+        assert status["store_admission"] == "SKIP"
+
+        rejected_id = adapter.submit_store_task([rejected_key], [_make_memory_obj(256)])
+        assert select.select([adapter.get_store_event_fd()], [], [], 1.0)[0]
+        rejected = adapter.pop_completed_store_tasks()
+        assert not rejected[rejected_id].is_successful()
+        assert adapter.report_status()["store_rejected_skip_total"] == 1
+        status = adapter.report_status()["native"]
+        assert status["queued_store_tiles"] == 1
+        assert status["queued_store_bytes"] == 1024
+        assert not (tmp_path / encode_fs_filename(rejected_key)).exists()
+
+        _drain_fifo_and_close(reader_fd)
+        reader_fd = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if adapter.report_status()["native"]["store_admission"] == "OK":
+                break
+            time.sleep(0.01)
+        assert adapter.report_status()["native"]["store_admission"] == "OK"
+        recovered_id = adapter.submit_store_task(
+            [recovered_key], [_make_memory_obj(256)]
+        )
+        while time.monotonic() < deadline:
+            completed = adapter.pop_completed_store_tasks()
+            if recovered_id in completed:
+                assert completed[recovered_id].is_successful()
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("Recovered store did not complete")
+        assert (tmp_path / encode_fs_filename(queued_key)).is_file()
+        assert not (tmp_path / encode_fs_filename(rejected_key)).exists()
+    finally:
+        if reader_fd is not None:
+            _drain_fifo_and_close(reader_fd)
+        adapter.close()
+
+
+def test_stalled_store_stops_new_stores(tmp_path: Path) -> None:
+    """A stalled tile blocks new submissions and admits them after recovery."""
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    adapter = create_l2_adapter(
+        FSNativeL2AdapterConfig(
+            str(tmp_path),
+            num_workers=1,
+            num_read_workers=1,
+            relative_tmp_dir="tmp",
+            store_stall_timeout_ms=50,
+        )
+    )
+    blocked_key, rejected_key, recovered_key = (_make_key(i) for i in range(201, 204))
+    os.mkfifo(tmp_dir / encode_fs_filename(blocked_key))
+    reader_fd = None
+    try:
+        adapter.submit_store_task([blocked_key], [_make_memory_obj(128 * 1024)])
+        reader_fd = os.open(tmp_dir / encode_fs_filename(blocked_key), os.O_RDONLY)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if adapter.report_status()["native"]["store_admission"] == "STOP":
+                break
+            time.sleep(0.01)
+        assert adapter.report_status()["native"]["store_admission"] == "STOP"
+        assert adapter.report_status()["native"]["store_stall_tracking_enabled"]
+        assert adapter.report_status()["is_healthy"]
+        rejected_id = adapter.submit_store_task([rejected_key], [_make_memory_obj(256)])
+        assert select.select([adapter.get_store_event_fd()], [], [], 1.0)[0]
+        assert not adapter.pop_completed_store_tasks()[rejected_id].is_successful()
+        assert adapter.report_status()["store_rejected_stop_total"] == 1
+        assert not (tmp_path / encode_fs_filename(rejected_key)).exists()
+
+        _drain_fifo_and_close(reader_fd)
+        reader_fd = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if adapter.report_status()["native"]["store_admission"] == "OK":
+                break
+            time.sleep(0.01)
+        assert adapter.report_status()["native"]["store_admission"] == "OK"
+        recovered_id = adapter.submit_store_task(
+            [recovered_key], [_make_memory_obj(256)]
+        )
+        while time.monotonic() < deadline:
+            completed = adapter.pop_completed_store_tasks()
+            if recovered_id in completed:
+                assert completed[recovered_id].is_successful()
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("Recovered store did not complete")
+        assert not (tmp_path / encode_fs_filename(rejected_key)).exists()
+    finally:
+        if reader_fd is not None:
+            _drain_fifo_and_close(reader_fd)
+        adapter.close()
+
+
+def test_default_store_monitoring_is_disabled(tmp_path: Path) -> None:
+    """Default configuration does not collect write tile or stall metrics."""
+    client = LMCacheFSClient(str(tmp_path), 1)
+    try:
+        assert client.store_admission() == "OK"
+        status = client.report_status()
+        assert status["store_admission"] == "OK"
+        assert not status["store_tile_stats_enabled"]
+        assert not status["store_stall_tracking_enabled"]
+        assert status["store_queue_max_bytes"] == 0
+        assert status["store_stall_timeout_ms"] == 0
+        assert status["queued_store_tiles"] is None
+        assert status["queued_store_bytes"] is None
+        assert status["active_store_tiles"] is None
+        assert status["max_queued_store_wait_ms"] is None
+        assert status["max_active_store_no_key_completion_ms"] is None
+    finally:
+        client.close()
+
+
 def test_concurrent_get_batches_do_not_block_on_num_workers(tmp_path: Path) -> None:
     """A second GET batch completes on idle readers while an earlier GET batch
     is still reading, even with num_workers=1."""

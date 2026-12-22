@@ -84,13 +84,19 @@ static size_t effective_read_budget(int num_read_workers, size_t budget) {
 FSConnector::FSConnector(std::string base_path, int num_workers,
                          std::string relative_tmp_dir, bool use_odirect,
                          size_t read_ahead_size, int num_read_workers,
-                         size_t read_max_bytes_in_flight)
-    : ConnectorBase(num_workers),
+                         size_t read_max_bytes_in_flight,
+                         size_t store_queue_max_bytes,
+                         uint64_t store_stall_timeout_ms)
+    : ConnectorBase(num_workers, WorkerPoolConfig{},
+                    store_queue_max_bytes > 0 || store_stall_timeout_ms > 0,
+                    store_stall_timeout_ms > 0),
       base_path_(std::move(base_path)),
       relative_tmp_dir_(std::move(relative_tmp_dir)),
       use_odirect_(use_odirect),
       disk_block_size_(0),
       read_ahead_size_(read_ahead_size),
+      store_queue_max_bytes_(store_queue_max_bytes),
+      store_stall_timeout_ms_(store_stall_timeout_ms),
       read_max_bytes_in_flight_(
           effective_read_budget(num_read_workers, read_max_bytes_in_flight)) {
   if (num_read_workers < 0) {
@@ -268,6 +274,38 @@ size_t FSConnector::read_budget_bytes() const {
 }
 
 size_t FSConnector::disk_block_size() const { return disk_block_size_; }
+
+FSStoreStatus FSConnector::evaluate_store_status() {
+  FSStoreStatus status;
+  status.admission = FSStoreAdmission::OK;
+  status.write_tile_stats_enabled =
+      store_queue_max_bytes_ > 0 || store_stall_timeout_ms_ > 0;
+  status.stall_tracking_enabled = store_stall_timeout_ms_ > 0;
+  status.queue_max_bytes = store_queue_max_bytes_;
+  status.stall_timeout_ms = store_stall_timeout_ms_;
+  if (!status.write_tile_stats_enabled) return status;
+  status.write_tile_stats = get_shared_write_tile_stats();
+  if (store_queue_max_bytes_ > 0) {
+    std::lock_guard<std::mutex> lk(store_admission_mu_);
+    if (status.write_tile_stats.queued_bytes >= store_queue_max_bytes_) {
+      store_queue_congested_ = true;
+    } else if (status.write_tile_stats.queued_bytes <=
+               store_queue_max_bytes_ / 2) {
+      store_queue_congested_ = false;
+    }
+    if (store_queue_congested_) status.admission = FSStoreAdmission::SKIP;
+  }
+  if (store_stall_timeout_ms_ > 0 && status.write_tile_stats.active_tiles > 0 &&
+      status.write_tile_stats.max_active_no_key_completion_ms >=
+          store_stall_timeout_ms_) {
+    status.admission = FSStoreAdmission::STOP;
+  }
+  return status;
+}
+
+FSStoreAdmission FSConnector::store_admission() {
+  return evaluate_store_status().admission;
+}
 
 uint64_t FSConnector::submit_batch_get(const std::vector<std::string>& keys,
                                        const std::vector<void*>& bufs,

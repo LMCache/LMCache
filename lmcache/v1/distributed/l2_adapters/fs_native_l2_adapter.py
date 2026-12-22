@@ -104,6 +104,12 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
       against the device.  0 selects 1536 MiB when num_read_workers is
       positive; ignored otherwise.
       See docs/source/mp/l2_storage/fs_native.rst for how to size both.
+    - store_queue_max_bytes: queued write bytes at which new stores are skipped;
+      0 disables the gate. Admission resumes below half this limit. Queue
+      tracking is disabled when both store limits are zero.
+    - store_stall_timeout_ms: maximum time a running write tile may complete
+      no key before new stores are stopped; 0 disables timestamps after each
+      completed key.
     - read_ahead_size: trigger filesystem readahead by
       reading this many bytes first (optional).
     - max_capacity_gb: declared L2 capacity in GB, used for usage
@@ -124,6 +130,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb: float = 0,
         num_read_workers: int = DEFAULT_NUM_READ_WORKERS,
         read_max_bytes_in_flight: int = 0,
+        store_queue_max_bytes: int = 0,
+        store_stall_timeout_ms: int = 0,
     ):
         """Build the config; see the class docstring for each field.
 
@@ -142,6 +150,12 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         )
         self.read_max_bytes_in_flight = _validate_non_negative_int(
             "read_max_bytes_in_flight", read_max_bytes_in_flight
+        )
+        self.store_queue_max_bytes = _validate_non_negative_int(
+            "store_queue_max_bytes", store_queue_max_bytes
+        )
+        self.store_stall_timeout_ms = _validate_non_negative_int(
+            "store_stall_timeout_ms", store_stall_timeout_ms
         )
         if num_read_workers == 0 and read_max_bytes_in_flight > 0:
             logger.warning(
@@ -196,6 +210,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             max_capacity_gb=float(max_capacity_gb),
             num_read_workers=d.get("num_read_workers", DEFAULT_NUM_READ_WORKERS),
             read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
+            store_queue_max_bytes=d.get("store_queue_max_bytes", 0),
+            store_stall_timeout_ms=d.get("store_stall_timeout_ms", 0),
         )
 
     @classmethod
@@ -216,6 +232,11 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             "- read_max_bytes_in_flight (int): bytes kept "
             "outstanding against the device (default 0 = "
             "1536 MiB when num_read_workers > 0)\n"
+            "- store_queue_max_bytes (int): reject new stores when queued "
+            "write bytes reach this value (default 0 = disabled)\n"
+            "- store_stall_timeout_ms (int): reject new stores when a "
+            "running write tile makes no progress for this long "
+            "(default 0 = disabled)\n"
             "- read_ahead_size (int): trigger fs "
             "readahead by reading this many bytes "
             "first (optional)\n"
@@ -258,6 +279,8 @@ def _create_fs_native_l2_adapter(
         config.read_ahead_size or 0,
         config.num_read_workers,
         config.read_max_bytes_in_flight,
+        config.store_queue_max_bytes,
+        config.store_stall_timeout_ms,
     )
     if config.use_odirect and l1_memory_desc is not None:
         _warn_odirect_l1_misalignment(

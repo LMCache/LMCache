@@ -99,3 +99,10 @@ class TestFSNativeReadPoolValidation:
     def test_constructor_rejects(self, field):
         with pytest.raises(ValueError, match=field):
             FSNativeL2AdapterConfig(base_path="/data", **{field: -1})
+
+
+@pytest.mark.parametrize("field", ["store_queue_max_bytes", "store_stall_timeout_ms"])
+@pytest.mark.parametrize("bad", [-1, True, 1.5, "100", None])
+def test_store_admission_config_rejects_invalid_values(field, bad):
+    with pytest.raises(ValueError, match=field):
+        FSNativeL2AdapterConfig.from_dict({**BASE, field: bad})

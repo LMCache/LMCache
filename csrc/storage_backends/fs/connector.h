@@ -48,6 +48,17 @@ struct WorkerFSConn {
   size_t read_ahead_size = 0;
 };
 
+enum class FSStoreAdmission { OK, SKIP, STOP };
+
+struct FSStoreStatus {
+  WriteTileStats write_tile_stats;
+  FSStoreAdmission admission = FSStoreAdmission::OK;
+  bool write_tile_stats_enabled = false;
+  bool stall_tracking_enabled = false;
+  size_t queue_max_bytes = 0;
+  uint64_t stall_timeout_ms = 0;
+};
+
 class FSConnector : public ConnectorBase<WorkerFSConn> {
  public:
   // num_read_workers: reader threads that run lookups and reads, and so the
@@ -60,7 +71,9 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
   FSConnector(std::string base_path, int num_workers,
               std::string relative_tmp_dir = "", bool use_odirect = false,
               size_t read_ahead_size = 0, int num_read_workers = 0,
-              size_t read_max_bytes_in_flight = 0);
+              size_t read_max_bytes_in_flight = 0,
+              size_t store_queue_max_bytes = 0,
+              uint64_t store_stall_timeout_ms = 0);
   ~FSConnector() override;
 
   // The byte budget in force, or 0 when there is no read pool.
@@ -69,6 +82,12 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
   // The block size O_DIRECT transfers must align to, or 0 when O_DIRECT
   // is off.
   size_t disk_block_size() const;
+
+  // Snapshot write backlog and decide whether new stores may enter the queue.
+  FSStoreStatus evaluate_store_status();
+
+  // Return the current store admission decision without its status metrics.
+  FSStoreAdmission store_admission();
 
   // Dispatched directly to the read pool when one is configured, so lookups
   // and reads do not queue behind background writes on the shared workers.
@@ -147,6 +166,10 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
   bool use_odirect_;
   size_t disk_block_size_;
   size_t read_ahead_size_;
+  size_t store_queue_max_bytes_;
+  uint64_t store_stall_timeout_ms_;
+  std::mutex store_admission_mu_;
+  bool store_queue_congested_ = false;
 
   // Read pool.  read_conns_ is sized once and never resized, so reader
   // references stay valid; read_max_bytes_in_flight_ is 0 without a pool

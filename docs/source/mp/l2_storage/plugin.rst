@@ -80,7 +80,10 @@ exposes the required async batch methods (``event_fd``, ``submit_batch_get``,
 ``submit_batch_set``, ``submit_batch_exists``, ``drain_completions``,
 ``close``), and wraps it in ``NativeConnectorL2Adapter``.  An optional
 ``submit_batch_delete`` enables L2 eviction deletes; without it, deletes are
-a no-op (logged as a warning).
+a no-op (logged as a warning). An optional ``store_admission()`` method may
+return ``OK``, ``SKIP``, or ``STOP`` to control whether new stores are
+submitted. Without it, stores are admitted normally. ``report_status()``
+only displays backend status and does not control store admission.
 
 **Required fields:**
 
