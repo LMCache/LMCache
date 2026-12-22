@@ -13,6 +13,10 @@ DEFAULT_REQUIRED_RC_CHECKS = (
     "Build main / Build artifacts (amd64)",
     "Run code quality checks / Check code quality",
 )
+REQUIRED_RC_PARENT_JOBS = {
+    "Build main / Build artifacts (amd64)": "Build main",
+    "Run code quality checks / Check code quality": "Run code quality checks",
+}
 
 
 def parse_required_rc_checks(raw: str | None) -> list[str]:
@@ -94,13 +98,18 @@ def evaluate_rc_gate(
     expected_sha: str | None = None,
     wait_elapsed_sec: int = 0,
     wait_timeout_sec: int = DEFAULT_RC_WAIT_TIMEOUT_SEC,
+    parent_jobs: dict[str, str] | None = None,
+    detect_changes_check: str = "Detect changes",
 ) -> GateResult:
     """Evaluate Minimum RC Gate with bounded PENDING/missing wait and skipped handling.
 
     Missing required checks are treated as pending so a healthy ``dev`` commit
     immediately after merge waits for CI registration rather than blocking.
     Skipped required checks (for example path-filtered docs-only commits) pass
-    with a warning so RC cuts are not permanently blocked.
+    with a warning so RC cuts are not permanently blocked. When a reusable
+    workflow child check is missing, it is treated as ``SKIPPED`` only if both
+    its mapped parent job check is ``skipped`` and ``detect_changes_check`` is
+    ``success`` on the same SHA.
 
     Args:
         ci_results: Mapping of check name to status string or ``{"status", "sha"}``.
@@ -108,6 +117,10 @@ def evaluate_rc_gate(
         expected_sha: Commit SHA required on check entries when provided.
         wait_elapsed_sec: Seconds elapsed while waiting for pending/missing checks.
         wait_timeout_sec: Maximum seconds to wait before blocking on timeout.
+        parent_jobs: Optional mapping from child check name to parent reusable
+            workflow job check name. Defaults to ``REQUIRED_RC_PARENT_JOBS``.
+        detect_changes_check: Check name that must be ``success`` before a
+            skipped parent job justifies a missing child check.
 
     Returns:
         A ``GateResult`` with verdict ``PASS``, ``WAIT``, or ``BLOCK``.
@@ -117,6 +130,12 @@ def evaluate_rc_gate(
     pending_required: list[str] = []
     per_check: dict[str, str] = {}
     exp_sha_norm = expected_sha.strip().lower() if expected_sha else None
+    effective_parent_jobs = (
+        REQUIRED_RC_PARENT_JOBS if parent_jobs is None else parent_jobs
+    )
+    detect_status = _extract_check_status(
+        ci_results, detect_changes_check, exp_sha_norm
+    )
 
     if not required_checks or not any(str(c).strip() for c in required_checks):
         return GateResult(
@@ -129,6 +148,21 @@ def evaluate_rc_gate(
 
     for check in required_checks:
         status = _extract_check_status(ci_results, check, exp_sha_norm)
+        if status == "missing":
+            parent_name = effective_parent_jobs.get(check)
+            parent_status = (
+                _extract_check_status(ci_results, parent_name, exp_sha_norm)
+                if parent_name
+                else "missing"
+            )
+            if parent_status == "skipped" and detect_status == "success":
+                per_check[check] = "SKIPPED"
+                warnings.append(
+                    f"Required RC check {check!r} was not created because parent "
+                    f"job {parent_name!r} was skipped after "
+                    f"{detect_changes_check!r} succeeded"
+                )
+                continue
         if status == "success":
             per_check[check] = "PASS"
         elif status == "skipped":

@@ -373,7 +373,12 @@ def resolve_and_validate_promotion(
     manifest = _safe_parse_manifest((target_rel or {}).get("body"))
     draft_ver = _release_target_base_version(target_rel)
     effective_newest_rc = newest_rc_tag
-    if mode == "promote_stable" and draft_ver and draft_ver == cand_base:
+    if (
+        mode == "promote_stable"
+        and draft_ver
+        and draft_ver == cand_base
+        and bool((manifest or {}).get("confirmed_downgrade"))
+    ):
         same_base_rcs = [
             parsed
             for tname in tags
@@ -1437,6 +1442,7 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         "state": ReleaseState.RC_ACTIVE.value,
         "version": target_version,
         "previous_stable": latest_stable.lstrip("v"),
+        "confirmed_downgrade": bool(confirm_dg),
         "candidate": {
             "tag": next_rc_tag,
             "source_sha": target_sha,
@@ -2020,17 +2026,22 @@ def cmd_promote_stable(
         resume_preflight_done = True
 
     if target_rel:
-        publishing_body = merge_draft_dashboard(
-            existing_body=target_rel.get("body"),
-            target_version=val.target_version,
-            auto_notes=notes_data["stable_notes"],
-            auto_status=(
-                f"## Release Status\n- **State:** "
-                f"`{ReleaseState.STABLE_PUBLISHING.value}`\n"
-                f"- **Candidate:** `{cand_tag}` (`{approved_sha[:12]}`)"
-            ),
-            manifest_block=render_manifest(pub_manifest),
-        )
+        if target_rel.get("draft"):
+            publishing_body = merge_draft_dashboard(
+                existing_body=target_rel.get("body"),
+                target_version=val.target_version,
+                auto_notes=notes_data["stable_notes"],
+                auto_status=(
+                    f"## Release Status\n- **State:** "
+                    f"`{ReleaseState.STABLE_PUBLISHING.value}`\n"
+                    f"- **Candidate:** `{cand_tag}` (`{approved_sha[:12]}`)"
+                ),
+                manifest_block=render_manifest(pub_manifest),
+            )
+        else:
+            publishing_body = _render_stable_release_body(
+                notes_data["stable_notes"], pub_manifest
+            )
         github_api.patch_release(repo, rel_id, {"body": publishing_body})
 
     rel_id, published_in_this_run = _publish_stable_release_atomically(

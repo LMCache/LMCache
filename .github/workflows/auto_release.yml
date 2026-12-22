@@ -190,7 +190,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || github.event_name == 'issues' || vars.AUTO_RELEASE_ENABLED == 'true')
     environment: rc-release
     concurrency:
-      group: rc-release-${{ github.repository }}
+      group: release-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
@@ -275,7 +275,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || github.event_name == 'issues') &&
       github.repository == 'LMCache/LMCache'
     concurrency:
-      group: stable-release-${{ github.repository }}
+      group: release-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:

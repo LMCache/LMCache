@@ -956,7 +956,7 @@ def _validate_promote_manifest(
         )
     if newest_rc_tag and candidate_rc_tag != newest_rc_tag:
         newest_parsed = ReleaseTag.parse(newest_rc_tag)
-        if newest_parsed.to_stable() == rc_tag.to_stable():
+        if newest_parsed.to_stable() >= rc_tag.to_stable():
             errors.append(
                 f"Candidate {candidate_rc_tag} is not the newest RC tag "
                 f"({newest_rc_tag}); promote the latest RC or cut a new one"

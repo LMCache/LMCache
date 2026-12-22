@@ -151,7 +151,12 @@ RC vs. Stable Quality Gates
   **before** making any GitHub Stable Release public:
 
   1. ``stable-approve`` waits for ``stable-release`` Environment approval
-     **before** acquiring the shared release concurrency lock.
+     **before** acquiring the shared release concurrency lock
+     (``release-${{ github.repository }}`` with ``cancel-in-progress: false``,
+     shared by both ``rc-publish`` and ``stable-promote`` so they cannot mutate
+     the Draft concurrently). Note that GitHub Actions allows only one pending
+     run per concurrency group: if multiple runs queue behind an active run,
+     GitHub may cancel the older pending run.
   2. ``stable-promote`` acquires the shared release lock, verifies
      ``github.triggering_actor`` holds ``admin`` or ``maintain`` ``role_name``
      using ``RELEASE_BOT_TOKEN``, and revalidates that the candidate RC tag is
