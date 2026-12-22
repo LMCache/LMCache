@@ -204,7 +204,7 @@ requester (P2PL2Adapter)                      peer (P2PController + StorageManag
 ```
 
 The peer's controller goes through its `StorageManager` like any other
-writer: `reserve_write(keys, layout, allowed_l1_tags={local DRAM})` reserves in
+writer: `reserve_write(keys, layout, allowed_l1_memory_tags={local DRAM})` reserves in
 the local DRAM L1, the one registered with the transfer channel, and
 `finish_write` / `abort_write` commit or discard. The reservations share the
 storage manager's writer tag with the peer's own engine stores, so a peer write

@@ -468,7 +468,7 @@ class P2PController(DiscoverableModule, EngineModule):
             the key (from a peer or from this server) is in progress.
         """
         objects, _ = self._ctx.storage_manager.reserve_write(
-            keys, layout_desc, allowed_l1_tags=frozenset({_P2P_L1_TAGS})
+            keys, layout_desc, allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS})
         )
         addresses: list[TransferChannelAddress] = []
         for key in keys:

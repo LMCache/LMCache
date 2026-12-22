@@ -78,9 +78,9 @@ only production caller; tests build single managers with
 ## Write placement
 
 ```text
-StorageManager.reserve_write(keys, layout, allowed_l1_tags=None)
+StorageManager.reserve_write(keys, layout, allowed_l1_memory_tags=None)
     |
-    | candidates = L1s whose memory tags are in allowed_l1_tags (all if None)
+    | candidates = L1s whose memory tags are in allowed_l1_memory_tags (all if None)
     | write_policy.select_write_targets(keys, candidates)
     v
 { l1_manager_id -> [keys] }        one target per key, no retry elsewhere
@@ -97,7 +97,7 @@ every key to the first L1 in placement order, and unfull-chunk keys
 (`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
-touching any L1. A caller that passes `allowed_l1_tags` narrows the managers the
+touching any L1. A caller that passes `allowed_l1_memory_tags` narrows the managers the
 policy sees; a policy needs no change for it, because it already chooses among
 the managers it is given. `reserve_write` returns the owner of each reserved key, so
 completion (`finish_write(keys, l1_owners)`) never re-runs the policy; see

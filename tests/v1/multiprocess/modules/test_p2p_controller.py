@@ -680,6 +680,25 @@ def test_failed_writes_leave_no_reservation_behind(
     assert controller.p2p_reserve_write([keys[1]], _make_layout_desc())[0].is_valid()
 
 
+def test_partial_reserve_writes_only_the_keys_not_resident(
+    storage_with_p2p_l1_second: StorageManager,
+):
+    """A resident key gets no buffer and stays readable, the others are written."""
+    storage_manager = storage_with_p2p_l1_second
+    controller = _controller_on(storage_manager)
+    keys = [_make_key(0), _make_key(1)]
+    controller.p2p_reserve_write(keys[:1], _make_layout_desc())
+    controller.p2p_finish_write(keys[:1], [True])
+
+    resident, reserved = controller.p2p_reserve_write(keys, _make_layout_desc())
+
+    assert not resident.is_valid()
+    assert reserved.is_valid()
+    assert controller.p2p_finish_write(keys[1:], [True]) == [True]
+    assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
+    assert _write_locked_counts(storage_manager) == [0, 0]
+
+
 def test_finish_write_does_not_detect_a_lost_reservation(
     storage_with_p2p_l1_second: StorageManager,
 ):

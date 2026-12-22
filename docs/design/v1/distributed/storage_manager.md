@@ -167,7 +167,7 @@ ids, every key placed exactly once) before touching any L1, and reserves each
 group in its selected manager. It returns two dicts with the same keys: the
 reserved objects and the L1 manager that holds each reservation. A key its L1
 cannot allocate is omitted from both: there is no overflow to another L1.
-`reserve_write(keys, layout, allowed_l1_tags={...})` offers the policy only
+`reserve_write(keys, layout, allowed_l1_memory_tags={...})` offers the policy only
 the L1 managers whose memory tags are in the set, still in placement order, and
 rejects an answer that names another one. A caller uses it when the objects
 must live in a particular kind of memory: the P2P controller restricts peer

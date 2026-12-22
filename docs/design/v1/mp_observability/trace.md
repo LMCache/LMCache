@@ -526,7 +526,7 @@ file format:
   arg capture; `capture` / `redact` filters; entry-only on exception.
 - `test_codecs.py` — round-trip every registered type, including
   primitives, tuples, sets, frozensets (encoded in a stable order, e.g.
-  `reserve_write`'s `allowed_l1_tags`), `torch.Size`, `torch.dtype`,
+  `reserve_write`'s `allowed_l1_memory_tags`), `torch.Size`, `torch.dtype`,
   `MemoryLayoutDesc`, `ObjectKey`, `PrefetchHandle`. Unknown-type and
   unknown-tag error paths.
 - `test_recorder.py` — header round-trip with and without

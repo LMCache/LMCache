@@ -284,7 +284,7 @@ class StorageManager:
         layout_desc: MemoryLayoutDesc,
         is_temporary: bool = False,
         *,
-        allowed_l1_tags: frozenset[MemoryTags] | None = None,
+        allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
     ) -> tuple[dict[ObjectKey, MemoryObj], dict[ObjectKey, L1ManagerId]]:
         """
         Reserve the object for writing into the storage manager.
@@ -296,7 +296,7 @@ class StorageManager:
             is_temporary: Store the objects as temporary: L1 deletes each one
                 when its last read lock is released, and never offloads it
                 to L2.
-            allowed_l1_tags: Reserve only in L1 managers whose memory tags are
+            allowed_l1_memory_tags: Reserve only in L1 managers whose memory tags are
                 in this set. ``None`` allows every L1 manager. A key that no
                 allowed L1 manager can hold is not reserved.
         Returns:
@@ -318,7 +318,8 @@ class StorageManager:
         candidates = [
             m
             for m in self._l1_managers
-            if allowed_l1_tags is None or m.get_memory_tags() in allowed_l1_tags
+            if allowed_l1_memory_tags is None
+            or m.get_memory_tags() in allowed_l1_memory_tags
         ]
         targets: dict[L1ManagerId, list[ObjectKey]] = {}
         if candidates:
