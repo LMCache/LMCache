@@ -464,10 +464,13 @@ class _ChunkTokens:
     Attributes:
         token_ids: The chunk's token ids.
         token_offset: Position of its first token in the stored sequence.
+        parent_hash: Hash of the chunk before it in that sequence; None for
+            the first chunk or when the publisher did not know it.
     """
 
     token_ids: tuple[int, ...]
     token_offset: int
+    parent_hash: bytes | None = None
 
 
 # Stands in for a chunk the binding cache does not know, so a STORE entry
@@ -694,11 +697,12 @@ class CacheEventSubscriber(EventSubscriber):
         chunk_hashes: list[bytes] = event.metadata["chunk_hashes"]
         token_chunks: list[list[int]] = event.metadata["token_chunks"]
         token_offsets: list[int] = event.metadata["token_offsets"]
-        for chunk_hash, chunk, offset in zip(
-            chunk_hashes, token_chunks, token_offsets, strict=True
+        parent_hashes: list[bytes | None] = event.metadata["parent_hashes"]
+        for chunk_hash, chunk, offset, parent_hash in zip(
+            chunk_hashes, token_chunks, token_offsets, parent_hashes, strict=True
         ):
             self._token_bindings[chunk_hash] = _ChunkTokens(
-                token_ids=tuple(chunk), token_offset=offset
+                token_ids=tuple(chunk), token_offset=offset, parent_hash=parent_hash
             )
             self._token_bindings.move_to_end(chunk_hash)
         if len(self._token_bindings) <= _TOKEN_BINDING_CACHE_SIZE:
@@ -754,14 +758,15 @@ class CacheEventSubscriber(EventSubscriber):
         )
 
     def _store_entry(self, key: ObjectKey, size_bytes: int) -> CacheEventEntry:
-        """Build a STORE entry, stamping the chunk's token content when the
-        token-binding cache knows the chunk."""
+        """Build a STORE entry, stamping the chunk's token content and its
+        parent's hash when the token-binding cache knows the chunk."""
         binding = self._token_bindings.get(key.chunk_hash, _NO_BINDING)
         return CacheEventEntry(
             key=key.to_encoded_object_key(),
             size_bytes=size_bytes,
             token_ids=list(binding.token_ids),
             token_offset=binding.token_offset,
+            parent_hash_hex=binding.parent_hash.hex() if binding.parent_hash else "",
         )
 
     def _record(

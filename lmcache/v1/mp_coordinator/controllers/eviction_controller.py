@@ -530,22 +530,27 @@ class FleetEvictionController(Controller):
 def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
     """Split a store batch's keys into the requests it holds.
 
-    A request's chunks come in chunk order, so their token offsets rise; a
-    new list starts where a reported offset does not. The batch carries no
-    request boundary of its own: the store loop batches keys written by any
-    request. An entry without an offset sits between two reported ones;
-    when the next reported offset starts a new request, the entry goes
-    with that request, unless that offset is 0, which nothing in its
-    request precedes. A tail filed with the next request is only evicted
-    late; a head filed with the earlier request would be evicted before
-    the rest of its own request and strand it.
+    The batch carries no request boundary of its own: the store loop
+    batches keys written by any request. An entry stamped with its parent
+    hash, right after another stamped entry, continues that entry's request
+    only if the parent is that entry's chunk: a prompt that extends an
+    earlier one stays with it, and an unrelated prompt starts its own list
+    even when its offsets keep rising. Otherwise offsets decide: a
+    request's chunks come in chunk order, so their token offsets rise, and
+    a new list starts where a reported offset does not. An entry without an
+    offset sits between two reported ones; when the next reported offset
+    starts a new request, the entry goes with that request, unless that
+    offset is 0, which nothing in its request precedes. A tail filed with
+    the next request is only evicted late; a head filed with the earlier
+    request would be evicted before the rest of its own request and strand
+    it.
 
     Args:
         entries: The batch's entries, in emission order.
 
     Returns:
-        The keys, in emission order, split where a reported offset stops
-        rising.
+        The keys, in emission order, split where a parent hash or a
+        reported offset shows a new request.
     """
     requests: list[list[ObjectKey]] = []
     unplaced: list[ObjectKey] = []
@@ -556,7 +561,10 @@ def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
         if offset == UNKNOWN_TOKEN_OFFSET:
             unplaced.append(key)
             continue
-        if requests and offset > last_offset:
+        if requests and not unplaced and entry.parent_hash_hex:
+            if entry.parent_hash_hex.lower() != requests[-1][-1].chunk_hash.hex():
+                requests.append([])
+        elif requests and offset > last_offset:
             requests[-1].extend(unplaced)
         elif requests and offset == 0:
             requests[-1].extend(unplaced)

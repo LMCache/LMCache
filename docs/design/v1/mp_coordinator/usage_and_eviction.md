@@ -201,7 +201,8 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 - ``consume(batch)`` — the `CacheEventConsumer` hook. Feeds the usage
   view **first**, then maps L2 entries onto the LRU (`STORE` registers,
   `ACCESS` touches, `DELETE` drops). `STORE` keys reach the policy one
-  request at a time (a batch splits where the token offsets stop rising;
+  request at a time (a batch splits where an entry's parent hash is not the
+  chunk before it, and otherwise where the token offsets stop rising;
   a chunk without an offset goes with the next request unless that one
   starts at offset 0), `ACCESS` keys as one list per batch. So a request's last chunk is
   evicted first (evicting a chunk strands the chunks after it), and of two

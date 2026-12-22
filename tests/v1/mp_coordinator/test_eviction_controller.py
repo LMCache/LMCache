@@ -92,9 +92,10 @@ def _prompt_batch(
     keys: list[ObjectKey],
     size: int = 0,
     offsets: list[int] | None = None,
+    parents: list[ObjectKey | None] | None = None,
 ) -> CacheEventBatch:
     """One batch carrying chunks in emission order, with ``offsets`` as
-    their token offsets when given."""
+    their token offsets and ``parents`` as their parent chunks when given."""
     return CacheEventBatch(
         instance_id="node-a",
         incarnation=1,
@@ -104,10 +105,16 @@ def _prompt_batch(
         backend="fs",
         entries=[
             CacheEventEntry(
-                key=k.to_encoded_object_key(), size_bytes=size, token_offset=offset
+                key=k.to_encoded_object_key(),
+                size_bytes=size,
+                token_offset=offset,
+                parent_hash_hex=parent.chunk_hash.hex() if parent else "",
             )
-            for k, offset in zip(
-                keys, offsets or [UNKNOWN_TOKEN_OFFSET] * len(keys), strict=True
+            for k, offset, parent in zip(
+                keys,
+                offsets or [UNKNOWN_TOKEN_OFFSET] * len(keys),
+                parents or [None] * len(keys),
+                strict=True,
             )
         ],
     )
@@ -759,6 +766,43 @@ def test_consume_files_an_unreported_tail_with_its_prompt():
     )
     _broadcast(ctrl, kd, batch)
     assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
+
+
+def test_consume_splits_an_unrelated_prompt_whose_offsets_keep_rising():
+    """A prompt stored from offset 512 after another prompt's chunk at 256
+    is a new request when its parent is not that chunk: merged, the newer
+    prompt would be evicted first."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    unstored = _make_key("a", h="2f")
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        first + second,
+        100,
+        offsets=[0, 256, 512, 768],
+        parents=[None, first[0], unstored, second[0]],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
+
+
+def test_consume_keeps_a_continuation_with_the_prompt_it_extends():
+    """Chunks whose parent is the previous chunk extend that prompt, so
+    they are evicted before the prefix they depend on."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    chunks = [_make_key("a", h=f"1{i}") for i in range(4)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        chunks,
+        100,
+        offsets=[0, 256, 512, 768],
+        parents=[None, *chunks[:-1]],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == chunks[::-1]
 
 
 def test_consume_keeps_key_in_lru_while_another_placement_remains():
