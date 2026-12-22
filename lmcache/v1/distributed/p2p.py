@@ -5,19 +5,19 @@
 from __future__ import annotations
 
 # Standard
-from typing import Any, Callable, TypeVar
+from typing import Any
 
 # Third Party
 import grpc
 
 # First Party
-from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.transport.auth import (
     load_request_client_api_key,
 )
 from lmcache.v1.transport.futures import MessagingFuture
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2 as pb
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2 as p2p_pb,
+)
 from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p.p2p_service_pb2_grpc import (
     P2PServiceStub,
 )
@@ -25,45 +25,19 @@ from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
 )
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
-from lmcache.v1.transport.grpc.proto_codec import (
-    compile_request_codec_for_types,
-    compile_response_decoder_for_type,
-)
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 from lmcache.v1.transport.rpc import rpc_method
 
-T = TypeVar("T")
 LOOKUP_RPC_TIMEOUT_S = 3.0
-_lookup_request, _ = compile_request_codec_for_types(
-    pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
-)
-_unlock_request, _ = compile_request_codec_for_types(
-    pb.P2pUnlockObjectsRequest, (list[ObjectKey],)
-)
-_reserve_write_request, _ = compile_request_codec_for_types(
-    pb.P2pReserveWriteRequest, (list[ObjectKey], MemoryLayoutDesc)
-)
-_finish_write_request, _ = compile_request_codec_for_types(
-    pb.P2pFinishWriteRequest, (list[ObjectKey], list[bool])
-)
-_query_result = compile_response_decoder_for_type(
-    pb.P2pQueryLookupResultsResponse, list[TransferChannelAddress] | None
-)
-_reserve_write_result = compile_response_decoder_for_type(
-    pb.P2pReserveWriteResponse, list[TransferChannelAddress]
-)
-_finish_write_result = compile_response_decoder_for_type(
-    pb.P2pFinishWriteResponse, list[bool]
-)
 
 
-def _future(call: grpc.Future[Any], decode: Callable[[Any], T]) -> MessagingFuture[T]:
+def _future(call: grpc.Future[Any]) -> MessagingFuture[Any]:
     """Bridge a peer call to the adapter's existing timeout/error contract."""
-    future: MessagingFuture[T] = MessagingFuture()
+    future: MessagingFuture[Any] = MessagingFuture()
 
     def completed(call: grpc.Future[Any]) -> None:
         try:
-            result = decode(call.result())
+            result = call.result()
         except grpc.RpcError as exc:
             future.set_exception(request_error(exc))
         except Exception as exc:
@@ -101,64 +75,44 @@ class P2PClient:
 
     @rpc_method
     def p2p_lookup_and_lock(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-    ) -> MessagingFuture[int]:
-        """Submit peer keys and group layouts; return the lookup task ID."""
+        self, request: p2p_pb.P2pLookupAndLockRequest
+    ) -> MessagingFuture[p2p_pb.P2pLookupAndLockResponse]:
+        """Submit peer keys and group layouts; the reply holds the task ID."""
         return _future(
-            self._stub.P2PLookupAndLock.future(
-                _lookup_request((keys, group_layout_descs), {}),
-                timeout=LOOKUP_RPC_TIMEOUT_S,
-            ),
-            lambda reply: int(reply.task_id),
+            self._stub.P2PLookupAndLock.future(request, timeout=LOOKUP_RPC_TIMEOUT_S)
         )
 
     @rpc_method
     def p2p_query_lookup_results(
-        self, task_id: int
-    ) -> MessagingFuture[list[TransferChannelAddress] | None]:
-        """Poll the task; None means pending, a list contains peer addresses."""
+        self, request: p2p_pb.P2pQueryLookupResultsRequest
+    ) -> MessagingFuture[p2p_pb.P2pQueryLookupResultsResponse]:
+        """Poll the task; the addresses are unset while it is pending."""
         return _future(
-            self._stub.P2PQueryLookupResults.future(
-                pb.P2pQueryLookupResultsRequest(task_id=task_id), wait_for_ready=True
-            ),
-            _query_result,
+            self._stub.P2PQueryLookupResults.future(request, wait_for_ready=True)
         )
 
     @rpc_method
-    def p2p_unlock_objects(self, keys: list[ObjectKey]) -> MessagingFuture[None]:
+    def p2p_unlock_objects(
+        self, request: p2p_pb.P2pUnlockObjectsRequest
+    ) -> MessagingFuture[p2p_pb.P2pUnlockObjectsResponse]:
         """Release the peer read locks for the supplied keys."""
-        return _future(
-            self._stub.P2PUnlockObjects.future(
-                _unlock_request((keys,), {}), wait_for_ready=True
-            ),
-            lambda _reply: None,
-        )
+        return _future(self._stub.P2PUnlockObjects.future(request, wait_for_ready=True))
 
     @rpc_method
     def p2p_reserve_write(
-        self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc
-    ) -> MessagingFuture[list[TransferChannelAddress]]:
-        """Reserve one peer write buffer per key and return its address."""
-        return _future(
-            self._stub.P2PReserveWrite.future(
-                _reserve_write_request((keys, layout_desc), {}), wait_for_ready=True
-            ),
-            _reserve_write_result,
-        )
+        self, request: p2p_pb.P2pReserveWriteRequest
+    ) -> MessagingFuture[p2p_pb.P2pReserveWriteResponse]:
+        """Reserve one peer write buffer per key; the reply holds their addresses."""
+        return _future(self._stub.P2PReserveWrite.future(request, wait_for_ready=True))
 
     @rpc_method
     def p2p_finish_write(
-        self, keys: list[ObjectKey], succeeded: list[bool]
-    ) -> MessagingFuture[list[bool]]:
+        self, request: p2p_pb.P2pFinishWriteRequest
+    ) -> MessagingFuture[p2p_pb.P2pFinishWriteResponse]:
         """Commit successful peer writes, discard failures, and report residency."""
-        return _future(
-            self._stub.P2PFinishWrite.future(
-                _finish_write_request((keys, succeeded), {}), wait_for_ready=True
-            ),
-            _finish_write_result,
-        )
+        return _future(self._stub.P2PFinishWrite.future(request, wait_for_ready=True))
 
-    def probe(self) -> MessagingFuture[None]:
+    def probe(self) -> MessagingFuture[p2p_pb.P2pLookupAndLockResponse]:
         """Check that the peer answers a lookup, using one of no keys.
 
         Returns:
@@ -167,11 +121,10 @@ class P2PClient:
         """
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request(([], {}), {}),
+                p2p_pb.P2pLookupAndLockRequest(),
                 wait_for_ready=True,
                 timeout=LOOKUP_RPC_TIMEOUT_S,
-            ),
-            lambda _reply: None,
+            )
         )
 
     def close(self) -> None:

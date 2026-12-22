@@ -20,6 +20,7 @@ import torch
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed import p2p as p2p_mod
+from lmcache.v1.distributed import p2p_messages
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -50,11 +51,24 @@ from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
 from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
-    p2p_service_pb2,
+    p2p_service_pb2 as p2p_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
     p2p_service_pb2_grpc,
 )
-from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+from tests.v1.distributed.p2p_test_utils import (
+    lookup_addresses,
+    peer_finish_write,
+    peer_lookup,
+    peer_query,
+    peer_reserve,
+    peer_unlock,
+)
+from tests.v1.multiprocess.transport_test_utils import (
+    requires_pygrpc_native,
+)
 
 
 def test_run_cache_server_closes_built_p2p_server_on_startup_failure(
@@ -199,41 +213,76 @@ def test_independent_peer_channel(
         TransferChannelAddress(offset=4096, size=16),
         TransferChannelAddress(offset=-1, size=0),
     ]
-    unlocked = []
+    unlocked: list[ObjectKey] = []
 
     class Peer(P2PController):
         @request_handler(HandlerType.BLOCKING)
         def p2p_lookup_and_lock(
-            self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-        ) -> int:
-            assert keys == [ObjectKey(b"chunk", "model", 0)]
-            assert group_layout_descs == layouts
-            return 41
+            self, request: p2p_pb.P2pLookupAndLockRequest
+        ) -> p2p_pb.P2pLookupAndLockResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key) for key in request.keys
+            ] == [ObjectKey(b"chunk", "model", 0)]
+            assert {
+                key: p2p_messages.memory_layout_desc_from_proto(layout)
+                for key, layout in request.group_layout_descs.items()
+            } == layouts
+            return p2p_pb.P2pLookupAndLockResponse(task_id=41)
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_query_lookup_results(
-            self, task_id: int
-        ) -> list[TransferChannelAddress] | None:
-            return None if task_id == 0 else addresses
+            self, request: p2p_pb.P2pQueryLookupResultsRequest
+        ) -> p2p_pb.P2pQueryLookupResultsResponse:
+            return p2p_pb.P2pQueryLookupResultsResponse(
+                addresses=p2p_pb.TransferChannelAddressList(
+                    addresses=[
+                        p2p_messages.transfer_address_to_proto(item)
+                        for item in addresses
+                    ]
+                )
+                if request.task_id
+                else None
+            )
 
         @request_handler(HandlerType.BLOCKING)
-        def p2p_unlock_objects(self, keys: list[ObjectKey]) -> None:
-            unlocked.extend(keys)
+        def p2p_unlock_objects(
+            self, request: p2p_pb.P2pUnlockObjectsRequest
+        ) -> p2p_pb.P2pUnlockObjectsResponse:
+            unlocked.extend(
+                p2p_messages.object_key_from_proto(key) for key in request.keys
+            )
+            return p2p_pb.P2pUnlockObjectsResponse()
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_reserve_write(
-            self, keys: list[ObjectKey], layout_desc: MemoryLayoutDesc
-        ) -> list[TransferChannelAddress]:
-            assert [key.chunk_hash for key in keys] == [b"a", b"b"]
-            assert layout_desc == layouts[0]
-            return write_addresses
+            self, request: p2p_pb.P2pReserveWriteRequest
+        ) -> p2p_pb.P2pReserveWriteResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key).chunk_hash
+                for key in request.keys
+            ] == [b"a", b"b"]
+            assert (
+                p2p_messages.memory_layout_desc_from_proto(request.layout_desc)
+                == layouts[0]
+            )
+            return p2p_pb.P2pReserveWriteResponse(
+                addresses=[
+                    p2p_messages.transfer_address_to_proto(item)
+                    for item in write_addresses
+                ]
+            )
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_finish_write(
-            self, keys: list[ObjectKey], succeeded: list[bool]
-        ) -> list[bool]:
-            assert [key.chunk_hash for key in keys] == [b"a", b"b"]
-            return [not flag for flag in succeeded]
+            self, request: p2p_pb.P2pFinishWriteRequest
+        ) -> p2p_pb.P2pFinishWriteResponse:
+            assert [
+                p2p_messages.object_key_from_proto(key).chunk_hash
+                for key in request.keys
+            ] == [b"a", b"b"]
+            return p2p_pb.P2pFinishWriteResponse(
+                committed=[not flag for flag in request.succeeded]
+            )
 
     class Worker:
         def close(self) -> None:
@@ -282,21 +331,16 @@ def test_independent_peer_channel(
     unauthorized = P2PClient(peer_url, api_key="wrong")
     try:
         assert worker_client.noop().result(5) == "worker"
-        assert client.p2p_lookup_and_lock(keys, layouts).result(5) == 41
-        assert client.p2p_query_lookup_results(0).result(5) is None
-        assert client.p2p_query_lookup_results(41).result(5) == addresses
-        assert client.p2p_unlock_objects(keys).result(5) is None
+        assert peer_lookup(client, keys, layouts) == 41
+        assert peer_query(client, 0) is None
+        assert peer_query(client, 41) == addresses
+        peer_unlock(client, keys)
         assert unlocked == keys
         write_keys = [ObjectKey(b"a", "model", 0), ObjectKey(b"b", "model", 0)]
-        assert client.p2p_reserve_write(write_keys, layouts[0]).result(5) == (
-            write_addresses
-        )
-        assert client.p2p_finish_write(write_keys, [True, False]).result(5) == [
-            False,
-            True,
-        ]
+        assert peer_reserve(client, write_keys, layouts[0]) == write_addresses
+        assert peer_finish_write(client, write_keys, [True, False]) == [False, True]
         with pytest.raises(MPRequestError, match="UNAUTHENTICATED"):
-            unauthorized.p2p_query_lookup_results(41).result(5)
+            peer_query(unauthorized, 41)
         peer_server.close(wait=True)
         # Closing P2P leaves worker RPCs alive and releases the peer listener.
         assert worker_client.noop().result(5) == "worker"
@@ -314,6 +358,13 @@ def test_independent_peer_channel(
 
 _KEYS = [ObjectKey(b"chunk", "model", 0)]
 _LAYOUTS = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
+_LOOKUP = p2p_pb.P2pLookupAndLockRequest(
+    keys=[p2p_messages.object_key_to_proto(key) for key in _KEYS],
+    group_layout_descs={
+        group: p2p_messages.memory_layout_desc_to_proto(layout)
+        for group, layout in _LAYOUTS.items()
+    },
+)
 
 
 class _FakePeer(p2p_service_pb2_grpc.P2PServiceServicer):
@@ -374,7 +425,7 @@ def peer(peer_port: int) -> Iterator[tuple[_FakePeer, Callable[[], None]]]:
 
 def test_lookup_does_not_wait_for_a_down_peer(client: P2PClient) -> None:
     with pytest.raises(MPServerUnavailableError):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        client.p2p_lookup_and_lock(_LOOKUP).result(5)
 
 
 def test_lookup_fails_at_the_deadline(
@@ -386,7 +437,7 @@ def test_lookup_fails_at_the_deadline(
     fake.lookups.clear()
     start_peer()
     with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        client.p2p_lookup_and_lock(_LOOKUP).result(5)
 
 
 def test_query_waits_for_the_peer(
@@ -397,13 +448,15 @@ def test_query_waits_for_the_peer(
     """Keep a query pending on a failed connection until the peer comes up."""
     # Establish that the channel sees a connection failure before queuing the query.
     with pytest.raises(MPServerUnavailableError, match="UNAVAILABLE"):
-        client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+        client.p2p_lookup_and_lock(_LOOKUP).result(5)
 
     _, start_peer = peer
-    query = client.p2p_query_lookup_results(7)
+    query = client.p2p_query_lookup_results(
+        p2p_pb.P2pQueryLookupResultsRequest(task_id=7)
+    )
     assert not query.wait(2 * short_deadline)
     start_peer()
-    assert query.result(5) == []
+    assert lookup_addresses(query.result(5)) == []
 
 
 def test_probe_completes_once_the_peer_acks_a_lookup(
@@ -412,7 +465,7 @@ def test_probe_completes_once_the_peer_acks_a_lookup(
     fake, start_peer = peer
     fake.queries.clear()
     start_peer()
-    assert client.probe().result(5) is None
+    assert client.probe().result(5).task_id == 7
 
 
 def test_probe_fails_at_the_deadline_against_a_down_peer(
