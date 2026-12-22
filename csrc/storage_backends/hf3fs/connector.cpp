@@ -715,7 +715,7 @@ size_t Hf3fsConnector::scan_existing_keys() {
   std::vector<std::thread> threads;
   threads.reserve(static_cast<size_t>(num_workers));
   std::vector<std::unordered_set<std::string>> local_sets(num_workers);
-  std::vector<std::vector<std::pair<std::string, uint64_t>>> local_sizeds(
+  std::vector<std::unordered_map<std::string, uint64_t>> local_sizeds(
       num_workers);
   // Per-thread count of ".data" files whose name is not reversible to a key.
   std::vector<size_t> local_skipped(num_workers, 0);
@@ -751,10 +751,21 @@ size_t Hf3fsConnector::scan_existing_keys() {
     }
   }
   if (collect_file_sizes_) {
+    // Maps deduplicate by wire key (first occurrence wins), so a name
+    // reachable through overlapping base_paths is charged once.
+    size_t duplicates = 0;
     for (int i = 0; i < num_workers; ++i) {
-      existing_keys_with_sizes_.insert(existing_keys_with_sizes_.end(),
-                                       local_sizeds[i].begin(),
-                                       local_sizeds[i].end());
+      for (auto& [wire_key, file_size] : local_sizeds[i]) {
+        if (!existing_keys_with_sizes_.emplace(wire_key, file_size).second) {
+          ++duplicates;
+        }
+      }
+    }
+    if (duplicates > 0) {
+      fprintf(stderr,
+              "[LMCache HF3FS] Usage scan: dropped %zu duplicate name(s) "
+              "from overlapping base_path(s)\n",
+              duplicates);
     }
   }
 
@@ -778,21 +789,21 @@ size_t Hf3fsConnector::scan_existing_keys() {
  * live one level below it. Every regular ".data" file that decodes to a
  * well-formed key is inserted into the local set, and (when
  * ``collect_file_sizes_``) its on-disk ``file_size`` recorded into the
- * local sized list.
+ * local sized map.
  *
  * Called from worker threads spawned in scan_existing_keys().
  *
  * @param scan_roots Base paths, or first-level shard directories
  * @param local_set Set to populate with recovered keys
- * @param local_sized List to populate with (key, size) pairs when usage
- *   accounting is enabled
+ * @param local_sized Map to populate with wire key -> on-disk file size
+ *   when usage accounting is enabled
  * @param local_skipped Incremented for every ".data" file whose name cannot be
  *   reversed into a wire key, so the caller can report the under-count
  */
 void Hf3fsConnector::scan_workers_(
     const std::vector<std::string>& scan_roots,
     std::unordered_set<std::string>& local_set,
-    std::vector<std::pair<std::string, uint64_t>>& local_sized,
+    std::unordered_map<std::string, uint64_t>& local_sized,
     size_t& local_skipped) {
   std::error_code ec;
   auto scan_files = [&](const std::filesystem::path& directory) {
@@ -850,7 +861,7 @@ void Hf3fsConnector::scan_workers_(
                   path.c_str(), size_ec.message().c_str());
           continue;
         }
-        local_sized.emplace_back(std::move(recovered), fs_size);
+        local_sized.emplace(std::move(recovered), fs_size);
       }
     }
   };

@@ -241,9 +241,10 @@ starting at zero, so a restart does not under-count a volume that already holds 
 1. **Usage source.** When `max_capacity_gb > 0`, the factory builds the client with
    `collect_file_sizes=True`. The connector startup scan (a single pass over
    `base_paths`, gated on `buffer_enabled_ || collect_file_sizes_`) then reports
-   every `.data` file together with its on-disk size, and the adapter charges those
-   bytes at the end of `__init__`. With `max_capacity_gb == 0` no usage scan runs and
-   behaviour is unchanged.
+   every `.data` file together with its on-disk size, deduplicated by wire key so a
+   name reachable through overlapping `base_paths` is charged once, and the adapter
+   charges those bytes at the end of `__init__`. With `max_capacity_gb == 0` no usage
+   scan runs and behaviour is unchanged.
 2. **Per-key sizes are seeded too.** The native delete completion reports only which
    keys were removed, and the base class debits `self._key_sizes.pop(key, 0)`. A
    pre-existing key must therefore be present in `_key_sizes` with its real size,

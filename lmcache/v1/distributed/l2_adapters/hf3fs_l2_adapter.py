@@ -269,11 +269,12 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
         """Wrap a 3FS native client and seed usage from its startup scan.
 
         Usage accounting for pre-existing files is charged here, at the
-        end of construction, from the ``(key, size)`` pairs the client
+        end of construction, from the ``{key: size}`` dict the client
         gathered while scanning ``base_paths``. Only the *listener
-        notification* is deferred: ``register_listener`` replays those
-        keys to every listener as it registers, so a policy attached
-        after construction still learns the pre-existing keys.
+        notification* is deferred: ``register_listener`` replays the keys
+        the adapter currently holds (``_key_sizes``) to every listener as
+        it registers, so a policy attached after construction still learns
+        the pre-existing keys.
 
         Args:
             native_client: Pybind-wrapped ``LMCacheHf3fsClient``.
@@ -287,11 +288,6 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
             pad_buffers_to_alignment: See
                 ``NativeConnectorL2Adapter.__init__``.
         """
-        # Declared before any base-class work so that a listener registered
-        # during construction still finds the attributes (and so that
-        # register_listener needs no getattr guard).
-        self._scanned_keys: list[ObjectKey] = []
-        self._scanned_sizes: list[int] = []
         super().__init__(
             native_client,
             memory_tags=memory_tags,
@@ -331,7 +327,7 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
         skipped = 0
         skipped_bytes = 0
         first_skipped: str | None = None
-        for wire_key, size in existing:
+        for wire_key, size in existing.items():
             try:
                 key = decode_storage_key(wire_key)
             except ValueError:
@@ -358,9 +354,6 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
         if not keys:
             return
 
-        self._scanned_keys = keys
-        self._scanned_sizes = sizes
-
         # Record per-key sizes so a later ``delete()`` debits the correct
         # byte size (the native delete completion carries no sizes).
         with self._lock:
@@ -369,24 +362,30 @@ class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
                     self._key_sizes[key] = size
 
         # Charge through the base helper so the startup seed and the store
-        # completion path update usage in exactly the same way.
+        # completion path update usage in exactly the same way. The connector
+        # deduplicates the scan by wire key, so every entry is a distinct key.
         self._record_stored_bytes(keys, sizes)
 
     def register_listener(self, listener: "L2AdapterListener") -> None:
-        """Register a listener and seed it with keys already in 3FS.
+        """Register a listener and seed it with the keys the adapter holds.
 
-        Each listener is seeded once with the pre-existing keys (as if
-        they were just stored) so eviction policies learn the keys and their recency.
+        The seed comes from ``_key_sizes`` - the live keys, filled by the
+        startup scan and store completions and popped on delete - so a
+        listener registered late never sees an evicted key.
 
         Args:
             listener: The listener to register; it immediately receives
-                the pre-existing keys as if they were just stored.
+                the current keys as if they were just stored.
         """
         super().register_listener(listener)
-        if not self._scanned_keys:
+        with self._lock:
+            current = list(self._key_sizes.items())
+        if not current:
             return
+        keys = [key for key, _ in current]
+        sizes = [size for _, size in current]
         try:
-            listener.on_l2_keys_stored(self._scanned_keys, self._scanned_sizes)
+            listener.on_l2_keys_stored(keys, sizes)
         except Exception as e:
             logger.warning("Hf3fs usage hydration listener bootstrap failed: %s", e)
 

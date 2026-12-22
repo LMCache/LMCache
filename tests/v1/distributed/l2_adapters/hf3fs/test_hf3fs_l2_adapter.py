@@ -841,16 +841,16 @@ class _MockHf3fsClient:
         # First Party
         from lmcache.v1.distributed.key_codec import encode_storage_key
 
-        self._existing: list[tuple[str, int]] = [
-            (encode_storage_key(key), size) for key, size in (existing or [])
-        ]
+        self._existing: dict[str, int] = {
+            encode_storage_key(key): size for key, size in (existing or [])
+        }
         self._r, self._w = os.pipe()
 
     def event_fd(self) -> int:
         return self._r
 
-    def get_existing_keys_with_sizes(self) -> list[tuple[str, int]]:
-        return list(self._existing)
+    def get_existing_keys_with_sizes(self) -> dict[str, int]:
+        return dict(self._existing)
 
     def close(self) -> None:
         for fd in (self._r, self._w):
