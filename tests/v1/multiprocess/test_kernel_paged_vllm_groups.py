@@ -84,12 +84,14 @@ def _round_trip(
     source: dict[str, torch.Tensor],
     store_ids: list[list[int]],
     retrieve_ids: list[list[int]],
+    first_chunk_hits: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Register ``source`` the way the vLLM connector does, store it from
     ``store_ids``, then retrieve into zeroed tensors at ``retrieve_ids``.
 
     Block IDs are vLLM block IDs, one list per vLLM group; they are expanded
-    to page IDs as the connector's worker adapter does.
+    to page IDs as the connector's worker adapter does. ``first_chunk_hits`` is
+    whether a prompt of only the first chunk must hit after the store.
     """
     infos, pages_per_block = create_engine_group_infos_from_vllm(
         kv_cache_config, source
@@ -138,6 +140,14 @@ def _round_trip(
         assert worker.submit_store(
             key.request_id, key, source, to_pages(store_ids), None, blocks_in_chunk
         ).result(timeout=5)
+        first_chunk = IPCCacheServerKey.from_token_ids(
+            "kp", 1, 0, [1] * CHUNK_TOKENS, start=0, end=CHUNK_TOKENS, request_id="kp1"
+        )
+        client.lookup(first_chunk, 1).result(timeout=5)
+        assert client.wait_prefetch_status("kp1", 5).result(timeout=10) == (
+            CHUNK_TOKENS if first_chunk_hits else 0
+        )
+        client.end_session("kp1").result(timeout=5)
         client.lookup(key, 1).result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
@@ -238,6 +248,7 @@ def test_kernel_paged_sliding_window_group_beside_full_attention(
         source,
         [full_store, swa_store],
         [full_retrieve, swa_retrieve],
+        first_chunk_hits=False,
     )
 
     expected_full = torch.zeros_like(source["full.0"])
@@ -247,3 +258,44 @@ def test_kernel_paged_sliding_window_group_beside_full_attention(
     expected_swa = torch.zeros_like(source["swa.0"])
     expected_swa[:, _pages(5)] = source["swa.0"][:, _pages(3)]
     assert torch.equal(destination["swa.0"], expected_swa)
+
+
+@pytest.mark.parametrize("pages_per_block", [1, 2])
+@pytest.mark.parametrize("use_shm", [False, True], ids=["inline", "shm"])
+def test_single_sliding_window_group_skips_null_chunks(
+    use_shm: bool, pages_per_block: int, unused_tcp_port: int
+) -> None:
+    """Without a full-attention group beside it, a sliding-window group still
+    never stores its chunk of null blocks (a shorter prompt would hit it), and
+    a retrieve writes only the window, not the null block."""
+    source = {
+        "swa.0": _cache(
+            NUM_BLOCKS * pages_per_block, BLOCK_TOKENS // pages_per_block, seed=4
+        ),
+    }
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=["swa.0"],
+                kv_cache_spec=SlidingWindowSpec(
+                    block_size=BLOCK_TOKENS, sliding_window=BLOCK_TOKENS
+                ),
+            )
+        ],
+        num_blocks=NUM_BLOCKS,
+    )
+
+    destination = _round_trip(
+        unused_tcp_port,
+        use_shm,
+        kv_cache_config,
+        source,
+        [[0, 0, 2, 3]],
+        [[0, 0, 4, 5]],
+        first_chunk_hits=False,
+    )
+
+    expected = torch.zeros_like(source["swa.0"])
+    k = pages_per_block
+    expected[:, 5 * k : 6 * k] = source["swa.0"][:, 3 * k : 4 * k]
+    assert torch.equal(destination["swa.0"], expected)
