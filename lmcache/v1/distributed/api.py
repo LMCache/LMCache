@@ -137,6 +137,8 @@ class L1BackendType(str, enum.Enum):
     DRAM = "dram"
     DEVDAX = "devdax"
     GDS = "gds"
+    STORAGE = "storage"
+    """Files. Only a shadow L1 reports it: it holds views, not bytes."""
 
 
 class MemorySegment(str, enum.Enum):

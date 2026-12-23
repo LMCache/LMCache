@@ -48,11 +48,17 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l1_manager import DramL1Manager, ShadowL1Manager
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
+)
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -82,6 +88,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
@@ -2521,8 +2528,9 @@ def make_borrower(
 
 def make_borrowing_controller(
     l1_manager: DramL1Manager,
-    adapter: BorrowingMockL2Adapter | None,
+    adapter: L2AdapterInterface | None,
     shadow: ShadowL1Manager | None,
+    config: L2AdapterConfigBase | None = None,
 ) -> PrefetchController:
     """A controller over one local L1, the shadow if given, and the borrower
     (adapter 0) if given."""
@@ -2538,7 +2546,9 @@ def make_borrowing_controller(
         ],
         l2_adapters=adapters,
         adapter_descriptors=[
-            L2AdapterDescriptor(index=0, config=BorrowingMockL2AdapterConfig())
+            L2AdapterDescriptor(
+                index=0, config=config or BorrowingMockL2AdapterConfig()
+            )
             for _ in adapters
         ],
         policy=DefaultPrefetchPolicy(),
@@ -2682,6 +2692,51 @@ class TestBorrowing:
             assert adapter.debug_get_locked_key_count() == 1
             assert shadow.finish_read([key], read_locks=2)[key] == L1Error.SUCCESS
             assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    @pytest.mark.parametrize("lock_mode", list(PrefetchLockMode))
+    def test_one_file_adapter_borrows_now_and_copies_for_later(
+        self, l1_manager, tmp_path, lock_mode
+    ):
+        """With a DRAM and a file shadow L1, LOCK borrows the file, which is
+        not deleted until its reader finishes; NO_LOCK loads it into DRAM."""
+        shadow = ShadowL1Manager(
+            ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+        )
+        config = FSNativeL2AdapterConfig(str(tmp_path))
+        adapter = create_l2_adapter(config)
+        key = make_object_key(0)
+        layout = make_layout()
+        path = tmp_path / encode_fs_filename(key)
+        path.write_bytes(bytes(layout.shapes[0].numel() * layout.dtypes[0].itemsize))
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow, config)
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec([key], lock_mode=lock_mode)
+                ),
+            )
+            assert result is not None and row_bits(result) == [0]
+            if lock_mode == PrefetchLockMode.NO_LOCK:
+                assert l1_manager.reserve_read([key])[key][0] == L1Error.SUCCESS
+                l1_manager.finish_read([key])
+                l1_manager.delete([key])
+            else:
+                assert result.l1_owners == {key: shadow.l1_manager_id}
+                assert_absent(l1_manager, [key])
+                view = shadow.unsafe_read([key])[key][1]
+                assert isinstance(view, BorrowedMemoryObj)
+                assert view.source == f"file://{path}"
+                adapter.delete([key])
+                assert path.exists()
+                shadow.finish_read([key])
+            adapter.delete([key])
+            assert not path.exists()
         finally:
             ctrl.stop()
             adapter.close()

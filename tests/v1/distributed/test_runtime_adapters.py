@@ -13,7 +13,10 @@ periodic event notifier.
 # Standard
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+import errno
+import os
 import time
 
 # Third Party
@@ -40,6 +43,9 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -561,6 +567,37 @@ class TestStorageManagerRuntimeAdapters:
             assert sm.report_status()["num_l2_adapters"] == 0
         finally:
             sm.close()
+
+    def test_a_storage_shadow_requires_direct_io(
+        self, empty_storage_manager_config, monkeypatch, tmp_path: Path
+    ):
+        """Beside a storage shadow L1, a directory without O_DIRECT is refused
+        up front: every borrowed hit would fail. Without one it is accepted."""
+        pytest.importorskip("lmcache.lmcache_fs")
+        real_open = os.open
+
+        def no_direct_open(path, flags, *args, **kwargs):
+            if flags & os.O_DIRECT:
+                raise OSError(errno.EINVAL, "Invalid argument", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", no_direct_open)
+        shadow = ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+        owned = empty_storage_manager_config.l1_manager_config
+        for l1s, accepted in (([owned], True), ([owned, shadow], False)):
+            sm = StorageManager(
+                replace(empty_storage_manager_config, l1_manager_configs=l1s)
+            )
+            try:
+                config = FSNativeL2AdapterConfig(base_path=str(tmp_path))
+                if accepted:
+                    sm.add_l2_adapter(config)
+                else:
+                    with pytest.raises(ValueError, match="O_DIRECT"):
+                        sm.add_l2_adapter(config)
+                assert sm.report_status()["num_l2_adapters"] == int(accepted)
+            finally:
+                sm.close()
 
     def test_borrower_removal_is_retried_once_its_views_are_released(
         self, shadowed_config

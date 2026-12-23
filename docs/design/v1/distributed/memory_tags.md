@@ -51,7 +51,7 @@ class MemorySegment(str, enum.Enum):
 class MemoryResidency(str, enum.Enum):
     LOCAL = "local"      # bytes reside on this host
     REMOTE = "remote"    # bytes reside elsewhere, or in a domain shared with other hosts
-    SHADOW = "shadow"    # bytes reside elsewhere, owned by a remote host and leased by the local host
+    SHADOW = "shadow"    # bytes reside elsewhere (a remote host, a local file), leased by this host
 
 @dataclass(frozen=True)
 class MemoryTags:
@@ -163,6 +163,11 @@ Consequences:
 - A borrowing adapter overrides `get_wanted_l1_memory_tags()` to its segment
   with `SHADOW` residency, for example `((DRAM, SHADOW),)`, and binds to the
   configured shadow L1 of that segment.
+- An adapter that can both copy and borrow, such as `fs_native`, keeps its
+  affinity for stores and also returns shadow tags from
+  `get_borrowed_l1_memory_tags()`. If such a shadow is configured, `LOCK`
+  prefetches load into it, and `NO_LOCK` ones, whose objects are for later, into
+  the affinity L1. See `PrefetchController._get_load_l1`.
 
 ## Addressing an L1
 
