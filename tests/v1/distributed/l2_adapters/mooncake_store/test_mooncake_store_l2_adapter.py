@@ -438,7 +438,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
-            lambda client, memory_tags: ("wrapped", client),
+            lambda client, memory_tags, **_: ("wrapped", client),
         )
 
         config = MooncakeStoreL2AdapterConfig.from_dict(
@@ -577,7 +577,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
-            lambda client, memory_tags: ("wrapped", client),
+            lambda client, memory_tags, **_: ("wrapped", client),
         )
 
         config = MooncakeStoreL2AdapterConfig.from_dict(

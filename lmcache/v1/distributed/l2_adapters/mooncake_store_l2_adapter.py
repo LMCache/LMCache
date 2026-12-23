@@ -220,6 +220,7 @@ def _create_mooncake_store_l2_adapter(
         l1_registration.enabled and l1_registration.size > 0,
     )
     tags = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+    chunk = "delete" not in (config.per_op_workers or {})
     if requirements.pad_buffers_to_alignment:
         alignment = native_client.nof_alignment
         if not alignment:
@@ -244,8 +245,9 @@ def _create_mooncake_store_l2_adapter(
             extra_status={"nof_sector_alignment": alignment},
             pad_buffers_to_alignment=True,
             store_alignment=alignment,
+            chunk_deletes=chunk,
         )
-    return NativeConnectorL2Adapter(native_client, tags)
+    return NativeConnectorL2Adapter(native_client, tags, chunk_deletes=chunk)
 
 
 # Self-register config type and adapter factory

@@ -260,6 +260,7 @@ def _create_hf3fs_l2_adapter(
             "shard_dirs": config.shard_dirs,
             "per_op_workers": config.per_op_workers,
         },
+        chunk_deletes="delete" not in (config.per_op_workers or {}),
     )
 
 
