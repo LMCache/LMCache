@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -57,6 +58,14 @@ from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend  # noqa: E402
+
+_VLLM_SEES_NESTED_CONSUMERS = KVTransferConfig(
+    kv_connector="MultiConnector",
+    kv_role="kv_producer",
+    kv_connector_extra_config={
+        "connectors": [{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}]
+    },
+).is_kv_consumer
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -125,6 +134,8 @@ def _schedule(
             ),
             num_scheduled_tokens={request_id: num_tokens} if num_tokens else {},
             total_num_scheduled_tokens=num_tokens,
+            new_block_ids_to_zero=None,
+            kv_cache_block_copies=None,
         ),
     )
 
@@ -1660,6 +1671,149 @@ def test_load_without_an_event_from_the_bind_records_one_as_before(
         worker.start_load_kv(MagicMock())
 
 
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize(
+    ("ordered", "has_streams", "recorded_on"),
+    [(False, True, "idle"), (True, True, "engine"), (False, False, "engine")],
+)
+def test_load_event_leaves_the_engine_stream_only_for_an_unordered_load(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    ordered: bool,
+    has_streams: bool,
+    recorded_on: str,
+) -> None:
+    """The bind records on an idle stream if the step allows it.
+
+    A device module without a stream API (RBLN) keeps working as before.
+    """
+    scheduler, worker = connectors
+    active = ["engine"]
+    recorded: list[str] = []
+
+    @contextmanager
+    def stream(name: str) -> Iterator[None]:
+        active.append(name)
+        yield
+        active.pop()
+
+    def create() -> _OrderingEvent:
+        recorded.append(active[-1])
+        return _OrderingEvent()
+
+    device = SimpleNamespace(Stream=lambda: "idle", stream=stream)
+    monkeypatch.setattr(
+        connector_mod, "torch_dev", device if has_streams else SimpleNamespace()
+    )
+    mock_io.transfer.create_recorded_event.side_effect = create
+    metadata = _retrieve_metadata(scheduler, mock_io)
+    metadata.loads_follow_engine = ordered
+    worker.bind_connector_metadata(metadata)
+    worker.start_load_kv(MagicMock())
+    assert recorded == [recorded_on]
+
+
+@pytest.mark.parametrize(
+    ("sees_nested_consumers", "num_speculative_tokens", "ordered"),
+    [(True, 0, False), (False, 0, True), (True, 2, True)],
+)
+def test_loads_stay_ordered_where_vllm_may_reuse_a_block_too_early(
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sees_nested_consumers: bool,
+    num_speculative_tokens: int,
+    ordered: bool,
+) -> None:
+    """Both answers of vLLM's config, and drafts that vLLM does not wait for."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    vars(config)["speculative_config"] = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens
+    )
+    monkeypatch.setattr(
+        connector_mod,
+        "KVTransferConfig",
+        lambda kv_role, **_: SimpleNamespace(
+            is_kv_consumer=sees_nested_consumers or kv_role != "kv_producer"
+        ),
+    )
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        metadata = connector.build_connector_meta(_schedule())
+        assert isinstance(metadata, LMCacheMPConnectorMetadata)
+        assert metadata.loads_follow_engine is ordered
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer", "kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize(
+    ("block_preparation", "ordered"),
+    [
+        ({"new_block_ids_to_zero": None, "kv_cache_block_copies": None}, False),
+        ({"new_block_ids_to_zero": [3], "kv_cache_block_copies": None}, True),
+        ({"new_block_ids_to_zero": None, "kv_cache_block_copies": ["copy"]}, True),
+    ],
+)
+def test_loads_are_ordered_only_after_the_steps_block_preparation(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    kv_role: str,
+    block_preparation: dict[str, list[Any] | None],
+    ordered: bool,
+) -> None:
+    """Without zeroing or copies in the step, a load has nothing to wait for.
+
+    Loads stay ordered where vLLM may reuse blocks that a step still writes:
+    on a producer, and on a vLLM that overlooks a consumer in MultiConnector.
+    """
+    scheduler, _ = connectors
+    step = _schedule()
+    vars(step).update(block_preparation)
+    metadata = scheduler.build_connector_meta(step)
+    assert isinstance(metadata, LMCacheMPConnectorMetadata)
+    assert metadata.loads_follow_engine is (
+        ordered or kv_role == "kv_producer" or not _VLLM_SEES_NESTED_CONSUMERS
+    )
+
+
+@pytest.mark.parametrize("kv_role", ["kv_both"])
+@pytest.mark.parametrize("lazy_offload", [False])
+@pytest.mark.parametrize(
+    ("local_hits", "ordered"), [([4], False), ([6], True), ([6, 4], True)]
+)
+def test_load_that_rewrites_shared_prefix_blocks_stays_ordered(
+    connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
+    mock_io: SimpleNamespace,
+    local_hits: list[int],
+    ordered: bool,
+) -> None:
+    """A local hit off the alignment grid (4) leaves shared blocks in the load.
+
+    The step that computes those blocks may still be running. One such load is
+    enough to order every load of its step.
+    """
+    scheduler, _ = connectors
+    mock_io.scheduler.check_lookup_result.return_value = 8
+    for i, local_hit in enumerate(local_hits):
+        request = _request(f"request-{i}")
+        load = 8 - local_hit
+        assert scheduler.get_num_new_matched_tokens(request, local_hit) == (load, True)
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2],)), load
+        )
+    step = _schedule()
+    metadata = scheduler.build_connector_meta(step)
+    assert isinstance(metadata, LMCacheMPConnectorMetadata)
+    assert [meta.direction for meta in metadata.requests] == ["RETRIEVE"] * len(
+        local_hits
+    )
+    assert metadata.loads_follow_engine is (ordered or not _VLLM_SEES_NESTED_CONSUMERS)
+
+
 def _event_ipc_supported() -> bool:
     if torch_device_type != "cuda" or not torch_dev.is_available():
         return False
@@ -1684,7 +1838,7 @@ _FORWARD_CYCLES = 4_000_000_000
 )
 @pytest.mark.parametrize("kv_role", ["kv_both"])
 @pytest.mark.parametrize("lazy_offload", [False])
-@pytest.mark.parametrize("event_at", ["bind", "load"])
+@pytest.mark.parametrize("event_at", ["bind", "load", "unordered"])
 def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
     connectors: tuple[LMCacheMPConnector, LMCacheMPConnector],
     mock_io: SimpleNamespace,
@@ -1704,6 +1858,8 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
       records its own event after the forward, as before this change, and the
       reader sees the second write. This is the control: it shows the test
       can tell the two orders apart.
+    - ``unordered``: the step prepares no blocks, so the reader returns before
+      even the first write has run.
 
     The margins are the busy-waits (0.5 s and 2 s) against a host path of
     milliseconds, so a starved host cannot turn a wrong order into a pass for
@@ -1729,6 +1885,7 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
             KVConnectorBase_V1.bind_connector_metadata,
         )
     metadata = _retrieve_metadata(scheduler, mock_io)
+    metadata.loads_follow_engine = event_at != "unordered"
 
     buf = torch.zeros(1 << 20, device=device)
     reader_stream = torch_dev.Stream(device=device)
@@ -1757,8 +1914,8 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
         torch_dev.synchronize(device)
 
     values = set(observed.unique().tolist())
-    if event_at == "bind":
-        assert values == {1.0}
+    if event_at != "load":
+        assert values == {1.0 if event_at == "bind" else 0.0}
         assert not forward_was_done
     else:
         assert values == {2.0}

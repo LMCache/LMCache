@@ -174,6 +174,7 @@ class _FakeKVTransferConfig:
     def __init__(self, extra_config: dict[str, Any]) -> None:
         self.kv_connector_extra_config = extra_config
         self.is_kv_producer = True
+        self.is_kv_consumer = True
 
     def get_from_extra_config(self, key: str, default: Any) -> Any:
         """Read one entry of ``kv_connector_extra_config``."""
@@ -234,6 +235,7 @@ def _make_connector() -> _Harness:
     connector.scheduler_adapter = adapter  # type: ignore[assignment]
     connector._connector_stats = LMCacheMPConnectorStats()
     connector._can_store = True
+    connector._unordered_loads_are_safe = False
     connector._reserve_last_token_for_lookup = False
     # Default config: store only complete prompt chunks, no decode tokens.
     connector._save_decode_cache = False
