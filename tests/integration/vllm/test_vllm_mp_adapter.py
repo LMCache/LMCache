@@ -35,7 +35,6 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
-    PrefetchStatus,
     RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -1772,7 +1771,7 @@ def test_warmup_heartbeat_leaves_a_lost_registration_to_the_first_transfer(
     adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
     client = fake_adapter[1]
     client.ping_registered.return_value.result.side_effect = lambda **kw: (
-        len(contexts) > 1
+        management_pb.PingRegisteredResponse(registered=len(contexts) > 1)
     )
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
     adapter.start_heartbeat(warming_up=True)

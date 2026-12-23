@@ -381,9 +381,7 @@ class LookupState:
                 server.phase = _Phase.RESOLVED
                 server.future = None
                 server.hit_tokens = int(reply.restorable_hit_tokens)
-                server.full_hit_tokens = (
-                    int(reply.full_hit_tokens) or server.hit_tokens
-                )
+                server.full_hit_tokens = int(reply.full_hit_tokens) or server.hit_tokens
                 self._maybe_resolve_lookup_result()
                 return []
 

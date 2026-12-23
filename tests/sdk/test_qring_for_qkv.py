@@ -469,11 +469,13 @@ def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
     entries = {e: dict(meta, engine_id=e) for e in ("a", "b")}
     entries["other"] = dict(meta, model_name="other", engine_id="c")
     with (
-        patch.object(sdk.context.RequestClientFactory, "create") as create,
+        patch.object(sdk.context, "GrpcMultiprocessClient") as create,
         patch.object(sdk.context.requests, "get") as get,
     ):
         client = create.return_value
-        client.get_q_ring.return_value = _done([FakeServer().info()])
+        # Keep the server alive: the ring reply names its shared memory.
+        server = FakeServer()
+        client.get_q_ring.return_value = server.get_q_ring(qstore_pb.GetQRingRequest())
         get.return_value.json.return_value = dict(
             mp={"chunk_size": CHUNK},
             cache_context_meta=entries,
@@ -481,8 +483,12 @@ def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
         )
         ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id="b")
         ctx.maybe_submit_lookup_request("req", list(range(CHUNK)))
-        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
-        assert client.lookup.call_args.args[-1] == "b"
+        client.get_q_ring.assert_called_once_with(
+            qstore_pb.GetQRingRequest(
+                model_name="m##query", world_size=1, engine_id="b"
+            )
+        )
+        assert client.lookup.call_args.args[0].engine_id == "b"
 
         with pytest.raises(
             sdk.context.LMCacheSDKError, match="specify engine_id"
@@ -506,8 +512,12 @@ def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
         client.reset_mock()
         ctx = sdk.kvcache.connect("test", "http://test", "m")
         ctx.maybe_submit_lookup_request("auto", list(range(CHUNK)))
-        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
-        assert client.lookup.call_args.args[-1] == "b"
+        client.get_q_ring.assert_called_once_with(
+            qstore_pb.GetQRingRequest(
+                model_name="m##query", world_size=1, engine_id="b"
+            )
+        )
+        assert client.lookup.call_args.args[0].engine_id == "b"
 
 
 @pytest.mark.parametrize(

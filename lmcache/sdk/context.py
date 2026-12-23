@@ -548,7 +548,8 @@ class LMCacheSDKContext:
 
         future = self._req_client.lookup(
             lookup_pb.LookupRequest(
-                key=cache_key_to_proto(key), tp_size=self._world_size,
+                key=cache_key_to_proto(key),
+                tp_size=self._world_size,
                 engine_id=self._engine_id,
             )
         )

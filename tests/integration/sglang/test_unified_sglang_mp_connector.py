@@ -291,9 +291,10 @@ def _run_mixed_pipeline_lookup(rank: int, rendezvous: str, recurrent_rank: int) 
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, None)
         client.query_prefetch_status.return_value = _ResultFuture(
-            True, lookup_pb.QueryPrefetchStatusResponse(
+            True,
+            lookup_pb.QueryPrefetchStatusResponse(
                 restorable_hit_tokens=8, full_hit_tokens=16
-            )
+            ),
         )
         with _store_connector(
             rank, "pp", client=client, recurrent=rank == recurrent_rank
@@ -1231,7 +1232,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertEqual(self.connector._req_client.end_session.call_count, 5)
         self.assertEqual(
             {
-                c.args[0]
+                c.args[0].request_id
                 for c in self.connector._req_client.end_session.call_args_list[-3:]
             },
             {"lookup-request", "second-request", "third-request"},
@@ -1362,9 +1363,12 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.connector._req_client = Mock()
         self.connector._store_submitted_tokens = {}
         query = self.connector._req_client.query_prefetch_status
-        query.return_value = _ResultFuture(True, lookup_pb.QueryPrefetchStatusResponse(
+        query.return_value = _ResultFuture(
+            True,
+            lookup_pb.QueryPrefetchStatusResponse(
                 restorable_hit_tokens=8, full_hit_tokens=16
-            ))
+            ),
+        )
         operation = LMCacheLookupOperation(
             request_id="lookup-request",
             token_ids=list(range(16)),
@@ -1378,7 +1382,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertEqual(operation.full_hit_tokens, 16)
         self.assertTrue(operation.locks_held)
         self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 8)
-        query.assert_called_with(operation.request_id)
+        query.assert_called_with(
+            lookup_pb.QueryPrefetchStatusRequest(request_id=operation.request_id)
+        )
 
     def test_mamba_poll_without_full_field_uses_restorable_hit(self):
         self.connector.chunk_size = 4
@@ -1405,7 +1411,9 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         self.assertEqual(self.connector.poll_lookup(operation), 8)
         self.assertEqual(operation.full_hit_tokens, 8)
         self.assertEqual(query.call_count, 2)
-        query.assert_called_with(operation.request_id)
+        query.assert_called_with(
+            lookup_pb.QueryPrefetchStatusRequest(request_id=operation.request_id)
+        )
 
     def test_slots_to_blocks_rejects_partial_page(self):
         with self.assertRaisesRegex(ValueError, "complete SGLang pages"):
@@ -1969,7 +1977,7 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector.chunk_size = 4
         connector._mq_timeout = 0.01
         connector._req_client = Mock()
-        connector._create_key = Mock()
+        connector._create_key = Mock(return_value=_KEY)
         connector._active_sessions.update({"request", "other"})
         connector._lookups = {
             "request": LMCacheLookupOperation(
@@ -1992,10 +2000,14 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
 
         connector.end_session("other")
         second.set_result(None)
-        client.end_session.assert_called_once_with("other")
+        client.end_session.assert_called_once_with(
+            lookup_pb.EndSessionRequest(request_id="other")
+        )
         first.set_result(None)
         self.assertEqual(client.end_session.call_count, 2)
-        client.end_session.assert_called_with("request")
+        client.end_session.assert_called_with(
+            lookup_pb.EndSessionRequest(request_id="request")
+        )
 
     def test_failed_unlock_does_not_discard_the_session(self):
         for already_done in (True, False):
@@ -2371,7 +2383,8 @@ class TestSGLangModelRevision(unittest.TestCase):
         client = Mock()
         client.lookup.return_value = _ResultFuture(True, lookup_pb.LookupResponse())
         client.query_prefetch_status.return_value = _ResultFuture(
-            True, lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=len(tokens))
+            True,
+            lookup_pb.QueryPrefetchStatusResponse(restorable_hit_tokens=len(tokens)),
         )
         client.free_lookup_locks.return_value = _ResultFuture(
             True, lookup_pb.FreeLookupLocksResponse()
