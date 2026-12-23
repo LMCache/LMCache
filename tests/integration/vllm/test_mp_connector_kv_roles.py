@@ -1450,7 +1450,7 @@ def test_worker_without_ready_hook_keeps_legacy_registration(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Old engines warn, register immediately, and start heartbeat on first I/O."""
+    """Old engines warn, register immediately, and start heartbeat right after."""
     monkeypatch.delattr(KVConnectorBase_V1, "on_kv_cache_ready")
     monkeypatch.setattr(connector_mod.logger, "handlers", [caplog.handler])
     config = _config(
@@ -1463,9 +1463,9 @@ def test_worker_without_ready_hook_keeps_legacy_registration(
         mock_io.transfer.register.assert_not_called()
         worker.register_kv_caches(mock_io.kv_caches)
         mock_io.transfer.register.assert_called_once()
+        mock_io.heartbeat.return_value.start.assert_called_once_with()
         worker.register_kv_caches(mock_io.kv_caches)
         assert mock_io.transfer.register.call_count == 2
-        mock_io.heartbeat.assert_not_called()
         worker.worker_adapter.submit_retrieve_request(
             "request",
             LoadStoreOp(

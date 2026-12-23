@@ -42,13 +42,14 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability import event_bus as event_bus_module
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from tests.v1.distributed.utils import delete_l1_keys, record_l1_managers
 
 MODEL = "model"
 CHUNK = 16
@@ -162,13 +163,13 @@ class _Harness:
         self.bus.subscribe(EventType.L2_KEYS_STORED, on_l2_stored)
         writer = StorageManager(_storage_config(self.l2_dir))
         try:
-            reserved = writer.reserve_write(keys, LAYOUT)
+            reserved, owners = writer.reserve_write(keys, LAYOUT)
             assert set(reserved) == set(keys)
             for memory in reserved.values():
                 tensor = memory.get_tensor(0)
                 assert tensor is not None
                 tensor.fill_(1)
-            writer.finish_write(keys, l1_owners_of(reserved))
+            writer.finish_write(keys, owners)
             assert all_in_l2.wait(WAIT_SECONDS), "the writer never reached the L2"
         finally:
             writer.close()
@@ -196,6 +197,11 @@ class _Harness:
         )
         events = KVEventModule(ctx, kv_event_log_size=256) if kv_events else None
         return _Server(self.bus, ctx, LookupModule(ctx), events)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -258,7 +264,7 @@ def test_load_into_retained_l1_is_announced_without_a_local_store(
 
     # Losing the server's only local copies withdraws exactly those chunks.
     keys = _object_keys(tokens)
-    assert server.ctx.storage_manager.delete_l1_keys(keys) == (len(loaded), 0)
+    assert delete_l1_keys(server.ctx.storage_manager, keys) == (len(loaded), 0)
     _flush(harness.bus)
     assert [(r.kind, r.block_hashes) for r in server.records()[len(loaded) :]] == [
         ("removed", [hashes[index]]) for index in loaded

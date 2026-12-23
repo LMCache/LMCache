@@ -44,6 +44,8 @@ from lmcache.v1.distributed.l2_adapters.factory import (
     register_l2_adapter_factory,
 )
 from lmcache.v1.distributed.l2_adapters.reconfiguration import (
+    L2DeviceOwner,
+    L2ReconfigurableAdapter,
     L2ReconfigureError,
     L2ReconfigureStatus,
 )
@@ -338,7 +340,7 @@ class DaxL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-class DaxL2Adapter(L2AdapterInterface):
+class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
     """MP L2 adapter that stores fixed-size objects in DAX mmap arenas."""
 
     def __init__(self, config: DaxL2AdapterConfig) -> None:
@@ -641,19 +643,18 @@ class DaxL2Adapter(L2AdapterInterface):
         if not keys or self._closed:
             return
 
-        deleted_keys: list[ObjectKey] = []
+        deleted_keys: dict[ObjectKey, None] = {}
         with self._device_lock:
             for entry in self._devices:
                 deleted = entry.core.delete_many(keys, force=False)
                 for key, ok in zip(keys, deleted, strict=True):
                     if ok:
                         self._key_to_device.pop(key, None)
-                        if key not in deleted_keys:
-                            deleted_keys.append(key)
+                        deleted_keys[key] = None
 
         if deleted_keys:
             self._notify_keys_deleted(
-                deleted_keys,
+                list(deleted_keys),
                 [self._config.slot_bytes] * len(deleted_keys),
             )
 

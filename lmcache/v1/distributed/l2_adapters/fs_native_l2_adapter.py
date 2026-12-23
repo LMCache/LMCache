@@ -11,6 +11,8 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Optional
+import os
+import tempfile
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
@@ -19,7 +21,13 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+    ObjectKey,
+)
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
 )
@@ -198,6 +206,29 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
         )
 
+    def get_borrowed_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the STORAGE shadow; none with a serde, whose files are not
+        the raw bytes a view stands for."""
+        if self.serde_config is not None:
+            return ()
+        return (MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW),)
+
+    def validate_l1_borrowing(self) -> None:
+        """Open a temporary file in base_path with O_DIRECT, as FILE_DMA does.
+
+        Raises:
+            ValueError: If that fails.
+        """
+        try:
+            os.makedirs(self.base_path, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.base_path) as file:
+                os.close(os.open(file.name, os.O_RDONLY | os.O_DIRECT))
+        except OSError as e:
+            raise ValueError(
+                "A storage shadow L1 needs O_DIRECT, which failed in "
+                f"{self.base_path}; remove the shadow L1 or move base_path: {e}"
+            ) from e
+
     @classmethod
     def help(cls) -> str:
         return (
@@ -277,6 +308,10 @@ def _create_fs_native_l2_adapter(
     )
     residency = MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL
     memory_tags = MemoryTags(MemorySegment.STORAGE, residency)
+
+    def file_path(key: ObjectKey) -> str:
+        return os.path.join(config.base_path, encode_fs_filename(key))
+
     return NativeConnectorL2Adapter(
         native_client,
         memory_tags,
@@ -292,6 +327,7 @@ def _create_fs_native_l2_adapter(
             "read_max_bytes_in_flight": effective_read_budget,
             "pad_buffers_to_alignment": config.use_odirect,
         },
+        file_path=file_path,
     )
 
 
