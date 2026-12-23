@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::object_key_identity::{ObjectKeyContext, ObjectKeyData, ObjectKeyRef};
+use crate::object_key_identity::{KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyRef};
 use num_bigint::BigInt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -207,18 +207,18 @@ fn identities(keys: &[Bound<'_, PyAny>]) -> PyResult<Vec<Arc<ObjectKeyData>>> {
             Some(context) => Arc::clone(context),
             None => {
                 let tags = fields[3].cast::<PyMapping>()?;
-                let context = Arc::new(ObjectKeyContext::new(
+                let context = ObjectKeyContext::from_python(
                     fields[0].cast::<PyString>()?,
                     fields[1].extract::<BigInt>()?,
                     Some(fields[2].cast::<PyString>()?),
                     (tags.len()? > 0).then_some(tags),
-                )?);
+                )?;
                 last = Some((fields.map(Bound::unbind), Arc::clone(&context)));
                 context
             }
         };
         let chunk_hash = identity.getattr("chunk_hash")?;
-        let kv_rank: BigInt = identity.getattr("kv_rank")?.extract()?;
+        let kv_rank = KvRank::from(identity.getattr("kv_rank")?.extract::<BigInt>()?);
         out.push(Arc::new(
             ObjectKeyRef {
                 chunk_hash: chunk_hash.cast::<PyBytes>()?.as_bytes(),
