@@ -170,6 +170,19 @@ does not know were locked, so those locks also expire by TTL. A load past its de
 `Bitmap` (treated as a failure). The prefetch controller then trims
 those keys as if the peer never had them.
 
+A load or store past its deadline is reported as failed only once the transfer
+channel says its transfer ended. Until then the transfer can still write its
+destination, which the prefetch controller (load) or the peer (store) reuses
+once told of the failure. Cancelling does not help: nixl 1.5.2
+confirmed a cancel at once, over both RDMA and TCP, while most of the data
+still landed afterwards. The price is a later report when the peer is stuck.
+In a test that killed the peer process in mid-read, the transfer ended with an
+error after 16 s over RDMA and at once over TCP; a peer that is frozen but
+keeps its TCP connection open holds the load until it resumes or the
+connection breaks. An adapter with such a transfer does not drain, so removing
+that peer waits as well. The wait is not protected without limit: the buffers
+can still be reclaimed once their L1 lock TTLs lapse.
+
 On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 `--p2p-lookup-timeout` that the requester never queried, scanning at most once
 per timeout. Their read locks are
@@ -226,8 +239,8 @@ admits or frees the buffer of a local store that reserved the key since.
   peer's L1 write TTL, or force-deleted) is not detected and is still
   reported `True`. While the requester's `store_timeout_s` stays below the
   peer's L1 write TTL (server defaults: `--p2p-store-timeout` 30 s,
-  `--l1-write-ttl-seconds` 600 s), a reservation does not expire while its
-  store is in flight.
+  `--l1-write-ttl-seconds` 600 s), a reservation does not expire before its
+  store commits: a store past its deadline is discarded, not committed.
 
 **Nothing waits.** The store controller's loop is one thread shared by every
 L2 adapter, so a slow or dead peer must not stall stores to other tiers.
@@ -246,7 +259,7 @@ RESERVING ──► WRITING ──► COMMITTING ──► success
 | Reservation answered | the request's done-callback (`MessagingFuture.add_done_callback`), on the request client's receive thread | the transfer is submitted right there |
 | Transfer finished | `pop_completed_store_tasks` on a store-fd pulse (`query_status`; the transfer channel has no completion callback) | the commit request is sent |
 | Commit answered | the request's done-callback | it signals the store fd, so the store loop pops the result at once |
-| Deadline passed | `pop_completed_store_tasks` on a pulse | the store fails |
+| Deadline passed | `pop_completed_store_tasks` on a pulse | the store fails; a transfer still running is waited for first |
 
 Because the reservation's callback runs on the receive thread while the store
 loop polls, the store bookkeeping is guarded by one lock. A callback for a
@@ -289,7 +302,7 @@ is not resident on the peer.
 | Key already resident or being written on the peer | invalid address, task fails | untouched |
 | Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
 | RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
-| Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |
+| Transfer not finished at the deadline | waits for it to end, then tells the peer to discard, task fails | frees the buffers |
 | Requester dies mid-store | — | reservation expires by the L1 write TTL; eviction or the next writer of the key takes the buffer |
 | Reservation gone before the commit (write TTL shorter than the store, or a forced delete) | `committed=True`, task succeeds; a store policy may then drop the local copy, so the object is on neither node | nothing admitted |
 
@@ -308,9 +321,8 @@ controller offers it to the peer's L2 adapters.
 Enable writes on only one side of a pair. With both sides writing, an object
 one side stored and then dropped locally can be stored back by the other.
 
-Known limitation: the transfer channel has no cancel, so a write still in
-flight at the deadline can land after the peer freed the buffer. The load
-path has the same exposure for the local buffer.
+A transfer still running at the deadline is waited for before the peer is told
+to discard; see *Timeouts*.
 
 ### No eviction
 

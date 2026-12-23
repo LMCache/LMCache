@@ -172,7 +172,12 @@ class NixlTransferChannelClient(TransferChannelClient):
                 raise KeyError(f"Unknown transfer task id: {task_id}")
             handle, remote_addresses = self._tasks[task_id]
 
-        status = self._ctx.agent.check_xfer_state(handle)
+        try:
+            status = self._ctx.agent.check_xfer_state(handle)
+        except Exception:  # noqa: BLE001 - nixl's error types share no base class
+            # nixl raises, instead of returning "ERR", e.g. when the peer died.
+            logger.exception("nixl transfer %d failed", task_id)
+            status = "ERR"
         if status == "PROC":
             return TransferChannelTransferResult(finished=False, succeeded_mask=[])
 

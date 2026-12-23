@@ -153,6 +153,39 @@ def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
         client.cancel(task_id)
 
 
+def test_a_transfer_nixl_raises_for_is_reported_failed_once(
+    shared_contexts, monkeypatch
+):
+    """nixl raises instead of returning a status when the peer went away."""
+    ctx_a, _, ctx_b, _ = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    task_id = client.submit_read(
+        ctx_a.get_transfer_channel_address([(0, 512), (512, 512)]),
+        ctx_b.get_transfer_channel_address([(0, 512), (512, 512)]),
+    )
+    released = []
+    release = ctx_a.agent.release_xfer_handle
+
+    def record_release(handle):
+        released.append(handle)
+        release(handle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ctx_a.agent,
+            "check_xfer_state",
+            MagicMock(side_effect=RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")),
+        )
+        patch.setattr(ctx_a.agent, "release_xfer_handle", record_release)
+        result = client.query_status(task_id)
+
+    assert result.is_finished() is True
+    assert result.succeeded_mask == [False, False]
+    assert len(released) == 1
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+
+
 def test_read_copies_remote_data_into_local_buffer(shared_contexts):
     ctx_a, buf_a, ctx_b, buf_b = shared_contexts
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
