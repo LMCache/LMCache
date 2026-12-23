@@ -119,3 +119,19 @@ its independently expected checkpoint. On any selected miss, including a
 hit shorter or longer than expected, schedule a cold prefill. Respect the
 engine's own lookup limit and skip flags. Restore the original method
 on scope exit. The harness does not change MP connector configuration.
+
+## Local process publication test
+
+Use a private SQLite file on a local filesystem to exercise publication
+across independent processes. The reference implementation lives with
+the tests. One slot has a committed ticket and an optional pending
+ticket. The writer compares both before replacing pending work.
+A new ticket fences late writers even when retrying the same manifest.
+Each process contributes exactly one rank. The last rank replaces the
+committed ticket and retires the old data in the same transaction.
+A reader takes one snapshot and checks all shards against its trusted
+manifest. Kill a writer between the switch and commit. Readers must
+still see the previous generation and a retry must be able to finish.
+
+This tests storage visibility and process failure on one machine. It
+does not coordinate live GPU block pools or require SQLite in LMCache.
