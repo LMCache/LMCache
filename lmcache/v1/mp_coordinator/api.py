@@ -166,12 +166,9 @@ class CacheEventBatch:
         seq: Per-``(instance_id, incarnation)`` monotonic batch counter,
             starting at 1.
         event_type: What happened to every entry in the batch. ``STORE``
-            commits placements; ``DELETE`` removes them; ``ACCESS`` refreshes
-            recency and counts a use without changing placement state.
-            ``CONFIG`` carries no placement at all: it declares one
-            compartment's usable capacity, so the fleet view has a
-            denominator for the bytes the other three report. Never
-            ``RESERVE``, which stays inside the server.
+            and ``DELETE`` add and remove placements, ``ACCESS`` refreshes
+            recency, and ``CONFIG`` declares one compartment's usable
+            capacity. Never ``RESERVE``, which stays inside the server.
         tier: The cache tier the events apply to (``l1`` or ``l2``;
             never ``all``).
         backend: The storage backend within the tier (``"dram"``,
