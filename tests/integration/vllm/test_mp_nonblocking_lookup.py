@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any
 import threading
+import time
 
 # Third Party
 import pytest
@@ -70,7 +71,7 @@ class Client:
         self.frees: list[Any] = []
         self.ends: list[str] = []
         self.free_ack = ready(None)
-        self.end_ack: MessagingFuture[Any] = MessagingFuture()
+        self.end_ack = ready(None)
 
     def get_chunk_size(self) -> MessagingFuture[Any]:
         """Advertise the fixed chunk64 test geometry."""
@@ -339,24 +340,79 @@ def test_status_is_sent_when_its_own_server_acks(
     assert adapter.check_lookup_result("r") == 128
 
 
-def test_end_session_waits_for_a_status_query_sent_on_ack(
+@pytest.mark.parametrize("acked", [False, True])
+def test_end_session_is_sent_after_lookup_rpcs_in_flight_without_waiting(
+    make_adapter: AdapterFactory, acked: bool
+) -> None:
+    adapter, (client,) = make_adapter()
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    if acked:
+        client.ack.set_result(None)
+        assert adapter.check_lookup_result("r") is None
+
+    started = time.monotonic()
+    adapter.end_session("r")
+    assert time.monotonic() - started < 1
+    assert not client.ends
+
+    if acked:
+        client.status.set_result(PrefetchStatus())
+    else:
+        client.ack.set_result(None)
+    assert client.ends == ["r"]
+    assert client.queries == (["r"] if acked else [])
+
+
+def test_lookup_rpc_missing_its_deadline_marks_the_server_unhealthy(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter(timeout=0.2)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    adapter.end_session("r")
+
+    deadline = time.monotonic() + 5
+    while adapter.is_healthy and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not adapter.is_healthy
+    assert not client.ends
+    client.ack.set_result(None)
+    assert client.ends == ["r"]
+
+    adapter.shutdown()
+    assert not any(
+        thread.name == "lmcache-end-session-deadlines"
+        for thread in threading.enumerate()
+    )
+
+
+def test_end_session_goes_to_each_server_once_its_lookup_finishes(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (first, second) = make_adapter(count=2)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    HEARTBEATS[1].health_event.clear()
+    adapter.end_session("r")
+
+    first.ack.set_result(None)
+    assert first.ends == ["r"]
+    second.ack.set_result(None)
+    assert second.ends == ["r"]
+
+
+def test_shutdown_lets_a_pending_end_session_go_out(
     make_adapter: AdapterFactory,
 ) -> None:
     adapter, (client,) = make_adapter()
-    ends_when_waited: list[list[str]] = []
-
-    class StatusFuture(MessagingFuture[Any]):
-        def wait(self, timeout: float | None = None) -> bool:
-            ends_when_waited.append(list(client.ends))
-            return True
-
-    client.replies = deque([StatusFuture()])
     adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
-    client.ack.set_result(None)
-    assert client.queries == ["r"]
-
     adapter.end_session("r")
-    assert ends_when_waited == [[]]
+    shutdown = threading.Thread(target=adapter.shutdown)
+    shutdown.start()
+    shutdown.join(0.2)
+    assert shutdown.is_alive()
+
+    client.ack.set_result(None)
+    shutdown.join(5)
+    assert not shutdown.is_alive()
     assert client.ends == ["r"]
 
 
@@ -509,41 +565,6 @@ def test_cleanup_discards_old_status_before_request_id_reuse(
     assert resolved(adapter) == 0
     assert len(client.lookups) == 2 and client.queries == ["r", "r"]
     assert not client.frees
-
-
-@pytest.mark.parametrize("reply", [None, 2])
-def test_end_waits_for_already_sent_status_only(
-    make_adapter: AdapterFactory, reply: int | None
-) -> None:
-    adapter, (client,) = make_adapter()
-    submit(adapter, [client])
-    assert adapter.check_lookup_result("r") is None
-    done = threading.Event()
-    errors: list[BaseException] = []
-
-    def finish() -> None:
-        try:
-            adapter.end_session("r")
-        except BaseException as error:
-            errors.append(error)
-        finally:
-            done.set()
-
-    thread = threading.Thread(target=finish)
-    thread.start()
-    try:
-        assert not done.wait(0.05)
-        assert not client.ends
-        client.status.set_result(PrefetchStatus(reply))
-        assert done.wait(1)
-        assert not errors
-        assert client.queries == ["r"] and client.ends == ["r"]
-        assert not client.frees
-        assert not client.end_ack.query()
-    finally:
-        client.status.set_result(PrefetchStatus(reply))
-        thread.join(timeout=6)
-        assert not thread.is_alive()
 
 
 def test_unfull_chunk_lookup_sends_its_length_and_is_answered_in_tokens(
