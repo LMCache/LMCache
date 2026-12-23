@@ -7,8 +7,10 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Hashable, Mapping, Sequence, cast
+from functools import partial
+from typing import Callable, Hashable, Mapping, Sequence, cast
 import enum
+import threading
 
 # Third Party
 import torch
@@ -65,6 +67,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL): TransferEngine.GPU_DMA,
     MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL): TransferEngine.NVME_DMA,
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
+    MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
 }
@@ -146,6 +149,33 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 """Each engine's context class."""
 
 
+class _DeferredDMA:
+    """Allocate optional staging on first use by a cache context."""
+
+    def __init__(self, create: Callable[[], DMAContext]) -> None:
+        self._create = create
+        self._lock = threading.Lock()
+        self._context: DMAContext | None = None
+        self._closed = False
+
+    def get(self) -> DMAContext:
+        """Create once, even when two workers encounter the first hit."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DMA context already closed")
+            if self._context is None:
+                self._context = self._create()
+            return self._context
+
+    def close(self) -> None:
+        """An unused context owns no staging."""
+        with self._lock:
+            self._closed = True
+            context, self._context = self._context, None
+        if context is not None:
+            context.close()
+
+
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
@@ -176,7 +206,18 @@ def build_dma_contexts(
         for engine, context_type in DMA_CONTEXT_TYPES.items():
             if engine not in engines:
                 continue
-            context = context_type(_ENGINES[engine], cache_context)
+            # A copying DRAM server may never encounter a GDS peer. Avoid
+            # reserving a GPU receive buffer for every such registration.
+            context: AttachedDMA
+            if engine == TransferEngine.NIC_DMA and set(l1_memory_tags.values()) == {
+                MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+                MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
+            }:
+                context = _DeferredDMA(
+                    partial(context_type, _ENGINES[engine], cache_context)
+                )
+            else:
+                context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)
@@ -191,7 +232,10 @@ def get_dma_context(
     Raises:
         LookupError: If build_dma_contexts did not run for cache_context.
     """
-    return cast(DMAContext, cache_context.dma_context(engine))
+    context = cache_context.dma_context(engine)
+    if isinstance(context, _DeferredDMA):
+        return context.get()
+    return cast(DMAContext, context)
 
 
 def maybe_execute_bulky_transfer(

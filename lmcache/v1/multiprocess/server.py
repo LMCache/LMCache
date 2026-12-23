@@ -466,11 +466,26 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    if mp_config.p2p_config.is_borrowing:
-        # Borrowed peer chunks are indexed by a DRAM shadow L1.
-        storage_manager_config = with_shadow_l1(
-            storage_manager_config, MemorySegment.DRAM
-        )
+    p2p = mp_config.p2p_config
+    if (
+        p2p.enabled
+        and p2p.transfer_engine == "nixl"
+        and mp_config.grpc_server_mode != "sync"
+    ):
+        # Peer media can change after startup. Shadow indexes must exist
+        # before cache registration fixes the set of available DMA engines.
+        local = storage_manager_config.l1_manager_config
+        if p2p.is_borrowing or local.gds_l1_config is not None:
+            storage_manager_config = with_shadow_l1(
+                storage_manager_config, MemorySegment.DRAM
+            )
+        if (
+            0 < p2p.load_timeout < float("inf")
+            and local.read_ttl_seconds > p2p.load_timeout + 1
+        ):
+            storage_manager_config = with_shadow_l1(
+                storage_manager_config, MemorySegment.GDS
+            )
 
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary
     # positions). full_sw_kv widens attention groups only; recurrent groups

@@ -18,6 +18,9 @@ from lmcache.v1.distributed.api import (
     UNFULL_CHUNK_ATTRIBUTE,
     L1ManagerId,
     MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
     ObjectKey,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
@@ -549,10 +552,10 @@ class MPCacheServerContext:
         self._separate_object_groups = separate_object_groups
         self._full_sw_kv = full_sw_kv
 
+        self._storage_manager = StorageManager(storage_manager_config)
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
         self._stores_unfull_chunks = any(
             m.config.tag == UNFULL_CHUNK_L1_TAG
             for m in self._storage_manager.l1_managers()
@@ -847,8 +850,8 @@ class MPCacheServerContext:
                 return candidate
         return None
 
-    @staticmethod
     def _compute_shm_pool_info(
+        self,
         storage_manager_config: StorageManagerConfig,
     ) -> ShmPoolInfo:
         """Compute normalized SHM pool metadata from storage config.
@@ -858,7 +861,13 @@ class MPCacheServerContext:
         and ensures the name starts with ``lmcache_l1_pool_``.
         """
         if len(storage_manager_config.l1_manager_configs) != 1:
-            return {"shm_name": "", "pool_size": 0}
+            # The optional GDS index must not disable copy mode's DRAM pool.
+            tags = [m.get_memory_tags() for m in self._storage_manager.l1_managers()]
+            if tags != [
+                MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+                MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
+            ]:
+                return {"shm_name": "", "pool_size": 0}
         mem_cfg = storage_manager_config.l1_manager_config.memory_config
         shm_name = mem_cfg.shm_name or ""
         if not shm_name or mem_cfg.use_lazy or mem_cfg.devdax_path:

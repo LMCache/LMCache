@@ -19,6 +19,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     l1_exposes_single_memory_region,
+    l1_medium_name,
     parse_args_to_config,
 )
 from lmcache.v1.mp_coordinator.cache_events import (
@@ -210,6 +211,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         # Canonical id resolved by run_cache_server above; shared with
         # the OTel service.instance.id so membership matches metrics/traces.
+        metadata = {}
+        if mp_config.p2p_config.enabled:
+            local = _configs["storage_manager"].l1_manager_config
+            metadata["p2p_l1"] = l1_medium_name(local)
         coordinator_registration_task = asyncio.create_task(
             keep_registered(
                 coordinator_client,
@@ -219,6 +224,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 advertise_ip=coordinator_config.advertise_ip,
                 heartbeat_interval=coordinator_config.heartbeat_interval,
                 p2p_advertised_url=mp_config.p2p_config.advertise_url,
+                metadata=metadata,
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
@@ -301,7 +307,7 @@ def run_http_server(
 
     Raises:
         ValueError: If P2P is enabled without a coordinator URL, or with an L1
-            tier that is not a single registerable memory region; if P2P
+            tier that is neither a single DRAM L1 nor a single GDS L1; if P2P
             writes are enabled without P2P; or if
             coordinator event reporting or ``--trace-level events`` is enabled
             with observability disabled (the cache-event stream rides the
@@ -314,12 +320,17 @@ def run_http_server(
                 "--coordinator-url (or LMCACHE_COORDINATOR_URL) when "
                 "--p2p-advertise-url is set."
             )
-        if not l1_exposes_single_memory_region(storage_manager_config):
-            raise ValueError(
-                "P2P requires a single L1 memory region the transfer channel "
-                "can register; it is incompatible with GDS L1 (--gds-l1-path) "
-                "and Device-DAX L1 (--l1-devdax-path)."
-            )
+        managers = storage_manager_config.l1_manager_configs
+        if len(managers) == 1 and managers[0].gds_l1_config is not None:
+            p2p = mp_config.p2p_config
+            if p2p.transfer_engine != "nixl" or p2p.enable_write:
+                raise ValueError("P2P with a GDS L1 requires read-only NIXL")
+            if mp_config.grpc_server_mode == "sync":
+                raise ValueError("P2P with a GDS L1 excludes --grpc-server-mode sync")
+            if not 0 < p2p.load_timeout < float("inf"):
+                raise ValueError("GDS peer reads need a positive finite load timeout")
+        elif not l1_exposes_single_memory_region(storage_manager_config):
+            raise ValueError("P2P requires a single local DRAM or GDS L1")
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:
             raise ValueError(

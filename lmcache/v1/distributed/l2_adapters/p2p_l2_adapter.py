@@ -306,7 +306,7 @@ class _PeerHealth:
         """Mark the peer if a lookup ack failed because it is unreachable.
 
         Args:
-            future: The completed ``p2p_lookup_and_lock`` future.
+            future: The completed lookup acknowledgement.
         """
         try:
             future.result()
@@ -490,7 +490,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 task.failed = True
                 self._lookup_efd.notify()
                 return task_id
-            future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+            future = self._start_lookup(keys, group_layout_descs)
             # Before _on_lookup_ack, which logs a failure only while healthy.
             future.add_done_callback(self._health.observe)
             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
@@ -608,15 +608,21 @@ class PeerL2AdapterBase(L2AdapterInterface):
         with its RPC resources, so teardown can be retried.
         """
 
+    def _start_lookup(
+        self, keys: list[ObjectKey], layouts: dict[int, MemoryLayoutDesc]
+    ) -> MessagingFuture[int]:
+        """Start a lookup for directly addressable peer objects."""
+        return self._req_client.p2p_lookup_and_lock(keys, layouts)
+
     def _on_lookup_ack(self, task_id: L2TaskId, future: MessagingFuture[int]) -> None:
         """Record the peer task id and chain the result query.
 
-        Runs when ``p2p_lookup_and_lock`` completes: on the gRPC channel's
+        Runs when the lookup completes on the gRPC channel's
         thread, or on the sending thread when the call is already done.
 
         Args:
             task_id: The local lookup task id.
-            future: The completed ``p2p_lookup_and_lock`` future.
+            future: The completed lookup acknowledgement.
         """
         try:
             remote_task_id = future.result()
@@ -629,6 +635,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
                     "P2P lookup submit to %s failed; treating as a miss",
                     self._config.peer_mq_server_url,
                 )
+            self._finish_lookup(task_id, failed=True)
+            return
+        if remote_task_id < 0:
+            # The peer serves a different kind of memory.
             self._finish_lookup(task_id, failed=True)
             return
         with self._lookup_lock:
@@ -861,7 +871,9 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
                 functools.partial(self._lease_is_valid, record),
                 functools.partial(self._end_lease, record),
             )
-            self._bind_borrowed_object(cast(BorrowedMemoryObj, obj), address, lease)
+            self._bind_borrowed_object(
+                cast(BorrowedMemoryObj, obj), address, lease, key
+            )
             self._pop_reservation(key)
             self._bound_pending_unlock[key] = self._bound_pending_unlock.get(key, 0) + 1
             with self._borrow_lock:
@@ -917,7 +929,11 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
 
     @abstractmethod
     def _bind_borrowed_object(
-        self, obj: BorrowedMemoryObj, address: TransferChannelAddress, lease: Lease
+        self,
+        obj: BorrowedMemoryObj,
+        address: TransferChannelAddress,
+        lease: Lease,
+        key: ObjectKey,
     ) -> None:
         """Bind a placeholder to the bytes of one lookup hit.
 
@@ -925,6 +941,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
             obj: The shadow L1's unbound placeholder for the key.
             address: The owner's address of the object.
             lease: The reservation, to pass to ``obj.bind``.
+            key: Identity used by peers that prepare an object on demand.
         """
 
     def _drain_borrows_for_close(self) -> None:

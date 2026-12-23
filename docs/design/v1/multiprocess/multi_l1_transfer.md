@@ -131,6 +131,7 @@ ENGINE_BY_MEMORY_TAGS = {
     (CXL,  LOCAL):  GPU_DMA,    # Device-DAX
     (GDS,  LOCAL):  NVME_DMA,
     (DRAM, SHADOW): NIC_DMA,    # a peer's DRAM
+    (GDS,  SHADOW): NIC_DMA,    # a peer's GPU export of slab objects
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
 }
 

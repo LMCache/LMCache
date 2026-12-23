@@ -18,6 +18,7 @@ from lmcache.v1.distributed.api import (
     MemoryResidency,
     MemorySegment,
     MemoryTags,
+    ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
@@ -220,8 +221,10 @@ class GdrPeerL2Adapter(BorrowingPeerL2AdapterBase):
         region_id: int,
         targets: Sequence[tuple[BorrowedMemoryObj, int]],
     ) -> PendingRead:
-        """Read borrowed objects of this peer into a registered region with
-        one transfer-channel submit; see :meth:`BorrowedMemoryObj.read_many`.
+        """Start a read of one peer's objects into a registered region.
+
+        The DRAM adapter submits a single transfer. A peer that prepares
+        its bytes on demand can start the read with an RPC instead.
 
         Args:
             region_id: Local region registered with the transfer channel.
@@ -235,27 +238,34 @@ class GdrPeerL2Adapter(BorrowingPeerL2AdapterBase):
         # between that check and the submit.
         with self._reads_lock:
             self._reads_in_flight += 1
-        task_id: int | None = None
+        read: PendingRead | None = None
         try:
             if all(obj.is_valid() for obj, _ in targets):
-                task_id = self._tc_client.submit_read(
-                    [
-                        TransferChannelAddress(offset=offset, size=obj.get_size())
-                        for obj, offset in targets
-                    ],
-                    [
-                        TransferChannelAddress(
-                            offset=obj.meta.address, size=obj.get_size()
-                        )
-                        for obj, _ in targets
-                    ],
-                    local_region=region_id,
-                )
+                read = self._start_read(region_id, targets)
         finally:
-            if task_id is None:
+            if read is None:
                 self._read_finished()
-        if task_id is None:
-            return _FailedRead()
+        return read if read is not None else _FailedRead()
+
+    def _start_read(
+        self, region_id: int, targets: Sequence[tuple[BorrowedMemoryObj, int]]
+    ) -> PendingRead | None:
+        """Start a validated read. A started read owns the completion callback.
+
+        Return None to refuse it before submission. The caller balances
+        the in-flight count on refusal or if submission raises.
+        """
+        task_id = self._tc_client.submit_read(
+            [
+                TransferChannelAddress(offset=offset, size=obj.get_size())
+                for obj, offset in targets
+            ],
+            [
+                TransferChannelAddress(offset=obj.meta.address, size=obj.get_size())
+                for obj, _ in targets
+            ],
+            local_region=region_id,
+        )
         return _TransferChannelRead(
             self._tc_client,
             task_id,
@@ -264,7 +274,11 @@ class GdrPeerL2Adapter(BorrowingPeerL2AdapterBase):
         )
 
     def _bind_borrowed_object(
-        self, obj: BorrowedMemoryObj, address: TransferChannelAddress, lease: Lease
+        self,
+        obj: BorrowedMemoryObj,
+        address: TransferChannelAddress,
+        lease: Lease,
+        key: ObjectKey,
     ) -> None:
         """Bind the placeholder to this adapter's reads of the peer's bytes;
         a read checks the object's current lease."""

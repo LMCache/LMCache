@@ -2,6 +2,7 @@
 """P2PController: peer discovery, adapter lifecycle, lookup and write serving."""
 
 # Standard
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -22,8 +23,10 @@ from lmcache.v1.common.periodic_thread import (
     create_periodic_thread,
 )
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
+from lmcache.v1.common.utils import get_size_bytes, round_up
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
+    L1BackendType,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -33,11 +36,17 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1MemoryDesc
 from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
+)
+from lmcache.v1.gpu_connector.gds_peer import (
+    GDS_PEER_PAGE,
+    GDS_PEER_REFUSED,
+    GDS_PEER_SLOT_BYTES,
+    GdsPeerExport,
 )
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -144,6 +153,7 @@ class _PeerInstance:
     ip: str
     p2p_advertised_url: str
     mq_port: int
+    l1_medium: str = L1BackendType.DRAM.value
 
 
 @dataclass
@@ -154,6 +164,7 @@ class _PeerAdapter:
     ip: str
     p2p_advertised_url: str
     mq_port: int
+    l1_medium: str
     consecutive_misses: int = 0
 
 
@@ -211,6 +222,8 @@ class P2PController(DiscoverableModule, EngineModule):
     ) -> None:
         self._ctx = ctx
         self._p2p_config = p2p_config
+        self._export: GdsPeerExport | None = None
+        self._local_tags = _P2P_L1_TAGS
         self._instance_id = instance_id
         self._next_task_id = 0
         self._jobs: dict[int, _P2PLookupJob] = {}
@@ -243,35 +256,46 @@ class P2PController(DiscoverableModule, EngineModule):
             coordinator_config: Coordinator connection used for peer discovery.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1, it exposes
-                no registerable memory buffer, or the L1 read TTL does not
-                exceed the load timeout enough.
+            ValueError: Missing or ambiguous L1, no registerable buffer,
+                or a read TTL too short for the load timeout.
         """
-        # Peers read the L1 registered with the transfer channel: the one
-        # local DRAM L1.
+        for manager in self._ctx.storage_manager.l1_managers():
+            tags = manager.get_memory_tags()
+            if tags.residency == MemoryResidency.LOCAL:
+                self._local_tags = tags
+                break
         try:
-            l1_manager = self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
+            l1_manager = self._p2p_l1()
         except ValueError as e:
-            raise ValueError(f"P2P requires exactly one local DRAM L1: {e}") from e
-        l1_memory_desc = l1_manager.get_l1_memory_desc()
-        if l1_memory_desc is None:
-            raise ValueError(
-                f"P2P requires a registerable L1 buffer; L1 "
-                f"{l1_manager.config.tag!r} exposes none"
+            medium = self._local_tags.segment.name
+            raise ValueError(f"P2P requires exactly one local {medium} L1: {e}") from e
+        options: dict[str, int] = {}
+        l1_memory_desc: L1MemoryDesc | None
+        with ExitStack() as startup:
+            if self._local_tags.segment == MemorySegment.GDS:
+                self._export = GdsPeerExport(l1_manager)
+                startup.callback(self._export.close)
+                l1_memory_desc = self._export.descriptor
+                options["device_id"] = 0
+            else:
+                l1_memory_desc = l1_manager.get_l1_memory_desc()
+                if l1_memory_desc is None:
+                    raise ValueError(
+                        f"P2P requires a registerable L1 buffer; L1 "
+                        f"{l1_manager.config.tag!r} exposes none"
+                    )
+            initialize_transfer_channel_context(
+                self._p2p_config.transfer_engine,
+                l1_memory_desc,
+                listen_url=self._p2p_config.effective_listen_url,
+                advertise_url=self._p2p_config.advertise_url,
+                **options,
             )
-        initialize_transfer_channel_context(
-            self._p2p_config.transfer_engine,
-            l1_memory_desc,
-            listen_url=self._p2p_config.effective_listen_url,
-            advertise_url=self._p2p_config.advertise_url,
-        )
-        try:
-            self._peer_config_type().check_timeouts(
+            startup.callback(delete_transfer_channel_context)
+            self._peer_config_type(self._local_tags.segment.value).check_timeouts(
                 l1_manager.config.read_ttl_seconds, self._p2p_config.load_timeout
             )
-        except ValueError:
-            delete_transfer_channel_context()
-            raise
+            startup.pop_all()
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
@@ -320,6 +344,8 @@ class P2PController(DiscoverableModule, EngineModule):
             self._remove_adapter(peer_id)
         self._retry_pending_removals()
 
+        if self._export is not None:
+            self._export.close()
         if self._http_client is not None:
             self._http_client.close()
             self._http_client = None
@@ -345,55 +371,58 @@ class P2PController(DiscoverableModule, EngineModule):
                 group.
 
         Returns:
-            A unique task id (int) for querying the lookup status later
+            A task ID, or -1 when the peer serves only GDS reads.
         """
-        # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
-        now = time.monotonic()
-        if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
-            self._last_drop_time = now
-            self._drop_abandoned_jobs(now)
-        with self._job_lock:
-            task_id = self._next_task_id
-            self._next_task_id += 1
+        if self._export is not None:
+            return -1
+        return self._lookup(keys, group_layout_descs)
 
-        key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
-        if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
-            # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
-            handle = self._ctx.storage_manager.submit_prefetch_task(
-                PrefetchTaskSpec(
-                    key_groups=key_groups,
-                    fetching_policy="full",
-                    allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-                    allowed_l2_memory_tags=frozenset(),
-                ),
-                external_request_id=f"p2p-{task_id}",
-            )
-        else:
-            # Nothing to look up: an already-complete empty handle.
-            handle = PrefetchHandle(
-                prefetch_request_id=-1,
-                external_request_id=f"p2p-{task_id}",
-                total_requested_keys=0,
-                submit_time=time.monotonic(),
-            )
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_lookup_gds(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> int:
+        """Reserve GDS keys for a peer and return a lookup task ID.
 
-        with self._job_lock:
-            self._jobs[task_id] = _P2PLookupJob(
-                handle=handle,
-                keys=keys,
-                key_groups=key_groups,
-                submitted_at=time.monotonic(),
-            )
+        Args:
+            keys: Objects to lock, in request order.
+            group_layout_descs: Layouts indexed by object group.
 
-        logger.debug(
-            "P2P lookup submitted: task_id=%d, %d keys, %d requested",
-            task_id,
-            len(keys),
-            handle.total_requested_keys,
-        )
-        return task_id
+        Returns:
+            Task ID, or -1 for a server without a GDS export.
+            Query results identify slab objects. Groups too large for one
+            export slot miss without reserving any keys.
+        """
+        if self._export is None:
+            return -1
+        return self._lookup(keys, group_layout_descs)
+
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_prepare_read(
+        self, ticket: str, keys: list[ObjectKey], sizes: list[int]
+    ) -> int:
+        """Prepare a packed, peer-readable device buffer.
+
+        Args:
+            ticket: Unique ID for the lifetime of this export.
+            keys: Ordered GDS keys to read.
+            sizes: Expected logical byte length of each key.
+
+        Returns:
+            Byte offset in the exported region, -1 on refusal or -2 if busy.
+        """
+        if self._export is None:
+            return GDS_PEER_REFUSED
+        return self._export.prepare(ticket, keys, sizes)
+
+    @request_handler(HandlerType.BLOCKING)
+    def p2p_release_read(self, ticket: str) -> None:
+        """Release an export after the transport has stopped.
+
+        Args:
+            ticket: ID of the prepare request. Duplicate releases are harmless.
+        """
+        if self._export is not None:
+            self._export.release(ticket)
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_query_lookup_results(
@@ -473,6 +502,8 @@ class P2PController(DiscoverableModule, EngineModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
+        if self._export is not None:
+            return [_INVALID_ADDRESS] * len(keys)
         results = self._p2p_l1().reserve_write(
             keys,
             is_temporary=[False] * len(keys),
@@ -525,6 +556,8 @@ class P2PController(DiscoverableModule, EngineModule):
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
         """
+        if self._export is not None:
+            return [False for _ in zip(keys, succeeded, strict=True)]
         written: list[ObjectKey] = []
         failed: list[ObjectKey] = []
         for key, ok in zip(keys, succeeded, strict=True):
@@ -542,16 +575,76 @@ class P2PController(DiscoverableModule, EngineModule):
     # Internal helpers
     # -----------------------------------------------------------------
 
+    def _lookup(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> int:
+        """Lock resident objects on the exported tier without cascading to peers."""
+        # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
+        now = time.monotonic()
+        if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
+            self._last_drop_time = now
+            self._drop_abandoned_jobs(now)
+        with self._job_lock:
+            task_id = self._next_task_id
+            self._next_task_id += 1
+
+        key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
+        if self._export is not None:
+            # Keep the original key order for the reply, including misses.
+            key_groups = [
+                row
+                for row in key_groups
+                if round_up(
+                    get_size_bytes(row.layout_desc.shapes, row.layout_desc.dtypes),
+                    GDS_PEER_PAGE,
+                )
+                <= GDS_PEER_SLOT_BYTES
+            ]
+        if key_groups:
+            handle = self._ctx.storage_manager.submit_prefetch_task(
+                PrefetchTaskSpec(
+                    key_groups=key_groups,
+                    fetching_policy="full",
+                    allowed_l1_memory_tags=frozenset({self._local_tags}),
+                    allowed_l2_memory_tags=frozenset(),
+                ),
+                external_request_id=f"p2p-{task_id}",
+            )
+        else:
+            # Nothing to look up: an already-complete empty handle.
+            handle = PrefetchHandle(
+                prefetch_request_id=-1,
+                external_request_id=f"p2p-{task_id}",
+                total_requested_keys=0,
+                submit_time=time.monotonic(),
+            )
+
+        with self._job_lock:
+            self._jobs[task_id] = _P2PLookupJob(
+                handle=handle,
+                keys=keys,
+                key_groups=key_groups,
+                submitted_at=time.monotonic(),
+            )
+
+        logger.debug(
+            "P2P lookup submitted: task_id=%d, %d keys, %d requested",
+            task_id,
+            len(keys),
+            handle.total_requested_keys,
+        )
+        return task_id
+
     def _p2p_l1(self) -> L1ManagerInterface:
-        """Return the local DRAM L1, the only L1 peers read and write.
+        """Return the local L1 selected for the peer service.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1.
+            ValueError: There is not exactly one local L1 for the configured mode.
         """
         # TODO(ApostaC): go through StorageManager once it can reserve in an
         # L1 chosen by memory tags, discard a reservation without admitting
         # it, and report per-key commit results.
-        return self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
+        return self._ctx.storage_manager.get_l1_manager_by_tags(self._local_tags)
 
     def _drop_abandoned_jobs(self, now: float) -> None:
         """Drop finished jobs older than the lookup timeout, draining results.
@@ -596,7 +689,9 @@ class P2PController(DiscoverableModule, EngineModule):
         ``found_rows`` is parallel to ``job.key_groups``; the keys at its set
         bits are the locked L1 hits, whose addresses are read via
         ``unsafe_read``. Every other key gets an invalid address. Addresses
-        are returned in ``job.keys`` (request) order.
+        are returned in ``job.keys`` (request) order. For a GDS borrow the
+        slab offset identifies the bytes to the shadow. The GPU address
+        arrives separately when the owner has staged the read.
         """
         addresses = [_INVALID_ADDRESS] * len(job.keys)
         if not job.key_groups:
@@ -624,10 +719,10 @@ class P2PController(DiscoverableModule, EngineModule):
                 # Locked but unreadable (e.g. evicted under a race); leave it
                 # marked invalid so the peer skips it.
                 continue
-            address = TransferChannelAddress(
-                offset=obj.shm_offset,
-                size=obj.shm_byte_length,
-            )
+            if self._export is not None:
+                address = TransferChannelAddress(obj.metadata.address, obj.get_size())
+            else:
+                address = TransferChannelAddress(obj.shm_offset, obj.shm_byte_length)
             for i in positions.get(key, ()):
                 addresses[i] = address
         return addresses
@@ -693,6 +788,10 @@ class P2PController(DiscoverableModule, EngineModule):
                     ip=raw.get("ip", ""),
                     p2p_advertised_url=raw.get("p2p_advertised_url", ""),
                     mq_port=int(raw.get("mq_port", 0) or 0),
+                    # Before GDS support only DRAM could advertise P2P.
+                    l1_medium=raw.get("metadata", {}).get(
+                        "p2p_l1", L1BackendType.DRAM.value
+                    ),
                 )
             )
         return instances
@@ -788,6 +887,7 @@ class P2PController(DiscoverableModule, EngineModule):
             adapter.p2p_advertised_url != inst.p2p_advertised_url
             or adapter.ip != inst.ip
             or adapter.mq_port != inst.mq_port
+            or adapter.l1_medium != inst.l1_medium
         )
 
     def _add_adapter(self, inst: _PeerInstance) -> bool:
@@ -809,12 +909,24 @@ class P2PController(DiscoverableModule, EngineModule):
                 inst.p2p_advertised_url,
             )
             return False
-        config = self._peer_config_type()(
+        if inst.l1_medium not in (L1BackendType.DRAM, L1BackendType.GDS):
+            return False
+        gds = inst.l1_medium == L1BackendType.GDS
+        if gds:
+            # Copy-only servers (e.g. synchronous gRPC) have no GDS shadow.
+            try:
+                self._ctx.storage_manager.get_l1_manager_by_tags(
+                    MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW)
+                )
+            except ValueError:
+                logger.debug("Skipping GDS peer %s without a shadow", inst.instance_id)
+                return False
+        config = self._peer_config_type(inst.l1_medium)(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
             lookup_timeout_s=self._p2p_config.lookup_timeout,
             load_timeout_s=self._p2p_config.load_timeout,
-            write_enabled=self._p2p_config.enable_write,
+            write_enabled=self._p2p_config.enable_write and not gds,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
             # Every node uses the same L1 read TTL, so the local one is the peer's.
@@ -831,6 +943,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 ip=inst.ip,
                 p2p_advertised_url=inst.p2p_advertised_url,
                 mq_port=inst.mq_port,
+                l1_medium=inst.l1_medium,
             )
         logger.debug(
             "Added P2P adapter %d for peer %s (%s)",
@@ -840,13 +953,16 @@ class P2PController(DiscoverableModule, EngineModule):
         )
         return True
 
-    def _peer_config_type(self) -> "type[P2PL2AdapterConfig]":
-        """The adapter config class of the configured load mode."""
+    def _peer_config_type(self, medium: str) -> "type[P2PL2AdapterConfig]":
+        """Select by peer medium. Copying requires a local DRAM destination."""
+        if medium == L1BackendType.GDS:
+            adapter_type = "p2p_gds"
+        elif self._p2p_config.is_borrowing or self._export is not None:
+            adapter_type = "p2p_gdr"
+        else:
+            adapter_type = "p2p"
         return cast(
-            "type[P2PL2AdapterConfig]",
-            get_l2_adapter_config_class(
-                "p2p_gdr" if self._p2p_config.is_borrowing else "p2p"
-            ),
+            "type[P2PL2AdapterConfig]", get_l2_adapter_config_class(adapter_type)
         )
 
     def _remove_adapter(self, peer_id: str) -> None:

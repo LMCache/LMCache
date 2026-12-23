@@ -37,6 +37,9 @@ LOOKUP_RPC_TIMEOUT_S = 3.0
 _lookup_request, _ = compile_request_codec_for_types(
     pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
 )
+_prepare_request, _ = compile_request_codec_for_types(
+    pb.P2pPrepareReadRequest, (str, list[ObjectKey], list[int])
+)
 _unlock_request, _ = compile_request_codec_for_types(
     pb.P2pUnlockObjectsRequest, (list[ObjectKey],)
 )
@@ -110,6 +113,68 @@ class P2PClient:
                 timeout=LOOKUP_RPC_TIMEOUT_S,
             ),
             lambda reply: int(reply.task_id),
+        )
+
+    @rpc_method
+    def p2p_lookup_gds(
+        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+    ) -> MessagingFuture[int]:
+        """Reserve GDS keys for a peer and return a lookup task ID.
+
+        Args:
+            keys: Objects to lock, in request order.
+            group_layout_descs: Layouts indexed by object group.
+
+        Returns:
+            A future with the task ID, or -1 for incompatible peers.
+            Query results identify slab objects, not network addresses.
+        """
+        return _future(
+            self._stub.P2PLookupGds.future(
+                _lookup_request((keys, group_layout_descs), {}),
+                timeout=LOOKUP_RPC_TIMEOUT_S,
+            ),
+            lambda reply: int(reply.task_id),
+        )
+
+    @rpc_method
+    def p2p_prepare_read(
+        self, ticket: str, keys: list[ObjectKey], sizes: list[int]
+    ) -> MessagingFuture[int]:
+        """Prepare a packed, peer-readable device buffer.
+
+        Args:
+            ticket: Unique ID for the lifetime of this export.
+            keys: Ordered GDS keys to read.
+            sizes: Expected logical byte length of each key.
+
+        Returns:
+            A future with the byte offset in the exported region,
+            -1 on refusal or -2 if busy.
+        """
+        return _future(
+            self._stub.P2PPrepareRead.future(
+                _prepare_request((ticket, keys, sizes), {}),
+            ),
+            lambda reply: int(reply.offset),
+        )
+
+    @rpc_method
+    def p2p_release_read(self, ticket: str) -> MessagingFuture[None]:
+        """Release an export after the transport has stopped.
+
+        Args:
+            ticket: ID of the prepare request. Duplicate releases are harmless.
+
+        Returns:
+            A future completed when the owner handles the release.
+        """
+        return _future(
+            self._stub.P2PReleaseRead.future(
+                pb.P2pReleaseReadRequest(ticket=ticket),
+                timeout=LOOKUP_RPC_TIMEOUT_S,
+            ),
+            lambda _reply: None,
         )
 
     @rpc_method

@@ -440,11 +440,10 @@ is set, which additionally requires a coordinator URL via
      - Transfer-channel implementation to use.
    * - ``--p2p-load-mode``
      - ``l1``
-     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup. ``gdr``
-       borrows it (the owner keeps its read lock) and reads it into GPU
-       memory at retrieve, without using local L1 capacity. ``gdr`` requires
-       ``--p2p-transfer-engine nixl`` and excludes ``--enable-p2p-write`` and
-       ``--grpc-server-mode sync``. See :ref:`p2p-gpu-direct-borrowing`.
+     - For DRAM peers, ``l1`` copies into local DRAM at lookup and ``gdr``
+       reads into GPU memory at retrieve. Both detect GDS peers automatically
+       and read their KV through GPU staging. GDS-only servers also borrow
+       from DRAM peers. See :ref:`p2p-gpu-direct-borrowing`.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than

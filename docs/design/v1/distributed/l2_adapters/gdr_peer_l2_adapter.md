@@ -19,7 +19,9 @@ unlock:   after the copy                   unlock:   after the last local reader
 This document covers the adapter (L2 adapter type `p2p_gdr`) and its read
 interface. `--p2p-load-mode gdr` selects it: the server then adds a DRAM
 shadow L1 (`shadow.dram`), and the P2P controller creates one `p2p_gdr`
-adapter per peer. Borrowed objects are indexed by that shadow L1
+adapter per DRAM peer. GDS peers automatically use the
+[GDS peer adapter](gds_peer_l2_adapter.md).
+Borrowed DRAM objects are indexed by the DRAM shadow L1
 ([`../l1_manager/l1-manager-types.md`](../l1_manager/l1-manager-types.md)),
 which the adapter wants through its memory tags `((DRAM, SHADOW),)`. The
 retrieve path that reads them into GPU memory is `NicDmaContext`

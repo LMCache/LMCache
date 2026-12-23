@@ -917,6 +917,37 @@ def test_poll_cycle_registered_excludes_self_and_adds_peer():
     assert status["p2p_peers"] == ["peerA"]
 
 
+@pytest.mark.parametrize("mode", ["l1", "gdr"])
+def test_mixed_peer_media(mode: Literal["l1", "gdr"]) -> None:
+    """A peer can change its L1 while keeping its address."""
+    controller, ctx = _make_controller()
+    client = _enable_polling(controller)
+    controller._p2p_config = P2PConfig(advertise_url="me:1", load_mode=mode)
+    add = ctx.storage_manager.add_l2_adapter
+    add.side_effect = [1, 2, 3]
+    disk = _entry("disk", "tc:2")
+    disk["metadata"] = {"p2p_l1": "gds"}
+    unknown = _entry("unknown", "tc:3")
+    unknown["metadata"] = {"p2p_l1": "unsupported"}
+    client.get.return_value = _instances_response(
+        [_entry("self", "me:1"), _entry("legacy", "tc:1"), disk, unknown]
+    )
+    controller._poll_cycle()
+    assert controller.report_status()["p2p_peers"] == ["disk", "legacy"]
+    dram, gds = (call.args[0] for call in add.call_args_list)
+    expected = GdrPeerL2AdapterConfig if mode == "gdr" else P2PL2AdapterConfig
+    assert type(dram) is expected
+    assert gds.get_wanted_l1_memory_tags() == (
+        MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
+    )
+    assert not gds.write_enabled
+    disk["metadata"] = {"p2p_l1": "dram"}
+    controller._poll_cycle()
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(2)
+    assert add.call_count == 3
+    assert type(add.call_args.args[0]) is type(dram)
+
+
 def test_poll_cycle_unexpected_error_does_not_crash():
     """An unexpected parsing error is caught and maps to Unregistered."""
     controller, _ = _make_controller()

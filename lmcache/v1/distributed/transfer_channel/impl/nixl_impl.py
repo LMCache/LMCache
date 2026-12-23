@@ -392,6 +392,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         listen_url: str,
         advertise_url: str,
         backends: Optional[list[str]] = None,
+        device_id: int | None = None,
     ) -> None:
         """
         Creates the transfer channel context using nixl.
@@ -400,6 +401,7 @@ class NixlTransferChannelContext(TransferChannelContext):
             l1_memory_desc: The description of the local L1 memory buffer to register.
             listen_url: The URL to listen on for incoming connections.
             advertise_url: The URL to advertise to peers for them to connect to us.
+            device_id: Device of the exported region, or None for host memory.
             backends: Optional list of nixl backends to use (e.g., ["UCX"])
         """
         nixl_agent, nixl_agent_config = _load_nixl()
@@ -420,7 +422,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.local_handles: dict[int, "nixl_prepped_dlist_handle"] = {}
         self._region_ids = itertools.count()
         self.default_region = self.register_memory_region(
-            l1_memory_desc.ptr, l1_memory_desc.size
+            l1_memory_desc.ptr, l1_memory_desc.size, device_id
         )
 
         self.zmq_context = zmq.Context.instance()
@@ -743,7 +745,8 @@ def create_nixl_transfer_channel_context(
         l1_memory_desc: Describes the L1 memory region to register.
         listen_url: ``host:port`` this peer's server binds to.
         advertise_url: ``host:port`` this peer advertises as its identity.
-        **kwargs: Accepts ``backends`` (an optional list of nixl backends,
+        **kwargs: Accepts ``device_id`` for GPU exports and ``backends``
+            (an optional list of nixl backends,
             e.g. ``["UCX"]``).
 
     Returns:
@@ -754,6 +757,7 @@ def create_nixl_transfer_channel_context(
         listen_url=listen_url,
         advertise_url=advertise_url,
         backends=kwargs.get("backends"),
+        device_id=kwargs.get("device_id"),
     )
 
 

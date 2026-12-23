@@ -1397,13 +1397,17 @@ def server_module_factory(
         ),
     ],
 )
+@pytest.mark.parametrize("shadow", [None, "dram", "gds"])
 def test_engine_context_shm_pool_info(
     stub_lmcache_native: Any,
+    shadow: str | None,
     config_kwargs: dict[str, Any],
     expected_pool_info: dict[str, Any],
 ) -> None:
-    """Ensure engine context computes SHM pool metadata for lazy and non-lazy modes."""
+    """Adding the optional GDS index preserves copy mode's existing SHM pool."""
     # First Party
+    from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+    from lmcache.v1.distributed.config import with_shadow_l1
     from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 
     with patch(
@@ -1411,15 +1415,28 @@ def test_engine_context_shm_pool_info(
         MagicMock(is_pin_supported=True),
     ):
         config = _make_storage_manager_config(**config_kwargs)
+        if shadow:
+            config = with_shadow_l1(config, MemorySegment(shadow))
 
     with (
-        patch("lmcache.v1.multiprocess.engine_context.StorageManager"),
+        patch("lmcache.v1.multiprocess.engine_context.StorageManager") as storage,
         patch("lmcache.v1.multiprocess.engine_context.TokenHasher"),
         patch("lmcache.v1.multiprocess.engine_context.SessionManager"),
         patch("lmcache.v1.multiprocess.engine_context.get_event_bus"),
     ):
+        if shadow:
+            local, index = MagicMock(), MagicMock()
+            local.get_memory_tags.return_value = MemoryTags(
+                MemorySegment.DRAM, MemoryResidency.LOCAL
+            )
+            index.get_memory_tags.return_value = MemoryTags(
+                MemorySegment(shadow), MemoryResidency.SHADOW
+            )
+            storage.return_value.l1_managers.return_value = [local, index]
         ctx = MPCacheServerContext(storage_manager_config=config, chunk_size=16)
 
+    if shadow == "dram":
+        expected_pool_info = {"shm_name": "", "pool_size": 0}
     assert ctx.shm_pool_info == expected_pool_info
 
 

@@ -42,6 +42,7 @@ async def register(
     p2p_advertised_url: str = "",
     mq_port: int = 0,
     chunk_size: int | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> str:
     """Register an MP server with the coordinator and return its id.
 
@@ -56,6 +57,7 @@ async def register(
         mq_port: Port of this server's P2P gRPC listener for P2P lookup
             RPCs. 0 when P2P is disabled.
         chunk_size: This MP server's configured chunk size.
+        metadata: Registration hints exposed in the instance listing.
     Returns:
         The registered instance id (coordinator-assigned if ``instance_id`` was
         empty).
@@ -70,6 +72,7 @@ async def register(
         p2p_advertised_url=p2p_advertised_url,
         mq_port=mq_port,
         chunk_size=chunk_size,
+        metadata=metadata or {},
     )
     response = await client.post(
         f"{base_url}/instances", json=body.model_dump(mode="json")
@@ -90,6 +93,7 @@ async def keep_registered(
     mq_port: int = 0,
     on_registered: Callable[[], None],
     chunk_size: int | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> None:
     """Register, heartbeat on a timer, and deregister on cancellation.
 
@@ -119,6 +123,7 @@ async def keep_registered(
             and a caller that republishes nothing has to say so. Pass
             ``lambda: None`` to mean it.
         chunk_size: This MP server's configured chunk size.
+        metadata: Registration hints to publish on each registration.
     """
     base_url = coordinator_url.rstrip("/")
     ip = advertise_ip or get_ip()
@@ -136,6 +141,7 @@ async def keep_registered(
                         p2p_advertised_url=p2p_advertised_url,
                         mq_port=mq_port,
                         chunk_size=chunk_size,
+                        metadata=metadata,
                     )
                     logger.info("Registered with coordinator as %s", assigned_id)
                     on_registered()

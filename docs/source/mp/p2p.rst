@@ -18,10 +18,9 @@ holds it, over the datacenter network using RDMA. The result is a much higher
 effective cache hit rate across the fleet, without any central storage tier in
 the hot path.
 
-The transfer is a one-sided RDMA read from the requesting node into its own L1
-buffer; the node that owns the data is not interrupted to serve it. On an
-RDMA-capable network (InfiniBand / RoCE) this is dramatically faster than
-recomputing the prefix or round-tripping through a shared object store.
+Each server advertises its local L1 medium to the coordinator. The reader
+can access a DRAM peer's registered memory directly. A GDS peer first
+reads the requested objects from NVMe into registered GPU memory.
 
 How it works
 ------------
@@ -37,12 +36,11 @@ P2P involves three pieces:
   the coordinator for the current peer list and, for every live peer, opens a
   connection used to look up and read that peer's KV.
 * **Transfer channel** — the RDMA layer that performs the actual remote memory
-  reads. Each server registers its L1 buffer once at startup so peers can read
-  from it.
+  reads. Each server registers its DRAM L1 or GPU export buffer at startup.
 
 On a cache miss, a node asks the peer that owns the prefix to *lock and locate*
-it, receives the remote addresses, RDMA-reads the KV into its own L1, and serves
-the request from there. Peers are discovered and connected automatically as
+it. Depending on the peer and load mode, the reader copies the KV at lookup
+or borrows it for retrieval. Peers are discovered and connected automatically as
 they join, and disconnected automatically as they leave — no static peer lists.
 
 Requirements
@@ -56,10 +54,8 @@ Requirements
   which ships as the optional ``lmcache[nixl]`` extra — install it with
   ``uv pip install lmcache[nixl]`` (or ``pip install lmcache[nixl]``) before
   enabling P2P.
-* **A single, contiguous L1 region.** The transfer channel registers the whole
-  L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
-  (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+* **One local L1.** Choose contiguous DRAM or a GDS slab on each server.
+  A deployment can mix both media. Device-DAX is unsupported.
 * **The same model name on every vLLM instance.** The model name is part of
   every cache key, so vLLM instances share KV only when they report the same
   model name.
@@ -103,9 +99,9 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
    * - ``--p2p-load-mode MODE``
-     - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
-       ``gdr`` reads it straight into GPU memory at retrieve. See
-       :ref:`p2p-gpu-direct-borrowing`.
+     - For DRAM peers, ``l1`` (default) copies into local DRAM at lookup
+       and ``gdr`` reads into GPU memory at retrieve. Both automatically
+       borrow from GDS peers. See :ref:`p2p-gpu-direct-borrowing`.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -165,6 +161,42 @@ or to save the copy through host memory. Requirements and limits:
   its KV cache and registers it with the transfer channel: at least 512 MiB,
   more when two batches of chunks need more. If that fails, the engine's
   registration is refused.
+
+GDS peer reads
+--------------
+
+Set ``--gds-l1-path`` on the server that owns the NVMe slab. Readers
+discover the peer's medium from ``metadata.p2p_l1`` in ``/instances``.
+Peers registered without this field are treated as DRAM. A GDS-only
+server borrows from DRAM peers too, since it has no local DRAM L1.
+Start one process per GPU with a dedicated slab directory per process.
+For example, with a coordinator already running, launch one peer as follows.
+Use another GPU, directory, instance ID and free ports for the second peer.
+
+.. code-block:: bash
+
+   CUDA_VISIBLE_DEVICES=0 lmcache server \
+       --host 127.0.0.1 --port 6555 --http-port 7555 \
+       --coordinator-advertise-ip 127.0.0.1 --instance-id gds-a --coordinator-url http://127.0.0.1:9300 \
+       --p2p-advertise-url 127.0.0.1:7600 --p2p-rpc-port 9555 \
+       --p2p-transfer-engine nixl \
+       --eviction-policy LRU --l1-size-gb 16 --gds-l1-path /mnt/nvme/peer-a
+
+The slab is cleared on startup. Use a GDS-capable device and filesystem.
+A GDS server requires NIXL, a positive finite load timeout, the read TTL
+described above and asynchronous gRPC. It rejects P2P writes. A DRAM
+server that cannot borrow skips GDS peers. A DRAM server with writes
+enabled can write only to DRAM peers. A lookup locks the object on its
+owner. At retrieve the owner reads from NVMe into GPU memory, then the
+borrower transfers the bytes into its own GPU staging buffer and scatters
+them into the KV cache. Local DRAM L1 capacity is unnecessary.
+
+Budget another 512 MiB of GPU memory per GDS server for two export slots.
+A DRAM server in ``l1`` mode allocates its GPU receive buffer on first
+use of a GDS peer. Lookup treats an object
+larger than 256 MiB as a miss. A lost release can keep a slot busy until restart. Stop
+borrowers before owners. Two peers on one machine can use CUDA IPC.
+Check UCX transport selection on separate machines to verify RDMA.
 
 Transfer engine backends
 ------------------------

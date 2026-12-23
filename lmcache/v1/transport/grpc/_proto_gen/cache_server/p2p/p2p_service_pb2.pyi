@@ -117,3 +117,29 @@ class P2pFinishWriteResponse(_message.Message):
     COMMITTED_FIELD_NUMBER: _ClassVar[int]
     committed: _containers.RepeatedScalarFieldContainer[bool]
     def __init__(self, committed: _Optional[_Iterable[bool]] = ...) -> None: ...
+
+class P2pPrepareReadRequest(_message.Message):
+    __slots__ = ("ticket", "keys", "sizes")
+    TICKET_FIELD_NUMBER: _ClassVar[int]
+    KEYS_FIELD_NUMBER: _ClassVar[int]
+    SIZES_FIELD_NUMBER: _ClassVar[int]
+    ticket: str
+    keys: _containers.RepeatedCompositeFieldContainer[ObjectKey]
+    sizes: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, ticket: _Optional[str] = ..., keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., sizes: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class P2pPrepareReadResponse(_message.Message):
+    __slots__ = ("offset",)
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    offset: int
+    def __init__(self, offset: _Optional[int] = ...) -> None: ...
+
+class P2pReleaseReadRequest(_message.Message):
+    __slots__ = ("ticket",)
+    TICKET_FIELD_NUMBER: _ClassVar[int]
+    ticket: str
+    def __init__(self, ticket: _Optional[str] = ...) -> None: ...
+
+class P2pReleaseReadResponse(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...

@@ -20,6 +20,7 @@ from lmcache.v1.distributed.config import (
     L1ManagerConfig,
     L1MemoryManagerConfig,
     StorageManagerConfig,
+    parse_args,
 )
 from lmcache.v1.mp_coordinator import cache_events as cache_events_module
 from lmcache.v1.mp_coordinator.cache_events import (
@@ -129,6 +130,57 @@ def _patch_lifespan_dependencies(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(http_server_module, "keep_registered", _never_registers)
+
+
+def _gds_storage() -> StorageManagerConfig:
+    return parse_args(
+        ["--eviction-policy", "LRU", "--l1-size-gb", "1", "--gds-l1-path", "/unused"]
+    )
+
+
+def test_gds_l1_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GDS owner advertises its actual medium in default copy mode."""
+    coord = CoordinatorConfig(url="http://coordinator:9300")
+    _patch_lifespan_dependencies(
+        monkeypatch, coord, MagicMock(), MagicMock(), MagicMock()
+    )
+    monkeypatch.setattr(http_server_module.uvicorn, "Server", MagicMock())
+    http_server_module.run_http_server(
+        HTTPFrontendConfig(),
+        MPServerConfig(p2p_config=P2PConfig(advertise_url="me:1")),
+        _gds_storage(),
+        ObservabilityConfig(),
+        coord,
+    )
+    captured = {}
+
+    async def capture(*args: object, **kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(http_server_module, "keep_registered", capture)
+
+    async def exercise() -> None:
+        async with http_server_module.lifespan(FastAPI()):
+            await asyncio.sleep(0)
+            assert captured["metadata"] == {"p2p_l1": "gds"}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"enable_write": True}, {"transfer_engine": "mooncake"}, {"load_timeout": 0}],
+)
+def test_gds_owner_rejects_incompatible_settings(options: dict) -> None:
+    """A local GDS export requires read-only NIXL and a bounded deadline."""
+    with pytest.raises(ValueError, match="GDS"):
+        http_server_module.run_http_server(
+            HTTPFrontendConfig(),
+            MPServerConfig(p2p_config=P2PConfig(advertise_url="me:1", **options)),
+            _gds_storage(),
+            ObservabilityConfig(),
+            CoordinatorConfig(url="http://coordinator:9300"),
+        )
 
 
 def test_event_reporting_builds_sink_from_transport_config(

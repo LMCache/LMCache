@@ -64,6 +64,7 @@ _TAGS_BY_L1 = {
     L1ManagerId(4): MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
     L1ManagerId(5): MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW),
     L1ManagerId(6): MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL),
+    L1ManagerId(7): MemoryTags(MemorySegment.GDS, MemoryResidency.SHADOW),
 }
 
 
@@ -84,8 +85,18 @@ def _nic_context_without_staging(monkeypatch) -> None:
     monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, _OnStreamContext)
 
 
+def test_copy_mode_defers_optional_nic_staging(monkeypatch) -> None:
+    """DRAM-only traffic never allocates the optional GDS receive buffer."""
+    create = MagicMock(wraps=_OnStreamContext)
+    monkeypatch.setitem(DMA_CONTEXT_TYPES, NIC, create)
+    cache = attach_dma_contexts(MagicMock(), {i: _TAGS_BY_L1[i] for i in (1, 7)})
+    create.assert_not_called()
+    assert get_dma_context(cache, NIC) is get_dma_context(cache, NIC)
+    create.assert_called_once()
+
+
 def _cache_context() -> MagicMock:
-    """A cache context whose storage manager has L1 managers 1 to 6."""
+    """A cache context with the L1 managers in ``_TAGS_BY_L1``."""
     return attach_dma_contexts(MagicMock(), _TAGS_BY_L1)
 
 
@@ -124,6 +135,8 @@ def _objects(pattern: str) -> list[MemoryObj | None]:
         # Device-DAX, and a borrow from shared CXL memory.
         (4, GPU),
         (5, GPU),
+        # Peer GDS objects arrive over the NIC after the owner reads the slab.
+        (7, NIC),
         # Not from an L1: host memory, as before.
         (None, GPU),
     ],
@@ -510,12 +523,12 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         ((1,), {GPU}),
         ((1, 2), {GPU, NVME}),
         ((1, 3), {GPU, NIC}),
+        ((2, 7), {GPU, NVME, NIC}),
     ],
 )
 def test_only_the_engines_of_the_servers_l1s_get_a_context(l1_ids, built):
-    """GPU DMA always (objects no L1 owns use it); NVMe DMA only with a GDS
-    L1; NIC DMA only with a DRAM shadow L1, so a server that never borrows
-    allocates no NIC staging."""
+    """GPU DMA handles unowned objects. Local GDS needs NVMe DMA, while
+    either DRAM or GDS peer shadows need NIC staging."""
     cache_context = MagicMock()
     attached: dict = {}
     cache_context.attach_dma_contexts = attached.update

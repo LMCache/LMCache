@@ -3,6 +3,7 @@
 
 # Standard
 from typing import Optional
+import threading
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -22,6 +23,50 @@ from lmcache.v1.memory_management import (
 )
 
 logger = init_logger(__name__)
+
+
+class _SlabAllocation(GDSMemoryObject):
+    """Delay freeing the slab space until all pending reads complete."""
+
+    def __init__(self, metadata: MemoryObjMetadata, allocator: AddressManager) -> None:
+        super().__init__(metadata)
+        self._allocator = allocator
+        # I/O completes outside the L1 lock, possibly after eviction.
+        self._lock = threading.Lock()
+
+    def pin(self) -> bool:
+        """Hold this range for I/O, or return False after eviction."""
+        with self._lock:
+            if not self.valid:
+                return False
+            self.meta.pin_count += 1
+            return True
+
+    def unpin(self) -> bool:
+        """Release one I/O hold, returning False if there was none."""
+        with self._lock:
+            if not self.meta.pin_count:
+                return False
+            self.meta.pin_count -= 1
+            self._reclaim_if_unused()
+            return True
+
+    @property
+    def is_pinned(self) -> bool:
+        """Whether storage I/O still holds this allocation."""
+        with self._lock:
+            return self.meta.pin_count > 0
+
+    def invalidate(self) -> None:
+        """Drop the index's ownership without recycling a range still in use."""
+        with self._lock:
+            if self.valid:
+                super().invalidate()
+                self._reclaim_if_unused()
+
+    def _reclaim_if_unused(self) -> None:
+        if not self.valid and not self.meta.pin_count:
+            self._allocator.free(self.meta.address, self.get_physical_size())
 
 
 class GDSL1MemoryManager(L1MemoryManagerProtocol):
@@ -79,10 +124,7 @@ class GDSL1MemoryManager(L1MemoryManagerProtocol):
             try:
                 address, allocated = self._address_manager.allocate(chunk_bytes)
             except RuntimeError:
-                for obj in objects:
-                    self._address_manager.free(
-                        obj.metadata.address, obj.get_physical_size()
-                    )
+                self.free(objects)
                 return L1Error.OUT_OF_MEMORY, []
             meta = MemoryObjMetadata(
                 shape=shape,
@@ -93,11 +135,11 @@ class GDSL1MemoryManager(L1MemoryManagerProtocol):
                 shapes=list(layout_desc.shapes),
                 dtypes=list(layout_desc.dtypes),
             )
-            objects.append(GDSMemoryObject(meta))
+            objects.append(_SlabAllocation(meta, self._address_manager))
         return L1Error.SUCCESS, objects
 
     def free(self, mem_objs: list[MemoryObj]) -> L1Error:
-        """Return the slab regions of the given objects to the address manager.
+        """Invalidate objects and recycle their ranges after the last I/O pin.
 
         Args:
             mem_objs: Objects to free (slab-anchored :class:`GDSMemoryObject`s
@@ -107,7 +149,6 @@ class GDSL1MemoryManager(L1MemoryManagerProtocol):
             ``L1Error.SUCCESS``.
         """
         for mo in mem_objs:
-            self._address_manager.free(mo.metadata.address, mo.get_physical_size())
             mo.invalidate()
         return L1Error.SUCCESS
 

@@ -34,6 +34,7 @@ from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     D2H,
     FakeCacheContext,
     FakeKernelEvent,
+    FakeRead,
     FakeTransport,
     chunk_step,
     kernels,
@@ -150,6 +151,48 @@ def test_objects_are_read_once_per_source_and_scattered_after_they_landed(nic) -
     assert kernels(nic.log) == [
         ("kernels", _WATCHER, [payload_of(a), payload_of(b)], [[0, 1]])
     ]
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_pending_peer_does_not_block_another_peers_progress(
+    nic: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, unknown: bool
+) -> None:
+    """A second peer can complete multiple stages while the first stalls or fails."""
+    a, b = nic.transport.borrowed("peer-a"), nic.transport.borrowed("peer-b")
+    ready = threading.Event()
+    released = threading.Event()
+    finished = FakeRead.is_finished
+
+    def poll(read: FakeRead) -> bool:
+        if finished(read):
+            return True
+        if read.targets[0][0] is a:
+            if unknown:
+                raise RuntimeError("lost transfer ID")
+            return False
+        if not ready.is_set():
+            return False
+        read.finish(True)
+        released.set()
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeRead, "is_finished", poll)
+        done = nic.retrieve(chunk_step([a, b], nic.log))
+        first, _ = nic.transport.wait_for_reads(2)
+        if unknown:
+            wait_until(lambda: bool(done))
+            assert done == [(FAILED, _WATCHER)]
+        ready.set()
+        assert released.wait(2)
+        assert not kernels(nic.log)
+        if not unknown:
+            first.finish(True)
+            wait_until(lambda: bool(done))
+            assert done == [(OK, _WATCHER)]
+        else:
+            nic.context.close()
+            assert nic.transport.regions
 
 
 def test_a_wave_fills_half_the_slots_and_a_half_is_reused_after_its_kernels(

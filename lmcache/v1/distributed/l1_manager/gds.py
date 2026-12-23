@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GDS slab-file L1 manager."""
 
+# Standard
+from typing import cast
+
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
@@ -8,14 +11,16 @@ from lmcache.v1.distributed.api import (
     MemoryResidency,
     MemorySegment,
     MemoryTags,
+    ObjectKey,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig
-from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
+from lmcache.v1.distributed.l1_manager.base import BaseL1Manager, l1_mgr_synchronized
 from lmcache.v1.distributed.memory_manager import GDSL1MemoryManager
 from lmcache.v1.gpu_connector.gds_context import (
     close_l1_gds_context,
     initialize_l1_gds_context,
 )
+from lmcache.v1.memory_management import GDSMemoryObject
 
 logger = init_logger(__name__)
 
@@ -66,6 +71,28 @@ class GdsL1Manager(BaseL1Manager):
     def get_memory_tags(self) -> MemoryTags:
         """Return ``(GDS, LOCAL)``."""
         return MemoryTags(segment=MemorySegment.GDS, residency=MemoryResidency.LOCAL)
+
+    @l1_mgr_synchronized
+    def pin_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, GDSMemoryObject]:
+        """Hold resident slab allocations for I/O independently of read TTLs.
+
+        Args:
+            keys: Keys to acquire together. Duplicates share one pin.
+
+        Returns:
+            One pinned object per distinct key, or an empty mapping if any
+            key is missing. Call unpin() once per returned object when I/O
+            has stopped, even if the key was evicted or replaced.
+        """
+        objects: dict[ObjectKey, GDSMemoryObject] = {}
+        for key in keys:
+            entry = self._objects.get(key)
+            if entry is None:
+                return {}
+            objects[key] = cast(GDSMemoryObject, entry.memory_obj)
+        for obj in objects.values():
+            obj.pin()
+        return objects
 
     def close(self) -> None:
         """Close the GDS context, then free objects and the slab address space."""

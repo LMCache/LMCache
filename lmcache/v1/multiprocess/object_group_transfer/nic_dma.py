@@ -182,6 +182,9 @@ class _Wave:
         half: The half it fills.
         steps: Each step with its slot view.
         reads: (read, objects), one per source.
+        unconfirmed: Reads whose poll raised. Keep their resources alive
+            without replaying an uncertain submission.
+        drained: All pollable reads stopped. Only the watcher advances reads.
         event: Recorded after its kernels; None if none were queued.
         abandoned: A read outlived its lease and has not stopped, or the
             wave failed on the watcher thread.
@@ -195,23 +198,48 @@ class _Wave:
     reads: list[tuple[PendingRead, list[BorrowedMemoryObj]]] = field(
         default_factory=list
     )
+    unconfirmed: set[int] = field(default_factory=set)
+    drained: bool = False
     event: CompletionEvent | None = None
     abandoned: bool = False
     retired: bool = False
 
-    def reads_stopped(self) -> bool:
-        """Whether the transport stopped every read."""
-        return all(read.is_finished() for read, _ in self.reads)
+    def reads_drained(self) -> bool:
+        """Whether every pollable read stopped. A retired half remains unsafe."""
+        return self._poll_reads(allow_expired=False)
 
     def reads_settled(self) -> bool:
-        """Whether every read stopped or outlived a lease."""
-        return all(
-            read.is_finished() or not all(obj.is_valid() for obj in objs)
-            for read, objs in self.reads
-        )
+        """Report an unknown transfer immediately; drain other reads separately."""
+        return self._poll_reads(allow_expired=True) or self.retired
 
     def kernels_finished(self) -> bool:
         return self.event is None or self.event.is_complete()
+
+    def _poll_reads(self, *, allow_expired: bool) -> bool:
+        # A poll can submit a transfer or release a peer's staging. Short
+        # circuiting on one busy source can strand another source's slots.
+        if self.drained:
+            return True
+        drained = ready = True
+        for index, (read, objs) in enumerate(self.reads):
+            if index in self.unconfirmed:
+                continue
+            try:
+                stopped = read.is_finished()
+            except Exception:
+                # The watcher must keep driving the other sources to completion.
+                logger.exception(
+                    "Cannot confirm a peer read stopped; retiring its half"
+                )
+                self.unconfirmed.add(index)
+                self.retired = True
+                continue
+            if not stopped:
+                drained = False
+                if not allow_expired or all(obj.is_valid() for obj in objs):
+                    ready = False
+        self.drained = drained
+        return ready
 
 
 class NicDmaContext(DMAContext):
@@ -392,18 +420,14 @@ class NicDmaContext(DMAContext):
                 settled.set,
             )
             settled.wait()
-        try:
-            stopped = all(not wave.retired and wave.reads_stopped() for wave in waves)
-        except Exception:
-            # Transport errors vary.
-            logger.exception("Cannot tell whether the peer reads stopped")
-            stopped = False
+        # Polling can submit DMA. Never race the watcher from the closing thread.
+        stopped = all(wave.drained and not wave.retired for wave in waves)
         if not stopped:
             logger.error("A peer read did not stop: NIC staging stays registered")
             _UNRELEASED_STAGING.append(self._slots)
             if not any(wave.retired for wave in waves):
                 self._watcher.watch(
-                    lambda: all(wave.reads_stopped() for wave in waves),
+                    lambda: all(wave.reads_drained() for wave in waves),
                     partial(self._release_after_close, waves),
                 )
             return
@@ -412,13 +436,7 @@ class NicDmaContext(DMAContext):
     def _release_after_close(self, waves: list[_Wave]) -> None:
         """Deregister and free the staging once the reads close left
         running stopped."""
-        try:
-            stopped = all(wave.reads_stopped() for wave in waves)
-        except Exception:
-            # The check raised; whether a read still lands is unknown.
-            logger.exception("Cannot tell whether the peer reads stopped")
-            return
-        if stopped:
+        if all(wave.drained and not wave.retired for wave in waves):
             self._transfer_channel.deregister_memory_region(self._region_id)
             _UNRELEASED_STAGING.remove(self._slots)
 
@@ -485,7 +503,8 @@ class NicDmaContext(DMAContext):
         # A wave whose reads could not start has none.
         landed = (
             bool(wave.reads)
-            and wave.reads_stopped()
+            and wave.drained
+            and not wave.retired
             and all(r.succeeded() for r, _ in wave.reads)
         )
         cache_context = self._cache_context
@@ -512,16 +531,18 @@ class NicDmaContext(DMAContext):
             self._fail(retrieve)
         if wave.event is not None:
             self._watch(wave, wave.event.is_complete, partial(self._free_half, wave))
-        elif wave.reads_stopped():
+        elif wave.drained:
             self._free_half(wave)
         else:
             wave.abandoned = True
-            self._watch(wave, wave.reads_stopped, partial(self._free_half, wave))
+            self._watch(wave, wave.reads_drained, partial(self._free_half, wave))
             self._start_waves()
 
     def _free_half(self, wave: _Wave) -> None:
         with self._lock:
-            if self._halves[wave.half] is wave:
+            if wave.retired:
+                wave.abandoned = True
+            elif self._halves[wave.half] is wave:
                 self._halves[wave.half] = None
                 self._no_half_warned = False
         self._start_waves()
@@ -535,7 +556,7 @@ class NicDmaContext(DMAContext):
         def free() -> None:
             with self._lock:
                 try:
-                    ended = wave.reads_stopped() and wave.kernels_finished()
+                    ended = wave.drained and wave.kernels_finished()
                 except Exception:
                     logger.exception("Cannot tell whether a failed NIC DMA wave ended")
                     ended = False
@@ -567,7 +588,7 @@ class NicDmaContext(DMAContext):
             wave.retired = True
             return
         event = wave.event
-        self._watcher.watch(lambda: wave.reads_stopped() and event.is_complete(), free)
+        self._watcher.watch(lambda: wave.reads_drained() and event.is_complete(), free)
 
     def _fail(self, retrieve: _Retrieve) -> None:
         retrieve.failed = True
