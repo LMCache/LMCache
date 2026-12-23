@@ -16,14 +16,13 @@ releasing a request at any point is a walk over its maps.
 """
 
 # Standard
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 import enum
 import itertools
-import select
 import threading
 
 # First Party
@@ -44,6 +43,7 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.config import ControllerImplementation
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -51,6 +51,12 @@ from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.controller_state import (
+    PrefetchStep,
+    PrefetchTransition,
+    create_prefetch_loop,
+    create_prefetch_queue,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     PrefetchPolicy,
@@ -66,10 +72,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
-from lmcache.v1.platform import (
-    consume_fd,
-    create_event_notifier,
-)
+from lmcache.v1.platform import create_event_notifier
 
 if TYPE_CHECKING:
     # First Party
@@ -636,6 +639,7 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        implementation: ControllerImplementation = "python",
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -671,16 +675,11 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
-        self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
-        # HIGH-priority requests: none of the NORMAL ones starts while one waits.
-        self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
-            deque()
-        )
-
-        # Thread-safe submission queue (external -> background)
-        self._submission_lock = threading.Lock()
-        self._submission_queue: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
-        self._next_request_id: PrefetchRequestId = 0
+        # Request ids, submissions, and the waiting requests: HIGH-priority
+        # ones first, and none of the NORMAL ones starts while one waits.
+        self._implementation = implementation
+        self._queue = create_prefetch_queue(implementation)
+        self._loop = create_prefetch_loop(implementation)
         self._submission_efd = create_event_notifier()
 
         # Thread-safe prefetch results (background -> external). Completion
@@ -691,18 +690,6 @@ class PrefetchController(StorageControllerInterface):
         # Requests whose result is not yet published and is still wanted by a
         # caller (not abandoned).  Guarded by the results lock.
         self._requests_awaiting_result: set[PrefetchRequestId] = set()
-
-        # Map eventfds to adapter indices for quick lookup in poll.
-        # Relies on the L2AdapterInterface contract that every adapter
-        # returns distinct fds for store/lookup/load, and no two adapters
-        # share an fd.  See the docstrings in L2AdapterInterface.
-        self._lookup_efd_to_adapter: dict[int, int] = {}
-        self._load_efd_to_adapter: dict[int, int] = {}
-        for adapter_id, adapter in self._l2_adapters.items():
-            self._lookup_efd_to_adapter[adapter.get_lookup_and_lock_event_fd()] = (
-                adapter_id
-            )
-            self._load_efd_to_adapter[adapter.get_load_event_fd()] = adapter_id
 
         self._event_bus = get_event_bus()
 
@@ -778,9 +765,7 @@ class PrefetchController(StorageControllerInterface):
             before this returns. Otherwise they run on the controller's
             thread.
         """
-        with self._submission_lock:
-            request_id = self._next_request_id
-            self._next_request_id += 1
+        request_id = self._queue.next_id()
         with self._prefetch_results_lock:
             self._requests_awaiting_result.add(request_id)
 
@@ -793,9 +778,8 @@ class PrefetchController(StorageControllerInterface):
             self._finish_request(request)
             return request_id
 
-        with self._submission_lock:
-            self._submission_queue.append((request_id, spec))
-            self._submission_efd.notify()
+        self._queue.submit(request_id, spec, spec.priority == PrefetchPriority.HIGH)
+        self._submission_efd.notify()
         return request_id
 
     def query_prefetch_result(
@@ -845,8 +829,9 @@ class PrefetchController(StorageControllerInterface):
     def report_status(self) -> dict:
         """Return a status dict for the prefetch controller."""
         is_healthy = self._thread.is_alive()
-        with self._submission_lock:
-            submission_queue_size = len(self._submission_queue)
+        submission_queue_size, pending_queue_size, high_priority_queue_size = (
+            self._queue.sizes()
+        )
         with self._prefetch_results_lock:
             completed_results_count = len(self._completed_results)
         # Snapshot the loop-owned table; reading a copy is safe from here.
@@ -857,10 +842,11 @@ class PrefetchController(StorageControllerInterface):
         return {
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
+            "implementation": self._implementation,
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
-            "pending_queue_size": len(self._pending_queue),
-            "high_priority_queue_size": len(self._high_priority_queue),
+            "pending_queue_size": pending_queue_size,
+            "high_priority_queue_size": high_priority_queue_size,
             "in_flight_request_count": len(in_flight),
             "lookup_phase_count": lookup_phase_count,
             "load_phase_count": len(in_flight) - lookup_phase_count,
@@ -939,7 +925,8 @@ class PrefetchController(StorageControllerInterface):
     def _wake_pending_admission(self) -> None:
         # A blocked head stays in the queue until admitted. New requests wake
         # the loop themselves, so a release with empty queues needs no syscall.
-        if self._high_priority_queue or self._pending_queue:
+        _, pending, high_priority = self._queue.sizes()
+        if pending or high_priority:
             self._submission_efd.notify()
 
     def start(self) -> None:
@@ -1033,100 +1020,85 @@ class PrefetchController(StorageControllerInterface):
         """
         Main event-driven loop running in a background thread.
 
-        Uses select.poll() to wait on:
-        - The submission eventfd (new prefetch requests).
-        - Each L2 adapter's lookup eventfd (completed lookups).
-        - Each L2 adapter's load eventfd (completed loads).
+        Waits on the submission eventfd (new prefetch requests), the adapter
+        control eventfd, and each L2 adapter's lookup and load eventfds, then
+        runs the steps the loop scheduler returns.
         """
-        poller = select.poll()
-        submission_fd = self._submission_efd.fileno()
-        poller.register(submission_fd, select.POLLIN)
-        poller.register(self._adapter_ctrl_efd.fileno(), select.POLLIN)
-        for efd in self._lookup_efd_to_adapter:
-            poller.register(efd, select.POLLIN)
-        for efd in self._load_efd_to_adapter:
-            poller.register(efd, select.POLLIN)
+        # Relies on the L2AdapterInterface contract that every adapter
+        # returns distinct fds for store/lookup/load, and no two adapters
+        # share an fd.  See the docstrings in L2AdapterInterface.
+        self._loop.watch_submissions(self._submission_efd.fileno())
+        self._loop.watch_control(self._adapter_ctrl_efd.fileno())
+        for adapter_id, adapter in self._l2_adapters.items():
+            self._watch_adapter(adapter_id, adapter)
 
         while not self._stop_flag.is_set():
-            # First, apply runtime add/remove of the L2 adapters.
-            self._apply_pending_adapter_ops(poller)
-
-            ready = poller.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
-
-            signaled_adapters: dict[PrefetchPhase, set[int]] = {
-                phase: set() for phase in PrefetchPhase
-            }
-            for fd, events in ready:
-                if not (events & select.POLLIN):
-                    continue
-
+            steps, lookups, loads = self._loop.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
+            if self._stop_flag.is_set():
+                break
+            for step in steps:
                 try:
-                    consume_fd(fd)
-                except (OSError, BlockingIOError):
-                    pass
-
-                try:
-                    if fd == submission_fd:
-                        self._drain_submission_queue()
-                    elif fd in self._lookup_efd_to_adapter:
-                        signaled_adapters[PrefetchPhase.LOOKUP].add(
-                            self._lookup_efd_to_adapter[fd]
-                        )
-                    elif fd in self._load_efd_to_adapter:
-                        signaled_adapters[PrefetchPhase.PLAN_AND_LOAD].add(
-                            self._load_efd_to_adapter[fd]
-                        )
+                    if step == PrefetchStep.CONTROL:
+                        self._apply_pending_adapter_ops()
+                    elif step == PrefetchStep.SUBMISSIONS:
+                        self._queue.drain_submissions()
+                    elif step == PrefetchStep.ADVANCE:
+                        self._advance_requests(lookups, loads)
+                    elif step == PrefetchStep.ADMIT:
+                        self._start_pending_requests()
+                    elif step == PrefetchStep.DETACH:
+                        # Finalize any draining adapter no longer have any
+                        # in-flight requests.
+                        self._finalize_drained_adapters()
                 except Exception:
-                    logger.exception(
-                        "Unexpected error in prefetch loop while processing fd %d",
-                        fd,
-                    )
+                    logger.exception("Unexpected error in prefetch loop step %d", step)
 
-            if any(signaled_adapters.values()):
-                for request in list(self._in_flight_requests.values()):
-                    try:
-                        self._advance_request(request, signaled_adapters)
-                    except Exception:
-                        logger.exception(
-                            "Unexpected error advancing in-flight prefetch request "
-                            "%d; aborting it",
-                            request.request_id,
-                        )
-                        self._abort_request(request)
-
+    def _advance_requests(self, lookups: set[int], loads: set[int]) -> None:
+        """Advance every in-flight request, aborting one that fails."""
+        for request in list(self._in_flight_requests.values()):
             try:
-                self._start_pending_requests()
+                self._advance_request(request, lookups, loads)
             except Exception:
                 logger.exception(
-                    "Unexpected error in prefetch loop while starting pending requests"
+                    "Unexpected error advancing in-flight prefetch request "
+                    "%d; aborting it",
+                    request.request_id,
                 )
-
-            # Finalize any draining adapter no longer have any in-flight
-            # requests.
-            self._finalize_drained_adapters(poller)
+                self._abort_request(request)
 
     def _advance_request(
         self,
         request: InFlightPrefetchRequest,
-        signaled_adapters: dict[PrefetchPhase, set[int]],
+        lookups: set[int],
+        loads: set[int],
     ) -> None:
-        """State-transition dispatcher by phase: poll signaled adapters for
-        the request's current phase via the per-phase helper, then trigger
-        the phase transition when done."""
-        phase_adapters = signaled_adapters[request.phase]
-        if not phase_adapters:
+        """Collect the results of the signaled adapters for the request's
+        current phase, then apply the transition the loop scheduler picks."""
+        in_lookup = request.phase == PrefetchPhase.LOOKUP
+        signaled = lookups if in_lookup else loads
+        if not signaled:
             return
-        if request.phase == PrefetchPhase.LOOKUP:
-            self._poll_lookup_results(request, phase_adapters)
-            if request.all_lookups_done():
-                self._report_lookup_finished(request)
-                self._transition_to_load_phase(request)
-        elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
-            self._poll_load_results(request, phase_adapters)
-
-        # A request leaves the load phase once no load task is outstanding,
-        # whether the plan was empty or every adapter has been admitted.
-        if request.phase == PrefetchPhase.PLAN_AND_LOAD and request.all_loads_done():
+        if in_lookup:
+            self._poll_lookup_results(request, signaled)
+        else:
+            self._poll_load_results(request, signaled)
+        transition = self._loop.next_transition(
+            in_lookup=in_lookup,
+            lookups_done=request.all_lookups_done(),
+            loads_done=request.all_loads_done(),
+        )
+        if transition == PrefetchTransition.PLAN:
+            self._report_lookup_finished(request)
+            self._transition_to_load_phase(request)
+            # A request leaves the load phase once no load task is
+            # outstanding, whether the plan was empty or every adapter has
+            # been admitted.
+            transition = self._loop.next_transition(
+                in_lookup=False,
+                lookups_done=True,
+                loads_done=request.all_loads_done(),
+            )
+        if transition == PrefetchTransition.FINISH:
             self._finish_request(request)
             self._retire_request(request)
 
@@ -1134,7 +1106,11 @@ class PrefetchController(StorageControllerInterface):
     # Dynamic adapter add/remove ops
     # =========================================================================
 
-    def _apply_pending_adapter_ops(self, poller: "select.poll") -> None:
+    def _watch_adapter(self, adapter_id: int, adapter: L2AdapterInterface) -> None:
+        self._loop.watch_lookups(adapter.get_lookup_and_lock_event_fd(), adapter_id)
+        self._loop.watch_loads(adapter.get_load_event_fd(), adapter_id)
+
+    def _apply_pending_adapter_ops(self) -> None:
         """Apply queued add/remove ops on the prefetch loop thread."""
         with self._adapter_ops_lock:
             ops = self._pending_adapter_ops
@@ -1146,12 +1122,7 @@ class PrefetchController(StorageControllerInterface):
                 )
                 self._l2_adapters[op.adapter_id] = op.adapter
                 self._adapter_descriptors[op.adapter_id] = op.descriptor
-                lookup_efd = op.adapter.get_lookup_and_lock_event_fd()
-                load_efd = op.adapter.get_load_event_fd()
-                self._lookup_efd_to_adapter[lookup_efd] = op.adapter_id
-                self._load_efd_to_adapter[load_efd] = op.adapter_id
-                poller.register(lookup_efd, select.POLLIN)
-                poller.register(load_efd, select.POLLIN)
+                self._watch_adapter(op.adapter_id, op.adapter)
                 logger.info("PrefetchController attached adapter %d", op.adapter_id)
                 op.done.set()
             elif isinstance(op, RemoveAdapterOp):
@@ -1183,7 +1154,7 @@ class PrefetchController(StorageControllerInterface):
                 return True
         return False
 
-    def _finalize_drained_adapters(self, poller: "select.poll") -> None:
+    def _finalize_drained_adapters(self) -> None:
         """Detach draining adapters no longer referenced by any request."""
         for adapter_id in list(self._draining):
             if self._adapter_in_use(adapter_id):
@@ -1193,12 +1164,10 @@ class PrefetchController(StorageControllerInterface):
             self._l2_affinity.pop(adapter_id, None)
             lookup_efd = adapter.get_lookup_and_lock_event_fd()
             load_efd = adapter.get_load_event_fd()
-            self._lookup_efd_to_adapter.pop(lookup_efd, None)
-            self._load_efd_to_adapter.pop(load_efd, None)
             for efd in (lookup_efd, load_efd):
                 try:
-                    poller.unregister(efd)
-                except (KeyError, OSError):
+                    self._loop.unwatch(efd)
+                except KeyError:
                     pass
             done = self._draining.pop(adapter_id)
             logger.info("PrefetchController detached adapter %d", adapter_id)
@@ -1208,26 +1177,13 @@ class PrefetchController(StorageControllerInterface):
     # Submission phase
     # =========================================================================
 
-    def _drain_submission_queue(self) -> None:
-        """Move items from the thread-safe submission queue to the pending
-        and high-priority queues."""
-        with self._submission_lock:
-            items = self._submission_queue
-            self._submission_queue = []
-        for item in items:
-            if item[1].priority == PrefetchPriority.HIGH:
-                self._high_priority_queue.append(item)
-            else:
-                self._pending_queue.append(item)
-
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
         waits. Account for outstanding lookups once per non-empty pass.
         """
-        queue = self._high_priority_queue or self._pending_queue
-        if not queue:
+        if self._queue.peek() is None:
             return
 
         # Only the loop thread advances existing requests, between passes.
@@ -1236,8 +1192,11 @@ class PrefetchController(StorageControllerInterface):
             for request in self._in_flight_requests.values()
             if request.phase == PrefetchPhase.LOOKUP
         )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
-            request_id, spec = queue.popleft()
+        while (head := self._queue.peek()) is not None:
+            request_id, spec = head
+            if not self._can_admit_new_prefetch(spec, lookup_bytes):
+                return
+            self._queue.pop()
             try:
                 self._start_lookup_phase(request_id, spec)
             except Exception:
@@ -1246,9 +1205,6 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-            queue = self._high_priority_queue or self._pending_queue
-            if not queue:
-                return
             request = self._in_flight_requests.get(request_id)
             if request is not None and request.phase == PrefetchPhase.LOOKUP:
                 lookup_bytes += request.get_max_load_bytes()

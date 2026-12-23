@@ -267,14 +267,18 @@ class TestStoreControllerRuntimeAdapters:
             ctrl.stop()
             adapter.close()
 
-    def test_remove_adapter_drains_and_detaches(self, l1_manager):
+    @pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
+    def test_remove_adapter_drains_and_detaches(self, l1_manager, implementation):
         """request_remove_adapter drains in-flight work then detaches."""
+        if implementation != "python":
+            pytest.importorskip("lmcache.v1.distributed._rust_core")
         adapter = make_adapter()
         ctrl = StoreController(
             l1_manager=l1_manager,
             l2_adapters=[adapter],
             adapter_descriptors=[make_descriptor(0)],
             policy=DefaultStorePolicy([l1_manager]),
+            implementation=implementation,
         )
         ctrl.start()
         try:
@@ -384,9 +388,18 @@ class TestStorageManagerRuntimeAdapters:
         finally:
             sm.close()
 
-    def test_delete_detaches_everywhere(self, empty_storage_manager_config):
+    @pytest.mark.parametrize("implementation", ["python", "rust-state", "rust"])
+    def test_delete_detaches_everywhere(
+        self, empty_storage_manager_config, implementation
+    ):
         """delete_l2_adapter drains and removes the adapter from all controllers."""
-        sm = StorageManager(empty_storage_manager_config)
+        if implementation != "python":
+            pytest.importorskip("lmcache.v1.distributed._rust_core")
+        sm = StorageManager(
+            replace(
+                empty_storage_manager_config, controller_implementation=implementation
+            )
+        )
         try:
             adapter_id = sm.add_l2_adapter(make_mock_config())
             assert sm.report_status()["num_l2_adapters"] == 1
@@ -397,6 +410,8 @@ class TestStorageManagerRuntimeAdapters:
             assert status["num_l2_adapters"] == 0
             assert status["store_controller"]["num_l2_adapters"] == 0
             assert status["prefetch_controller"]["num_l2_adapters"] == 0
+            assert status["store_controller"]["implementation"] == implementation
+            assert status["prefetch_controller"]["implementation"] == implementation
         finally:
             sm.close()
 

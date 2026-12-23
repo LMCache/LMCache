@@ -65,7 +65,8 @@ leaves nothing behind.
 
 ```python
 PrefetchController(l1_managers, l1_manager_descriptors,
-                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5)
+                   l2_adapters, adapter_descriptors, policy, inflight_watermark=0.5,
+                   implementation="python")
 
 submit_prefetch_request(spec: PrefetchTaskSpec) -> PrefetchRequestId
 query_prefetch_result(request_id) -> PrefetchResult | None   # consume-once
@@ -79,7 +80,8 @@ start() / stop()
 is served from L1 on the calling thread and
 its result is queryable when the call returns. Otherwise it is queued for the
 background loop and admitted in arrival order under the in-flight watermark
-(see [Admission](#admission)).
+(see [Admission](#admission)). `implementation` selects where the queue and the
+loop scheduler live (see [Controller state](controller_state.md)).
 
 A caller that wants to be told when a request progresses, instead of polling
 `query_prefetch_result`, sets the spec's completion callbacks:

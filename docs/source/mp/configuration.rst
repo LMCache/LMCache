@@ -939,6 +939,12 @@ Source: ``lmcache/v1/distributed/config.py``
        registered file descriptors at this interval, waking
        controller poll loops for L2 adapters that lack native
        async completion callbacks.
+   * - ``--storage-controllers``
+     - ``python``
+     - Implementation of the L2 store and prefetch controller state.
+       ``rust-state`` keeps the store budget and the prefetch queue in the
+       Rust core extension; ``rust`` also schedules the controller loops
+       there.  Choices: ``python``, ``rust-state``, ``rust``.
 
 L2 Adapters
 -----------
