@@ -2,11 +2,15 @@
 """The file DMA's reads into GPU memory, and its waves with the reads faked."""
 
 # Standard
+from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
+import ctypes
 import os
+import sys
 import tempfile
 
 # Third Party
@@ -32,30 +36,63 @@ PAGE = file_dma.PAGE_BYTES
 MIB = 1 << 20
 
 
-@pytest.mark.skipif(
-    torch_device_type != "cuda" or "LMCACHE_GDS_TEST_DIR" not in os.environ,
-    reason="needs a GPU and LMCACHE_GDS_TEST_DIR",
-)
-def test_files_land_at_their_offsets_and_bad_files_fail() -> None:
-    device = torch_dev.current_device()
+@pytest.fixture(params=["fake", "gpu"])
+def cufile_buffer(request, monkeypatch, tmp_path: Path) -> Iterator[torch.Tensor]:
+    """48 MiB that read_file can fill: host memory behind a fake cuFile, or
+    registered GPU memory. Files go to the current directory."""
+    fake = request.param == "fake"
+    folder = tmp_path if fake else os.environ.get("LMCACHE_GDS_TEST_DIR")
+    if folder is None or (not fake and torch_device_type != "cuda"):
+        pytest.skip("needs a GPU and LMCACHE_GDS_TEST_DIR")
+    device = "cpu" if fake else torch_dev.current_device()
     raw = torch.zeros(48 * MIB + PAGE, dtype=torch.uint8, device=device)
     buffer = raw[-raw.data_ptr() % PAGE :][: 48 * MIB]
     parts = buffer.split(16 * MIB)
+    if fake:
+        bases = [part.data_ptr() for part in parts]
+
+        def read(fd: int, base: ctypes.c_void_p, size: int, pos: int, start: int):
+            assert base.value is not None and base.value in bases
+            assert start + size <= 16 * MIB
+            assert size % PAGE == pos % PAGE == start % PAGE == 0
+            data = os.pread(fd, size, pos)
+            ctypes.memmove(base.value + start, data, len(data))
+            # Past the end it fails: -1, which the binding returns unsigned.
+            return len(data) or 2**64 - 1
+
+        bindings = SimpleNamespace(cuFileRead=read)
+        monkeypatch.setitem(sys.modules, "cufile", SimpleNamespace(bindings=bindings))
+        monkeypatch.setitem(sys.modules, "cufile.bindings", bindings)
+        monkeypatch.setattr(os, "O_DIRECT", 0, raising=False)
+        monkeypatch.setattr(torch_dev, "set_device", lambda device: None)
+        driver = MagicMock(register_handle=lambda fd: fd)
+        monkeypatch.setattr(file_dma, "_cufile", lambda: driver)
+    else:
+        driver = cast(MagicMock, Backend())
     for part in parts:
-        Backend().register_buffer(part)
-    with tempfile.TemporaryDirectory(dir=os.environ["LMCACHE_GDS_TEST_DIR"]) as temp:
-        path = Path(temp, "kv")
-        for size, offset in [(100, PAGE), (5 * PAGE + 7, 0), (33 * MIB + 5, 3 * PAGE)]:
-            data = os.urandom(size)
-            path.write_bytes(data)
-            file_dma.read_file(str(path), size, buffer, offset)
-            assert buffer[offset : offset + size].cpu().numpy().tobytes() == data
-        with pytest.raises(OSError):
-            file_dma.read_file(str(path), size + PAGE, buffer, 0)
-        with pytest.raises(OSError):
-            file_dma.read_file(f"{path}-missing", PAGE, buffer, 0)
+        driver.register_buffer(part)
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        monkeypatch.chdir(temp)
+        yield buffer
+        monkeypatch.undo()
     for part in parts:
-        Backend().deregister_buffer(part)
+        driver.deregister_buffer(part)
+
+
+def test_files_land_at_their_offsets_and_bad_files_fail(cufile_buffer) -> None:
+    path = Path("kv")
+    for size, offset in [(100, PAGE), (5 * PAGE + 7, 0), (33 * MIB + 5, 3 * PAGE)]:
+        data = os.urandom(size)
+        path.write_bytes(data)
+        file_dma.read_file(str(path), size, cufile_buffer, offset)
+        assert cufile_buffer[offset : offset + size].cpu().numpy().tobytes() == data
+    # The first file ends inside a read, the second between two.
+    for size in (100, 16 * MIB):
+        path.write_bytes(bytes(size))
+        with pytest.raises(OSError):
+            file_dma.read_file(str(path), size + 1, cufile_buffer, 0)
+    with pytest.raises(OSError):
+        file_dma.read_file("missing", PAGE, cufile_buffer, 0)
 
 
 @pytest.mark.parametrize("missing", [False, True])

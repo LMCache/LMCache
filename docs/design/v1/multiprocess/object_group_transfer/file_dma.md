@@ -47,3 +47,8 @@ borrowing on.
 - A file deleted between lookup and bind is a miss. If something else deletes a
   locked file, such as another server or adapter, the retrieve fails.
 - An adapter with a serde always copies: its files are not the raw KV bytes.
+- Only retrieves that go through the transfer engines can read a view. An
+  engine-driven worker or the qstore plugin finds no bytes in it, so each hit
+  fails and is recomputed; do not configure the shadow for them.
+- Nothing probes the file system. If it lacks `O_DIRECT`, each read logs an error
+  and its blocks are recomputed. If cuFile is missing, the engine cannot register.

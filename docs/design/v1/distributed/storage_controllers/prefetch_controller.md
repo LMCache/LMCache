@@ -301,9 +301,9 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Known limitations
 
-- **One L1 manager.** `_get_load_l1` returns the only manager;
-  `L1ManagerDescriptor` is the hook for describing managers to the policy once
-  L1-L2 affinity is configurable.
+- **The policy does not see L1 managers.** `_get_load_l1` picks the L1 a request
+  loads into; `L1ManagerDescriptor` is the hook for describing managers to the
+  policy.
 - **Conservative multi-L1 admission.** A lookup-phase request's worst-case
   bytes are charged in full to every L1 manager with an active L2 adapter,
   because which adapter (and so which L1) serves each cell is known only after

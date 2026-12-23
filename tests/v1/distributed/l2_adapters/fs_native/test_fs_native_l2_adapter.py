@@ -2,6 +2,7 @@
 """Tests for the native C++ filesystem connector."""
 
 # Standard
+from dataclasses import replace
 from pathlib import Path
 import errno
 import os
@@ -21,6 +22,7 @@ from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
@@ -453,4 +455,27 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
         assert adapter.get_usage().total_bytes_used == 512 * 4
     finally:
         peer.close()
+        adapter.close()
+
+
+def test_views_hold_their_file_and_a_missing_file_is_a_miss(tmp_path: Path) -> None:
+    """Two requests borrow one key: delete skips its file until both end."""
+    adapter = create_l2_adapter(FSNativeL2AdapterConfig(base_path=str(tmp_path)))
+    keys = [_make_key(0), _make_key(1)]
+    path = tmp_path / encode_fs_filename(keys[0])
+    path.write_bytes(bytes(16))
+    meta = _make_memory_obj(4).metadata
+    requests = [[BorrowedMemoryObj(replace(meta)) for _ in keys] for _ in range(2)]
+    try:
+        for views in requests:
+            result = adapter.query_load_result(adapter.submit_load_task(keys, [*views]))
+            assert result is not None and result.get_indices_list() == [0]
+            assert views[0].source == f"file://{path}" and not views[1].is_bound
+        for views in requests:
+            adapter.delete(keys)
+            assert path.exists()
+            views[0].release()
+        adapter.delete(keys)
+        assert not path.exists()
+    finally:
         adapter.close()

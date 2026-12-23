@@ -510,19 +510,21 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         """Bind shadow L1 views to their files instead of reading them; a file
         that is gone is a miss."""
         bitmap = Bitmap(len(keys))
+        # Outside the lock: a stat on a remote file system can be slow.
+        paths = [file_path(key) for key in keys]
+        present = [os.path.exists(path) for path in paths]
         with self._lock:
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
-                path = file_path(key)
-                if not os.path.exists(path):
+                if not present[i]:
                     continue
-                # The lease: one more lock on the key, so delete skips it.
-                self._locked_keys[key] += 1
                 cast(BorrowedMemoryObj, obj).bind(
                     (lambda: True, partial(self.submit_unlock, [key])),
                     read_many=_read_by_file_dma,
                     address=0,
-                    source=f"file://{path}",
+                    source=f"file://{paths[i]}",
                 )
+                # The lease: one more lock on the key, so delete skips it.
+                self._locked_keys[key] += 1
                 bitmap.set(i)
             task_id = self._get_next_task_id()
             self._completed_loads[task_id] = bitmap

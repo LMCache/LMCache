@@ -339,7 +339,7 @@ class NicDmaContext(DMAContext):
                 self._start_waves()
             except Exception:
                 # Waves already being read must queue no kernels.
-                logger.exception("Cannot read the objects a peer owns")
+                logger.exception("Cannot read the borrowed objects")
                 self._fail(retrieve)
 
     def settle(self) -> None:
@@ -359,7 +359,7 @@ class NicDmaContext(DMAContext):
         self.flush(on_done)
         settled.wait()
         if results != [DMAFlushResult.OK]:
-            raise RuntimeError("Cannot read the objects a peer owns")
+            raise RuntimeError("Cannot read the borrowed objects")
 
     def close(self) -> None:
         """Wait for reads and queued kernels, then deregister the staging.
@@ -389,10 +389,10 @@ class NicDmaContext(DMAContext):
             stopped = all(not wave.retired and wave.reads_stopped() for wave in waves)
         except Exception:
             # Transport errors vary.
-            logger.exception("Cannot tell whether the peer reads stopped")
+            logger.exception("Cannot tell whether the reads stopped")
             stopped = False
         if not stopped:
-            logger.error("A peer read did not stop: NIC staging stays registered")
+            logger.error("A read did not stop: its staging stays registered")
             _UNRELEASED_STAGING.append(self._slots)
             if not any(wave.retired for wave in waves):
                 self._watcher.watch(
@@ -432,7 +432,7 @@ class NicDmaContext(DMAContext):
             stopped = all(wave.reads_stopped() for wave in waves)
         except Exception:
             # The check raised; whether a read still lands is unknown.
-            logger.exception("Cannot tell whether the peer reads stopped")
+            logger.exception("Cannot tell whether the reads stopped")
             return
         if stopped:
             self._deregister_staging()
@@ -486,7 +486,7 @@ class NicDmaContext(DMAContext):
                     started = True
                 except Exception:
                     # Transport errors vary; started reads still land.
-                    logger.exception("Cannot start reading objects a peer owns")
+                    logger.exception("Cannot start reading borrowed objects")
         if not started:
             self._fail(retrieve)
         if closed:
@@ -523,7 +523,7 @@ class NicDmaContext(DMAContext):
                 self._report(retrieve, DMAFlushResult.OK)
         else:
             if not landed:
-                logger.warning("A peer read failed; the blocks are recomputed")
+                logger.warning("A read into staging failed; the blocks are recomputed")
             self._fail(retrieve)
         if wave.event is not None:
             self._watch(wave, wave.event.is_complete, partial(self._free_half, wave))
