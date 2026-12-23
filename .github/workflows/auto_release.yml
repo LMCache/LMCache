@@ -229,6 +229,7 @@ jobs:
           NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
           TARGET_VERSION: ${{ needs.plan.outputs.target_version }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          INPUT_OVERRIDE: ${{ inputs.target_version_override }}
           INPUT_CONFIRM_DOWNGRADE: ${{ inputs.confirm_downgrade }}
           RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
           TRACKER_ISSUE_NUMBER: ${{ needs.plan.outputs.tracker_issue_number }}

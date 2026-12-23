@@ -115,6 +115,7 @@ def evaluate_rc_gate(
     wait_timeout_sec: int = DEFAULT_RC_WAIT_TIMEOUT_SEC,
     parent_jobs: dict[str, str] | None = None,
     detect_changes_check: str = "Detect changes",
+    require_success: bool = False,
 ) -> GateResult:
     """Evaluate Minimum RC Gate with bounded PENDING/missing wait and skipped handling.
 
@@ -124,7 +125,8 @@ def evaluate_rc_gate(
     with a warning so RC cuts are not permanently blocked. When a reusable
     workflow child check is missing, it is treated as ``SKIPPED`` only if both
     its mapped parent job check is ``skipped`` and ``detect_changes_check`` is
-    ``success`` on the same SHA.
+    ``success`` on the same SHA. RC selection and publication use
+    ``require_success`` to reject skipped checks and require pinned evidence.
 
     Args:
         ci_results: Mapping of check name to status string or ``{"status", "sha"}``.
@@ -136,6 +138,8 @@ def evaluate_rc_gate(
             workflow job check name. Defaults to ``REQUIRED_RC_PARENT_JOBS``.
         detect_changes_check: Check name that must be ``success`` before a
             skipped parent job justifies a missing child check.
+        require_success: Require a real success on the expected SHA; skipped
+            checks cannot qualify the source commit for a release.
 
     Returns:
         A ``GateResult`` with verdict ``PASS``, ``WAIT``, or ``BLOCK``.
@@ -163,7 +167,9 @@ def evaluate_rc_gate(
 
     for check in required_checks:
         status = _extract_check_status(ci_results, check, exp_sha_norm)
-        if status == "missing":
+        if require_success and not isinstance(ci_results.get(check), dict):
+            status = "missing"
+        if not require_success and status == "missing":
             parent_name = effective_parent_jobs.get(check)
             parent_status = (
                 _extract_check_status(ci_results, parent_name, exp_sha_norm)
@@ -187,7 +193,7 @@ def evaluate_rc_gate(
                 continue
         if status == "success":
             per_check[check] = "PASS"
-        elif status == "skipped":
+        elif status == "skipped" and not require_success:
             per_check[check] = "SKIPPED"
             warnings.append(f"Required RC check {check!r} was skipped on this commit")
         elif status in {"missing", "pending", "in_progress", "queued"}:

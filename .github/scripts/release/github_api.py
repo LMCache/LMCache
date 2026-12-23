@@ -365,6 +365,7 @@ def collect_ci_results(
     workflow_path: str | None = ".github/workflows/publish.yml",
     event: str | None = "push",
     head_branch: str | None = "dev",
+    strict_rc: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Collect check-runs and legacy commit statuses for a commit SHA.
 
@@ -383,6 +384,8 @@ def collect_ci_results(
         workflow_path: Optional workflow path used to isolate check suites.
         event: Optional workflow trigger event filter (default ``"push"``).
         head_branch: Optional workflow branch filter (default ``"dev"``).
+        strict_rc: Require exact-SHA workflow provenance and read jobs from
+            the selected run attempt, rather than all check runs in its suite.
 
     Returns:
         Mapping of check name to ``{"status": ..., "sha": ...}`` (plus
@@ -400,6 +403,14 @@ def collect_ci_results(
                 f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100",
             ]
         )
+        if strict_rc and (
+            not isinstance(runs_pages, list)
+            or not runs_pages
+            or any(
+                not isinstance(page.get("workflow_runs"), list) for page in runs_pages
+            )
+        ):
+            raise ValueError("Missing workflow run listing for RC check evidence")
         if runs_pages is not None:
             has_workflow_listing = True
             matching_runs: list[dict[str, Any]] = []
@@ -417,6 +428,19 @@ def collect_ci_results(
                         and str(run.get("head_branch") or "").strip() != head_branch
                     ):
                         continue
+                    if strict_rc:
+                        run_sha = str(run.get("head_sha") or "").lower()
+                        if not run_sha:
+                            raise ValueError("Dev publish run omitted its commit SHA")
+                        if run_sha != sha:
+                            continue
+                        if not all(
+                            int(run.get(field) or 0) > 0
+                            for field in ("id", "run_attempt", "check_suite_id")
+                        ):
+                            raise ValueError(
+                                "Dev publish run omitted attempt provenance"
+                            )
                     if run.get("check_suite_id") is None or run.get("id") is None:
                         continue
                     matching_runs.append(run)
@@ -432,6 +456,10 @@ def collect_ci_results(
                     int(selected_run["id"]),
                     int(selected_run.get("run_attempt") or 1),
                 )
+
+    if strict_rc:
+        ci_map = _collect_rc_attempt_jobs(repo, sha, suite_to_run)
+        return _with_additional_statuses(repo, sha, workflow_path, ci_map)
 
     cr_pages = run_gh_json(
         [
@@ -464,6 +492,51 @@ def collect_ci_results(
                 entry["run_attempt"] = str(run_attempt_int)
         ci_map[name] = entry
 
+    return _with_additional_statuses(repo, sha, workflow_path, ci_map)
+
+
+def _collect_rc_attempt_jobs(
+    repo: str, sha: str, suite_to_run: dict[int, tuple[int, int]]
+) -> dict[str, dict[str, str]]:
+    """Read actual jobs in the trusted dev publisher attempt for this SHA."""
+    if not suite_to_run:
+        return {}
+    suite_id, (run_id, run_attempt) = next(iter(suite_to_run.items()))
+    pages = run_gh_json(
+        [
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100",
+        ]
+    )
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Missing workflow job listing for RC check evidence")
+    jobs = sorted(
+        (job for page in pages for job in page["jobs"]),
+        key=lambda job: int(job["id"]),
+    )
+    results: dict[str, dict[str, str]] = {}
+    for job in jobs:
+        if str(job.get("head_sha") or "").lower() != sha:
+            continue
+        status = str(job.get("status") or "pending")
+        if status == "completed":
+            status = str(job.get("conclusion") or "missing")
+        results[str(job["name"])] = {
+            "status": status,
+            "sha": sha,
+            "check_suite_id": str(suite_id),
+            "run_id": str(run_id),
+            "run_attempt": str(run_attempt),
+        }
+    return results
+
+
+def _with_additional_statuses(
+    repo: str, sha: str, workflow_path: str | None, ci_map: dict[str, dict[str, str]]
+) -> dict[str, dict[str, str]]:
+    """Keep configured legacy status contexts without overriding Actions checks."""
     st_obj = run_gh_json(["api", f"repos/{repo}/commits/{sha}/status"]) or {}
     for cs in st_obj.get("statuses", []):
         ctx = str(cs["context"])

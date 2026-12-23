@@ -13,9 +13,9 @@ Release Period and Cadence
   against the latest published stable release and the active RC. Maintainers
   can also trigger an immediate RC cut at any time via ``workflow_dispatch``
   with ``action=run_rc`` without waiting for the 3-day schedule.
-- **Skip-if-unchanged:** If ``origin/dev`` has no new commits since the active
-  RC and the resolved target version has not changed (and no unfinished stable
-  publication requires recovery), the cycle is skipped.
+- **Skip-if-unchanged:** If the newest passing ``dev`` source has not advanced
+  since the active RC and the target version is unchanged (and no unfinished
+  stable publication requires recovery), the automatic cycle is skipped.
 - **Release Tracking Issue labels (``skip``, ``cut-rc``, & ``lgtm``):** Cutting
   an RC creates/updates an open Release Tracking Issue (``[Release] vX.Y.Z``,
   labeled ``release-tracker``), and comments on and closes any superseded
@@ -137,14 +137,18 @@ RC vs. Stable Quality Gates
   ``Run code quality checks / Check code quality`` (overridable via
   ``vars.RC_REQUIRED_CHECKS``).
 
-  - Missing or pending required checks wait up to a bounded timeout (default
-    **9000 s / 150 minutes**, matching full ``dev`` build duration; overridable
-    via ``vars.RC_WAIT_TIMEOUT_SEC``) so freshly merged ``dev`` commits wait
-    for CI registration instead of blocking immediately.
-  - Skipped required checks (for example path-filtered docs-only commits) pass
-    with a warning so RC cuts are not permanently blocked.
-  - ``rc-publish`` re-evaluates the required checks under the concurrency lock
-    before creating the RC pre-release.
+  - The planner scans at most 32 first-parent ``dev`` commits, no earlier than
+    the current release baseline. It pins the newest commit whose required
+    checks actually passed on that SHA; a cancelled, pending or skipped build
+    cannot qualify, including a docs-only commit that supersedes a build.
+    No eligible commit means no new RC. PR ranges and notes use the pinned SHA.
+  - The gate uses the latest ``publish.yml`` dev-push run and its exact attempt
+    for required publisher jobs. Configured additional legacy status contexts
+    can supplement, but do not replace, the default publisher check names.
+  - ``rc-publish`` rechecks the same pinned SHA and its ancestry under the
+    concurrency lock. It does not silently switch to a different commit.
+    Scheduled cycles keep a confirmed downgrade while the Draft still binds
+    it to the current higher RC anchor.
 
 - **Strict Stable Gate (fail-closed):** Triggered via ``workflow_dispatch``
   (``promote_stable`` / ``resume_stable``) or the ``lgtm`` tracker label
@@ -215,8 +219,9 @@ The workflow keeps operational configuration intentionally small:
   - ``RC_REQUIRED_CHECKS`` *(optional override)*: comma-separated list or JSON
     array of required RC checks. When unset, built-in defaults apply; explicit
     empty or malformed values fail closed.
-  - ``RC_WAIT_TIMEOUT_SEC`` *(optional override)*: positive integer timeout in
-    seconds for RC gate polling (default ``9000``).
+  - ``RC_WAIT_TIMEOUT_SEC`` *(optional override)*: positive timeout in seconds
+    for rechecking a pinned RC candidate (default ``9000``). The history scan
+    itself does not wait on unqualified commits.
   - ``RELEASE_AI_ENDPOINT`` *(optional override)*: HTTPS chat-completions
     endpoint URL (default ``https://api.openai.com/v1/chat/completions``).
   - ``RELEASE_AI_MODEL`` *(optional override)*: AI model name (default

@@ -567,6 +567,7 @@ def test_plan_to_act_gap_rc_publish_refuses_when_check_fails_under_lock(
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
     monkeypatch.delenv("RC_REQUIRED_CHECKS", raising=False)
 
+    monkeypatch.setattr(gh, "is_ancestor", lambda sha, ref: True)
     monkeypatch.setattr(gh, "list_tags", lambda: {"v0.5.9": SHA_A})
     monkeypatch.setattr(
         gh,
@@ -588,7 +589,7 @@ def test_plan_to_act_gap_rc_publish_refuses_when_check_fails_under_lock(
     monkeypatch.setattr(
         gh,
         "collect_ci_results",
-        lambda repo, sha: {
+        lambda repo, sha, *, strict_rc: {
             checks[0]: {"status": "failure", "sha": SHA_B},
             checks[1]: {"status": "success", "sha": SHA_B},
         },
@@ -629,6 +630,7 @@ def test_plan_warns_on_registry_unknown_instead_of_failing(
     monkeypatch.delenv("RC_REQUIRED_CHECKS", raising=False)
 
     monkeypatch.setattr(gh, "run_git", lambda args: SHA_B)
+    monkeypatch.setattr(gh, "is_ancestor", lambda sha, ref: True)
     monkeypatch.setattr(gh, "list_tags", lambda: {"v0.5.9": SHA_A})
     monkeypatch.setattr(
         gh,
@@ -650,7 +652,9 @@ def test_plan_warns_on_registry_unknown_instead_of_failing(
     monkeypatch.setattr(
         gh,
         "collect_ci_results",
-        lambda repo, sha: {c: {"status": "success", "sha": SHA_B} for c in checks},
+        lambda repo, sha, *, strict_rc: {
+            c: {"status": "success", "sha": SHA_B} for c in checks
+        },
     )
 
     rc = cli.cmd_plan(plan_out=plan_file, prs_out=prs_file)
@@ -678,6 +682,7 @@ def test_publish_rc_closes_superseded_tracker_and_avoids_git_tag_push(
     monkeypatch.setenv("TARGET_SHA", SHA_B)
     monkeypatch.delenv("RC_REQUIRED_CHECKS", raising=False)
 
+    monkeypatch.setattr(gh, "is_ancestor", lambda sha, ref: True)
     monkeypatch.setattr(gh, "list_tags", lambda: {"v0.5.9": SHA_A})
     monkeypatch.setattr(
         gh,
@@ -697,7 +702,9 @@ def test_publish_rc_closes_superseded_tracker_and_avoids_git_tag_push(
     monkeypatch.setattr(
         gh,
         "collect_ci_results",
-        lambda repo, sha: {c: {"status": "success", "sha": SHA_B} for c in checks},
+        lambda repo, sha, *, strict_rc: {
+            c: {"status": "success", "sha": SHA_B} for c in checks
+        },
     )
     monkeypatch.setattr(gh, "tag_sha", lambda tag: None)
     monkeypatch.setattr(
@@ -757,7 +764,7 @@ def test_release_target_base_version_ignores_untagged_draft_placeholder() -> Non
         "body": sv.render_manifest(
             {
                 "schema_version": 1,
-                "target_version": "0.6.0",
+                "version": "0.6.0",
                 "state": "RC_ACTIVE",
             }
         ),
@@ -1687,3 +1694,339 @@ def test_merge_draft_dashboard_updates_heading_on_version_change() -> None:
     assert "# v0.6.0 — Release Candidate Dashboard" in updated
     assert "# v0.5.10 — Release Candidate Dashboard" not in updated
     assert "Keep this maintainer note." in updated
+
+
+@pytest.mark.parametrize(
+    "docs_only_head", [False, True], ids=["cancelled", "docs-skip"]
+)
+def test_rc_plan_pins_newest_passed_dev_and_notes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, docs_only_head: bool
+) -> None:
+    """Newer cancelled/skipped candidates cannot replace the newest checked SHA."""
+    sha_d = "d" * 40
+    head = sha_d if docs_only_head else SHA_C
+    history = [sha_d, SHA_C, SHA_B, SHA_A] if docs_only_head else [SHA_C, SHA_B, SHA_A]
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("EVENT_NAME", "schedule")
+    for name in ("INPUT_OVERRIDE", "INPUT_CONFIRM_DOWNGRADE", "RC_REQUIRED_CHECKS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        gh,
+        "run_git",
+        lambda args: "\n".join(history) if args[0] == "rev-list" else head,
+    )
+    monkeypatch.setattr(
+        gh, "is_ancestor", lambda sha, ref: history.index(sha) >= history.index(ref)
+    )
+    monkeypatch.setattr(gh, "list_tags", lambda: {"v0.5.9": SHA_A})
+    monkeypatch.setattr(
+        gh,
+        "list_releases",
+        lambda repo: [
+            {"id": 1, "draft": False, "prerelease": False, "tag_name": "v0.5.9"}
+        ],
+    )
+    monkeypatch.setattr(gh, "list_open_release_trackers", lambda repo, label: [])
+    monkeypatch.setattr(
+        reg,
+        "probe_pypi_versions",
+        lambda pkg: reg.PyPIVersionsProbe(
+            status=reg.RegistryStatus.PRESENT, versions=["0.5.9"]
+        ),
+    )
+    observed: list[str] = []
+    checks = list(gates.DEFAULT_REQUIRED_RC_CHECKS)
+
+    def _checks(repo: str, sha: str, *, strict_rc: bool) -> dict[str, dict[str, str]]:
+        assert strict_rc
+        observed.append(sha)
+        status = {sha_d: "skipped", SHA_C: "cancelled"}.get(sha, "success")
+        return {
+            checks[0]: {"status": status, "sha": sha},
+            checks[1]: {"status": "success", "sha": sha},
+        }
+
+    ranges: list[tuple[str, str]] = []
+
+    def _prs(
+        repo: str, base: str, sha: str, *, pr_cache: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        ranges.append((base, sha))
+        return [{"number": 42, "title": "Fix checked build", "labels": []}]
+
+    monkeypatch.setattr(gh, "collect_ci_results", _checks)
+    monkeypatch.setattr(gh, "list_merged_prs_in_range", _prs)
+    plan_file, prs_file = tmp_path / "plan.json", tmp_path / "prs.json"
+
+    assert cli.cmd_plan(plan_out=plan_file, prs_out=prs_file) == 0
+    payload = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert payload["target_sha"] == SHA_B
+    assert payload["next_rc_tag"] == "v0.5.10rc1"
+    assert payload["should_cut_rc"] and payload["rc_gate_verdict"] == "PASS"
+    assert ranges == [("v0.5.9", SHA_B), ("v0.5.9", SHA_B)]
+    assert observed == history[:-1] + [SHA_B]
+
+
+def test_rc_no_green_does_not_rewind_or_emit_a_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The last passing SHA below the active release baseline is never a fallback."""
+    collected: list[str] = []
+    checks = list(gates.DEFAULT_REQUIRED_RC_CHECKS)
+    monkeypatch.setattr(gh, "run_git", lambda args: "\n".join([SHA_C, SHA_B, SHA_A]))
+    monkeypatch.setattr(gh, "is_ancestor", lambda base, sha: sha != SHA_A)
+    monkeypatch.setattr(
+        gh,
+        "list_merged_prs_in_range",
+        lambda *args, **kwargs: pytest.fail("no PR ranges without a qualifying source"),
+    )
+    monkeypatch.delenv("INPUT_OVERRIDE", raising=False)
+    monkeypatch.delenv("INPUT_CONFIRM_DOWNGRADE", raising=False)
+
+    def _ci(repo: str, sha: str, *, strict_rc: bool) -> dict[str, dict[str, str]]:
+        assert strict_rc
+        collected.append(sha)
+        status = "success" if sha == SHA_A else "cancelled"
+        return {c: {"status": status, "sha": sha} for c in checks}
+
+    monkeypatch.setattr(gh, "collect_ci_results", _ci)
+    ctx = cli._collect_rc_plan_and_prs(
+        repo="LMCache/LMCache",
+        dev_sha=SHA_C,
+        latest_stable="v0.5.9",
+        active_rc="v0.5.10rc1",
+        active_rc_sha=SHA_B,
+        tags={"v0.5.9": SHA_A, "v0.5.10rc1": SHA_B},
+        draft_rel=None,
+        published_stable=None,
+        registries=None,
+        effective_frozen=False,
+        explicit_regeneration=False,
+        pre_ok=True,
+        pypi_ok=True,
+        docker_ok=True,
+        prs_out=tmp_path / "prs.json",
+        req_checks=checks,
+        draft_override=None,
+        confirm_downgrade=False,
+    )
+    assert ctx.decision == "BLOCK_NO_GREEN_DEV"
+    assert ctx.selection_gate.verdict == "BLOCK"
+    assert not ctx.should_cut_rc
+    assert ctx.next_rc_tag == ctx.target_sha == ""
+    assert collected == [SHA_C, SHA_B]
+
+
+@pytest.mark.parametrize(
+    "bad_evidence", ["lookup-error", "foreign-sha", "ci-api-error"]
+)
+def test_rc_selection_keeps_uncertainty_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, bad_evidence: str
+) -> None:
+    """Malformed traversal, stale check SHA and API errors cannot supply a candidate."""
+    checks = list(gates.DEFAULT_REQUIRED_RC_CHECKS)
+    monkeypatch.setattr(
+        gh, "run_git", lambda args: SHA_A if bad_evidence == "lookup-error" else SHA_C
+    )
+
+    def _ci(repo: str, sha: str, *, strict_rc: bool) -> dict[str, dict[str, str]]:
+        if bad_evidence == "ci-api-error":
+            raise ValueError("CI lookup failed")
+        return {check: {"status": "success", "sha": SHA_B} for check in checks}
+
+    monkeypatch.setattr(gh, "collect_ci_results", _ci)
+    if bad_evidence == "foreign-sha":
+        result, gate = cli._select_rc_source("LMCache/LMCache", SHA_C, None, checks)
+        assert result is None and gate.verdict == "BLOCK"
+    else:
+        with pytest.raises(ValueError):
+            cli._select_rc_source("LMCache/LMCache", SHA_C, None, checks)
+
+
+def test_strict_rc_publisher_provenance_and_extra_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read exact dev-push run attempt; legacy checks cannot fill default names."""
+    build, quality = gates.DEFAULT_REQUIRED_RC_CHECKS
+    paths: list[str] = []
+    base_run = {
+        "head_sha": SHA_B,
+        "head_branch": "dev",
+        "event": "push",
+        "path": ".github/workflows/publish.yml",
+        "check_suite_id": 17,
+    }
+
+    def _api(args: list[str], **kwargs: Any) -> Any:
+        path = args[-1]
+        paths.append(path)
+        if "/actions/runs?" in path:
+            return [
+                {
+                    "workflow_runs": [
+                        {**base_run, "id": 20, "run_attempt": 2},
+                        {**base_run, "id": 21, "head_sha": SHA_C, "run_attempt": 1},
+                        {**base_run, "id": 22, "event": "release", "run_attempt": 1},
+                    ]
+                }
+            ]
+        if "/actions/runs/20/attempts/2/jobs?" in path:
+            return [
+                {
+                    "jobs": [
+                        {
+                            "id": 1,
+                            "name": build,
+                            "head_sha": SHA_B,
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "id": 2,
+                            "name": quality,
+                            "head_sha": SHA_C,
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                    ]
+                }
+            ]
+        if path.endswith("/status"):
+            return {
+                "statuses": [
+                    {"context": quality, "state": "success"},
+                    {"context": "extra-context", "state": "success"},
+                ]
+            }
+        pytest.fail(f"unexpected request: {path}")
+
+    monkeypatch.setattr(gh, "run_gh_json", _api)
+    evidence = gh.collect_ci_results("LMCache/LMCache", SHA_B, strict_rc=True)
+    assert evidence[build]["run_attempt"] == "2"
+    assert quality not in evidence
+    assert evidence["extra-context"]["status"] == "success"
+    assert len(paths) == 3
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_scheduled_rc_keeps_confirmed_target_through_locked_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, confirmed: bool
+) -> None:
+    """Round-trip the real manifest through planner and mocked locked RC publication."""
+    stable = {"id": 1, "draft": False, "prerelease": False, "tag_name": "v0.5.9"}
+    old_low = {"id": 2, "draft": False, "prerelease": True, "tag_name": "v0.5.10rc1"}
+    old_high = {"id": 3, "draft": False, "prerelease": True, "tag_name": "v0.6.0rc1"}
+    tags = {"v0.5.9": SHA_A, "v0.5.10rc1": SHA_B, "v0.6.0rc1": SHA_A}
+    manifest = sv.parse_manifest(
+        _make_draft_body(version="0.5.10", rc_tag="v0.5.10rc1")
+    )
+    assert manifest["version"] == "0.5.10" and "target_version" not in manifest
+    manifest["confirmed_downgrade"] = confirmed
+    manifest["downgraded_from_rc_tag"] = "v0.6.0rc1"
+    draft = {
+        "id": 101,
+        "draft": True,
+        "tag_name": "untagged-test",
+        "name": "",
+        "body": notes.merge_draft_dashboard(
+            existing_body=None,
+            target_version="0.5.10",
+            auto_notes="",
+            auto_status="",
+            manifest_block=sv.render_manifest(manifest),
+        ),
+    }
+    monkeypatch.setenv("GH_TOKEN", "fixture-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "LMCache/LMCache")
+    monkeypatch.setenv("EVENT_NAME", "schedule")
+    for name in ("INPUT_OVERRIDE", "INPUT_CONFIRM_DOWNGRADE", "RC_REQUIRED_CHECKS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gh, "run_git", lambda args: SHA_C)
+    monkeypatch.setattr(gh, "is_ancestor", lambda sha, ref: True)
+    monkeypatch.setattr(gh, "list_tags", lambda: tags)
+    monkeypatch.setattr(
+        gh, "list_releases", lambda repo: [stable, old_low, old_high, draft]
+    )
+    monkeypatch.setattr(gh, "list_merged_prs_in_range", lambda *a, **kw: [])
+    monkeypatch.setattr(gh, "list_open_release_trackers", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        reg,
+        "probe_pypi_versions",
+        lambda pkg: reg.PyPIVersionsProbe(
+            status=reg.RegistryStatus.PRESENT, versions=["0.5.9"]
+        ),
+    )
+    monkeypatch.setattr(
+        cli, "_probe_active_rc_targets", lambda *a: (True, True, True, [])
+    )
+    checks_seen: list[str] = []
+
+    def _green(repo: str, sha: str, *, strict_rc: bool) -> dict[str, dict[str, str]]:
+        assert strict_rc
+        checks_seen.append(sha)
+        return {
+            c: {"status": "success", "sha": sha}
+            for c in gates.DEFAULT_REQUIRED_RC_CHECKS
+        }
+
+    monkeypatch.setattr(gh, "collect_ci_results", _green)
+    plan_file, prs_file = tmp_path / "plan.json", tmp_path / "prs.json"
+    assert cli.cmd_plan(plan_out=plan_file, prs_out=prs_file) == 0
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    expected_tag = "v0.5.10rc2" if confirmed else "v0.6.0rc2"
+    assert plan["next_rc_tag"] == expected_tag
+    assert plan["target_sha"] == SHA_C
+    monkeypatch.setenv("NEXT_RC_TAG", plan["next_rc_tag"])
+    monkeypatch.setenv("TARGET_VERSION", plan["target_version"])
+    monkeypatch.setenv("TARGET_SHA", plan["target_sha"])
+    notes_file = tmp_path / "notes.json"
+    notes_file.write_text(
+        json.dumps({"target_sha": SHA_C, "rc_notes": "RC", "stable_notes": "stable"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gh, "tag_sha", lambda tag: None)
+    created: list[dict[str, Any]] = []
+
+    def _create(repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+        created.append(payload)
+        return {"id": 102}
+
+    saved: dict[str, Any] = {}
+
+    def _save(**kw: Any) -> None:
+        saved.update(kw["draft_manifest"])
+
+    monkeypatch.setattr(gh, "create_release", _create)
+    monkeypatch.setattr(cli, "_sync_rc_draft_and_tracker", _save)
+    assert cli.cmd_publish_rc(notes_in=notes_file) == 0
+    assert len(created) == 1 and created[0]["target_commitish"] == SHA_C
+    assert created[0]["tag_name"] == expected_tag
+    assert saved["confirmed_downgrade"] is confirmed
+    assert saved["downgraded_from_rc_tag"] == ("v0.6.0rc1" if confirmed else "")
+    assert checks_seen == [SHA_C, SHA_C, SHA_C]
+
+
+def test_strict_rc_missing_attempt_provenance_is_not_an_empty_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unidentifiable exact-SHA publisher is an evidence failure, not no run."""
+    monkeypatch.setattr(
+        gh,
+        "run_gh_json",
+        lambda args: [
+            {
+                "workflow_runs": [
+                    {
+                        "id": 42,
+                        "head_sha": SHA_B,
+                        "check_suite_id": 5,
+                        "path": ".github/workflows/publish.yml",
+                        "event": "push",
+                        "head_branch": "dev",
+                    }
+                ]
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="omitted attempt provenance"):
+        gh.collect_ci_results("LMCache/LMCache", SHA_B, strict_rc=True)

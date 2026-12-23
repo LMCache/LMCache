@@ -54,6 +54,7 @@ from .state_and_version import (
 logger = logging.getLogger(__name__)
 
 RC_WAIT_TIMEOUT_SEC = DEFAULT_RC_WAIT_TIMEOUT_SEC
+RC_CANDIDATE_HISTORY_LIMIT = 32
 STABLE_PUBLISH_WAIT_SEC = 18000
 VALID_MODES = frozenset({"dry_run", "run_rc", "promote_stable", "resume_stable"})
 DOCKER_MAIN_REPO = "lmcache/vllm-openai"
@@ -223,7 +224,7 @@ def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
     raw = raw_tag or str(rel.get("name") or "").strip()
     if not raw:
         manifest = _safe_parse_manifest(rel.get("body"))
-        raw = str((manifest or {}).get("target_version") or "").strip()
+        raw = str((manifest or {}).get("version") or "").strip()
     if not raw:
         return None
     try:
@@ -231,6 +232,54 @@ def _release_target_base_version(rel: dict[str, Any] | None) -> str | None:
     except ValueError as exc:
         logger.warning("Could not parse release base version %r: %s", raw, exc)
         return raw
+
+
+def _confirmed_rc_downgrade(
+    draft_rel: dict[str, Any] | None, active_rc: str | None
+) -> str | None:
+    """Return a persisted lower target only when bound to the current RC anchor."""
+    if not draft_rel or not active_rc:
+        return None
+    manifest = _safe_parse_manifest(draft_rel.get("body")) or {}
+    if (
+        manifest.get("state") != ReleaseState.RC_ACTIVE.value
+        or manifest.get("confirmed_downgrade") is not True
+        or manifest.get("downgraded_from_rc_tag") != active_rc
+    ):
+        return None
+    raw_version = str(manifest.get("version") or "")
+    try:
+        version = ReleaseTag.parse_base_version(raw_version)
+    except ValueError:
+        return None
+    if (
+        version.base_str() != _release_target_base_version(draft_rel)
+        or version >= ReleaseTag.parse(active_rc).to_stable()
+    ):
+        return None
+    return version.base_str()
+
+
+def _effective_rc_anchor(
+    active_rc: str | None, target: str | None, tags: dict[str, str]
+) -> str | None:
+    """Use the newest RC for the confirmed target, not a superseded higher RC."""
+    if not target:
+        return active_rc
+    matching = [
+        parsed
+        for tag in tags
+        for parsed in (_parse_rc_or_none(tag),)
+        if parsed and parsed.base_str() == target
+    ]
+    if not matching or not active_rc:
+        return active_rc
+    newest = max(matching).tag_name()
+    if not github_api.is_ancestor(tags[active_rc], tags[newest]):
+        # Fail closed rather than allowing the selected lower version to rewind
+        # the source relative to the previously active RC.
+        raise ValueError("Confirmed downgrade candidate rewinds the active RC source")
+    return newest
 
 
 def _published_stable_release(
@@ -732,6 +781,68 @@ def _plan_stable_promotion(
     return 0
 
 
+def _strict_rc_gate(
+    repo: str,
+    sha: str,
+    req_checks: list[str],
+    *,
+    elapsed: int = 0,
+    timeout: int = DEFAULT_RC_WAIT_TIMEOUT_SEC,
+) -> GateResult:
+    """Evaluate real successes from the exact publisher attempt on the given SHA."""
+    return evaluate_rc_gate(
+        ci_results=github_api.collect_ci_results(repo, sha, strict_rc=True),
+        required_checks=req_checks,
+        expected_sha=sha,
+        wait_elapsed_sec=elapsed,
+        wait_timeout_sec=timeout,
+        require_success=True,
+    )
+
+
+def _select_rc_source(
+    repo: str, dev_sha: str, baseline_sha: str | None, req_checks: list[str]
+) -> tuple[str | None, GateResult]:
+    """Find the newest proven-green first-parent dev commit at/after the baseline.
+
+    A missing, pending, skipped or failed run cannot qualify. An API/history
+    error propagates rather than pretending a newer candidate was evaluated.
+    """
+    history = github_api.run_git(
+        [
+            "rev-list",
+            "--first-parent",
+            f"--max-count={RC_CANDIDATE_HISTORY_LIMIT}",
+            dev_sha,
+        ]
+    ).splitlines()
+    if not history or history[0] != dev_sha:
+        raise ValueError(
+            "Could not establish first-parent dev history for RC selection"
+        )
+    head_gate: GateResult | None = None
+    for sha in history:
+        if baseline_sha and not github_api.is_ancestor(baseline_sha, sha):
+            break
+        gate = _strict_rc_gate(repo, sha, req_checks)
+        if head_gate is None:
+            head_gate = gate
+        if gate.passed:
+            return sha, gate
+        if sha == baseline_sha:
+            break
+    return None, GateResult(
+        verdict="BLOCK",
+        passed=False,
+        blockers=[
+            f"No first-parent dev commit at or after the release baseline has all "
+            f"required checks passing (scanned at most {RC_CANDIDATE_HISTORY_LIMIT}).",
+            *(head_gate.blockers if head_gate else []),
+        ],
+        details=head_gate.details if head_gate else {},
+    )
+
+
 def _poll_rc_gate(
     *,
     repo: str,
@@ -742,31 +853,14 @@ def _poll_rc_gate(
 ) -> GateResult:
     """Evaluate the RC gate and optionally poll until completion or timeout."""
     start_ts = time.monotonic()
-    rc_gate = evaluate_rc_gate(
-        ci_results=github_api.collect_ci_results(repo, gate_sha),
-        required_checks=req_checks,
-        expected_sha=gate_sha,
-        wait_elapsed_sec=0,
-        wait_timeout_sec=wait_timeout_sec,
-    )
+    rc_gate = _strict_rc_gate(repo, gate_sha, req_checks, timeout=wait_timeout_sec)
     while should_wait and rc_gate.verdict == "WAIT":
         elapsed = int(time.monotonic() - start_ts)
-        if elapsed >= wait_timeout_sec:
-            return evaluate_rc_gate(
-                ci_results=github_api.collect_ci_results(repo, gate_sha),
-                required_checks=req_checks,
-                expected_sha=gate_sha,
-                wait_elapsed_sec=elapsed,
-                wait_timeout_sec=wait_timeout_sec,
-            )
-        time.sleep(30)
+        if elapsed < wait_timeout_sec:
+            time.sleep(min(30, wait_timeout_sec - elapsed))
         elapsed = int(time.monotonic() - start_ts)
-        rc_gate = evaluate_rc_gate(
-            ci_results=github_api.collect_ci_results(repo, gate_sha),
-            required_checks=req_checks,
-            expected_sha=gate_sha,
-            wait_elapsed_sec=elapsed,
-            wait_timeout_sec=wait_timeout_sec,
+        rc_gate = _strict_rc_gate(
+            repo, gate_sha, req_checks, elapsed=elapsed, timeout=wait_timeout_sec
         )
     return rc_gate
 
@@ -833,6 +927,7 @@ class PlanContext:
     target_sha: str
     target_version: str
     prev_rc_tag: str
+    selection_gate: GateResult | None = None
 
 
 def _collect_rc_plan_and_prs(
@@ -852,10 +947,11 @@ def _collect_rc_plan_and_prs(
     pypi_ok: bool,
     docker_ok: bool,
     prs_out: Path,
+    req_checks: list[str],
+    draft_override: str | None,
+    confirm_downgrade: bool,
 ) -> PlanContext:
     """Collect PR metadata and compute the RC cycle plan (including recovery)."""
-    override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
-    confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "").lower() == "true"
     unfinished_early = detect_unfinished_stable(
         latest_stable=latest_stable,
         tags=tags,
@@ -872,6 +968,12 @@ def _collect_rc_plan_and_prs(
     )
 
     pr_cache: list[dict[str, Any]] = []
+    selected_sha: str | None = None
+    selection_gate: GateResult | None = None
+    if not (recover_missing or effective_frozen or unfinished_early.unfinished):
+        selected_sha, selection_gate = _select_rc_source(
+            repo, dev_sha, active_rc_sha or tags.get(latest_stable), req_checks
+        )
     if recover_missing and active_rc and active_rc_sha:
         active_parsed = ReleaseTag.parse(active_rc)
         prev_rcs = [
@@ -891,13 +993,15 @@ def _collect_rc_plan_and_prs(
         )
         head_sha = active_rc_sha
     else:
-        cum_prs = github_api.list_merged_prs_in_range(
-            repo, latest_stable, dev_sha, pr_cache=pr_cache
-        )
-        inc_prs = github_api.list_merged_prs_in_range(
-            repo, active_rc or latest_stable, dev_sha, pr_cache=pr_cache
-        )
-        head_sha = dev_sha
+        head_sha = selected_sha or active_rc_sha or tags.get(latest_stable) or dev_sha
+        cum_prs, inc_prs = [], []
+        if selected_sha:
+            cum_prs = github_api.list_merged_prs_in_range(
+                repo, latest_stable, head_sha, pr_cache=pr_cache
+            )
+            inc_prs = github_api.list_merged_prs_in_range(
+                repo, active_rc or latest_stable, head_sha, pr_cache=pr_cache
+            )
         prev_rcs = []
         prev_rc_ref = ""
 
@@ -915,8 +1019,8 @@ def _collect_rc_plan_and_prs(
         draft_release=draft_rel,
         published_stable=published_stable,
         registries=registries,
-        draft_override=override,
-        confirm_downgrade=confirm_dg,
+        draft_override=draft_override,
+        confirm_downgrade=confirm_downgrade,
         frozen=effective_frozen,
         pre_release_exists=pre_ok,
         pypi_published=pypi_ok,
@@ -934,6 +1038,19 @@ def _collect_rc_plan_and_prs(
             target_sha=str(active_rc_sha),
             target_version=ReleaseTag.parse(active_rc).base_str(),
             prev_rc_tag=prev_rc_ref if prev_rcs else "",
+        )
+    if selection_gate is not None and selected_sha is None:
+        return PlanContext(
+            plan=plan,
+            recover_missing=False,
+            gate_sha="",
+            should_cut_rc=False,
+            decision="BLOCK_NO_GREEN_DEV",
+            next_rc_tag="",
+            target_sha="",
+            target_version=plan.target_version,
+            prev_rc_tag=active_rc or "",
+            selection_gate=selection_gate,
         )
     return PlanContext(
         plan=plan,
@@ -980,7 +1097,9 @@ def _emit_rc_plan_outputs(
                 f"run for `{active_rc}` before cutting a new RC.",
             ]
         )
-    if ctx.should_cut_rc and rc_gate.verdict != "PASS":
+    if (
+        ctx.should_cut_rc or ctx.decision == "BLOCK_NO_GREEN_DEV"
+    ) and not rc_gate.passed:
         _write_step_summary(
             _render_rc_blocked_summary(
                 candidate_tag=ctx.next_rc_tag or f"v{ctx.target_version}",
@@ -1081,6 +1200,12 @@ def cmd_plan(
     if auth_rc is not None:
         return auth_rc
 
+    draft_override = os.environ.get("INPUT_OVERRIDE", "").strip() or None
+    confirm_dg = os.environ.get("INPUT_CONFIRM_DOWNGRADE", "").lower() == "true"
+    if not draft_override:
+        draft_override = _confirmed_rc_downgrade(draft_rel, active_rc)
+        confirm_dg = draft_override is not None
+        active_rc = _effective_rc_anchor(active_rc, draft_override, tags)
     _warn_draft_rc_drift(draft_rel, active_rc)
     is_manual_rc = mode == "run_rc" and event_name in {"issues", "workflow_dispatch"}
     ctrl = parse_release_control((draft_rel or {}).get("body"))
@@ -1109,6 +1234,7 @@ def cmd_plan(
             + [f"- {w}" for w in plan_warnings]
         )
 
+    req_checks = parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
     ctx = _collect_rc_plan_and_prs(
         repo=repo,
         dev_sha=dev_sha,
@@ -1127,11 +1253,14 @@ def cmd_plan(
         pypi_ok=pypi_ok,
         docker_ok=docker_ok,
         prs_out=prs_out,
+        req_checks=req_checks,
+        draft_override=draft_override,
+        confirm_downgrade=confirm_dg,
     )
-    rc_gate = _poll_rc_gate(
+    rc_gate = ctx.selection_gate or _poll_rc_gate(
         repo=repo,
         gate_sha=ctx.gate_sha,
-        req_checks=parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS")),
+        req_checks=req_checks,
         should_wait=(mode != "dry_run") and ctx.should_cut_rc,
         wait_timeout_sec=_resolve_rc_wait_timeout_sec(),
     )
@@ -1403,10 +1532,17 @@ def _check_rc_publish_preconditions(
                 )
                 return 0
 
-    rc_gate = evaluate_rc_gate(
-        ci_results=github_api.collect_ci_results(repo, target_sha),
-        required_checks=parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS")),
-        expected_sha=target_sha,
+    baseline_sha = tags.get(active_rc or latest_stable)
+    if not github_api.is_ancestor(target_sha, "origin/dev") or (
+        baseline_sha and not github_api.is_ancestor(baseline_sha, target_sha)
+    ):
+        print(
+            "Pinned RC SHA is outside the current dev release history", file=sys.stderr
+        )
+        return 1
+
+    rc_gate = _strict_rc_gate(
+        repo, target_sha, parse_required_rc_checks(os.environ.get("RC_REQUIRED_CHECKS"))
     )
     if rc_gate.verdict != "PASS":
         _write_step_summary(
@@ -1440,6 +1576,13 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
     draft_rel = find_lmcache_draft(releases)
     anchors = select_release_anchors(releases=releases, tags=tags)
     latest_stable = anchors.latest_stable
+    effective_rc = anchors.active_rc_tag
+    if not os.environ.get("INPUT_OVERRIDE", "").strip():
+        confirm_dg = (
+            _confirmed_rc_downgrade(draft_rel, anchors.active_rc_tag) == target_version
+        )
+        if confirm_dg:
+            effective_rc = _effective_rc_anchor(effective_rc, target_version, tags)
 
     pre_rc = _check_rc_publish_preconditions(
         repo=repo,
@@ -1451,7 +1594,7 @@ def cmd_publish_rc(*, notes_in: Path = Path("/tmp/notes/release_notes.json")) ->
         releases=releases,
         draft_rel=draft_rel,
         latest_stable=latest_stable,
-        active_rc=anchors.active_rc_tag,
+        active_rc=effective_rc,
     )
     if pre_rc is not None:
         return pre_rc
