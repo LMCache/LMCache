@@ -19,11 +19,6 @@ a workload owns its requests and assertions.
   the original workers re-register, and require the second random-prefill bench
   to complete at least 80% of the first round's writes. Also verify store, retrieve,
   engine-loaded chunks and identical output. Fast restarts are not covered.
-- `fault-tolerance.sh`: vLLM and SGLang fallback when the MP server dies.
-  The wrapper pauses `RETRIEVE` in LMCache-driven mode or `PREPARE_RETRIEVE`
-  in engine-driven mode, before the worker can use the cached KV. The workload
-  kills the server at that point, compares the original request's output to the
-  cold baseline, then sends a fresh request while LMCache remains offline.
 - `multi-chunk-size.sh`: two engines connected to one MP server register
   different model-scoped chunk sizes and independently complete an L1
   store/retrieve round trip.
@@ -54,6 +49,13 @@ GPU memory must be released and come back, and the prompt must hit LMCache
 with the output from before sleep. `LMCACHE_MP_TRANSFER_MODE` selects which
 registration of the server's `/status` the checks read.
 
+Run `INFERENCE_ENGINE=sglang .buildkite/k3_tests/multiprocess/run.sh fault_tolerance`
+to test SGLang fallback. After warming L1 and flushing the local radix cache,
+`sglang/fault-tolerance.sh` waits for the server wrapper to pause `RETRIEVE`
+or `PREPARE_RETRIEVE` before killing LMCache. The interrupted request must
+match its cold output and a fresh prompt must complete while LMCache is offline.
+The vLLM and CPU jobs use `vllm/fault-tolerance.sh` independently.
+
 The two P2P workloads under `vllm/` launch their own coordinator and LMCache
 servers on localhost:
 
@@ -83,22 +85,11 @@ allowlist. Transfer-mode and request-transport support is declared separately
 by the adapter, so a common pipeline matrix can safely include engines with
 different capabilities.
 
-Buildkite and CPU E2E both run `common/fault-tolerance.sh`. The CPU
-OPT-125M / LMCache-driven / gRPC job starts the first server through
-`retrieve-fault-server.py` using the server environment. The job keeps the
-same vLLM process across three steps.
-
-1. Run `common/restart-recovery.sh` with `RR_PREPARE_ONLY=1` to capture
-   registrations and the first benchmark (4 requests × 512 tokens).
-2. Run `common/fault-tolerance.sh` with `FT_CPU_LOAD=1` and the wrapper's
-   `LMCACHE_RETRIEVE_FAULT_DIR`. Short prompts fit the 2048-token context.
-   `verification/cpu-fault-load.py` checks for streaming text before and
-   after shutdown and verifies 16 completions during the fault phase and
-   another 16 offline. Distinct prefixes keep this traffic from triggering
-   the armed retrieve intended for the repeated prompt.
-3. Resume `common/restart-recovery.sh` with `RR_SERVER_STOPPED=1`. The
-   ordinary server CLI restarts without the armed barrier.
-
+CPU E2E reuses `common/restart-recovery.sh` and `vllm/fault-tolerance.sh`
+in its opt-125m / LMCache-driven / gRPC leg. `RR_PREPARE_ONLY=1` captures the first
+benchmark (4 requests × 512 tokens) and current registrations before fault
+injection. `FT_REUSE_SERVICES=1` preserves the running engine;
+`RR_SERVER_STOPPED=1` then resumes recovery from that same outage.
 `RR_EXCLUDE_REGISTRATIONS` points to the status snapshot taken before the earlier
 vLLM restart, so retired Worker IDs are excluded from the expected recovery set.
 Both workloads use `MP_TEST_PID_FILE` (server PID on line 1);

@@ -52,7 +52,6 @@ lmcache_args=(
     --eviction-policy LRU
     --max-workers "$MAX_WORKERS"
     --port "$LMCACHE_PORT"
-    --http-port "${LMCACHE_HTTP_PORT:-8080}"
     --supported-transfer-mode "${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}"
 )
 
@@ -86,8 +85,9 @@ fi
 engine_add_lmcache_server_environment server_environment
 
 server_command=(lmcache)
-if [[ -n "${LMCACHE_RETRIEVE_FAULT_DIR:-}" ]]; then
-    server_command=(python3 "${SCRIPT_DIR}/retrieve-fault-server.py" "$LMCACHE_RETRIEVE_FAULT_DIR")
+if [[ "$INFERENCE_ENGINE" == sglang && -n "${LMCACHE_RETRIEVE_FAULT_DIR:-}" ]]; then
+    lmcache_args+=(--http-port "${LMCACHE_HTTP_PORT:-8080}")
+    server_command=(python3 "${SCRIPT_DIR}/workloads/sglang/retrieve-fault-server.py" "$LMCACHE_RETRIEVE_FAULT_DIR")
 fi
 
 > "$PID_FILE"
