@@ -3,8 +3,10 @@
 
 :class:`CudaDeviceOps` owns CUDA-pointer tensor construction and calls
 :meth:`bind_native` in :meth:`ensure_native` to layer the compiled CUDA
-extension on top of the torch baseline. If the extension is missing, a warning
-is logged and the instance stays on the torch fallback (soft-fail, same as XPU).
+extension on top of the torch baseline. If the extension is not installed,
+:meth:`ensure_native` logs a warning and keeps the torch baseline. An
+installed extension that fails to import raises ``ImportError`` carrying the
+underlying error and the PyTorch version.
 """
 
 # Future
@@ -44,7 +46,6 @@ _DTYPE_TO_TYPESTR = {
 _MEMCPY_H2D = 1
 _MEMCPY_D2H = 2
 _MEMCPY_D2D = 3
-
 #: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
 #: ``csrc/cuda/mp_mem_kernels.cu``).
 MAX_CHUNKS_PER_LAUNCH = 4
@@ -210,19 +211,34 @@ class CudaDeviceOps(DeviceOps):
             copied += copy_size
 
     def ensure_native(self) -> None:
+        """Load ``lmcache.cuda_ops`` and bind its ops on this instance.
+
+        A missing extension keeps the torch baseline in place. An installed
+        extension that fails to import is an error.
+
+        Raises:
+            ImportError: If ``lmcache.cuda_ops`` is installed but fails to
+                import.
+        """
         if self._native_bound:
             return
         try:
             # First Party
             import lmcache.cuda_ops as native
-        except ImportError:
-            # Not installed: stay on the torch baseline without retrying.
-            self._native_bound = True
-            logger.warning(
-                "lmcache.cuda_ops compiled extension not found; "
-                "CudaDeviceOps stays on the torch baseline for all ops."
-            )
-            return
+        except ImportError as exc:
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "lmcache.cuda_ops":
+                self._native_bound = True
+                logger.warning(
+                    "lmcache.cuda_ops compiled extension not found; "
+                    "CudaDeviceOps stays on the torch baseline for all ops."
+                )
+                return
+            raise ImportError(
+                "lmcache.cuda_ops failed to import: "
+                f"{exc}. Install the lmcache wheel built for torch "
+                f"{torch.__version__}, or rebuild the extension "
+                "(pip install -e . --no-build-isolation)."
+            ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
