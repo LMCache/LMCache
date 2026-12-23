@@ -141,10 +141,12 @@ module lmcache/v1/distributed/internal_api.py
     def report_status(self) -> dict doc=9cea68e9e25d
     def reserve_read(self, keys: list[ObjectKey], read_locks: int=1) -> dict[ObjectKey, L1OperationResult] doc=4c051ee144f9
     def reserve_write(self, keys: list[ObjectKey], is_temporary: list[bool], layout_desc: MemoryLayoutDesc, tag: str='', *, allow_resident: bool=False) -> dict[ObjectKey, L1OperationResult] doc=54993ab709f0
+    def set_cache_pins(self, keys: list[ObjectKey], ttl_s: float=math.inf) -> None doc=962f2830cf30
     def touch_keys(self, keys: list[ObjectKey]) -> None doc=bff09b1e1a66
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None doc=ae83beb7e1de
     def unregister_listener(self, listener: L1ManagerListener) -> None doc=6149fce8c63d
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult] doc=9e7fe97c0c2f
+    def unset_cache_pins(self, keys: list[ObjectKey]) -> None doc=2c42051b28dd
   frozen class L1ManagerListener(EventListener) doc=f331d4c03baf
     @abstractmethod def on_l1_keys_accessed(self, keys: list[ObjectKey]) doc=5884e884b9a4
     @abstractmethod def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) doc=3565ff2631d9
