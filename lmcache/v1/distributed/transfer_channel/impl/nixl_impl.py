@@ -518,7 +518,11 @@ class NixlTransferChannelContext(TransferChannelContext):
         xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
         region = next(self._region_ids)
         if is_l1 or peer_readable:
-            self._advertise(region, xfer_list)
+            self._advertised_bases[region] = len(self._advertised_pages) * self._align
+            self._advertised_pages.extend(xfer_list)
+            self.serialized_xfer_descs = self.agent.get_serialized_descs(
+                self.agent.get_xfer_descs(self._advertised_pages, mem_type)
+            )
         self._region_sizes[region] = size
         self._reg_descs[region] = reg_descs
         self.local_handles[region] = self.agent.prep_xfer_dlist(
@@ -666,14 +670,6 @@ class NixlTransferChannelContext(TransferChannelContext):
     ############################################################
     # Helper functions
     ############################################################
-    def _advertise(self, region: int, pages: list[tuple[int, int, int]]) -> None:
-        """Append a host region's pages to the list sent to peers."""
-        self._advertised_bases[region] = len(self._advertised_pages) * self._align
-        self._advertised_pages.extend(pages)
-        self.serialized_xfer_descs = self.agent.get_serialized_descs(
-            self.agent.get_xfer_descs(self._advertised_pages, "cpu")
-        )
-
     def _recv_handshake(self, socket: "zmq.Socket", server_url: str) -> bytes:
         """Receive one handshake reply, mapping a timeout to a clear error.
 

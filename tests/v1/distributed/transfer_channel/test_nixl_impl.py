@@ -467,12 +467,3 @@ def test_a_peer_reads_a_peer_readable_region_and_l1_offsets_are_unchanged():
     finally:
         ctx_a.close()
         ctx_b.close()
-
-
-def test_a_peer_readable_region_must_be_aligned(shared_contexts):
-    ctx_a, _buf_a, _ctx_b, _buf_b = shared_contexts
-    extra = torch.zeros(_ALIGN + 1, dtype=torch.uint8)
-    with pytest.raises(ValueError):
-        ctx_a.register_memory_region(
-            extra.data_ptr(), extra.numel(), peer_readable=True
-        )

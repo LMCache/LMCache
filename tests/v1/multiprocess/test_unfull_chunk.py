@@ -1933,11 +1933,11 @@ def test_the_commit_payload_keeps_the_replaced_hash(server):
 _PEER_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
 
-@pytest.fixture(params=[(-1,), (-1, 1)], ids=["full_attention", "sliding_window"])
-def peer_lookup_module(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    """A lookup module whose storage manager has one peer: a mock L2 adapter
-    reporting a P2P peer's memory tags. It serves full chunks and tails.
-    Parametrized over the object groups' attention windows."""
+def _manager_with_peer(
+    monkeypatch: pytest.MonkeyPatch, watermark: float = 0.5
+) -> tuple[StorageManager, MockL2Adapter]:
+    """A storage manager with one peer: a mock L2 adapter reporting a P2P
+    peer's memory tags."""
     monkeypatch.setattr(MockL2Adapter, "get_memory_tags", lambda self: _PEER_TAGS)
     manager = StorageManager(
         replace(
@@ -1945,14 +1945,19 @@ def peer_lookup_module(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
             l2_adapter_config=L2AdaptersConfig(
                 adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
             ),
+            prefetch_inflight_watermark=watermark,
         )
     )
     ((_, peer),) = manager.l2_adapters()
-    yield (
-        *_make_lookup_module(manager, request.param),
-        cast(MockL2Adapter, peer),
-        len(request.param),
-    )
+    return manager, cast(MockL2Adapter, peer)
+
+
+@pytest.fixture(params=[(-1,), (-1, 1)], ids=["full_attention", "sliding_window"])
+def peer_lookup_module(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """A lookup module with one peer, parametrized over the object groups'
+    attention windows."""
+    manager, peer = _manager_with_peer(monkeypatch)
+    yield *_make_lookup_module(manager, request.param), peer, len(request.param)
     manager.close()
 
 
@@ -2063,27 +2068,14 @@ def test_a_peer_tail_is_fetched_when_its_prefix_fills_the_watermark(monkeypatch)
     """The full chunks a lookup holds stay locked until its peer tail is
     fetched, so they must not count against the prefetch watermark that
     admits the tail. Here they alone fill it."""
-    monkeypatch.setattr(MockL2Adapter, "get_memory_tags", lambda self: _PEER_TAGS)
     num_chunks = 5
     prefix_bytes = num_chunks * LAYOUT.shapes[0].numel()
-    manager = StorageManager(
-        replace(
-            _l1_only_storage_config(),
-            l2_adapter_config=L2AdaptersConfig(
-                adapters=[MockL2AdapterConfig(max_size_gb=1, mock_bandwidth_gb=10)]
-            ),
-            prefetch_inflight_watermark=prefix_bytes / (16 * 1024 * 1024),
-        )
-    )
+    manager, peer = _manager_with_peer(monkeypatch, prefix_bytes / (16 * 1024 * 1024))
+    module, _, hasher = _make_lookup_module(manager)
+    tokens = list(range(num_chunks * CHUNK_SIZE + 5))
+    _write(manager, _chunk_keys(hasher, tokens, num_chunks), is_temporary=False)
+    _put_on_peer(peer, _unfull_keys(hasher, tokens, len(tokens)))
     try:
-        ((_, peer),) = manager.l2_adapters()
-        module, _, hasher = _make_lookup_module(manager)
-        tokens = list(range(num_chunks * CHUNK_SIZE + 5))
-        _write(manager, _chunk_keys(hasher, tokens, num_chunks), is_temporary=False)
-        _put_on_peer(
-            cast(MockL2Adapter, peer), _unfull_keys(hasher, tokens, len(tokens))
-        )
-
         assert _lookup(module, tokens, len(tokens), "r1") == len(tokens)
     finally:
         manager.close()

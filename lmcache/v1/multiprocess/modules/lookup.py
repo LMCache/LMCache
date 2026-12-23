@@ -1065,13 +1065,11 @@ class LookupModule(DiscoverableModule, EngineModule):
                 job, job.unfull_chunk_lookup_key, found_count, layout
             )
             if job.unfull_chunk_lookup_key is not None and layout is not None
-            else (0, 0, {}, False)
+            else (0, 0, {})
         )
         if tail is None:
             return None
-        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners, from_peer = (
-            tail
-        )
+        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = tail
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
@@ -1089,7 +1087,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             if unfull_chunk_boundary
             else 0
         )
-        l2_tail_tokens = unfull_hit_tokens if from_peer else 0
+        l2_tail_tokens = unfull_hit_tokens if job.tail_handle is not None else 0
         l1_hit_tokens = l1_chunks * chunk_size + unfull_hit_tokens - l2_tail_tokens
         hit_tokens = (l1_chunks + l2_chunks) * chunk_size + unfull_hit_tokens
         # Prefix served by either cache: both ranges start at 0 and overlap in
@@ -1153,7 +1151,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         key: IPCCacheServerKey,
         hit_chunks: int,
         registration: LayoutDescEntry,
-    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId], bool] | None:
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId]] | None:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
@@ -1171,9 +1169,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Returns:
             The locked unfull chunk's boundary (token count, 0 when none was
-            locked), the number of boundaries checked, the L1 owner of each
-            locked key, and whether a peer served it. None when L1 misses and
-            the peers are asked (job.tail_handle).
+            locked), the number of boundaries checked, and the L1 owner of
+            each locked key. None while peers are asked (job.tail_handle).
 
         Note:
             Each candidate is tried with its own L1-only prefetch, longest
@@ -1211,7 +1208,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             or not self._ctx.stores_unfull_chunks
             or not group_layout_descs
         ):
-            return 0, 0, {}, False
+            return 0, 0, {}
         object_group_ids = list(range(attn_desc.num_object_groups))
         shard_replication_desc = registration.shard_replication_desc
         unfull_chunk_hashes = _key_unfull_chunk_hashes(
@@ -1249,12 +1246,12 @@ class LookupModule(DiscoverableModule, EngineModule):
                 result.hit_cells, [row.sliding_window_size for row in key_groups]
             )
             if hit:
-                return boundary, num_checked, result.l1_owners, False
+                return boundary, num_checked, result.l1_owners
         if not any(
             adapter.get_memory_tags() == _PEER_TAGS
             for _desc, adapter in self._ctx.storage_manager.l2_adapters()
         ):
-            return 0, len(candidate_boundaries), {}, False
+            return 0, len(candidate_boundaries), {}
         # Ask the peers for every candidate in one prefetch, row i holding
         # candidate i's key. A cell is a whole tail, so no row is windowed
         # ("full" plans nothing for windowed rows).
@@ -1293,7 +1290,7 @@ class LookupModule(DiscoverableModule, EngineModule):
 
     def _finish_peer_tail(
         self, job: _PrefetchJob, registration: LayoutDescEntry
-    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId], bool] | None:
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId]] | None:
         """Keep the longest peer tail every row hit and release the others;
         as _lock_unfull_chunk, or None while the peer prefetch runs."""
         assert job.tail_handle is not None and job.unfull_chunk_lookup_key
@@ -1305,17 +1302,15 @@ class LookupModule(DiscoverableModule, EngineModule):
             if all(row.test(j) for row in result.hit_cells):
                 boundary, kept = candidate, {group.keys[0] for group in groups}
                 break
-        released = {k: o for k, o in result.l1_owners.items() if k not in kept}
-        if released:
-            finish_lookup_read(
-                self._ctx,
-                job.unfull_chunk_lookup_key,
-                list(released),
-                released,
-                registration.shard_replication_desc,
-            )
+        finish_lookup_read(
+            self._ctx,
+            job.unfull_chunk_lookup_key,
+            [k for k in result.l1_owners if k not in kept],
+            result.l1_owners,
+            registration.shard_replication_desc,
+        )
         owners = {k: o for k, o in result.l1_owners.items() if k in kept}
-        return boundary, len(job.tail_candidates), owners, bool(boundary)
+        return boundary, len(job.tail_candidates), owners
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
         """Abandon the destroyed session's lookup job if its result was never
