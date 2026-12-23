@@ -8,6 +8,7 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
+from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
@@ -1161,3 +1162,25 @@ class TestSetUsedSize:
         # Should not raise; should not change get_size.
         buf.set_used_size(1)
         assert buf.get_size() == 3
+
+
+@pytest.mark.parametrize(
+    ("hugepages", "shm_name", "numa_mapping"),
+    [
+        (True, None, None),
+        (False, "test_uvm", None),
+        (False, None, NUMAMapping(gpu_to_numa_mapping={0: 0})),
+    ],
+)
+def test_uvm_rejects_conflicting_host_backing(
+    hugepages: bool, shm_name: str | None, numa_mapping: NUMAMapping | None
+) -> None:
+    """An explicit backing choice must never be silently discarded."""
+    with pytest.raises(ValueError, match="use_uvm"):
+        MixedMemoryAllocator(
+            4096,
+            use_uvm=True,
+            use_hugepages=hugepages,
+            shm_name=shm_name,
+            numa_mapping=numa_mapping,
+        )

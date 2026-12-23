@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU pinned-DRAM L1 memory manager."""
+"""DRAM L1 memory manager for pinned or CPU-preferred managed pools."""
 
 # Standard
 from multiprocessing import shared_memory
@@ -59,6 +59,9 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
     Returns:
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
+    # MP startup can override the SHM name after configuration validation.
+    if config.use_uvm and config.shm_name:
+        raise ValueError("l1-use-uvm is incompatible with --shm-name")
     if config.use_lazy:
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "
@@ -98,6 +101,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             align_bytes=config.align_bytes,
             use_hugepages=config.use_hugepages,
+            use_uvm=config.use_uvm,
         )
 
 
@@ -207,10 +211,12 @@ class L1MemoryManager(L1MemoryManagerProtocol):
         """
         if isinstance(self._allocator, MixedMemoryAllocator):
             buffer = self._allocator.buffer
-            # POSIX SHM is file-backed and is not eligible for io_uring
-            # fixed-buffer registration, so expose no stable prefix for it.
+            # File-backed SHM and migratable managed memory cannot promise
+            # a stable pinned prefix for io_uring fixed-buffer registration.
             stable_registration_size = (
-                None if self._allocator.shm_name else self._size_in_bytes
+                None
+                if self._allocator.shm_name or self._allocator.use_uvm
+                else self._size_in_bytes
             )
         elif isinstance(self._allocator, LazyMemoryAllocator):
             # TODO(ApostaC): need to test if the RDMA registration works

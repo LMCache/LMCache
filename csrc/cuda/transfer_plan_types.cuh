@@ -19,6 +19,8 @@ struct StagingCopy {
   uintptr_t src;
   size_t nbytes;
   size_t host_offset;
+  // Access CPU-resident managed memory via its GPU mapping.
+  bool managed = false;
 };
 
 // One kernel launch within a batch step. The batch-invariant arguments live in

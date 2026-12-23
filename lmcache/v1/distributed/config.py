@@ -361,11 +361,23 @@ class L1MemoryManagerConfig:
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
-    def __post_init__(self):
+    use_uvm: bool = False
+    """ Allocate a private, eager DRAM pool in CPU-preferred managed memory. """
+
+    def __post_init__(self) -> None:
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
 
         if self.devdax_path is not None:
             self.devdax_path = self.devdax_path.strip()
+
+        if self.use_uvm:
+            if self.use_lazy or self.shm_name:
+                raise ValueError("l1-use-uvm requires eager allocation without SHM")
+            if self.use_hugepages or self.mlock or self.devdax_path:
+                raise ValueError(
+                    "l1-use-uvm is incompatible with l1-use-hugepages, "
+                    "l1-mlock and l1-devdax-path"
+                )
 
         if self.devdax_offset_in_bytes < 0:
             raise ValueError("devdax_offset_in_bytes must be >= 0")
@@ -624,9 +636,17 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "use_uvm",
+            },
         )
-        use_lazy = _l1_bool(values, "use_lazy", True)
+        use_uvm = _l1_bool(values, "use_uvm", False)
+        use_lazy = _l1_bool(values, "use_lazy", not use_uvm)
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
@@ -639,6 +659,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             init_size_in_bytes=int(_l1_number(values, "init_size_gb", 20) * (1 << 30)),
             shm_name=shm_name,
             use_hugepages=hugepages,
+            use_uvm=use_uvm,
             mlock=_l1_bool(values, "mlock", False),
         )
         if hugepages:
@@ -1017,6 +1038,8 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     if len(set(shm_names)) != len(shm_names):
         raise ValueError("DRAM L1 managers require distinct shm_name values")
     for l1 in by_tag.values():
+        if l1.gds_l1_config is not None and l1.memory_config.use_uvm:
+            raise ValueError("l1-use-uvm cannot be used with gds-l1-path")
         if l1.gds_l1_config is not None and l1.memory_config.devdax_path:
             raise ValueError("gds-l1-path cannot be used with l1-devdax-path")
     # A device range belongs to exactly one owner, an L1 or an L2 adapter;
@@ -1049,14 +1072,14 @@ def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
 
     Returns:
         ``True`` if L1 is a single registerable memory region, ``False`` for
-        GDS L1 or Device-DAX L1.
+        GDS, Device-DAX or managed DRAM.
     """
     if len(config.l1_manager_configs) != 1:
         return False
     l1_config = config.l1_manager_config
     if l1_config.gds_l1_config is not None:
         return False
-    if l1_config.memory_config.devdax_path:
+    if l1_config.memory_config.devdax_path or l1_config.memory_config.use_uvm:
         return False
     return True
 
@@ -1147,6 +1170,17 @@ def add_storage_manager_args(
             "hugepages (sysctl vm.nr_hugepages) and is incompatible with "
             "shared memory (--shm-name) and lazy allocation (--l1-use-lazy). "
             "Default is False."
+        ),
+    )
+    memory_group.add_argument(
+        "--l1-use-uvm",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use CPU-preferred CUDA Unified Memory for the DRAM L1. "
+            "Enables eager allocation and allows 2 MiB GPU mappings without "
+            "reserving Linux huge pages. Incompatible with --l1-use-hugepages "
+            "and shared memory (--shm-name)."
         ),
     )
     memory_group.add_argument(
@@ -1378,12 +1412,14 @@ def parse_args_to_config(
         if args.eviction_policy is not None
         else None
     )
+    use_uvm = getattr(args, "l1_use_uvm", False)
     raw_configs = getattr(args, "l1_manager", [])
     if raw_configs:
         if (
             args.l1_size_gb is not None
             or args.gds_l1_path is not None
             or args.l1_devdax_path is not None
+            or use_uvm
         ):
             raise ValueError("Use either --l1-manager or legacy L1 flags")
         classes: dict[
@@ -1417,6 +1453,13 @@ def parse_args_to_config(
                     args.l1_write_ttl_seconds,
                 )
             )
+        # A single tagged L1 can receive a server-level SHM override at startup.
+        if (
+            len(l1_configs) == 1
+            and l1_configs[0].memory_config.use_uvm
+            and getattr(args, "shm_name", None)
+        ):
+            raise ValueError("l1-use-uvm is incompatible with --shm-name")
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")
@@ -1463,7 +1506,7 @@ def parse_args_to_config(
         raise ValueError(
             "Legacy L1 configuration requires --l1-size-gb and --eviction-policy"
         )
-    shm_name = getattr(args, "shm_name", None)
+    shm_name = getattr(args, "shm_name", "" if use_uvm else None)
     l2_adapter_config = parse_args_to_l2_adapters_config(args)
     use_hugepages = getattr(args, "l1_use_hugepages", False)
 
@@ -1474,14 +1517,14 @@ def parse_args_to_config(
     if spdk_hugepage_mb:
         use_hugepages = True
 
-    use_lazy = args.l1_use_lazy and not use_hugepages
+    use_lazy = args.l1_use_lazy and not (use_hugepages or use_uvm)
     if use_hugepages and args.l1_use_lazy:
         logger.info(
             "Disabling lazy allocation (--no-l1-use-lazy) because hugepage "
             "allocation requires pre-allocated memory"
         )
 
-    if use_hugepages:
+    if use_hugepages and not use_uvm:
         l1_size_bytes = int(args.l1_size_gb * (1 << 30))
         total_hugepage_bytes = l1_size_bytes + spdk_hugepage_mb * 1024 * 1024
         try:
@@ -1498,6 +1541,7 @@ def parse_args_to_config(
             init_size_in_bytes=int(args.l1_init_size_gb * (1 << 30)),
             align_bytes=args.l1_align_bytes,
             use_hugepages=use_hugepages,
+            use_uvm=use_uvm,
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
@@ -1510,6 +1554,7 @@ def parse_args_to_config(
             align_bytes=args.l1_align_bytes,
             shm_name=shm_name,
             use_hugepages=use_hugepages,
+            use_uvm=use_uvm,
             devdax_path=args.l1_devdax_path,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,

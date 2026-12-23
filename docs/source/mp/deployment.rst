@@ -388,9 +388,8 @@ server offers workers one of two engine-driven transports:
    ``--shm-name`` is accepted but ignored: the server logs
    ``--shm-name '...' is set but SHM transfer is disabled`` and workers use
    the inline path.  ``--shm-name`` is **mutually exclusive** with
-   ``--l1-devdax-path`` and with ``--l1-use-hugepages``: either combination
-   is rejected with a ``ValueError`` during config validation, so leave
-   ``--shm-name`` at ``""`` for those backends.  See
+   ``--l1-devdax-path``, ``--l1-use-hugepages``, and ``--l1-use-uvm``.
+   Leave ``--shm-name`` at ``""`` for those backends. See
    :ref:`mp/configuration:L1 Memory Manager`.
 
    Confirm the active transport in the vLLM worker log.  The worker creates

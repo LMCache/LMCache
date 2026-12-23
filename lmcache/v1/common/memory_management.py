@@ -170,6 +170,9 @@ class MemoryObj(metaclass=abc.ABCMeta):
     # subclasses should expose raw_data differently
     raw_data: Any
 
+    # Process-local property of the backing allocation, never serialized.
+    is_managed: bool = False
+
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
         self._l1_manager_id: L1ManagerId | None = None
