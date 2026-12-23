@@ -329,9 +329,17 @@ class MultiRoundChatWorkload(BaseWorkload):
                 self._progress_monitor.log_message(f"Dispatch task failed: {exc}")
 
     def on_request_finished(self, request_id: str, output: str) -> None:
-        """Record the response in the session's conversation history."""
+        """Record a successful response or release the session on failure.
+
+        Failed requests complete with an empty output; they must not leave an empty
+        assistant turn in the conversation history.
+        """
         info = self._pending_info.pop(request_id, None)
         if info is None:
             return  # warmup request or already processed
         session_id, query = info
-        self._sessions[session_id].record_answer(query, output)
+        session = self._sessions[session_id]
+        if not output:
+            session.in_flight = False
+            return
+        session.record_answer(query, output)
