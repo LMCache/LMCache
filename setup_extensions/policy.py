@@ -7,8 +7,9 @@ and drives the common C++ + platform extension build pipeline.
 """
 
 # Standard
+from enum import Enum
 from types import ModuleType
-from typing import Callable, Iterator, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeVar, Union
 import importlib
 import inspect
 import pkgutil
@@ -16,10 +17,14 @@ import sys
 
 # First Party
 from setup_extensions.build_profiles import BuildProfile
-from setup_extensions.common_cpp import build_common_cpp
+from setup_extensions.common_cpp import COMMON_EXTENSIONS, _build_common_cpp
 from setup_extensions.storage_backend_profiles import (  # noqa: E402
     StorageBackendProfile,
 )
+
+if TYPE_CHECKING:
+    # Third Party
+    from setuptools.extension import Extension
 
 # ---------------------------------------------------------------------------
 # Generic subclass discovery (filesystem-based, from _discovery.py)
@@ -124,6 +129,13 @@ def _discover_storage_backends() -> list[StorageBackendProfile]:
 # ---------------------------------------------------------------------------
 
 
+class _DistributionTarget(Enum):
+    """Wheel contents, independent of the hardware build profile."""
+
+    FULL = "full"
+    CLIENT = "client"
+
+
 class BuildPolicy:
     """Selects and builds extensions using platform-aware build profiles.
 
@@ -203,30 +215,7 @@ class BuildPolicy:
         Returns:
             ``(ext_modules, cmdclass, requirements_file)`` tuple.
         """
-        if BuildProfile.is_building_sdist():
-            print("Not building extensions for sdist")
-            return [], {}, None
-
-        if BuildProfile.is_native_ext_disabled():
-            return [], {}, None
-
-        # ---- build common C++ extensions ----
-        ext_modules, cmdclass = build_common_cpp(profile)
-
-        # ---- build profile-specific extensions ----
-        if profile and not BuildProfile.is_gpu_ext_disabled():
-            em, cc = profile.build()
-            ext_modules.extend(em)
-            cmdclass.update(cc)
-
-        # ---- build optional storage backends ----
-        storage_flags = profile.default_cxx_flags() if profile else []
-        ext_modules.extend(BuildPolicy.collect_storage_backends(storage_flags))
-
-        # ---- requirements ----
-        req_file = profile.requirements_file() if profile else None
-
-        return ext_modules, cmdclass, req_file
+        return BuildPolicy._collect_extensions(profile, _DistributionTarget.FULL)
 
     @staticmethod
     def collect_client_extensions(
@@ -245,12 +234,10 @@ class BuildPolicy:
         Returns:
             ``(ext_modules, cmdclass)`` tuple.
         """
-        if BuildProfile.is_building_sdist() or BuildProfile.is_native_ext_disabled():
-            return [], {}
-
-        ext_modules, cmdclass = build_common_cpp(profile)
-        native = [ext for ext in ext_modules if ext.name == "lmcache.lmcache_native"]
-        return native, cmdclass
+        ext_modules, cmdclass, _ = BuildPolicy._collect_extensions(
+            profile, _DistributionTarget.CLIENT
+        )
+        return ext_modules, cmdclass
 
     @staticmethod
     def collect_storage_backends(
@@ -271,3 +258,44 @@ class BuildPolicy:
                 print("Auto-detected storage backend: %s" % s.name)
                 ext_modules.extend(s.build(extra_cxx_flags))
         return ext_modules
+
+    @staticmethod
+    def _collect_extensions(
+        profile: BuildProfile | None,
+        target: _DistributionTarget,
+    ) -> tuple[list["Extension"], dict[str, type], str | None]:
+        """Collect the common, device and storage extensions for a distribution.
+
+        Args:
+            profile: Resolved hardware profile, or ``None``.
+            target: Full or client wheel distribution.
+
+        Returns:
+            ``(ext_modules, cmdclass, requirements_file)`` tuple.
+        """
+        if BuildProfile.is_building_sdist():
+            if target is _DistributionTarget.FULL:
+                print("Not building extensions for sdist")
+            return [], {}, None
+
+        if BuildProfile.is_native_ext_disabled():
+            return [], {}, None
+
+        specs = COMMON_EXTENSIONS
+        if target is _DistributionTarget.CLIENT:
+            specs = [spec for spec in specs if spec.name == "lmcache_native"]
+        ext_modules, cmdclass = _build_common_cpp(profile, specs)
+
+        if target is _DistributionTarget.CLIENT:
+            return ext_modules, cmdclass, None
+
+        if profile and not BuildProfile.is_gpu_ext_disabled():
+            em, cc = profile.build()
+            ext_modules.extend(em)
+            cmdclass.update(cc)
+
+        storage_flags = profile.default_cxx_flags() if profile else []
+        ext_modules.extend(BuildPolicy.collect_storage_backends(storage_flags))
+
+        req_file = profile.requirements_file() if profile else None
+        return ext_modules, cmdclass, req_file
