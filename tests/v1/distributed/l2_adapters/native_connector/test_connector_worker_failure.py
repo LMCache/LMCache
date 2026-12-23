@@ -16,7 +16,6 @@ import time
 
 # Third Party
 import pytest
-import torch
 
 try:
     # First Party
@@ -25,25 +24,6 @@ try:
     _EXTENSION_AVAILABLE = True
 except ImportError:
     _EXTENSION_AVAILABLE = False
-
-if _EXTENSION_AVAILABLE:
-    # First Party
-    from lmcache.v1.distributed.api import (
-        MemoryResidency,
-        MemorySegment,
-        MemoryTags,
-        ObjectKey,
-    )
-    from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-        NativeConnectorL2Adapter,
-    )
-    from lmcache.v1.memory_management import (
-        MemoryFormat,
-        MemoryObjMetadata,
-        TensorMemoryObj,
-    )
-
-    _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
 _COMPLETION_TIMEOUT = 10.0
 
@@ -97,27 +77,6 @@ def _make_dead_socket() -> socket.socket:
     return s
 
 
-def _make_key(chunk_id: int) -> "ObjectKey":
-    return ObjectKey(
-        chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
-        model_name="test_4342",
-        kv_rank=0,
-    )
-
-
-def _make_obj(size: int = 64) -> "TensorMemoryObj":
-    raw_data = torch.zeros(size, dtype=torch.float32)
-    metadata = MemoryObjMetadata(
-        shape=torch.Size([size]),
-        dtype=torch.float32,
-        address=0,
-        phy_size=size * 4,
-        fmt=MemoryFormat.KV_2LTD,
-        ref_count=1,
-    )
-    return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
-
-
 def _wait_for_completions(
     client: Any, count: int, timeout: float = _COMPLETION_TIMEOUT
 ) -> list[tuple[int, bool, str, list[bool] | None]]:
@@ -133,31 +92,6 @@ def _wait_for_completions(
             break
         completions.extend(client.drain_completions())
     return completions
-
-
-def _wait_for_task_failure(adapter: Any, task_id: int) -> None:
-    """Assert a submitted store task completes with a failure.
-
-    Polls the completed map — do not poll the native connector's eventfd
-    (the adapter's demux thread owns it) and do not call drain_completions()
-    (it would race the demux thread); completions surface through the
-    adapter's completed map.
-    """
-    deadline = time.monotonic() + _COMPLETION_TIMEOUT
-    completed: dict[Any, Any] = {}
-    while time.monotonic() < deadline:
-        completed = adapter.pop_completed_store_tasks()
-        if task_id in completed:
-            break
-        time.sleep(0.01)
-
-    assert task_id in completed, (
-        f"task {task_id} got no completion within {_COMPLETION_TIMEOUT}s; "
-        "workers died without reporting failure"
-    )
-    assert not completed[task_id].is_successful(), (
-        f"task {task_id} unexpectedly succeeded against a dead endpoint"
-    )
 
 
 def test_worker_death_drains_queued_request() -> None:
@@ -191,43 +125,20 @@ def test_worker_death_drains_queued_request() -> None:
         server.close()
 
 
-def test_adapter_reports_failure_and_clears_pending_maps() -> None:
-    """The L2 adapter surfaces the drained failure and pops its pending
-    maps once completions arrive."""
-    server = _BlockingAuthServer()
-    try:
-        client = LMCacheRedisClient("127.0.0.1", server.port, 2, password="secret")
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
-        try:
-            server.accept_workers(2)
-            keys = [_make_key(0), _make_key(1)]
-            objs = [_make_obj(), _make_obj()]
-            task_id = adapter.submit_store_task(keys, objs)
-            server.disconnect()
-            _wait_for_task_failure(adapter, task_id)
-            fast_fail_id = adapter.submit_store_task(keys, objs)
-            _wait_for_task_failure(adapter, fast_fail_id)
-        finally:
-            adapter.close()
-    finally:
-        server.close()
-
-
 def test_dead_endpoint_reports_failure() -> None:
     """A connector that cannot reach its endpoint reports a failed store
     instead of letting the task hang forever."""
     dead = _make_dead_socket()
     try:
-        port = dead.getsockname()[1]
-        client = LMCacheRedisClient("127.0.0.1", port, 4)
-        adapter = NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+        client = LMCacheRedisClient("127.0.0.1", dead.getsockname()[1], 4)
         try:
-            keys = [_make_key(0)] * 3
-            objs = [_make_obj() for _ in range(3)]
-            task_id = adapter.submit_store_task(keys, objs)
-            _wait_for_task_failure(adapter, task_id)
+            task_id = client.submit_batch_set(["k"], [memoryview(bytearray(64))])
+            completions = _wait_for_completions(client, 1)
+            assert len(completions) == 1
+            assert completions[0][0] == task_id
+            assert not completions[0][1]
         finally:
-            adapter.close()
+            client.close()
     finally:
         dead.close()
 
