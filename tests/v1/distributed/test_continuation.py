@@ -2,6 +2,7 @@
 """A global hit must not mask a stale, partial or damaged continuation."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 # Third Party
@@ -62,3 +63,39 @@ def test_checkpoint_requires_trusted_complete_producer() -> None:
         replace(boundary, components=(part, part))
     with pytest.raises(ValueError):
         replace(boundary, tokens=7)
+
+
+def test_parallel_mixed_restore() -> None:
+    """Verify retained and fetched shards as one generation, or fail together."""
+    parts = tuple(Component(name, 0, 0, 32, "u8") for name in ("global", "state"))
+    keep, load = parts
+    boundary = Boundary("ns", "exec", "ids", 32, "v1", parts)
+    data = {keep: b"k" * 4096, load: b"s" * 4096}
+    checkpoint = Checkpoint.capture(boundary, data, provenance="exact")
+    fetched = {checkpoint.key(load): data[load]}
+    resident = {keep: data[keep]}
+    with ThreadPoolExecutor(2) as pool:
+        assert (
+            checkpoint.restore(boundary, fetched, resident=resident, workers=pool)
+            == data
+        )
+        for retained, remote in (
+            ({}, fetched),
+            (resident, {}),
+            ({keep: b"x" * 4096}, fetched),
+            (resident, {checkpoint.key(load): b"x" * 4096}),
+            ({keep: bytearray(data[keep])}, fetched),
+            (resident, {**fetched, checkpoint.key(keep): data[keep]}),
+            ({**resident, replace(keep, rank=1): data[keep]}, fetched),
+        ):
+            with pytest.raises(RestoreMiss):
+                checkpoint.restore(boundary, remote, resident=retained, workers=pool)
+        with pytest.raises(RestoreMiss):
+            checkpoint.restore(
+                replace(boundary, generation="v2"),
+                fetched,
+                resident=resident,
+                workers=pool,
+            )
+        assert checkpoint.restore(boundary, {}, resident=data, workers=pool) == data
+    assert checkpoint.restore(boundary, fetched, resident=resident) == data

@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from functools import cached_property
 import hashlib
@@ -100,21 +101,52 @@ class Checkpoint:
         ).digest()
 
     def restore(
-        self, expected: Boundary, fetched: Mapping[bytes, bytes]
+        self,
+        expected: Boundary,
+        fetched: Mapping[bytes, bytes],
+        *,
+        resident: Mapping[Component, bytes] | None = None,
+        workers: ThreadPoolExecutor | None = None,
     ) -> dict[Component, bytes]:
-        """Check fetched bytes against the expected boundary or raise RestoreMiss."""
-        if self.boundary != expected or len(self.fingerprints) != len(
-            expected.components
-        ):
+        """Verify the union of retained and fetched state before returning it.
+
+        Args:
+            expected: Independently derived execution boundary.
+            fetched: Immutable snapshots indexed by storage key.
+            resident: Immutable snapshots of shards still in the engine.
+            workers: Optional caller-owned pool for parallel verification.
+                Call from outside that pool so verification can make progress.
+
+        Returns:
+            All verified shards in producer order.
+
+        Raises:
+            RestoreMiss: Stale, incomplete, ambiguous or corrupt state.
+        """
+        parts = expected.components
+        if self.boundary != expected or len(self.fingerprints) != len(parts):
             raise RestoreMiss("Unexpected checkpoint identity")
-        result = {}
-        for part, fingerprint in zip(
-            expected.components, self.fingerprints, strict=True
-        ):
-            value = fetched.get(self.key(part))
-            if value is None or _fingerprint(value) != fingerprint:
-                raise RestoreMiss(
-                    f"Missing or corrupt shard {part.group} rank {part.rank}"
-                )
+        local = {} if resident is None else dict(resident)
+        if local.keys() - set(parts):
+            raise RestoreMiss("Unexpected resident shard")
+        result: dict[Component, bytes] = {}
+        for part in parts:
+            key = self.key(part)
+            if part in local and key in fetched:
+                raise RestoreMiss("Ambiguous continuation shard")
+            value = local[part] if part in local else fetched.get(key)
+            if value is None:
+                raise RestoreMiss(f"Missing shard {part.group} rank {part.rank}")
             result[part] = value
+
+        # Hash the same immutable objects we return. A caller may release
+        # or repopulate its storage mapping while these checks run.
+        checks = (
+            map(_fingerprint, result.values())
+            if workers is None
+            else workers.map(_fingerprint, result.values())
+        )
+        for part, actual, wanted in zip(parts, checks, self.fingerprints, strict=True):
+            if actual != wanted:
+                raise RestoreMiss(f"Corrupt shard {part.group} rank {part.rank}")
         return result
