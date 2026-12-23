@@ -433,3 +433,79 @@ def test_declined_restore_hides_sparse_junction():
         512,
         0,
     )
+
+
+class LocalManager:
+    empty_kv_cache_blocks = ()
+
+    def prefix_cache_lookup_enabled(self, request):
+        return request.enabled
+
+    def get_computed_blocks(self, request, max_cache_hit_length=None):
+        return ("native", request.hit, 64)
+
+
+class LocalRequest:
+    enabled = True
+    hit = 512
+
+    def get_max_cache_hit_length(self):
+        return 512
+
+
+def test_scheduler_scope(tmp_path):
+    # First Party
+    from lmcache.integration.vllm.experimental.adaptive_restore import (
+        _bind_lookup,
+        _Plan,
+    )
+
+    manager, target, selected = LocalManager(), Target(), LocalRequest()
+
+    def choose(req):
+        if req is selected:
+            return _Plan(BOUNDARY, CP, frozenset({KEEP}), target.reserve)
+        return None
+
+    with _bind_lookup(manager, policy(tmp_path), choose, world_size=1):
+        assert manager.get_computed_blocks(LocalRequest()) == ("native", 512, 64)
+        assert not target.published
+        assert manager.get_computed_blocks(selected) == ("native", 512, 64)
+        assert target.published == [{LOAD: DATA[LOAD]}]
+        target.raw.clear()
+        assert manager.get_computed_blocks(selected) == ((), 0, 0)
+    assert manager.get_computed_blocks(selected) == ("native", 512, 64)
+
+
+def test_scheduler_guardrails(tmp_path):
+    # First Party
+    from lmcache.integration.vllm.experimental.adaptive_restore import (
+        _bind_lookup,
+        _Plan,
+    )
+
+    manager, target, req = LocalManager(), Target(), LocalRequest()
+    report = policy(tmp_path)
+
+    def choose(req):
+        return _Plan(BOUNDARY, CP, frozenset({KEEP}), target.reserve)
+
+    with pytest.raises(ValueError):
+        with _bind_lookup(manager, report, choose, world_size=2):
+            pytest.fail("bound parallel lookup")
+    with pytest.raises(ZeroDivisionError):
+        with _bind_lookup(manager, report, choose, world_size=1):
+            with pytest.raises(RuntimeError):
+                with _bind_lookup(manager, report, choose, world_size=1):
+                    pytest.fail("double bind")
+            with ThreadPoolExecutor(1) as peer, pytest.raises(RuntimeError):
+                peer.submit(manager.get_computed_blocks, req).result()
+            assert manager.get_computed_blocks(req, 511) == ((), 0, 0)
+            req.enabled = False
+            manager.get_computed_blocks(req)
+            assert target.reads == 0
+            req.enabled = True
+            req.hit = 256
+            assert manager.get_computed_blocks(req) == ((), 0, 0)
+            raise ZeroDivisionError
+    assert manager.get_computed_blocks(req) == ("native", 256, 64)

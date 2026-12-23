@@ -5,7 +5,7 @@
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 import hashlib
 import json
@@ -288,3 +288,74 @@ def resolve_lookup(
     if not restored:
         return manager.empty_kv_cache_blocks, 0, 0
     return lookup()
+
+
+@dataclass(frozen=True)
+class _Plan:
+    expected: Boundary
+    checkpoint: Checkpoint
+    retained: frozenset[Component]
+    reserve: Callable[[], AbstractContextManager[Reservation]]
+    queue_us: int = 0
+
+
+@contextmanager
+def _bind_lookup(
+    manager: Any,
+    report: PIAReport,
+    select: Callable[[Any], _Plan | None],
+    *,
+    world_size: int,
+) -> Iterator[AdaptiveRestore]:
+    """Bind one scheduler thread and restore its lookup on exit.
+
+    Only selected, eligible requests may stage. Return a cold tuple for
+    an inexact or rejected restore. Never bind a parallel or nested owner.
+    """
+    if type(world_size) is not int or world_size != 1:
+        raise ValueError("Require an exclusive single-rank scheduler")
+    original = manager.get_computed_blocks
+    if getattr(original, "_continuation_owner", False):
+        raise RuntimeError("Scheduler already bound")
+    overridden = "get_computed_blocks" in vars(manager)
+    owner = threading.current_thread()
+    connector = AdaptiveRestore(report, world_size=world_size)
+
+    def lookup(
+        request: Any, max_cache_hit_length: int | None = None
+    ) -> tuple[Any, int, int]:
+        if threading.current_thread() is not owner:
+            raise RuntimeError("Lookup outside scheduler thread")
+        if not manager.prefix_cache_lookup_enabled(request):
+            return original(request, max_cache_hit_length)
+        plan = select(request)
+        if plan is None:
+            return original(request, max_cache_hit_length)
+        limit = request.get_max_cache_hit_length()
+        if max_cache_hit_length is not None:
+            limit = min(limit, max_cache_hit_length)
+        hit = plan.expected.tokens
+        restored = hit <= limit and connector.try_restore(
+            plan.expected,
+            plan.checkpoint,
+            plan.retained,
+            plan.reserve,
+            queue_us=plan.queue_us,
+        )
+        blocks, tokens, boundary = resolve_lookup(
+            manager, restored, lambda: original(request, hit)
+        )
+        if tokens != hit:
+            return manager.empty_kv_cache_blocks, 0, 0
+        return blocks, tokens, boundary
+
+    vars(lookup)["_continuation_owner"] = True
+    manager.get_computed_blocks = lookup
+    try:
+        yield connector
+    finally:
+        connector.cancel()
+        if overridden:
+            manager.get_computed_blocks = original
+        else:
+            del manager.get_computed_blocks

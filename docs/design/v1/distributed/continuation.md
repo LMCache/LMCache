@@ -106,4 +106,16 @@ Capture `execution`, `layout` (from `layout_digest`), `tokens`,
 `fetch_bytes` and `pairs_us` for each bucket. Each pair is
 `[restore_us, recompute_us]`. A new report needs a new operator pin.
 Keep the source observations and validate the policy on separate
-requests before enabling it. This API does not install scheduler hooks.
+requests before enabling it. The default path installs no scheduler hooks.
+
+## Controlled scheduler integration
+
+The experimental engine harness binds the three-result lookup for the
+lifetime of one scheduler. The scheduler owns the block pool exclusively.
+Only bind an in-process engine without an external connector. Reject a
+parallel engine before installing anything. A trusted selector returns
+no plan for unrelated traffic, or a plan for the current request and
+its independently expected checkpoint. On any selected miss, including a
+hit shorter or longer than expected, schedule a cold prefill. Respect the
+engine's own lookup limit and skip flags. Restore the original method
+on scope exit. The harness does not change MP connector configuration.
