@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
 import ctypes
+import fcntl
 import os
 
 # Third Party
@@ -149,6 +150,8 @@ def _mock_slab_fs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     closed_fds: list[int] = []
     next_fd = iter((10, 11, 12))
     monkeypatch.setattr(os, "makedirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fcntl, "flock", lambda *_a: None)
+    monkeypatch.setattr(os, "ftruncate", lambda *_a: None)
     monkeypatch.setattr(os, "posix_fallocate", lambda *a: None, raising=False)
     monkeypatch.setattr(os, "open", lambda *_a, **_kw: next(next_fd))
     monkeypatch.setattr(os, "close", closed_fds.append)
@@ -492,7 +495,7 @@ class TestNDSHandleIO:
         assert sub.bytes_done == 8192
         assert fake_lib.calls[-1] == (
             f"{operation}_async",
-            11,
+            handle.fd,
             0x200000,
             8192,
             4096,
