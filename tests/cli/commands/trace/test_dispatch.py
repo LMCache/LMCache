@@ -47,6 +47,9 @@ class _FakeSM:
     def finish_write(self, **kw: Any) -> None:
         self.calls.append(("finish_write", kw))
 
+    def abort_write(self, **kw: Any) -> None:
+        self.calls.append(("abort_write", kw))
+
     def submit_prefetch_task(self, **kw: Any) -> None:
         self.calls.append(("submit_prefetch_task", kw))
 
@@ -97,6 +100,7 @@ class TestDefaultDispatcher:
         expected = {
             f"{_SM_PREFIX}.reserve_write",
             f"{_SM_PREFIX}.finish_write",
+            f"{_SM_PREFIX}.abort_write",
             f"{_SM_PREFIX}.submit_prefetch_task",
             f"{_SM_PREFIX}.finish_read",
             f"{_SM_PREFIX}.finish_read_prefetched",
@@ -131,7 +135,10 @@ class TestDefaultDispatcher:
             ),
         ]
 
-    def test_finish_write_carries_owners_from_the_replayed_reservation(self):
+    @pytest.mark.parametrize("operation", ["finish_write", "abort_write"])
+    def test_write_completion_carries_owners_from_replayed_reservation(
+        self, operation: str
+    ) -> None:
         sm = _FakeSM(owner=7)
         ctx = ReplayContext(sm=sm)
         d = build_default_dispatcher()
@@ -140,27 +147,37 @@ class TestDefaultDispatcher:
             ctx,
             {"keys": [_key(1), _key(2)], "layout_desc": "LAYOUT"},
         )
-        d.dispatch(f"{_SM_PREFIX}.finish_write", ctx, {"keys": [_key(1), _key(2)]})
+        d.dispatch(f"{_SM_PREFIX}.{operation}", ctx, {"keys": [_key(1), _key(2)]})
         assert sm.calls[-1] == (
-            "finish_write",
+            operation,
             {"keys": [_key(1), _key(2)], "l1_owners": {_key(1): 7, _key(2): 7}},
         )
         assert ctx.write_owners == {}
 
-    def test_overlapping_writers_of_one_key_each_finish_their_own_write(self):
+    @pytest.mark.parametrize("first_completion", ["finish_write", "abort_write"])
+    def test_overlapping_writers_complete_only_their_own_write(
+        self, first_completion: str
+    ) -> None:
         sm = _FakeSM(owner=7)
         ctx = ReplayContext(sm=sm)
         d = build_default_dispatcher()
-        for name in ("reserve_write", "finish_write"):
-            for tag in ("a", "b"):
-                args = {"keys": [_key(1)], "writer_tag": tag}
-                d.dispatch(f"{_SM_PREFIX}.{name}", ctx, args)
+        operations = ((first_completion, "a"), ("finish_write", "b"))
+        for _, tag in operations:
+            d.dispatch(
+                f"{_SM_PREFIX}.reserve_write",
+                ctx,
+                {"keys": [_key(1)], "writer_tag": tag},
+            )
+        for name, tag in operations:
+            d.dispatch(
+                f"{_SM_PREFIX}.{name}", ctx, {"keys": [_key(1)], "writer_tag": tag}
+            )
         assert sm.calls[2:] == [
             (
-                "finish_write",
+                name,
                 {"keys": [_key(1)], "l1_owners": {_key(1): 7}, "writer_tag": tag},
             )
-            for tag in ("a", "b")
+            for name, tag in operations
         ]
 
     def test_finish_write_without_reservation_is_warning_only(self):

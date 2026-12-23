@@ -212,6 +212,16 @@ def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         ctx: Active replay context.
         args: Decoded record arguments.  Must contain ``"keys"``.
     """
+    _complete_write(ctx, args, "finish_write")
+
+
+def _abort_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Replay a staging discard using owners from the replay target."""
+    _complete_write(ctx, args, "abort_write")
+
+
+def _complete_write(ctx: ReplayContext, args: dict[str, Any], method: str) -> None:
+    """Consume the owners of the named completion's replayed reservations."""
     keys = args["keys"]
     writer_tag = args.get("writer_tag")
     owners = {
@@ -221,13 +231,18 @@ def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
     }
     if len(owners) != len(keys):
         logger.warning(
-            "trace replay: finish_write with no matching reserve_write for "
-            "%d of %d keys; finishing the rest",
+            "trace replay: %s with no matching reserve_write for "
+            "%d of %d keys; completing the rest",
+            method,
             len(keys) - len(owners),
             len(keys),
         )
     if owners:
-        ctx.sm.finish_write(**{**args, "keys": list(owners)}, l1_owners=owners)
+        completion_args = {**args, "keys": list(owners)}
+        if method == "abort_write":
+            ctx.sm.abort_write(**completion_args, l1_owners=owners)
+        else:
+            ctx.sm.finish_write(**completion_args, l1_owners=owners)
 
 
 def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
@@ -317,6 +332,7 @@ def build_default_dispatcher() -> CallDispatcher:
 
     * ``StorageManager.reserve_write``
     * ``StorageManager.finish_write``
+    * ``StorageManager.abort_write``
     * ``StorageManager.submit_prefetch_task``
     * ``StorageManager.finish_read`` (also under its former qualname
       ``StorageManager.finish_read_prefetched``, so older traces replay)
@@ -340,6 +356,7 @@ def build_default_dispatcher() -> CallDispatcher:
     )
     dispatcher.register(f"{_SM_PREFIX}.reserve_write", _reserve_write)
     dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
+    dispatcher.register(f"{_SM_PREFIX}.abort_write", _abort_write)
     # Older trace files record reads as a context manager StorageManager no
     # longer has; keep them replayable.
     dispatcher.register(

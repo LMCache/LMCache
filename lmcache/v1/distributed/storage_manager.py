@@ -320,6 +320,55 @@ class StorageManager:
                 registered or not allowed, or did not place every key exactly
                 once.
         """
+        result, owners = self._reserve_write_with_status(
+            keys, layout_desc, is_temporary, allowed_l1_memory_tags, writer_tag
+        )
+        objects = {key: obj for key, (_, obj) in result.items() if obj is not None}
+        return objects, owners
+
+    @enable_tracing(
+        qualname="lmcache.v1.distributed.storage_manager.StorageManager.reserve_write"
+    )
+    def reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool = False,
+        *,
+        allowed_l1_memory_tags: frozenset[MemoryTags] | None = None,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
+    ) -> tuple[dict[ObjectKey, L1OperationResult], dict[ObjectKey, L1ManagerId]]:
+        """Reserve staging objects and retain the outcome for every key.
+
+        Args:
+            keys: Object keys to reserve in request order.
+            layout_desc: Layout of each object.
+            is_temporary: Delete objects after their last read and skip L2 offload.
+            allowed_l1_memory_tags: Limit placement to L1s with these tags.
+                None allows all managers.
+            writer_tag: Writer identity to reuse at completion.
+
+        Returns:
+            Each requested key's L1 status and optional staging object, and
+            the placement owner for each successful reservation.
+
+        Raises:
+            ValueError: The write policy did not assign every key exactly once
+                to a registered L1 manager.
+        """
+        return self._reserve_write_with_status(
+            keys, layout_desc, is_temporary, allowed_l1_memory_tags, writer_tag
+        )
+
+    def _reserve_write_with_status(
+        self,
+        keys: list[ObjectKey],
+        layout_desc: MemoryLayoutDesc,
+        is_temporary: bool,
+        allowed_l1_memory_tags: frozenset[MemoryTags] | None,
+        writer_tag: str,
+    ) -> tuple[dict[ObjectKey, L1OperationResult], dict[ObjectKey, L1ManagerId]]:
+        """Apply write placement and publish outcomes in request order."""
         candidates = [
             m
             for m in self._l1_managers
@@ -349,9 +398,7 @@ class StorageManager:
             )
 
         # Report in request order, whatever grouping the policy chose.
-        result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}
-        owners = {k: target_of[k] for k in result}
-        successful_keys = list(result.keys())
+        successful_keys = [k for k in keys if reserve_result[k][1] is not None]
         failed_keys = [k for k in keys if reserve_result[k][1] is None]
         self._event_bus.publish(
             Event(
@@ -372,7 +419,10 @@ class StorageManager:
                 )
             )
 
-        return result, owners
+        return (
+            {key: reserve_result[key] for key in keys},
+            {key: target_of[key] for key in successful_keys},
+        )
 
     @enable_tracing(redact=("l1_owners",))
     def finish_write(
@@ -419,6 +469,7 @@ class StorageManager:
 
         # TODO: global key states update
 
+    @enable_tracing(redact=("l1_owners",))
     def abort_write(
         self,
         keys: list[ObjectKey],

@@ -3,6 +3,7 @@
 
 # Standard
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.cli.commands.trace._driver import StorageReplayDriver
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
@@ -28,9 +30,14 @@ from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.mp_observability.trace.codecs import decode_args
+from lmcache.v1.mp_observability.trace.reader import TraceReader
+from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
+import lmcache.v1.mp_observability.event_bus as event_bus_module
 
 
 @pytest.mark.parametrize("owner_count", [1, 2])
@@ -38,11 +45,12 @@ from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
 @pytest.mark.parametrize("unfull", [False, True])
 def test_store_owner_callback_round_trip(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     owner_count: int,
     failure: Literal["none", "copy"],
     unfull: bool,
 ) -> None:
-    """Real reservations survive serialization and finish only after dispatch.
+    """Real reservations finish after dispatch and failed STOREs replay safely.
 
     Only pinned-memory and device calls are replaced; this is a CPU contract
     test, not a CUDA ordering test. Existing native tests cover device ordering.
@@ -67,15 +75,14 @@ def test_store_owner_callback_round_trip(
         )
     )
     configs = [replace(config, tag=f"l1-{index}") for index in range(owner_count)]
-    storage = StorageManager(
-        StorageManagerConfig(
-            l1_manager_config=configs[0],
-            eviction_config=EvictionConfig(eviction_policy="noop"),
-            l2_adapter_config=L2AdaptersConfig(adapters=[]),
-            l1_manager_configs=configs,
-            write_policy=ROUND_ROBIN_WRITE_POLICY,
-        )
+    storage_config = StorageManagerConfig(
+        l1_manager_config=configs[0],
+        eviction_config=EvictionConfig(eviction_policy="noop"),
+        l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        l1_manager_configs=configs,
+        write_policy=ROUND_ROBIN_WRITE_POLICY,
     )
+    storage = StorageManager(storage_config)
     managers = tuple(cast(BaseL1Manager, m) for m in storage.l1_managers())
     queued: list[tuple[str, bytes]] = []
     order: list[str] = []
@@ -161,6 +168,14 @@ def test_store_owner_callback_round_trip(
         event_backend=backend,
     )
     monkeypatch.setattr(module, "get_and_touch_context_entry", lambda _: entry)
+    trace_path = str(tmp_path / "store.lct")
+    bus = EventBus(EventBusConfig(enabled=True))
+    if failure == "copy":
+        monkeypatch.setattr(event_bus_module, "_global_bus", bus)
+        recorder = StorageTraceRecorder(trace_path)
+        recorder.attach_storage_config(storage_config)
+        bus.register_subscriber(recorder)
+        bus.start()
     try:
         _, succeeded = module.store(
             cast(
@@ -221,9 +236,48 @@ def test_store_owner_callback_round_trip(
             ] == expected
             if expected:
                 manager.finish_read(expected)
+        if not succeeded:
+            retry, owners = storage.reserve_write(keys, layout)
+            assert list(retry) == keys
+            storage.finish_write(keys, owners)
     finally:
         module.close()
+        bus.stop()
         storage.close()
+
+    if failure == "copy":
+        with TraceReader(trace_path) as reader:
+            records = list(reader.records())
+        prefix = "lmcache.v1.distributed.storage_manager.StorageManager"
+        writes = [
+            (record.qualname, args)
+            for record in records
+            if (args := decode_args(record.args))["keys"]
+        ]
+        assert [qualname for qualname, _ in writes] == [
+            f"{prefix}.reserve_write",
+            f"{prefix}.reserve_write",
+            f"{prefix}.abort_write",
+            f"{prefix}.reserve_write",
+            f"{prefix}.finish_write",
+        ]
+        abort_args = writes[2][1]
+        assert set(abort_args["keys"]) == set(keys)
+        assert "l1_owners" not in abort_args
+        with StorageReplayDriver(storage_config, trace_path) as driver:
+            result = driver.run()
+            assert result.records_failed == result.records_skipped == 0
+            assert result.records_replayed == len(records)
+            resident_keys: list[ObjectKey] = []
+            for manager in driver.storage_manager.l1_managers():
+                hits = [
+                    key
+                    for key, (status, _) in manager.reserve_read(keys).items()
+                    if status == L1Error.SUCCESS
+                ]
+                resident_keys.extend(hits)
+                manager.finish_read(hits)
+            assert set(resident_keys) == set(keys)
 
 
 @pytest.mark.parametrize("owner_count", [1, 2])
