@@ -310,7 +310,8 @@ def _bind_lookup(
     """Bind one scheduler thread and restore its lookup on exit.
 
     Only selected, eligible requests may stage. Return a cold tuple for
-    an inexact or rejected restore. Never bind a parallel or nested owner.
+    an inexact or rejected restore or a selector raising RestoreMiss.
+    Never bind a parallel or nested owner.
     """
     if type(world_size) is not int or world_size != 1:
         raise ValueError("Require an exclusive single-rank scheduler")
@@ -328,7 +329,10 @@ def _bind_lookup(
             raise RuntimeError("Lookup outside scheduler thread")
         if not manager.prefix_cache_lookup_enabled(request):
             return original(request, max_cache_hit_length)
-        plan = select(request)
+        try:
+            plan = select(request)
+        except RestoreMiss:
+            return manager.empty_kv_cache_blocks, 0, 0
         if plan is None:
             return original(request, max_cache_hit_length)
         limit = request.get_max_cache_hit_length()

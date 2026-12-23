@@ -55,28 +55,42 @@ integration continues to recompute even when the report is pinned.
 
 ```python
 from lmcache.integration.vllm.experimental.adaptive_restore import (
-    AdaptiveRestore,
     BlockReservation,
-    resolve_lookup,
+    _bind_lookup,
+    _Plan,
 )
 from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
 
 report = PIAReport.load(path, model, restore_sha256=operator_digest)
-connector = AdaptiveRestore(report, world_size=parallel_config.world_size)
 
 
-def restore_before_lookup(manager, request, expected, entry, queue_us, lookup):
-    # Run on the sole owner of the block pool and checkpoint index.
+def select(request):
+    # Application callbacks consult the trusted producer index.
+    entry = index.lookup(request)
+    if entry is None:  # unrelated traffic only
+        return None
+    expected = index.expected_boundary(request, entry)
     reservation = BlockReservation(
         pool, request, expected.tokens, entry.live_blocks, entry.ranges,
         entry.read, entry.stage,
     )
-    restored = connector.try_restore(
+    return _Plan(
         expected, entry.checkpoint, entry.resident_components,
-        reservation.reserve, queue_us=queue_us,
+        reservation.reserve, queue_us=queue_delay_us(),
     )
-    return resolve_lookup(manager, restored, lookup)
+
+
+with _bind_lookup(
+    manager, report, select, world_size=parallel_config.world_size
+) as connector:
+    run_scheduler()
 ```
+
+The private binding targets the three-result vLLM 0.35 local lookup.
+The application supplies the index, delay estimate and scheduler loop.
+The index must also identify hybrid requests whose required state is
+unavailable. Raise `RestoreMiss` for those. Returning `None` delegates to
+native prefix caching.
 
 Derive `expected` from the request and the trusted generation index.
 Include adapters, cache namespace, positional settings and all inputs
@@ -89,8 +103,8 @@ The writer takes verified bytes and destination blocks by group. It must
 synchronize device work and return readbacks of those blocks, including
 on a reused allocation. Neither callback may reenter the scheduler.
 
-Pass the original local lookup bound to the selected request as
-`lookup`. On a successful restore, run it before yielding ownership.
+After publication the binding checks the original local lookup before
+yielding ownership. A different hit length forces a cold prefill.
 On a miss return the empty block table, zero cached tokens and zero
 shared-prefix boundary. This API targets the three-result vLLM local
 lookup. A partial hybrid entry can still report a nonzero boundary

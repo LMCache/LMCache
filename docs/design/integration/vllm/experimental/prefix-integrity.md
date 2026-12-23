@@ -150,3 +150,17 @@ layout. Keep the manifest outside the tested tier. Capture only a
 known exact parent. Restore all components and verify the destination
 before resuming. On missing, stale or damaged data recompute.
 The checkpoint API alone cannot enable remote hits on a running server.
+
+### Measuring a local restore
+
+The optional `pia.json` can also carry measured restore costs. Version
+`lmcache.pia.v3` keeps the v2 recomputation policy and adds a
+`calibration` array. The MP scheduler still recomputes hybrid requests.
+The local experiment runs in a separate engine with automatic prefix
+caching enabled and no external connector.
+
+For the [calibration format and scheduler contract](../../../v1/distributed/continuation.md),
+compare repeated cold prefills with verified restores of the same
+prefix. Pin the approved file independently. Use held-out requests to
+check the choice. A stale layout, a busy queue or a failed verification
+costs a cold prefill. The local controller never enables MP writes.

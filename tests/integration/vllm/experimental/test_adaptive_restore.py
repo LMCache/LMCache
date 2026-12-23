@@ -569,3 +569,17 @@ with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as blocks:
         assert attempt(connector, reservation) is success
         assert bool(pool.get_cached_block(hashes[-1], [0, 1])) is success
         assert pool.get_num_free_blocks() == free
+
+
+def test_missing_index_entry_does_not_expose_native_hit(tmp_path):
+    # First Party
+    from lmcache.integration.vllm.experimental.adaptive_restore import _bind_lookup
+    from lmcache.v1.distributed.continuation import RestoreMiss
+
+    manager = LocalManager()
+
+    def select(request):
+        raise RestoreMiss("No trusted entry for selected request")
+
+    with _bind_lookup(manager, policy(tmp_path), select, world_size=1):
+        assert manager.get_computed_blocks(LocalRequest()) == ((), 0, 0)
