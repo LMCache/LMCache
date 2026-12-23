@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    MAINTENANCE_TOUCH_ATTRIBUTE,
     L1ManagerId,
     ObjectKey,
     PrefetchHandle,
@@ -872,20 +873,18 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return
 
-        hit_chunks = session.prefetch_hit_chunks
-        if hit_chunks <= 0:
-            return
-
-        # Refresh only the hit prefix chunks (engine-covered + retrieved).
-        # Newly stored miss chunks must not be touched here, otherwise ARC
-        # promotes one-hit cold writes from T1 to T2 on their first request.
-        chunk_hashes = [
-            TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)[:hit_chunks]
-        ]
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
         if not chunk_hashes:
             return
+        # Refresh all chunks so multi-batch stores keep suffix-first eviction
+        # order, while flagging newly stored miss chunks as maintenance touches
+        # so ARC keeps one-hit writes in T1 instead of promoting them to T2.
+        hit_chunks = min(max(0, session.prefetch_hit_chunks), len(chunk_hashes))
         obj_keys = self._all_object_keys(
-            session.lookup_ipc_key, chunk_hashes, lookup_layout=session.lookup_layout
+            session.lookup_ipc_key,
+            chunk_hashes,
+            lookup_layout=session.lookup_layout,
+            maintenance_from_chunk=hit_chunks,
         )
         self._ctx.storage_manager.touch_cached_keys(obj_keys)
 
@@ -899,6 +898,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         chunk_hashes: list[bytes],
         chunk_size: int | None = None,
         lookup_layout: LayoutDescEntry | None = None,
+        maintenance_from_chunk: int | None = None,
     ) -> list[ObjectKey]:
         """Resolve every object key of a request across all object groups.
 
@@ -907,6 +907,9 @@ class LookupModule(DiscoverableModule, EngineModule):
             chunk_hashes: Chunk hashes to resolve keys for.
             chunk_size: Effective full chunk size when resolving an
                 unfull chunk; adds it to object identity.
+            lookup_layout: Snapshot of the lookup's registered layout.
+            maintenance_from_chunk: Mark chunks at or after this chunk index
+                with :data:`MAINTENANCE_TOUCH_ATTRIBUTE`.
 
         Returns:
             The object keys of all groups and kv ranks for ``chunk_hashes``.
@@ -924,6 +927,12 @@ class LookupModule(DiscoverableModule, EngineModule):
             shard_replication_desc,
             chunk_size,
         )
+        if maintenance_from_chunk is not None and chunk_hashes:
+            num_chunks = len(chunk_hashes)
+            for group_keys in per_group:
+                keys_per_chunk = len(group_keys) // num_chunks
+                for obj_key in group_keys[maintenance_from_chunk * keys_per_chunk :]:
+                    obj_key.extra_attributes[MAINTENANCE_TOUCH_ATTRIBUTE] = True
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 
     def _register_prefetch_job(self, job: _PrefetchJob) -> None:
