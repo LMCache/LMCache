@@ -91,18 +91,6 @@ class DeviceOps:
         Subclasses override this to import their compiled module and call
         :meth:`bind_native`.  The base class is a no-op (pure torch).
         Guarded by ``_native_bound`` so it runs at most once per instance.
-        This is best effort: a missing extension leaves the torch baseline in
-        place.
-        """
-
-    def require_native(self) -> None:
-        """Require the native ops that this device's production path needs.
-
-        The base class has no compiled extension to require, so this is a
-        no-op. Backends whose production path cannot run on the torch baseline
-        override this and raise
-        :class:`~lmcache.v1.common.errors.NativeOpsUnavailableError` when the
-        extension cannot be loaded.
         """
 
     def bind_native(self, module: object, *, skip: Collection[str] = ()) -> None:

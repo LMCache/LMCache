@@ -13,7 +13,7 @@ import time
 import torch
 
 # First Party
-from lmcache import device_ops, torch_dev
+from lmcache import torch_dev
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
@@ -445,7 +445,6 @@ class LMCacheDrivenTransferModule(
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "engine_driven":
             return None
-        device_ops.require_native()
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),

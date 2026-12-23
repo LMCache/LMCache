@@ -314,19 +314,17 @@ plugins and other engine adapters are skipped at registration instead.
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The client wheel ships only ``lmcache_native``, so CUDA workers can import
-``lmcache`` without the compiled CUDA ops. The server side of the
-LMCache-driven transfer path requires them, so starting an MP server on CUDA
-without ``lmcache.cuda_ops`` fails at startup:
+``lmcache`` without the compiled CUDA ops. When ``lmcache.cuda_ops`` is not
+installed, ``CudaDeviceOps`` logs a warning and keeps the torch baseline:
 
 .. code-block:: text
 
-   ImportError: lmcache.cuda_ops is required by the LMCache-driven transfer path but could not be imported: ...
+   WARNING: lmcache.cuda_ops compiled extension not found; CudaDeviceOps stays on the torch baseline for all ops.
 
-The message includes the underlying import error, the torch version and how to
-install or rebuild the extension. The torch baseline is a development fallback,
-not a production path: set ``LMCACHE_ALLOW_TORCH_FALLBACK=1`` to keep it with a
-warning. Check that the installed wheel is the one you built, or is the flavor
-matching your PyTorch, as described below.
+An extension that is installed but fails to import raises ``ImportError`` with
+the underlying error and the PyTorch version when ``lmcache`` is imported. This
+is not the client-wheel case; check that the installed wheel matches your
+PyTorch and accelerator runtime, as described below.
 
 Native library or runtime mismatch
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA device ops binding."""
+"""CUDA device ops binding and native-extension load behavior."""
 
 # Standard
 from types import ModuleType
-from unittest.mock import Mock
-import os
 import subprocess
 import sys
 import textwrap
@@ -14,8 +12,6 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.common.errors import NativeOpsUnavailableError
-from lmcache.v1.platform.devices.cuda import device_ops
 from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
 
 
@@ -45,65 +41,97 @@ def test_cuda_device_ops_loads_cuda_ops(
     assert ops.calculate_cdf(None, 0) == "cuda-native"
 
 
-def test_missing_cuda_ops_keeps_ensure_native_best_effort(
+def test_missing_cuda_ops_keeps_baseline_working(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A missing extension leaves ensure_native on the torch baseline."""
+    """A missing extension leaves ensure_native on the working torch baseline."""
     monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
-    warning = Mock()
-    monkeypatch.setattr(device_ops.logger, "warning", warning)
 
-    CudaDeviceOps().ensure_native()
+    ops = CudaDeviceOps()
+    ops.ensure_native()
 
-    assert "torch baseline" in str(warning.call_args)
+    assert ops.pinned_registration_span(4096) == 4096
 
 
-def test_require_native_raises_without_cuda_ops(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImportError("undefined symbol: _broken_cuda_ops"),
+        ModuleNotFoundError("No module named 'missing_dep'", name="missing_dep"),
+    ],
+)
+def test_broken_cuda_ops_raises_import_error(
+    monkeypatch: pytest.MonkeyPatch, error: ImportError
 ) -> None:
-    """The server path requires the compiled extension."""
-    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
-    monkeypatch.delenv("LMCACHE_ALLOW_TORCH_FALLBACK", raising=False)
+    """An installed extension that fails to load is not treated as missing."""
 
-    with pytest.raises(NativeOpsUnavailableError, match="LMCache-driven"):
-        CudaDeviceOps().require_native()
+    class BrokenCudaOps:
+        def find_spec(self, fullname: str, path: object = None, target: object = None):
+            if fullname == "lmcache.cuda_ops":
+                raise error
+            return None
 
+    monkeypatch.delitem(sys.modules, "lmcache.cuda_ops", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [BrokenCudaOps(), *sys.meta_path])
 
-def test_require_native_honors_torch_fallback_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The development opt-in keeps the server on the torch baseline."""
-    monkeypatch.setitem(sys.modules, "lmcache.cuda_ops", None)
-    monkeypatch.setenv("LMCACHE_ALLOW_TORCH_FALLBACK", "1")
+    with pytest.raises(ImportError, match="lmcache.cuda_ops failed to import") as info:
+        CudaDeviceOps().ensure_native()
 
-    CudaDeviceOps().require_native()
+    message = str(info.value)
+    assert str(error) in message
+    assert f"torch {torch.__version__}" in message
+    assert info.value.__cause__ is error
 
 
 _IMPORT_WITHOUT_CUDA_OPS = """
 import sys
 
-class BlockCudaOps:
-    def find_spec(self, name, path=None, target=None):
-        if name == "lmcache.cuda_ops":
-            raise ImportError("cuda_ops blocked for test")
+sys.modules["lmcache.cuda_ops"] = None
+import lmcache
+
+from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
+
+assert isinstance(lmcache.device_ops, CudaDeviceOps), type(lmcache.device_ops)
+assert lmcache.device_ops.pinned_registration_span(4096) == 4096
+"""
+
+_IMPORT_WITH_BROKEN_CUDA_OPS = """
+import sys
+
+class BrokenCudaOps:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "lmcache.cuda_ops":
+            raise ImportError("undefined symbol: _broken_cuda_ops")
         return None
 
-sys.meta_path.insert(0, BlockCudaOps())
+sys.meta_path.insert(0, BrokenCudaOps())
 import lmcache
 """
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_import_without_cuda_ops_keeps_working() -> None:
-    """The client wheel imports without cuda_ops even on a CUDA worker."""
-    env = os.environ.copy()
-    env.pop("LMCACHE_ALLOW_TORCH_FALLBACK", None)
+    """The client wheel still exposes a CudaDeviceOps baseline on CUDA."""
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(_IMPORT_WITHOUT_CUDA_OPS)],
         capture_output=True,
         text=True,
         timeout=60,
-        env=env,
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_import_with_broken_cuda_ops_fails() -> None:
+    """Importing lmcache surfaces an installed extension's load error."""
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(_IMPORT_WITH_BROKEN_CUDA_OPS)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode != 0
+    assert "lmcache.cuda_ops failed to import" in result.stderr
+    assert "undefined symbol: _broken_cuda_ops" in result.stderr

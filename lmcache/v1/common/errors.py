@@ -50,17 +50,6 @@ class LMCacheTimeoutError(TimeoutError):
             _observer(self, session_id)
 
 
-class NativeOpsUnavailableError(ImportError):
-    """A device's compiled ops extension is required but cannot be loaded.
-
-    Devices whose production path needs the compiled ops raise this when the
-    extension is unavailable. Callers that require native ops must surface the
-    failure instead of falling back to the torch baseline; a device that
-    deliberately allows the baseline (for development) returns normally
-    instead of raising.
-    """
-
-
 class IrrecoverableException(Exception):
     """
     Exception raised when an irrecoverable error occurs.

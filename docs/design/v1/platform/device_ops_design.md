@@ -229,20 +229,19 @@ class CudaDeviceOps(DeviceOps):
     def ensure_native(self) -> None:
         if self._native_bound:
             return
-        self._native_bound = True
         try:
             import lmcache.cuda_ops as native
         except ImportError as exc:
-            # Best effort: the client wheel omits cuda_ops.
-            self._native_import_error = exc
-            logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
-            return
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "lmcache.cuda_ops":
+                self._native_bound = True
+                logger.warning("lmcache.cuda_ops not found; staying on torch baseline.")
+                return
+            raise ImportError(
+                "lmcache.cuda_ops failed to import: ... "
+                f"torch {torch.__version__}; rebuild the extension ..."
+            ) from exc
         self.bind_native(native)      # all CUDA/HIP native ops
-
-    def require_native(self) -> None:
-        self.ensure_native()
-        if self._native_import_error is not None and not allow_torch_fallback():
-            raise NativeOpsUnavailableError("lmcache.cuda_ops missing; ...")
+        self._native_bound = True
 ```
 
 > ROCm also builds `lmcache.cuda_ops` (via hipify) and PyTorch ROCm masquerades
@@ -488,8 +487,14 @@ try:
     device_ops = resolve_device_ops(torch_device_type)
     __all__.append("device_ops")
 except Exception as exc:
+    if torch_dev is not None:
+        raise
     logger.warning("No compute backend loaded; CLI-only mode. Reason: %s", exc)
 ```
+
+When torch is installed, failures from `resolve_device_ops` (for example an
+installed CUDA extension that cannot be loaded) propagate instead of being
+reported as CLI-only mode.
 
 `DeviceSpec.get_ops()` caches the instance, so `lmcache.device_ops` and
 `resolve_device_ops(torch_device_type)` return the same object. Runtime native

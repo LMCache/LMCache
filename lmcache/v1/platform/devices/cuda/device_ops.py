@@ -3,11 +3,10 @@
 
 :class:`CudaDeviceOps` owns CUDA-pointer tensor construction and calls
 :meth:`bind_native` in :meth:`ensure_native` to layer the compiled CUDA
-extension on top of the torch baseline. If the extension is missing,
-:meth:`ensure_native` keeps the torch baseline as a best-effort load;
-:meth:`require_native` raises
-:class:`~lmcache.v1.common.errors.NativeOpsUnavailableError` for the server
-transfer path unless ``LMCACHE_ALLOW_TORCH_FALLBACK=1`` is set.
+extension on top of the torch baseline. If the extension is not installed,
+:meth:`ensure_native` logs a warning and keeps the torch baseline. An
+installed extension that fails to import raises ``ImportError`` carrying the
+underlying error and the PyTorch version.
 """
 
 # Future
@@ -18,14 +17,12 @@ from collections.abc import Callable
 from typing import ClassVar
 import ctypes
 import math
-import os
 
 # Third Party
 import torch
 
 # First Party
 from lmcache.lmcache_native import TransferDirection
-from lmcache.v1.common.errors import NativeOpsUnavailableError
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.base.device_ops import DeviceOps
@@ -49,20 +46,6 @@ _DTYPE_TO_TYPESTR = {
 _MEMCPY_H2D = 1
 _MEMCPY_D2H = 2
 _MEMCPY_D2D = 3
-_ALLOW_TORCH_FALLBACK_ENV = "LMCACHE_ALLOW_TORCH_FALLBACK"
-
-
-def _allow_torch_fallback() -> bool:
-    """Return whether the torch fallback was explicitly allowed.
-
-    The compiled extension is required by default. Set
-    ``LMCACHE_ALLOW_TORCH_FALLBACK=1`` for development to keep the slower
-    torch baseline when ``lmcache.cuda_ops`` is missing.
-    """
-    value = os.environ.get(_ALLOW_TORCH_FALLBACK_ENV, "")
-    return value.strip().lower() in ("1", "true", "yes", "on")
-
-
 #: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
 #: ``csrc/cuda/mp_mem_kernels.cu``).
 MAX_CHUNKS_PER_LAUNCH = 4
@@ -138,7 +121,6 @@ class CudaDeviceOps(DeviceOps):
     def __init__(self) -> None:
         super().__init__()
         self._block_transfer_kernel: Callable[..., None] | None = None
-        self._native_import_error: ImportError | None = None
 
     def tensor_from_ptr(
         self,
@@ -229,47 +211,37 @@ class CudaDeviceOps(DeviceOps):
             copied += copy_size
 
     def ensure_native(self) -> None:
+        """Load ``lmcache.cuda_ops`` and bind its ops on this instance.
+
+        A missing extension keeps the torch baseline in place. An installed
+        extension that fails to import is an error.
+
+        Raises:
+            ImportError: If ``lmcache.cuda_ops`` is installed but fails to
+                import.
+        """
         if self._native_bound:
             return
         try:
             # First Party
             import lmcache.cuda_ops as native
         except ImportError as exc:
-            # Best effort: stay on the torch baseline without retrying.
-            # require_native() enforces the extension on the server path.
-            self._native_import_error = exc
-            self._native_bound = True
-            logger.warning(
-                "lmcache.cuda_ops compiled extension not found; "
-                "CudaDeviceOps stays on the torch baseline for all ops."
-            )
-            return
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "lmcache.cuda_ops":
+                self._native_bound = True
+                logger.warning(
+                    "lmcache.cuda_ops compiled extension not found; "
+                    "CudaDeviceOps stays on the torch baseline for all ops."
+                )
+                return
+            raise ImportError(
+                "lmcache.cuda_ops failed to import: "
+                f"{exc}. Install the lmcache wheel built for torch "
+                f"{torch.__version__}, or rebuild the extension "
+                "(pip install -e . --no-build-isolation)."
+            ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
-
-    def require_native(self) -> None:
-        """Require the compiled CUDA ops on the server transfer path.
-
-        ``lmcache-client`` intentionally omits ``lmcache.cuda_ops``, so CUDA
-        workers on that wheel keep importing normally; the server enforces the
-        extension when it builds the LMCache-driven transfer module.
-
-        Raises:
-            NativeOpsUnavailableError: If the extension cannot be loaded and the
-                torch fallback was not explicitly allowed for development.
-        """
-        self.ensure_native()
-        if self._native_import_error is None:
-            return
-        if _allow_torch_fallback():
-            return
-        raise NativeOpsUnavailableError(
-            "lmcache.cuda_ops is required by the LMCache-driven transfer path "
-            f"but could not be imported: {self._native_import_error}. "
-            f"Install the lmcache wheel built for torch {torch.__version__}, "
-            "or rebuild the extension (pip install -e . --no-build-isolation)."
-        ) from self._native_import_error
 
     def multi_layer_block_kv_transfer(
         self,
