@@ -166,16 +166,27 @@ must not mutate.
 @frozen_interface
 @dataclass(frozen=True)
 class MemoryTags:
+    ANY_ID: ClassVar[str] = "any"
+
     segment: MemorySegment
     residency: MemoryResidency
+    id: str = ANY_ID
+
+    def matches(self, other: "MemoryTags") -> bool: ...
 ```
 
-The intrinsic memory properties of an L1 manager or an L2 adapter.
-`MemorySegment` is one of `VRAM`, `DRAM`, `CXL`, `GDS`, `STORAGE`.
-`MemoryResidency` is one of `LOCAL`, `REMOTE`, `SHADOW`. Tags are compared by
-exact equality. They select prefetch sources, write and delete targets, and the
-L1 an L2 adapter is bound to (its affinity L1). See
-[`memory_tags.md`](memory_tags.md).
+The intrinsic memory properties of an L1 manager or an L2 adapter, and the
+name of that one location. `MemorySegment` is one of `VRAM`, `DRAM`, `CXL`,
+`GDS`, `STORAGE`, `ANY`. `MemoryResidency` is one of `LOCAL`, `REMOTE`,
+`SHADOW`, `ANY`. Tags select prefetch sources, write and delete targets, and
+the L1 an L2 adapter is bound to (its affinity L1), and a cache policy action
+names a location by them. See [`memory_tags.md`](memory_tags.md).
+
+- `id` says which location is meant. It defaults to `ANY_ID`; no L1 manager or
+  L2 adapter reports another value yet.
+- `==` and hashing are exact over `segment`, `residency` and `id`.
+- `matches(other)` selects by part of the tags: a field matches when both sides
+  are equal or either side is `ANY` (`ANY_ID` for `id`). It is symmetric.
 
 ### `GroupedObjectKeys`
 
