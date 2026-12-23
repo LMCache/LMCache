@@ -62,9 +62,10 @@ class ReplayContext:
         sm: The live StorageManager that receives replayed calls.
         write_owners: The L1 manager that admitted each key in a replayed
             ``reserve_write`` whose ``finish_write`` has not been replayed
-            yet.  The recorder redacts owner ids because they are
-            process-local, so replay rebuilds them from its own
-            reservations.
+            yet, by the recorded writer tag (``None`` in traces recorded
+            without one) and the key.  The recorder redacts owner ids
+            because they are process-local, so replay rebuilds them from
+            its own reservations.
         open_read_contexts: FIFO queue of the reads of an old trace's
             ``read_prefetched_results`` contexts entered but not yet
             exited.  Matching ``__enter__``/``__exit__`` records are
@@ -75,7 +76,9 @@ class ReplayContext:
     """
 
     sm: StorageManager
-    write_owners: dict[ObjectKey, L1ManagerId] = field(default_factory=dict)
+    write_owners: dict[tuple[str | None, ObjectKey], L1ManagerId] = field(
+        default_factory=dict
+    )
     open_read_contexts: dict[tuple[ObjectKey, ...], deque[OpenRead]] = field(
         default_factory=dict
     )
@@ -193,7 +196,8 @@ def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         args: Decoded record arguments, forwarded as keyword arguments.
     """
     _, owners = ctx.sm.reserve_write(**args)
-    ctx.write_owners.update(owners)
+    writer_tag = args.get("writer_tag")
+    ctx.write_owners.update({(writer_tag, k): o for k, o in owners.items()})
 
 
 def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
@@ -209,7 +213,12 @@ def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
         args: Decoded record arguments.  Must contain ``"keys"``.
     """
     keys = args["keys"]
-    owners = {key: ctx.write_owners.pop(key) for key in keys if key in ctx.write_owners}
+    writer_tag = args.get("writer_tag")
+    owners = {
+        key: ctx.write_owners.pop((writer_tag, key))
+        for key in keys
+        if (writer_tag, key) in ctx.write_owners
+    }
     if len(owners) != len(keys):
         logger.warning(
             "trace replay: finish_write with no matching reserve_write for "
@@ -218,7 +227,7 @@ def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
             len(keys),
         )
     if owners:
-        ctx.sm.finish_write(keys=list(owners.keys()), l1_owners=owners)
+        ctx.sm.finish_write(**{**args, "keys": list(owners)}, l1_owners=owners)
 
 
 def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
