@@ -1908,3 +1908,70 @@ def test_pia_hybrid_report(
         )
     finally:
         connector.shutdown()
+
+
+def test_pia_interleaved_hybrid_abort(mock_io: SimpleNamespace, tmp_path: Path):
+    """A local calibration must never authorize MP prefetch or writeback."""
+    path = tmp_path / "pia.json"
+    report = pia_example()
+    report.update(
+        schema="lmcache.pia.v3",
+        rules=[],
+        continuation={
+            "action": "recompute",
+            "components": ["positions", "recurrent"],
+            "observations": [
+                {
+                    "sha256": "a" * 64,
+                    "checkpoint": "exact_on_sample",
+                    "replay": "drift",
+                    "serving": "untested",
+                }
+            ],
+        },
+        calibration=[
+            {
+                "execution": "b" * 64,
+                "layout": "c" * 64,
+                "tokens": 8,
+                "fetch_bytes": 64,
+                "pairs_us": [[1, 10]] * 3,
+            }
+        ],
+    )
+    path.write_text(json.dumps(report))
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.pia_manifest": str(path),
+                "lmcache.mp.pia_restore_sha256": hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest(),
+                "lmcache.mp.eager_prefetch": True,
+                "lmcache.mp.save_decode_cache": True,
+            },
+        )
+    )
+    config.cache_config.enable_prefix_caching = False
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        first, peer = _request("abort"), _request("peer")
+        for req in (first, peer):
+            connector.on_new_request(req)
+            assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert connector.request_finished(first, [])[0] is False
+        retry = _request("abort")
+        connector.on_new_request(retry)
+        for req in (peer, retry):
+            assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+            connector.update_state_after_alloc(
+                req, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
+            )
+            step = _schedule(req.request_id, 12, new=True)
+            assert not connector.build_connector_meta(step).requests
+            assert connector.request_finished(req, [1, 2, 3])[0] is False
+        mock_io.scheduler.maybe_submit_lookup_request.assert_not_called()
+    finally:
+        connector.shutdown()

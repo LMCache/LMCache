@@ -120,6 +120,57 @@ def _validate_continuation(value: object) -> None:
 
 
 @dataclass(frozen=True)
+class RestoreCost:
+    """Worst verified restore and fastest recomputation at one boundary."""
+
+    execution: str
+    layout: str
+    tokens: int
+    fetch_bytes: int
+    restore_us: int
+    recompute_us: int
+
+
+def _calibration(rows: object) -> tuple[RestoreCost, ...]:
+    """Accept only bounded integer pairs and unambiguous bucket identities."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 128:
+        raise ValueError("Invalid PIA calibration size")
+    seen = set()
+    costs = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "execution",
+            "layout",
+            "tokens",
+            "fetch_bytes",
+            "pairs_us",
+        }:
+            raise ValueError("Invalid PIA calibration fields")
+        for key in ("execution", "layout"):
+            if not isinstance(row[key], str) or not re.fullmatch(
+                "[0-9a-f]{64}", row[key]
+            ):
+                raise ValueError("Invalid PIA calibration digest")
+        pairs = row["pairs_us"]
+        if (
+            not isinstance(pairs, list)
+            or not 3 <= len(pairs) <= 64
+            or any(not isinstance(pair, list) or len(pair) != 2 for pair in pairs)
+        ):
+            raise ValueError("Expected paired PIA measurements")
+        sizes = [row["tokens"], row["fetch_bytes"]]
+        timings = [n for pair in pairs for n in pair]
+        if any(type(n) is not int or not 0 < n < 2**63 for n in sizes + timings):
+            raise ValueError("Invalid PIA calibration measurement")
+        identity = (row["execution"], row["layout"], row["tokens"], row["fetch_bytes"])
+        if identity in seen:
+            raise ValueError("Duplicate PIA calibration")
+        seen.add(identity)
+        costs.append(RestoreCost(*identity, max(timings[::2]), min(timings[1::2])))
+    return tuple(costs)
+
+
+@dataclass(frozen=True)
 class PIAReport:
     """Immutable report identity and approved read candidates, never write grants."""
 
@@ -127,6 +178,7 @@ class PIAReport:
     candidates: frozenset[tuple[str, str, int]]
     requires_continuation: bool = False
     diagnostics: str = ""
+    calibration: tuple[RestoreCost, ...] = ()
 
     @classmethod
     def load(
@@ -160,8 +212,17 @@ class PIAReport:
         if restore_sha256 is not None and digest != restore_sha256:
             raise ValueError("PIA restore pin does not match file digest")
         report = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
-        hybrid = isinstance(report, dict) and report.get("schema") == "lmcache.pia.v2"
+        calibrated = (
+            isinstance(report, dict) and report.get("schema") == "lmcache.pia.v3"
+        )
+        hybrid = calibrated or (
+            isinstance(report, dict) and report.get("schema") == "lmcache.pia.v2"
+        )
         fields = {"schema", "model", "rules"}
+        costs = ()
+        if calibrated:
+            fields.add("calibration")
+            costs = _calibration(report.get("calibration"))
         if hybrid:
             _validate_continuation(report.get("continuation"))
             fields.add("continuation")
@@ -201,8 +262,16 @@ class PIAReport:
                 if rows
                 else "probes=0"
             )
+        if calibrated and (
+            restore_sha256 is None or not rows or exact != len(rows) or report["rules"]
+        ):
+            costs = ()
         return cls(
-            digest, frozenset(candidates), hybrid or requires_continuation, diagnostics
+            digest,
+            frozenset(candidates),
+            hybrid or requires_continuation,
+            diagnostics,
+            costs,
         )
 
 

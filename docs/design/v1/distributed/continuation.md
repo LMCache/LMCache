@@ -20,3 +20,81 @@ after staging at the destination, while its blocks remain private.
 A miss requires recomputation. A successful check verifies transport,
 not the producer claim or the model's interpretation of the bytes.
 Storage placement, locking and atomic publication belong to the caller.
+
+## Choosing whether to restore
+
+The synchronous, single-rank connector uses a local operator-pinned
+`lmcache.pia.v3` report. Keep the v2 continuation action set to
+`recompute`. Add a calibration array. Each row identifies the execution
+and layout by SHA-256, the exact hit length and the number of bytes to
+fetch. Include at least three pairs of end-to-end restore and recompute
+times in microseconds. Restore includes checking, staging, installation
+and the warm suffix. Use identical inputs and compare against warm
+scores before admitting an observation.
+
+A row pays for a restore only when even its slowest restore plus the
+current queue delay beats 90% of its fastest recomputation. Missing
+measurements, changed residency, contention, cancellation or an invalid
+checkpoint mean a miss. Never extrapolate a crossover between lengths.
+Bind the runtime identity to the model revision, precision, engine,
+device, storage path and workload class. Rotate the profile when any
+of these change. A request cannot supply a report, pin or execution ID.
+
+One connector owns a block pool. Run it on the scheduler thread before
+prefix lookup. Reserve the retained blocks and the empty destinations
+for the duration of the transaction. Stage and read back detached blocks.
+Publish only if the same generation still owns the operation. Roll back
+all staged blocks on a miss. Cancellation is linearized with publication.
+Do not route a hybrid hit through ordinary multi-process dense transfer.
+
+### Binding a scheduler
+
+Load the report once from configuration. Pass the actual parallel world
+size. Share the connector across requests on that pool. The default MP
+integration continues to recompute even when the report is pinned.
+
+```python
+from lmcache.integration.vllm.experimental.adaptive_restore import (
+    AdaptiveRestore,
+    BlockReservation,
+)
+from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
+
+report = PIAReport.load(path, model, restore_sha256=operator_digest)
+connector = AdaptiveRestore(report, world_size=parallel_config.world_size)
+
+
+def restore_before_lookup(request, expected, entry, queue_us):
+    # Run on the sole owner of the block pool and checkpoint index.
+    reservation = BlockReservation(
+        pool, request, expected.tokens, entry.live_blocks, entry.ranges,
+        entry.read, entry.stage,
+    )
+    return connector.try_restore(
+        expected, entry.checkpoint, entry.resident_components,
+        reservation.reserve, queue_us=queue_us,
+    )
+```
+
+Derive `expected` from the request and the trusted generation index.
+Include adapters, cache namespace, positional settings and all inputs
+that can change prefix state. Skip unsupported requests before lookup.
+Keep the pool private to the engine and disallow external cache events
+during staging. Supply only missing groups in `ranges`, keyed by group
+ID with values `(first_token, block_size)`. The reader returns fetched
+bytes by checkpoint key and immutable host views by resident component.
+The writer takes verified bytes and destination blocks by group. It must
+synchronize device work and return readbacks of those blocks, including
+on a reused allocation. Neither callback may reenter the scheduler.
+
+On a miss, compute privately or use a separately verified earlier hit.
+On success, perform the ordinary local lookup before yielding ownership.
+A second caller cannot enter a pending restore. Call `cancel()` to fence
+a pending publication, then wait for the owner to finish before resetting
+the pool. Errors during publication or cleanup must stop the request.
+
+Capture `execution`, `layout` (from `layout_digest`), `tokens`,
+`fetch_bytes` and `pairs_us` for each bucket. Each pair is
+`[restore_us, recompute_us]`. A new report needs a new operator pin.
+Keep the source observations and validate the policy on separate
+requests before enabling it. This API does not install scheduler hooks.
