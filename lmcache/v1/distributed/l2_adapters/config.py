@@ -258,6 +258,10 @@ class L2AdapterConfigBase(ABC):
         eviction_dict = d.get("eviction")
         if eviction_dict is None:
             return None
+        if not isinstance(eviction_dict, dict):
+            raise ValueError(
+                f"'eviction' must be a dict, got {type(eviction_dict).__name__}"
+            )
 
         # Lazy import to avoid circular dependency:
         # l2_adapters/config.py <- config.py <- l2_adapters/config.py
@@ -522,6 +526,11 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
         type_name = d.get("type")
         if type_name is None:
             raise ValueError("--l2-adapter #%d: missing 'type' field" % (i + 1))
+        if not isinstance(type_name, str) or not type_name:
+            raise ValueError(
+                f"--l2-adapter #{i + 1}: 'type' must be a non-empty string, "
+                f"got {type(type_name).__name__}"
+            )
 
         # Trigger lazy import for this adapter type
         _ensure_config_loaded(type_name)

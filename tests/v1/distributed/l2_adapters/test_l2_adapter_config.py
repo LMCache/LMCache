@@ -4,6 +4,7 @@
 # Standard
 from dataclasses import replace
 import argparse
+import json
 import re
 
 # Third Party
@@ -71,3 +72,30 @@ def test_wrapped_adapter_can_require_a_hugepage_l1() -> None:
         ),
     )
     replace(config, l1_manager_configs=[plain, huge], l2_adapter_config=adapters)
+
+
+@pytest.mark.parametrize("bad_eviction", ["LRU", True, 123, ["LRU"]])
+def test_non_dict_eviction_raises_value_error(bad_eviction: object) -> None:
+    """Non-dict ``eviction`` values raise ValueError instead of AttributeError."""
+    spec = {
+        "type": "mock",
+        "max_size_gb": 1,
+        "mock_bandwidth_gb": 1,
+        "eviction": bad_eviction,
+    }
+    args = argparse.Namespace(l2_adapter=[json.dumps(spec)])
+    with pytest.raises(ValueError, match="'eviction' must be a dict"):
+        parse_args_to_l2_adapters_config(args)
+
+    with pytest.raises(ValueError, match="'eviction' must be a dict"):
+        FaultInjectL2AdapterConfig.from_dict({"inner": spec})
+
+
+@pytest.mark.parametrize("bad_type", [[], {}, 123, True, ""])
+def test_non_string_or_empty_adapter_type_raises_value_error(
+    bad_type: object,
+) -> None:
+    """Non-string or empty ``type`` values raise ValueError cleanly."""
+    args = argparse.Namespace(l2_adapter=[json.dumps({"type": bad_type})])
+    with pytest.raises(ValueError, match="'type' must be a non-empty string"):
+        parse_args_to_l2_adapters_config(args)
