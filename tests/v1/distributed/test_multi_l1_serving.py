@@ -130,14 +130,11 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
         result = wait_for_prefetch_result(storage, handle, timeout=5)
         assert result is not None and result.hit_cells[0].popcount() == 3
         for _ in range(2):
-            with storage.read_prefetched_results(
-                keys, result.l1_owners
-            ) as read_objects:
-                assert read_objects is not None
-                for index, obj in enumerate(read_objects):
-                    assert obj.tensor is not None and bool(
-                        torch.all(obj.tensor == index + 1)
-                    )
+            _, read_objects = storage.unsafe_read(keys, result.l1_owners)
+            for index, obj in enumerate(read_objects):
+                assert obj.tensor is not None and bool(
+                    torch.all(obj.tensor == index + 1)
+                )
             storage.finish_read(keys, l1_owners=result.l1_owners)
         assert storage.get_l1_usage() == (12288, 16384)
         assert storage.memcheck()
@@ -214,11 +211,9 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
         status = storage.report_status()["l1_managers"]
         assert status["dax"]["memory_used_bytes"] == 0
         assert status["archive"]["read_locked_count"] == 1
-        with storage.read_prefetched_results(
-            [keys[1]], result.l1_owners
-        ) as read_objects:
-            assert read_objects is not None and read_objects[0].tensor is not None
-            assert bool(torch.all(read_objects[0].tensor == 9))
+        _, read_objects = storage.unsafe_read([keys[1]], result.l1_owners)
+        assert read_objects[0].tensor is not None
+        assert bool(torch.all(read_objects[0].tensor == 9))
         storage.finish_read([keys[1]], l1_owners=result.l1_owners)
         assert storage.get_l1_usage()[0] == 0
         storage.delete_l2_adapter(0)

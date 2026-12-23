@@ -29,7 +29,11 @@ from lmcache.v1.distributed.l2_adapters.config import (
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import (
+    l1_managers_of,
+    record_l1_managers,
+    single_row_spec,
+)
 import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
@@ -41,6 +45,11 @@ KEY = ObjectKey(ObjectKey.IntHash2Bytes(1), "delete-keys-test", 0)
 MISSING = ObjectKey(ObjectKey.IntHash2Bytes(2), "delete-keys-test", 0)
 
 StorageFactory = Callable[..., StorageManager]
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -89,7 +98,7 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 10.0) -> bool:
 
 
 def _in_l1(sm: StorageManager, key: ObjectKey) -> bool:
-    manager = sm.l1_managers()[0]
+    (manager,) = l1_managers_of(sm)
     return manager.get_object_state(key) is not None  # type: ignore[attr-defined]
 
 
@@ -108,7 +117,7 @@ def _write_to_both_tiers(sm: StorageManager, key: ObjectKey) -> None:
     """Write ``key`` and wait until every L2 adapter holds it and L1 is
     unlocked again."""
     _write(sm, key)
-    manager = sm.l1_managers()[0]
+    (manager,) = l1_managers_of(sm)
     adapters = range(len(sm.l2_adapters()))
     assert _wait_for(
         lambda: all(_in_l2(sm, key, i) for i in adapters)

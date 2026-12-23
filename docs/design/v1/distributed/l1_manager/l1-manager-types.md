@@ -78,12 +78,13 @@ only production caller; tests build single managers with
 ## Write placement
 
 ```text
-StorageManager.reserve_write(keys, layout)
+StorageManager.reserve_write(keys, layout, allowed_l1_memory_tags=None)
     |
-    | write_policy.select_write_targets(keys, [L1ManagerInterface...])
+    | candidates = L1s whose memory tags are in allowed_l1_memory_tags (all if None)
+    | write_policy.select_write_targets(keys, candidates)
     v
 { l1_manager_id -> [keys] }        one target per key, no retry elsewhere
-    |  validated first: ids registered, every key exactly once
+    |  validated first: ids among the candidates, every key exactly once
     v
 L1[id].reserve_write(keys, ...)    per id; OUT_OF_MEMORY stays the key's result
 ```
@@ -96,7 +97,9 @@ every key to the first L1 in placement order, and unfull-chunk keys
 (`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
-touching any L1. `reserve_write` returns the owner of each reserved key, so
+touching any L1. A caller that passes `allowed_l1_memory_tags` narrows the managers the
+policy sees; a policy needs no change for it, because it already chooses among
+the managers it is given. `reserve_write` returns the owner of each reserved key, so
 completion (`finish_write(keys, l1_owners)`) never re-runs the policy; see
 [../storage_manager.md](../storage_manager.md).
 
@@ -146,12 +149,11 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
 
 ## Addressing one L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose
-`get_memory_tags()` equals `tags` (`ValueError` for zero or several). The P2P
-controller resolves `(DRAM, LOCAL)` this way and registers that manager's
-`get_l1_memory_desc()` with the transfer channel; the `/reconfigure/dax/l1/*`
-routes resolve `(CXL, LOCAL)` and narrow it to `DevDaxL1Manager` (`409` when
-there is no Device-DAX L1 or more than one). See
+`StorageManager.describe_l1_memory()` reports each L1's memory tags,
+`get_l1_memory_desc()` and read TTL by owner id: the P2P controller finds the
+`(DRAM, LOCAL)` entry there and registers its buffer with the transfer
+channel. The `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
+(`StorageManager._devdax_l1()`, `409` when there is none or more than one). See
 [../memory_tags.md](../memory_tags.md).
 
 ## Tests
