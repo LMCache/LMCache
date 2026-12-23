@@ -1521,6 +1521,41 @@ def test_unacknowledged_peer_is_skipped_until_a_probe_is_answered(ack_error):
         assert req_client.probe.call_count == 2
 
 
+def test_store_to_an_unhealthy_peer_fails_at_once_until_a_probe_is_answered():
+    """While the peer is marked unhealthy, a store fails and signals at once
+    without asking the peer for buffers, so its objects are not held until the
+    store timeout. The store also sends the probe, so stores resume by
+    themselves once the peer answers it."""
+    probe = _PendingFuture()
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True, store_timeout_s=30.0) as (
+        adapter,
+        req_client,
+        *_,
+    ):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(
+            exc=MPServerUnavailableError("UNAVAILABLE", "peer down")
+        )
+        req_client.probe.return_value = probe
+        adapter.submit_lookup_and_lock_task([_key(9)], {0: _LAYOUT})
+        assert adapter.report_status()["is_healthy"] is False
+
+        for _ in range(2):
+            _drain(adapter.get_store_event_fd())
+            task_id = adapter.submit_store_task(keys, _store_objects(2))
+            assert _store_fd_signaled(adapter)
+            result = adapter.pop_completed_store_tasks()[task_id]
+            assert not result.is_successful()
+        req_client.p2p_reserve_write.assert_not_called()
+        assert req_client.probe.call_count == 1
+
+        probe.resolve()  # answered: the peer is back
+        req_client.p2p_reserve_write.return_value = MessagingFuture()
+        adapter.submit_store_task(keys, _store_objects(2))
+        req_client.p2p_reserve_write.assert_called_once()
+        assert adapter.report_status()["in_flight_stores"] == 1
+
+
 def test_a_peer_error_on_an_ack_does_not_skip_the_peer():
     """An ack the peer answered with an error is a miss for that lookup only:
     the next lookup is still sent and no probe goes out."""
