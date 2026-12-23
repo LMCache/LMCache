@@ -243,11 +243,6 @@ class ConnectorBase : public IStorageConnector {
     // Derived cleanup that must only run after workers have stopped.
     on_workers_stopped();
 
-    // Close wakeup fd
-    if (notifier_) {
-      notifier_->close();
-    }
-
     // Clear queues (no GIL needed - python guarantees buffers stay alive)
     {
       std::lock_guard<std::mutex> lk(req_mu_);
@@ -258,10 +253,15 @@ class ConnectorBase : public IStorageConnector {
     for (auto& [key, lane] : lanes_) {
       clear_lane_queue(*lane);
     }
+    // Close the wakeup fd under comp_mu_ so a concurrent push_completion
+    // either notifies before the close or observes closed_ and drops.
     {
       std::lock_guard<std::mutex> lk(comp_mu_);
       while (!completions_.empty()) {
         completions_.pop();
+      }
+      if (notifier_) {
+        notifier_->close();
       }
     }
   }
@@ -386,10 +386,11 @@ class ConnectorBase : public IStorageConnector {
   }
 
   void push_completion(Completion&& c) {
-    {
-      std::lock_guard<std::mutex> lk(comp_mu_);
-      completions_.push(std::move(c));
+    std::lock_guard<std::mutex> lk(comp_mu_);
+    if (closed_.load(std::memory_order_acquire)) {
+      return;  // nothing is draining completions after close()
     }
+    completions_.push(std::move(c));
     signal_eventfd_();
   }
 
@@ -423,6 +424,9 @@ class ConnectorBase : public IStorageConnector {
   // returns: (batch_future_id, batch_state, num_tiles)
   std::tuple<uint64_t, std::shared_ptr<BatchState>, size_t>
   prepare_batch_operation(size_t num_items, Op op) {
+    if (closed_.load(std::memory_order_acquire)) {
+      throw std::runtime_error("connector is closed");
+    }
     size_t num_tiles = choose_num_tiles(op, num_items);
     if (num_tiles == 0 || num_tiles > num_items) {
       throw std::runtime_error(
@@ -469,29 +473,36 @@ class ConnectorBase : public IStorageConnector {
     auto it = lanes_.find(key);
     if (it != lanes_.end()) {
       WorkerLane& lane = *it->second;
+      bool drained = false;
       {
         std::lock_guard<std::mutex> lk(lane.mu);
         if (lane.drained) {
-          fail_tile_locally(req,
-                            "connector has no live worker for this "
-                            "operation");
-          return;
+          drained = true;
+        } else {
+          lane.requests.push(std::move(req));
         }
-        lane.requests.push(std::move(req));
+      }
+      if (drained) {
+        fail_tile_locally(req,
+                          "connector has no live worker for this operation");
+        return;
       }
       lane.cv.notify_one();
       return;
     }
 
+    bool drained = false;
     {
       std::lock_guard<std::mutex> lk(req_mu_);
       if (shared_drained_) {
-        fail_tile_locally(req,
-                          "connector has no live worker for this "
-                          "operation");
-        return;
+        drained = true;
+      } else {
+        requests_.push(std::move(req));
       }
-      requests_.push(std::move(req));
+    }
+    if (drained) {
+      fail_tile_locally(req, "connector has no live worker for this operation");
+      return;
     }
     req_cv_.notify_one();
   }
@@ -577,7 +588,7 @@ class ConnectorBase : public IStorageConnector {
   void worker_exit_drain(std::mutex& req_mu, std::queue<Request>& requests,
                          std::atomic<int>& live_workers, bool& drained,
                          const std::string& error) {
-    const std::string& reason =
+    std::string reason =
         error.empty() ? std::string("connector shutting down") : error;
     if (live_workers.fetch_sub(1, std::memory_order_acq_rel) != 1) {
       return;  // surviving workers keep serving this queue
@@ -661,6 +672,9 @@ class ConnectorBase : public IStorageConnector {
         // consistent even when stopping; during close() the completion
         // queue is discarded anyway, so nothing leaks to Python
         handle_tile_completion(req, comp);
+        if (!comp.ok && stop_.load(std::memory_order_acquire)) {
+          break;  // shutdown: report this failed tile and stop draining
+        }
       }
     } catch (const std::exception& e) {
       // worker is dying — keep error so drain uses it
