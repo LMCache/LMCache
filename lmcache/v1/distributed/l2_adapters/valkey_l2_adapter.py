@@ -689,9 +689,8 @@ class ValkeyL2Adapter(L2AdapterInterface):
 
         Each key is dispatched as an independent ``Future`` to the
         worker pool. When the final per-key future completes, the
-        adapter publishes an ``L2StoreResult`` whose
-        ``bytes_transferred`` reflects only the keys that actually
-        wrote (partial failures are accounted correctly).
+        adapter reports all bytes written on success or zero on batch
+        failure. Successful SETs update usage and placement in either case.
 
         If the adapter is closed, or the pool rejects a dispatch, the
         task completes immediately as a failure rather than hanging.
@@ -792,14 +791,14 @@ class ValkeyL2Adapter(L2AdapterInterface):
     def _finalize_store(self, batch: _SubmitTaskBatchState) -> None:
         """Publish the final ``L2StoreResult`` for ``batch``.
 
-        Accounting (``_notify_keys_stored``) is fired outside
-        ``self._lock`` so a slow listener cannot stall the next submit.
+        Charge only the change in local usage. Listeners receive the full
+        placement sizes outside the lock.
         """
         all_ok = all(batch.per_key_ok)
 
         stored_keys: list[ObjectKey] = []
         stored_sizes: list[int] = []
-        bytes_transferred = 0
+        deltas: list[int] = []
         with self._lock:
             for k, sz, ok in zip(
                 batch.keys, batch.sizes, batch.per_key_ok, strict=True
@@ -807,18 +806,17 @@ class ValkeyL2Adapter(L2AdapterInterface):
                 if not ok:
                     continue
                 stored_keys.append(k)
-                if k in self._key_sizes:
-                    stored_sizes.append(0)
-                else:
-                    self._key_sizes[k] = sz
-                    stored_sizes.append(sz)
-                    bytes_transferred += sz
+                stored_sizes.append(sz)
+                deltas.append(sz - self._key_sizes.get(k, 0))
+                self._key_sizes[k] = sz
+            if stored_keys:
+                self._record_stored_bytes(stored_keys, deltas)
             self._completed_stores[batch.task_id] = L2StoreResult(
-                all_ok, bytes_transferred
+                all_ok, sum(stored_sizes)
             )
 
         if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
+            self._publish_keys_stored(stored_keys, stored_sizes)
         self._store_efd.notify()
 
     def pop_completed_store_tasks(
@@ -1188,7 +1186,7 @@ class ValkeyL2Adapter(L2AdapterInterface):
             self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``; the base
-    # class maintains totals from ``_notify_keys_stored`` /
+    # class maintains totals from ``_record_stored_bytes`` /
     # ``_notify_keys_deleted`` so no override is needed.
 
     def report_status(self) -> dict[str, Any]:
