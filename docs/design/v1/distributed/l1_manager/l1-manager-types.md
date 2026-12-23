@@ -18,7 +18,7 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 ## One medium per manager
 
 A manager has exactly one medium: `backend_type` (an `L1BackendType`:
-`DRAM`, `DEVDAX` or `GDS`) names it, `get_capacity_bytes()` is one number,
+`DRAM`, `DEVDAX`, `GDS` or `STORAGE`) names it, `get_capacity_bytes()` is one number,
 and every object the manager reports in an `L1ObjectMeta` carries that
 `backend_type`. The former hybrid DRAM + Device-DAX tier (a DRAM pool
 spilling into a DAX arena inside one manager) is gone: configure a `DRAM` and
@@ -59,7 +59,7 @@ every medium. Each medium now says once what it is:
     `None` (slab offsets, no host buffer).
 
 Per manager, `report_status()` reports `"backend"` (the `backend_type` wire
-value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
+value: `dram`, `devdax`, `gds`, `storage`) and `memory_configured_bytes`
 (`get_capacity_bytes()`); there is no per-backend dict inside one manager.
 
 ## Factory
@@ -145,16 +145,17 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   storage manager knows no borrower; the prefetch controller excludes `SHADOW`
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
-  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)).
+  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)),
+  and `fs_native` on a `"segment": "storage"` shadow, beside its DRAM L1
+  ([file_dma.md](../../multiprocess/object_group_transfer/file_dma.md)).
 
 ## Addressing one L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose
-`get_memory_tags()` equals `tags` (`ValueError` for zero or several). The P2P
-controller resolves `(DRAM, LOCAL)` this way and registers that manager's
-`get_l1_memory_desc()` with the transfer channel; the `/reconfigure/dax/l1/*`
-routes resolve `(CXL, LOCAL)` and narrow it to `DevDaxL1Manager` (`409` when
-there is no Device-DAX L1 or more than one). See
+`StorageManager.describe_l1_memory()` reports each L1's memory tags,
+`get_l1_memory_desc()` and read TTL by owner id: the P2P controller finds the
+`(DRAM, LOCAL)` entry there and registers its buffer with the transfer
+channel. The `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
+(`StorageManager._devdax_l1()`, `409` when there is none or more than one). See
 [../memory_tags.md](../memory_tags.md).
 
 ## Tests

@@ -32,6 +32,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAFlushResult,
     current_dma_contexts,
 )
+from lmcache.v1.multiprocess.object_group_transfer.file_dma import FileDmaContext
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
     GpuDmaEngine,
@@ -54,7 +55,9 @@ class TransferEngine(enum.Enum):
     GPU_DMA = "gpu_dma"
     """Host memory (DRAM, DevDAX): a host/GPU copy."""
     NVME_DMA = "nvme_dma"
-    """Storage-backed object: a file read or write against GPU memory."""
+    """GDS slab object: a file read or write against GPU memory."""
+    FILE_DMA = "file_dma"
+    """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory."""
 
@@ -67,6 +70,7 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
+    MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.FILE_DMA,
 }
 
 
@@ -107,10 +111,13 @@ def select_engine(
     return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
+# Its one watcher thread serves both.
+_BORROWED_DMA = NicDmaEngine()
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.NIC_DMA: NicDmaEngine(),
+    TransferEngine.FILE_DMA: _BORROWED_DMA,
+    TransferEngine.NIC_DMA: _BORROWED_DMA,
 }
 
 
@@ -141,6 +148,7 @@ def stage(
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
+    TransferEngine.FILE_DMA: FileDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""

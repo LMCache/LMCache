@@ -39,6 +39,7 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.gdr_peer_l2_adapter import (
     GdrPeerL2AdapterConfig,
@@ -105,21 +106,22 @@ def test_transfer_channel_address_validity():
 # ============================================================================
 
 
-def _mock_dram_l1(ctx: MagicMock) -> MagicMock:
-    """Give ctx's storage manager one local DRAM L1 and return it."""
-    l1_manager = MagicMock()
-    l1_manager.get_memory_tags.return_value = _DRAM_LOCAL
-    # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
-    l1_manager.config.read_ttl_seconds = _READ_TTL
-    l1_manager.l1_manager_id = _L1_ID
-    ctx.storage_manager.l1_managers.return_value = [l1_manager]
-    return l1_manager
+def _describe_p2p_l1(ctx: MagicMock, read_ttl_seconds: int = _READ_TTL) -> None:
+    """Make the storage manager describe one local DRAM L1 with a buffer."""
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(_L1_ID): L1MemoryInfo(
+            memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            memory_desc=MagicMock(),
+            read_ttl_seconds=read_ttl_seconds,
+        )
+    }
 
 
 def _make_controller() -> tuple[P2PController, MagicMock]:
     """Build a P2P-disabled controller (no thread / transfer channel)."""
     ctx = MagicMock()
-    _mock_dram_l1(ctx)
+    # The local DRAM L1's read-lock TTL bounds a borrowing peer adapter's leases.
+    _describe_p2p_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(),
@@ -870,7 +872,7 @@ def test_reconcile_adds_new_peer(
 def test_new_peer_adapter_follows_the_p2p_write_settings():
     """The adapter created for a peer carries this server's write settings."""
     ctx = MagicMock()
-    _mock_dram_l1(ctx)
+    _describe_p2p_l1(ctx)
     controller = P2PController(
         ctx,
         P2PConfig(enable_write=True, store_timeout=12.0, write_l1_usage_threshold=0.5),
@@ -987,11 +989,42 @@ def test_reconcile_retries_a_removal_the_storage_manager_refused():
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 
+@pytest.mark.parametrize(
+    "buffers, error",
+    [
+        ([], "a local DRAM L1"),
+        ([None], "registerable L1 buffer"),
+    ],
+    ids=["no-dram-l1", "no-buffer"],
+)
+def test_startup_needs_a_local_dram_l1_with_a_buffer(
+    buffers: list[MagicMock | None], error: str
+):
+    """Without a local DRAM L1 that has a buffer, the controller
+    raises before it opens a transfer channel."""
+    ctx = MagicMock()
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(i): L1MemoryInfo(_DRAM_LOCAL, buffer, _READ_TTL)
+        for i, buffer in enumerate(buffers)
+    }
+    with (
+        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        pytest.raises(ValueError, match=error),
+    ):
+        P2PController(
+            ctx,
+            P2PConfig(advertise_url="me:1"),
+            CoordinatorConfig(),
+            instance_id="self",
+        )
+    init.assert_not_called()
+
+
 def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     """A lease must leave time for one read: the controller closes the
     transfer channel it opened and raises."""
     ctx = MagicMock()
-    _mock_dram_l1(ctx).config.read_ttl_seconds = 10.0
+    _describe_p2p_l1(ctx, read_ttl_seconds=10)
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
     with (
         patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
@@ -1224,9 +1257,9 @@ def test_p2p_serves_both_l1s_with_an_unfull_chunk_l1(
         for offset, size in addresses
     ]
     controller, init = _start_controller(unfull_storage_manager, channel, load_mode)
-    main_l1, tail_l1 = unfull_storage_manager.l1_managers()
-    assert init.call_args.args[1] == main_l1.get_l1_memory_desc()
-    tail_desc = tail_l1.get_l1_memory_desc()
+    main_l1, tail_l1 = unfull_storage_manager.describe_l1_memory().values()
+    assert init.call_args.args[1] == main_l1.memory_desc
+    tail_desc = tail_l1.memory_desc
     assert tail_desc is not None
     channel.register_memory_region.assert_called_once_with(
         tail_desc.ptr, tail_desc.size, peer_readable=True
