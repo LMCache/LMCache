@@ -440,3 +440,30 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
     ctx_a, buf_a, _, _ = shared_contexts
     with pytest.raises(ValueError):
         ctx_a.register_memory_region(buf_a.data_ptr(), _ALIGN + 1)
+
+
+def test_a_peer_reads_a_peer_readable_region_and_l1_offsets_are_unchanged():
+    """A peer-readable region registered before the peer connects is readable
+    at the addresses get_transfer_channel_address gives for it; L1 is
+    unchanged."""
+    ctx_a, buf_a, ctx_b, buf_b = _make_context_pair()
+    extra = torch.arange(255, -1, -1, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+    try:
+        region = ctx_b.register_memory_region(
+            extra.data_ptr(), extra.numel(), peer_readable=True
+        )
+        client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+
+        local = ctx_a.get_transfer_channel_address([(0, 512), (1024, 512)])
+        remote = [
+            *ctx_b.get_transfer_channel_address([(0, 512)]),
+            *ctx_b.get_transfer_channel_address([(256, 512)], region=region),
+        ]
+        result = _wait_finished(client, client.submit_read(local, remote))
+
+        assert result.succeeded_mask == [True, True]
+        assert torch.equal(buf_a[:512], buf_b[:512])
+        assert torch.equal(buf_a[1024:1536], extra[256:768])
+    finally:
+        ctx_a.close()
+        ctx_b.close()
