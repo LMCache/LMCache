@@ -12,7 +12,10 @@ import json
 import threading
 
 # First Party
-from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
+from lmcache.integration.vllm.experimental.prefix_integrity import (
+    PIAReport,
+    RestoreCost,
+)
 from lmcache.v1.common.continuation import (
     Boundary,
     Checkpoint,
@@ -50,6 +53,35 @@ def layout_digest(checkpoint: Checkpoint, retained: frozenset[Component]) -> str
     return hashlib.sha256(
         json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _meets_profile(
+    costs: tuple[RestoreCost, ...],
+    checkpoint: Checkpoint,
+    retained: frozenset[Component],
+    queue_us: int,
+) -> bool:
+    """Compare queue-adjusted cost only within a qualified prefill history."""
+    boundary = checkpoint.boundary
+    if not boundary.prefill or type(queue_us) is not int or queue_us < 0:
+        return False
+    layout = layout_digest(checkpoint, retained)
+    size = sum(
+        n
+        for part, (n, _) in zip(
+            boundary.components, checkpoint.fingerprints, strict=True
+        )
+        if part not in retained
+    )
+    return any(
+        cost.execution == boundary.execution
+        and cost.tokens == boundary.tokens
+        and cost.prefill == boundary.prefill
+        and cost.layout == layout
+        and cost.fetch_bytes == size
+        and 10 * (cost.restore_us + queue_us) < 9 * cost.recompute_us
+        for cost in costs
+    )
 
 
 class AdaptiveRestore:
@@ -98,8 +130,6 @@ class AdaptiveRestore:
         if (
             not self._costs
             or expected != checkpoint.boundary
-            or type(queue_us) is not int
-            or queue_us < 0
             or not retained
             or not retained < set(expected.components)
             or any(part.rank != 0 for part in expected.components)
@@ -112,24 +142,9 @@ class AdaptiveRestore:
             epoch = self._epoch
         entered = False
         try:
-            layout = layout_digest(checkpoint, retained)
-            needed = set(expected.components) - retained
-            size = sum(
-                n
-                for part, (n, _) in zip(
-                    expected.components, checkpoint.fingerprints, strict=True
-                )
-                if part in needed
-            )
-            if not any(
-                cost.execution == expected.execution
-                and cost.tokens == expected.tokens
-                and cost.layout == layout
-                and cost.fetch_bytes == size
-                and 10 * (cost.restore_us + queue_us) < 9 * cost.recompute_us
-                for cost in self._costs
-            ):
+            if not _meets_profile(self._costs, checkpoint, retained, queue_us):
                 return False
+            needed = set(expected.components) - retained
             with reserve() as transaction:
                 entered = True
                 try:

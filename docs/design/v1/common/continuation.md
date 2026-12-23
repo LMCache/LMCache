@@ -24,13 +24,51 @@ Storage placement, locking and atomic publication belong to the caller.
 ## Choosing whether to restore
 
 The synchronous, single-rank connector uses a local operator-pinned
-`lmcache.pia.v3` report. Keep the v2 continuation action set to
+`lmcache.pia.v4` report. Keep the v2 continuation action set to
 `recompute`. Add a calibration array. Each row identifies the execution
 and layout by SHA-256, the exact hit length and the number of bytes to
 fetch. Include at least three pairs of end-to-end restore and recompute
 times in microseconds. Restore includes checking, staging, installation
 and the warm suffix. Use identical inputs and compare against warm
 scores before admitting an observation.
+
+For example, these illustrative measurements cover an 8,192-token
+prefix produced in two scheduler steps.
+
+```json
+{
+  "execution": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "layout": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "tokens": 8192,
+  "prefill": [[4096, 6144], [4096, 4096]],
+  "warm_match": true,
+  "fetch_bytes": 65536,
+  "pairs_us": [[410, 830], [420, 825], [405, 810]]
+}
+```
+
+Record each executed step as the request token count and the total
+scheduled batch token count. Here another request consumed 2,048 tokens
+in the first step. Preserve the entire step containing the hit, even if
+it also processed suffix tokens. Stop there. For a resumed prefix, carry
+forward the verified producer history. Decline adaptive reuse if that
+history cannot be reconstructed exactly.
+
+Pass the immutable tuple of pairs as `Boundary.prefill` at capture and
+derive it independently for the expected boundary from trusted scheduler
+records and the required execution policy. Never copy the value from
+the fetched checkpoint or infer it from the configured token limit.
+A single step of 8,192 tokens has a different key and needs its own
+measurements. The execution fingerprint must still distinguish padding,
+batch composition, sparse selection and tie rules, and suffix processing
+when they affect the result.
+
+Set `warm_match` only if every measured restore reproduced the verified
+warm reference for its input. A false value excludes that row. A true
+value is an operator assertion covered by the independent pin. It cannot
+establish equivalence to a fresh prefill with a different schedule.
+Version 3 files still load for diagnostics. Collect the history and
+compare warm outputs again before pinning a version 4 replacement.
 
 A row pays for a restore only when even its slowest restore plus the
 current queue delay beats 90% of its fastest recomputation. Missing

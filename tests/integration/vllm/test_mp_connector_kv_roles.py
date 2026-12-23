@@ -1915,7 +1915,7 @@ def test_pia_interleaved_hybrid_abort(mock_io: SimpleNamespace, tmp_path: Path):
     path = tmp_path / "pia.json"
     report = pia_example()
     report.update(
-        schema="lmcache.pia.v3",
+        schema="lmcache.pia.v4",
         rules=[],
         continuation={
             "action": "recompute",
@@ -1934,6 +1934,8 @@ def test_pia_interleaved_hybrid_abort(mock_io: SimpleNamespace, tmp_path: Path):
                 "execution": "b" * 64,
                 "layout": "c" * 64,
                 "tokens": 8,
+                "prefill": [[8, 8]],
+                "warm_match": True,
                 "fetch_bytes": 64,
                 "pairs_us": [[1, 10]] * 3,
             }

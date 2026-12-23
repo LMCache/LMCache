@@ -127,24 +127,22 @@ class RestoreCost:
     layout: str
     tokens: int
     fetch_bytes: int
+    prefill: tuple[tuple[int, int], ...]
     restore_us: int
     recompute_us: int
 
 
-def _calibration(rows: object) -> tuple[RestoreCost, ...]:
+def _calibration(rows: object, *, history: bool) -> tuple[RestoreCost, ...]:
     """Accept only bounded integer pairs and unambiguous bucket identities."""
     if not isinstance(rows, list) or not 1 <= len(rows) <= 128:
         raise ValueError("Invalid PIA calibration size")
     seen = set()
     costs = []
+    fields = {"execution", "layout", "tokens", "fetch_bytes", "pairs_us"}
+    if history:
+        fields.update(("prefill", "warm_match"))
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {
-            "execution",
-            "layout",
-            "tokens",
-            "fetch_bytes",
-            "pairs_us",
-        }:
+        if not isinstance(row, dict) or set(row) != fields:
             raise ValueError("Invalid PIA calibration fields")
         for key in ("execution", "layout"):
             if not isinstance(row[key], str) or not re.fullmatch(
@@ -162,11 +160,39 @@ def _calibration(rows: object) -> tuple[RestoreCost, ...]:
         timings = [n for pair in pairs for n in pair]
         if any(type(n) is not int or not 0 < n < 2**63 for n in sizes + timings):
             raise ValueError("Invalid PIA calibration measurement")
-        identity = (row["execution"], row["layout"], row["tokens"], row["fetch_bytes"])
+        prefill: tuple[tuple[int, int], ...] = ()
+        if history:
+            steps = row["prefill"]
+            if (
+                not isinstance(steps, list)
+                or not steps
+                or any(
+                    not isinstance(step, list)
+                    or len(step) != 2
+                    or any(type(n) is not int for n in step)
+                    or not 0 < step[0] <= step[1] < 2**63
+                    for step in steps
+                )
+            ):
+                raise ValueError("Invalid PIA prefill history")
+            prefill = tuple((count, batch) for count, batch in steps)
+            end = sum(count for count, _ in prefill)
+            if not end - prefill[-1][0] < row["tokens"] <= end:
+                raise ValueError("Last prefill step must contain the hit")
+            if type(row["warm_match"]) is not bool:
+                raise ValueError("Invalid PIA warm comparison")
+        identity = (
+            row["execution"],
+            row["layout"],
+            row["tokens"],
+            row["fetch_bytes"],
+            prefill,
+        )
         if identity in seen:
             raise ValueError("Duplicate PIA calibration")
         seen.add(identity)
-        costs.append(RestoreCost(*identity, max(timings[::2]), min(timings[1::2])))
+        if history and row["warm_match"]:
+            costs.append(RestoreCost(*identity, max(timings[::2]), min(timings[1::2])))
     return tuple(costs)
 
 
@@ -212,17 +238,16 @@ class PIAReport:
         if restore_sha256 is not None and digest != restore_sha256:
             raise ValueError("PIA restore pin does not match file digest")
         report = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
-        calibrated = (
-            isinstance(report, dict) and report.get("schema") == "lmcache.pia.v3"
-        )
-        hybrid = calibrated or (
-            isinstance(report, dict) and report.get("schema") == "lmcache.pia.v2"
-        )
+        schema = report.get("schema") if isinstance(report, dict) else None
+        calibrated = schema in ("lmcache.pia.v3", "lmcache.pia.v4")
+        hybrid = calibrated or schema == "lmcache.pia.v2"
         fields = {"schema", "model", "rules"}
-        costs = ()
+        costs: tuple[RestoreCost, ...] = ()
         if calibrated:
             fields.add("calibration")
-            costs = _calibration(report.get("calibration"))
+            costs = _calibration(
+                report.get("calibration"), history=schema == "lmcache.pia.v4"
+            )
         if hybrid:
             _validate_continuation(report.get("continuation"))
             fields.add("continuation")

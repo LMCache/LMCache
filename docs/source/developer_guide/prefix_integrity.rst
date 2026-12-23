@@ -72,3 +72,23 @@ reviewed digest for an isolated dense read experiment.
 The reader sends diagnostics to stderr and writes only the transfer
 configuration to stdout. It starts no processes. The scheduler checks
 the policy again at startup. Keep the report read-only.
+
+Qualify a hybrid prefix
+-------------------------
+
+Two requests can share the same text and still produce different cached
+state if prefill ran in different chunks. The experimental local restore
+controller requires a pinned ``lmcache.pia.v4`` calibration. Record
+``prefill`` as pairs of request and total batch token counts for each
+executed step through the hit. For example, ``[[512, 768]]`` means the
+request contributed 512 of the 768 tokens scheduled in one step.
+
+Compare each restore with the verified warm hit for the same input.
+Set ``warm_match`` to true only if all pairs agree. Collect fresh
+measurements when the history changes. A configured batch limit alone
+cannot identify the work the engine executed.
+
+Version 3 reports remain readable for diagnostics. They can no longer
+authorize local restore. The multi-process connector recomputes hybrid
+requests with either version. The application must explicitly bind the
+local controller in an isolated single-rank engine.

@@ -154,8 +154,10 @@ The checkpoint API alone cannot enable remote hits on a running server.
 ### Measuring a local restore
 
 The optional `pia.json` can also carry measured restore costs. Version
-`lmcache.pia.v3` keeps the v2 recomputation policy and adds a
-`calibration` array. The MP scheduler still recomputes hybrid requests.
+`lmcache.pia.v4` qualifies each calibration by the executed prefill
+steps and agreement with warm outputs. Older v3 measurements lack
+these checks and grant no restore. The MP scheduler still recomputes
+hybrid requests.
 The local experiment runs in a separate engine with automatic prefix
 caching enabled and no external connector.
 

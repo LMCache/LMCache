@@ -23,15 +23,27 @@ from lmcache.v1.common.continuation import Boundary, Checkpoint, Component
 
 KEEP = Component("global", 0, 0, 512, "k")
 LOAD = Component("window", 0, 448, 512, "v")
-BOUNDARY = Boundary("ns", "e" * 64, "prefix", 512, "one", (KEEP, LOAD))
+BOUNDARY = Boundary("ns", "e" * 64, "prefix", 512, "one", (KEEP, LOAD), ((512, 512),))
 DATA = {KEEP: b"kept", LOAD: b"disk"}
 CP = Checkpoint.capture(BOUNDARY, DATA, provenance="exact")
+
+
+def measurement() -> dict[str, object]:
+    return {
+        "execution": BOUNDARY.execution,
+        "layout": layout_digest(CP, frozenset({KEEP})),
+        "tokens": 512,
+        "prefill": [[512, 512]],
+        "warm_match": True,
+        "fetch_bytes": 4,
+        "pairs_us": [[40, 80], [50, 80], [50, 90]],
+    }
 
 
 def policy(tmp_path, *, pin=True, **changes):
     doc = {
         "model": "test",
-        "schema": "lmcache.pia.v3",
+        "schema": "lmcache.pia.v4",
         "rules": [],
         "continuation": {
             "action": "recompute",
@@ -45,15 +57,7 @@ def policy(tmp_path, *, pin=True, **changes):
                 }
             ],
         },
-        "calibration": [
-            {
-                "execution": BOUNDARY.execution,
-                "layout": layout_digest(CP, frozenset({KEEP})),
-                "tokens": 512,
-                "fetch_bytes": 4,
-                "pairs_us": [[40, 80], [50, 80], [50, 90]],
-            }
-        ],
+        "calibration": [measurement()],
     }
     doc.update(changes)
     path = tmp_path / "pia.json"
@@ -113,7 +117,11 @@ def test_report_drives_verified_install(tmp_path: Path):
 )
 def test_boundary_mismatch(tmp_path, field):
     target = Target()
-    boundary = replace(BOUNDARY, **{field: 1024 if field == "tokens" else "other"})
+    boundary = (
+        replace(BOUNDARY, tokens=1024, prefill=((1024, 1024),))
+        if field == "tokens"
+        else replace(BOUNDARY, **{field: "other"})
+    )
     assert not attempt(
         AdaptiveRestore(policy(tmp_path), world_size=1), target, boundary
     )
@@ -141,6 +149,68 @@ def test_no_partial_install(tmp_path, damage):
         target.read = failed
     assert not attempt(AdaptiveRestore(policy(tmp_path), world_size=1), target)
     assert not target.published and target.staged is None
+
+
+def test_history_selects_its_own_cost_before_reservation(tmp_path: Path) -> None:
+    row = measurement()
+    split = dict(row, prefill=[[256, 256], [256, 256]], pairs_us=[[90, 80]] * 3)
+    doc = policy(tmp_path, calibration=[row, split])
+    assert len(doc.calibration) == 2
+    assert {cost.prefill for cost in doc.calibration} == {
+        ((512, 512),),
+        ((256, 256), (256, 256)),
+    }
+    connector = AdaptiveRestore(doc, world_size=1)
+    target = Target()
+    assert attempt(connector, target)
+    for steps in ((), ((256, 256), (256, 256)), ((512, 1024),), ((513, 513),)):
+        expected = replace(BOUNDARY, prefill=steps)
+        cp = Checkpoint.capture(expected, DATA, provenance="exact")
+        for actual in (CP, cp):
+            assert not connector.try_restore(
+                expected,
+                actual,
+                frozenset({KEEP}),
+                lambda: pytest.fail("unexpected reservation"),
+            )
+    with pytest.raises(ValueError, match="Duplicate"):
+        policy(tmp_path, calibration=[row, row])
+
+
+def test_require_history_and_warm_agreement(tmp_path: Path) -> None:
+    row = measurement()
+    assert not policy(tmp_path, calibration=[dict(row, warm_match=False)]).calibration
+    with pytest.raises(ValueError):
+        policy(tmp_path, calibration=[dict(row, warm_match=1)])
+    del row["prefill"]
+    del row["warm_match"]
+    with pytest.raises(ValueError):
+        policy(tmp_path, calibration=[row])
+    old = policy(tmp_path, schema="lmcache.pia.v3", calibration=[row])
+    assert old.requires_continuation and not old.calibration
+    assert not attempt(AdaptiveRestore(old, world_size=1), Target())
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        None,
+        [],
+        [512],
+        [[512]],
+        [[True, 512]],
+        [[512, 512.0]],
+        [[0, 512]],
+        [[512, 511]],
+        [[511, 512]],
+        [[512, 512], [1, 1]],
+        [[512, 2**63]],
+    ],
+)
+def test_invalid_prefill(tmp_path: Path, steps: object) -> None:
+    row = measurement()
+    with pytest.raises(ValueError, match="prefill"):
+        policy(tmp_path, calibration=[dict(row, prefill=steps)])
 
 
 def test_cancel_busy_and_retry(tmp_path):
@@ -182,6 +252,8 @@ def test_bad_latency(tmp_path, value):
                     "execution": "a" * 64,
                     "layout": "b" * 64,
                     "tokens": 1,
+                    "prefill": [[1, 1]],
+                    "warm_match": True,
                     "fetch_bytes": 4,
                     "pairs_us": [[value, 5]] * 3,
                 }
