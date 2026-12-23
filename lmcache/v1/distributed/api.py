@@ -137,6 +137,8 @@ class L1BackendType(str, enum.Enum):
     DRAM = "dram"
     DEVDAX = "devdax"
     GDS = "gds"
+    STORAGE = "storage"
+    """Files. Only a shadow L1 reports it: it holds views, not bytes."""
 
 
 class MemorySegment(str, enum.Enum):
@@ -743,7 +745,8 @@ class PrefetchTaskSpec:
         per group, in the same order as ``key_groups``.
 
         Objects loaded from an L2 adapter land in that adapter's affinity L1
-        manager even when its tags are not in ``allowed_l1_memory_tags``. A
+        manager, or under ``LOCK`` in a shadow L1 it can borrow into, even when
+        its tags are not in ``allowed_l1_memory_tags``. A
         key already resident there cannot be loaded again and is a miss.
     """
 

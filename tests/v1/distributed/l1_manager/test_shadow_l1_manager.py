@@ -233,9 +233,9 @@ def test_shadow_mirrors_its_local_medium_as_shadow(shadow: ShadowL1Manager) -> N
     assert shadow.get_l1_memory_desc() is None
 
 
-def test_a_file_shadow_reports_host_dram() -> None:
+def test_a_file_shadow_reports_storage() -> None:
     config = ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
-    assert ShadowL1Manager(config).backend_type is L1BackendType.DRAM
+    assert ShadowL1Manager(config).report_status()["backend"] == "storage"
 
 
 def test_a_borrowing_server_gets_one_shadow_l1_with_the_read_ttl() -> None:

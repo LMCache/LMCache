@@ -18,7 +18,7 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 ## One medium per manager
 
 A manager has exactly one medium: `backend_type` (an `L1BackendType`:
-`DRAM`, `DEVDAX` or `GDS`) names it, `get_capacity_bytes()` is one number,
+`DRAM`, `DEVDAX`, `GDS` or `STORAGE`) names it, `get_capacity_bytes()` is one number,
 and every object the manager reports in an `L1ObjectMeta` carries that
 `backend_type`. The former hybrid DRAM + Device-DAX tier (a DRAM pool
 spilling into a DAX arena inside one manager) is gone: configure a `DRAM` and
@@ -59,7 +59,7 @@ every medium. Each medium now says once what it is:
     `None` (slab offsets, no host buffer).
 
 Per manager, `report_status()` reports `"backend"` (the `backend_type` wire
-value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
+value: `dram`, `devdax`, `gds`, `storage`) and `memory_configured_bytes`
 (`get_capacity_bytes()`); there is no per-backend dict inside one manager.
 
 ## Factory
