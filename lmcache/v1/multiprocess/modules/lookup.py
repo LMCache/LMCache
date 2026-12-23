@@ -22,6 +22,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.prefetch_spec import DeferredL2PrefetchTaskSpec
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.engine_context import (
@@ -43,6 +44,7 @@ from lmcache.v1.multiprocess.kv_load_policy import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.multiprocess.streaming import FSStreamingReader
 
 logger = init_logger(__name__)
 
@@ -271,6 +273,7 @@ class _PrefetchJob:
     # Names the ``lookup()`` branch that returned before submitting a prefetch
     # task; empty on the normal path.
     early_exit_reason: str = ""
+    streaming_lookup: bool = False
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
@@ -579,7 +582,16 @@ class LookupModule(DiscoverableModule, EngineModule):
         # Only sets an event: the callback runs on the prefetch controller's
         # thread, or on this one when the request is served from L1 alone.
         finished = threading.Event()
-        spec = PrefetchTaskSpec(
+        reader = self._ctx.streaming_reader
+        adapters = self._ctx.storage_manager.l2_adapters() if reader else []
+        streaming_lookup = (
+            isinstance(reader, FSStreamingReader)
+            and len(adapters) == 1
+            and adapters[0][1] is reader.adapter
+            and reader.can_fit(group_layout_descs)
+        )
+        spec_type = DeferredL2PrefetchTaskSpec if streaming_lookup else PrefetchTaskSpec
+        spec = spec_type(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
                 suffix_hashes,
@@ -591,8 +603,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
-            spec,
-            external_request_id=key.request_id,
+            spec, external_request_id=key.request_id
         )
         self._register_prefetch_job(
             _PrefetchJob(
@@ -613,6 +624,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 ),
                 model_name=model_name,
                 cache_salt=key.cache_salt,
+                streaming_lookup=streaming_lookup,
                 unfull_chunk_lookup_key=key,
                 finished=finished,
             )
@@ -713,7 +725,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 end must be that lookup's hit boundary, so the range resolves
                 to exactly the keys it locked (sliding-window groups translate
                 from the hit). An unaligned end releases the unfull chunk
-                ending there too.
+                ending there too. A streaming lookup may be identified by a
+                shorter common hit across servers.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes the server cannot use
@@ -768,65 +781,48 @@ class LookupModule(DiscoverableModule, EngineModule):
         # would drop another request's lock on the shared object key.
         lookup_key = session.lookup_ipc_key
         lock_floor = lookup_key.start if lookup_key is not None else 0
+        desc = lookup_layout.shard_replication_desc
+        owners = self._ctx.get_read_owners(key.request_id)
         obj_keys: list[ObjectKey] = []
-        if key.start < key.end:
-            # The lookup never locked below its own ``start``.
-            obj_keys.extend(
-                resolve_prefetched_obj_keys(
-                    self._ctx,
-                    replace(key, start=max(key.start, lock_floor)),
-                    hit_chunks,
-                    session.prefetch_locked_gids,
-                    token_hasher,
-                    lookup_layout,
-                )
+        current_start = max(key.start, lock_floor)
+        if current_start < key.end:
+            current_keys = self._resolve_free_range(
+                replace(key, start=current_start), hit_chunks, session, lookup_layout
             )
+            streaming_owners = session.take_current_streaming_owners(
+                current_start, key.end, current_keys
+            )
+            if streaming_owners is None:
+                obj_keys.extend(current_keys)
+            elif streaming_owners:
+                finish_lookup_read(
+                    self._ctx, key, list(streaming_owners), streaming_owners, desc
+                )
         for range_start, range_end in extra_ranges:
             if range_start >= range_end:
                 continue
-            # An abandoned lookup's range ends at its hit boundary, so the
-            # range is its own lock model: resolve with that hit, not the
-            # current lookup's.
-            obj_keys.extend(
-                resolve_prefetched_obj_keys(
-                    self._ctx,
-                    replace(key, start=range_start, end=range_end),
-                    range_end // chunk_size,
-                    session.prefetch_locked_gids,
-                    token_hasher,
-                    lookup_layout,
-                )
+            streaming_owners = session.take_abandoned_streaming_owners(
+                range_start, range_end
             )
-        # A range ending inside a chunk ends at a lookup's hit boundary, so
-        # that lookup locked the unfull chunk ending there: release it too.
-        ranges = [(key.start, key.end), *extra_ranges]
-        for boundary in [
-            end
-            for start, end in ranges
-            if start < end and replace(key, end=end).has_unfull_chunk(chunk_size)
-        ]:
-            obj_keys.extend(
-                self._all_object_keys(
-                    key,
-                    _key_unfull_chunk_hashes(
-                        token_hasher, key, boundary // chunk_size, [boundary]
-                    ),
-                    chunk_size,
-                    lookup_layout,
+            if streaming_owners is None:
+                obj_keys.extend(
+                    self._resolve_free_range(
+                        replace(key, start=range_start, end=range_end),
+                        range_end // chunk_size,
+                        session,
+                        lookup_layout,
+                    )
                 )
-            )
+            elif streaming_owners:
+                finish_lookup_read(
+                    self._ctx, key, list(streaming_owners), streaming_owners, desc
+                )
+
         if not obj_keys:
             return
-
-        owners = self._ctx.get_read_owners(key.request_id)
-        desc = lookup_layout.shard_replication_desc
         if owners is None:
             finish_lookup_read(self._ctx, key, obj_keys, None, desc)
             return
-        # The session records the L1 of every key its current lookup locked.
-        # Only an abandoned lookup's keys that the re-lookup did not lock
-        # again are missing from it: the storage manager finds the L1 that
-        # holds each of them read-locked.
         recorded = [obj_key for obj_key in obj_keys if obj_key in owners]
         unrecorded = [obj_key for obj_key in obj_keys if obj_key not in owners]
         if recorded:
@@ -841,6 +837,37 @@ class LookupModule(DiscoverableModule, EngineModule):
                 len(obj_keys),
             )
             finish_lookup_read(self._ctx, key, unrecorded, None, desc)
+
+    def _resolve_free_range(
+        self,
+        key: IPCCacheServerKey,
+        hit_chunks: int,
+        session: Session,
+        layout: LayoutDescEntry,
+    ) -> list[ObjectKey]:
+        """Resolve the full chunks and optional L1-only tail of a FREE range."""
+        token_hasher = layout.token_hasher
+        chunk_size = token_hasher.chunk_size
+        obj_keys = resolve_prefetched_obj_keys(
+            self._ctx,
+            key,
+            hit_chunks,
+            session.prefetch_locked_gids,
+            token_hasher,
+            layout,
+        )
+        if key.has_unfull_chunk(chunk_size):
+            obj_keys.extend(
+                self._all_object_keys(
+                    key,
+                    _key_unfull_chunk_hashes(
+                        token_hasher, key, key.end // chunk_size, [key.end]
+                    ),
+                    chunk_size,
+                    layout,
+                )
+            )
+        return obj_keys
 
     @request_handler(HandlerType.BLOCKING)
     def end_session(self, request_id: str) -> None:
@@ -1007,6 +1034,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
             return None
+        is_streaming = job.streaming_lookup and result.l2_hit_count > 0
         if job.row_windows:
             found_count, _retain = fold_unfold_grouped(
                 result.hit_cells, job.row_windows
@@ -1021,7 +1049,13 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         # The fold covers only the looked-up sub-range: the tier split is
         # attributed on it, so the covered prefix never counts as an L1 hit.
-        l1_chunks = min(l1_found_count, found_count)
+        if is_streaming and all(w < 0 for w in job.row_windows):
+            l1_chunks = sum(
+                all(row.test(index) for row in result.l1_hit_cells)
+                for index in range(found_count)
+            )
+        else:
+            l1_chunks = min(l1_found_count, found_count)
         l2_chunks = found_count - l1_chunks
         # The engine resolves the hit in absolute chunks; shift it back.
         found_count += job.start_chunk
@@ -1036,18 +1070,33 @@ class LookupModule(DiscoverableModule, EngineModule):
             job.request_id, job.token_hasher
         )
         layout = session.lookup_layout
+        chunk_size = job.token_hasher.chunk_size
+        if is_streaming:
+            logger.info(
+                "Streaming lookup selected %d FS objects for request %s",
+                result.l2_hit_count,
+                job.request_id,
+            )
+            session.add_streaming_range(
+                job.start_chunk * chunk_size,
+                found_count * chunk_size,
+                result.l1_owners,
+            )
         unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
             self._lock_unfull_chunk(job.unfull_chunk_lookup_key, found_count, layout)
             if job.unfull_chunk_lookup_key is not None and layout is not None
             else (0, 0, {})
         )
+        if is_streaming and unfull_chunk_boundary:
+            session.extend_current_streaming_range(
+                unfull_chunk_boundary, unfull_chunk_owners
+            )
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},
         )
 
-        chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
         # A locked unfull chunk extends the full-chunk hit up to its boundary.
         # Only its tokens past the hit prefix are added: the returned count

@@ -103,6 +103,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         chunk_size=1,
         default_chunk_size=1,
         storage_manager=_Storage(),
+        streaming_reader=None,
         get_read_owners=lambda request_id: None,
         event_bus=SimpleNamespace(
             publish=lambda event: None,

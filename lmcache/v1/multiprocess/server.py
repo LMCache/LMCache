@@ -489,6 +489,9 @@ def _start_cache_server(
         full_sw_kv=is_blend,
         session_ttl_seconds=mp_config.session_ttl_seconds,
         requires_global_chunk_size=is_blend or bool(coordinator_config.url),
+        enable_fs_streaming=(
+            not is_blend and mp_config.supported_transfer_mode == "lmcache_driven"
+        ),
     )
 
     components = _build_server_components(ctx, mp_config, coordinator_config)

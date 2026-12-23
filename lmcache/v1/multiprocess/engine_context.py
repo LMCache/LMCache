@@ -23,10 +23,16 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
+from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
+from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
+    FSL2Adapter,
+    FSL2AdapterConfig,
+)
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import Session, SessionManager
+from lmcache.v1.multiprocess.streaming import FSStreamingReader
 from lmcache.v1.transport.errors import InvalidRequestError
 
 logger = init_logger(__name__)
@@ -529,6 +535,9 @@ class MPCacheServerContext:
         session_ttl_seconds: Idle seconds before a request session is reaped.
         requires_global_chunk_size: Whether registrations must use the server
             chunk size for CacheBlend or Coordinator compatibility.
+        enable_fs_streaming: Whether this server can serve deferred FS hits
+            through windowed retrieve. When false, FS uses ordinary prefetch
+            and the DRAM capacity remains available to L1.
     """
 
     def __init__(
@@ -541,6 +550,8 @@ class MPCacheServerContext:
         null_block_id: int = 0,
         session_ttl_seconds: float = SessionManager.DEFAULT_SESSION_TTL,
         requires_global_chunk_size: bool = False,
+        *,
+        enable_fs_streaming: bool = False,
     ) -> None:
         self._default_chunk_size = chunk_size
         self._null_block_id = null_block_id
@@ -553,6 +564,13 @@ class MPCacheServerContext:
             storage_manager_config
         )
         self._storage_manager = StorageManager(storage_manager_config)
+        self.streaming_reader: FSStreamingReader | None = None
+        try:
+            if enable_fs_streaming:
+                self.streaming_reader = self._create_fs_streaming_reader()
+        except BaseException:
+            self._storage_manager.close()
+            raise
         self._stores_unfull_chunks = any(
             c.tag == UNFULL_CHUNK_L1_TAG
             for c in storage_manager_config.l1_manager_configs
@@ -577,6 +595,8 @@ class MPCacheServerContext:
         Tear down sessions and every storage manager, including its GDS context.
         """
         self._session_manager.close()
+        if self.streaming_reader is not None:
+            self.streaming_reader.close()
         self._storage_manager.close()
 
     @property
@@ -851,6 +871,32 @@ class MPCacheServerContext:
             if candidate in locked:
                 return candidate
         return None
+
+    def _create_fs_streaming_reader(self) -> FSStreamingReader | None:
+        configured = [
+            (descriptor.config, adapter)
+            for descriptor, adapter in self._storage_manager.l2_adapters()
+            if isinstance(descriptor.config, FSL2AdapterConfig)
+            and descriptor.config.streaming_buffer_size_bytes
+        ]
+        if len(configured) > 1:
+            raise ValueError("only one FS streaming adapter may be configured")
+        if not configured:
+            return None
+        fs_config, fs_adapter = configured[0]
+        if not isinstance(fs_adapter, FSL2Adapter):
+            raise ValueError("FS streaming requires an unwrapped FS adapter")
+        owners = [
+            manager
+            for manager in self._storage_manager.l1_managers()
+            if isinstance(manager, DramL1Manager)
+            and manager.config.tag != UNFULL_CHUNK_L1_TAG
+        ]
+        if len(owners) != 1:
+            raise ValueError("FS streaming requires one DRAM L1 manager")
+        return FSStreamingReader(
+            fs_adapter, fs_config.streaming_buffer_size_bytes, shared_owner=owners[0]
+        )
 
     @staticmethod
     def _compute_shm_pool_info(

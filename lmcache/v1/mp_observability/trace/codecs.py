@@ -21,6 +21,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable
 
 # Third Party
@@ -39,6 +40,7 @@ from lmcache.v1.distributed.api import (
     PrefetchLockMode,
     PrefetchTaskSpec,
 )
+from lmcache.v1.distributed.prefetch_spec import DeferredL2PrefetchTaskSpec
 
 
 @dataclass(frozen=True)
@@ -319,8 +321,11 @@ def _enc_prefetch_task_spec(s: PrefetchTaskSpec) -> dict[str, Any]:
     }
 
 
-def _dec_prefetch_task_spec(d: dict[str, Any]) -> PrefetchTaskSpec:
-    return PrefetchTaskSpec(
+def _dec_prefetch_task_spec(
+    d: dict[str, Any],
+    spec_type: type[PrefetchTaskSpec] = PrefetchTaskSpec,
+) -> PrefetchTaskSpec:
+    return spec_type(
         key_groups=[decode_value(g) for g in d["key_groups"]],
         fetching_policy=d["fetching_policy"],
         lock_mode=decode_value(d["lock_mode"]),
@@ -404,6 +409,14 @@ register_codec(
         tag="PrefetchTaskSpec",
         encode=_enc_prefetch_task_spec,
         decode=_dec_prefetch_task_spec,
+    ),
+)
+register_codec(
+    DeferredL2PrefetchTaskSpec,
+    TypeCodec(
+        tag="DeferredL2PrefetchTaskSpec",
+        encode=_enc_prefetch_task_spec,
+        decode=partial(_dec_prefetch_task_spec, spec_type=DeferredL2PrefetchTaskSpec),
     ),
 )
 register_codec(

@@ -145,6 +145,7 @@ def test_store_owner_callback_round_trip(
         null_block_id=0,
         stores_unfull_chunks=True,
         storage_manager=storage,
+        streaming_reader=None,
         event_bus=MagicMock(),
         resolve_obj_keys=lambda *_args: full_chunk_keys,
         resolve_unfull_chunk_obj_keys=lambda *_args: keys,
@@ -289,7 +290,12 @@ def test_read_release_callback_round_trip(
         native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
     )
     module = transfer.LMCacheDrivenTransferModule(
-        cast(Any, SimpleNamespace(storage_manager=storage, event_bus=MagicMock()))
+        cast(
+            Any,
+            SimpleNamespace(
+                storage_manager=storage, event_bus=MagicMock(), streaming_reader=None
+            ),
+        )
     )
     layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
     keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]

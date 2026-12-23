@@ -16,6 +16,7 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey, KVEventProfile
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.logging import init_logger
@@ -55,6 +56,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
     retrieve_dma_contexts,
+    slice_staged_block_ids_for_window,
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
     transfer_unfull_chunk,
@@ -65,6 +67,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.streaming import FSStreamingReader, StreamingLoadTimeout
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -77,6 +80,7 @@ from lmcache.v1.platform.fd_channel import (
     fd_channel_path,
     is_fd_channel_supported,
 )
+from lmcache.v1.platform.stream import synchronize_stream
 from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
@@ -488,6 +492,11 @@ class LMCacheDrivenTransferModule(
             self._release_imported_event,
             payload_type=tuple[int, int],
         )
+        reader = self._ctx.streaming_reader
+        if reader is not None:
+            self._device_host_func_dispatcher.register(
+                "release_streaming_windows", reader.pool.release_completed, list[int]
+            )
         self._device_host_func_dispatcher.start()
 
         # None when no path is configured, the platform is unsupported, or
@@ -1341,7 +1350,6 @@ class LMCacheDrivenTransferModule(
                         },
                     ),
                 )
-
         ed = time.perf_counter()
         if num_tokens:
             logger.info(
@@ -1610,6 +1618,25 @@ class LMCacheDrivenTransferModule(
 
             prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
+            reader = self._ctx.streaming_reader
+            session = (
+                self._ctx.session_manager.get(key.request_id)
+                if isinstance(reader, FSStreamingReader)
+                else None
+            )
+            streaming_owners = (
+                session.current_streaming_range_owners(key.start, key.end)
+                if session is not None
+                else None
+            )
+            streaming = streaming_owners is not None
+            if streaming_owners is not None:
+                read_owners = streaming_owners
+                logger.info(
+                    "Streaming retrieve for request %s: %d chunks",
+                    key.request_id,
+                    num_chunks,
+                )
             retained_keys = [
                 obj_key
                 for group, keys in enumerate(obj_keys_per_obj_group)
@@ -1618,7 +1645,13 @@ class LMCacheDrivenTransferModule(
             ] + unfull_retained_keys
             # Release every retained lock, including groups that a later
             # transfer failure may leave unvisited.
-            if read_owners is None:
+            if streaming_owners is not None:
+                read_completion = {
+                    k: streaming_owners[k]
+                    for k in retained_keys
+                    if k in streaming_owners
+                }
+            elif read_owners is None:
                 # A single L1 holds every read lock.
                 (only_l1,) = self._l1_memory_tags
                 read_completion = dict.fromkeys(retained_keys, only_l1)
@@ -1632,6 +1665,112 @@ class LMCacheDrivenTransferModule(
                         continue
                     skip = group_skips[obj_group_id]
                     in_window_keys = obj_keys_per_obj_group[obj_group_id][skip:]
+                    if streaming:
+                        assert reader is not None
+                        layout = get_layout_desc(
+                            cache_context, chunk_size, obj_group_id
+                        )
+                        chunk_offset = 0
+                        while chunk_offset < len(in_window_keys):
+                            chunk_index = skip + chunk_offset
+                            if (
+                                read_owners is not None
+                                and in_window_keys[chunk_offset] in read_owners
+                            ):
+                                stop = chunk_offset + 1
+                                while (
+                                    stop < len(in_window_keys)
+                                    and in_window_keys[stop] in read_owners
+                                ):
+                                    stop += 1
+                                batch_keys = in_window_keys[chunk_offset:stop]
+                                found_keys, objects = (
+                                    self._ctx.storage_manager.unsafe_read(
+                                        batch_keys, l1_owners=read_owners
+                                    )
+                                )
+                                if found_keys != batch_keys:
+                                    handler_outcome = DMAFlushResult.FAILED
+                                    break
+                                total_bytes += self._copy_retrieved_window(
+                                    cache_context,
+                                    block_ids_per_group_gpu,
+                                    gpu_block_ids,
+                                    objects,
+                                    obj_group_id,
+                                    chunk_index,
+                                    skip_first_n_tokens,
+                                    transfer_key,
+                                )
+                                prefetched_keys.extend(batch_keys)
+                                chunk_offset = stop
+                                continue
+                            windows = [
+                                reader.pool.acquire(
+                                    layout, timeout=reader.operation_timeout
+                                )
+                            ]
+                            batch_limit = min(
+                                reader.max_window_count(layout),
+                                len(in_window_keys) - chunk_offset,
+                            )
+                            if read_owners is not None:
+                                for offset in range(1, batch_limit):
+                                    if (
+                                        in_window_keys[chunk_offset + offset]
+                                        in read_owners
+                                    ):
+                                        batch_limit = offset
+                                        break
+                            try:
+                                while len(windows) < batch_limit:
+                                    try:
+                                        windows.append(
+                                            reader.pool.acquire(layout, timeout=0)
+                                        )
+                                    except LMCacheTimeoutError:
+                                        break
+                                batch_keys = in_window_keys[
+                                    chunk_offset : chunk_offset + len(windows)
+                                ]
+                                try:
+                                    loaded = reader.load_many(batch_keys, windows)
+                                except StreamingLoadTimeout:
+                                    # The reader retains these windows until the
+                                    # outstanding filesystem I/O completes.
+                                    windows.clear()
+                                    raise
+                                if not loaded:
+                                    handler_outcome = DMAFlushResult.FAILED
+                                    break
+                                total_bytes += self._copy_retrieved_window(
+                                    cache_context,
+                                    block_ids_per_group_gpu,
+                                    gpu_block_ids,
+                                    [window.memory_obj for window in windows],
+                                    obj_group_id,
+                                    chunk_index,
+                                    skip_first_n_tokens,
+                                    transfer_key,
+                                )
+                                submit_callback_to_stream(
+                                    cache_context.cupy_stream,
+                                    "release_streaming_windows",
+                                    [window.id for window in windows],
+                                )
+                                windows.clear()
+                                prefetched_keys.extend(batch_keys)
+                                chunk_offset += len(batch_keys)
+                            finally:
+                                if windows:
+                                    synchronize_stream(
+                                        cache_context.device, cache_context.stream
+                                    )
+                                    for window in windows:
+                                        reader.pool.release(window)
+                        if handler_outcome is not DMAFlushResult.OK:
+                            break
+                        continue
                     # Only an unfull chunk: no full chunk to read.
                     if unfull_obj_keys and (not in_window_keys):
                         continue
@@ -1717,6 +1856,8 @@ class LMCacheDrivenTransferModule(
                     ),
                     started_at=st,
                 )
+                if streaming and session is not None:
+                    session.finish_current_streaming_retrieve()
                 entry.add_pending_retrieve(completion)
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
@@ -1729,6 +1870,37 @@ class LMCacheDrivenTransferModule(
         if not completion.response.query() and dma_contexts.requests_may_overlap():
             completion.response.allow_overlap()
         return completion.response
+
+    def _copy_retrieved_window(
+        self,
+        cache_context: BaseCacheContext,
+        staged_ids: list[torch.Tensor],
+        gpu_block_ids: list[list[int]],
+        objects: list[MemoryObj],
+        group: int,
+        chunk_index: int,
+        skip_first_n_tokens: int,
+        transfer_key: str,
+    ) -> int:
+        """Copy a run of retrieved objects into its matching device blocks."""
+        ids_gpu, ids_host = slice_staged_block_ids_for_window(
+            cache_context, staged_ids, gpu_block_ids, chunk_index, len(objects)
+        )
+        cache_context.transfer_object_group(
+            ids_gpu,
+            objects,
+            object_group_id=group,
+            batch_size=cache_context.max_batch_size,
+            skip_first_n_tokens=max(
+                0,
+                skip_first_n_tokens
+                - chunk_index * cache_context.lmcache_tokens_per_chunk,
+            ),
+            direction=lmcache_native.TransferDirection.H2D,
+            transfer_key=transfer_key,
+            block_ids_host=ids_host,
+        )
+        return sum(obj.get_size() for obj in objects)
 
     def _publish_token_bindings(
         self,
