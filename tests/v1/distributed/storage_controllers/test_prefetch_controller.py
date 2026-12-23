@@ -15,6 +15,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
+import os
+import select
 import threading
 import time
 
@@ -755,6 +757,123 @@ class TestMultiAdapterPrefetch:
         ctrl.stop()
         for a in adapters:
             a.close()
+
+
+class TestAbortDuringLoads:
+    def test_buffers_stay_reserved_until_the_other_load_ends(self, l1_manager):
+        """One adapter's load fails with an error while another's still runs:
+        the running load can still write its buffers, so nothing is freed,
+        and no result is published, until it reports."""
+        failing, running = make_adapter(), make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
+        store_keys_in_l2(failing, keys[:2], layout)
+        store_keys_in_l2(running, keys[2:], layout)
+        release, polled_after_failure, failed = Event(), Event(), Event()
+        real_query = running.query_load_result
+
+        def fail(task_id: L2TaskId) -> Bitmap | None:
+            failed.set()
+            raise RuntimeError("load failure injected by the test")
+
+        def query_when_released(task_id: L2TaskId) -> Bitmap | None:
+            if release.is_set():
+                return real_query(task_id)
+            if failed.is_set():
+                polled_after_failure.set()
+            return None
+
+        def wake_and_check() -> bool:
+            os.eventfd_write(running.get_load_event_fd(), 1)
+            return polled_after_failure.is_set()
+
+        ctrl = make_controller(l1_manager, [failing, running])
+        ctrl.start()
+        try:
+            with (
+                patch.object(failing, "query_load_result", side_effect=fail),
+                patch.object(
+                    running, "query_load_result", side_effect=query_when_released
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                assert wait_for_condition(wake_and_check)
+                assert l1_manager.get_staging_memory_usage() > 0
+                assert ctrl.query_prefetch_result(req_id) is None
+
+                release.set()
+                wake_and_check()
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_absent(l1_manager, keys)
+            for adapter in (failing, running):
+                assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            for adapter in (failing, running):
+                adapter.close()
+
+    def test_loads_that_ended_together_do_not_hold_the_abort(self, l1_manager):
+        """Each load signals once. When both ended before the loop polled, the
+        error of the first must not leave the second waiting for a signal."""
+        failing, finished = make_adapter(), make_adapter()
+        keys = [make_object_key(i) for i in range(4)]
+        store_keys_in_l2(failing, keys[:2], make_layout())
+        store_keys_in_l2(finished, keys[2:], make_layout())
+        real_submit = finished.submit_load_task
+
+        def submit_and_let_both_end(*args, **kwargs) -> L2TaskId:
+            # Runs on the loop thread, so it cannot poll in the meantime.
+            task_id = real_submit(*args, **kwargs)
+            for adapter in (failing, finished):
+                assert select.select([adapter.get_load_event_fd()], [], [], 5.0)[0]
+            return task_id
+
+        ctrl = make_controller(l1_manager, [failing, finished])
+        ctrl.start()
+        try:
+            with (
+                patch.object(
+                    failing, "query_load_result", side_effect=RuntimeError("injected")
+                ),
+                patch.object(
+                    finished, "submit_load_task", side_effect=submit_and_let_both_end
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            for adapter in (failing, finished):
+                assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            for adapter in (failing, finished):
+                adapter.close()
+
+    def test_error_after_a_load_was_read_does_not_wait_for_it(self, l1_manager):
+        """A load reports only once, so an error while admitting its result
+        must abort the request at once instead of polling the load again."""
+        adapter = make_adapter()
+        keys = [make_object_key(i) for i in range(2)]
+        store_keys_in_l2(adapter, keys, make_layout())
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            with patch.object(
+                l1_manager,
+                "finish_write_and_reserve_read",
+                side_effect=RuntimeError("admission failure injected by the test"),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
 
 
 # =============================================================================
