@@ -149,12 +149,11 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
 
 ## Addressing one L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose
-`get_memory_tags()` equals `tags` (`ValueError` for zero or several). The P2P
-controller resolves `(DRAM, LOCAL)` this way and registers that manager's
-`get_l1_memory_desc()` with the transfer channel; the `/reconfigure/dax/l1/*`
-routes resolve `(CXL, LOCAL)` and narrow it to `DevDaxL1Manager` (`409` when
-there is no Device-DAX L1 or more than one). See
+`StorageManager.describe_l1_memory()` reports each L1's memory tags,
+`get_l1_memory_desc()` and read TTL by owner id: the P2P controller finds the
+`(DRAM, LOCAL)` entry there and registers its buffer with the transfer
+channel. The `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
+(`StorageManager._devdax_l1()`, `409` when there is none or more than one). See
 [../memory_tags.md](../memory_tags.md).
 
 ## Tests

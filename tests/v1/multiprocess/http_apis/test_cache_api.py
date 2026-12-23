@@ -23,6 +23,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
     KeyEntry,
     KeyListPage,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -30,6 +31,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchResult,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.multiprocess.cache_control.key_resolver import MAX_KEYS_PER_REQUEST
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
 from lmcache.v1.multiprocess.engine_context import LayoutDescEntry, LayoutDescRegistry
@@ -57,14 +59,6 @@ class _FakeDescriptor:
 L1_TAGS = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 LOCAL_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
 REMOTE_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
-
-
-@dataclass
-class _FakeL1Manager:
-    """Only its memory tags are read (delete)."""
-
-    def get_memory_tags(self) -> MemoryTags:
-        return L1_TAGS
 
 
 @dataclass
@@ -98,7 +92,7 @@ class _FakeAdapter:
 
 @dataclass
 class _FakeStorageManager:
-    """Implements ``l1_managers()``, ``l2_adapters()`` and ``delete_keys()``.
+    """Implements ``describe_l1_memory()``, ``l2_adapters()`` and ``delete_keys()``.
     An empty adapter list reproduces the "no L2 adapters configured" condition."""
 
     adapters: list[tuple[str, _FakeAdapter]] = field(default_factory=list)
@@ -106,8 +100,12 @@ class _FakeStorageManager:
     delete_calls: list[tuple[list, object, object, bool]] = field(default_factory=list)
     delete_raises: Optional[BaseException] = None
 
-    def l1_managers(self) -> list[_FakeL1Manager]:
-        return [_FakeL1Manager()]
+    def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo]:
+        return {
+            L1ManagerId(0): L1MemoryInfo(
+                memory_tags=L1_TAGS, memory_desc=None, read_ttl_seconds=300
+            )
+        }
 
     def l2_adapters(self) -> list[tuple[_FakeDescriptor, _FakeAdapter]]:
         return [(_FakeDescriptor(type_name=n), a) for n, a in self.adapters]

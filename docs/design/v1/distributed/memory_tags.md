@@ -8,11 +8,11 @@
 >    stores from and loads into.
 > 2. **Prefetch target filtering**: restricting a prefetch to part of L1/L2
 >    (e.g. P2P serving looks only at local DRAM L1 and local L2).
-> 3. **Addressing an L1**: `StorageManager.get_l1_manager_by_tags(tags)`
->    returns the one L1 manager with exactly those tags, so a component that
+> 3. **Addressing an L1**: `StorageManager.describe_l1_memory()` reports the
+>    tags, buffer and read TTL of every L1 by owner id, so a component that
 >    needs a particular L1 (the P2P controller registering the local DRAM
->    buffer with the transfer channel, the Device-DAX reconfigure routes)
->    asks for it by what it is, not by position.
+>    buffer with the transfer channel) finds it by what it is, not by
+>    position. The storage manager finds its Device-DAX L1 by tags too.
 > 4. **Transfer engine selection**: the LMCache-driven transfer picks the
 >    engine that moves an L1 object from the tags of the object's L1
 >    (`ENGINE_BY_MEMORY_TAGS` in
@@ -166,13 +166,20 @@ Consequences:
 
 ## Addressing an L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager in
-`l1_managers()` whose tags equal `tags` and raises `ValueError` when there
-is none or more than one. Two callers:
+`StorageManager.describe_l1_memory()` returns one `L1MemoryInfo`
+(`memory_tags`, `memory_desc`, `read_ttl_seconds`) per L1, keyed by the owner id that
+`reserve_write` and `PrefetchResult.l1_owners` report. Code outside
+`lmcache/v1/distributed/` addresses an L1 through it:
 
-- `p2p_controller.py` resolves `MemoryTags(DRAM, LOCAL)` at start and
-  registers that manager's `get_l1_memory_desc()` with the transfer channel
-  (a `ValueError` or a `None` descriptor fails startup).
+- `p2p_controller.py` looks for the one entry tagged `MemoryTags(DRAM, LOCAL)`
+  at start and registers its `memory_desc` with the transfer channel (zero
+  or several such entries, or a `None` descriptor, fail startup). It checks
+  the load timeout against that entry's `read_ttl_seconds` and passes the TTL
+  to each peer adapter. Its lookups, unlocks and write commits pass that
+  entry's id as the L1 owner of every key.
+
+Inside the package, the storage manager holds the managers:
+
 - The `/reconfigure/dax/l1/*` routes resolve `MemoryTags(CXL, LOCAL)`
   (`StorageManager._devdax_l1()`), narrow it to `DevDaxL1Manager`, and answer
   `409` when there is no Device-DAX L1 or more than one.

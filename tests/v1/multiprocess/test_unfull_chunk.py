@@ -27,6 +27,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ipc_key_to_object_keys,
@@ -70,6 +71,7 @@ from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaContex
 from lmcache.v1.multiprocess.session import SessionManager
 from lmcache.v1.platform import torch_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 from tests.v1.multiprocess.dma_test_utils import (
     attach_dma_contexts,
     l1_memory_tags_of,
@@ -262,7 +264,9 @@ def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[boo
     return [k in found for k in keys]
 
 
-def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
+def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """#6747: the tail mark survives the store's commit (the keys go through
     the host-func dispatcher's msgpack round-trip and finish_write); the tail
     lands in the unfull-chunk L1 and never reaches L2, and full chunks in
@@ -273,6 +277,7 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
     full_keys = ctx.resolve_obj_keys(key, [0], hasher)[0]
     unfull_keys = ctx.resolve_unfull_chunk_obj_keys(key, [0], hasher)
     assert not any(is_l1_only(k) for k in full_keys)
+    record_l1_managers(monkeypatch)
     manager = StorageManager(
         StorageManagerConfig(
             l1_manager_config=L1ManagerConfig(
@@ -292,7 +297,7 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
         reserved, owners = manager.reserve_write(full_keys + unfull_keys, LAYOUT)
         assert set(reserved) == set(full_keys + unfull_keys)
         # As LMCacheDrivenTransferModule._finish_write receives them.
-        l1_owners = msgspec.msgpack.Decoder(type=dict[ObjectKey, int]).decode(
+        l1_owners = msgspec.msgpack.Decoder(type=dict[ObjectKey, L1ManagerId]).decode(
             msgspec.msgpack.encode(owners)
         )
         manager.finish_write(list(l1_owners), l1_owners=l1_owners)
@@ -309,7 +314,7 @@ def test_stored_tail_stays_in_the_unfull_chunk_l1_while_full_chunks_go_to_l2():
         assert not any(mock_adapter.debug_has_key(k) for k in unfull_keys)
         assert mock_adapter.debug_get_stored_object_count() == len(full_keys)
         # The tail is resident in the unfull-chunk L1 and only there.
-        l1_manager, tail_l1 = manager.l1_managers()
+        l1_manager, tail_l1 = l1_managers_of(manager)
         assert tail_l1.config.tag == UNFULL_CHUNK_L1_TAG
         assert _resident(tail_l1, unfull_keys) == [True] * len(unfull_keys)
         assert _resident(l1_manager, unfull_keys) == [False] * len(unfull_keys)
