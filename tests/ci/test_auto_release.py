@@ -2,10 +2,14 @@
 """Unit tests for the minimal v1 automated release script and workflows."""
 
 # Standard
+from pathlib import Path
 from types import ModuleType
 from typing import Any
+import email.message
 import importlib.util
+import io
 import sys
+import urllib.error
 
 # Third Party
 import pytest
@@ -32,6 +36,7 @@ rel = _load_release_module()
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
+SHA_D = "d" * 40
 
 
 def test_release_tag_parsing_and_ordering() -> None:
@@ -266,9 +271,11 @@ def test_cmd_promote_stable_calls_release_api_with_exact_sha(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, Any]] = []
+    pypi_checks: list[str] = []
     monkeypatch.setattr(rel, "require_maintainer_role", lambda repo, actor: None)
     monkeypatch.setattr(rel, "list_tags", lambda: {"v0.5.9": SHA_A, "v0.6.0rc1": SHA_B})
     monkeypatch.setattr(rel, "is_ancestor", lambda ancestor, ref: True)
+    monkeypatch.setattr(rel, "verify_rc_on_pypi", lambda tag: pypi_checks.append(tag))
     monkeypatch.setattr(
         rel,
         "run_gh_json",
@@ -285,6 +292,7 @@ def test_cmd_promote_stable_calls_release_api_with_exact_sha(
         }
     )
     assert rc == 0
+    assert pypi_checks == ["v0.6.0rc1"]
     assert len(calls) == 1
     assert calls[0]["payload"] == {
         "tag_name": "v0.6.0",
@@ -393,6 +401,261 @@ def test_cmd_publish_rc_aborts_when_ci_fails_under_lock(
             }
         )
     assert calls == []
+
+
+def test_plan_next_rc_refuses_rewind_behind_latest_rc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # D (pending) -> C (v0.6.0rc2, pending) -> B (success) -> A (v0.5.9, success)
+    tags = {"v0.5.9": SHA_A, "v0.6.0rc2": SHA_C}
+    ancestors = {
+        (SHA_A, SHA_D),
+        (SHA_A, SHA_C),
+        (SHA_A, SHA_B),
+        (SHA_B, SHA_C),
+        (SHA_B, SHA_D),
+        (SHA_C, SHA_D),
+    }
+    monkeypatch.setattr(
+        rel,
+        "run_git",
+        lambda args: (
+            SHA_D
+            if args == ["rev-parse", "origin/dev"]
+            else f"{SHA_D}\n{SHA_C}\n{SHA_B}\n{SHA_A}"
+        ),
+    )
+    monkeypatch.setattr(
+        rel, "is_ancestor", lambda ancestor, desc: (ancestor, desc) in ancestors
+    )
+    monkeypatch.setattr(rel, "list_merged_prs_in_range", lambda repo, base, head: [])
+    passing = {name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
+    pending = {name: "pending" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
+    ci_map = {SHA_D: pending, SHA_C: pending, SHA_B: passing, SHA_A: passing}
+    monkeypatch.setattr(rel, "collect_dev_ci_results", lambda repo, sha: ci_map[sha])
+
+    plan = rel._plan_next_rc(
+        "LMCache/LMCache",
+        "run_rc",
+        "v0.5.9",
+        tags,
+        list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+    )
+    assert plan.should_cut_rc is False
+    assert plan.reason == "No passing commit strictly newer than v0.6.0rc2"
+    assert plan.dev_head == SHA_D
+
+
+def test_cmd_publish_rc_aborts_when_stable_promoted_before_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(rel, "require_maintainer_role", lambda repo, actor: None)
+    monkeypatch.setattr(
+        rel, "list_tags", lambda: {"v0.5.9": SHA_A, "v0.6.0rc2": SHA_B, "v0.6.0": SHA_B}
+    )
+    monkeypatch.setattr(
+        rel,
+        "run_gh_json",
+        lambda args, input_payload=None: calls.append(
+            {"args": args, "payload": input_payload}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="latest stable is already v0.6.0"):
+        rel.cmd_publish_rc(
+            {
+                "GITHUB_REPOSITORY": "LMCache/LMCache",
+                "EVENT_NAME": "schedule",
+                "NEXT_RC_TAG": "v0.6.0rc3",
+                "TARGET_SHA": SHA_C,
+            }
+        )
+    assert calls == []
+
+
+def test_cmd_publish_rc_aborts_on_ordinal_or_ancestor_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(rel, "require_maintainer_role", lambda repo, actor: None)
+    monkeypatch.setattr(rel, "list_tags", lambda: {"v0.5.9": SHA_A, "v0.6.0rc2": SHA_C})
+    monkeypatch.setattr(rel, "is_ancestor", lambda ancestor, desc: False)
+    monkeypatch.setattr(
+        rel,
+        "run_gh_json",
+        lambda args, input_payload=None: calls.append(
+            {"args": args, "payload": input_payload}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="ordinal mismatch"):
+        rel.cmd_publish_rc(
+            {
+                "GITHUB_REPOSITORY": "LMCache/LMCache",
+                "EVENT_NAME": "schedule",
+                "NEXT_RC_TAG": "v0.6.0rc4",
+                "TARGET_SHA": SHA_D,
+            }
+        )
+    with pytest.raises(RuntimeError, match="not strictly newer than v0.6.0rc2"):
+        rel.cmd_publish_rc(
+            {
+                "GITHUB_REPOSITORY": "LMCache/LMCache",
+                "EVENT_NAME": "schedule",
+                "NEXT_RC_TAG": "v0.6.0rc3",
+                "TARGET_SHA": SHA_B,
+            }
+        )
+    assert calls == []
+
+
+def test_run_tests_job_failure_disqualifies_commit() -> None:
+    base = {name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
+    assert rel.all_required_checks_passed(
+        {
+            **base,
+            "Run tests / Detect changes": "success",
+            "Run tests / test: 3.12 on ubuntu-24.04": "skipped",
+        },
+        list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+    )
+    for bad_status in ("failure", "cancelled", "pending", "in_progress"):
+        assert not rel.all_required_checks_passed(
+            {
+                **base,
+                "Run tests / test: 3.12 on ubuntu-24.04": bad_status,
+            },
+            list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+        )
+
+
+def test_verify_rc_on_pypi_200_and_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen_ok(req: Any, timeout: float = 15.0) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        return _FakeResp()
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_urlopen_ok)
+    rel.verify_rc_on_pypi("v0.6.0rc2")
+    assert seen_urls == ["https://pypi.org/pypi/lmcache/0.6.0rc2/json"]
+
+    def fake_urlopen_404(req: Any, timeout: float = 15.0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            404,
+            "Not Found",
+            email.message.Message(),
+            io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", fake_urlopen_404)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        rel.verify_rc_on_pypi("v0.6.0rc2")
+
+
+def test_cmd_promote_stable_aborts_when_pypi_rc_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(rel, "require_maintainer_role", lambda repo, actor: None)
+    monkeypatch.setattr(rel, "list_tags", lambda: {"v0.5.9": SHA_A, "v0.6.0rc1": SHA_B})
+    monkeypatch.setattr(rel, "is_ancestor", lambda ancestor, ref: True)
+
+    def fail_pypi(tag: str) -> None:
+        raise RuntimeError(f"PyPI check failed for {tag}: HTTP 404")
+
+    monkeypatch.setattr(rel, "verify_rc_on_pypi", fail_pypi)
+    monkeypatch.setattr(
+        rel,
+        "run_gh_json",
+        lambda args, input_payload=None: calls.append(
+            {"args": args, "payload": input_payload}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        rel.cmd_promote_stable(
+            {
+                "GITHUB_REPOSITORY": "LMCache/LMCache",
+                "ACTOR": "maintainer",
+                "CANDIDATE_RC_TAG": "v0.6.0rc1",
+                "CANDIDATE_SHA": SHA_B,
+            }
+        )
+    assert calls == []
+
+
+def test_cmd_plan_warns_when_selected_sha_behind_dev_head(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    summary_file = tmp_path / "summary.md"
+    output_file = tmp_path / "output.txt"
+    monkeypatch.setattr(rel, "list_tags", lambda: {"v0.5.9": SHA_A})
+    env = {
+        "GITHUB_REPOSITORY": "LMCache/LMCache",
+        "EVENT_NAME": "workflow_dispatch",
+        "INPUT_ACTION": "dry_run",
+        "GITHUB_STEP_SUMMARY": str(summary_file),
+        "GITHUB_OUTPUT": str(output_file),
+    }
+
+    monkeypatch.setattr(
+        rel,
+        "_plan_next_rc",
+        lambda *args: rel.ReleasePlan(
+            "dry_run",
+            False,
+            True,
+            "v0.5.10rc1",
+            "0.5.10",
+            SHA_B,
+            "v0.5.9",
+            "Dry run",
+            SHA_C,
+        ),
+    )
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
+    assert rel.cmd_plan(env) == 0
+    out = capsys.readouterr().out
+    assert f"dev HEAD: {SHA_C}" in out
+    assert f"selected SHA: {SHA_B}" in out
+    assert (
+        f"::warning::Selected RC commit {SHA_B[:12]} is behind dev HEAD {SHA_C[:12]}"
+        in out
+    )
+    assert "Warning:" in summary_file.read_text("utf-8")
+
+    summary_file.write_text("", "utf-8")
+    monkeypatch.setattr(
+        rel,
+        "_plan_next_rc",
+        lambda *args: rel.ReleasePlan(
+            "dry_run",
+            False,
+            True,
+            "v0.5.10rc1",
+            "0.5.10",
+            SHA_C,
+            "v0.5.9",
+            "Dry run",
+            SHA_C,
+        ),
+    )
+    assert rel.cmd_plan(env) == 0
+    out_match = capsys.readouterr().out
+    assert "::warning::" not in out_match
+    assert "Warning:" not in summary_file.read_text("utf-8")
 
 
 def test_workflow_invariants_publish_and_auto_release() -> None:

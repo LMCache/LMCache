@@ -40,10 +40,24 @@ Quality Gates and Authorization
   ``.github/workflows/publish.yml`` push run on ``dev`` reports literal
   ``success`` for every required check qualify (by default:
   ``Build main / Build artifacts (amd64)`` and
-  ``Run code quality checks / Check code quality``). ``skipped``,
-  ``cancelled``, ``pending``, or missing checks never qualify.
+  ``Run code quality checks / Check code quality``), and no
+  ``Run tests / `` job in that same workflow attempt is failed, cancelled, or
+  pending (only ``success`` or ``skipped`` are allowed). ``skipped``,
+  ``cancelled``, ``pending``, or missing required checks never qualify.
+- **RC monotonicity and lock-time checks:** An RC is never cut from a commit
+  equal to or behind the newest existing RC for the same base version. Both
+  ``plan`` and ``publish-rc`` warn/abort when behind ``dev`` HEAD or when a
+  newer stable tag or RC ordinal appears before the concurrency lock is
+  acquired.
+- **Stale HEAD warning:** ``plan`` prints both ``dev HEAD`` and the selected
+  SHA to stdout and the step summary, and emits a ``::warning::`` annotation
+  whenever the selected RC commit is behind ``dev`` HEAD.
+- **One-shot PyPI RC check:** Before promoting an RC to stable,
+  ``promote-stable`` performs a single ``GET`` request against
+  ``https://pypi.org/pypi/lmcache/<PEP440>/json`` (no polling) and aborts if
+  the RC package is not present.
 - **Legacy statuses:** Commit statuses cannot supply or overwrite reserved
-  workflow check names.
+  workflow check names or ``Run tests / `` job names.
 - **Authorization:** Manual ``run_rc``, ``rc-publish``, and ``stable-promote``
   verify that ``github.triggering_actor`` holds ``admin`` or ``maintain``
   ``role_name``.

@@ -11,6 +11,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 TAG_RE = re.compile(
@@ -31,6 +33,8 @@ RESERVED_SCOPED_CHECKS = frozenset(
         "Detect changes",
     )
 )
+TEST_JOB_PREFIX = "Run tests / "
+TEST_JOB_ALLOWED_STATUSES = frozenset({"success", "skipped"})
 MINOR_LABELS = frozenset({"breaking", "release:minor"})
 ALLOWED_ROLES = frozenset({"admin", "maintain"})
 PUBLISH_WORKFLOW_PATH = ".github/workflows/publish.yml"
@@ -95,6 +99,10 @@ class ReleaseTag:
         """Return an RC tag for this base version."""
         return ReleaseTag.from_parts(self.major, self.minor, self.patch, rc_num)
 
+    def to_stable(self) -> "ReleaseTag":
+        """Return the stable ``ReleaseTag`` for this base version."""
+        return ReleaseTag.from_parts(self.major, self.minor, self.patch)
+
 
 @dataclass(frozen=True)
 class ReleasePlan:
@@ -108,6 +116,7 @@ class ReleasePlan:
     target_sha: str
     latest_stable: str
     reason: str
+    dev_head: str = ""
 
 
 @dataclass(frozen=True)
@@ -222,11 +231,42 @@ def validate_promotion(
 def all_required_checks_passed(
     ci_results: Mapping[str, str], required_checks: list[str]
 ) -> bool:
-    """Return True iff every required check has literal status ``'success'``."""
-    return bool(required_checks) and all(
+    """Return True iff every required check is ``'success'`` and no test job failed."""
+    if not required_checks or not all(
         str(ci_results.get(name, "")).strip().lower() == "success"
         for name in required_checks
+    ):
+        return False
+    return all(
+        str(status).strip().lower() in TEST_JOB_ALLOWED_STATUSES
+        for name, status in ci_results.items()
+        if name.startswith(TEST_JOB_PREFIX)
     )
+
+
+def verify_rc_on_pypi(
+    rc_tag: str, *, package: str = "lmcache", timeout_sec: float = 15.0
+) -> None:
+    """Verify via a single PyPI JSON request that ``rc_tag`` is published."""
+    parsed = ReleaseTag.parse(rc_tag)
+    if not parsed.is_rc:
+        raise ValueError(f"Expected an RC tag for PyPI check, got {rc_tag!r}")
+    pep440 = f"{parsed.base_str()}rc{parsed.rc}"
+    url = f"https://pypi.org/pypi/{package}/{pep440}/json"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RuntimeError(
+                    f"PyPI check for {package}=={pep440} returned HTTP {status}"
+                )
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"PyPI check failed for {package}=={pep440}: HTTP {exc.code}"
+        ) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"PyPI check failed for {package}=={pep440}: {exc}") from exc
 
 
 def run_git(args: list[str]) -> str:
@@ -415,7 +455,11 @@ def collect_dev_ci_results(repo: str, sha: str) -> dict[str, str]:
     status_obj = run_gh_json(["api", f"repos/{repo}/commits/{norm_sha}/status"]) or {}
     for item in status_obj.get("statuses", []):
         ctx = str(item["context"])
-        if ctx not in results and ctx not in RESERVED_SCOPED_CHECKS:
+        if (
+            ctx not in results
+            and ctx not in RESERVED_SCOPED_CHECKS
+            and not ctx.startswith(TEST_JOB_PREFIX)
+        ):
             results[ctx] = str(item.get("state") or "pending").strip().lower()
     return results
 
@@ -484,6 +528,7 @@ def _plan_next_rc(
             "",
             latest_stable,
             "No passing dev commit found",
+            dev_sha,
         )
     parsed_rcs: list[ReleaseTag] = []
     for name in tag_shas:
@@ -497,17 +542,24 @@ def _plan_next_rc(
     target_ver, next_rc = resolve_next_rc(
         latest_stable, [t.tag_name() for t in parsed_rcs], prs
     )
-    already_cut = any(
-        tag_shas[t.tag_name()] == passing_sha
-        for t in parsed_rcs
-        if t.base_str() == target_ver
-    )
-    should_cut = (action == "run_rc") and not already_cut
-    reason = (
-        "Already cut at this SHA"
-        if already_cut
-        else ("Ready to cut RC" if should_cut else "Dry run")
-    )
+    same_base_rcs = [t for t in parsed_rcs if t.base_str() == target_ver]
+    latest_rc = max(same_base_rcs, default=None)
+    if latest_rc is not None:
+        latest_rc_sha = tag_shas[latest_rc.tag_name()]
+        if passing_sha == latest_rc_sha or not is_ancestor(latest_rc_sha, passing_sha):
+            return ReleasePlan(
+                action,
+                False,
+                action == "dry_run",
+                next_rc,
+                target_ver,
+                passing_sha,
+                latest_stable,
+                f"No passing commit strictly newer than {latest_rc.tag_name()}",
+                dev_sha,
+            )
+    should_cut = action == "run_rc"
+    reason = "Ready to cut RC" if should_cut else "Dry run"
     return ReleasePlan(
         action,
         should_cut,
@@ -517,6 +569,7 @@ def _plan_next_rc(
         passing_sha,
         latest_stable,
         reason,
+        dev_sha,
     )
 
 
@@ -559,13 +612,63 @@ def cmd_plan(env: Mapping[str, str] = os.environ) -> int:
             "latest_stable": plan.latest_stable,
         }
     )
-    _append_summary(
-        f"### Release Plan ({plan.mode})\n"
-        f"- Reason: {plan.reason}\n"
-        f"- Latest stable: `{plan.latest_stable}`\n"
-        f"- Target: `{plan.next_rc_tag or 'none'}` @ `{plan.target_sha or 'none'}`"
-    )
+    summary_lines = [
+        f"### Release Plan ({plan.mode})",
+        f"- Reason: {plan.reason}",
+        f"- Latest stable: `{plan.latest_stable}`",
+        f"- dev HEAD: `{plan.dev_head or 'none'}`",
+        f"- Selected SHA: `{plan.target_sha or 'none'}`",
+        f"- Target: `{plan.next_rc_tag or 'none'}` @ `{plan.target_sha or 'none'}`",
+    ]
+    print(f"dev HEAD: {plan.dev_head or 'none'}")
+    print(f"selected SHA: {plan.target_sha or 'none'}")
+    if plan.target_sha and plan.dev_head and plan.target_sha != plan.dev_head:
+        warning = (
+            f"::warning::Selected RC commit {plan.target_sha[:12]} is behind "
+            f"dev HEAD {plan.dev_head[:12]}; newer commits are not included."
+        )
+        print(warning)
+        summary_lines.append(
+            f"- Warning: Selected RC commit `{plan.target_sha[:12]}` is behind "
+            f"`dev` HEAD `{plan.dev_head[:12]}`; newer commits are not included."
+        )
+    _append_summary("\n".join(summary_lines))
     return 0
+
+
+def _verify_rc_lock_state(
+    rc_tag: ReleaseTag, target_sha: str, tags: Mapping[str, str]
+) -> None:
+    """Verify under lock that ``rc_tag`` is strictly newer than stable/prior RC."""
+    latest_stable = _latest_stable_tag(tags)
+    if not (rc_tag.to_stable() > ReleaseTag.parse(latest_stable)):
+        raise RuntimeError(
+            f"Refusing to publish {rc_tag.tag_name()}: "
+            f"latest stable is already {latest_stable}"
+        )
+    if rc_tag.tag_name() in tags:
+        raise ValueError(f"RC tag {rc_tag.tag_name()!r} already exists")
+    same_base_rcs: list[ReleaseTag] = []
+    for name in tags:
+        try:
+            tag = ReleaseTag.parse(name)
+        except ValueError:
+            continue
+        if tag.is_rc and tag.base_tuple() == rc_tag.base_tuple():
+            same_base_rcs.append(tag)
+    latest_rc = max(same_base_rcs, default=None)
+    expected_rc = rc_tag.with_rc((latest_rc.rc if latest_rc else 0) + 1).tag_name()
+    if rc_tag.tag_name() != expected_rc:
+        raise RuntimeError(
+            f"RC ordinal mismatch for {rc_tag.tag_name()}: expected {expected_rc}"
+        )
+    if latest_rc is not None:
+        prev_sha = tags[latest_rc.tag_name()]
+        if target_sha == prev_sha or not is_ancestor(prev_sha, target_sha):
+            raise RuntimeError(
+                f"Refusing to publish {rc_tag.tag_name()} at {target_sha}: "
+                f"not strictly newer than {latest_rc.tag_name()} ({prev_sha})"
+            )
 
 
 def cmd_publish_rc(env: Mapping[str, str] = os.environ) -> int:
@@ -580,8 +683,7 @@ def cmd_publish_rc(env: Mapping[str, str] = os.environ) -> int:
     rc_tag = ReleaseTag.parse(next_rc_tag)
     if not rc_tag.is_rc:
         raise ValueError(f"publish-rc requires an RC tag, got {next_rc_tag!r}")
-    if next_rc_tag in list_tags():
-        raise ValueError(f"RC tag {next_rc_tag!r} already exists")
+    _verify_rc_lock_state(rc_tag, target_sha, list_tags())
     req_checks = parse_required_checks(env.get("RC_REQUIRED_CHECKS"))
     if not all_required_checks_passed(
         collect_dev_ci_results(repo, target_sha), req_checks
@@ -626,6 +728,7 @@ def cmd_promote_stable(env: Mapping[str, str] = os.environ) -> int:
             f"{target.candidate_rc_tag} ({target.target_sha}) "
             "is not an ancestor of origin/dev"
         )
+    verify_rc_on_pypi(target.candidate_rc_tag)
 
     stable_tag = f"v{target.target_version}"
     run_gh_json(
