@@ -270,8 +270,9 @@ details. The handler scheduling contract is transport-neutral.
      - BLOCKING
      - (P2P) Poll the transfer addresses for a lookup task. Returns a
        list of ``TransferChannelAddress`` once the lookup is complete,
-       or ``None`` while the lookup is still in progress or its
-       results have already been consumed.
+       or ``None`` while the lookup is still in progress. Fails for a
+       task it does not know, including one whose results have already
+       been consumed.
    * - ``P2P_UNLOCK_OBJECTS``
      - BLOCKING
      - (P2P) Release the read locks previously taken by

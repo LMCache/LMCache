@@ -52,6 +52,7 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _P2PState,
     _PeerInstance,
 )
+from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.v1.memory_management as memory_management
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
@@ -423,7 +424,7 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
 
 
 def test_query_lookup_results_exactly_once():
-    """Re-querying a completed task returns None (the job is consumed)."""
+    """Re-querying a completed task fails: its result was already handed out."""
     controller, ctx = _make_controller()
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
@@ -435,13 +436,16 @@ def test_query_lookup_results_exactly_once():
     assert controller.p2p_query_lookup_results(task_id) == [
         TransferChannelAddress(offset=-1, size=0)
     ]
-    assert controller.p2p_query_lookup_results(task_id) is None
+    with pytest.raises(InvalidRequestError):
+        controller.p2p_query_lookup_results(task_id)
 
 
 def test_query_lookup_results_unknown_task():
-    """Querying an unknown task id returns None."""
+    """Querying an unknown task id fails, so it cannot be mistaken for a
+    lookup that is still in progress."""
     controller, _ = _make_controller()
-    assert controller.p2p_query_lookup_results(999) is None
+    with pytest.raises(InvalidRequestError):
+        controller.p2p_query_lookup_results(999)
 
 
 def test_query_lookup_results_in_progress():
@@ -497,7 +501,8 @@ def test_abandoned_lookup_is_dropped_after_lookup_timeout(
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
     ctx.storage_manager.query_prefetch_status.assert_called_once()
     ctx.storage_manager.finish_read.assert_not_called()
-    assert controller.p2p_query_lookup_results(abandoned) is None
+    with pytest.raises(InvalidRequestError):
+        controller.p2p_query_lookup_results(abandoned)
 
 
 def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch):
