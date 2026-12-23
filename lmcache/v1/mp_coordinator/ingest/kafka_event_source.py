@@ -148,6 +148,10 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._stats = KafkaSourceStats()
         # Replaced whole by each assignment, never changed in place.
         self._assigned: list["TopicPartition"] = []
+        # The health loop samples a fixed replay boundary from broker watermarks.
+        # Polling and ingestion never wait for that boundary.
+        self._replay_assignment: list["TopicPartition"] | None = None
+        self._replay_bounds: dict[int, tuple[int, int]] = {}
         self._consumer = Consumer(
             {
                 "bootstrap.servers": config.bootstrap_servers,
@@ -215,6 +219,46 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             unread_records=self._unread_records(),
             next_offsets=self._next_offsets(),
         )
+
+    def initial_replay_caught_up(self) -> bool:
+        """Check whether the assigned partitions reached a sampled end offset.
+
+        Called by the health loop. Use a fixed end so events written during
+        recovery do not extend the wait for the retained backlog.
+        """
+        assigned = self._assigned
+        if not assigned:
+            return False
+        if assigned is not self._replay_assignment:
+            self._replay_assignment = assigned
+            self._replay_bounds.clear()
+
+        caught_up = True
+        for partition in assigned:
+            partition_id = partition.partition
+            next_offset = self._position.next_offset(partition.topic, partition_id)
+            bounds = self._replay_bounds.get(partition_id)
+            if bounds is None:
+                try:
+                    low, high = self._consumer.get_watermark_offsets(
+                        partition, timeout=_POLL_TIMEOUT_SECONDS, cached=False
+                    )
+                except self._kafka_exception:
+                    caught_up = False
+                    continue
+                if high < 0:
+                    caught_up = False
+                    continue
+                bounds = (low, high)
+                self._replay_bounds[partition_id] = bounds
+
+            start, end = bounds
+            if start == end:
+                # The partition had no retained records at the boundary.
+                continue
+            if next_offset is None or next_offset < end:
+                caught_up = False
+        return caught_up and assigned is self._assigned
 
     # -- Poll thread -----------------------------------------------------------
 

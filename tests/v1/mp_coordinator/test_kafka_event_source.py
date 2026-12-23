@@ -3,7 +3,9 @@
 
 # Standard
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 import asyncio
+import threading
 import time
 
 # Third Party
@@ -560,6 +562,83 @@ def test_app_drains_a_backlog_that_predates_it(
 
     with TestClient(create_app(_app_config(_config()))) as client:
         assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 2)
+
+
+def test_app_reaps_unregistered_l1_replayed_from_kafka(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    l1 = _batch(1)
+    l2 = replace(_batch(2), tier=Tier.L2, backend="fs")
+    _record(broker, l1, l2)
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: FakeKafkaConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=1.0
+    )
+
+    def usage(client: TestClient, tier: str) -> float:
+        return client.get("/quota", params={"tier": tier}).json()["total_gb"]
+
+    with TestClient(create_app(config)) as client:
+        assert _wait_until(lambda: usage(client, "l1") > 0 and usage(client, "l2") > 0)
+        assert _wait_until(lambda: usage(client, "l1") == 0)
+        previous_l2 = usage(client, "l2")
+        assert previous_l2 > 0
+        _record(broker, replace(_batch(3), tier=Tier.L2, backend="fs"))
+        assert _wait_until(lambda: usage(client, "l2") > previous_l2)
+
+
+def test_app_waits_for_slow_kafka_replay_and_keeps_returning_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1), replace(_batch(2), instance_id="node-b", seq=1))
+    resume = threading.Event()
+
+    class _PausedConsumer(FakeKafkaConsumer):
+        def get_watermark_offsets(self, partition, timeout=None, cached=False):
+            if cached:
+                # The cached high offset may still predate the retained records.
+                return (0, 0)
+            return super().get_watermark_offsets(partition, timeout, cached)
+
+        def poll(self, timeout: float | None = None):
+            if not resume.wait(timeout=0.005):
+                return None
+            return super().poll(timeout)
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _PausedConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.5
+    )
+
+    def placements(client: TestClient) -> set[str]:
+        items = client.get("/directory/keys").json()["keys"]
+        return {p["instance_id"] for key in items for p in key["placements"]}
+
+    with TestClient(create_app(config)) as client:
+        # The startup timeout elapses before Kafka delivers the backlog.
+        time.sleep(config.instance_timeout + config.health_check_interval)
+        resume.set()
+        assert _wait_until(lambda: placements(client) == {"node-a", "node-b"})
+        response = client.post(
+            "/instances",
+            json={"instance_id": "node-b", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        assert response.status_code == 200
+
+        def _only_live() -> bool:
+            assert client.put("/instances/node-b/heartbeat").status_code == 200
+            return placements(client) == {"node-b"}
+
+        assert _wait_until(_only_live)
+        assert placements(client) == {"node-b"}
 
 
 def test_app_status_page_reports_what_the_kafka_source_read(

@@ -169,6 +169,8 @@ def create_app(
     controller_status = ControllerStatus(type(c).__name__ for c in controllers.all())
     restored_instances = set(event_gate.stats().streams)
     restored_deadline = time.monotonic() + config.instance_timeout
+    replayed_instances: set[str] = set()
+    replayed_deadline: float | None = None
     if config.metrics_enabled:
         # Every component with metrics registered itself as it was built.
         register_coordinator_metrics()
@@ -219,11 +221,27 @@ def create_app(
         as on ``DELETE /instances``; a server that was only slow
         redeclares when it re-registers.
         """
+        nonlocal replayed_deadline
         departed = _evict_stale(registry, config.instance_timeout)
-        if restored_instances and time.monotonic() >= restored_deadline:
+        now = time.monotonic()
+        if restored_instances and now >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
-        for instance_id in departed:
+        if (
+            isinstance(event_source, KafkaCacheEventSource)
+            and replayed_deadline is None
+            and await asyncio.to_thread(event_source.initial_replay_caught_up)
+        ):
+            replayed_instances.update(event_gate.stats().streams)
+            replayed_deadline = time.monotonic() + config.instance_timeout
+        if (
+            replayed_instances
+            and replayed_deadline is not None
+            and now >= replayed_deadline
+        ):
+            departed += _unreturned_instances(registry, replayed_instances)
+            replayed_instances.clear()
+        for instance_id in set(departed):
             event_gate.drop_instance(instance_id)
             server_configs.forget(instance_id)
 
