@@ -57,9 +57,9 @@ Requirements
   ``uv pip install lmcache[nixl]`` (or ``pip install lmcache[nixl]``) before
   enabling P2P.
 * **A single, contiguous L1 region.** The transfer channel registers the whole
-  L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
-  (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  L1 buffer for RDMA. The server rejects P2P with GDS L1
+  (``--gds-l1-path``), Device-DAX L1 (``--l1-devdax-path``) or managed DRAM
+  (``--l1-use-uvm``).
 * **The same model name on every vLLM instance.** The model name is part of
   every cache key, so vLLM instances share KV only when they report the same
   model name.

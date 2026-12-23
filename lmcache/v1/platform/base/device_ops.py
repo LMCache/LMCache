@@ -11,7 +11,7 @@ kernels via :meth:`DeviceOps.bind_native`.
 from __future__ import annotations
 
 # Standard
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, ClassVar
 
 # Third Party
@@ -128,6 +128,23 @@ class DeviceOps:
         )
 
     # ── Ops: memory alloc / free ─────────────────────────────────────
+
+    def alloc_managed_host_buffer(
+        self, size: int
+    ) -> tuple[torch.Tensor, Callable[[], None]]:
+        """Allocate a CPU-preferred managed arena for all visible devices.
+
+        Args:
+            size: Positive number of usable bytes.
+
+        Returns:
+            A CPU byte tensor and a callback to release its backing allocation
+            once all users have finished.
+
+        Raises:
+            RuntimeError: The backend or a visible device lacks managed memory.
+        """
+        raise RuntimeError(f"use_uvm is unsupported on {self.device_type}")
 
     def alloc_hugepage_pinned_numa_ptr(self, size, numa_id=0):
         return torch_ops.alloc_hugepage_pinned_numa_ptr(size, numa_id)
