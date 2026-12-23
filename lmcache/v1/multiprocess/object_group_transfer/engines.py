@@ -111,11 +111,13 @@ def select_engine(
     return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
+# Its one watcher thread serves both.
+_BORROWED_DMA = NicDmaEngine()
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.FILE_DMA: NicDmaEngine(),
-    TransferEngine.NIC_DMA: NicDmaEngine(),
+    TransferEngine.FILE_DMA: _BORROWED_DMA,
+    TransferEngine.NIC_DMA: _BORROWED_DMA,
 }
 
 

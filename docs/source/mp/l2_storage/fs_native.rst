@@ -121,6 +121,7 @@ prefetches still go through the DRAM L1:
 
 This needs an NVIDIA GPU with cuFile, which GPUDirect Storage installs, a file
 system that supports ``O_DIRECT``, and an engine that uses LMCache-driven
-transfer.  Without ``O_DIRECT`` or with engine-driven transfer, every hit is
-recomputed, so do not add the shadow L1 there.  An adapter with a ``serde``
-always loads through the DRAM L1.
+transfer.  Without ``O_DIRECT`` the server refuses to start.  With engine-driven
+transfer every hit is recomputed, so do not add the shadow L1 there.  Remote file
+systems are untested; a slow one can delay all prefetches.  An adapter with a
+``serde`` always loads through the DRAM L1.

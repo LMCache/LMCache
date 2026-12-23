@@ -528,6 +528,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 bitmap.set(i)
             task_id = self._get_next_task_id()
             self._completed_loads[task_id] = bitmap
+        self._notify_keys_accessed(bitmap.gather(keys))
         self._load_efd.notify()
         return task_id
 

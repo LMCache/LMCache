@@ -427,6 +427,17 @@ class L2AdapterConfigBase(ABC):
         """
         return ()
 
+    def validate_l1_borrowing(self) -> None:
+        """Check whether objects borrowed into a shadow L1 can be read.
+
+        Called before the adapter is created, if an L1 with one of
+        get_borrowed_l1_memory_tags is configured.
+
+        Raises:
+            ValueError: If they cannot. The default accepts.
+        """
+        return
+
 
 # -----------------------------------------------------------------------------
 # Main config: list of adapter configs (order = adapter order)

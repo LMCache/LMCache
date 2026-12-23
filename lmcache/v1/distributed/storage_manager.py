@@ -1557,9 +1557,13 @@ class StorageManager:
             instance, and ``descriptor`` is its descriptor carrying that id.
 
         Raises:
-            ValueError: If no L1 has the memory tags the adapter wants.
+            ValueError: If no L1 has the memory tags the adapter wants, or it
+                cannot borrow into the shadow L1 configured for it.
         """
         manager = self._l1_by_tag[resolve_l1_affinity(config, self._l1_by_tag)]
+        borrowed = config.get_borrowed_l1_memory_tags()
+        if any(m.get_memory_tags() in borrowed for m in self._l1_by_tag.values()):
+            config.validate_l1_borrowing()
         adapter_id = self._next_adapter_id
         self._next_adapter_id += 1
         adapter: L2AdapterInterface = create_l2_adapter(

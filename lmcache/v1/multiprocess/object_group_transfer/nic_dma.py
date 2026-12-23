@@ -268,7 +268,7 @@ class NicDmaContext(DMAContext):
         """Keep a retrieve step, with a copy of its block ids, for flush.
 
         Args:
-            step: A step of bound objects a peer owns.
+            step: A step of bound borrowed objects.
 
         Raises:
             NotImplementedError: If the step is a store.
@@ -278,11 +278,11 @@ class NicDmaContext(DMAContext):
         """
         if step.direction != lmcache_native.TransferDirection.H2D:
             raise NotImplementedError(
-                "The NIC DMA engine does not store: objects a peer owns are read only"
+                "This engine does not store: borrowed objects are read only"
             )
         if current_dma_contexts() is None:
             raise RuntimeError(
-                "A step of objects a peer owns is queued after its transfer "
+                "A step of borrowed objects is queued after its transfer "
                 "returns: call the transfer inside retrieve_dma_contexts()"
             )
         if self._closed:

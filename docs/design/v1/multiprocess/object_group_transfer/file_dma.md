@@ -42,13 +42,17 @@ borrowing on.
 | Prefetch with `NO_LOCK` (a warm-up) | DRAM | A view cannot outlive the request's locks |
 
 - Both L1s take the same calls. A copy unlocks its file once loaded; a view keeps
-  it locked, so `delete` skips it, until its last reader calls `finish_read` or
-  the read TTL lapses.
+  it locked, so `delete` skips it, until its last reader calls `finish_read`. If
+  a reader dies, the next prefetch into the shadow after the read TTL unlocks it;
+  on an idle server the file stays locked.
 - A file deleted between lookup and bind is a miss. If something else deletes a
   locked file, such as another server or adapter, the retrieve fails.
 - An adapter with a serde always copies: its files are not the raw KV bytes.
 - Only retrieves that go through the transfer engines can read a view. An
   engine-driven worker or the qstore plugin finds no bytes in it, so each hit
   fails and is recomputed; do not configure the shadow for them.
-- Nothing probes the file system. If it lacks `O_DIRECT`, each read logs an error
-  and its blocks are recomputed. If cuFile is missing, the engine cannot register.
+- `validate_l1_borrowing` opens a file with `O_DIRECT` before the adapter is
+  created, so an unsuitable directory is a startup error. If cuFile is missing,
+  the engine cannot register.
+- Binding stats each file on the prefetch controller's thread. A hung remote file
+  system would stall every prefetch; remote file systems are untested.
