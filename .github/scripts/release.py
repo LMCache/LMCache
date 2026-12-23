@@ -30,6 +30,7 @@ RESERVED_SCOPED_CHECKS = frozenset(
         *DEFAULT_REQUIRED_RC_CHECKS,
         "Build main",
         "Run code quality checks",
+        "Run tests",
         "Detect changes",
     )
 )
