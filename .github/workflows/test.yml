@@ -143,7 +143,7 @@ jobs:
               - 'tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py'
               - '.github/workflows/test.yml'
             auto_release:
-              - '.github/scripts/release/**'
+              - '.github/scripts/release.py'
               - '.github/workflows/auto_release.yml'
               - '.github/workflows/publish.yml'
               - 'tests/ci/test_auto_release.py'
