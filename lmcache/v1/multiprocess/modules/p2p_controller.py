@@ -13,6 +13,7 @@ import time
 import httpx
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
@@ -30,10 +31,8 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
     PrefetchHandle,
-    PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
@@ -41,8 +40,6 @@ from lmcache.v1.distributed.transfer_channel import (
     initialize_transfer_channel_context,
 )
 from lmcache.v1.distributed.transfer_channel.abstract import TransferChannelContext
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -68,8 +65,10 @@ _MAX_MISSES = 3
 # Tags of the L1s peers read. They write only the first.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
-# L1 writer tag of objects a peer writes into this instance.
-_P2P_WRITE_TAG = "p2p"
+# Keeps peer writes apart from this server's own stores. A peer's commit can
+# arrive after its reservation expired, and must not act on a local store that
+# reserved the key since.
+_P2P_WRITER_TAG = "p2p"
 
 
 def _group_keys_by_object_group_and_rank(
@@ -233,8 +232,7 @@ class P2PController(DiscoverableModule, EngineModule):
         self._http_client: httpx.Client | None = None
         self._poll_thread: PeriodicThread | None = None
 
-        # Transfer-channel region of each L1 besides the main one peers read.
-        self._channel: TransferChannelContext | None = None
+        # Peer address of offset 0 in each L1 peers read besides the main one.
         self._other_l1s: dict[L1ManagerId, int] = {}
         # L1 and lock expiry of each key a peer lookup handed out, so the
         # peer's unlock reaches that L1 (guarded by _job_lock).
@@ -263,7 +261,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 f"P2P requires a registerable L1 buffer; L1 "
                 f"{l1_manager.config.tag!r} exposes none"
             )
-        self._channel = initialize_transfer_channel_context(
+        channel = initialize_transfer_channel_context(
             self._p2p_config.transfer_engine,
             l1_memory_desc,
             listen_url=self._p2p_config.effective_listen_url,
@@ -276,7 +274,7 @@ class P2PController(DiscoverableModule, EngineModule):
         except ValueError:
             delete_transfer_channel_context()
             raise
-        self._advertise_other_l1s(l1_manager.l1_manager_id)
+        self._advertise_other_l1s(channel, l1_manager.l1_manager_id)
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
@@ -440,7 +438,7 @@ class P2PController(DiscoverableModule, EngineModule):
             # Still in progress (only possible once L2 prefetch is enabled).
             return None
 
-        addresses = self._build_addresses(job, result)
+        addresses = self._build_addresses(job, result.hit_cells, result.l1_owners)
 
         with self._job_lock:
             self._jobs.pop(task_id, None)
@@ -483,30 +481,20 @@ class P2PController(DiscoverableModule, EngineModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
-        results = self._p2p_l1().reserve_write(
+        objects, _ = self._ctx.storage_manager.reserve_write(
             keys,
-            is_temporary=[False] * len(keys),
-            layout_desc=layout_desc,
-            tag=_P2P_WRITE_TAG,
+            layout_desc,
+            allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+            writer_tag=_P2P_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
-        oom_keys: list[ObjectKey] = []
         for key in keys:
-            err, obj = results[key]
+            obj = objects.get(key)
             if obj is None:
                 addresses.append(_INVALID_ADDRESS)
-                if err == L1Error.OUT_OF_MEMORY:
-                    oom_keys.append(key)
                 continue
             addresses.append(
                 TransferChannelAddress(offset=obj.shm_offset, size=obj.shm_byte_length)
-            )
-        if oom_keys:
-            get_event_bus().publish(
-                Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "p2p_store", "keys": oom_keys},
-                )
             )
         return addresses
 
@@ -523,14 +511,13 @@ class P2PController(DiscoverableModule, EngineModule):
             succeeded: Parallel to ``keys``: whether the requester's write of
                 that key completed. ``True`` commits the reservation, so the
                 object becomes readable here. ``False`` discards it and frees
-                its memory; the object never becomes readable.
+                its memory. The object never becomes readable.
 
         Returns:
-            Exactly one flag per key, in request order: ``True`` iff the key
-            was committed, so it is resident here when this call returns. It
-            is ``False`` for every key passed with ``succeeded=False``, and
-            for a key passed with ``succeeded=True`` that has no live
-            reservation (never reserved, or expired with the L1 write TTL).
+            The ``succeeded`` flags, one per key in request order. A key
+            whose reservation was already gone (expired with the L1 write
+            TTL, or deleted) is not detected: it is still reported ``True``
+            although it is not resident here.
 
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
@@ -540,13 +527,20 @@ class P2PController(DiscoverableModule, EngineModule):
         for key, ok in zip(keys, succeeded, strict=True):
             (written if ok else failed).append(key)
 
-        l1_manager = self._p2p_l1()
-        commit_results = l1_manager.finish_write(written, tag=_P2P_WRITE_TAG)
-        l1_manager.finish_write_and_delete(failed, tag=_P2P_WRITE_TAG)
-        return [
-            ok and commit_results[key] == L1Error.SUCCESS
-            for key, ok in zip(keys, succeeded, strict=True)
-        ]
+        # Every reservation of this controller is in the P2P L1.
+        p2p_l1_id = self._p2p_l1().l1_manager_id
+        storage_manager = self._ctx.storage_manager
+        storage_manager.finish_write(
+            written,
+            l1_owners=dict.fromkeys(written, p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        storage_manager.abort_write(
+            failed,
+            l1_owners=dict.fromkeys(failed, p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        return list(succeeded)
 
     # -----------------------------------------------------------------
     # Internal helpers
@@ -558,9 +552,6 @@ class P2PController(DiscoverableModule, EngineModule):
         Raises:
             ValueError: There is no local DRAM L1.
         """
-        # TODO(ApostaC): go through StorageManager once it can reserve in an
-        # L1 chosen by memory tags, discard a reservation without admitting
-        # it, and report per-key commit results.
         for l1_manager in self._ctx.storage_manager.l1_managers():
             if l1_manager.get_memory_tags() == _P2P_L1_TAGS:
                 return l1_manager
@@ -602,69 +593,64 @@ class P2PController(DiscoverableModule, EngineModule):
     def _build_addresses(
         self,
         job: _P2PLookupJob,
-        result: PrefetchResult,
+        found_rows: list[Bitmap],
+        l1_owners: dict[ObjectKey, L1ManagerId],
     ) -> list[TransferChannelAddress]:
         """Build the per-key transfer addresses for a completed lookup.
 
-        ``result.hit_cells`` is parallel to ``job.key_groups``; the keys at
-        its set bits are the locked L1 hits, whose addresses are read via
-        ``unsafe_read`` on their owners. Every other key, and a key in an L1
-        peers cannot read (released here), gets an invalid address.
-        Addresses are returned in ``job.keys`` (request) order.
+        ``found_rows`` is parallel to ``job.key_groups``; the keys at its set
+        bits are the L1 hits, locked in their ``l1_owners``, whose addresses
+        are read via ``unsafe_read``. Every other key, and a key in an L1 peers
+        cannot read (released here), gets an invalid address. Addresses
+        are returned in ``job.keys`` (request) order.
         """
         addresses = [_INVALID_ADDRESS] * len(job.keys)
         if not job.key_groups:
             return addresses
         found_keys = [
             key
-            for row, found in zip(job.key_groups, result.hit_cells, strict=True)
+            for row, found in zip(job.key_groups, found_rows, strict=True)
             for key in found.gather(row.keys)
         ]
         if not found_keys:
             return addresses
 
         main_l1 = self._p2p_l1()
-        # Region None: the main L1's offsets are its peer addresses.
-        regions: dict[L1ManagerId, int | None] = {
-            main_l1.l1_manager_id: None,
-            **self._other_l1s,
-        }
-        owners = {key: result.l1_owners[key] for key in found_keys}
-        unreadable = {k: o for k, o in owners.items() if o not in regions}
+        bases = {main_l1.l1_manager_id: 0, **self._other_l1s}
+        owners = {k: l1_owners[k] for k in found_keys if l1_owners[k] in bases}
+        unreadable = [k for k in found_keys if k not in owners]
         if unreadable:
-            self._ctx.storage_manager.finish_read(
-                list(unreadable), l1_owners=unreadable
-            )
-        readable = {k: o for k, o in owners.items() if o in regions}
+            self._ctx.storage_manager.finish_read(unreadable, l1_owners=l1_owners)
         good_keys, good_objs = self._ctx.storage_manager.unsafe_read(
-            list(readable), l1_owners=readable
+            list(owners), l1_owners=owners
         )
+        # The unfull-chunk L1 takes the main L1's lock TTLs.
+        expiry = time.monotonic() + main_l1.config.read_ttl_seconds
+        with self._job_lock:
+            self._loans.update({key: (owners[key], expiry) for key in good_keys})
+        obj_by_key = dict(zip(good_keys, good_objs, strict=True))
 
         positions: dict[ObjectKey, list[int]] = {}
         for i, key in enumerate(job.keys):
             positions.setdefault(key, []).append(i)
-        # The unfull-chunk L1 takes the main L1's lock TTLs.
-        expiry = time.monotonic() + main_l1.config.read_ttl_seconds
-        for key, obj in zip(good_keys, good_objs, strict=True):
-            region = regions[readable[key]]
-            if region is None:
-                address = TransferChannelAddress(
-                    offset=obj.shm_offset, size=obj.shm_byte_length
-                )
-            else:
-                assert self._channel is not None
-                (address,) = self._channel.get_transfer_channel_address(
-                    [(obj.shm_offset, obj.shm_byte_length)], region=region
-                )
+        for key in found_keys:
+            obj = obj_by_key.get(key)
+            if obj is None:
+                # Locked but unreadable (e.g. evicted under a race); leave it
+                # marked invalid so the peer skips it.
+                continue
+            address = TransferChannelAddress(
+                offset=bases[owners[key]] + obj.shm_offset,
+                size=obj.shm_byte_length,
+            )
             for i in positions.get(key, ()):
                 addresses[i] = address
-        with self._job_lock:
-            self._loans.update({key: (readable[key], expiry) for key in good_keys})
         return addresses
 
-    def _advertise_other_l1s(self, main_l1_id: L1ManagerId) -> None:
+    def _advertise_other_l1s(
+        self, channel: TransferChannelContext, main_l1_id: L1ManagerId
+    ) -> None:
         """Let peers read the other local DRAM L1s (the unfull-chunk L1)."""
-        assert self._channel is not None
         for l1_manager in self._ctx.storage_manager.l1_managers():
             desc = l1_manager.get_l1_memory_desc()
             if (
@@ -674,7 +660,7 @@ class P2PController(DiscoverableModule, EngineModule):
             ):
                 continue
             try:
-                region = self._channel.register_memory_region(
+                region = channel.register_memory_region(
                     desc.ptr, desc.size, peer_readable=True
                 )
             except NotImplementedError:
@@ -683,7 +669,10 @@ class P2PController(DiscoverableModule, EngineModule):
                     self._p2p_config.transfer_engine,
                 )
                 return
-            self._other_l1s[l1_manager.l1_manager_id] = region
+            (start,) = channel.get_transfer_channel_address(
+                [(0, desc.size)], region=region
+            )
+            self._other_l1s[l1_manager.l1_manager_id] = start.offset
 
     # -----------------------------------------------------------------
     # Orchestration (poll thread)
