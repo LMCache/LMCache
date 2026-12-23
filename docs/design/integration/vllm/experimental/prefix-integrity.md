@@ -159,7 +159,7 @@ The optional `pia.json` can also carry measured restore costs. Version
 The local experiment runs in a separate engine with automatic prefix
 caching enabled and no external connector.
 
-For the [calibration format and scheduler contract](../../../v1/distributed/continuation.md),
+For the [calibration format and scheduler contract](../../../v1/common/continuation.md),
 compare repeated cold prefills with verified restores of the same
 prefix. Pin the approved file independently. Use held-out requests to
 check the choice. A stale layout, a busy queue or a failed verification

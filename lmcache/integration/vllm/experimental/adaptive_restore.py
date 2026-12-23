@@ -13,7 +13,7 @@ import threading
 
 # First Party
 from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
-from lmcache.v1.distributed.continuation import (
+from lmcache.v1.common.continuation import (
     Boundary,
     Checkpoint,
     Component,

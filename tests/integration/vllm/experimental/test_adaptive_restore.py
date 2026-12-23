@@ -19,7 +19,7 @@ from lmcache.integration.vllm.experimental.adaptive_restore import (
     layout_digest,
 )
 from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
-from lmcache.v1.distributed.continuation import Boundary, Checkpoint, Component
+from lmcache.v1.common.continuation import Boundary, Checkpoint, Component
 
 KEEP = Component("global", 0, 0, 512, "k")
 LOAD = Component("window", 0, 448, 512, "v")
@@ -399,7 +399,7 @@ def test_multi_rank_does_not_reserve(tmp_path):
 
 def test_cleanup_error_is_fatal(tmp_path):
     # First Party
-    from lmcache.v1.distributed.continuation import RestoreMiss
+    from lmcache.v1.common.continuation import RestoreMiss
 
     class Broken(Target):
         @contextmanager
@@ -574,7 +574,7 @@ with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as blocks:
 def test_missing_index_entry_does_not_expose_native_hit(tmp_path):
     # First Party
     from lmcache.integration.vllm.experimental.adaptive_restore import _bind_lookup
-    from lmcache.v1.distributed.continuation import RestoreMiss
+    from lmcache.v1.common.continuation import RestoreMiss
 
     manager = LocalManager()
 

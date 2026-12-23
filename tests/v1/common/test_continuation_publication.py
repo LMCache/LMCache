@@ -15,7 +15,7 @@ import uuid
 import pytest
 
 # First Party
-from lmcache.v1.distributed.continuation import (
+from lmcache.v1.common.continuation import (
     Boundary,
     Checkpoint,
     Component,
