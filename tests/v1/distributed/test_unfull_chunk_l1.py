@@ -38,8 +38,13 @@ from lmcache.v1.distributed.eviction_policy import (
 from lmcache.v1.distributed.eviction_policy.factory import CreateEvictionPolicy
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from tests.v1.distributed.utils import single_row_spec
+from lmcache.v1.distributed.storage_manager import StorageManager
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
+    single_row_spec,
+)
 import lmcache.v1.distributed.config as config_module
 
 MiB = 1024 * 1024
@@ -70,6 +75,11 @@ def _config(unfull_chunk_l1_size_in_bytes: int = 16 * MiB) -> StorageManagerConf
     )
 
 
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 @pytest.fixture
 def manager():
     manager = StorageManager(_config())
@@ -79,7 +89,7 @@ def manager():
 
 def _l1s(manager: StorageManager) -> tuple[L1ManagerInterface, L1ManagerInterface]:
     """Return the first L1 and the unfull-chunk L1, created after it."""
-    peer, tail_l1 = manager.l1_managers()
+    peer, tail_l1 = l1_managers_of(manager)
     assert tail_l1.config.tag == UNFULL_CHUNK_L1_TAG
     return peer, tail_l1
 
@@ -89,9 +99,9 @@ def _write(
     keys: list[ObjectKey],
     layout: MemoryLayoutDesc = LAYOUT,
 ) -> None:
-    reserved = manager.reserve_write(keys, layout)
+    reserved, owners = manager.reserve_write(keys, layout)
     assert set(reserved) == set(keys)
-    manager.finish_write(keys, l1_owners_of(reserved))
+    manager.finish_write(keys, owners)
 
 
 def _resident(l1_manager: L1ManagerInterface, keys: list[ObjectKey]) -> list[bool]:
@@ -306,9 +316,8 @@ def test_unfull_chunk_keys_go_to_the_unfull_chunk_l1_and_the_rest_to_the_first(
     manager: StorageManager,
 ):
     full, tail = [_key(0), _key(1)], [_key(2, tail=True)]
-    reserved = manager.reserve_write(full + tail, LAYOUT)
+    _, owners = manager.reserve_write(full + tail, LAYOUT)
     peer, tail_l1 = _l1s(manager)
-    owners = l1_owners_of(reserved)
     assert {owners[k] for k in full} == {peer.l1_manager_id}
     assert owners[tail[0]] == tail_l1.l1_manager_id
     manager.finish_write(full + tail, owners)
@@ -325,10 +334,9 @@ def test_unfull_chunk_l1_is_reported_under_its_tag(manager: StorageManager):
 def test_without_an_unfull_chunk_l1_unfull_chunk_keys_go_to_the_first_l1():
     manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=0))
     try:
-        (l1_manager,) = manager.l1_managers()
+        (l1_manager,) = l1_managers_of(manager)
         keys = [_key(0), _key(1, tail=True)]
-        reserved = manager.reserve_write(keys, LAYOUT)
-        owners = l1_owners_of(reserved)
+        _, owners = manager.reserve_write(keys, LAYOUT)
         assert owners == {k: l1_manager.l1_manager_id for k in keys}
         manager.finish_write(keys, owners)
         assert _resident(l1_manager, keys) == [True, True]
@@ -342,11 +350,11 @@ def test_prefetch_finds_a_tail_only_in_the_unfull_chunk_l1(manager: StorageManag
     _write(manager, tail)
 
     assert _prefetch_hits(manager, tail) == 1
-    with manager.read_prefetched_results(tail) as objs:
-        assert objs is not None and len(objs) == 1
-    manager.finish_read_prefetched(tail)
+    _, objs = manager.unsafe_read(tail)
+    assert len(objs) == 1
+    manager.finish_read(tail)
     # Every lock was released, so the tail can be deleted.
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (1, 0)
 
 
 def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
@@ -356,16 +364,16 @@ def test_prefetch_of_full_chunks_and_a_tail_in_one_row_hits_both(
     _write(manager, full + tail)
 
     assert _prefetch_hits(manager, full + tail) == 3
-    manager.finish_read_prefetched(full + tail)
-    assert manager.delete_l1_keys(full + tail) == (3, 0)
+    manager.finish_read(full + tail)
+    assert delete_l1_keys(manager, full + tail) == (3, 0)
 
 
-def test_delete_l1_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
+def test_delete_keys_reaches_the_unfull_chunk_l1(manager: StorageManager):
     tail = [_key(1, tail=True)]
     _write(manager, tail)
     _, tail_l1 = _l1s(manager)
 
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (1, 0)
     assert _resident(tail_l1, tail) == [False]
 
 
@@ -383,13 +391,13 @@ def test_l1_usage_counts_the_unfull_chunk_l1(manager: StorageManager):
     assert used_after > used_before
 
 
-def test_delete_l1_keys_skips_a_locked_tail(manager: StorageManager):
-    """A tail a lookup still holds is skipped, not deleted, and goes once the
+def test_delete_keys_keeps_a_locked_tail(manager: StorageManager):
+    """A tail a lookup still holds is kept, not deleted, and goes once the
     lock is released (dropping a replaced tail relies on this)."""
     tail = [_key(1, tail=True)]
     _write(manager, tail)
     assert _prefetch_hits(manager, tail) == 1
 
-    assert manager.delete_l1_keys(tail) == (0, 1)
-    manager.finish_read_prefetched(tail)
-    assert manager.delete_l1_keys(tail) == (1, 0)
+    assert delete_l1_keys(manager, tail) == (0, 1)
+    manager.finish_read(tail)
+    assert delete_l1_keys(manager, tail) == (1, 0)

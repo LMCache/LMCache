@@ -30,7 +30,16 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
-from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
+from tests.v1.distributed.utils import (
+    ROUND_ROBIN_WRITE_POLICY,
+    l1_managers_of,
+    record_l1_managers,
+)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.mark.parametrize("owner_count", [1, 2])
@@ -76,7 +85,7 @@ def test_store_owner_callback_round_trip(
             write_policy=ROUND_ROBIN_WRITE_POLICY,
         )
     )
-    managers = tuple(cast(BaseL1Manager, m) for m in storage.l1_managers())
+    managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(storage))
     queued: list[tuple[str, bytes]] = []
     order: list[str] = []
 
@@ -221,6 +230,90 @@ def test_store_owner_callback_round_trip(
             ] == expected
             if expected:
                 manager.finish_read(expected)
+    finally:
+        module.close()
+        storage.close()
+
+
+@pytest.mark.parametrize("owner_count", [1, 2])
+def test_read_release_callback_round_trip(
+    monkeypatch: pytest.MonkeyPatch, owner_count: int
+) -> None:
+    """A queued ``finish_read`` callback releases every read lock it names.
+
+    Each key's read lock is released in the L1 the prefetch owners name, also
+    when the keys of one release are split across two L1s.
+    """
+    monkeypatch.setattr(
+        "lmcache.v1.memory_management._allocate_cpu_memory",
+        lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
+    )
+    monkeypatch.setattr(
+        "lmcache.v1.memory_management._free_cpu_memory", lambda *args, **kwargs: None
+    )
+    config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=8192, use_lazy=False, align_bytes=64, shm_name=""
+        )
+    )
+    configs = [replace(config, tag=f"l1-{index}") for index in range(owner_count)]
+    storage = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=configs[0],
+            eviction_config=EvictionConfig(eviction_policy="noop"),
+            l2_adapter_config=L2AdaptersConfig(adapters=[]),
+            l1_manager_configs=configs,
+            write_policy=ROUND_ROBIN_WRITE_POLICY,
+        )
+    )
+    managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(storage))
+    queued: list[tuple[str, bytes]] = []
+
+    def drain() -> list[tuple[str, bytes]]:
+        result = list(queued)
+        queued.clear()
+        return result
+
+    monkeypatch.setattr(
+        native_completion,
+        "_device_ops",
+        SimpleNamespace(
+            record_completion_on_stream=lambda _ptr, kind, payload: queued.append(
+                (kind, payload)
+            ),
+            drain_recorded_completions=drain,
+        ),
+    )
+    # close() performs a synchronous drain through the registered decoder.
+    monkeypatch.setattr(
+        native_completion.DeviceHostFuncDispatcher, "start", lambda self: None
+    )
+    module = transfer.LMCacheDrivenTransferModule(
+        cast(Any, SimpleNamespace(storage_manager=storage, event_bus=MagicMock()))
+    )
+    layout = MemoryLayoutDesc(shapes=[torch.Size([4096])], dtypes=[torch.uint8])
+    keys = [ObjectKey(b"chunk", "model", 0, gid) for gid in range(2)]
+    try:
+        _, owners = storage.reserve_write(keys, layout)
+        # The round-robin policy places the keys on the L1s in turn.
+        assert owners == {
+            key: managers[index % owner_count].l1_manager_id
+            for index, key in enumerate(keys)
+        }
+        storage.finish_write(keys, l1_owners=owners)
+        for manager in managers:
+            held = [key for key in keys if owners[key] == manager.l1_manager_id]
+            assert all(
+                err == L1Error.SUCCESS
+                for err, _ in manager.reserve_read(held, read_locks=2).values()
+            )
+        stream = SimpleNamespace(ptr=123)
+        for _ in range(2):
+            native_completion.submit_callback_to_stream(stream, "finish_read", owners)
+        module.close()
+        assert queued == []
+        for manager in managers:
+            assert manager.report_status()["read_locked_count"] == 0
     finally:
         module.close()
         storage.close()

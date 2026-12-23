@@ -30,7 +30,6 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L2AdapterListener
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -48,7 +47,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureError,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObj,
@@ -60,9 +59,20 @@ from lmcache.v1.server_common.memory.allocators.ad_hoc_memory_allocator import (
 )
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    record_l1_managers,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
 
 _DEFAULT_SHAPE = torch.Size([2, 4, 8])
 
@@ -1338,11 +1348,11 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         adapter = sm._l2_adapters[0]
         assert isinstance(adapter, DaxL2Adapter)
 
-        reserved = sm.reserve_write([key], layout)
+        reserved, owners = sm.reserve_write([key], layout)
         assert key in reserved
         assert reserved[key].tensor is not None
         reserved[key].tensor.fill_(11)
-        sm.finish_write(list(reserved), l1_owners_of(reserved))
+        sm.finish_write(list(reserved), owners)
 
         assert wait_for_condition(
             lambda: (
@@ -1353,25 +1363,25 @@ def test_storage_manager_dax_adapter_roundtrip(tmp_path):
         )
 
         handle = sm.submit_prefetch_task(single_row_spec([key], layout))
-        assert sm.wait_prefetch_status(handle, timeout=5.0)
-        result = sm.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(sm, handle, timeout=5.0)
         assert result is not None
         final_hits = result.hit_cells[0].count_leading_ones()
         assert final_hits == 1
         # The key came back from the DAX adapter, not from L1.
         assert result.l2_hit_cells[0].count_leading_ones() == 1
 
-        with sm.read_prefetched_results([key]) as results:
-            assert results is not None
-            assert len(results) == 1
-            assert results[0].tensor is not None
-            assert torch.all(results[0].tensor == 11)
+        _, results = sm.unsafe_read([key])
+        assert len(results) == 1
+        assert results[0].tensor is not None
+        assert torch.all(results[0].tensor == 11)
 
         assert adapter.report_status()["locked_key_count"] == 0
-        assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_IS_LOCKED
+        # Still read-locked: the delete keeps it.
+        assert delete_l1_keys(sm, [key]) == (0, 1)
 
-        sm.finish_read_prefetched([key])
-        assert sm.l1_managers()[0].delete([key])[key] == L1Error.KEY_NOT_EXIST
+        sm.finish_read([key])
+        # After the last release the key is no longer in L1.
+        assert delete_l1_keys(sm, [key]) == (0, 0)
     finally:
         sm.close()
 
@@ -1431,11 +1441,11 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
         key2 = create_object_key(72)
 
         def _write_key(key: ObjectKey, fill_value: int, usage_fraction: float) -> None:
-            reserved = sm.reserve_write([key], layout)
+            reserved, owners = sm.reserve_write([key], layout)
             assert key in reserved
             assert reserved[key].tensor is not None
             reserved[key].tensor.fill_(fill_value)
-            sm.finish_write(list(reserved), l1_owners_of(reserved))
+            sm.finish_write(list(reserved), owners)
             assert wait_for_condition(
                 lambda: (
                     adapter.get_usage().usage_fraction == pytest.approx(usage_fraction)

@@ -100,6 +100,44 @@ submit_unlock(keys) -> None
 - **Unlock contract:** `submit_unlock` is fire-and-forget. The adapter **must**
   guarantee eventual success (retry internally if needed). The caller will never
   retry.
+- **Deprecated for callers:** the flat pair is deprecated in favour of the 2D
+  pair below. The prefetch controller no longer calls it. Every adapter keeps
+  implementing it, because the default 2D pair is built on it. It is frozen as
+  is.
+
+#### 2D (row-preserving) pair
+
+```
+submit_lookup_and_lock_2d_task(key_groups, skip=None) -> L2TaskId
+query_lookup_and_lock_2d_result(task_id, key_groups=None) -> list[Bitmap] | None
+```
+
+A prefetch request is a list of `GroupedObjectKeys` rows, one per
+`(object group, kv rank)`. The flat pair needs the rows flattened, which loses
+the row structure: an adapter that needs rows (P2P forwards them to a peer)
+has to rebuild them from `group_layout_descs`. The 2D pair passes the rows as
+they are, and each row carries its own layout.
+
+- **`skip` is a hint.** One bitmap per row, bit `i` for `keys[i]`. A set bit
+  means the caller does not need that cell. `None` skips nothing. The adapter
+  may still look up and lock a skipped cell.
+- **The result is the truth.** One bitmap per submitted row, skipped cells
+  included. A set bit always means the adapter holds a lock on that cell, also
+  when the cell was marked in `skip`. The caller unlocks every set bit it does
+  not load from, with the flat `submit_unlock(keys)`.
+- **Same completion model** as the flat pair: non-blocking submit, the lookup
+  event fd signals completion, and the query is one-shot.
+- **Default implementation** (in `L2AdapterInterface`, not abstract): ignores
+  `skip`, flattens the rows in row order, builds `group_layout_descs` from the
+  rows, and calls the flat pair. It keeps no per-task state, so the query cuts
+  the flat bitmap into rows using the row lengths of `key_groups`.
+- **`key_groups` on the query is transitional** and will be removed. It must be
+  the rows the task was submitted with. The prefetch controller always passes
+  it. It exists only for the stateless default (which raises `ValueError`
+  without it). An adapter that overrides the 2D pair must not rely on it.
+- **Wrappers forward both methods** to the inner adapter (`SerdeL2AdapterWrapper`,
+  `FaultInjectL2Adapter`). A wrapper that inherited the default would silently
+  route a wrapped adapter's own 2D pair back to its flat pair.
 
 ### Load Operations
 
@@ -329,9 +367,8 @@ detached once no in-flight request references it.
 # Called from the serving thread
 request_id = controller.submit_prefetch_request(spec)
 
-# Polled (or waited on) by the serving thread
+# Polled by the serving thread
 result = controller.query_prefetch_result(request_id)  # PrefetchResult | None
-controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 ```
 
 - `submit_prefetch_request` enqueues the request and signals the background
@@ -340,6 +377,9 @@ controller.wait_prefetch_result(request_id, timeout)   # bool, does not consume
 - `query_prefetch_result` returns `None` while in progress, then the result
   exactly once (pop semantics): one hit bitmap per key group, split into the
   cells L1 already held and the cells loaded from L2.
+- To be notified instead of polling, set the spec's `on_lookup_finished` and
+  `on_prefetch_finished` callbacks (see
+  [`prefetch_controller.md`](../storage_controllers/prefetch_controller.md)).
 
 ### Event-Driven Loop
 
@@ -354,11 +394,12 @@ The PrefetchController's background thread polls on:
 
 ```
 _start_lookup_phase
-  ├─ submit_lookup_and_lock_task(keys, group_layout_descs) to every
-  │  non-draining adapter, with the request's full key list
+  ├─ submit_lookup_and_lock_2d_task(key_groups) to every
+  │  non-draining adapter, with all rows of the request and no skip mask
   ▼ (lookup eventfd)
 _poll_lookup_results
-  ├─ query_lookup_and_lock_result(task_id) -> found bitmap over ``keys``
+  ├─ query_lookup_and_lock_2d_result(task_id, key_groups) -> one found
+  │  bitmap per row
   ▼ (all lookups done)
 _transition_to_load_phase
   ├─ policy plans over L1 hits and every adapter's found bitmap
@@ -436,24 +477,25 @@ everything together.
 ```python
 # 1. Submit: one key row per (object group, kv rank). L1 hits and every
 #    adapter's hits are planned together. See ../storage_manager.md.
+finished = threading.Event()
 handle = sm.submit_prefetch_task(
     PrefetchTaskSpec(
-        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)]
+        key_groups=[GroupedObjectKeys(keys=keys, object_group_id=0, layout_desc=layout_desc)],
+        on_prefetch_finished=lambda hits, l1_owners: finished.set(),
     )
 )
 
 # 2. Wait, then fetch the result (one hit bitmap per key row)
-sm.wait_prefetch_status(handle, timeout=1.0)
+finished.wait(timeout=1.0)
 result = sm.query_prefetch_status(handle)
 hit_chunks, retain = fold_unfold_grouped(result.hit_cells, windows=[-1])
 
-# 3. Read: access the prefetched data (holds read locks)
-with sm.read_prefetched_results(retain[0].gather(keys)) as objs:
-    # use objs ...
-    pass
+# 3. Read: access the prefetched data (the prefetch holds read locks)
+read_keys, objs = sm.unsafe_read(retain[0].gather(keys))
+# use objs ...
 
-# 4. Release: drop read locks
-sm.finish_read_prefetched(retain[0].gather(keys))
+# 4. Release: drop the read locks of exactly the keys that were read
+sm.finish_read(read_keys)
 ```
 
 ### PrefetchHandle
@@ -479,8 +521,9 @@ the hit cells split into those L1 already held and those loaded from L2.
 2. **L2 task IDs are per-adapter, not global.** Use `(adapter_index, task_id)`
    as composite keys.
 
-3. **Query results are one-shot.** Both `query_lookup_and_lock_result()` and
-   `query_load_result()` return a non-None value exactly once per task.
+3. **Query results are one-shot.** `query_lookup_and_lock_result()`,
+   `query_lookup_and_lock_2d_result()` and `query_load_result()` return a
+   non-None value exactly once per task.
 
 4. **`submit_unlock` must eventually succeed.** The controllers will never
    retry. The adapter must handle retries internally.

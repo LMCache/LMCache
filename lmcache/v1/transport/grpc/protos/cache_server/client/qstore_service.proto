@@ -19,6 +19,7 @@ message RegisterQCacheRequest {
   bytes encoded_layout_hints = 6;
   repeated EngineGroupInfo engine_group_infos = 7;
   optional int64 chunk_size = 8;
+  optional string engine_id = 9;
 }
 
 message RegisterQCacheResponse {}
@@ -35,6 +36,7 @@ message ReportQRingStateResponse {}
 message GetQRingRequest {
   string model_name = 1;
   int64 world_size = 2;
+  optional string engine_id = 3;
 }
 
 // QRingInfo mirrors the Python msgspec.Struct field-by-field.

@@ -17,6 +17,12 @@ object is stored as a raw ``.data`` file whose name encodes the full
   bytes first (positive integer, optional).
 - ``use_odirect``: ``true`` or ``false`` (default ``false``) -- bypass the
   page cache via ``O_DIRECT``.
+- ``checksum``: ``"none"`` (default) or ``"crc32"`` -- end each file with an
+  8-byte CRC32 trailer and verify it on every load, at the cost of one CRC32
+  pass per store and per load. A file that fails the check (wrong bytes, wrong
+  length, no trailer) is served as a miss and left in place. Files written with
+  ``"none"`` have no trailer and keep missing, so enable it on an empty
+  directory.
 
 **Configuration examples:**
 
@@ -30,3 +36,6 @@ object is stored as a raw ``.data`` file whose name encodes the full
 
     # With O_DIRECT for bypassing page cache
     --l2-adapter '{"type": "fs", "base_path": "/data/lmcache/l2", "use_odirect": true}'
+
+    # With a CRC32 check on every load
+    --l2-adapter '{"type": "fs", "base_path": "/data/lmcache/l2", "checksum": "crc32"}'

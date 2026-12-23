@@ -255,7 +255,7 @@ def case(request):
 
 
 # Must run before any other test constructs the deprecated specs:
-# lmcache_deprecate warns only on the first call per process.
+# @deprecated_interface warns only on the first call per process.
 def test_deprecated_two_hs_specs_warn():
     for name in ("NL_X_NB_NH_BS_TWO_HS", "NL_X_NB_BS_NH_TWO_HS"):
         with pytest.warns(DeprecationWarning, match=name):
