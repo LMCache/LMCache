@@ -51,7 +51,6 @@ from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )
-from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
 import lmcache.cuda_ops as cuda_ops  # noqa: E402
 import lmcache.lmcache_native as lmcache_native  # noqa: E402
 
@@ -116,7 +115,7 @@ def _make_context() -> tuple[GPUCacheContext, list[torch.Tensor]]:
         layout_hints={"kv_layout": "HND"},
         engine_group_infos=_ENGINE_GROUPS,
     )
-    build_dma_contexts(ctx, no_l1)
+    build_dma_contexts(ctx, {})
     return ctx, tensors
 
 

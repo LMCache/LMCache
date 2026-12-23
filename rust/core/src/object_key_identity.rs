@@ -7,7 +7,7 @@ use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 use std::collections::BTreeMap;
 
 #[derive(PartialEq, Eq, Hash)]
-#[pyclass(frozen, eq, hash, module = "lmcache.v1.common._rust_core")]
+#[pyclass(frozen, eq, hash, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyIdentity {
     chunk_hash: Vec<u8>,
     #[pyo3(get)]
