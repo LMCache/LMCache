@@ -42,16 +42,14 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
     ``interprocess=True``; the Python API can exist without runtime support.
 
     CANN device event resources (notify slots backing each
-    ``aclrtCreateEvent``) are far scarcer than CUDA's, so the exported-event
-    liveness window shrinks from the historical 2048 to a small ring;
-    aged-out events are settled via ``synchronize()`` before their last
-    reference is dropped, so ``aclrtDestroyEvent`` reclaims them
-    deterministically. Without this, a long-serving MP worker accumulates
-    live driver events until event creation fails with error 207001
-    ("driver error: out of memory").
+    ``aclrtCreateEvent``) are far scarcer than CUDA's; aged-out events are
+    settled via ``synchronize()`` before their last reference is dropped, so
+    ``aclrtDestroyEvent`` reclaims them deterministically. Without this, a
+    long-serving MP worker accumulates live driver events until event
+    creation fails with error 207001 ("driver error: out of memory").
     """
 
-    _DEFAULT_RING_SIZE = 128
+    _DEFAULT_RING_SIZE = 2048
     _RING_SIZE_ENV = "LMCACHE_NPU_EVENT_RING_SIZE"
 
     def __init__(
@@ -66,7 +64,7 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
                 installed torch_npu; injectable for tests.
             exported_event_ring_size: Liveness-window size for exported
                 events. Defaults to the ``LMCACHE_NPU_EVENT_RING_SIZE``
-                environment variable or 128.
+                environment variable or 2048.
         """
         if exported_event_ring_size is None:
             exported_event_ring_size = self._ring_size_from_env()
