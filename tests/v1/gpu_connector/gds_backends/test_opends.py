@@ -234,6 +234,7 @@ class TestSlab:
         opends.get_version.return_value = (0, 4, 9)
         with pytest.raises(RuntimeError, match="OpenDS 0.5.0 or later"):
             backend.open_slab(str(tmp_path), 4096, direct_io=True)
+        opends.Driver.assert_not_called()
         opends.OpenDSFile.assert_not_called()
         assert not (tmp_path / "lmcache_gds_slab.bin").exists()
 
@@ -255,6 +256,33 @@ class TestSlab:
         assert slab.stat().st_size == 4096
         assert slab.stat().st_blocks * 512 >= 4096
         assert slab.read_bytes()[: len(data)] == data[:4096]
+
+    @_linux_only
+    def test_sparse_slab_gets_its_blocks(
+        self, backend: oa.Backend, opends: Mock, tmp_path: Path
+    ) -> None:
+        slab = tmp_path / "lmcache_gds_slab.bin"
+        slab.touch()
+        os.truncate(slab, 4096)
+        assert slab.stat().st_blocks == 0
+        backend.open_slab(str(tmp_path), 4096, direct_io=True).close()
+        assert slab.stat().st_blocks * 512 >= 4096
+
+    def test_failed_allocation_leaves_the_slab_as_it_was(
+        self,
+        backend: oa.Backend,
+        opends: Mock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        slab = tmp_path / "lmcache_gds_slab.bin"
+        slab.write_bytes(bytes(2048))
+        no_space = Mock(side_effect=OSError("no space"))
+        monkeypatch.setattr(os, "posix_fallocate", no_space, raising=False)
+        with pytest.raises(OSError, match="no space"):
+            backend.open_slab(str(tmp_path), 4096, direct_io=True)
+        assert slab.stat().st_size == 2048
+        opends.OpenDSFile.assert_not_called()
 
     @_linux_only
     def test_slab_is_closed_before_registration(

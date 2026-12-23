@@ -110,17 +110,20 @@ class Backend(GDSBackend):
         """
         if not direct_io:
             raise ValueError("opends requires --gds-l1-use-direct-io")
-        self._ensure_driver_open()
         # Before 0.5.0 aisio read through an index taken when its stack started,
         # and a read of a slab created or resized here returned other data.
         if _opends().get_version() < (0, 5, 0):
             raise RuntimeError("opends requires OpenDS 0.5.0 or later")
+        self._ensure_driver_open()
         os.makedirs(location, exist_ok=True)
         path = os.path.join(location, SLAB_FILE_NAME)
         # OpenDS refuses a file that another descriptor has open, so close it first.
-        with open(path, "ab") as slab:
-            os.truncate(slab.fileno(), size)
-            os.posix_fallocate(slab.fileno(), 0, size)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            os.posix_fallocate(fd, 0, size)
+            os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
         return AsyncHandle(_opends().OpenDSFile(path, "r+", use_direct_io=True), path)
 
     def register_buffer(self, buf: torch.Tensor) -> None:
