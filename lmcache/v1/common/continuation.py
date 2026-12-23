@@ -25,6 +25,31 @@ class Component:
     layout: str
 
 
+# (request tokens, total batch tokens) for each executed prefill step.
+Prefill = tuple[tuple[int, int], ...]
+
+
+def _validate_prefill(steps: Prefill, tokens: int) -> None:
+    """Cover the hit through the step that produced its last token."""
+    if not isinstance(steps, tuple) or not steps:
+        raise ValueError("Missing prefill history")
+    covered = 0
+    for step in steps:
+        if not isinstance(step, tuple) or len(step) != 2:
+            raise ValueError("Invalid prefill step")
+        count, batch = step
+        if (
+            type(count) is not int
+            or type(batch) is not int
+            or not 0 < count <= batch < 2**63
+            or covered >= tokens
+        ):
+            raise ValueError("Invalid prefill shape or extra step")
+        covered += count
+    if covered < tokens:
+        raise ValueError("Incomplete prefill history")
+
+
 @dataclass(frozen=True)
 class Boundary:
     """Trusted producer identity and complete required inventory at a hit."""
@@ -35,6 +60,7 @@ class Boundary:
     tokens: int
     generation: str
     components: tuple[Component, ...]
+    prefill: Prefill = ()
 
     def __post_init__(self) -> None:
         if (
@@ -48,6 +74,8 @@ class Boundary:
             raise ValueError("Incomplete execution identity")
         if not isinstance(self.components, tuple) or not self.components:
             raise ValueError("Expected immutable component inventory")
+        if self.prefill != ():
+            _validate_prefill(self.prefill, self.tokens)
         seen = set()
         for part in self.components:
             if (
@@ -93,8 +121,12 @@ class Checkpoint:
 
     @cached_property
     def _identity(self) -> bytes:
+        manifest = asdict(self)
+        if not self.boundary.prefill:
+            # Preserve keys for manifests captured without a schedule.
+            del manifest["boundary"]["prefill"]
         return hashlib.sha256(
-            json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
         ).digest()
 
     def key(self, component: Component) -> bytes:

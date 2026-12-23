@@ -14,6 +14,7 @@ from lmcache.v1.common.continuation import (
     Boundary,
     Checkpoint,
     Component,
+    Prefill,
     RestoreMiss,
 )
 
@@ -47,6 +48,29 @@ def test_resume_after_eviction() -> None:
     ):
         with pytest.raises(RestoreMiss):
             cp.restore(replace(boundary, **changed), fetched)
+
+
+def test_prefill_is_part_of_the_storage_key() -> None:
+    part = Component("global", 0, 0, 8, "u8")
+    boundary = Boundary("n", "exec", "prefix", 8, "v1", (part,))
+    keys = set()
+    for steps in ((), ((8, 8),), ((9, 9),), ((4, 4), (4, 4)), ((8, 16),)):
+        producer = replace(boundary, prefill=steps)
+        cp = Checkpoint.capture(producer, {part: b"kv"}, provenance="exact")
+        assert cp.key(part) not in keys
+        keys.add(cp.key(part))
+    with pytest.raises(RestoreMiss):
+        cp.restore(replace(boundary, prefill=((8, 8),)), {cp.key(part): b"kv"})
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [[], ([8, 8],), ((8,),), ((True, 8),), ((8, 7),), ((7, 7),), ((8, 8), (1, 1))],
+)
+def test_invalid_producer_history(steps: Prefill) -> None:
+    part = Component("global", 0, 0, 8, "u8")
+    with pytest.raises(ValueError, match="prefill"):
+        replace(Boundary("n", "exec", "prefix", 8, "v1", (part,)), prefill=steps)
 
 
 def test_checkpoint_requires_trusted_complete_producer() -> None:
