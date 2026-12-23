@@ -509,3 +509,63 @@ def test_scheduler_guardrails(tmp_path):
             assert manager.get_computed_blocks(req) == ((), 0, 0)
             raise ZeroDivisionError
     assert manager.get_computed_blocks(req) == ("native", 256, 64)
+
+
+def test_scheduler_waits_for_worker_exit(tmp_path):
+    """Losing a worker after the write must leave the block unindexed."""
+    # Standard
+    from types import SimpleNamespace
+    import mmap
+    import subprocess
+    import sys
+
+    # First Party
+    from lmcache.integration.vllm.experimental.adaptive_restore import BlockReservation
+
+    BlockPool = pytest.importorskip("vllm.v1.core.block_pool").BlockPool
+    pool = BlockPool(12, True, 64)
+    hashes = [bytes([i]) * 32 for i in range(8)]
+    request = SimpleNamespace(block_hashes=hashes, all_token_ids=list(range(512)))
+    live = pool.get_new_blocks(8)
+    pool.cache_full_blocks(request, live, 0, 8, 64, 0)
+    pool.free_blocks(live)
+    free = pool.get_num_free_blocks()
+    connector = AdaptiveRestore(policy(tmp_path), world_size=1)
+    target = Target()
+    path = tmp_path / "blocks"
+    path.write_bytes(bytes(12 * len(DATA[LOAD])))
+    worker = """
+import mmap, os, sys
+with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as blocks:
+    value = sys.stdin.buffer.read()
+    offset = int(sys.argv[2])
+    blocks[offset:offset+len(value)] = value
+    if sys.argv[3] == "crash":
+        os._exit(23)
+"""
+
+    def write(payload, blocks):
+        offset = blocks[1][0].block_id * len(DATA[LOAD])
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(path), str(offset), mode],
+            input=payload[LOAD],
+            timeout=20,
+            check=False,
+        )
+        assert not pool.get_cached_block(hashes[-1], [1])
+        with path.open("r+b") as f, mmap.mmap(f.fileno(), 0) as view:
+            actual = view[offset : offset + len(DATA[LOAD])]
+        assert actual == DATA[LOAD]
+        if proc.returncode == 23:
+            raise OSError("No completion from worker")
+        proc.check_returncode()
+        return {LOAD: memoryview(actual)}
+
+    for mode in ("crash", "retry"):
+        reservation = BlockReservation(
+            pool, request, 512, live, {1: (448, 64)}, target.read, write
+        )
+        success = mode == "retry"
+        assert attempt(connector, reservation) is success
+        assert bool(pool.get_cached_block(hashes[-1], [0, 1])) is success
+        assert pool.get_num_free_blocks() == free
