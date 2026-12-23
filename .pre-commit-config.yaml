@@ -32,6 +32,12 @@ repos:
     additional_dependencies: ['pyyaml']
     pass_filenames: false
     files: ^(lmcache/.*\.py|tools/check_module_deps\.py|tools/module_deps\.yaml|docs/design/MODULE_DEPENDENCIES\.md)$
+  - id: check-frozen-interfaces
+    name: Check frozen interfaces against the snapshot
+    entry: python tools/check_frozen_interfaces.py
+    language: python
+    pass_filenames: false
+    files: ^(lmcache/.*\.py|tools/check_frozen_interfaces\.py|tools/frozen_interfaces\.lock)$
   - id: ban-cuda-host-register
     name: Ban cudaHostRegister/Unregister outside platform
     entry: >-

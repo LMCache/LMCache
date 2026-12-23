@@ -8,6 +8,7 @@ import threading
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -15,6 +16,7 @@ from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -98,7 +100,7 @@ def finish_lookup_read(
     ctx: "MPCacheServerContext",
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
-    l1_owners: dict[ObjectKey, int] | None = None,
+    l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     desc: ShardReplicationDesc | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
@@ -120,7 +122,7 @@ def finish_lookup_read(
             desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
-        ctx.storage_manager.finish_read_prefetched(
+        ctx.storage_manager.finish_read(
             group_keys, read_locks=read_locks, l1_owners=l1_owners
         )
 
@@ -149,6 +151,17 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
     return groups if any(group != (1, 1) for group in groups) else ()
 
 
+_LayoutKey = str | tuple[str, int] | tuple[str, LMCacheSDKCacheKind]
+
+
+def _layout_key(model: str, size: int, engine_id: str | None) -> _LayoutKey:
+    """A worker can register both KV and query tensors under one engine ID."""
+    if engine_id is None:
+        return model, size
+    query = LMCacheSDKCacheKind.QUERY
+    return (engine_id, query) if query.base_model_name(model) != model else engine_id
+
+
 class LayoutDescRegistry:
     """Layouts keyed by engine ID or a legacy (model, world size) pair.
 
@@ -163,7 +176,7 @@ class LayoutDescRegistry:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[str | tuple[str, int], LayoutDescEntry] = {}
+        self._registry: dict[_LayoutKey, LayoutDescEntry] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -210,7 +223,7 @@ class LayoutDescRegistry:
                 is invalid for the world size and object groups.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         attn_desc = replace(attn_desc, world_size=world_size)
         if (
             shard_replication_desc.num_object_groups
@@ -298,7 +311,7 @@ class LayoutDescRegistry:
             engine_id: The ID used at registration, if supplied.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         with self._lock:
             entry = self._registry.get(key)
             if entry is None or entry.model_key != model_key:
@@ -311,7 +324,7 @@ class LayoutDescRegistry:
             entry.ref_count -= 1
 
     def get_by_engine_id(self, engine_id: str) -> LayoutDescEntry | None:
-        """Return only the active registration for this engine."""
+        """Return the active KV registration for this engine."""
         with self._lock:
             return self._registry.get(engine_id)
 
@@ -480,7 +493,7 @@ class LayoutDescRegistry:
         self, model: str, size: int, engine_id: str | None
     ) -> LayoutDescEntry | None:
         if engine_id is not None:
-            entry = self._registry.get(engine_id)
+            entry = self._registry.get(_layout_key(model, size, engine_id))
             return (
                 entry
                 if entry is not None and entry.model_key == (model, size)
@@ -541,9 +554,10 @@ class MPCacheServerContext:
         )
         self._storage_manager = StorageManager(storage_manager_config)
         self._stores_unfull_chunks = any(
-            m.config.tag == UNFULL_CHUNK_L1_TAG
-            for m in self._storage_manager.l1_managers()
+            c.tag == UNFULL_CHUNK_L1_TAG
+            for c in storage_manager_config.l1_manager_configs
         )
+        self._is_multi_l1 = len(storage_manager_config.l1_manager_configs) > 1
         if not self._stores_unfull_chunks:
             logger.info(
                 "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
@@ -629,16 +643,20 @@ class MPCacheServerContext:
         """The storage manager instance."""
         return self._storage_manager
 
-    def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
-        """Get the exact prefetch owners for a request, or None for legacy single L1.
+    def get_read_owners(self, request_id: str) -> dict[ObjectKey, L1ManagerId] | None:
+        """Get the L1 owner of each key a request's lookup read-locked.
 
         Args:
             request_id: Request whose lookup acquired the read locks.
 
+        Returns:
+            The lookup's map from key to the id of the L1 that holds it, or
+            ``None`` when a single L1 holds every key.
+
         Raises:
             ValueError: A multi-L1 retrieve has no live lookup session.
         """
-        if not self._storage_manager.is_multi_l1:
+        if not self._is_multi_l1:
             return None
         session = self._session_manager.get(request_id)
         if session is None:

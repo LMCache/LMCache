@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
+import threading
 import time
 
 # Third Party
@@ -23,11 +24,13 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
     FetchingPolicy,
     GroupedObjectKeys,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -45,11 +48,17 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l1_manager import DramL1Manager, ShadowL1Manager
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
+)
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -79,6 +88,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
@@ -144,8 +154,10 @@ def make_spec(
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None,
     priority: PrefetchPriority = PrefetchPriority.NORMAL,
     held_bytes: int = 0,
+    **callbacks,
 ) -> PrefetchTaskSpec:
-    """Build a request over the given rows."""
+    """Build a request over the given rows; ``callbacks`` are the spec's
+    completion callbacks."""
     return PrefetchTaskSpec(
         key_groups=rows,
         fetching_policy=fetching_policy,
@@ -154,6 +166,7 @@ def make_spec(
         allowed_l2_memory_tags=allowed_l2_memory_tags,
         priority=priority,
         held_bytes=held_bytes,
+        **callbacks,
     )
 
 
@@ -669,8 +682,7 @@ class TestRawBlockWorkerFailure:
                 store_keys_in_l2(healthy_adapter, keys[1:2], layout)
                 ctrl.start()
                 req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
-                assert ctrl.wait_prefetch_result(req_id, timeout=5)
-                result = ctrl.query_prefetch_result(req_id)
+                result = wait_for_result(ctrl, req_id)
 
                 assert row_bits(result) == [0, 1]
                 assert hit_counts(result) == (1, 1)
@@ -878,33 +890,336 @@ class TestQueryResult:
         adapter.close()
 
 
-class TestWaitPrefetchResult:
-    def test_wait_blocks_until_ready_without_consuming(self, l1_manager):
-        """wait returns True once published and leaves the result in place."""
+class CallbackRecorder:
+    """Records every call of a spec's two completion callbacks."""
+
+    def __init__(self) -> None:
+        # ("lookup" | "prefetch", calling thread, set bits per row, l1 owners)
+        self.calls: list[
+            tuple[
+                str,
+                threading.Thread,
+                list[list[int]],
+                dict[ObjectKey, L1ManagerId] | None,
+            ]
+        ] = []
+
+    def on_lookup_finished(self, found: list[Bitmap]) -> None:
+        self.calls.append(
+            (
+                "lookup",
+                threading.current_thread(),
+                [row.get_indices_list() for row in found],
+                None,
+            )
+        )
+
+    def on_prefetch_finished(
+        self, hits: list[Bitmap], l1_owners: dict[ObjectKey, L1ManagerId]
+    ) -> None:
+        self.calls.append(
+            (
+                "prefetch",
+                threading.current_thread(),
+                [row.get_indices_list() for row in hits],
+                dict(l1_owners),
+            )
+        )
+
+    def summary(self) -> list[tuple[str, list[list[int]], dict | None]]:
+        """Return the calls in order, without their threads."""
+        return [(name, cells, owners) for name, _, cells, owners in self.calls]
+
+    def threads(self) -> list[threading.Thread]:
+        """Return the thread of every call, in order."""
+        return [thread for _, thread, _, _ in self.calls]
+
+    def as_kwargs(self) -> dict:
+        """Return the callbacks as ``PrefetchTaskSpec`` keyword arguments."""
+        return {
+            "on_lookup_finished": self.on_lookup_finished,
+            "on_prefetch_finished": self.on_prefetch_finished,
+        }
+
+
+def raising_callback(*_args) -> None:
+    raise RuntimeError("callback failure injected by the test")
+
+
+class FailingLookupAdapter(MockL2Adapter):
+    """MockL2Adapter whose lookup results cannot be read."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+
+    def query_lookup_and_lock_result(self, task_id: L2TaskId):
+        raise RuntimeError("lookup failure injected by the test")
+
+
+class TestCompletionCallbacks:
+    def test_l2_path_fires_each_callback_once_on_the_controller_thread(
+        self, l1_manager
+    ):
+        """L1 holds {0}, L2 holds {1,2,4}: the lookup reports every found
+        key, then the prefetch reports the prefix now in L1 and its owners."""
         adapter = make_adapter()
         layout = make_layout()
         keys = [make_object_key(i) for i in range(5)]
+        write_keys_to_l1(l1_manager, keys[:1], layout)
+        store_keys_in_l2(adapter, [keys[1], keys[2], keys[4]], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, **recorder.as_kwargs())
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == [0, 1, 2]
+        owners = dict.fromkeys(keys[:3], l1_manager.l1_manager_id)
+        assert recorder.summary() == [
+            ("lookup", [[0, 1, 2, 4]], None),
+            ("prefetch", [[0, 1, 2]], owners),
+        ]
+        assert threading.current_thread() not in recorder.threads()
+        assert ctrl.query_prefetch_result(req_id) is None
+        l1_manager.finish_read(keys[:3])
+        ctrl.stop()
+        adapter.close()
+
+    def test_callbacks_report_one_bitmap_per_key_group(self, l1_manager):
+        """Both callbacks report one bitmap per key group, in group order."""
+        adapter = make_adapter()
+        layout = make_layout()
+        rows = [
+            make_group([make_object_key(i, gid=0) for i in range(3)], gid=0),
+            make_group([make_object_key(i, gid=1) for i in range(3)], gid=1),
+        ]
+        store_keys_in_l2(adapter, rows[0].keys + rows[1].keys[:2], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(make_spec(rows, **recorder.as_kwargs()))
+        result = wait_for_result(ctrl, req_id)
+
+        assert result is not None
+        owners = dict.fromkeys(
+            rows[0].keys[:2] + rows[1].keys[:2], l1_manager.l1_manager_id
+        )
+        assert recorder.summary() == [
+            ("lookup", [[0, 1, 2], [0, 1]], None),
+            ("prefetch", [[0, 1], [0, 1]], owners),
+        ]
+        l1_manager.finish_read(rows[0].keys[:2] + rows[1].keys[:2])
+        ctrl.stop()
+        adapter.close()
+
+    @pytest.mark.parametrize(
+        "attach_adapter", [False, True], ids=["no_l2", "l2_denied"]
+    )
+    def test_l1_only_request_fires_both_on_the_calling_thread(
+        self, l1_manager, attach_adapter
+    ):
+        """A request served inline has fired both callbacks, on the calling
+        thread, by the time the submission returns."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
+        write_keys_to_l1(l1_manager, keys[:2], layout)
+        adapters = [make_adapter()] if attach_adapter else []
+        ctrl = make_controller(l1_manager, adapters)
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys, allowed_l2_memory_tags=frozenset(), **recorder.as_kwargs()
+            )
+        )
+
+        owners = dict.fromkeys(keys[:2], l1_manager.l1_manager_id)
+        assert recorder.calls == [
+            ("lookup", threading.current_thread(), [[0, 1]], None),
+            ("prefetch", threading.current_thread(), [[0, 1]], owners),
+        ]
+        assert row_bits(ctrl.query_prefetch_result(req_id)) == [0, 1]
+        assert ctrl.query_prefetch_result(req_id) is None
+        l1_manager.finish_read(keys[:2])
+        for adapter in adapters:
+            adapter.close()
+
+    def test_no_lock_request_reports_no_owner(self, l1_manager):
+        """Under NO_LOCK the request retains no read lock, so the prefetch
+        callback gets the hits and an empty owner mapping."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        write_keys_to_l1(l1_manager, keys, layout)
+        ctrl = make_controller(l1_manager, [])
+        recorder = CallbackRecorder()
+
+        ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys, lock_mode=PrefetchLockMode.NO_LOCK, **recorder.as_kwargs()
+            )
+        )
+
+        assert recorder.calls[-1][2:] == ([[0, 1]], {})
+
+    def test_abandoned_request_fires_no_callback(self, l1_manager):
+        """A request abandoned before the controller ran it fires neither
+        callback, although it is still looked up and loaded."""
+        adapter = LookupCountingAdapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, **recorder.as_kwargs())
+        )
+        assert ctrl.abandon_prefetch_request(req_id) == {}
+        ctrl.start()
+        finished = wait_for_condition(
+            lambda: (
+                adapter.lookup_count == 1
+                and ctrl.report_status()["in_flight_request_count"] == 0
+            ),
+            timeout=15.0,
+        )
+
+        assert finished
+        assert recorder.calls == []
+        assert_absent(l1_manager, keys)
+        ctrl.stop()
+        adapter.close()
+
+    def test_request_abandoned_after_lookup_skips_the_prefetch_callback(
+        self, l1_manager
+    ):
+        """Abandoning during the load leaves the lookup callback's one call
+        and never fires the prefetch callback."""
+        adapter = make_adapter(bandwidth_gb=0.001)
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, **recorder.as_kwargs())
+        )
+        looked_up = wait_for_condition(lambda: len(recorder.calls) == 1)
+        ctrl.abandon_prefetch_request(req_id)
+        finished = wait_for_condition(
+            lambda: ctrl.report_status()["in_flight_request_count"] == 0,
+            timeout=15.0,
+        )
+
+        assert looked_up and finished
+        assert recorder.summary() == [("lookup", [[0, 1, 2]], None)]
+        ctrl.stop()
+        adapter.close()
+
+    def test_raising_callbacks_do_not_break_the_request_or_the_loop(self, l1_manager):
+        """Callbacks that raise leave the request's result intact, and the
+        controller keeps serving later requests."""
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
         store_keys_in_l2(adapter, keys, layout)
         ctrl = make_controller(l1_manager, [adapter])
         ctrl.start()
 
-        req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+        first = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys[:2],
+                on_lookup_finished=raising_callback,
+                on_prefetch_finished=raising_callback,
+            )
+        )
+        first_result = wait_for_result(ctrl, first)
+        second = ctrl.submit_prefetch_request(single_row_spec(keys[2:]))
+        second_result = wait_for_result(ctrl, second)
 
-        assert ctrl.wait_prefetch_result(req_id, timeout=10.0) is True
-        assert row_bits(ctrl.query_prefetch_result(req_id)) == [0, 1, 2, 3, 4]
+        assert row_bits(first_result) == [0, 1]
+        assert row_bits(second_result) == [0, 1]
+        assert_read_locked(l1_manager, keys)
         l1_manager.finish_read(keys)
         ctrl.stop()
         adapter.close()
 
-    def test_wait_times_out_for_unknown_request(self, l1_manager):
-        """wait returns False after genuinely waiting for an unknown id."""
+    def test_raising_callbacks_do_not_break_an_inline_request(self, l1_manager):
+        """On the inline path a raising callback does not reach the
+        submitter, and the result is still published."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        write_keys_to_l1(l1_manager, keys, layout)
         ctrl = make_controller(l1_manager, [])
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys,
+                on_lookup_finished=raising_callback,
+                on_prefetch_finished=raising_callback,
+            )
+        )
+
+        assert row_bits(ctrl.query_prefetch_result(req_id)) == [0, 1]
+        l1_manager.finish_read(keys)
+
+    def test_failed_request_still_fires_each_callback_once(self, l1_manager):
+        """A request the controller gives up on reports nothing found and
+        nothing in L1, so a caller waiting on a callback is still woken."""
+        adapter = FailingLookupAdapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(3)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        recorder = CallbackRecorder()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, **recorder.as_kwargs())
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == []
+        assert recorder.summary() == [
+            ("lookup", [[]], None),
+            ("prefetch", [[]], {}),
+        ]
+        ctrl.stop()
+        adapter.close()
+
+    def test_prefetch_callback_can_query_the_result(self, l1_manager):
+        """The result is already queryable when the prefetch callback runs."""
+        adapter = make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(2)]
+        store_keys_in_l2(adapter, keys, layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        queried: list[PrefetchResult | None] = []
+        done = Event()
+
+        def query_result(
+            _hits: list[Bitmap], _owners: dict[ObjectKey, L1ManagerId]
+        ) -> None:
+            queried.append(ctrl.query_prefetch_result(req_id))
+            done.set()
+
+        # Started after the submission so the callback can name the request.
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, on_prefetch_finished=query_result)
+        )
         ctrl.start()
 
-        start = time.monotonic()
-        assert ctrl.wait_prefetch_result(999999, timeout=0.2) is False
-        assert time.monotonic() - start >= 0.2
+        assert done.wait(timeout=10.0)
+        assert row_bits(queried[0]) == [0, 1]
+        l1_manager.finish_read(keys)
         ctrl.stop()
+        adapter.close()
 
 
 class TestAbandonPrefetchRequest:
@@ -920,7 +1235,10 @@ class TestAbandonPrefetchRequest:
         ctrl.start()
 
         req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
-        assert ctrl.wait_prefetch_result(req_id, timeout=10.0) is True
+        assert wait_for_condition(
+            lambda: ctrl.report_status()["completed_results_count"] == 1,
+            timeout=10.0,
+        )
         l1_owners = ctrl.abandon_prefetch_request(req_id)
 
         assert l1_owners == dict.fromkeys(keys, l1_manager.l1_manager_id)
@@ -2210,8 +2528,9 @@ def make_borrower(
 
 def make_borrowing_controller(
     l1_manager: DramL1Manager,
-    adapter: BorrowingMockL2Adapter | None,
+    adapter: L2AdapterInterface | None,
     shadow: ShadowL1Manager | None,
+    config: L2AdapterConfigBase | None = None,
 ) -> PrefetchController:
     """A controller over one local L1, the shadow if given, and the borrower
     (adapter 0) if given."""
@@ -2227,7 +2546,9 @@ def make_borrowing_controller(
         ],
         l2_adapters=adapters,
         adapter_descriptors=[
-            L2AdapterDescriptor(index=0, config=BorrowingMockL2AdapterConfig())
+            L2AdapterDescriptor(
+                index=0, config=config or BorrowingMockL2AdapterConfig()
+            )
             for _ in adapters
         ],
         policy=DefaultPrefetchPolicy(),
@@ -2371,6 +2692,51 @@ class TestBorrowing:
             assert adapter.debug_get_locked_key_count() == 1
             assert shadow.finish_read([key], read_locks=2)[key] == L1Error.SUCCESS
             assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    @pytest.mark.parametrize("lock_mode", list(PrefetchLockMode))
+    def test_one_file_adapter_borrows_now_and_copies_for_later(
+        self, l1_manager, tmp_path, lock_mode
+    ):
+        """With a DRAM and a file shadow L1, LOCK borrows the file, which is
+        not deleted until its reader finishes; NO_LOCK loads it into DRAM."""
+        shadow = ShadowL1Manager(
+            ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+        )
+        config = FSNativeL2AdapterConfig(str(tmp_path))
+        adapter = create_l2_adapter(config)
+        key = make_object_key(0)
+        layout = make_layout()
+        path = tmp_path / encode_fs_filename(key)
+        path.write_bytes(bytes(layout.shapes[0].numel() * layout.dtypes[0].itemsize))
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow, config)
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec([key], lock_mode=lock_mode)
+                ),
+            )
+            assert result is not None and row_bits(result) == [0]
+            if lock_mode == PrefetchLockMode.NO_LOCK:
+                assert l1_manager.reserve_read([key])[key][0] == L1Error.SUCCESS
+                l1_manager.finish_read([key])
+                l1_manager.delete([key])
+            else:
+                assert result.l1_owners == {key: shadow.l1_manager_id}
+                assert_absent(l1_manager, [key])
+                view = shadow.unsafe_read([key])[key][1]
+                assert isinstance(view, BorrowedMemoryObj)
+                assert view.source == f"file://{path}"
+                adapter.delete([key])
+                assert path.exists()
+                shadow.finish_read([key])
+            adapter.delete([key])
+            assert not path.exists()
         finally:
             ctrl.stop()
             adapter.close()
