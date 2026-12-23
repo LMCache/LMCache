@@ -4,6 +4,7 @@
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import threading
 
 # Third Party
 import pytest
@@ -99,3 +100,68 @@ def test_parallel_mixed_restore() -> None:
             )
         assert checkpoint.restore(boundary, {}, resident=data, workers=pool) == data
     assert checkpoint.restore(boundary, fetched, resident=resident) == data
+
+
+def test_verify_pinned_state_without_returning_a_view() -> None:
+    keep, load = (Component(name, 0, 0, 32, "u8") for name in ("global", "local"))
+    boundary = Boundary("ns", "exec", "ids", 32, "v1", (keep, load))
+    data = {keep: b"k" * 4096, load: b"s" * 4096}
+    cp = Checkpoint.capture(boundary, data, provenance="exact")
+    raw = {cp.key(load): data[load]}
+    buf = bytearray(data[keep])
+    view = memoryview(buf).toreadonly()
+    with ThreadPoolExecutor(2) as pool:
+        restored = cp.restore_missing(boundary, raw, pinned={keep: view}, workers=pool)
+        assert restored == {load: data[load]}
+        for bad in (memoryview(buf), view[::2], view[:-1]):
+            with pytest.raises(RestoreMiss):
+                cp.restore_missing(boundary, raw, pinned={keep: bad})
+        with pytest.raises(RestoreMiss):
+            cp.restore_missing(boundary, {}, pinned={keep: view})
+        with pytest.raises(RestoreMiss):
+            cp.restore_missing(
+                boundary, {**raw, cp.key(keep): data[keep]}, pinned={keep: view}
+            )
+        buf[0] ^= 1
+        with pytest.raises(RestoreMiss):
+            cp.restore_missing(boundary, raw, pinned={keep: view}, workers=pool)
+        view.release()
+        with pytest.raises(RestoreMiss):
+            cp.restore_missing(boundary, raw, pinned={keep: view})
+
+
+def test_partial_submission_drains_snapshot_reads() -> None:
+    parts = tuple(Component(str(i), 0, 0, 32, "u8") for i in range(2))
+    boundary = Boundary("ns", "exec", "ids", 32, "v1", parts)
+    data = dict.fromkeys(parts, b"x" * 4096)
+    cp = Checkpoint.capture(boundary, data, provenance="exact")
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class FailingPool(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            if started.is_set():
+                release.set()
+                raise RuntimeError("pool closed")
+
+            def read():
+                started.set()
+                assert release.wait(timeout=2)
+                result = fn(*args, **kwargs)
+                finished.set()
+                return result
+
+            future = super().submit(read)
+            assert started.wait(timeout=2)
+            return future
+
+    with FailingPool(1) as pool:
+        with pytest.raises(RuntimeError, match="pool closed"):
+            cp.restore_missing(
+                boundary,
+                {},
+                pinned={p: memoryview(v) for p, v in data.items()},
+                workers=pool,
+            )
+        assert finished.is_set()

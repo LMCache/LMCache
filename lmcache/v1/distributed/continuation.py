@@ -3,7 +3,7 @@
 
 # Standard
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from functools import cached_property
 import hashlib
@@ -68,6 +68,10 @@ class Boundary:
 def _fingerprint(value: bytes) -> tuple[int, str]:
     if type(value) is not bytes or not value:
         raise RestoreMiss("Expected nonempty immutable state")
+    return _digest(value)
+
+
+def _digest(value: bytes | memoryview) -> tuple[int, str]:
     return len(value), hashlib.sha256(value).hexdigest()
 
 
@@ -123,29 +127,80 @@ class Checkpoint:
         Raises:
             RestoreMiss: Stale, incomplete, ambiguous or corrupt state.
         """
+        local = {} if resident is None else dict(resident)
+        if any(type(v) is not bytes for v in local.values()):
+            raise RestoreMiss("Expected immutable resident state")
+        missing = self.restore_missing(
+            expected,
+            fetched,
+            pinned={p: memoryview(v) for p, v in local.items()},
+            workers=workers,
+        )
+        return {p: local[p] if p in local else missing[p] for p in expected.components}
+
+    def restore_missing(
+        self,
+        expected: Boundary,
+        fetched: Mapping[bytes, bytes],
+        *,
+        pinned: Mapping[Component, memoryview],
+        workers: ThreadPoolExecutor | None = None,
+    ) -> dict[Component, bytes]:
+        """Check the entire boundary and return only the shards to install.
+
+        The engine must hold the resident blocks stable until installation
+        completes. It must finish copying any device snapshots before entry
+        and prevent writes to the snapshots until this call returns. A
+        read-only view alone cannot enforce either lifetime. Use restore()
+        with immutable copies if exclusive ownership is unavailable.
+
+        No borrowed buffer escapes in the result. Wait for every submitted
+        read before releasing the caller, even on a miss or pool failure.
+        As with restore(), invoke this from outside the worker pool.
+        """
         parts = expected.components
         if self.boundary != expected or len(self.fingerprints) != len(parts):
             raise RestoreMiss("Unexpected checkpoint identity")
-        local = {} if resident is None else dict(resident)
+        local = dict(pinned)
         if local.keys() - set(parts):
             raise RestoreMiss("Unexpected resident shard")
         result: dict[Component, bytes] = {}
+        inputs: list[bytes | memoryview] = []
         for part in parts:
             key = self.key(part)
-            if part in local and key in fetched:
-                raise RestoreMiss("Ambiguous continuation shard")
-            value = local[part] if part in local else fetched.get(key)
+            if part in local:
+                if key in fetched:
+                    raise RestoreMiss("Ambiguous continuation shard")
+                view = local[part]
+                try:
+                    if (
+                        not isinstance(view, memoryview)
+                        or not view.readonly
+                        or not view.nbytes
+                    ):
+                        raise TypeError
+                    inputs.append(view.cast("B"))
+                except (TypeError, ValueError) as exc:
+                    raise RestoreMiss("Invalid pinned snapshot") from exc
+                continue
+            value = fetched.get(key)
             if value is None:
                 raise RestoreMiss(f"Missing shard {part.group} rank {part.rank}")
+            if type(value) is not bytes or not value:
+                raise RestoreMiss("Expected nonempty immutable state")
             result[part] = value
+            inputs.append(value)
 
-        # Hash the same immutable objects we return. A caller may release
-        # or repopulate its storage mapping while these checks run.
-        checks = (
-            map(_fingerprint, result.values())
-            if workers is None
-            else workers.map(_fingerprint, result.values())
-        )
+        if workers is None:
+            checks = list(map(_digest, inputs))
+        else:
+            pending = []
+            try:
+                for buf in inputs:
+                    pending.append(workers.submit(_digest, buf))
+            finally:
+                wait(pending)
+            checks = [job.result() for job in pending]
         for part, actual, wanted in zip(parts, checks, self.fingerprints, strict=True):
             if actual != wanted:
                 raise RestoreMiss(f"Corrupt shard {part.group} rank {part.rank}")
