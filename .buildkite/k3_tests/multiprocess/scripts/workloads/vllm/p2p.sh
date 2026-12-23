@@ -50,12 +50,15 @@ case "$P2P_RPC_PORT_MODE" in
     default)
         LMCACHE_A_P2P_RPC=""
         LMCACHE_B_P2P_RPC=""
-        echo "P2P RPC port mode: default (no --p2p-rpc-port arguments)"
+        P2P_RPC_HOST="127.0.0.1"
+        echo "P2P RPC port mode: default (no --p2p-rpc-host/--p2p-rpc-port arguments)"
         ;;
     explicit)
         LMCACHE_A_P2P_RPC="${LMCACHE_A_P2P_RPC:-9555}"
         LMCACHE_B_P2P_RPC="${LMCACHE_B_P2P_RPC:-9556}"
-        echo "P2P RPC port mode: explicit (A=${LMCACHE_A_P2P_RPC}, B=${LMCACHE_B_P2P_RPC})"
+        # Not the worker --host, so peers only connect if --p2p-rpc-host is used.
+        P2P_RPC_HOST="127.0.0.2"
+        echo "P2P RPC port mode: explicit (${P2P_RPC_HOST}, A=${LMCACHE_A_P2P_RPC}, B=${LMCACHE_B_P2P_RPC})"
         ;;
     *)
         echo "Unsupported P2P_RPC_PORT_MODE: $P2P_RPC_PORT_MODE" >&2
@@ -83,7 +86,7 @@ launch_lmcache() {
     # $6=logname $7=p2p_rpc_port (empty means OS-assigned)
     local -a p2p_rpc_args=()
     if [ -n "$7" ]; then
-        p2p_rpc_args=(--p2p-rpc-port "$7")
+        p2p_rpc_args=(--p2p-rpc-host "$P2P_RPC_HOST" --p2p-rpc-port "$7")
     fi
     env "${DEVICE_AFFINITY_VAR}=$1" \
     "VLLM_TARGET_DEVICE=${VLLM_TARGET_DEVICE}" \
@@ -98,7 +101,7 @@ launch_lmcache() {
         --host 127.0.0.1 \
         --instance-id "$5" \
         --coordinator-url "$COORDINATOR_URL" \
-        --coordinator-advertise-ip 127.0.0.1 \
+        --coordinator-advertise-ip "$P2P_RPC_HOST" \
         --p2p-advertise-url "$4" \
         "${p2p_rpc_args[@]}" \
         > "/tmp/build_${BUILD_ID}_${6}.log" 2>&1 &
@@ -164,7 +167,7 @@ INSTANCES_FILE="$P2P_DIR/coordinator_instances_${P2P_RPC_PORT_MODE}.json"
 curl -sf "${COORDINATOR_URL}/instances" > "$INSTANCES_FILE"
 python3 - "$INSTANCES_FILE" "$P2P_RPC_PORT_MODE" "$BUILD_ID" \
     "$LMCACHE_A_P2P_RPC" "$LMCACHE_B_P2P_RPC" \
-    "$LMCACHE_A_PORT" "$LMCACHE_B_PORT" <<'PY'
+    "$LMCACHE_A_PORT" "$LMCACHE_B_PORT" "$P2P_RPC_HOST" <<'PY'
 import json
 import socket
 import sys
@@ -177,6 +180,7 @@ import sys
     expected_b,
     worker_a,
     worker_b,
+    rpc_host,
 ) = sys.argv[1:]
 body = json.load(open(instances_file, encoding="utf-8"))
 instances = {item["instance_id"]: item for item in body["instances"]}
@@ -192,8 +196,11 @@ else:
     assert ports == [int(expected_a), int(expected_b)], (ports, expected_a, expected_b)
 
 for port in ports:
-    with socket.create_connection(("127.0.0.1", port), timeout=5):
+    with socket.create_connection((rpc_host, port), timeout=5):
         pass
+    if rpc_host != "127.0.0.1":
+        with socket.socket() as sock:
+            assert sock.connect_ex(("127.0.0.1", port)) != 0, port
 
 print(json.dumps(body, indent=2, sort_keys=True))
 print(f"PASS: {mode} P2P RPC ports registered as A={ports[0]}, B={ports[1]}")
