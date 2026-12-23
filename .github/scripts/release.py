@@ -231,16 +231,25 @@ def validate_promotion(
 def all_required_checks_passed(
     ci_results: Mapping[str, str], required_checks: list[str]
 ) -> bool:
-    """Return True iff every required check is ``'success'`` and no test job failed."""
+    """Return True if required checks passed, no test failed, and >=1 test passed."""
     if not required_checks or not all(
         str(ci_results.get(name, "")).strip().lower() == "success"
         for name in required_checks
     ):
         return False
-    return all(
-        str(status).strip().lower() in TEST_JOB_ALLOWED_STATUSES
+    parent_status = ci_results.get("Run tests")
+    if parent_status is not None and str(parent_status).strip().lower() != "success":
+        return False
+    test_jobs = [
+        (name, str(status).strip().lower())
         for name, status in ci_results.items()
         if name.startswith(TEST_JOB_PREFIX)
+    ]
+    if not all(status in TEST_JOB_ALLOWED_STATUSES for _, status in test_jobs):
+        return False
+    return any(
+        name.startswith(f"{TEST_JOB_PREFIX}test: ") and status == "success"
+        for name, status in test_jobs
     )
 
 
@@ -648,14 +657,25 @@ def _verify_rc_lock_state(
         )
     if rc_tag.tag_name() in tags:
         raise ValueError(f"RC tag {rc_tag.tag_name()!r} already exists")
-    same_base_rcs: list[ReleaseTag] = []
+    stable_tag = ReleaseTag.parse(latest_stable)
+    all_active_rcs: list[ReleaseTag] = []
     for name in tags:
         try:
             tag = ReleaseTag.parse(name)
         except ValueError:
             continue
-        if tag.is_rc and tag.base_tuple() == rc_tag.base_tuple():
-            same_base_rcs.append(tag)
+        if tag.is_rc and tag.to_stable() > stable_tag:
+            all_active_rcs.append(tag)
+    if all_active_rcs:
+        highest_base = max(t.to_stable() for t in all_active_rcs)
+        if rc_tag.to_stable() < highest_base:
+            raise RuntimeError(
+                f"Refusing to publish {rc_tag.tag_name()}: "
+                f"higher active RC base {highest_base.tag_name()} already exists"
+            )
+    same_base_rcs = [
+        tag for tag in all_active_rcs if tag.base_tuple() == rc_tag.base_tuple()
+    ]
     latest_rc = max(same_base_rcs, default=None)
     expected_rc = rc_tag.with_rc((latest_rc.rc if latest_rc else 0) + 1).tag_name()
     if rc_tag.tag_name() != expected_rc:

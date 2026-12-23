@@ -174,6 +174,7 @@ def test_find_newest_passing_dev_commit_skips_cancelled_and_skipped(
         SHA_A: {
             rel.DEFAULT_REQUIRED_RC_CHECKS[0]: "success",
             rel.DEFAULT_REQUIRED_RC_CHECKS[1]: "success",
+            "Run tests / test: 3.12 on ubuntu-24.04": "success",
         },
     }
     monkeypatch.setattr(rel, "collect_dev_ci_results", lambda repo, sha: results[sha])
@@ -237,7 +238,10 @@ def test_cmd_publish_rc_calls_release_api_with_native_notes(
     monkeypatch.setattr(
         rel,
         "collect_dev_ci_results",
-        lambda repo, sha: {name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS},
+        lambda repo, sha: {
+            **{name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS},
+            "Run tests / test: 3.12 on ubuntu-24.04": "success",
+        },
     )
     monkeypatch.setattr(
         rel,
@@ -429,7 +433,10 @@ def test_plan_next_rc_refuses_rewind_behind_latest_rc(
         rel, "is_ancestor", lambda ancestor, desc: (ancestor, desc) in ancestors
     )
     monkeypatch.setattr(rel, "list_merged_prs_in_range", lambda repo, base, head: [])
-    passing = {name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
+    passing = {
+        **{name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS},
+        "Run tests / test: 3.12 on ubuntu-24.04": "success",
+    }
     pending = {name: "pending" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
     ci_map = {SHA_D: pending, SHA_C: pending, SHA_B: passing, SHA_A: passing}
     monkeypatch.setattr(rel, "collect_dev_ci_results", lambda repo, sha: ci_map[sha])
@@ -508,9 +515,43 @@ def test_cmd_publish_rc_aborts_on_ordinal_or_ancestor_mismatch(
     assert calls == []
 
 
+def test_cmd_publish_rc_aborts_when_higher_active_rc_base_exists_in_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(rel, "require_maintainer_role", lambda repo, actor: None)
+    monkeypatch.setattr(rel, "list_tags", lambda: {"v0.5.9": SHA_A, "v0.6.0rc1": SHA_C})
+    monkeypatch.setattr(
+        rel,
+        "run_gh_json",
+        lambda args, input_payload=None: calls.append(
+            {"args": args, "payload": input_payload}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="higher active RC base v0.6.0"):
+        rel.cmd_publish_rc(
+            {
+                "GITHUB_REPOSITORY": "LMCache/LMCache",
+                "EVENT_NAME": "schedule",
+                "NEXT_RC_TAG": "v0.5.10rc1",
+                "TARGET_SHA": SHA_B,
+            }
+        )
+    assert calls == []
+
+
 def test_run_tests_job_failure_disqualifies_commit() -> None:
     base = {name: "success" for name in rel.DEFAULT_REQUIRED_RC_CHECKS}
-    assert rel.all_required_checks_passed(
+    # Must have at least one passing Run tests / test: ... job
+    assert not rel.all_required_checks_passed(
+        base,
+        list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+    )
+    assert not rel.all_required_checks_passed(
+        {**base, "Run tests": "cancelled"},
+        list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+    )
+    assert not rel.all_required_checks_passed(
         {
             **base,
             "Run tests / Detect changes": "success",
@@ -518,10 +559,20 @@ def test_run_tests_job_failure_disqualifies_commit() -> None:
         },
         list(rel.DEFAULT_REQUIRED_RC_CHECKS),
     )
+    assert rel.all_required_checks_passed(
+        {
+            **base,
+            "Run tests / Detect changes": "success",
+            "Run tests / test: 3.12 on ubuntu-24.04": "success",
+            "Run tests / test: 3.13 on ubuntu-24.04": "skipped",
+        },
+        list(rel.DEFAULT_REQUIRED_RC_CHECKS),
+    )
     for bad_status in ("failure", "cancelled", "pending", "in_progress"):
         assert not rel.all_required_checks_passed(
             {
                 **base,
+                "Run tests / test: 3.11 on ubuntu-24.04": "success",
                 "Run tests / test: 3.12 on ubuntu-24.04": bad_status,
             },
             list(rel.DEFAULT_REQUIRED_RC_CHECKS),
