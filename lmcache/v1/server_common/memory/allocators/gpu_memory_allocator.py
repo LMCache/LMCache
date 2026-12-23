@@ -46,13 +46,12 @@ class GPUMemoryAllocator(MemoryAllocatorInterface):
 
         self.allocator: MemoryAllocatorInterface
         if use_paging:
-            assert "shapes" in kwargs, (
-                "shapes must be specified for paged memory allocator"
-            )
-            assert "dtypes" in kwargs, (
-                "dtypes must be specified for paged memory allocator"
-            )
-            assert "fmt" in kwargs, "fmt must be specified for paged memory allocator"
+            if "shapes" not in kwargs:
+                raise ValueError("shapes must be specified for paged memory allocator")
+            if "dtypes" not in kwargs:
+                raise ValueError("dtypes must be specified for paged memory allocator")
+            if "fmt" not in kwargs:
+                raise ValueError("fmt must be specified for paged memory allocator")
             self.allocator = PagedTensorMemoryAllocator(
                 tensor=self.tensor,
                 shapes=kwargs["shapes"],

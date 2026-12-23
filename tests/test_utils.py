@@ -15,7 +15,16 @@ import torch
 # First Party
 from lmcache.utils import EngineType as LegacyEngineType
 from lmcache.v1.common.custom_types import EngineType
-from lmcache.v1.common.utils import cdiv, get_version, round_down, round_up
+from lmcache.v1.common.kv_format.contiguity import attempt_permute_to_contiguous_view
+from lmcache.v1.common.utils import (
+    assert_is_vllm_flash_attn_or_flash_infer,
+    assert_is_vllm_mla_or_flash_attn_or_flash_infer,
+    cdiv,
+    get_size_bytes,
+    get_version,
+    round_down,
+    round_up,
+)
 from lmcache.v1.distributed.utils import (
     DaxDeviceGeometry,
     _append_range_or_elements,
@@ -26,6 +35,7 @@ from lmcache.v1.distributed.utils import (
     get_dax_device_geometry,
     parse_mixed_slot_mapping,
 )
+import lmcache.lmcache_native as lmcache_native
 import lmcache.v1.distributed.utils as lmcache_utils
 
 
@@ -374,3 +384,41 @@ class TestDaxDeviceGeometry:
                 check_dax_range("/dev/null", fd, 0, 2 << 20)
         finally:
             os.close(fd)
+
+
+def test_get_size_bytes_valid_shapes():
+    assert get_size_bytes([torch.Size([4])], [torch.float32]) == 16
+
+
+def test_get_size_bytes_rejects_mismatched_lengths():
+    with pytest.raises(ValueError, match="shapes and dtypes must have the same length"):
+        get_size_bytes([torch.Size([4])], [torch.float32, torch.float32])
+
+
+def test_contiguous_view_rejects_scalar_tensor():
+    with pytest.raises(ValueError, match="Stride must have at least one dimension"):
+        attempt_permute_to_contiguous_view(torch.tensor(1.0))
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        assert_is_vllm_flash_attn_or_flash_infer,
+        assert_is_vllm_mla_or_flash_attn_or_flash_infer,
+    ],
+)
+def test_vllm_format_helpers_reject_unsupported_format(check):
+    unsupported = lmcache_native.EngineKVFormat.NB_NL_TWO_BS_NH_HS
+    with pytest.raises(ValueError, match="Unsupported EngineKVFormat"):
+        check(unsupported)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        assert_is_vllm_flash_attn_or_flash_infer,
+        assert_is_vllm_mla_or_flash_attn_or_flash_infer,
+    ],
+)
+def test_vllm_format_helpers_accept_supported_format(check):
+    check(lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS)

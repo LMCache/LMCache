@@ -542,6 +542,16 @@ def test_downsample_full_attention_keeps_every_block():
     assert out[0] == raw[0]
 
 
+def test_downsample_requires_whole_chunks():
+    ctx = _dsv4_swa_cache_context(chunk_tokens=4096, sw_tokens=4096, tpb=32)
+    with pytest.raises(
+        ValueError,
+        match=r"len\(block_ids\[0\]\) should be a multiple of "
+        r"total_blocks_per_chunk \(128\)",
+    ):
+        mod.downsample_and_stage_block_ids(ctx, [list(range(127))])
+
+
 # ------------------------------------------------------------------ #
 #  unfull chunk (store / retrieve in the same transaction)             #
 # ------------------------------------------------------------------ #
