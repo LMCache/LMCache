@@ -272,3 +272,19 @@ class BlockReservation:
                 gid,
             )
         self._done = True
+
+
+def resolve_lookup(
+    manager: Any,
+    restored: bool,
+    lookup: Callable[[], tuple[Any, int, int]],
+) -> tuple[Any, int, int]:
+    """Finish a selected restore on the vLLM three-field local lookup API.
+
+    A zero common hit can still carry a nonzero sparse checkpoint boundary.
+    On a rejected hybrid restore, bypass that lookup entirely so scheduling
+    matches a cold prefill. Never invoke this for an unrelated request.
+    """
+    if not restored:
+        return manager.empty_kv_cache_blocks, 0, 0
+    return lookup()

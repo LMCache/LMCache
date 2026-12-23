@@ -57,6 +57,7 @@ integration continues to recompute even when the report is pinned.
 from lmcache.integration.vllm.experimental.adaptive_restore import (
     AdaptiveRestore,
     BlockReservation,
+    resolve_lookup,
 )
 from lmcache.integration.vllm.experimental.prefix_integrity import PIAReport
 
@@ -64,16 +65,17 @@ report = PIAReport.load(path, model, restore_sha256=operator_digest)
 connector = AdaptiveRestore(report, world_size=parallel_config.world_size)
 
 
-def restore_before_lookup(request, expected, entry, queue_us):
+def restore_before_lookup(manager, request, expected, entry, queue_us, lookup):
     # Run on the sole owner of the block pool and checkpoint index.
     reservation = BlockReservation(
         pool, request, expected.tokens, entry.live_blocks, entry.ranges,
         entry.read, entry.stage,
     )
-    return connector.try_restore(
+    restored = connector.try_restore(
         expected, entry.checkpoint, entry.resident_components,
         reservation.reserve, queue_us=queue_us,
     )
+    return resolve_lookup(manager, restored, lookup)
 ```
 
 Derive `expected` from the request and the trusted generation index.
@@ -87,8 +89,15 @@ The writer takes verified bytes and destination blocks by group. It must
 synchronize device work and return readbacks of those blocks, including
 on a reused allocation. Neither callback may reenter the scheduler.
 
-On a miss, compute privately or use a separately verified earlier hit.
-On success, perform the ordinary local lookup before yielding ownership.
+Pass the original local lookup bound to the selected request as
+`lookup`. On a successful restore, run it before yielding ownership.
+On a miss return the empty block table, zero cached tokens and zero
+shared-prefix boundary. This API targets the three-result vLLM local
+lookup. A partial hybrid entry can still report a nonzero boundary
+even when the common hit is zero. That boundary can change prefill
+chunking. Preserve unrelated requests and avoid a pool-wide reset.
+Do not send this local tuple through the four-result connector API.
+
 A second caller cannot enter a pending restore. Call `cancel()` to fence
 a pending publication, then wait for the owner to finish before resetting
 the pool. Errors during publication or cleanup must stop the request.

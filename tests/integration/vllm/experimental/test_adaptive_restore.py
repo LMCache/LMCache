@@ -409,3 +409,27 @@ def test_cleanup_error_is_fatal(tmp_path):
 
     with pytest.raises(RestoreMiss, match="bad cleanup"):
         attempt(AdaptiveRestore(policy(tmp_path), world_size=1), Broken())
+
+
+def test_declined_restore_hides_sparse_junction():
+    # Standard
+    from types import SimpleNamespace
+
+    # First Party
+    from lmcache.integration.vllm.experimental.adaptive_restore import resolve_lookup
+
+    manager = SimpleNamespace(empty_kv_cache_blocks=object())
+
+    def lookup():
+        raise AssertionError("partial prefix reached scheduler")
+
+    assert resolve_lookup(manager, False, lookup) == (
+        manager.empty_kv_cache_blocks,
+        0,
+        0,
+    )
+    assert resolve_lookup(manager, True, lambda: ("blocks", 512, 0)) == (
+        "blocks",
+        512,
+        0,
+    )
