@@ -18,7 +18,8 @@ L2 adapters, so a decision that spans two of them (evict to L2, drop from L1
 without storing, refuse a write) cannot be expressed, and a policy that spans
 stages is split across classes that share nothing.
 
-One policy reads one view and answers every stage with the same four actions:
+In a server, one policy reads one view and answers every stage with the same
+four actions:
 
 ```
  L1 managers ─┐
@@ -91,13 +92,14 @@ LocationStatus(used_bytes, capacity_bytes, draining)
 - `capacity_bytes` is `0` when the capacity is unknown or unlimited.
 - The view knows nothing about single keys: not where a key is, not whether it
   is locked.
+- **Server only.** The coordinator has no `CacheView`. What its policy reads
+  (for example its key directory) is built from the events servers send, and
+  is the coordinator's to define.
 
 ## The policy
 
 ```python
-class CachePolicy(ABC):
-    def __init__(self, view: CacheView, params: Mapping[str, object]) -> None: ...
-
+class CachePolicy:      # a decision raises NotImplementedError unless overridden
     def get_lookup_actions(self, key_groups, request) -> list[PolicyAction]: ...
     def get_write_actions(self, keys) -> list[PolicyAction]: ...
     def get_store_actions(self, keys, l1) -> list[PolicyAction]: ...
@@ -119,8 +121,20 @@ class CachePolicy(ABC):
 | `get_actions` | on the coordinator's timer | none |
 
 - A decision takes as arguments only what belongs to that one call, because
-  one policy object serves many requests at once. Settings are the policy's
-  `params`; everything about locations is read from the view.
+  one policy object serves many requests at once.
+- **One interface, two classes.** A server and the coordinator each have a
+  policy class of their own. In `CachePolicy` every decision raises
+  `NotImplementedError` and `on_event` does nothing, so a class overrides only
+  the methods its side calls: a server's policy the five stages, the
+  coordinator's `get_actions`. This is how the repository treats an operation
+  that not every implementation has, such as `L2AdapterInterface.list_l2_keys`.
+- **A missing decision is an error, not "no action".** A server policy that
+  leaves a stage out raises on the first call of that stage. To decide nothing
+  at a stage, return an empty list; to keep the default behaviour of a stage,
+  subclass the default policy.
+- **No constructor in the base class.** What a policy is built from belongs to
+  its class: a server's policy takes a `CacheView` and its `params`; the
+  coordinator's takes whatever state the coordinator keeps.
 - A key that no returned action names is left alone.
 
 ## Events
@@ -140,8 +154,9 @@ CacheEvent(type, location, keys, sizes)
 - Events feed `on_event`, where a policy keeps its history of keys (recency
   order, counts). They are not the input of a decision.
 - `sizes[i]` is the size in bytes of `keys[i]`, `0` where it is not reported.
-- `CONFIG` carries no keys and does not say what changed: the policy reads
-  the current values from the view, so there is one copy of the configuration.
+- `CONFIG` carries no keys and does not say what changed: a server's policy
+  reads the current values from the view, so there is one copy of the
+  configuration.
 - `CacheEvent` and `CacheEventType` live in `lmcache/v1/distributed/api.py`,
   not in this package, because the coordinator uses them too: its
   `CacheEventBatch` has the same `CacheEventType`. `RESERVE` stays inside the
@@ -149,6 +164,7 @@ CacheEvent(type, location, keys, sizes)
 
 ## Not in this module yet
 
-- A `CacheView` and a default `CachePolicy` built by `StorageManager`.
+- The server's policy class, built by `StorageManager` from a `CacheView`
+  and its `params`.
 - The helpers that turn actions into each controller's plan.
 - Selecting a policy (`--cache-policy`, `--cache-policy-params`).

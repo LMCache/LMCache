@@ -15,8 +15,7 @@ from lmcache.v1.distributed.cache_policy.actions import L0, Delete, Move
 
 L1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
 L2 = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE, id="s3")
-# Same segment and residency as L0, so it compares equal to L0; only the id
-# tells the two apart.
+# Same segment and residency as L0; only the id tells the two apart.
 VRAM_L1 = MemoryTags(MemorySegment.VRAM, MemoryResidency.LOCAL, id="gpu")
 
 

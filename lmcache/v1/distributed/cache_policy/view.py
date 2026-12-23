@@ -2,8 +2,9 @@
 """The view a cache policy reads.
 
 One read-only, always current description of a server's L1 managers and L2
-adapters. A policy reads it in each decision instead of keeping its own copy
-of the topology.
+adapters. A server's policy reads it in each decision instead of keeping its
+own copy of the topology. The coordinator has no ``CacheView``: what its
+policy reads is built from the events servers send.
 """
 
 # Standard
