@@ -176,6 +176,68 @@ def test_bf16_k8v4_store_compiles_on_ampere() -> None:
     )
 
 
+@pytest.mark.skipif(
+    not torch_dev.is_available(),
+    reason="Requires torch_device_type",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_k8v4_keys_keep_fp8_e4m3_range(dtype: torch.dtype) -> None:
+    """k8v4 keys up to the FP8 E4M3 maximum (448) survive a round trip.
+
+    Real models produce keys far above 1.75, the ceiling of the FP8 format
+    Triton offers on pre-SM89 GPUs, so this must hold on every architecture.
+    """
+    # First Party
+    from lmcache.v1.distributed.serde.turboquant import TurboQuantDeserializer
+
+    device = torch.device(f"{torch_device_type}:0")
+    num_tokens = 16
+    num_heads = 2
+    head_dim = 64
+    cfg = TurboQuantSerdeConfig(
+        preset="turboquant_k8v4",
+        head_dim=head_dim,
+        block_size=16,
+        skip_first_layers=0,
+        skip_last_layers=0,
+    )
+
+    # Magnitudes spread evenly in log scale over [2, 448], alternating sign.
+    shape = torch.Size([2, 1, num_tokens, num_heads * head_dim])
+    numel = num_tokens * num_heads * head_dim
+    magnitudes = torch.logspace(1.0, 8.8, numel, base=2.0, device=device)
+    signs = torch.where(torch.arange(numel, device=device) % 2 == 0, 1.0, -1.0)
+    original = torch.zeros(shape, dtype=dtype, device=device)
+    original[0] = (magnitudes * signs).clamp(-448.0, 448.0).reshape(shape[1:])
+
+    serializer = TurboQuantSerializer(cfg)
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[dtype])
+    compressed = torch.empty(
+        serializer.estimate_serialized_size(layout),
+        dtype=torch.uint8,
+        device=device,
+    )
+    recovered = torch.empty_like(original)
+    serializer.serialize(
+        cast(MemoryObj, _FakeMemoryObj(original)),
+        cast(MemoryObj, _FakeMemoryObj(compressed)),
+        _make_turboquant_object_key(0),
+    )
+    TurboQuantDeserializer(cfg).deserialize(
+        cast(MemoryObj, _FakeMemoryObj(compressed)),
+        cast(MemoryObj, _FakeMemoryObj(recovered)),
+        _make_turboquant_object_key(0),
+    )
+
+    keys = original[0].float()
+    rel_err = ((recovered[0].float() - keys).abs() / keys.abs()).max().item()
+    # E4M3 has a 3-bit mantissa: round-to-nearest is off by at most 1/16.
+    assert rel_err <= 1 / 16, (
+        f"k8v4 key round trip lost range: max rel err {rel_err:.4f}, "
+        f"max |recovered| {recovered[0].float().abs().max().item():.2f}"
+    )
+
+
 def test_turboquant_config_rejects_invalid_preset() -> None:
     cfg = TurboQuantSerdeConfig(
         preset="turboquant_invalid",

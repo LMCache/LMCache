@@ -190,9 +190,10 @@ def _tq_fused_store_fp8(
     d_offs = tl.arange(0, BLOCK_D)
     d_mask = d_offs < D
     k_vals = tl.load(Key_ptr + base + d_offs, mask=d_mask, other=0.0)
-    if FP8_E4B15 and k_vals.dtype == tl.bfloat16:
-        # Ampere's FP8 conversion requires FP16 or FP32 input.
-        k_vals = k_vals.to(tl.float32)
+    if FP8_E4B15:
+        # e4b15 tops out at 1.75 where e4nv reaches 448; the two formats differ
+        # only by an exponent bias of 8, so dividing by 2**8 yields e4nv codes.
+        k_vals = tl.clamp(k_vals.to(tl.float32), -448.0, 448.0) * (1.0 / 256.0)
     k_fp8 = k_vals.to(tl.float8e4b15) if FP8_E4B15 else k_vals.to(tl.float8e4nv)
     k_bytes = k_fp8.to(tl.uint8, bitcast=True)
     tl.store(KV_cache_ptr + slot_base + d_offs, k_bytes, mask=d_mask)

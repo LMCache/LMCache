@@ -25,7 +25,9 @@ def _use_fp8_e4b15(device: int = 0) -> int:
 
     Triton supports ``float8e4nv`` on CUDA SM89+ (Hopper and newer). For
     older CUDA architectures we use ``float8e4b15`` as a compatibility
-    fallback.
+    fallback. ``float8e4b15`` has the same bit layout with an exponent bias
+    of 15 instead of 7, so the kernels scale keys by 2**-8 before the cast
+    and by 2**8 after it; both architectures then write the same bytes.
     """
     if device not in _FP8_E4B15:
         cap = torch_dev.get_device_capability(device)
@@ -95,7 +97,8 @@ def _tq_full_dequant_kv(
     if KEY_FP8:
         k_raw = tl.load(KV_cache_ptr + slot_base + d_offs, mask=d_mask, other=0)
         if FP8_E4B15:
-            k_recon = k_raw.to(tl.float8e4b15, bitcast=True).to(tl.float32)
+            # Undo the 2**-8 scaling the store kernel applies for e4b15.
+            k_recon = k_raw.to(tl.float8e4b15, bitcast=True).to(tl.float32) * 256.0
         else:
             k_recon = k_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         tl.store(K_out_ptr + ko_base + d_offs, k_recon.to(tl.float16), mask=d_mask)
