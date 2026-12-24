@@ -1067,10 +1067,11 @@ The scheduler must be able to reach every endpoint. If stages agree on
 the number of full chunks but report different partial tails, the
 connector releases the tails and reuses the full chunks. A longer hit
 may lack recurrent state at a shorter boundary. When stages disagree on
-full chunks, the connector releases the reads before checking the shorter
-whole-chunk prefix once on every stage. This check requires a nonempty
-prefix and a token lookup starting at zero. If the check is unavailable or
-any stage cannot restore that prefix, vLLM recomputes the prompt.
+full chunks, a stage already holding the exact shorter whole prefix keeps
+its read lock. Other stages release their reads before checking that
+prefix once. The check requires a nonempty prefix and a token lookup
+starting at zero. If the check is unavailable or a stage cannot restore
+that prefix, vLLM recomputes the prompt.
 Multi-server PP does not support data parallelism or context parallelism.
 
 For example, with TP=2 and PP=2 on two nodes, ranks 0 and 1 use the

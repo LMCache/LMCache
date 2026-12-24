@@ -48,18 +48,20 @@ already holds the same full chunks, so only the extra tails are released.
 
 A stage serving three chunks may hold recurrent state only at chunk three.
 If its peer serves two, reusing two without another lookup would be unsafe.
-For token lookups from zero with at least one full chunk in common, all
-stages release their first reservations and enter `RELEASING`. The scheduler
-polls those replies before sending one fresh LOOKUP for the shorter whole
-prefix. It polls each new acknowledgement before querying that stage. The
-request ID, token bytes, stage namespace and cache salt stay unchanged.
+For token lookups from zero with at least one full chunk in common, a
+stage that already holds the exact shorter boundary keeps its read lock.
+The other stages release their original reads and enter `RELEASING`.
+After those releases succeed, the scheduler retries only those stages at
+the shorter whole prefix. It polls each new acknowledgement before
+querying that stage. The request ID, token bytes, stage namespace and
+cache salt stay unchanged.
 
-Only identical replies at the requested boundary permit reuse. Failed
-releases, ineligible requests or a second mismatch yield zero. When an initial pipeline
-lookup or a retry is interrupted, request the release of each stage's
-confirmed read range above the engine-covered prefix. Never guess the
-range of an unanswered stage. The usual deadline and late-reply rules
-apply.
+Reuse requires an exact hit at the requested boundary on every stage.
+Failed releases, ineligible requests and a second mismatch yield zero.
+An interrupted pipeline lookup releases confirmed reads above the
+engine-covered prefix, including a read retained during a retry.
+The connector never guesses the range of an unanswered stage.
+The usual deadline and late-reply rules apply.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.

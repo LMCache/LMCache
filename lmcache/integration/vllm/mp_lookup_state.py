@@ -363,9 +363,11 @@ class LookupState:
                 server.phase = _Phase.RELEASING
 
     def _resume_prefix_retry(self) -> None:
-        """Re-probe only after every stage released its previous read locks."""
+        """Wait for the stages changing boundaries to return their old reads."""
         failed = False
         for server in self._servers.values():
+            if server.phase is _Phase.RESOLVED:
+                continue
             if server.phase is not _Phase.RELEASING:
                 return
             assert server.future is not None
@@ -373,12 +375,14 @@ class LookupState:
                 return
             failed |= server.future.exception_ is not None
         if failed:
-            self._result = 0
+            self._stop_incomplete_lookup()
             return
 
         # Keep the original prompt bytes for the session. Only the lookup
         # range changes. The normal scheduler poll advances these futures.
         for server in self._servers.values():
+            if server.phase is _Phase.RESOLVED:
+                continue
             server.key = replace(server.key, end=self._retry_end)
             server.phase = _Phase.LOOKUP_IN_FLIGHT
             server.hit_tokens = server.full_hit_tokens = 0
@@ -479,6 +483,9 @@ class LookupState:
             # Chunks (and an unfull chunk) past the common hit stay locked on
             # the servers that reported them but will never be retrieved.
             for url, server in self._servers.items():
+                if retry_end and server.hit_tokens == retry_end:
+                    # This read already pins state at the exact retry boundary.
+                    continue
                 # The prefix covered by the engine did not acquire read locks.
                 start = max(common_tokens, server.key.start)
                 if server.hit_tokens <= start:
