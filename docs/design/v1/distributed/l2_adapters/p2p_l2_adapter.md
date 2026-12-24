@@ -125,13 +125,13 @@ shared with those callbacks and guarded by a lock. Failures stay bounded:
 - a lookup acknowledgement that fails because the peer is down
   (`UNAVAILABLE` or `CANCELLED`) or past the ~3 s lookup RPC deadline (a
   frozen peer) marks the peer unhealthy (`_PeerHealth`); other ack errors
-  are only a miss. While marked, lookups to the peer are a miss at once,
-  without an RPC, and the first of them sends a probe that no request waits
-  on: a lookup of no keys. It locks nothing, so it waits for a connection
-  with the ~3 s deadline, and a peer that is down is probed at most once per
-  deadline. An acknowledged probe clears the mark. Trade-off: a peer that acks lookups but
-  never answers their queries is not marked, and each lookup to it waits
-  `lookup_timeout_s`.
+  are only a miss. While marked, lookups to the peer are a miss and
+  stores to it fail at once, without an RPC, and the first of either sends a
+  probe that no request waits on: a lookup of no keys. It locks nothing, so
+  it waits for a connection with the ~3 s deadline, and a peer that is down is
+  probed at most once per deadline. An acknowledged probe clears the mark.
+  Trade-off: a peer that acks lookups but never answers their queries is not
+  marked, and each lookup to it waits `lookup_timeout_s`.
 
 The lookup RPC fails fast instead of waiting for a connection and has the
 ~3 s deadline, so lookups no longer pile up behind a peer that is down:
@@ -287,6 +287,7 @@ is not resident on the peer.
 |---|---|---|
 | Peer L1 full | invalid addresses, task fails | nothing reserved; counted in `l1.allocation.failed` with `during="l1_store"`, like any store into its L1 |
 | Key already resident or being written on the peer | invalid address, task fails | untouched |
+| Peer marked unhealthy by a lookup | task fails at once without an RPC and probes the peer like a lookup does; stores resume once a probe is answered. Trade-off: a peer that was only slow to acknowledge one lookup also misses the stores until then, and their objects stay local | nothing |
 | Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
 | RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
 | Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |

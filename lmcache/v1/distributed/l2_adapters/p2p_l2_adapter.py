@@ -22,7 +22,8 @@ on an RPC answer: the answer's callback moves the store on.
 Thread model: the lookup / load / unlock calls all come from the single
 prefetch-controller loop thread, and the store calls come from the
 store-controller loop thread. The two paths share no mutable state of this
-class (each owns its own task-id counter and bookkeeping dicts). Lookup RPC
+class (each owns its own task-id counter and bookkeeping dicts) except the
+peer's health, which has its own lock. Lookup RPC
 completions run on the gRPC channel's thread (or on the sending thread when
 the call is already done), so lookup task state is guarded by a lock. With
 writes enabled, the answer to a store's reservation is handled on the request
@@ -258,6 +259,8 @@ def _unregister_from_notifier(fd: int) -> None:
 class _PeerHealth:
     """Skips a peer that stopped answering lookups until it answers a probe.
 
+    Lookups mark the peer; both lookups and stores skip a marked one.
+
     Args:
         peer_url: The peer's RPC endpoint, for the log.
         send_probe: Sends one probe; its future completes when the peer
@@ -269,7 +272,8 @@ class _PeerHealth:
     ) -> None:
         self._peer_url = peer_url
         self._send_probe = send_probe
-        # Probe and ack callbacks run on the gRPC channel's thread.
+        # Checked from the lookup and the store loop; probe and ack callbacks
+        # run on the gRPC channel's thread.
         self._lock = threading.Lock()
         self._healthy = True
         self._probing = False
@@ -277,11 +281,11 @@ class _PeerHealth:
 
     @property
     def is_healthy(self) -> bool:
-        """Whether lookups are sent to the peer."""
+        """Whether lookups and stores are sent to the peer."""
         return self._healthy
 
     def check_health(self) -> bool:
-        """Return whether to send a lookup; if not, probe the peer.
+        """Return whether to send a lookup or a store; if not, probe the peer.
 
         Returns:
             True if the peer is healthy. False if it is marked, in which case
@@ -335,7 +339,7 @@ class _PeerHealth:
         """
         try:
             future.result()
-        # A failure only ends this probe: the next lookup sends another.
+        # A failure only ends this probe: the next lookup or store sends another.
         except REQUEST_FAILURES:
             with self._lock:
                 self._probing = False
@@ -343,7 +347,7 @@ class _PeerHealth:
         with self._lock:
             self._probing = False
             self._healthy = True
-        logger.info("P2P peer %s answered a probe; looking it up again", self._peer_url)
+        logger.info("P2P peer %s answered a probe; using it again", self._peer_url)
 
 
 class PeerL2AdapterBase(L2AdapterInterface):
@@ -563,7 +567,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
     def report_status(self) -> dict[str, Any]:
         """Return health, the peer endpoint and the in-flight lookup count.
 
-        ``is_healthy`` is False while lookups to the peer are skipped.
+        ``is_healthy`` is False while lookups and stores to the peer are skipped.
         """
         return {
             "is_healthy": self._health.is_healthy,
@@ -1122,7 +1126,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
 
         Only asks the peer to reserve buffers. The transfer starts as soon
         as the peer answers, and the commit follows the transfer. With
-        writes disabled the task completes at once as a 0-byte success.
+        writes disabled the task completes at once as a 0-byte success. While
+        the peer is marked unhealthy it completes at once as a failure.
 
         Args:
             keys: Keys to store.
@@ -1143,6 +1148,12 @@ class P2PL2Adapter(PeerL2AdapterBase):
             self._next_store_task_id += 1
             if self._closed:
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+                return task_id
+            # The reservation has no deadline of its own, so a peer that is down
+            # or frozen would hold the objects until the store timeout.
+            if not self._health.check_health():
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+                self._store_efd.notify()
                 return task_id
 
             layout_desc = MemoryLayoutDesc(
