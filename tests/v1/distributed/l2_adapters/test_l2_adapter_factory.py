@@ -942,12 +942,14 @@ class _FakeLMCacheFSClient:
         relative_tmp_dir="",
         use_odirect=False,
         read_ahead_size=0,
+        per_op_workers=None,
     ):
         self.base_path = base_path
         self.num_workers = num_workers
         self.relative_tmp_dir = relative_tmp_dir
         self.use_odirect = use_odirect
         self.read_ahead_size = read_ahead_size
+        self.per_op_workers = per_op_workers
         self._efd = create_event_notifier()
         self._closed = False
 
@@ -1196,3 +1198,73 @@ def _patched_fs_factory(config, l1_memory_desc=None):
         config.read_ahead_size or 0,
     )
     return NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+
+
+# =========================================================
+# Tests: FSNativeL2AdapterConfig per_op_workers validation
+# =========================================================
+
+
+class TestFSNativePerOpWorkersValidation:
+    """Interaction of per_op_workers lanes with the read pool."""
+
+    def test_read_pool_rejects_lookup_retrieve_lanes(self):
+        """lookup/retrieve lanes with the default read pool should
+        raise: the pool serves lookups/reads directly and the lanes
+        would only spawn idle threads."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        for lane in ("lookup", "retrieve"):
+            with pytest.raises(ValueError, match="num_read_workers=0"):
+                FSNativeL2AdapterConfig(
+                    base_path="/tmp/test",
+                    per_op_workers={lane: 2},
+                )
+
+    def test_legacy_path_accepts_lookup_retrieve_lanes(self):
+        """num_read_workers=0 keeps the legacy path where the
+        lookup/retrieve lanes take effect."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        cfg = FSNativeL2AdapterConfig(
+            base_path="/tmp/test",
+            num_read_workers=0,
+            per_op_workers={"lookup": 2, "retrieve": 3},
+        )
+        assert cfg.per_op_workers == {"lookup": 2, "retrieve": 3}
+
+    def test_store_delete_lanes_unaffected_by_read_pool(self):
+        """store/delete lanes stay valid with the read pool enabled
+        (the motivating case: eviction-delete isolation)."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        cfg = FSNativeL2AdapterConfig(
+            base_path="/tmp/test",
+            per_op_workers={"store": 2, "delete": 1},
+        )
+        assert cfg.per_op_workers == {"store": 2, "delete": 1}
+
+    def test_from_dict_enforces_lane_pool_exclusion(self):
+        """The dict (JSON spec) path enforces the same rule."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+            FSNativeL2AdapterConfig,
+        )
+
+        with pytest.raises(ValueError, match="num_read_workers=0"):
+            FSNativeL2AdapterConfig.from_dict(
+                {
+                    "base_path": "/tmp/test",
+                    "num_read_workers": 16,
+                    "per_op_workers": {"retrieve": 4},
+                }
+            )
