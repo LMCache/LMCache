@@ -212,6 +212,31 @@ class _PeerInstance:
     p2p_advertised_url: str
     mq_port: int
     slab: DevDaxSlab | None = None
+    registration_time: float = 0.0
+
+
+def _slab_holders(instances: list[_PeerInstance]) -> dict[str, str]:
+    """Return who holds each slab: its latest registration.
+
+    A server that restarts under a new instance id takes its slab over, while
+    the coordinator may still list the dead one.
+
+    Args:
+        instances: The listed instances; those without a slab are skipped.
+
+    Returns:
+        Instance ids by the key _lent gives their slab.
+    """
+    latest: dict[str, _PeerInstance] = {}
+    for inst in instances:
+        if inst.slab is None:
+            continue
+        key = _lent(inst.p2p_advertised_url, inst.slab)
+        if key not in latest or (
+            inst.registration_time >= latest[key].registration_time
+        ):
+            latest[key] = inst
+    return {key: inst.instance_id for key, inst in latest.items()}
 
 
 @dataclass
@@ -746,11 +771,18 @@ class P2PController(DiscoverableModule, EngineModule):
         if not self._is_self_registered(instances):
             return self._apply_state(_P2PState.UNREGISTERED, {})
 
+        # Before this server is left out: a dead entry may hold its own slab.
+        holders = _slab_holders(instances)
         upstream = {
             inst.instance_id: inst
             for inst in instances
             if inst.instance_id != self._instance_id
             and self._connects(inst)
+            and (
+                inst.slab is None
+                or holders[_lent(inst.p2p_advertised_url, inst.slab)]
+                == inst.instance_id
+            )
             and inst.ip
             and inst.mq_port
         }
@@ -784,6 +816,7 @@ class P2PController(DiscoverableModule, EngineModule):
                     p2p_advertised_url=raw.get("p2p_advertised_url", ""),
                     mq_port=int(raw.get("mq_port", 0) or 0),
                     slab=DevDaxSlab.from_metadata(raw.get("metadata") or {}),
+                    registration_time=float(raw.get("registration_time", 0) or 0),
                 )
             )
         return instances
@@ -841,6 +874,15 @@ class P2PController(DiscoverableModule, EngineModule):
         added = 0
         removed = 0
         self._retry_pending_removals()
+        # A slab taken over by another peer may be overwritten: no grace.
+        holders = _slab_holders(list(upstream.values()))
+        for peer_id, adapter in list(self._adapters.items()):
+            if adapter.slab is None:
+                continue
+            lent = _lent(adapter.p2p_advertised_url, adapter.slab)
+            if holders.get(lent, peer_id) != peer_id:
+                self._remove_adapter(peer_id)
+                removed += 1
         for peer_id, inst in upstream.items():
             current = self._adapters.get(peer_id)
             if current is None:

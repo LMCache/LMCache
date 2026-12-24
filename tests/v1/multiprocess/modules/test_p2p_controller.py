@@ -1247,3 +1247,38 @@ def test_cxl_hits_outside_the_slab_are_misses_and_their_locks_are_released(
     ctx.storage_manager.finish_read.assert_called_once_with(
         keys[1:], l1_owners={keys[1]: 3, keys[2]: 3}
     )
+
+
+def test_only_the_latest_registration_of_a_slab_is_connected(
+    cxl_controller: tuple[P2PController, MagicMock],
+) -> None:
+    """A peer back under a new id replaces its old adapter at the first poll
+    that lists it, and the old id is not reconnected while the coordinator
+    still lists it, in any order. This server's own old id is never a peer."""
+    controller, ctx = cxl_controller
+    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
+    client = MagicMock()
+    controller._http_client = client
+
+    def entry(instance_id: str, offset: int, registered: float) -> dict:
+        slab = DevDaxSlab("pool", offset, 100, 10, 300, instance_id)
+        return {
+            **_entry(instance_id, ""),
+            "metadata": slab.to_metadata(),
+            "registration_time": registered,
+        }
+
+    own = [entry("self", 0, 5.0), entry("self-old", 0, 1.0)]
+    old, new = entry("peer-old", 100, 2.0), entry("peer-new", 100, 3.0)
+    for listed, connected in (
+        ([old], ["peer-old"]),
+        ([new, old], ["peer-new"]),
+        ([old, new], ["peer-new"]),
+        ([new], ["peer-new"]),
+    ):
+        client.get.return_value = _instances_response(own + listed)
+        controller._poll_cycle()
+        assert controller.report_status()["p2p_peers"] == connected
+
+    ctx.storage_manager.delete_l2_adapter.assert_called_once_with(7)
+    assert ctx.storage_manager.add_l2_adapter.call_count == 2
