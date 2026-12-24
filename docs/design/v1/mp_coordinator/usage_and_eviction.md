@@ -83,7 +83,8 @@ MP server (store/lookup)
     for each tracked salt:
       limit = quota (default 0 → evict all)
       if usage ≥ watermark·limit → select LRU keys,
-        fire-and-forget DELETE /cache/objects to a holder
+        fire-and-forget DELETE /cache/objects to a random
+        server, one per L2 adapter holding them
 ```
 
 ## Wire types (`schemas.py`)
@@ -226,12 +227,22 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
   creates none. Exiting cancels the loop, then drains the dispatches
   already sent so a ``DELETE`` the last sweep launched still arrives.
 - ``execute_evictions(registry, http_client)`` — one pass: computes the plan and
-  **fire-and-forget** ``DELETE /cache/objects`` to a holder MP server for each
-  salt's victims; on confirmed deletion ``on_remove`` drops them from tracking.
+  **fire-and-forget** ``DELETE /cache/objects`` to one random registered MP
+  server for each salt's victims; on confirmed deletion ``on_remove`` drops them
+  from tracking.
   The plan's keys are split into chunks of at most ``MAX_DELETE_BATCH`` (imported
   from the MP server's ``object_service``) and each chunk is dispatched as its
   own request, because the endpoint rejects any single delete over that cap with
   HTTP 400 — a full-salt eviction (quota dropped to 0) routinely exceeds it.
+  Each chunk is split into one request per L2 adapter its keys are in, named
+  by ``adapter`` (the placement's ``backend``) and ``shared``, from
+  ``KeyDirectory.lookup``.
+  A request that names no adapter reaches only the server's first one, so a
+  copy in a second adapter would never be deleted, and a node-local and a
+  shared adapter of one type differ only in ``shared``. A fleet-shared
+  adapter's copy is deleted by whichever server gets the request, a
+  node-local copy only when that server holds it. A victim with no L2
+  placement in the directory goes in a request that names no adapter.
 
 ## REST endpoints (`controllers/eviction_http_api.py`)
 

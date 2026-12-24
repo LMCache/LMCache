@@ -48,14 +48,18 @@ class ObjectService:
                 f"tier {tier.value!r} not supported; only {_SUPPORTED_TIER.value!r}"
             )
 
-    def _resolve_adapter(self, selector: str | None) -> tuple[Any, Any]:
+    def _resolve_adapter(
+        self, selector: str | None, shared: bool | None = None
+    ) -> tuple[Any, Any]:
         """Resolve the ``(descriptor, adapter)`` pair a request targets.
 
         ``selector=None`` picks the primary (first-configured) adapter.
+        ``shared``, when not ``None``, narrows ``selector`` to the adapter
+        with that fleet-shared flag; it is ignored without ``selector``.
 
         Raises:
             Unavailable: No adapters configured.
-            NotFound: ``selector`` matches none.
+            NotFound: ``selector`` (with ``shared``) matches none.
         """
         adapters = self._engine.storage_manager.l2_adapters()
         if not adapters:
@@ -63,9 +67,13 @@ class ObjectService:
         if selector is None:
             return adapters[0]
         for desc, adapter in adapters:
-            if desc.type_name == selector:
+            if desc.type_name == selector and (
+                shared is None or desc.config.shared == shared
+            ):
                 return desc, adapter
-        raise NotFound(f"no L2 adapter with type_name={selector!r}")
+        if shared is None:
+            raise NotFound(f"no L2 adapter with type_name={selector!r}")
+        raise NotFound(f"no L2 adapter with type_name={selector!r} and shared={shared}")
 
     def list_adapters(self) -> dict[str, object]:
         """Return the live L2 adapter inventory.
@@ -143,6 +151,7 @@ class ObjectService:
         adapter_selector: str | None,
         keys: list[EncodedObjectKey],
         force: bool = False,
+        shared: bool | None = None,
     ) -> dict[str, object]:
         """Delete a caller-supplied list of keys from L1, L2, or both (``tier``).
 
@@ -152,7 +161,8 @@ class ObjectService:
         tags of the resolved (primary or selected) adapter; absent / locked
         keys are skipped by the adapter. The L2 adapter is only resolved when
         the tier includes L2, so a pure ``l1`` delete works on an L1-only
-        server.
+        server. ``shared`` narrows ``adapter_selector`` to the adapter with
+        that fleet-shared flag.
 
         Returns:
             ``{"accepted", "ok"[, "error"]}``: ``accepted`` is the number of
@@ -188,7 +198,7 @@ class ObjectService:
                 info.memory_tags for info in sm.describe_l1_memory().values()
             )
         if tier in (Tier.L2, Tier.ALL):
-            _, adapter = self._resolve_adapter(adapter_selector)
+            _, adapter = self._resolve_adapter(adapter_selector, shared)
             l2_tags = frozenset({adapter.get_memory_tags()})
 
         try:
