@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import asyncio
 import select
 import threading
 import time
@@ -372,7 +373,7 @@ class TestEviction:
         assert fake_client.contains(object_path)
 
         adapter.delete([key])
-        assert not fake_client.contains(object_path)
+        assert wait_until(lambda: not fake_client.contains(object_path))
 
     def test_lock_blocks_delete(
         self,
@@ -391,7 +392,7 @@ class TestEviction:
         adapter.submit_unlock([key])
         adapter.delete([key])
         object_path = bucket_path_for_key(key)
-        assert not fake_client.contains(object_path)
+        assert wait_until(lambda: not fake_client.contains(object_path))
 
     def test_refcount_unlock(
         self,
@@ -410,10 +411,37 @@ class TestEviction:
 
         adapter.submit_unlock([key])
         adapter.delete([key])
-        assert not fake_client.contains(object_path)
+        assert wait_until(lambda: not fake_client.contains(object_path))
 
     def test_delete_on_unknown_key(self, adapter: HFBucketL2Adapter) -> None:
         adapter.delete([create_object_key(42)])
+
+    def test_delete_returns_before_the_backend_finishes(
+        self, adapter: HFBucketL2Adapter
+    ) -> None:
+        """delete() only submits: it returns while the backend delete is
+        still blocked, and listeners hear of the key once it finishes."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(7)
+        release = threading.Event()
+
+        async def blocked_execute_delete(keys):
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return list(keys), [0] * len(keys)
+
+        adapter._execute_delete = blocked_execute_delete  # type: ignore[method-assign]
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            adapter.delete([key])
+            assert time.monotonic() - start < 1.0
+            assert listener.deleted == []
+            assert wait_until(lambda: listener.deleted == [[key]])
+        finally:
+            release.set()
+            timer.cancel()
 
 
 class TestGetUsage:
@@ -452,6 +480,7 @@ class TestGetUsage:
         assert usage.usage_fraction == pytest.approx(total / capacity)
 
         adapter.delete(keys)
+        assert wait_until(lambda: adapter.get_usage().total_bytes_used == 0)
         usage = adapter.get_usage()
         assert usage.total_bytes_used == 0
         assert usage.usage_fraction == 0.0
@@ -488,7 +517,7 @@ class TestListener:
 
         adapter.submit_unlock([key])
         adapter.delete([key])
-        assert any(key in batch for batch in listener.deleted)
+        assert wait_until(lambda: any(key in batch for batch in listener.deleted))
 
 
 class TestConfig:

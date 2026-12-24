@@ -97,6 +97,9 @@ def main() -> int:
             time.sleep(0.002)
         _install(args.crash_op, args.crash_at, args.mode)
         adp.delete(keys)
+        # delete() only submits, so the crash comes from the adapter's event
+        # loop. The sleep bounds the wait for a crash that never comes.
+        time.sleep(5)
     else:
         _install(args.crash_op, args.crash_at, args.mode)
         task = adp.submit_store_task(

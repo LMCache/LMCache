@@ -182,7 +182,9 @@ class TestBigtableL2AdapterIntegration:
 
         # Delete
         self.adapter.delete([key])
-        time.sleep(0.2)
+        deadline = time.monotonic() + 5.0
+        while key not in listener.deleted and time.monotonic() < deadline:
+            time.sleep(0.01)
 
         # Assert listener notified
         assert key in listener.deleted

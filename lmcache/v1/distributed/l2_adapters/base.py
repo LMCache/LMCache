@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Mapping
 import threading
 
 if TYPE_CHECKING:
+    # Standard
+    from concurrent.futures import Future
+
     # First Party
     from lmcache.v1.distributed.api import (
         GroupedObjectKeys,
@@ -637,6 +640,27 @@ class L2AdapterInterface(ABC):
                 },
             )
         )
+
+    def _on_delete_done(self, fut: Future[tuple[list[ObjectKey], list[int]]]) -> None:
+        """Done callback for a delete submitted to the adapter's event loop.
+
+        Reports the keys the deletion removed through
+        ``_notify_keys_deleted``, so ``delete()`` can return as soon as the
+        deletion is submitted.
+
+        Args:
+            fut: Future of the adapter's delete coroutine, resolving to the
+                removed keys and their sizes.
+        """
+        if fut.cancelled():
+            return
+        try:
+            deleted_keys, deleted_sizes = fut.result()
+        except Exception as e:
+            logger.warning("%s delete failed: %s", type(self).__name__, e)
+            return
+        if deleted_keys:
+            self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
     #####################
     # Eviction Interface

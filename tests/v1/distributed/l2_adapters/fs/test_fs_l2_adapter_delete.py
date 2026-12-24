@@ -9,8 +9,11 @@ accounting and feed the coordinator's cache-event stream.
 
 # Standard
 from collections.abc import Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import cast
+import asyncio
+import threading
 import time
 
 # Third Party
@@ -119,6 +122,28 @@ def _store_and_wait(
     pytest.fail("store task did not complete within 5s")
 
 
+def _delete_and_wait(adp: FSL2Adapter, keys: list[ObjectKey]) -> None:
+    """Call ``delete`` and wait until the deletion it submitted has finished.
+
+    ``delete`` returns once the removal is submitted; the removed keys are
+    reported from the deletion's done callback, which this wraps to know when
+    it has run.
+    """
+    done = threading.Event()
+    report = adp._on_delete_done
+
+    def _report_then_signal(fut: Future) -> None:
+        report(fut)
+        done.set()
+
+    adp._on_delete_done = _report_then_signal  # type: ignore[method-assign]
+    try:
+        adp.delete(keys)
+        assert done.wait(timeout=5.0), "delete did not finish within 5s"
+    finally:
+        del adp._on_delete_done
+
+
 class TestDelete:
     def test_delete_removes_keys_and_notifies(self, adapter: AdapterFixture) -> None:
         adp, listener = adapter
@@ -127,7 +152,7 @@ class TestDelete:
         assert dict(listener.stored) == {k1: 100, k2: 40}
         assert adp.get_usage().total_bytes_used == 140
 
-        adp.delete([k1])
+        _delete_and_wait(adp, [k1])
 
         assert listener.deleted == [k1]
         # Byte accounting shrank by exactly k1's stat'd size.
@@ -137,7 +162,7 @@ class TestDelete:
 
     def test_delete_missing_key_is_noop(self, adapter: AdapterFixture) -> None:
         adp, listener = adapter
-        adp.delete([_key(b"\xff" * 4)])
+        _delete_and_wait(adp, [_key(b"\xff" * 4)])
         assert listener.deleted == []
         assert adp.get_usage().total_bytes_used == 0
 
@@ -145,8 +170,8 @@ class TestDelete:
         adp, listener = adapter
         k = _key()
         _store_and_wait(adp, [k], [b"z" * 10])
-        adp.delete([k])
-        adp.delete([k])
+        _delete_and_wait(adp, [k])
+        _delete_and_wait(adp, [k])
         assert listener.deleted == [k]
         assert adp.get_usage().total_bytes_used == 0
 
@@ -162,7 +187,7 @@ class TestDelete:
         payloads = [b"x" * (10 + i % 7) for i in range(n)]
         _store_and_wait(adp, keys, payloads)
 
-        adp.delete(keys)
+        _delete_and_wait(adp, keys)
 
         assert sorted(listener.deleted, key=str) == sorted(keys, key=str)
         assert adp.get_usage().total_bytes_used == 0
@@ -182,13 +207,46 @@ class TestDelete:
         adp.delete([])
         assert listener.deleted == []
 
+    def test_delete_returns_before_the_file_is_removed(
+        self, adapter: AdapterFixture
+    ) -> None:
+        """delete() only submits the removal: it returns while the unlink is
+        still blocked, and listeners hear of the key once the unlink runs."""
+        adp, listener = adapter
+        k = _key()
+        _store_and_wait(adp, [k], [b"q" * 8])
+        release = threading.Event()
+        execute_delete = adp._execute_delete
+
+        async def blocked_execute_delete(
+            keys: list[ObjectKey],
+        ) -> tuple[list[ObjectKey], list[int]]:
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return await execute_delete(keys)
+
+        adp._execute_delete = blocked_execute_delete  # type: ignore[method-assign]
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            adp.delete([k])
+            assert time.monotonic() - start < 1.0
+            assert listener.deleted == []
+            deadline = time.monotonic() + 5.0
+            while listener.deleted != [k] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert listener.deleted == [k]
+        finally:
+            release.set()
+            timer.cancel()
+
     def test_load_after_delete_is_miss(self, adapter: AdapterFixture) -> None:
         """The documented race outcome: a load for a deleted key
         degrades to a miss, never an error."""
         adp, listener = adapter
         k = _key()
         _store_and_wait(adp, [k], [b"w" * 16])
-        adp.delete([k])
+        _delete_and_wait(adp, [k])
 
         task_id = adp.submit_load_task([k], _bufs([b"\x00" * 16]))
         deadline = time.monotonic() + 5.0
@@ -265,5 +323,5 @@ def test_a_long_name_key_stores_and_loads(adapter: AdapterFixture) -> None:
     assert bitmap is not None and bitmap.popcount() == 1
     assert bytes(dst.byte_array) == payload
 
-    adp.delete([key])
+    _delete_and_wait(adp, [key])
     assert _lookup_and_wait(adp, [key]) == [False]
