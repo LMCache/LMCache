@@ -180,20 +180,15 @@ def test_lookup_carries_the_lora_tag():
 
 def test_eager_lookup_carries_the_lora_tag():
     request = _FakeRequest([1, 2, 3], lora_request=ADAPTER_A)
-    tracker = LMCacheMPRequestTracker(request)
     scheduler_adapter = MagicMock()
-    connector = SimpleNamespace(
-        role=KVConnectorRole.SCHEDULER,
-        _eager_prefetch=True,
-        _request_snapshot_enabled=False,
-        _reserve_last_token_for_lookup=False,
-        _save_unfull_chunk=False,
-        scheduler_adapter=scheduler_adapter,
-        _get_or_create_request_tracker=MagicMock(return_value=tracker),
-    )
+    connector = _scheduler_connector(scheduler_adapter)
+    connector._role = KVConnectorRole.SCHEDULER
+    connector._eager_prefetch = True
+    connector._request_snapshot_enabled = False
 
-    LMCacheMPConnector.on_new_request(connector, request)
+    connector.on_new_request(request)
 
+    tracker = connector.request_trackers[request.request_id]
     scheduler_adapter.maybe_submit_lookup_request.assert_called_once_with(
         request.request_id,
         packed_token_ids=tracker.packed_token_ids(),

@@ -1753,7 +1753,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             request.request_id,
             packed_token_ids=tracker.packed_token_ids(),
             cache_salt=tracker.cache_salt,
-            request_configs=tracker.request_configs,
+            request_configs=self._lookup_request_configs(tracker),
             reserve_last_token=self._reserve_last_token_for_lookup,
             include_unfull_chunk=self._save_unfull_chunk,
         )
@@ -2445,27 +2445,30 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
     def _lookup_request_configs(
-        self, tracker: LMCacheMPRequestTracker, num_computed_tokens: int
-    ) -> dict[str, Any]:
+        self,
+        tracker: LMCacheMPRequestTracker,
+        num_computed_tokens: int | None = None,
+    ) -> dict[str, Any] | None:
         """Return a lookup's request configs: the request's, plus hints.
 
         Args:
             tracker: The request's tracker.
             num_computed_tokens: vLLM's prefix-cache hit, for the server's KV
-                load policy.
+                load policy, or ``None`` for an eager-prefetch lookup submitted
+                before vLLM matches its prefix cache.
 
         Returns:
-            The request configs to send with the lookup.
+            The request configs to send with the lookup, or ``None`` when
+            neither the request nor the connector supplies any entries.
         """
-        request_configs: dict[str, Any] = {
-            **(tracker.request_configs or {}),
-            "lmcache.hint.engine_computed_tokens": num_computed_tokens,
-        }
+        request_configs: dict[str, Any] = dict(tracker.request_configs or {})
+        if num_computed_tokens is not None:
+            request_configs["lmcache.hint.engine_computed_tokens"] = num_computed_tokens
         if self._save_unfull_chunk:
             # Unfull-chunk boundaries lie on this grid, so the server probes
             # only it.
             request_configs["lmcache.hint.unfull_chunk_grid"] = self._unfull_chunk_grid
-        return request_configs
+        return request_configs or None
 
     def _starts_a_block(self, token_idx: int) -> bool:
         """Return whether ``token_idx`` is the first token of a block in any group."""
