@@ -105,6 +105,7 @@ jobs:
               - '.github/scripts/cpu_device_test.sh'
               - '.github/scripts/cpu_server_bench_test.sh'
               - '.github/scripts/cpu_vllm_e2e_test.sh'
+              - '.github/scripts/compare_cpu_cache_hits.py'
               - '.github/scripts/install_vllm_cpu.sh'
               - '.github/scripts/cpu_nightly.py'
               - '.github/scripts/install_lmcache_cpu.sh'
