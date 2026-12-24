@@ -135,9 +135,11 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
     - peer_mq_server_url: Peer request server URL (lookup/unlock RPCs).
     - peer_transfer_channel_server_url: the peer's transfer-channel server url.
     - lookup_timeout_s: deadline for a lookup result before it counts as a miss.
-    - load_timeout_s: deadline for a load before it counts as a failure.
+    - load_timeout_s: deadline for a load before it counts as a failure,
+      reported once its transfer has ended.
     - write_enabled: store objects into the peer's L1; off makes stores no-ops.
-    - store_timeout_s: deadline for a store before it counts as a failure.
+    - store_timeout_s: deadline for a store before it counts as a failure,
+      reported once its transfer, if one started, has ended.
     - write_l1_usage_threshold: used fraction of the local DRAM L1 at which
       the ``p2p`` store policy starts storing objects into this peer.
     - read_ttl_s: the L1 read-lock TTL, the same on every node; how long the
@@ -1234,14 +1236,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if task.failed:
             del self._load_tasks[task_id]
             return Bitmap(len(task.keys))
+
+        # The caller reuses the destination buffers once the load is reported,
+        # so a read that is still running is never reported, however late.
+        result = self._tc_client.query_status(task.read_task_id)
+        if not result.is_finished():
+            return None
         if time.monotonic() > task.deadline:
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
-
-        result = self._tc_client.query_status(task.read_task_id)
-        if not result.is_finished():
-            return None
 
         bitmap = Bitmap(len(task.keys))
         loaded_bytes = 0
@@ -1421,11 +1425,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Once the transfer finished, tell the peer what to commit."""
         result = self._tc_client.query_status(write_task_id)
         if not result.is_finished():
-            expired = self._fail_store_if_expired(task, now, "transfer")
-            if expired is not None:
-                self._req_client.p2p_finish_write(
-                    task.reserved_keys, [False] * len(task.reserved_keys)
-                )
+            # Not failed at the deadline: the peer frees its buffers on a
+            # discard, and the write can still land in them.
+            return None
+        # A late write is not committed: the locks that kept its source and
+        # destination may have lapsed meanwhile.
+        expired = self._fail_store_if_expired(task, now, "transfer")
+        if expired is not None:
+            self._req_client.p2p_finish_write(
+                task.reserved_keys, [False] * len(task.reserved_keys)
+            )
             return expired
 
         # The peer keeps the keys that were written and drops the rest, but

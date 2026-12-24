@@ -99,7 +99,8 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
      - Deadline for a peer lookup before it counts as a miss (default ``30``).
    * - ``--p2p-load-timeout SECONDS``
      - Deadline for a peer KV read before it counts as a failure
-       (default ``30``).
+       (default ``30``). A read still running at the deadline is reported once
+       it has ended.
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
    * - ``--p2p-load-mode MODE``
@@ -114,7 +115,8 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
        (default ``0.7``). Only used with ``--enable-p2p-write``.
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
-       (default ``30``). Only used with ``--enable-p2p-write``.
+       (default ``30``). A write still running at the deadline is reported
+       once it has ended. Only used with ``--enable-p2p-write``.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the

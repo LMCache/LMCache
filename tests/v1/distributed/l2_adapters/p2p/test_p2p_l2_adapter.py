@@ -848,14 +848,24 @@ def test_load_not_finished_returns_none():
         assert adapter.query_load_result(task_id) is None
 
 
-def test_load_deadline_expired_yields_failure():
+def test_load_past_its_deadline_fails_once_the_read_ended():
+    """Until the read ends it can still write the destination, which the
+    caller reuses as soon as the load is reported."""
     keys = [_key(0)]
     with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_client, _notifier):
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
         tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False
+        )
         destination = MagicMock(shm_offset=0, shm_byte_length=10)
         task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
+        assert adapter.query_load_result(task_id) is None
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
         assert bitmap.popcount() == 0
@@ -1045,10 +1055,10 @@ def test_store_fails_unless_every_key_reaches_the_peer(
             )
 
 
-@pytest.mark.parametrize("stuck_step", ["reservation", "transfer", "commit"])
+@pytest.mark.parametrize("stuck_step", ["reservation", "commit"])
 def test_store_past_its_deadline_fails(stuck_step: str):
     keys = [_key(0), _key(1)]
-    with _adapter(write_enabled=True, store_timeout_s=0.01) as (
+    with _adapter(write_enabled=True, store_timeout_s=0.05) as (
         adapter,
         req_client,
         _tc_ctx,
@@ -1062,26 +1072,49 @@ def test_store_past_its_deadline_fails(stuck_step: str):
         )
         # The commit request is never answered.
         req_client.p2p_finish_write.return_value = MessagingFuture()
-        tc_client.query_status.return_value = (
-            TransferChannelTransferResult(finished=False)
-            if stuck_step == "transfer"
-            else TransferChannelTransferResult(
-                finished=True, succeeded_mask=[True, True]
-            )
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True, True]
         )
 
         task_id = adapter.submit_store_task(keys, _store_objects(2))
-        time.sleep(0.02)
+        # The write ends in time, so only the commit is left waiting.
+        assert adapter.pop_completed_store_tasks() == {}
+        time.sleep(0.06)
         result = _poll_store_result(adapter, task_id)
 
         assert result.is_successful() is False
         if stuck_step == "reservation":
             req_client.p2p_finish_write.assert_not_called()
-        elif stuck_step == "transfer":
-            # The peer is told to drop the buffers of the abandoned transfer.
-            req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
         else:
             req_client.p2p_finish_write.assert_called_once_with(keys, [True, True])
+
+
+def test_store_past_its_deadline_is_discarded_once_the_write_ended():
+    """The peer frees its buffers once told to discard, so it is told only
+    when the write can no longer land in them."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True, store_timeout_s=0.01) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        req_client.p2p_reserve_write.return_value = _answered(_PEER_BUFFERS)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False
+        )
+        task_id = adapter.submit_store_task(keys, _store_objects(2))
+        time.sleep(0.02)
+        assert adapter.pop_completed_store_tasks() == {}
+        req_client.p2p_finish_write.assert_not_called()
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True, True]
+        )
+        result = _poll_store_result(adapter, task_id)
+        assert result.is_successful() is False
+        req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
 
 
 def test_reservation_answered_after_the_deadline_is_handed_back():
