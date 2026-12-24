@@ -13,6 +13,7 @@ from lmcache.v1.client.transfer_context.base import (
     EngineDrivenContext,
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.transport.tensor_wire import (
@@ -22,9 +23,16 @@ from lmcache.v1.transport.tensor_wire import (
     encode_tensors,
 )
 
+logger = init_logger(__name__)
+
 # Tensor bytes per inline message. Keep pages well below transport message size
 # limits; 64-256 MiB pages measured as fast as one message.
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
+
+_UNDECODABLE = (
+    "Retrieved inline chunks could not be decoded for this engine's registered "
+    "KV layout; treating the retrieve as a miss"
+)
 
 
 def _pages(sizes: list[int]) -> list[tuple[int, int]]:
@@ -155,7 +163,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
                 block IDs and blocks-per-chunk geometry.
 
         Returns:
-            Chunks on hit, or None on miss/timeout.
+            Chunks on hit, or None on miss/timeout. A payload that cannot be
+            decoded for the registered layout is a miss as well.
         """
         shape = self.metadata.layout_desc.shapes[0]
         dtype = self.metadata.layout_desc.dtypes[0]
@@ -165,12 +174,20 @@ class EngineDrivenContextInline(EngineDrivenContext):
             data = self._retrieve_page(key, instance_id, start, _page_count(pages, i))
             if data is None:
                 return None
-            chunks += decode_tensors(
-                data,
-                expected_shape=shape,
-                expected_dtype=dtype,
-                expected_count=end - start,
-            )
+            try:
+                chunks += decode_tensors(
+                    data,
+                    expected_shape=shape,
+                    expected_dtype=dtype,
+                    expected_count=end - start,
+                )
+            except ValueError:
+                # Engines sharing a server can store one key in different KV
+                # layouts, and a payload can be malformed. Neither can be
+                # loaded here; report a miss like any other failed retrieve
+                # instead of failing the worker.
+                logger.exception(_UNDECODABLE)
+                return None
         return chunks
 
     def _retrieve_page(
@@ -210,7 +227,8 @@ class EngineDrivenContextInline(EngineDrivenContext):
 
         Returns:
             Per group ``(chunk_indices, tensors)`` on hit, or None on
-            miss/timeout.
+            miss/timeout. A payload that cannot be decoded as ``expected`` is
+            a miss as well.
         """
         firsts = first_chunks or [0] * len(expected)
         num_chunks = max((count for _, _, count in expected), default=0)
@@ -230,8 +248,14 @@ class EngineDrivenContextInline(EngineDrivenContext):
             data = self._retrieve_page(key, instance_id, start, _page_count(pages, i))
             if data is None:
                 return None
+            try:
+                page = decode_grouped_tensors(data, expected=expected)
+            except ValueError:
+                # As in ``prepare_retrieve``: an undecodable page is a miss.
+                logger.exception(_UNDECODABLE)
+                return None
             for (indices, tensors), (page_indices, page_tensors) in zip(
-                merged, decode_grouped_tensors(data, expected=expected), strict=True
+                merged, page, strict=True
             ):
                 indices += page_indices
                 tensors += page_tensors
