@@ -39,6 +39,13 @@ from lmcache.v1.common.engine_dtype import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 if TYPE_CHECKING:
     # First Party
@@ -154,9 +161,7 @@ class UnifiedLMCacheMPConnector:
         try:
             # First Party
             from lmcache.v1.client.client_config import load_mp_client_config
-            from lmcache.v1.client.transport.factory import (
-                RequestClientFactory,
-            )
+            from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
         except ImportError as exc:
             raise ImportError(
                 "LMCacheUnifiedRadixCache requires the `lmcache` package and "
@@ -369,7 +374,7 @@ class UnifiedLMCacheMPConnector:
         leader_id, has_recurrent_groups = lookup_config.tolist()
         self._engine_id = f"sglang-{leader_id}"
         self._report_full_prefetch_hits = bool(has_recurrent_groups)
-        self._req_client = RequestClientFactory.create(self.server_url)
+        self._req_client = GrpcMultiprocessClient(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
         self._registered = False
@@ -382,7 +387,7 @@ class UnifiedLMCacheMPConnector:
         self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
-        self._unlock_futures: dict[str, list[MessagingFuture[None]]] = {}
+        self._unlock_futures: dict[str, list[MessagingFuture[Any]]] = {}
         self._heartbeat: Optional[HeartbeatThread] = None
         self._heartbeat_lock = threading.Lock()
         self._needs_store_progress_reset = False
@@ -479,8 +484,10 @@ class UnifiedLMCacheMPConnector:
         return specs, tuple(spec["engine_group_id"] for spec in specs)
 
     def _get_chunk_size(self) -> int:
-        server_minimum = self._req_client.get_chunk_size().result(
-            timeout=self._mq_timeout
+        server_minimum = (
+            self._req_client.get_chunk_size(management_pb.GetChunkSizeRequest())
+            .result(timeout=self._mq_timeout)
+            .chunk_size
         )
         if server_minimum <= 0:
             raise ValueError(
@@ -885,7 +892,11 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size, self._engine_id
+                    lookup_pb.LookupRequest(
+                        key=cache_key_to_proto(key),
+                        tp_size=self.kv_world_size,
+                        engine_id=self._engine_id,
+                    )
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
@@ -919,20 +930,24 @@ class UnifiedLMCacheMPConnector:
                 elif operation.completion_future is None:
                     operation.submission_future.result(timeout=0)
                     operation.completion_future = (
-                        self._req_client.query_prefetch_status(operation.request_id)
+                        self._req_client.query_prefetch_status(
+                            lookup_pb.QueryPrefetchStatusRequest(
+                                request_id=operation.request_id
+                            )
+                        )
                     )
                     result = -1
                 elif not operation.completion_future.query():
                     result = -1
                 else:
-                    status = operation.completion_future.result(timeout=0)
+                    reply = operation.completion_future.result(timeout=0)
                     # A later scheduler pass polls again while the server
                     # reports no restorable boundary.
                     operation.completion_future = None
-                    if status.restorable_hit_tokens is not None:
-                        result = status.restorable_hit_tokens
-                    if status.full_hit_tokens is not None:
-                        full_result = status.full_hit_tokens
+                    if reply.HasField("restorable_hit_tokens"):
+                        result = int(reply.restorable_hit_tokens)
+                    if reply.HasField("full_hit_tokens"):
+                        full_result = int(reply.full_hit_tokens)
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
@@ -1491,18 +1506,27 @@ class UnifiedLMCacheMPConnector:
             key = self._create_key(
                 operation, start=start, end=release_end, worker_id=None
             )
-            future = self._req_client.free_lookup_locks(key, self.kv_world_size)
+            future = self._req_client.free_lookup_locks(
+                lookup_pb.FreeLookupLocksRequest(
+                    key=cache_key_to_proto(key), tp_size=self.kv_world_size
+                )
+            )
             self._unlock_futures.setdefault(request_id, []).append(future)
         operation.lock_start = end
         if end == operation.total_hit_tokens:
             operation.locks_held = False
             self._lookups.pop(request_id, None)
 
-    def _end_after_unlocks(self, request_id: str) -> MessagingFuture[None]:
+    def _end_session_rpc(self, request_id: str) -> MessagingFuture[Any]:
+        return self._req_client.end_session(
+            lookup_pb.EndSessionRequest(request_id=request_id)
+        )
+
+    def _end_after_unlocks(self, request_id: str) -> MessagingFuture[Any]:
         """Keep the session alive until its independent unlock RPCs succeed."""
         remaining: int
 
-        def submit_end() -> MessagingFuture[None]:
+        def submit_end() -> MessagingFuture[Any]:
             # All unlocks have completed. Never discard the server's lock
             # ownership metadata if any release failed.
             for unlock in unlocks:
@@ -1511,9 +1535,9 @@ class UnifiedLMCacheMPConnector:
                 except Exception:
                     logger.exception("LMCache unlock failed for %s", request_id)
                     return unlock
-            return self._req_client.end_session(request_id)
+            return self._end_session_rpc(request_id)
 
-        def finish(done: MessagingFuture[None]) -> None:
+        def finish(done: MessagingFuture[Any]) -> None:
             try:
                 done.result(timeout=0)
             except Exception as exc:
@@ -1521,7 +1545,7 @@ class UnifiedLMCacheMPConnector:
             else:
                 closed.set_result(None)
 
-        def on_unlock(_: MessagingFuture[None]) -> None:
+        def on_unlock(_: MessagingFuture[Any]) -> None:
             nonlocal remaining
             with lock:
                 remaining -= 1
@@ -1535,7 +1559,7 @@ class UnifiedLMCacheMPConnector:
 
         unlocks = self._unlock_futures.pop(request_id, [])
         if not unlocks:
-            return self._req_client.end_session(request_id)
+            return self._end_session_rpc(request_id)
 
         # Only the scheduler touches the per-request map. Callbacks can run
         # inline or on a transport thread, and RPCs may finish out of order.
@@ -1543,7 +1567,7 @@ class UnifiedLMCacheMPConnector:
         if not pending:
             return submit_end()
 
-        closed = MessagingFuture[None]()
+        closed = MessagingFuture[Any]()
         remaining = len(pending)
         lock = threading.Lock()
         for future in pending:
@@ -1592,7 +1616,9 @@ class UnifiedLMCacheMPConnector:
                 if not self.is_healthy:
                     success = False
                 else:
-                    self._req_client.clear().result(timeout=self._mq_timeout)
+                    self._req_client.clear(
+                        management_pb.ClearRequest(force=False)
+                    ).result(timeout=self._mq_timeout)
         except Exception:
             logger.exception("Failed to clear LMCache MP storage")
             success = False

@@ -18,7 +18,6 @@ import uvicorn
 # First Party
 from lmcache import sdk
 from lmcache.sdk.context import LMCacheSDKError
-from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.multiprocess.http_auth import (
     HTTPAuthenticationConfig,
     HTTPAuthenticationMiddleware,
@@ -127,7 +126,7 @@ def test_connect_reuses_the_file_key_if_it_rotates_during_initialization(
 
     with (
         _serve_http(TEST_API_KEY, on_config=rotate_key) as (http_url, _),
-        patch.object(RequestClientFactory, "create", autospec=True) as create,
+        patch("lmcache.sdk.context.GrpcMultiprocessClient", autospec=True) as create,
     ):
         with pytest.raises(LMCacheSDKError, match="no registered QUERY layout"):
             sdk.qcache.connect(GRPC_URL, http_url, MODEL_NAME, timeout=5)
@@ -154,7 +153,7 @@ def test_connect_skips_request_client_when_metadata_fetch_fails(
         monkeypatch.setenv("LMCACHE_API_KEY", client_key)
     with (
         _serve_http(TEST_API_KEY, status_code=status_code) as (http_url, _),
-        patch.object(RequestClientFactory, "create", autospec=True) as create,
+        patch("lmcache.sdk.context.GrpcMultiprocessClient", autospec=True) as create,
     ):
         with pytest.raises(LMCacheSDKError) as error:
             sdk.kvcache.connect(GRPC_URL, http_url, MODEL_NAME, timeout=5)

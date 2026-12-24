@@ -36,9 +36,8 @@ CPU-testable by import. All mutable state is created in
 
 ## Wire contract
 
-Payload and response types come from the typed `RequestClient` contract. An
-incompatible shape change requires a **new operation name**, never a changed
-existing contract.
+The request and response shapes are defined in `blend_service.proto`. Use
+a new operation name for an incompatible shape change.
 
 | RPC | Payload → Response | Semantics |
 |---|---|---|

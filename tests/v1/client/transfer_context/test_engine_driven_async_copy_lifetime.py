@@ -30,9 +30,16 @@ def test_inline_store_syncs_before_commit_serializes() -> None:
     """
     # First Party
     from lmcache.v1.client import worker_transfer
+    from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+        engine_driven_service_pb2 as engine_driven_pb,
+    )
 
     order: list[str] = []
-    ctx = worker_transfer.EngineDrivenTransferContext(1, MagicMock())
+    req_client = MagicMock()
+    register = req_client.register_kv_cache_engine_driven_context
+    reply = engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    register.return_value.result.return_value = reply
+    ctx = worker_transfer.EngineDrivenTransferContext(1, req_client)
     transport = MagicMock()
     transport.prepare_store.return_value = None  # inline mode
 

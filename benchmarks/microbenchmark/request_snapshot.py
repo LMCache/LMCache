@@ -40,8 +40,32 @@ import torch  # noqa: F401 -- initialize torch before native LMCache imports
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_module
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
-from lmcache.v1.multiprocess.custom_types import RequestSnapshot, RequestSnapshotEntry
-from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
+from lmcache.v1.common.custom_types import RequestSnapshot, RequestSnapshotEntry
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+
+
+def request_snapshot_to_proto(
+    snapshot: RequestSnapshot,
+) -> management_pb.RequestSnapshot:
+    """Encode a snapshot the way the vLLM adapter does."""
+    return management_pb.RequestSnapshot(
+        scheduler_id=snapshot.scheduler_id,
+        sequence=snapshot.sequence,
+        model_name=snapshot.model_name,
+        scheduling_policy=snapshot.scheduling_policy,
+        requests=[
+            management_pb.RequestSnapshotEntry(
+                request_id=entry.request_id,
+                token_ids=entry.token_ids,
+                priority=entry.priority,
+                arrival_time=entry.arrival_time,
+                status=entry.status,
+            )
+            for entry in snapshot.requests
+        ],
+    )
 
 
 def connector_config(mode: str, interval_ms: int) -> VllmConfig:
@@ -102,9 +126,6 @@ def measure(
     """
     clock = Clock()
     sink = SnapshotSink()
-    snapshot_codec = get_method_codec_registry().by_full_name[
-        "lmcache.mp.ManagementService.ReportRequestSnapshot"
-    ]
     token_lists = [list(range(workload.tokens)) for _ in range(workload.requests)]
     schedule = empty_schedule()
     callback_ns: list[int] = []
@@ -151,8 +172,8 @@ def measure(
                     report_steps.append(step)
                     started = time.perf_counter_ns()
                     for _ in range(workload.servers):
-                        payload = snapshot_codec.request_encoder(
-                            (snapshot,), {}
+                        payload = management_pb.ReportRequestSnapshotRequest(
+                            snapshot=request_snapshot_to_proto(snapshot)
                         ).SerializeToString()
                         encoded_bytes += len(payload)
                     encoding_ns.append(time.perf_counter_ns() - started)
