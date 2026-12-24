@@ -14,8 +14,8 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -176,6 +176,61 @@ fn drop_releases_gil_while_draining() {
 #[test]
 fn drop_releases_gil_while_joining_worker() {
     assert_shutdown_releases_gil(ShutdownMethod::Drop, ShutdownWait::Join);
+}
+
+fn voluntary_context_switches() -> i64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+        0
+    );
+    usage.ru_nvcsw
+}
+
+#[test]
+fn wait_iouring_sleeps_until_the_batch_completes() {
+    pyo3::prepare_freethreaded_python();
+    let mut device = RawBlockDevice::new_internal(
+        "/dev/null".to_string(),
+        true,
+        false,
+        4096,
+        false,
+        false,
+        Some("posix".to_string()),
+        1,
+    )
+    .unwrap();
+    device.use_iouring = true;
+
+    let batch_id = 1;
+    let batch_count = Arc::new(AtomicU64::new(1));
+    let batch_cvar = Arc::new(Condvar::new());
+    device.batch_in_flight.lock().unwrap().insert(
+        batch_id,
+        (Arc::clone(&batch_count), Arc::clone(&batch_cvar)),
+    );
+    // Completion paths decrement and notify under the batch map lock.
+    let batch_in_flight = Arc::clone(&device.batch_in_flight);
+    let switches_before = voluntary_context_switches();
+    let started = Instant::now();
+    let completer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        let _batch_map = batch_in_flight.lock().unwrap();
+        batch_count.fetch_sub(1, Ordering::Relaxed);
+        batch_cvar.notify_all();
+    });
+
+    Python::with_gil(|py| device.wait_iouring(py, batch_id)).unwrap();
+    let waited = started.elapsed();
+    let switches = voluntary_context_switches() - switches_before;
+    completer.join().unwrap();
+
+    assert!(waited >= Duration::from_millis(50));
+    assert!(
+        switches < 20,
+        "wait_iouring woke {switches} times while waiting {waited:?}"
+    );
 }
 
 #[test]
