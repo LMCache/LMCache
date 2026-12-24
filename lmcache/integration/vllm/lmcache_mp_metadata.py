@@ -703,6 +703,7 @@ class LMCacheMPRequestMetadata:
 class LMCacheMPConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         super().__init__()
+        self.history_tasks = []
         self.requests: list[LMCacheMPRequestMetadata] = []
         self.q_requests: list[LMCacheMPQRequestMetadata] = []
         self.need_flush_before_forward: bool = False
@@ -716,7 +717,7 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
         self.q_requests.append(window)
 
     def __len__(self):
-        return len(self.requests)
+        return len(self.requests) + len(self.history_tasks)
 
     # For debugging
     def __str__(self):
@@ -764,6 +765,8 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
     failed_store_requests: set[str] = field(default_factory=set)
     ended_pins: dict[int, int] = field(default_factory=dict)
 
+    history_receipts: set[tuple[str, str, int]] = field(default_factory=set)
+
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
     ) -> "KVConnectorWorkerMetadata":
@@ -785,6 +788,7 @@ class LMCacheMPWorkerMetadata(KVConnectorWorkerMetadata):
             ended_pins[pin_id] = ended_pins.get(pin_id, 0) + count
         return LMCacheMPWorkerMetadata(
             completed_store_requests=merged,
+            history_receipts=self.history_receipts | other.history_receipts,
             failed_store_requests=(
                 self.failed_store_requests | other.failed_store_requests
             ),
