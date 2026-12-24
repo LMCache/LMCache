@@ -30,6 +30,7 @@ import httpx
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.mp_coordinator.access import AccessProvider, DefaultAccess
 from lmcache.v1.mp_coordinator.background_loops import (
     BackgroundLoops,
     EventLoopMonitor,
@@ -85,6 +86,27 @@ from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
 from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 logger = init_logger(__name__)
+
+
+def _find_access_provider(members: Iterable[object]) -> AccessProvider | None:
+    """Pick the one collaborator that decides tenant access, if any.
+
+    Args:
+        members: The built controllers.
+
+    Returns:
+        The member implementing :class:`AccessProvider`, or ``None`` when
+        none does.
+
+    Raises:
+        RuntimeError: If more than one member implements it: two providers
+            would answer the same key two ways.
+    """
+    providers = [m for m in members if isinstance(m, AccessProvider)]
+    if len(providers) > 1:
+        names = ", ".join(sorted(type(p).__name__ for p in providers))
+        raise RuntimeError(f"only one AccessProvider per coordinator, found: {names}")
+    return providers[0] if providers else None
 
 
 def create_app(
@@ -167,6 +189,9 @@ def create_app(
     event_loop_monitor = EventLoopMonitor()
     # Whether each controller's run() was entered; the lifespan marks it.
     controller_status = ControllerStatus(type(c).__name__ for c in controllers.all())
+    # Read by the middleware and by the route helpers in ``access``.
+    found_provider = _find_access_provider(controllers.all())
+    access_provider = DefaultAccess() if found_provider is None else found_provider
     restored_instances = set(event_gate.stats().streams)
     restored_deadline = time.monotonic() + config.instance_timeout
     if config.metrics_enabled:
@@ -239,7 +264,7 @@ def create_app(
         controller is still using it.
 
         A controller that raises on the way in is logged and skipped;
-        the rest still run.
+        the rest still run. An access provider that raises stops startup.
         """
         async with AsyncExitStack() as stack:
             # Bound to the running event loop, so it cannot be built with
@@ -271,6 +296,8 @@ def create_app(
                     logger.exception(
                         "Controller %s failed to start", type(controller).__name__
                     )
+                    if controller is access_provider:
+                        raise
                     continue
                 controller_status.mark_up(type(controller).__name__)
             await event_source.start()
@@ -310,11 +337,20 @@ def create_app(
     app.state.http_authentication = (
         http_authentication or CoordinatorAuthenticationConfig()
     )
+    if found_provider is not None and not app.state.http_authentication.enabled:
+        logger.warning(
+            "%s is active without a fleet key: every coordinator route, its "
+            "own included, is open to unauthenticated callers. Set "
+            "--api-key-file to protect them.",
+            type(access_provider).__name__,
+        )
+    app.state.access_provider = access_provider
     # ``None`` keeps the historical list; a configured tuple replaces it, so
     # an operator can require a key for /metrics or for every path.
     app.add_middleware(
         CoordinatorAuthenticationMiddleware,
         public_paths=config.public_endpoints,
+        access_provider=access_provider,
     )
 
     apis_path = Path(__file__).parent / "http_apis"

@@ -43,6 +43,20 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@dataclass(frozen=True)
+class _InFlight:
+    """A submitted prefetch not yet seen completed.
+
+    Attributes:
+        accepted_at: When the server accepted it, from ``time.monotonic``.
+        cache_salts: The salts it was submitted with, so a status poll can
+            be limited to callers allowed on them.
+    """
+
+    accepted_at: float
+    cache_salts: frozenset[str]
+
+
 @dataclass
 class PrefetchStats:
     """The prefetches relayed since this process started.
@@ -100,11 +114,11 @@ class PrefetchManager(Controller, MetricSource):
     """Submit warm-prefetch requests to MP servers and proxy their status.
 
     The coordinator only relays, so to time prefetches it remembers each
-    submitted one, ``(instance_id, request_id)`` to its submit time, until
-    a poll sees it completed or the server no longer knows it. One never
-    polled to completion is forgotten after ``abandon_after_seconds`` and
-    counted as abandoned. The table is as big as the prefetches in flight
-    and is not checkpointed.
+    submitted one, ``(instance_id, request_id)`` to its submit time and
+    salts, until a poll sees it completed or the server no longer knows it.
+    One never polled to completion is forgotten after
+    ``abandon_after_seconds`` and counted as abandoned. The table is as big
+    as the prefetches in flight and is not checkpointed.
 
     Args:
         abandon_after_seconds: How long a submitted prefetch is remembered
@@ -116,7 +130,7 @@ class PrefetchManager(Controller, MetricSource):
         # Locked: handlers record from the event loop while metrics read
         # from another thread, and reading expires old entries.
         self._lock = threading.Lock()
-        self._submitted_at: dict[tuple[str, str], float] = {}
+        self._in_flight: dict[tuple[str, str], _InFlight] = {}
         self._stats = PrefetchStats()
         register_metric_source(self)
 
@@ -125,6 +139,7 @@ class PrefetchManager(Controller, MetricSource):
         target: MPInstance,
         http_client: httpx.AsyncClient,
         body: dict[str, Any],
+        cache_salts: frozenset[str],
     ) -> dict[str, Any]:
         """``POST /cache/prefetches`` to ``target`` and return its JSON reply.
 
@@ -132,6 +147,8 @@ class PrefetchManager(Controller, MetricSource):
             target: The MP server to warm.
             http_client: Shared async client for outbound coordinator calls.
             body: The server's ``POST /cache/prefetches`` body, sent as is.
+            cache_salts: The salts the prefetch acts on, remembered for
+                :meth:`submitted_salts`.
 
         Returns:
             The server's reply, e.g. ``{"request_id", "chunks", "status"}`` or
@@ -161,7 +178,9 @@ class PrefetchManager(Controller, MetricSource):
             # Without a request id it cannot be polled, so there is nothing
             # to track.
             if submit_result == "submitted" and request_id:
-                self._submitted_at[(target.instance_id, request_id)] = accepted_at
+                self._in_flight[(target.instance_id, request_id)] = _InFlight(
+                    accepted_at, cache_salts
+                )
         logger.info(
             "Prefetch submitted to %s: %d keys, %d tokens",
             target.instance_id,
@@ -177,6 +196,24 @@ class PrefetchManager(Controller, MetricSource):
         anything reaches :meth:`submit_prefetch`.
         """
         self._count_submit("unknown_server")
+
+    def submitted_salts(
+        self, instance_id: str, request_id: str
+    ) -> frozenset[str] | None:
+        """Return the salts a prefetch in flight was submitted with.
+
+        Args:
+            instance_id: The MP server it was submitted to.
+            request_id: The id that server returned.
+
+        Returns:
+            Its salts, or ``None`` when the coordinator is not tracking it:
+            it was polled to completion, forgotten as abandoned, or
+            submitted before this process started.
+        """
+        with self._lock:
+            in_flight = self._in_flight.get((instance_id, request_id))
+        return None if in_flight is None else in_flight.cache_salts
 
     async def get_status(
         self,
@@ -225,7 +262,7 @@ class PrefetchManager(Controller, MetricSource):
         with self._lock:
             self._forget_abandoned_locked()
             in_flight: dict[str, int] = {}
-            for instance_id, _ in self._submitted_at:
+            for instance_id, _ in self._in_flight:
                 in_flight[instance_id] = in_flight.get(instance_id, 0) + 1
             return replace(
                 self._stats,
@@ -261,9 +298,11 @@ class PrefetchManager(Controller, MetricSource):
             self._stats.status_polls[poll_result] += 1
             if poll_result not in ("completed", "unknown_request"):
                 return
-            submitted_at = self._submitted_at.pop((instance_id, request_id), None)
-            if poll_result == "completed" and submitted_at is not None:
-                self._stats.completion_duration_seconds.observe(now - submitted_at)
+            in_flight = self._in_flight.pop((instance_id, request_id), None)
+            if poll_result == "completed" and in_flight is not None:
+                self._stats.completion_duration_seconds.observe(
+                    now - in_flight.accepted_at
+                )
                 self._stats.keys_requested += body.get("total_keys", 0)
                 self._stats.keys_found += body.get("found_keys", 0)
 
@@ -273,9 +312,9 @@ class PrefetchManager(Controller, MetricSource):
         submitted_before = time.monotonic() - self._abandon_after_seconds
         abandoned_prefetches = [
             prefetch
-            for prefetch, submitted_at in self._submitted_at.items()
-            if submitted_at < submitted_before
+            for prefetch, in_flight in self._in_flight.items()
+            if in_flight.accepted_at < submitted_before
         ]
         for prefetch in abandoned_prefetches:
-            del self._submitted_at[prefetch]
+            del self._in_flight[prefetch]
         self._stats.requests_abandoned += len(abandoned_prefetches)

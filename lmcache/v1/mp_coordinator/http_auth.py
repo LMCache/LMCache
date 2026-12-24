@@ -15,7 +15,9 @@ from collections.abc import Collection, Sequence
 from pathlib import Path
 
 # Third Party
-from starlette.types import ASGIApp
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 from typing_extensions import Self
 
 # First Party
@@ -25,6 +27,12 @@ from lmcache.v1.common.security.api_key import (
     load_service_api_keys,
 )
 from lmcache.v1.common.security.bearer import bearer_token
+from lmcache.v1.mp_coordinator.access import (
+    AccessProvider,
+    Caller,
+    DefaultAccess,
+    TenantRouteTable,
+)
 from lmcache.v1.server_common.security.http import HTTPBearerAuthenticationMiddleware
 
 # Paths that stay reachable without credentials even when authentication is on.
@@ -113,12 +121,19 @@ class CoordinatorAuthenticationConfig(APIKeyVerifier):
 
 
 class CoordinatorAuthenticationMiddleware(HTTPBearerAuthenticationMiddleware):
-    """Protect coordinator routes except an operator-selected public list."""
+    """Identify the caller of each request, or refuse it with ``401``.
+
+    Sets a :class:`Caller` on ``request.state.caller``. The fleet key is
+    checked first; any other key goes to the :class:`AccessProvider`, and a
+    tenant reaches only the routes it lists. See
+    ``docs/design/v1/mp_coordinator/tenant_access.md``.
+    """
 
     def __init__(
         self,
         app: ASGIApp,
         public_paths: Collection[str] | None = None,
+        access_provider: AccessProvider | None = None,
     ) -> None:
         """Initialize the coordinator authentication adapter.
 
@@ -129,6 +144,11 @@ class CoordinatorAuthenticationMiddleware(HTTPBearerAuthenticationMiddleware):
                 deployment that never sets the option behaves as before; an
                 empty collection requires a key on every path, including the
                 liveness probe.
+            access_provider: Recognises keys other than the fleet key.
+                ``None`` uses :class:`DefaultAccess`, which recognises none.
+
+        Raises:
+            ValueError: If a tenant route's path does not start with ``/``.
         """
         super().__init__(
             app,
@@ -136,3 +156,62 @@ class CoordinatorAuthenticationMiddleware(HTTPBearerAuthenticationMiddleware):
                 PUBLIC_COORDINATOR_PATHS if public_paths is None else public_paths
             ),
         )
+        self._access_provider = access_provider or DefaultAccess()
+        self._tenant_routes = TenantRouteTable(self._access_provider.tenant_routes())
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Attach the caller to one HTTP request, or answer ``401``."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        caller = self._identify(scope)
+        if caller is None:
+            response = JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or missing API key"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        # Starlette's ``request.state`` reads this dict.
+        scope.setdefault("state", {})["caller"] = caller
+        await self.app(scope, receive, send)
+
+    def _identify(self, scope: Scope) -> Caller | None:
+        """Work out who one HTTP request acts as.
+
+        Args:
+            scope: The request's ASGI scope.
+
+        Returns:
+            The caller, or ``None`` when the request must get ``401``.
+        """
+        verifier: APIKeyVerifier = scope["app"].state.http_authentication
+        path = scope["path"]
+        if path in self.public_paths or path.startswith(self.public_path_prefixes):
+            return Caller.fleet()
+
+        headers = Headers(scope=scope)
+        api_keys = [
+            api_key
+            for api_key in (
+                bearer_token(headers.get("authorization")),
+                headers.get("x-lmcache-api-key"),
+            )
+            if api_key is not None
+        ]
+        if verifier.enabled and any(verifier.verify_token(k) for k in api_keys):
+            return Caller.fleet()
+
+        for api_key in api_keys:
+            tenant = self._access_provider.resolve_key(api_key)
+            if tenant is not None:
+                if self._tenant_routes.matches(scope["method"], path):
+                    return tenant
+                return None
+
+        # With no fleet key every route is open; a tenant key was still
+        # identified above, so salt checks apply to it.
+        return None if verifier.enabled else Caller.fleet()

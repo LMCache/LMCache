@@ -249,7 +249,8 @@ Every hook is optional: write only ``run``, only ``get_routers``, or add
 have your state checkpointed. Name a package — scanned entire, so a controller
 that outgrows one file can be a directory — or a single module. A name that
 does not import raises at startup; a controller that raises while starting is
-logged and skipped. Views cannot be added this way: they are the coordinator's
+logged and skipped, except an access provider (below), which stops startup.
+Views cannot be added this way: they are the coordinator's
 own shared state, which your controller reads.
 
 **Disabling a built-in controller.** Name its class in
@@ -265,6 +266,46 @@ it:
     }'
 
 A name matching no discovered controller raises at startup.
+
+**Accepting per-tenant keys.** The fleet key from ``--api-key-file`` opens
+every route. To also accept keys that each act on one ``cache_salt`` only, load
+a controller that implements ``AccessProvider`` from
+``lmcache.v1.mp_coordinator.access``; at most one may be loaded. LMCache stores
+no tenant keys itself: the provider decides whose a key is, which salts it may
+use, whether it is an admin, and which routes a tenant may call at all.
+
+.. code-block:: python
+
+    # acme_controllers/tenants.py
+    from lmcache.v1.mp_coordinator.access import Caller, CallerKind
+    from lmcache.v1.mp_coordinator.controllers.base import Controller
+
+    KEYS = {"alice-key": Caller(CallerKind.TENANT, tenant_id="alice", cache_salt="t-alice")}
+
+
+    class AcmeTenants(Controller):
+        def resolve_key(self, api_key):          # whose key is this? None -> 401
+            return KEYS.get(api_key)
+
+        def allows_salt(self, cache_salt, caller):
+            return caller.is_admin or cache_salt == caller.cache_salt
+
+        def can_manage(self, caller):            # set or delete quotas
+            return caller.is_admin
+
+        def tenant_routes(self):                 # every other route answers 401
+            return (
+                ("POST", "/cache/prefetches"),
+                ("GET", "/cache/prefetches/{instance_id}/{request_id}"),
+                ("GET", "/quota/{cache_salt}"),
+            )
+
+With it loaded, ``alice-key`` can prefetch and read the quota under ``t-alice``.
+A request naming any other salt gets ``403``, and a route not in
+``tenant_routes`` gets ``401``, the same as an unknown key. The fleet key keeps
+working everywhere. Without such a controller, nothing changes: only the fleet
+key is accepted. Load a provider with ``--api-key-file`` set; without a fleet
+key every route stays open, and startup logs a warning.
 
 Coordinator metrics export
 --------------------------
@@ -425,7 +466,12 @@ The coordinator's HTTP surface (base URL ``http://localhost:9300``) groups into:
   not usually called by hand.
 
 Each endpoint is documented below. Success is ``200`` unless noted, and
-``{cache_salt}`` uses the ``_default`` sentinel for the empty salt. The wire
+``{cache_salt}`` uses the ``_default`` sentinel for the empty salt. With a
+tenant key (see `Loading your own controllers`_), a route that names a salt the
+key may not use answers ``403``, and a listing across every salt
+(``GET /quota``, ``GET /directory/keys``, ``GET /cache/pins`` without
+``?cache_salt=``) or a quota change answers ``403`` unless the key is an
+admin. The wire
 types live in ``lmcache/v1/mp_coordinator/schemas.py``.
 
 .. tip::

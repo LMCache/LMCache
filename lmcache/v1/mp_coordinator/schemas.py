@@ -424,6 +424,17 @@ class DirectoryLookupRequest(BaseModel):
     cache_salt: str = ""
     tags: MatchingTags = Field(default_factory=dict)
 
+    def cache_salts(self) -> set[str]:
+        """Return every salt the request acts on, for the access check.
+
+        Returns:
+            The salts of ``keys`` in the keys form, or ``{cache_salt}`` in
+            the tokens form.
+        """
+        if self.keys:
+            return {encoded.cache_salt for encoded in self.keys}
+        return {self.cache_salt}
+
     @field_validator("keys")
     @classmethod
     def _validate_keys(cls, value: list[EncodedObjectKey]) -> list[EncodedObjectKey]:
@@ -503,6 +514,17 @@ class KeysOrTokensRequest(BaseModel):
     world_size: int = Field(default=1, ge=1)
     cache_salt: str = ""
     tags: MatchingTags = Field(default_factory=dict)
+
+    def cache_salts(self) -> set[str]:
+        """Return every salt the request acts on, for the access check.
+
+        Returns:
+            The salts of ``keys`` in the keys form, or ``{cache_salt}`` in
+            the tokens form.
+        """
+        if self.keys:
+            return {encoded.cache_salt for encoded in self.keys}
+        return {self.cache_salt}
 
     @field_validator("keys")
     @classmethod
