@@ -90,9 +90,13 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
      - Address the transfer-channel server binds to. Defaults to
        ``--p2p-advertise-url``; set it to bind ``0.0.0.0`` while advertising a
        routable IP.
+   * - ``--p2p-rpc-host HOST``
+     - Address the P2P gRPC control port binds to. Defaults to ``--host``.
+       Peers connect to ``--coordinator-advertise-ip``, so use that IP or
+       ``0.0.0.0``.
    * - ``--p2p-rpc-port PORT``
-     - Independent P2P gRPC control port, bound on ``--host`` (default ``0``:
-       OS-assigned). Pin and allow this port when a firewall, Docker port
+     - Independent P2P gRPC control port, bound on ``--p2p-rpc-host`` (default
+       ``0``: OS-assigned). Pin and allow this port when a firewall, Docker port
        mapping, or NetworkPolicy restricts reachable ports; allowing only
        the worker ``--port`` is insufficient.
    * - ``--p2p-lookup-timeout SECONDS``
@@ -238,6 +242,17 @@ copies of the per-node step, all pointing at the same coordinator.
 ``--coordinator-advertise-ip`` is the address peers use to reach this node's
 control plane, and ``--p2p-advertise-url`` is the RDMA transfer endpoint. Here
 the server binds ``0.0.0.0`` (all interfaces) and advertises ``<NODE_IP>``.
+
+To keep the worker port on loopback, leave out ``--host`` and add
+``--p2p-rpc-host <NODE_IP>``. Peers connect to ``--coordinator-advertise-ip``, so
+the control port must accept connections on that address; use ``0.0.0.0`` when
+it is not an address of the server's own host or container. A server that vLLM
+autostarts always keeps the worker port on loopback; pass the flag in
+``lmcache.mp.autostart.server_args`` (see :doc:`configuration`). The control
+port and the transfer endpoint stay reachable from other nodes, so run this on a
+trusted network. With neither flag the control port binds on ``localhost``:
+other nodes see this server as registered but miss every lookup on it, and the
+server logs a warning at startup.
 
 **Step 3 — on each node, start vLLM** pointed at the *local* LMCache server via
 the connector. vLLM never talks to peers directly — the LMCache server it

@@ -189,6 +189,8 @@ def _start_server_with_p2p(
     p2p_config: P2PConfig,
     store_policy: str = "default",
     prefetch_policy: str = "default",
+    host: str = "0.0.0.0",
+    advertise_ip: str = "",
 ) -> StorageManagerConfig:
     """Run ``run_http_server`` without serving and return the storage
     manager configuration the server would start with."""
@@ -207,10 +209,10 @@ def _start_server_with_p2p(
     monkeypatch.setattr(http_server_module.uvicorn, "Server", MagicMock())
     http_server_module.run_http_server(
         HTTPFrontendConfig(),
-        MPServerConfig(p2p_config=p2p_config),
+        MPServerConfig(host=host, p2p_config=p2p_config),
         storage_manager_config,
         ObservabilityConfig(),
-        CoordinatorConfig(url="http://coordinator:9000"),
+        CoordinatorConfig(url="http://coordinator:9000", advertise_ip=advertise_ip),
     )
     return http_server_module.app.state.configs["storage_manager"]
 
@@ -269,6 +271,49 @@ def test_p2p_write_picks_the_store_and_prefetch_policies(
 def test_p2p_write_without_p2p_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="--p2p-advertise-url"):
         _start_server_with_p2p(monkeypatch, P2PConfig(enable_write=True))
+
+
+@pytest.mark.parametrize(
+    ("host", "rpc_host", "advertise_ip", "detected_ip", "warns"),
+    [
+        pytest.param("localhost", "", "10.0.0.1", "", True, id="loopback-name"),
+        pytest.param("127.0.0.1", "", "10.0.0.1", "", True, id="loopback-address"),
+        pytest.param("[::1]", "", "10.0.0.1", "", True, id="loopback-ipv6"),
+        pytest.param("localhost", "", "", "10.0.0.1", True, id="detected-ip"),
+        pytest.param("localhost", "", "", "127.0.0.1", False, id="detected-loopback"),
+        pytest.param("0.0.0.0", "", "10.0.0.1", "", False, id="all-interfaces"),
+        pytest.param("127.0.0.1", "", "127.0.0.1", "", False, id="one-machine"),
+        pytest.param("localhost", "10.0.0.1", "10.0.0.1", "", False, id="own-address"),
+        pytest.param(
+            "0.0.0.0", "127.0.0.1", "10.0.0.1", "", True, id="own-address-loopback"
+        ),
+    ],
+)
+def test_p2p_warns_when_peers_cannot_reach_the_control_port(
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    rpc_host: str,
+    advertise_ip: str,
+    detected_ip: str,
+    warns: bool,
+) -> None:
+    """A P2P control port on loopback with a routable address registered for
+    peers looks healthy but fails every peer request, so startup warns."""
+    warning = MagicMock()
+    monkeypatch.setattr(http_server_module.logger, "warning", warning)
+    monkeypatch.setattr(http_server_module, "get_ip", lambda: detected_ip)
+
+    _start_server_with_p2p(
+        monkeypatch,
+        P2PConfig(advertise_url="10.0.0.1:8700", rpc_host=rpc_host),
+        host=host,
+        advertise_ip=advertise_ip,
+    )
+
+    messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert any("--p2p-rpc-host to 10.0.0.1" in message for message in messages) is (
+        warns
+    )
 
 
 def _make_kv_tensors(

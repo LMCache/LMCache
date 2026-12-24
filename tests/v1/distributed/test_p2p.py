@@ -119,10 +119,22 @@ def test_run_cache_server_closes_built_p2p_server_on_startup_failure(
     context.close.assert_called_once_with()
 
 
-def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("args", "bind"),
+    [
+        pytest.param([], ("127.0.0.1", 0), id="follows-host"),
+        pytest.param(
+            ["--p2p-rpc-host", "10.0.0.1", "--p2p-rpc-port", "9555"],
+            ("10.0.0.1", 9555),
+            id="own-address",
+        ),
+    ],
+)
+def test_run_cache_server_peer_listener_address_and_failed_bind_cleanup(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], bind: tuple[str, int]
 ) -> None:
-    """A failure while binding the peer port still releases modules and context."""
+    """The peer listener binds on its own address, ``--host`` by default, and a
+    failure to bind it still releases modules and context."""
     event_bus = MagicMock()
     context = MagicMock()
     module = MagicMock()
@@ -142,15 +154,16 @@ def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
         "_build_server_components",
         MagicMock(return_value=components),
     )
-    monkeypatch.setattr(
-        server_builder,
-        "build_grpc_request_server",
-        MagicMock(side_effect=RuntimeError("p2p rpc port in use")),
-    )
+    build_listener = MagicMock(side_effect=RuntimeError("p2p rpc port in use"))
+    monkeypatch.setattr(server_builder, "build_grpc_request_server", build_listener)
 
+    parser = add_p2p_args(argparse.ArgumentParser())
     mp_config = MPServerConfig(
+        host="127.0.0.1",
         supported_transfer_mode="lmcache_driven",
-        p2p_config=P2PConfig(advertise_url="peer:7600"),
+        p2p_config=parse_args_to_p2p_config(
+            parser.parse_args(["--p2p-advertise-url", "peer:7600", *args])
+        ),
     )
     storage_config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
@@ -172,6 +185,8 @@ def test_run_cache_server_closes_engine_when_peer_listener_build_fails(
             coordinator_config=CoordinatorConfig(),
         )
 
+    listener_config = build_listener.call_args.args[1]
+    assert (listener_config.host, listener_config.port) == bind
     module.close.assert_called_once_with()
     context.close.assert_called_once_with()
 
