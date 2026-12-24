@@ -86,8 +86,8 @@ class Hf3fsStorageBackend(StorageBackendProfile):
     def build(self, extra_cxx_flags: list[str]) -> list["Extension"]:
         """Build the ``lmcache.lmcache_hf3fs`` CppExtension.
 
-        The extension uses system Abseil (libabsl-dev) for header-only
-        inline symbols.
+        Select the first SDK in ``HF3FS_INCLUDE_DIR`` and link the FUSE
+        library with system Abseil. The KVCache table plugin builds separately.
 
         Args:
             extra_cxx_flags: Additional C++ compiler flags from the
@@ -105,8 +105,18 @@ class Hf3fsStorageBackend(StorageBackendProfile):
             str(ROOT_DIR / "csrc/storage_backends"),
             str(ROOT_DIR / "csrc/storage_backends/hf3fs"),
         ]
+        # __has_include searches *all* include paths for one name. Respect
+        # the requested SDK even when the other generation is installed too.
+        macros: list[tuple[str, str]] = []
         if hf3fs_include:
-            include_dirs.extend(hf3fs_include.split(";"))
+            sdk_dirs = hf3fs_include.split(";")
+            include_dirs.extend(sdk_dirs)
+            for directory in sdk_dirs:
+                if (Path(directory) / "hf3fs_usrbio.h").is_file():
+                    break
+                if (Path(directory) / "hf3fs_fuse_io.h").is_file():
+                    macros.append(("LMCACHE_HF3FS_FUSE_IO", "1"))
+                    break
         library_dirs: list[str] = []
         if hf3fs_lib:
             library_dirs.extend(hf3fs_lib.split(";"))
@@ -119,6 +129,7 @@ class Hf3fsStorageBackend(StorageBackendProfile):
                     "csrc/storage_backends/hf3fs/hf3fs_absl_init.cpp",
                 ],
                 include_dirs=include_dirs,
+                define_macros=macros,
                 library_dirs=library_dirs + ["/usr/lib/x86_64-linux-gnu"],
                 libraries=[
                     "hf3fs_api_shared",
