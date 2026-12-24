@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText:Copyright (c) 2026 Samsung Electronics Co., Ltd.
 
 #include <pybind11/pybind11.h>
+#include <string>
 #include "../connector_pybind_utils.h"
 #include "connector.h"
 

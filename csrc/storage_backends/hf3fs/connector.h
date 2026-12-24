@@ -135,8 +135,8 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
    * subdirectories (``<base>/ab/cd/<file>``) instead of directly in the base
    * path (default false)
    * @param worker_pool_config Per-operation worker lane configuration
-+  * (default empty, uses shared worker pool). Maps lane keys
-+  * ("lookup", "retrieve", "store", "delete") to worker counts.
+   * (default empty, uses shared worker pool). Maps lane keys
+   * ("lookup", "retrieve", "store", "delete") to worker counts.
    * @throws std::runtime_error if mount_point is invalid or base_paths are not
    * subdirectories
    * @throws std::runtime_error if ior_entries, io_depth, or iov_size are out of
@@ -183,9 +183,13 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
   concurrent_hash::sharded_flat_hash_set<std::string> created_dirs_;
   void ensure_parent_dir_(const std::string& file_path);
 
-  void scan_and_build_buffer_();
-  void buffer_scan_worker_(const std::vector<std::string>& scan_roots,
-                           std::unordered_set<std::string>& local_set);
+  /// Scan base_paths (or their shard subdirectories) once at construction.
+  /// @return count of ".data" files whose name cannot be reversed into a wire
+  /// key.
+  size_t scan_existing_keys();
+  void scan_workers_(const std::vector<std::string>& base_paths,
+                     std::unordered_set<std::string>& local_set,
+                     size_t& local_skipped);
   void buffer_add_(const std::string& key);
   void buffer_remove_(const std::string& key);
   bool buffer_contains_(const std::string& key) const;
