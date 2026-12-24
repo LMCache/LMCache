@@ -52,6 +52,10 @@ class VLLM_Detector(EngineDetector):
         kv_caches: DiscoverableKVCache,
         layout_hints: LayoutHints,
     ) -> "tuple[Optional[lmcache_native.EngineKVFormat], DiscoverableKVCache]":
+        """Detect the vLLM KV format and return it with the cache views.
+
+        Raises ValueError for invalid hints or unsupported heads-first K/V pairs.
+        """
         kv_layout = resolve_vllm_kv_layout(layout_hints)
         is_hnd = kv_layout in ("HND", "BLHNC")
 
@@ -139,6 +143,11 @@ class VLLM_Detector(EngineDetector):
                     kv_caches,
                 )
             if len(layer0_planes) == 2:
+                if is_hnd:
+                    raise ValueError(
+                        f"kv_layout {kv_layout!r} is unsupported for per-layer "
+                        "(K, V) pairs of 4-D tensors. Use a supported KV cache layout."
+                    )
                 return (
                     lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS,
                     kv_caches,
