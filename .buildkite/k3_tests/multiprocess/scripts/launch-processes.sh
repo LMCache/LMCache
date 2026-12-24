@@ -84,11 +84,17 @@ if [[ "${ENGINE_USE_ALL_DEVICES:-false}" != "true" ]]; then
 fi
 engine_add_lmcache_server_environment server_environment
 
+server_command=(lmcache)
+if [[ "$INFERENCE_ENGINE" == sglang && -n "${LMCACHE_RETRIEVE_FAULT_DIR:-}" ]]; then
+    lmcache_args+=(--http-port "${LMCACHE_HTTP_PORT:-8080}")
+    server_command=(python3 "${SCRIPT_DIR}/workloads/sglang/retrieve-fault-server.py" "$LMCACHE_RETRIEVE_FAULT_DIR")
+fi
+
 > "$PID_FILE"
 echo "=== Launching LMCache MP server ==="
 echo "Port: $LMCACHE_PORT"
 env "${server_environment[@]}" \
-    lmcache "${lmcache_args[@]}" \
+    "${server_command[@]}" "${lmcache_args[@]}" \
     > "/tmp/build_${BUILD_ID}_lmcache.log" 2>&1 &
 LMCACHE_PID=$!
 echo "$LMCACHE_PID" >> "$PID_FILE"

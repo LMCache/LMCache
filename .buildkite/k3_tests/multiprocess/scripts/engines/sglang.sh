@@ -49,6 +49,11 @@ engine_configure_workload() {
     local test_name="$1"
 
     case "$test_name" in
+        fault_tolerance)
+            mkdir -p "$RESULTS_DIR" || exit 1
+            LMCACHE_RETRIEVE_FAULT_DIR=$(mktemp -d "$RESULTS_DIR/fault.XXXXXXXX") || exit 1
+            export LMCACHE_RETRIEVE_FAULT_DIR
+            ;;
         hma_dsv4_correctness)
             export ENGINE_LAUNCH_PROFILE=hma_dsv4_correctness
             ;;

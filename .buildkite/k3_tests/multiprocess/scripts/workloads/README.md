@@ -49,6 +49,13 @@ GPU memory must be released and come back, and the prompt must hit LMCache
 with the output from before sleep. `LMCACHE_MP_TRANSFER_MODE` selects which
 registration of the server's `/status` the checks read.
 
+Run `INFERENCE_ENGINE=sglang .buildkite/k3_tests/multiprocess/run.sh fault_tolerance`
+to test SGLang fallback. After warming L1 and flushing the local radix cache,
+`sglang/fault-tolerance.sh` waits for the server wrapper to pause `RETRIEVE`
+or `PREPARE_RETRIEVE` before killing LMCache. The interrupted request must
+match its cold output and a fresh prompt must complete while LMCache is offline.
+The vLLM and CPU jobs use `vllm/fault-tolerance.sh` independently.
+
 The two P2P workloads under `vllm/` launch their own coordinator and LMCache
 servers on localhost:
 
