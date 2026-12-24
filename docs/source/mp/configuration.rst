@@ -1301,6 +1301,15 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.request_snapshot``
      - ``false``
      - Publish request snapshots. See :ref:`mp-request-snapshot`.
+   * - ``lmcache.mp.shared_prefix_wait_ms``
+     - ``0``
+     - Let requests with the same complete prefix wait for one GPU restore.
+       The budget starts at the first lookup. A recent full restore or store
+       can defer a matching lookup for up to 16 ms within that budget.
+       Only a full hit with allocated GPU blocks can use the remaining time.
+       The scheduler checks deadlines on each poll. A miss, partial hit or
+       timeout resumes independent lookup. Zero disables waiting. Requires
+       vLLM prefix caching, a resolved hash block size and eager prefetch off.
    * - ``lmcache.mp.request_snapshot_interval_ms``
      - ``0``
      - Minimum interval in ms (nonnegative integer); ``0`` reports every step.

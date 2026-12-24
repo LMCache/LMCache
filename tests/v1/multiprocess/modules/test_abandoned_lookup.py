@@ -5,7 +5,7 @@ result: its prefetch task is abandoned when the session is destroyed."""
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import pytest
@@ -75,6 +75,32 @@ def _module_with_unconsumed_lookup(
     )
     module.lookup(key, 1)
     return module, ctx
+
+
+@pytest.mark.parametrize("has_session", [False, True])
+def test_end_without_lookup_still_releases_l0_ownership(has_session: bool) -> None:
+    """GPU-only followers end their block lifecycle without creating a session."""
+    ctx = MagicMock()
+    ctx.session_manager = SessionManager(TokenHasher(CHUNK_SIZE), cleanup_interval=None)
+    module = LookupModule(ctx)
+    if has_session:
+        ctx.session_manager.get_or_create(REQUEST_ID)
+
+    with patch("lmcache.v1.multiprocess.modules.lookup.logger.warning") as warn:
+        module.end_session(REQUEST_ID)
+    events = [call.args[0] for call in ctx.event_bus.publish.call_args_list]
+    assert [event.event_type for event in events] == [
+        EventType.MP_VLLM_END_SESSION,
+        EventType.MP_REQUEST_END,
+    ]
+    assert events[0].metadata["request_id"] == events[1].session_id == REQUEST_ID
+    assert ctx.session_manager.get(REQUEST_ID) is None
+    ctx.storage_manager.touch_cached_keys.assert_not_called()
+    if has_session:
+        # A real session with a missing lookup key is still anomalous.
+        warn.assert_called_once()
+    else:
+        warn.assert_not_called()
 
 
 def _end_session(module: LookupModule, ctx: MagicMock) -> None:
