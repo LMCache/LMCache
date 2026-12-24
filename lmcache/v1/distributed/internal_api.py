@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import enum
+import math
 
 # First Party
 from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
@@ -392,6 +393,14 @@ class L1ManagerInterface(Protocol):
 
     def clear(self, force: bool = False) -> None:
         """Drop every object this L1 is allowed to drop."""
+        ...
+
+    def set_cache_pins(self, keys: list[ObjectKey], ttl_s: float = math.inf) -> None:
+        """Pin resident keys for ``ttl_s`` seconds (``math.inf``: until unpinned)."""
+        ...
+
+    def unset_cache_pins(self, keys: list[ObjectKey]) -> None:
+        """Unpin the keys."""
         ...
 
     def is_key_evictable(self, key: ObjectKey) -> bool:
