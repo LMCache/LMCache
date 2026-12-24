@@ -416,7 +416,9 @@ def _poll_transfer(request_id: str, future: Any) -> tuple[bool, Any]:
 @dataclass
 class ParallelStrategy:
     vllm_world_size: int
-    """Number of workers managed by one vLLM scheduler (TP × PP; excludes DP).
+    """Physical workers managed by one vLLM scheduler (excludes DP).
+
+    PCP-enabled vLLM builds include PCP ranks in this world.
 
     Mirrors ``vllm.parallel_config.world_size``.
     """
@@ -436,6 +438,11 @@ class ParallelStrategy:
     dcp_size: int = 1
     """Decode-context-parallel size: each chunk's KV is split into
     ``dcp_size`` token shards instead of one replicated copy."""
+
+    pcp_size: int = 1
+    """Prefill-context-parallel size. PCP ranks are part of the physical
+    world and of ``kv_world_size``; which of them may share one object is
+    decided per group by ``_shard_replication_geometry``."""
 
     @property
     def kv_world_size(self) -> int:

@@ -1138,16 +1138,47 @@ PR #50484). On stock v0.27.1 the command below fails at startup with
         '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.host": "127.0.0.1", "lmcache.mp.port": 6000}}'
 
 Pipeline parallelism and multiple LMCache servers may both be combined with
-DCP. These combinations are rejected at startup:
+DCP-only deployments (``--prefill-context-parallel-size 1``).
+
+Prefill context parallelism (``--prefill-context-parallel-size > 1``, PCP) is
+supported on a single LMCache server with ``PP=1``. vLLM itself restricts
+``dcp_size`` to ``1``, ``PCP``, or ``TP * PCP`` when PCP is on, and LMCache
+keeps TP folding inside a PCP partition, so a replicated (MLA) group stores:
 
 .. list-table::
    :header-rows: 1
 
-   * - Rejected with DCP
+   * - ``dcp_size``
+     - Objects per chunk
+     - Readers per object
+   * - ``1``
+     - ``1`` (PCP-only replicates the KV cache across partitions)
+     - ``TP * PCP``
+   * - ``PCP``
+     - ``PCP`` (one object per PCP partition, shared by its TP ranks)
+     - ``TP``
+   * - ``TP * PCP``
+     - ``TP * PCP`` (every rank owns a distinct token shard)
+     - ``1``
+
+Token coverage stays the global ``block_size * dcp`` span in every row. To
+prevent cross-topology collisions even when ``dcp_size == 1`` or
+``interleave == 1``, PCP deployments always decorate the internal cache model
+name as
+``{model_name}::cp-local:tp{tp}:pcp{pcp}:dcp{dcp}:pp{pp}:interleave{interleave}``
+(visible in MP metric labels; DCP-only deployments keep the existing
+``__lmc_dcp__d{dcp}-interleave{interleave}`` suffix).
+
+These combinations are rejected at startup:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Rejected with CP / DCP
      - Reason
-   * - ``--prefill-context-parallel-size > 1``
-     - Adds a second KV shard axis this connector does not map.
-   * - Fewer than ``dcp_size`` ranks per LMCache server
+   * - ``--prefill-context-parallel-size > 1`` with multiple LMCache servers or ``PP > 1``
+     - The PCP object layout assumes one LMCache server over a single pipeline stage (``world_size == TP * PCP``).
+   * - Fewer than ``dcp_size`` ranks per LMCache server (when ``PCP == 1``)
      - No server holds a complete set of shards, and lookup takes the
        minimum hit count across servers, so it reports no hits.
 
@@ -1155,8 +1186,9 @@ An interleave value that is non-positive, larger than a resolved attention
 cache block, or does not evenly divide every resolved attention block is
 rejected at connector startup.
 
-``decode_context_parallel_size > tensor_parallel_size`` is rejected by vLLM
-itself, so this connector does not re-check it.
+``decode_context_parallel_size > tensor_parallel_size`` and, with PCP enabled,
+``decode_context_parallel_size`` outside ``{1, PCP, TP * PCP}`` are rejected by
+vLLM itself, so this connector does not re-check them.
 
 ``LMCacheMPConnector`` reads the following keys from
 ``kv_connector_extra_config``:
