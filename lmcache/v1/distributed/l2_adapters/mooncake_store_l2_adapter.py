@@ -241,11 +241,12 @@ def _create_mooncake_store_l2_adapter(
         return NativeConnectorL2Adapter(
             native_client,
             tags,
+            type_name="mooncake_store",
             extra_status={"nof_sector_alignment": alignment},
             pad_buffers_to_alignment=True,
             store_alignment=alignment,
         )
-    return NativeConnectorL2Adapter(native_client, tags)
+    return NativeConnectorL2Adapter(native_client, tags, type_name="mooncake_store")
 
 
 # Self-register config type and adapter factory

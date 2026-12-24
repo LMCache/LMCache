@@ -184,6 +184,7 @@ def _create_resp_l2_adapter(
         native_client,
         MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE),
         max_capacity_gb=config.max_capacity_gb,
+        type_name="resp",
     )
 
 

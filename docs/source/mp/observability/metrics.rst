@@ -776,6 +776,15 @@ Adapters with no in-flight work emit no datapoint for that scrape.
        are crowding out cacheable data.  Per-adapter byte attribution
        follows each request's ``load_plan`` bitmap, so summing across
        adapters never double-counts.
+   * - ``lmcache_mp.l2_adapter_pending_entries``
+     - ObservableGauge (attrs: ``l2_name``, ``map``)
+     - Entries in each pending-state dict of live native-connector L2
+       adapters (``pending_ops``, ``pending_store_sizes``,
+       ``pending_delete_events``), one observation per ``(l2_name, map)``
+       pair.  Zero counts are emitted, so a series that grows and never
+       returns to zero after traffic stops points at a native completion
+       that never arrived and a leaked pending entry.  Adapters removed
+       by ``close()`` stop reporting.
 
 EventBus Self-Monitoring
 ~~~~~~~~~~~~~~~~~~~~~~~~

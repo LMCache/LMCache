@@ -366,7 +366,7 @@ def hf3fs_l2_adapter(hf3fs_native_client):
     adapter = NativeConnectorL2Adapter(
         client,
         _MEMORY_TAGS,
-        type_name="Hf3fsL2Adapter",
+        type_name="hf3fs",
     )
     # Closing only the client leaves the demux thread running, and it can
     # abort the interpreter at exit.
@@ -772,7 +772,7 @@ class TestHf3fsAdapterFactory:
             adapter = NativeConnectorL2Adapter(
                 client,
                 _MEMORY_TAGS,
-                type_name="Hf3fsL2Adapter",
+                type_name="hf3fs",
             )
             assert adapter is not None
         finally:
