@@ -1607,3 +1607,61 @@ def test_closing_with_a_lookup_in_flight_logs_no_error(caplog, monkeypatch):
         ack.resolve(exc=MPServerUnavailableError("CANCELLED", "channel closed"))
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert adapter.report_status()["is_healthy"] is True
+
+
+def test_store_timeout_waits_for_cancelled_transfer_before_releasing_peer():
+    """gh-7674: a timed-out store keeps its peer reservations until the
+    transfer is cancelled and confirmed stopped."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True, store_timeout_s=0.01) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        req_client.p2p_reserve_write.return_value = _answered(_PEER_BUFFERS)
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False
+        )
+        tc_client.cancel.return_value = False
+        task_id = adapter.submit_store_task(keys, _store_objects(2))
+        time.sleep(0.02)
+
+        # Transfer still running: no release, no result yet.
+        assert task_id not in adapter.pop_completed_store_tasks()
+        req_client.p2p_finish_write.assert_not_called()
+        tc_client.cancel.assert_called()
+
+        tc_client.cancel.return_value = True
+        result = _poll_store_result(adapter, task_id)
+        assert result is not None and result.is_successful() is False
+        req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
+
+
+def test_load_timeout_waits_for_cancelled_transfer_before_returning():
+    """gh-7674: a timed-out load is only reported once the read is cancelled."""
+    keys = [_key(0)]
+    with _adapter(load_timeout_s=0.01) as (
+        adapter,
+        _mq,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
+        tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False
+        )
+        tc_client.cancel.return_value = False
+        destination = MagicMock(shm_offset=0, shm_byte_length=10)
+        task_id = adapter.submit_load_task(keys, [destination])
+        time.sleep(0.02)
+
+        assert adapter.query_load_result(task_id) is None
+        tc_client.cancel.assert_called()
+
+        tc_client.cancel.return_value = True
+        bitmap = adapter.query_load_result(task_id)
+        assert bitmap is not None and bitmap.popcount() == 0
