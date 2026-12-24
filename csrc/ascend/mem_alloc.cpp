@@ -4,7 +4,6 @@
 #include "managed_mem.h"
 #include <acl/acl.h>
 #include <cstdint>
-#include <cstdlib>  // for std::getenv
 #include <cstring>  // for strerror
 #include <errno.h>
 #include <numaif.h>
@@ -15,8 +14,8 @@
 
 namespace {
 
-// aclrtMallocHost and aclrtHostRegister fail with 107002 on a thread before
-// torch_npu has bound a context (e.g. MP server L1 allocation before init()).
+// Registering a NUMA buffer can fail with 107002 if torch_npu has not
+// bound an ACL context on this thread.
 void ensure_acl_context() {
   aclrtContext ctx = nullptr;
   if (aclrtGetCurrentContext(&ctx) == ACL_SUCCESS && ctx != nullptr) {
@@ -30,41 +29,6 @@ void ensure_acl_context() {
 }
 
 }  // namespace
-
-uintptr_t alloc_pinned_ptr(std::size_t size, unsigned int flags) {
-  ensure_acl_context();
-  void* ptr = nullptr;
-  // no flags
-  aclError err = aclrtMallocHost(&ptr, size);
-  if (err != ACL_SUCCESS) {
-    throw std::runtime_error("aclrtMallocHost failed: " + std::to_string(err));
-  }
-
-  const char* socVersion = aclrtGetSocName();
-
-  // nullptr means that the chip version failed to be obtained. We cannot be
-  // sure about the version of the device. Unless we are sure that we deal with
-  // a 310 device, we try to register.
-  if (socVersion == nullptr ||
-      std::string(socVersion).find("310") == std::string::npos) {
-    // not 310p
-    auto devPtr = register_ptr(ptr, size);
-    if (devPtr == nullptr) {
-      free_pinned_ptr(reinterpret_cast<uintptr_t>(ptr));
-      throw std::runtime_error("register ptr failed");
-    }
-  }
-
-  return reinterpret_cast<uintptr_t>(ptr);
-}
-
-void free_pinned_ptr(uintptr_t ptr) {
-  unregister_ptr(reinterpret_cast<void*>(ptr));
-  aclError err = aclrtFreeHost(reinterpret_cast<void*>(ptr));
-  if (err != ACL_SUCCESS) {
-    throw std::runtime_error("aclrtFreeHost failed: " + std::to_string(err));
-  }
-}
 
 /*
  * This function is potentially slow for the mbind

@@ -56,13 +56,15 @@ Supported models and limitations
   ``Qwen3_5ForConditionalGeneration``) when using **``lmcache_driven``**. The
   flags that match the LMCache recipe, and the Ascend differences, are in
   :doc:`hybrid_mamba`.
-* L2 storage adapters (``--l2-adapter``) and peer-to-peer KV sharing
-  (``--p2p-*``; see :doc:`/mp/p2p`). Both move host memory inside the
-  server process and need no device support; ``fs``, ``nixl_store`` and
+* L2 storage adapters (``--l2-adapter``): ``fs``, ``nixl_store`` and
   ``mooncake_store`` were verified on NPU. For ``mooncake_store`` use
-  ``"protocol": "ascend"``. P2P needs the ``nixl`` package, whose aarch64
-  wheel runs without CUDA, and transfers over UCX, so leave ``cuda_copy``
-  out of ``UCX_TLS``.
+  ``"protocol": "ascend"``.
+* Peer-to-peer Host KV sharing (``--p2p-*``; see :doc:`/mp/p2p`). The NIXL
+  backend needs the ``nixl`` package, whose aarch64 wheel runs without CUDA,
+  and transfers over UCX, so leave ``cuda_copy`` out of ``UCX_TLS``.
+  HIXL and Mooncake TE also support Host-to-Host transfers over Ascend device
+  RoCE in ``lmcache_driven`` mode; see :doc:`p2p` for their dependencies,
+  device configuration, and ACL Host L1 allocation requirements.
 
 **Not supported in MP mode (current release):**
 
@@ -99,5 +101,7 @@ Further reading
 * :doc:`lmcache_driven` -- start the server and vLLM in ``lmcache_driven``
   mode and verify a hit (DeepSeek-V4 example).
 * :doc:`engine_driven` -- the same in ``engine_driven`` mode (Qwen3 example).
+* :doc:`p2p` -- share KV caches between Ascend MP servers using HIXL or
+  Mooncake TE; includes allocation requirements and transfer benchmarks.
 * :doc:`hybrid_mamba` -- hybrid Mamba models on Ascend: the flags that match
   the :doc:`../../../recipes/qwen3_5` recipe, plus the Ascend differences.
