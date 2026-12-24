@@ -115,20 +115,21 @@ class TestSurvivableFailures:
     @pytest.mark.parametrize(
         ("payload", "reason"),
         [
-            ("{not json", "unparsable"),
-            ("[]", "not an object"),
-            ('{"version": 99, "components": {}, "saved_at": 0}', "wrong version"),
-            ('{"version": 1, "saved_at": 0}', "no components"),
-            ('{"version": 1, "components": {}}', "no timestamp"),
+            (b"{not json", "unparsable"),
+            (b'{"x":"\xc3', "invalid UTF-8"),
+            (b"[]", "not an object"),
+            (b'{"version": 99, "components": {}, "saved_at": 0}', "wrong version"),
+            (b'{"version": 1, "saved_at": 0}', "no components"),
+            (b'{"version": 1, "components": {}}', "no timestamp"),
         ],
     )
     def test_a_bad_document_is_ignored_not_fatal(
-        self, tmp_path: Path, payload: str, reason: str
-    ):
+        self, tmp_path: Path, payload: bytes, reason: str
+    ) -> None:
         """An operator can re-apply intent; a coordinator that will not
         boot needs someone paged."""
         path = tmp_path / "metadata.json"
-        path.write_text(payload)
+        path.write_bytes(payload)
         controller = _controller()
         persister = MetadataPersister(LocalArtifactStore(path))
         persister.register(controller)
