@@ -464,11 +464,20 @@ class FSL2Adapter(L2AdapterInterface):
         """
         if not keys:
             return
+        if not self._loop.is_running():
+            logger.warning("FSL2Adapter delete skipped: event loop is not running")
+            return
+        coro = self._execute_delete(keys)
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                self._execute_delete(keys),
+                coro,
                 self._loop,
             )
+        except Exception as e:
+            coro.close()
+            logger.warning("FSL2Adapter delete failed: %s", e)
+            return
+        try:
             deleted_keys, deleted_sizes = fut.result(timeout=30.0)
         except Exception as e:
             logger.warning("FSL2Adapter delete failed: %s", e)
