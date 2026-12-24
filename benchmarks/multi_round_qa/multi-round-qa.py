@@ -239,7 +239,18 @@ class UserSession:
             + "a new long story with a happy ending?"
         )
 
-    def _launch_new_request(self, timestamp: float, request_executor: RequestExecutor):
+    def _launch_new_request(
+        self, timestamp: float, request_executor: RequestExecutor | None
+    ) -> None:
+        """Append the next question and dispatch it with the session's chat history.
+
+        Include the `x-user-id` header only when the session enables user IDs.
+
+        Args:
+            timestamp: Launch time in seconds used to schedule the next turn.
+            request_executor: Executor for live requests, or None for a dry run
+                that appends an empty response without contacting the server.
+        """
         if self.use_sharegpt:
             if self.start_with_gpt:
                 prompt = self.sharegpt_data["conversations"][2 * self.question_id + 1][
@@ -275,7 +286,11 @@ class UserSession:
                 self.chat_history,
                 max_tokens,
                 self._on_request_finished,
-                extra_headers={"x-user-id": str(self.user_config.user_id)},
+                extra_headers=(
+                    {"x-user-id": str(self.user_config.user_id)}
+                    if self.user_config.enable_user_id
+                    else None
+                ),
             )
             self.has_unfinished_request = True
         else:  # dry-run
