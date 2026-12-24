@@ -4,6 +4,7 @@ Unit tests for BigtableL2Adapter.
 """
 
 # Standard
+from contextlib import closing
 from contextvars import ContextVar
 from unittest import mock
 import asyncio
@@ -288,6 +289,46 @@ class TestBigtableL2Adapter:
         assert (dest2.tensor == 99).all()
 
         adapter.close()
+
+    @pytest.mark.parametrize("rewrite", [False, True], ids=["cold-read", "local-write"])
+    def test_delete_after_cold_read_preserves_local_usage(self, rewrite: bool) -> None:
+        """Deleting a row debits only bytes stored by the current adapter."""
+        cfg = create_test_config()
+        old_key, local_key = create_test_key(1), create_test_key(2)
+        size = 256
+        obj = create_test_memory_obj(42, size)
+        with closing(BigtableL2Adapter(cfg)) as previous:
+            previous.submit_store_task([old_key], [obj])
+            assert wait_for_event(previous.get_store_event_fd())
+
+        with closing(BigtableL2Adapter(cfg)) as adapter:
+            listener = mock.Mock(spec=L2AdapterListener)
+            adapter.register_listener(listener)
+            adapter.submit_store_task([local_key], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+
+            dest = create_test_memory_obj(0, size)
+            task = adapter.submit_load_task([old_key], [dest])
+            assert wait_for_event(adapter.get_load_event_fd())
+            hits = adapter.query_load_result(task)
+            assert hits is not None and hits.test(0)
+            assert adapter.get_usage().total_bytes_used == size
+
+            if rewrite:
+                adapter.submit_store_task([old_key], [obj])
+                assert wait_for_event(adapter.get_store_event_fd())
+                assert adapter.get_usage().total_bytes_used == 2 * size
+
+            adapter.delete([old_key])
+            listener.on_l2_keys_deleted.assert_called_once_with([old_key])
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == size
+            assert usage.bytes_by_cache_salt == {local_key.cache_salt: size}
+
+            task = adapter.submit_load_task([local_key], [dest])
+            assert wait_for_event(adapter.get_load_event_fd())
+            hits = adapter.query_load_result(task)
+            assert hits is not None and hits.test(0)
 
     def test_lookup_and_lock_registers_correct_existence_and_increments_refcounts(self):
         cfg = create_test_config()
@@ -736,45 +777,47 @@ class TestBigtableL2Adapter:
 
         adapter.close()
 
-    def test_lookup_reconciles_accounting_on_cache_miss(self):
+    def test_lookup_reconciles_accounting_on_cache_miss(self) -> None:
+        """Report only known missing rows and charge a local row again on rewrite."""
         cfg = create_test_config()
-        adapter = BigtableL2Adapter(cfg)
+        cfg.exists_cache_ttl_seconds = 0
+        cold, local, retained, unknown = (create_test_key(i) for i in range(4))
+        size = 256
+        obj = create_test_memory_obj(42, size)
+        with (
+            closing(BigtableL2Adapter(cfg)) as peer,
+            closing(BigtableL2Adapter(cfg)) as adapter,
+        ):
+            peer.submit_store_task([cold], [obj])
+            assert wait_for_event(peer.get_store_event_fd())
+            adapter.submit_store_task([local, retained], [obj, obj])
+            assert wait_for_event(adapter.get_store_event_fd())
 
-        key = create_test_key(1)
-        # Manually store size in adapter size accounting to simulate ghost bytes
-        with adapter._lock:
-            adapter._key_sizes[key] = 1024
-            adapter._object_size_cache[
-                adapter._key_encoder.encode_row_key(key).decode("utf-8")
-            ] = 1024
+            task = adapter.submit_load_task([cold], [create_test_memory_obj(0, size)])
+            assert wait_for_event(adapter.get_load_event_fd())
+            hits = adapter.query_load_result(task)
+            assert hits is not None and hits.test(0)
 
-        class TestListener(L2AdapterListener):
-            def __init__(self):
-                self.deleted = []
+            listener = mock.Mock(spec=L2AdapterListener)
+            adapter.register_listener(listener)
+            peer.delete([cold, local])
+            task = adapter.submit_lookup_and_lock_task(
+                [cold, local, unknown], {0: _EMPTY_LAYOUT}
+            )
+            assert wait_for_event(adapter.get_lookup_and_lock_event_fd())
+            hits = adapter.query_lookup_and_lock_result(task)
+            assert hits is not None and hits.popcount() == 0
 
-            def on_l2_keys_stored(self, keys):
-                pass
+            assert wait_until(lambda: listener.on_l2_keys_deleted.called)
+            listener.on_l2_keys_deleted.assert_called_once_with([cold, local])
+            assert adapter.get_usage().total_bytes_used == size
 
-            def on_l2_keys_accessed(self, keys):
-                pass
-
-            def on_l2_keys_deleted(self, keys):
-                self.deleted.extend(keys)
-
-        listener = TestListener()
-        adapter.register_listener(listener)
-
-        # Lookup key that doesn't exist in backend
-        lookup_task_id = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
-        assert wait_for_event(adapter.get_lookup_and_lock_event_fd())
-        adapter.query_lookup_and_lock_result(lookup_task_id)
-
-        # Verify key was popped and listener notified
-        assert wait_until(lambda: key in listener.deleted)
-        with adapter._lock:
-            assert key not in adapter._key_sizes
-
-        adapter.close()
+            task = adapter.submit_store_task([local], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task]
+            assert result.is_successful()
+            assert result.bytes_transferred() == size
+            assert adapter.get_usage().total_bytes_used == 2 * size
 
     def test_unsharded_bulk_store_size_chunking(self):
         cfg = create_test_config()
