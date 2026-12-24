@@ -6,6 +6,9 @@ registered consumers."""
 # Standard
 import time
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
@@ -315,6 +318,204 @@ def test_drop_unknown_instance_is_noop_for_the_cursor():
     gate.drop_instance("ghost")
 
     assert gate.stats().streams == {}
+
+
+def test_reregistration_with_higher_incarnation_keeps_departed_fenced():
+    """A replacement process registering with a higher incarnation must not
+    lift the departure fence for the previous process's late L1 batches."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    gate.drop_instance("node-a")
+    gate.readmit_instance("node-a", incarnation=200)
+
+    # Late L1 batch from departed process arrives after replacement registered.
+    assert gate.ingest(_batch(incarnation=100, seq=2)) == IngestResult.STALE_INCARNATION
+    assert len(consumer.batches) == 1
+
+    # Replacement's own stream starts cleanly and stays protected afterward.
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+    assert gate.ingest(_batch(incarnation=100, seq=3)) == IngestResult.STALE_INCARNATION
+    assert [b.incarnation for b in consumer.batches] == [100, 200]
+
+
+def test_reregistration_with_same_incarnation_lifts_departure_fence():
+    """A live process forgotten by the coordinator re-registers with its same
+    incarnation and resumes emitting L1 batches."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    gate.drop_instance("node-a")
+    assert gate.ingest(_batch(incarnation=100, seq=2)) == IngestResult.STALE_INCARNATION
+
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=3)) == IngestResult.ADMITTED
+    assert [b.seq for b in consumer.batches] == [1, 3]
+
+
+def test_stale_reregistration_does_not_lower_fence():
+    """An out-of-order registration from a departed incarnation must be ignored
+    even when the replacement incarnation is only 1 higher."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    gate.drop_instance("node-a")
+    assert gate.readmit_instance("node-a", incarnation=101) is True
+    # Delayed registration from the departed process arrives after replacement.
+    assert gate.readmit_instance("node-a", incarnation=100) is False
+
+    assert gate.ingest(_batch(incarnation=100, seq=2)) == IngestResult.STALE_INCARNATION
+    assert gate.ingest(_batch(incarnation=101, seq=1)) == IngestResult.ADMITTED
+
+
+def test_replacement_registration_before_departure_fences_active_cursor():
+    """If a replacement registers before the old process deregisters or times
+    out, the old cursor is fenced immediately and its late L1 batches drop."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    gate.readmit_instance("node-a", incarnation=200)
+    assert consumer.fenced == ["node-a"]
+    assert gate.stats().streams == {}
+    assert gate.ingest(_batch(incarnation=100, seq=2)) == IngestResult.STALE_INCARNATION
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+
+def test_drop_instance_before_first_event_fences_registered_incarnation():
+    """An instance that registered and departed before emitting any event still
+    fences late L1 batches from that incarnation."""
+    gate = _gate()
+    gate.readmit_instance("node-a", incarnation=100)
+    gate.drop_instance("node-a")
+    gate.readmit_instance("node-a", incarnation=200)
+
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.STALE_INCARNATION
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+
+def test_late_l2_batch_interleaved_after_replacement_registration():
+    """Late L2 batches from a departed process are still admitted after a
+    replacement registers, without un-fencing late L1 batches."""
+    gate = _gate()
+    gate.readmit_instance("node-a", incarnation=100)
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    gate.drop_instance("node-a")
+    gate.readmit_instance("node-a", incarnation=200)
+
+    assert (
+        gate.ingest(_batch(incarnation=100, seq=2, tier=Tier.L2, backend="fs"))
+        == IngestResult.ADMITTED
+    )
+    assert (
+        gate.ingest(_batch(incarnation=100, seq=3, tier=Tier.L1, backend="dram"))
+        == IngestResult.STALE_INCARNATION
+    )
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+
+def test_readmit_instance_rejects_negative_incarnation():
+    gate = _gate()
+    with pytest.raises(ValueError, match="incarnation"):
+        gate.readmit_instance("node-a", incarnation=-1)
+
+
+def test_same_incarnation_reconnect_after_intervening_older_l2_batch():
+    """A late L2 batch from an even older incarnation must not prevent a
+    forgotten live process from lifting its own departure fence on reconnect."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    assert gate.readmit_instance("node-a", incarnation=200) is True
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+    gate.drop_instance("node-a")
+    # Late L2 batch from an older incarnation creates a cursor at 100.
+    assert (
+        gate.ingest(_batch(incarnation=100, seq=2, tier=Tier.L2, backend="fs"))
+        == IngestResult.ADMITTED
+    )
+
+    # Same live process (200) re-registers: older cursor is fenced and 200's
+    # own departure fence is lifted, while late 100 L1 stays rejected.
+    assert gate.readmit_instance("node-a", incarnation=200) is True
+    assert gate.ingest(_batch(incarnation=100, seq=3)) == IngestResult.STALE_INCARNATION
+    assert gate.ingest(_batch(incarnation=200, seq=2)) == IngestResult.ADMITTED
+
+
+def test_checkpoint_restore_preserves_fences_before_replacement_first_batch():
+    """Departure and replacement fences survive checkpoint capture/restore even
+    when the replacement has not yet emitted its first batch."""
+    live = _gate()
+    assert live.readmit_instance("node-a", incarnation=100) is True
+    assert live.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+    live.drop_instance("node-a")
+    assert live.readmit_instance("node-a", incarnation=200) is True
+
+    restored = _gate()
+    restored.restore(live.capture())
+
+    assert restored.readmit_instance("node-a", incarnation=100) is False
+    assert (
+        restored.ingest(_batch(incarnation=100, seq=2))
+        == IngestResult.STALE_INCARNATION
+    )
+    assert restored.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+
+def test_checkpoint_restore_preserves_fences_after_intervening_old_l2_batch():
+    """Checkpoint restore keeps late L1 batches fenced even when an older L2
+    batch created a lower-incarnation cursor before the checkpoint."""
+    live = _gate()
+    assert live.readmit_instance("node-a", incarnation=100) is True
+    assert live.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+    live.drop_instance("node-a")
+    assert live.readmit_instance("node-a", incarnation=200) is True
+    assert (
+        live.ingest(_batch(incarnation=100, seq=2, tier=Tier.L2, backend="fs"))
+        == IngestResult.ADMITTED
+    )
+
+    restored = _gate()
+    restored.restore(live.capture())
+
+    assert (
+        restored.ingest(_batch(incarnation=100, seq=3))
+        == IngestResult.STALE_INCARNATION
+    )
+    assert restored.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+
+
+def test_drop_instance_with_stale_incarnation_does_not_fence_replacement():
+    """A delayed shutdown DELETE from a departed process must not fence or
+    record a departure against a newer registered replacement."""
+    consumer = _RecordingConsumer()
+    gate = _gate(consumer)
+    assert gate.readmit_instance("node-a", incarnation=100) is True
+    assert gate.ingest(_batch(incarnation=100, seq=1)) == IngestResult.ADMITTED
+
+    # Replacement registers before old process finishes shutting down.
+    assert gate.readmit_instance("node-a", incarnation=200) is True
+    assert consumer.fenced == ["node-a"]
+
+    # Delayed shutdown from old process (incarnation=100) is ignored.
+    assert gate.drop_instance("node-a", incarnation=100) is False
+    assert consumer.fenced == ["node-a"]
+    assert gate.ingest(_batch(incarnation=200, seq=1)) == IngestResult.ADMITTED
+    assert gate.tracked_instances() == {"node-a"}
+
+
+def test_drop_instance_rejects_negative_incarnation():
+    gate = _gate()
+    with pytest.raises(ValueError, match="incarnation"):
+        gate.drop_instance("node-a", incarnation=-1)
 
 
 # -- Stats -------------------------------------------------------------------

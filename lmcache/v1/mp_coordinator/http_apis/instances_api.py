@@ -13,7 +13,7 @@ import time
 import uuid
 
 # Third Party
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 # First Party
@@ -57,6 +57,18 @@ async def register_instance(
             ctx.validate_chunk_size(body.chunk_size)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Gate admission runs before mutating membership so a delayed registration
+    # from a departed incarnation cannot overwrite a newer live instance's
+    # endpoint in InstanceRegistry. Both calls are synchronous on the event
+    # loop with no await in between.
+    if not ctx.event_gate.readmit_instance(instance_id, incarnation=body.incarnation):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"stale registration for instance {instance_id}: "
+                f"incarnation {body.incarnation} is older than the current incarnation"
+            ),
+        )
     # Capacity is not taken here: it arrives as a report on the cache-event
     # stream, fenced by (incarnation, revision).
     # Wall-clock registration_time for display; monotonic last_heartbeat_time for
@@ -75,7 +87,6 @@ async def register_instance(
             mq_port=body.mq_port,
         )
     )
-    ctx.event_gate.readmit_instance(instance_id)
     logger.info("Registered instance %s at %s:%s", instance_id, body.ip, body.http_port)
     return RegisterResponse(instance_id=instance_id, re_registered=re_registered)
 
@@ -102,24 +113,39 @@ async def heartbeat(instance_id: str, request: Request) -> Any:
 
 
 @router.delete("/instances/{instance_id}")
-async def deregister_instance(instance_id: str, request: Request) -> Response:
+async def deregister_instance(
+    instance_id: str,
+    request: Request,
+    incarnation: int | None = Query(default=None, ge=0),
+) -> Response:
     """Deregister an mp server.
 
-    Idempotent: returns 204 whether or not the instance was registered.
+    Idempotent: returns 204 whether or not the instance was registered. When
+    ``incarnation`` is supplied and older than the gate's current incarnation
+    for ``instance_id``, the stale deregistration is ignored so a departing
+    process cannot remove or fence a newer replacement.
 
     Returns:
         An empty 204 response.
     """
     ctx = get_context(request)
-    if ctx.views.get(InstanceRegistry).deregister(instance_id) is not None:
-        logger.info("Deregistered instance %s", instance_id)
-    else:
-        logger.info("Instance %s not registered, skipping deregistration", instance_id)
     # A departing process takes its L1 pool with it, so its reported L1
     # bytes are void. Only the stale-eviction loop fenced them before, and
     # it never sees an instance that left cleanly -- deregistration already
     # removed it from the registry, so its bytes lingered for good.
-    ctx.event_gate.drop_instance(instance_id)
+    # Run the gate check first so a stale process shutdown cannot remove a
+    # replacement instance from membership or fence its stream.
+    if not ctx.event_gate.drop_instance(instance_id, incarnation=incarnation):
+        logger.info(
+            "Ignoring stale deregistration for instance %s (incarnation %s)",
+            instance_id,
+            incarnation,
+        )
+        return Response(status_code=204)
+    if ctx.views.get(InstanceRegistry).deregister(instance_id) is not None:
+        logger.info("Deregistered instance %s", instance_id)
+    else:
+        logger.info("Instance %s not registered, skipping deregistration", instance_id)
     # Dropped with the membership, or declarations grow without bound
     # across a churning fleet. Surviving L2 bytes lose their ratio.
     ctx.views.get(ServerConfigRegistry).forget(instance_id)

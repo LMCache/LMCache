@@ -62,14 +62,22 @@ The gate's lock is held across the fan-out, so an emitter's batches
 reach the consumers in admission order. Consumers must therefore not
 call back into the gate.
 
-`drop_instance(id)` is the same fence without a batch — for
+`drop_instance(id, incarnation)` is the same fence without a batch — for
 deregistration, heartbeat-timeout eviction, and instances restored from a
 checkpoint that do not re-register within `instance_timeout`. It forgets
-the cursor but remembers the dropped incarnation: a late L1 batch from it
-is dropped as `STALE_INCARNATION`, while a higher incarnation or a
-re-registration (`readmit_instance`) starts a fresh cursor at any
-incarnation. L2 batches are still admitted, since L2 bytes outlive the
-process.
+the cursor but remembers the dropped incarnation (ignoring a stale
+process-originated deregistration whose `incarnation` is already older
+than the gate's floor): a late L1 batch from the departed incarnation is
+dropped as `STALE_INCARNATION`, while a higher incarnation starts a fresh
+cursor. On re-registration (`readmit_instance(id, incarnation)`), a stale
+incarnation is rejected (`409 Conflict`), a same-incarnation live
+reconnect lifts the departure fence so its stream resumes, and a
+replacement process carrying a higher incarnation keeps the departure
+fence intact so late L1 batches from the departed process stay rejected
+until the replacement's own batches arrive (legacy callers without
+`incarnation` still clear the fence unconditionally). Both departure and
+registered-incarnation fences ride in the checkpoint alongside cursors.
+L2 batches are still admitted, since L2 bytes outlive the process.
 
 ## Sources
 

@@ -167,7 +167,7 @@ def create_app(
     event_loop_monitor = EventLoopMonitor()
     # Whether each controller's run() was entered; the lifespan marks it.
     controller_status = ControllerStatus(type(c).__name__ for c in controllers.all())
-    restored_instances = set(event_gate.stats().streams)
+    restored_instances = event_gate.tracked_instances()
     restored_deadline = time.monotonic() + config.instance_timeout
     if config.metrics_enabled:
         # Every component with metrics registered itself as it was built.

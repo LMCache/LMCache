@@ -63,6 +63,7 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
                 p2p_advertised_url="10.0.0.1:7600",
                 mq_port=5555,
                 chunk_size=640,
+                incarnation=123456789,
             )
 
     asyncio.run(run())
@@ -72,6 +73,7 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
     assert captured["p2p_advertised_url"] == "10.0.0.1:7600"
     assert captured["mq_port"] == 5555
     assert captured["chunk_size"] == 640
+    assert captured["incarnation"] == 123456789
 
 
 def test_register_omits_mq_port_when_p2p_disabled():
@@ -275,3 +277,38 @@ def test_on_registered_is_required():
     parameter = inspect.signature(keep_registered).parameters["on_registered"]
     assert parameter.default is inspect.Parameter.empty
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_keep_registered_forwards_same_incarnation_on_reregister():
+    """A live server re-registering after a 404 keeps sending its process
+    incarnation, and scopes shutdown deregistration to the same incarnation."""
+    # Standard
+    import json
+
+    incarnations: list[int | None] = []
+    delete_incarnations: list[str | None] = []
+    heartbeats = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal heartbeats
+        if request.method == "POST":
+            incarnations.append(json.loads(request.content)["incarnation"])
+            return httpx.Response(
+                200, json={"instance_id": "i1", "re_registered": False}
+            )
+        if request.method == "PUT":
+            heartbeats += 1
+            if heartbeats == 1:
+                return httpx.Response(404, json={"error": "unknown"})
+            return httpx.Response(200, json={"instance_id": "i1"})
+        delete_incarnations.append(request.url.params.get("incarnation"))
+        return httpx.Response(204)
+
+    async def run():
+        async with _client(handler) as client:
+            await _run_loop_briefly(client, instance_id="i1", incarnation=987654321)
+
+    asyncio.run(run())
+    assert len(incarnations) == 2
+    assert set(incarnations) == {987654321}
+    assert delete_incarnations == ["987654321"]
