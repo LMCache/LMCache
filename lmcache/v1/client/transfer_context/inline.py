@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inline EngineDrivenContext implementation for multiprocess mode."""
 
+# Future
+from __future__ import annotations
+
 # Standard
-from typing import cast
+from typing import TYPE_CHECKING, cast
 import math
 
 # Third Party
@@ -14,13 +17,20 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
     encode_grouped_tensors,
     encode_tensors,
 )
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
 # Tensor bytes per inline message. Keep pages well below transport message size
 # limits; 64-256 MiB pages measured as fast as one message.
@@ -71,7 +81,7 @@ class EngineDrivenContextInline(EngineDrivenContext):
     def __init__(
         self,
         metadata: EngineDrivenContextMetadata,
-        req_client: RequestClient,
+        req_client: GrpcMultiprocessClient,
         mq_timeout: float,
     ) -> None:
         super().__init__(metadata, req_client, mq_timeout)
@@ -80,7 +90,11 @@ class EngineDrivenContextInline(EngineDrivenContext):
         self, key: IPCCacheServerKey, instance_id: int
     ) -> tuple[list[torch.Tensor], list[int]] | None:
         """Send PREPARE_STORE RPC and return no pre-allocated buffers."""
-        future = self.req_client.prepare_store(key, instance_id)
+        future = self.req_client.prepare_store(
+            engine_driven_pb.PrepareStoreRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id
+            )
+        )
         try:
             future.result(timeout=self.mq_timeout)
         except TimeoutError:
@@ -134,10 +148,16 @@ class EngineDrivenContextInline(EngineDrivenContext):
             else:
                 payload = encode_tensors(flat[start:end])
             future = self.req_client.commit_store(
-                key, instance_id, payload, start, _page_count(pages, i)
+                engine_driven_pb.CommitStoreRequest(
+                    key=cache_key_to_proto(key),
+                    instance_id=instance_id,
+                    data=payload,
+                    chunk_start=start,
+                    chunk_count=_page_count(pages, i),
+                )
             )
             try:
-                if not future.result(timeout=self.mq_timeout):
+                if not future.result(timeout=self.mq_timeout).success:
                     return False
             except TimeoutError:
                 return False
@@ -177,7 +197,14 @@ class EngineDrivenContextInline(EngineDrivenContext):
         self, key: IPCCacheServerKey, instance_id: int, start: int, count: int
     ) -> bytes | None:
         """Send one PREPARE_RETRIEVE page; return its payload, or None on miss."""
-        future = self.req_client.prepare_retrieve(key, instance_id, start, count)
+        future = self.req_client.prepare_retrieve(
+            engine_driven_pb.PrepareRetrieveRequest(
+                key=cache_key_to_proto(key),
+                instance_id=instance_id,
+                chunk_start=start,
+                chunk_count=count,
+            )
+        )
         try:
             response = future.result(timeout=self.mq_timeout)
         except TimeoutError:
@@ -241,7 +268,11 @@ class EngineDrivenContextInline(EngineDrivenContext):
         self, key: IPCCacheServerKey, instance_id: int, failed: bool = False
     ) -> bool:
         """Send COMMIT_RETRIEVE (no-op for inline path)."""
-        future = self.req_client.commit_retrieve(key, instance_id, failed)
+        future = self.req_client.commit_retrieve(
+            engine_driven_pb.CommitRetrieveRequest(
+                key=cache_key_to_proto(key), instance_id=instance_id, failed=failed
+            )
+        )
         try:
             future.result(timeout=self.mq_timeout)
         except TimeoutError:
