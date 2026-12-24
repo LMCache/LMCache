@@ -15,6 +15,7 @@ import os
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.system_detection import NumaSizes
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -24,6 +25,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     parse_args_to_l2_adapters_config,
 )
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.server_common.memory.allocators.constants import PIN_CHUNK_BYTES
 
 logger = init_logger(__name__)
 
@@ -43,6 +45,36 @@ def _l1_number(
     ):
         raise ValueError(f"{name} must be a finite positive number")
     return float(value)
+
+
+def _numa_sizes(values: dict[str, object], total: int) -> NumaSizes | None:
+    """Translate optional per-node GiB quotas to exact registration chunks."""
+    if "numa_sizes_gb" not in values:
+        return None
+    raw = values["numa_sizes_gb"]
+    if raw == "auto":
+        return "auto"
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("numa_sizes_gb must be 'auto' or a nonempty node map")
+    quotas = {}
+    for key, size in raw.items():
+        if (
+            not isinstance(key, str)
+            or not key.isascii()
+            or not key.isdecimal()
+            or str(int(key)) != key
+            or isinstance(size, bool)
+            or not isinstance(size, (int, float))
+            or not 0 < size <= total / (1 << 30)
+            or (size * (1 << 30)) % PIN_CHUNK_BYTES
+        ):
+            raise ValueError(
+                "numa_sizes_gb must map decimal node IDs to positive 64 MiB multiples"
+            )
+        quotas[int(key)] = int(size * (1 << 30))
+    if sum(quotas.values()) != total:
+        raise ValueError("numa_sizes_gb must sum to size_gb")
+    return quotas
 
 
 def _l1_bool(values: dict[str, object], name: str, default: bool) -> bool:
@@ -361,6 +393,9 @@ class L1MemoryManagerConfig:
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
+    numa_sizes: NumaSizes | None = None
+    """Automatic placement or explicit node-to-byte quotas on a lazy DRAM pool."""
+
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
 
@@ -411,6 +446,14 @@ class L1MemoryManagerConfig:
                         "l1-mlock requires sysctl vm.compact_unevictable_allowed=0 "
                         "on the node."
                     )
+
+        if self.numa_sizes is not None and (
+            not self.use_lazy or not current_device_spec.is_pin_supported
+        ):
+            raise ValueError("numa_sizes_gb requires lazy DRAM with host pinning")
+        # sbrk rounds up to this alignment, even on a partial final commit.
+        if self.numa_sizes is not None and self.align_bytes > PIN_CHUNK_BYTES:
+            raise ValueError("numa_sizes_gb requires align_bytes <= 64 MiB")
 
         # LazyMemoryAllocator requires pinned memory support.
         # Auto-disable on platforms that don't support it to avoid a RuntimeError.
@@ -624,7 +667,14 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "numa_sizes_gb",
+            },
         )
         use_lazy = _l1_bool(values, "use_lazy", True)
         hugepages = _l1_bool(values, "use_hugepages", False)
@@ -640,6 +690,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             shm_name=shm_name,
             use_hugepages=hugepages,
             mlock=_l1_bool(values, "mlock", False),
+            numa_sizes=_numa_sizes(values, config.memory_config.size_in_bytes),
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
@@ -1097,7 +1148,9 @@ def add_storage_manager_args(
         help=(
             "Tagged L1 JSON: type (DRAM, DEVDAX, GDS, SHADOW), tag and backend "
             "fields. Owned L1s require size_gb; SHADOW requires segment and "
-            "must follow an owned L1. Repeat for multiple L1s."
+            "must follow an owned L1. Lazy DRAM accepts numa_sizes_gb as "
+            "'auto' (by visible GPU count) or a node-to-GiB map. "
+            "Repeat for multiple L1s."
         ),
     )
     # L1 Memory Manager Config

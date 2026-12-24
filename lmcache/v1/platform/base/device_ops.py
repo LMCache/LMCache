@@ -267,6 +267,10 @@ class DeviceOps:
     def get_gpu_pci_bus_id(self, device_id=0):
         return torch_ops.get_gpu_pci_bus_id(device_id)
 
+    def get_numa_cpu_affinity(self, device_id: int) -> str | None:
+        """Return a visible device's Linux CPU list if the backend provides it."""
+        return None
+
     def lmcache_memcpy_async(self, *args, **kwargs):
         return torch_ops.lmcache_memcpy_async(*args, **kwargs)
 

@@ -72,6 +72,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             config.align_bytes,
             mlock=config.mlock,
+            numa_sizes=config.numa_sizes,
         )
     else:
         logger.debug(
