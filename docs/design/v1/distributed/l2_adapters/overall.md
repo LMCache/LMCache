@@ -108,7 +108,7 @@ submit_unlock(keys) -> None
 #### 2D (row-preserving) pair
 
 ```
-submit_lookup_and_lock_2d_task(key_groups, skip=None) -> L2TaskId
+submit_lookup_and_lock_2d_task(key_groups, skip=None, *, allow_early_prefix_miss=False) -> L2TaskId
 query_lookup_and_lock_2d_result(task_id, key_groups=None) -> list[Bitmap] | None
 ```
 
@@ -127,6 +127,11 @@ they are, and each row carries its own layout.
   not load from, with the flat `submit_unlock(keys)`.
 - **Same completion model** as the flat pair: non-blocking submit, the lookup
   event fd signals completion, and the query is one-shot.
+- `allow_early_prefix_miss=True` is an optional hint for one full-attention
+  prefix row. Adapters that do not support it ignore the hint. The RESP
+  adapter may publish an independent all-zero result as soon as global key 0
+  is a successful miss, while draining every remaining tile without another
+  completion.
 - **Default implementation** (in `L2AdapterInterface`, not abstract): ignores
   `skip`, flattens the rows in row order, builds `group_layout_descs` from the
   rows, and calls the flat pair. It keeps no per-task state, so the query cuts
