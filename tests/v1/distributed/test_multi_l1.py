@@ -4,8 +4,9 @@
 # Standard
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
+import dataclasses
 import logging
 
 # Third Party
@@ -30,7 +31,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1MemoryInfo
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -43,12 +44,16 @@ from tests.v1.distributed.utils import (
     SCRIPTED_WRITE_POLICY,
     ScriptedWritePolicy,
     delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
     single_row_spec,
 )
+import lmcache.v1.distributed.storage_manager as storage_manager_module
 import lmcache.v1.memory_management as memory_management
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+CXL_LOCAL = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
 # An id no L1 manager in these tests was given.
 UNREGISTERED_L1 = L1ManagerId(2**62)
 StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
@@ -57,6 +62,11 @@ StorageFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
 def key(index: int) -> ObjectKey:
     """Return a deterministic test key."""
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "overflow-test", 0)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -73,13 +83,16 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
     def create(
         sizes: tuple[int, ...] = (4096, 4096),
         write_policy: str = "default",
+        read_ttls: tuple[int, ...] | None = None,
     ) -> tuple[StorageManager, tuple[BaseL1Manager, ...]]:
+        ttls = read_ttls or (300,) * len(sizes)
         configs = [
             L1ManagerConfig(
                 L1MemoryManagerConfig(size_in_bytes=size, use_lazy=False, shm_name=""),
                 tag="_default" if index == 0 else f"l1-{index}",
+                read_ttl_seconds=ttl,
             )
-            for index, size in enumerate(sizes)
+            for index, (size, ttl) in enumerate(zip(sizes, ttls, strict=True))
         ]
         store = StorageManager(
             StorageManagerConfig(
@@ -90,7 +103,7 @@ def storage_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[StorageFactory]
             )
         )
         stores.append(store)
-        managers = tuple(cast(BaseL1Manager, m) for m in store.l1_managers())
+        managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(store))
         return store, managers
 
     yield create
@@ -110,12 +123,23 @@ def _wrap_reserve_write(
     return attempts
 
 
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        {},
+        {"allowed_l1_memory_tags": None},
+        {"allowed_l1_memory_tags": frozenset({DRAM_LOCAL})},
+    ],
+    ids=["omitted", "none", "every_l1_allowed"],
+)
 def test_default_policy_places_every_key_in_the_first_l1(
-    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: dict[str, Any],
 ) -> None:
     store, (primary, fallback) = storage_factory((8192, 8192))
     _, fallback_attempt = _wrap_reserve_write(monkeypatch, (primary, fallback))
-    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT, **restriction)
     assert set(objects) == {key(1), key(2)}
     assert all(o.get_l1_manager() == primary.l1_manager_id for o in objects.values())
     store.finish_write(list(objects), owners)
@@ -199,6 +223,93 @@ def test_returned_owners_complete_or_release_every_reservation(
     assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
     if completion == "abort_write":
         assert all(m.get_memory_usage()[0] == 0 for m in managers)
+
+
+@pytest.mark.parametrize("completion", ["finish_write", "abort_write"])
+def test_allowed_l1_memory_tags_reserve_only_in_an_allowed_l1(
+    storage_factory: StorageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    completion: str,
+) -> None:
+    """Keys go to an allowed L1 although the policy would pick the first L1,
+    and the returned owners complete or release them there."""
+    store, (dram, cxl) = storage_factory((8192, 8192))
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    keys = [key(1), key(2)]
+    objects, owners = store.reserve_write(
+        keys, LAYOUT, allowed_l1_memory_tags=frozenset({CXL_LOCAL})
+    )
+    assert list(objects) == list(owners) == keys
+    assert set(owners.values()) == {cxl.l1_manager_id}
+    assert dram.get_memory_usage()[0] == 0
+    getattr(store, completion)(keys, owners)
+    for k in keys:
+        assert dram.get_object_state(k) is None
+        assert (cxl.get_object_state(k) is not None) == (completion == "finish_write")
+    assert all(m.report_status()["write_locked_count"] == 0 for m in (dram, cxl))
+    if completion == "abort_write":
+        assert cxl.get_memory_usage()[0] == 0
+
+
+def test_write_policy_chooses_among_the_allowed_l1s_only(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, cxl, other_dram) = storage_factory(
+        (8192, 8192, 8192), SCRIPTED_WRITE_POLICY
+    )
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    offered: list[list[L1ManagerId]] = []
+
+    def answer(
+        keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
+        offered.append([m.l1_manager_id for m in l1_managers])
+        return {l1_managers[-1].l1_manager_id: keys}
+
+    monkeypatch.setattr(ScriptedWritePolicy, "answer", answer)
+    _, owners = store.reserve_write(
+        [key(1)], LAYOUT, allowed_l1_memory_tags=frozenset({DRAM_LOCAL})
+    )
+    # The allowed L1s, still in placement order.
+    assert offered == [[dram.l1_manager_id, other_dram.l1_manager_id]]
+    assert owners == {key(1): other_dram.l1_manager_id}
+
+
+def test_write_policy_answer_outside_the_allowed_l1s_raises(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (dram, cxl) = storage_factory((8192, 8192), SCRIPTED_WRITE_POLICY)
+    monkeypatch.setattr(cxl, "get_memory_tags", lambda: CXL_LOCAL)
+    monkeypatch.setattr(
+        ScriptedWritePolicy,
+        "answer",
+        lambda keys, _l1_managers: {dram.l1_manager_id: keys},
+    )
+    with pytest.raises(ValueError, match="write policy"):
+        store.reserve_write(
+            [key(1)], LAYOUT, allowed_l1_memory_tags=frozenset({CXL_LOCAL})
+        )
+    assert dram.get_memory_usage()[0] == cxl.get_memory_usage()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [frozenset(), frozenset({CXL_LOCAL})],
+    ids=["empty", "no_l1_has_the_tags"],
+)
+def test_key_with_no_eligible_l1_is_not_reserved(
+    storage_factory: StorageFactory, allowed: frozenset[MemoryTags]
+) -> None:
+    store, managers = storage_factory((8192, 8192))
+    assert store.reserve_write([key(1)], LAYOUT, allowed_l1_memory_tags=allowed) == (
+        {},
+        {},
+    )
+    assert all(m.get_memory_usage()[0] == 0 for m in managers)
+    assert all(m.report_status()["write_locked_count"] == 0 for m in managers)
+    # Nothing was left reserved: an unrestricted write still takes the key.
+    objects, _ = store.reserve_write([key(1)], LAYOUT)
+    assert list(objects) == [key(1)]
 
 
 @pytest.mark.parametrize("sizes", [(8192,), (8192, 8192)], ids=["single", "multi"])
@@ -298,7 +409,7 @@ def test_unknown_or_missing_owner_is_not_guessed(
         store.finish_write([key(1)], {})
 
 
-def test_multi_manager_owner_resolution_and_tag_lookup(
+def test_multi_manager_owner_resolution(
     storage_factory: StorageFactory,
 ) -> None:
     store, managers = storage_factory((4096, 4096))
@@ -310,19 +421,6 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
             operation([key(1)], l1_owners={key(1): UNREGISTERED_L1})
         with pytest.raises(ValueError, match="registered L1 owner"):
             operation([key(1)], l1_owners={})
-    assert store.l1_managers() == list(managers)
-    # The owner id on an object leads to its L1's memory tags.
-    for manager in managers:
-        assert store.get_l1_memory_tags(manager.l1_manager_id) == DRAM_LOCAL
-    with pytest.raises(LookupError):
-        store.get_l1_memory_tags(UNREGISTERED_L1)
-    # Two DRAM L1s are ambiguous for a tag lookup; no L1 is CXL.
-    with pytest.raises(ValueError, match="found 2"):
-        store.get_l1_manager_by_tags(DRAM_LOCAL)
-    with pytest.raises(ValueError, match="found 0"):
-        store.get_l1_manager_by_tags(
-            MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
-        )
     for legacy_operation in (
         store.get_l1_devdax_arena_statuses,
         lambda: store.add_l1_devdax_device("/unused", 4096),
@@ -334,6 +432,103 @@ def test_multi_manager_owner_resolution_and_tag_lookup(
     assert store.get_l1_usage() == (0, 8192)
     assert set(store.report_status()["l1_managers"]) == {"_default", "l1-1"}
     store.publish_capacity()
+
+
+@pytest.mark.parametrize("sizes", [(8192,), (8192, 16384)])
+def test_describe_l1_memory_keys_each_l1_by_the_owner_id_it_reports(
+    storage_factory: StorageFactory, sizes: tuple[int, ...]
+) -> None:
+    """The description names each L1 by the id writes, prefetches and objects use."""
+    store, _ = storage_factory(sizes, ROUND_ROBIN_WRITE_POLICY)
+    described = store.describe_l1_memory()
+    assert len(described) == len(sizes)
+    # Round-robin placement puts one key in each L1.
+    keys = [key(i) for i in range(len(sizes))]
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert set(owners.values()) == set(described)
+    assert {k: o.get_l1_manager() for k, o in objects.items()} == owners
+    store.finish_write(list(objects), owners)
+    result = store.query_prefetch_status(
+        store.submit_prefetch_task(
+            single_row_spec(keys, LAYOUT, allowed_l2_memory_tags=frozenset())
+        )
+    )
+    assert result is not None and result.l1_owners == owners
+    store.finish_read(keys, l1_owners=result.l1_owners)
+
+
+def test_describe_l1_memory_reports_the_tags_and_buffer_of_each_l1(
+    storage_factory: StorageFactory,
+) -> None:
+    """Each entry carries its own L1's memory tags and registerable buffer."""
+    store, _ = storage_factory((8192, 16384), ROUND_ROBIN_WRITE_POLICY)
+    described = store.describe_l1_memory()
+    assert all(info.memory_tags == DRAM_LOCAL for info in described.values())
+    descs = {owner: info.memory_desc for owner, info in described.items()}
+    assert sorted(d.size for d in descs.values() if d is not None) == [8192, 16384]
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT)
+    # Each object lies inside the buffer described under its owner id.
+    for k, obj in objects.items():
+        desc = descs[owners[k]]
+        assert desc is not None and obj.tensor is not None
+        assert desc.ptr <= obj.tensor.data_ptr() < desc.ptr + desc.size
+    store.abort_write(list(objects), owners)
+
+
+def test_describe_l1_memory_reports_the_read_ttl_of_each_l1(
+    storage_factory: StorageFactory,
+) -> None:
+    """L1s configured with different read TTLs are described with their own."""
+    store, (primary, second) = storage_factory((4096, 4096), read_ttls=(120, 45))
+    described = store.describe_l1_memory()
+    assert described[primary.l1_manager_id].read_ttl_seconds == 120
+    assert described[second.l1_manager_id].read_ttl_seconds == 45
+
+
+def test_describe_l1_memory_reports_an_l1_without_a_buffer_as_none(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An L1 that exposes no registerable buffer is described with no buffer."""
+    cxl = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+    create = storage_manager_module.create_l1_managers
+
+    def create_with_unregisterable_second(
+        configs: list[L1ManagerConfig],
+    ) -> list[L1ManagerInterface]:
+        managers = create(configs)
+        monkeypatch.setattr(managers[1], "get_l1_memory_desc", lambda: None)
+        monkeypatch.setattr(managers[1], "get_memory_tags", lambda: cxl)
+        return managers
+
+    monkeypatch.setattr(
+        storage_manager_module, "create_l1_managers", create_with_unregisterable_second
+    )
+    store, (primary, second) = storage_factory((8192, 8192))
+    described = store.describe_l1_memory()
+    assert described[second.l1_manager_id] == L1MemoryInfo(
+        memory_tags=cxl, memory_desc=None, read_ttl_seconds=300
+    )
+    assert described[primary.l1_manager_id].memory_tags == DRAM_LOCAL
+    assert described[primary.l1_manager_id].memory_desc is not None
+
+
+def test_describe_l1_memory_is_a_snapshot_the_caller_owns(
+    storage_factory: StorageFactory,
+) -> None:
+    """Entries are immutable and a changed result does not change later calls."""
+    store, _ = storage_factory((8192, 8192))
+    described = store.describe_l1_memory()
+    info = next(iter(described.values()))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        info.memory_tags = MemoryTags(  # type: ignore[misc]
+            MemorySegment.CXL, MemoryResidency.LOCAL
+        )
+    described.clear()
+    again = store.describe_l1_memory()
+    assert len(again) == 2
+    assert {o: i.memory_tags for o, i in again.items()} == {
+        o: i.memory_tags for o, i in store.describe_l1_memory().items()
+    }
 
 
 def test_reads_without_owners_fan_out_with_a_warning(
@@ -398,11 +593,44 @@ def test_single_manager_write_prefetch_and_read(
     store.publish_capacity()
 
 
+@pytest.mark.parametrize("complete", ["finish_write", "abort_write"])
+def test_writer_tag_separates_reservations_of_one_key(
+    storage_factory: StorageFactory, complete: str
+) -> None:
+    """Writers with one tag exclude each other. Writers with different tags both
+    reserve the key, and completing one leaves the other's reservation alone."""
+    store, (l1,) = storage_factory((16384,))
+    keys = [key(1)]
+    _, owners = store.reserve_write(keys, LAYOUT)
+    assert store.reserve_write(keys, LAYOUT) == ({}, {})
+    objects, other_owners = store.reserve_write(keys, LAYOUT, writer_tag="other")
+    assert list(objects) == keys
+    assert store.reserve_write(keys, LAYOUT, writer_tag="other") == ({}, {})
+
+    getattr(store, complete)(keys, other_owners, writer_tag="other")
+    assert l1.report_status()["write_locked_count"] == 1
+    assert (l1.get_object_state(key(1)) is not None) == (complete == "finish_write")
+
+    store.finish_write(keys, owners)
+    assert l1.report_status()["write_locked_count"] == 0
+    assert l1.get_object_state(key(1)) is not None
+    assert store.get_l1_usage()[0] == 4096
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [{}, {"allowed_l1_memory_tags": frozenset({DRAM_LOCAL})}],
+    ids=["without_allowed_l1_memory_tags", "with_allowed_l1_memory_tags"],
+)
+@pytest.mark.parametrize("writer", [{}, {"writer_tag": "other"}])
 def test_single_l1_completion_trace_replays_without_process_local_owners(
     storage_factory: StorageFactory,
     monkeypatch: pytest.MonkeyPatch,
+    restriction: dict[str, Any],
+    writer: dict[str, Any],
 ) -> None:
-    """Completion keeps the key-only trace schema and replays on a fresh L1."""
+    """Completion records no owners and replays on a fresh L1, for reservations
+    recorded with and without ``allowed_l1_memory_tags`` and ``writer_tag``."""
     source, (source_l1,) = storage_factory((4096,))
     events: list[Event] = []
     bus = Mock()
@@ -410,8 +638,10 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
     monkeypatch.setattr(trace_decorator, "get_event_bus", lambda: bus)
     trace_decorator.set_tracing_enabled(True)
     try:
-        objects, owners = source.reserve_write([key(1)], LAYOUT)
-        source.finish_write(list(objects), owners)
+        objects, owners = source.reserve_write(
+            [key(1)], LAYOUT, **restriction, **writer
+        )
+        source.finish_write(list(objects), owners, **writer)
     finally:
         trace_decorator.set_tracing_enabled(False)
 
@@ -420,7 +650,8 @@ def test_single_l1_completion_trace_replays_without_process_local_owners(
         prefix + "reserve_write",
         prefix + "finish_write",
     ]
-    assert events[-1].metadata["args"] == {"keys": [key(1)]}
+    assert events[-1].metadata["args"]["keys"] == [key(1)]
+    assert "l1_owners" not in events[-1].metadata["args"]
     target, (target_l1,) = storage_factory((4096,))
     assert target_l1.l1_manager_id != source_l1.l1_manager_id
     dispatcher = build_default_dispatcher()

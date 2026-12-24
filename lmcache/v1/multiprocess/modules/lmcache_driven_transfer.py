@@ -5,6 +5,7 @@
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Sequence
 import threading
 import time
@@ -24,6 +25,7 @@ from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryLayoutDesc,
+    MemoryTags,
     ObjectKey,
     ShardReplicationDesc,
 )
@@ -884,13 +886,7 @@ class LMCacheDrivenTransferModule(
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(
-                cache_context,
-                {
-                    manager.l1_manager_id: manager.get_memory_tags()
-                    for manager in self._ctx.storage_manager.l1_managers()
-                },
-            )
+            build_dma_contexts(cache_context, self._l1_memory_tags)
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
@@ -1624,7 +1620,7 @@ class LMCacheDrivenTransferModule(
             # transfer failure may leave unvisited.
             if read_owners is None:
                 # A single L1 holds every read lock.
-                only_l1 = self._ctx.storage_manager.l1_managers()[0].l1_manager_id
+                (only_l1,) = self._l1_memory_tags
                 read_completion = dict.fromkeys(retained_keys, only_l1)
             else:
                 read_completion = {k: read_owners[k] for k in retained_keys}
@@ -1968,3 +1964,12 @@ class LMCacheDrivenTransferModule(
                 lmcache_native.TransferDirection.H2D,
             )
         return copied_bytes
+
+    @cached_property
+    def _l1_memory_tags(self) -> dict[L1ManagerId, MemoryTags]:
+        """The memory tags of each L1 by owner id, read once: they are fixed
+        for the storage manager's lifetime."""
+        return {
+            owner: info.memory_tags
+            for owner, info in self._ctx.storage_manager.describe_l1_memory().items()
+        }

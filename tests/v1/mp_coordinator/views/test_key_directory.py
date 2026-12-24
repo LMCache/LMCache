@@ -510,6 +510,11 @@ def test_seq_below_one_is_unconstructible():
         _batch(seq=0)
 
 
+def test_reserve_batch_is_unconstructible():
+    with pytest.raises(ValueError, match="reserve"):
+        _batch(event_type=CacheEventType.RESERVE)
+
+
 def test_negative_size_is_unconstructible():
     with pytest.raises(ValueError, match="size_bytes"):
         CacheEventEntry(key=_key(1).to_encoded_object_key(), size_bytes=-1)
