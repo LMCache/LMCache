@@ -1154,15 +1154,30 @@ class AddressManager:
         self._align = align_bytes
         self._segment = segment_bytes
 
-        # Current implementation: explicit list
+        # Primary index ordered by start address for O(log N) neighbor coalescing.
         self._explicit_list: SortedList[FreeBlock] = SortedList(key=lambda x: x.start)
+        # Secondary index ordered by (size, start) for O(log N) best-fit lookup.
+        self._size_index: SortedList[FreeBlock] = SortedList(
+            key=lambda x: (x.size, x.start)
+        )
         self._explicit_list.update(self._split_at_segments(0, size))
+        self._size_index.update(self._explicit_list)
 
         # thread safe lock
         self._lock = threading.Lock()
 
-        # For debugging purposes
+        # Tracked allocated bytes (kept in sync with free-list updates)
         self.total_allocated_size = 0
+
+    def _add_block(self, block: FreeBlock) -> None:
+        """Insert a free block into both address and size indices."""
+        self._explicit_list.add(block)
+        self._size_index.add(block)
+
+    def _remove_block(self, block: FreeBlock) -> None:
+        """Remove a free block from both address and size indices."""
+        self._explicit_list.remove(block)
+        self._size_index.remove(block)
 
     def compute_aligned_size(self, raw_size: int) -> int:
         """
@@ -1228,18 +1243,25 @@ class AddressManager:
             curr_block, succ_block
         )
 
-        if merge_prev and merge_succ:
-            prev_block.size += curr_block.size + succ_block.size  # type: ignore
-            self._explicit_list.remove(succ_block)
-        elif merge_prev:
-            prev_block.size += curr_block.size  # type: ignore
-        elif merge_succ:
-            # NOTE: logically, this won't change the order of the succ_block,
-            #       so we don't need to do a "remove" and "reinsert" here
-            self._explicit_list.remove(succ_block)
-            succ_block.start -= curr_block.size  # type: ignore
-            succ_block.size += curr_block.size  # type: ignore
-            self._explicit_list.add(succ_block)
+        if (
+            merge_prev
+            and merge_succ
+            and prev_block is not None
+            and succ_block is not None
+        ):
+            self._size_index.remove(prev_block)
+            self._remove_block(succ_block)
+            prev_block.size += curr_block.size + succ_block.size
+            self._size_index.add(prev_block)
+        elif merge_prev and prev_block is not None:
+            self._size_index.remove(prev_block)
+            prev_block.size += curr_block.size
+            self._size_index.add(prev_block)
+        elif merge_succ and succ_block is not None:
+            self._remove_block(succ_block)
+            succ_block.start -= curr_block.size
+            succ_block.size += curr_block.size
+            self._add_block(succ_block)
 
         return merge_prev or merge_succ
 
@@ -1271,10 +1293,8 @@ class AddressManager:
             raise ValueError("size must be greater than 0")
 
         aligned_size = self.compute_aligned_size(size)
-        for block in self._explicit_list:
-            if block.size >= aligned_size:
-                break
-        else:
+        idx = self._size_index.bisect_key_left((aligned_size, 0))
+        if idx >= len(self._size_index):
             logger.warning(
                 "Failed to allocate memory block of size %d "
                 "because no memory is available",
@@ -1285,16 +1305,16 @@ class AddressManager:
                 "because no memory is available"
             )
 
+        block = self._size_index.pop(idx)
         self._explicit_list.remove(block)
         if block.size > aligned_size:
-            self._explicit_list.add(
+            self._add_block(
                 FreeBlock(
                     start=block.start + aligned_size,
                     size=block.size - aligned_size,
                 )
             )
 
-        # For debug
         self.total_allocated_size += aligned_size
 
         return block.start, aligned_size
@@ -1331,18 +1351,33 @@ class AddressManager:
         if batch_size < 0:
             raise RuntimeError("batch_size must be non-negative")
 
+        if batch_size == 0:
+            return []
+
         aligned_size = self.compute_aligned_size(size)
+        total_needed = aligned_size * batch_size
+        if total_needed > self._size - self.total_allocated_size:
+            logger.warning(
+                "Failed to batched allocate %d memory blocks of size %d "
+                "because no enough memory is available",
+                batch_size,
+                size,
+            )
+            raise RuntimeError(
+                f"Failed to batched allocate {batch_size} memory blocks "
+                f"of size {size} because no enough memory is available"
+            )
+
         remaining = batch_size
         allocate_result: list[tuple[int, int]] = []
 
         blocks_to_remove: list[FreeBlock] = []
         blocks_to_add: list[FreeBlock] = []
 
-        for block in self._explicit_list:
+        start_idx = self._size_index.bisect_key_left((aligned_size, 0))
+        for block in self._size_index.islice(start_idx):
             if remaining <= 0:
                 break
-            if block.size < aligned_size:
-                continue
 
             # Greedily carve out as many aligned_size chunks as possible
             num_from_block = min(remaining, block.size // aligned_size)
@@ -1375,15 +1410,13 @@ class AddressManager:
                 f"of size {size} because no enough memory is available"
             )
 
-        # Allocation succeeded; batch-update the free list
+        # Allocation succeeded; batch-update both free-list indices
         for block in blocks_to_remove:
-            self._explicit_list.remove(block)
+            self._remove_block(block)
         for block in blocks_to_add:
-            self._explicit_list.add(block)
+            self._add_block(block)
 
-        # Update debug statistics
-        total_allocated = aligned_size * batch_size
-        self.total_allocated_size += total_allocated
+        self.total_allocated_size += total_needed
 
         return allocate_result
 
@@ -1406,9 +1439,8 @@ class AddressManager:
 
         coalesced = self._coalesce(new_free_block, prev_block, succ_block)
         if not coalesced:
-            self._explicit_list.add(new_free_block)
+            self._add_block(new_free_block)
 
-        # For debug
         self.total_allocated_size -= size
 
     @synchronized("_lock")
@@ -1426,7 +1458,7 @@ class AddressManager:
                 self._explicit_list[-1] if len(self._explicit_list) > 0 else None
             )
             if not self._coalesce(new_block, prev_block, None):
-                self._explicit_list.add(new_block)
+                self._add_block(new_block)
 
         self._size += size
 
@@ -1460,6 +1492,24 @@ class AddressManager:
             self._explicit_list[:-1], self._explicit_list[1:], strict=False
         ):
             if self._can_merge_with_prev(succ, prev):
+                return False
+
+        # Check secondary size index matches the address index, stays strictly
+        # ordered, and has no stale cached sort keys from in-place mutations.
+        if len(self._size_index) != len(self._explicit_list):
+            return False
+        for prev, succ in zip(
+            self._size_index[:-1], self._size_index[1:], strict=False
+        ):
+            if (prev.size, prev.start) >= (succ.size, succ.start):
+                return False
+        if {id(b) for b in self._explicit_list} != {id(b) for b in self._size_index}:
+            return False
+        for block in self._explicit_list:
+            key = (block.size, block.start)
+            lo = self._size_index.bisect_key_left(key)
+            hi = self._size_index.bisect_key_right(key)
+            if hi - lo != 1 or self._size_index[lo] is not block:
                 return False
 
         # Check if total size matches
