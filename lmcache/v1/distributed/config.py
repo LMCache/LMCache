@@ -23,6 +23,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
     get_type_name_for_config,
     parse_args_to_l2_adapters_config,
 )
+from lmcache.v1.distributed.serde import ObjectGroupKindResolver
 from lmcache.v1.platform import current_device_spec
 
 logger = init_logger(__name__)
@@ -886,6 +887,15 @@ class StorageManagerConfig:
     to ``l1_manager_configs``; the default write policy places the marked
     keys there. 0 creates none, and the server then stores no unfull
     chunks."""
+
+    object_group_kind_resolver: ObjectGroupKindResolver | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Runtime hook, not a user setting: maps an object key to its object
+    group's kind. Every serde-wrapped L2 adapter hands it to its codecs so
+    they can tell recurrent state from attention KV. ``None`` treats every
+    object as attention KV. The MP server sets it on its own copy of the
+    config, so a config that is serialized never holds it."""
 
     def __post_init__(self) -> None:
         if self.unfull_chunk_l1_size_in_bytes < 0:

@@ -4,10 +4,15 @@
 # Standard
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
+import copy
 import threading
 
 # First Party
-from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.attn_window import (
+    DEFAULT_ATTN_WINDOW_DESC,
+    AttnWindowDesc,
+    GroupKind,
+)
 from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
@@ -467,6 +472,50 @@ class LayoutDescRegistry:
         entry = self.require_registration(model_name, world_size, engine_id)
         return entry.shard_replication_desc
 
+    def find_object_group_kind(self, key: ObjectKey) -> GroupKind | None:
+        """Look up the declared kind of ``key``'s object group.
+
+        Serde codecs use this to tell recurrent-state objects from attention
+        KV without guessing from tensor shapes. Object keys carry no engine
+        ID, so when the model and world size have several registrations
+        (engine-ID ones and a legacy one without an engine ID alike), the
+        kind resolves only if every one declares the same kind for the
+        group; other registration fields, such as the chunk size, may
+        differ.
+
+        Args:
+            key: An object key; its ``model_name`` and the world size packed
+                in ``kv_rank`` select the registrations.
+
+        Returns:
+            The group's kind (``"attention"`` for a registration that predates
+            kind labels); ``None`` when the pair is not registered, the group
+            id is outside a matching registration's object groups, or the
+            matching registrations declare different kinds for the group.
+        """
+        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
+        group_id = key.object_group_id
+        model_key = (key.model_name, world_size)
+        # Not _matches: it returns only the legacy entry when one exists,
+        # which would hide an engine-ID registration declaring another kind.
+        with self._lock:
+            matches = [
+                entry
+                for entry in self._registry.values()
+                if entry.model_key == model_key
+            ]
+        kinds: set[GroupKind] = set()
+        for entry in matches:
+            attn_desc = entry.attn_desc
+            if not 0 <= group_id < attn_desc.num_object_groups:
+                return None
+            kinds.add(
+                attn_desc.group_kinds[group_id]
+                if attn_desc.group_kinds
+                else "attention"
+            )
+        return kinds.pop() if len(kinds) == 1 else None
+
     def require_registration(
         self, model_name: str, world_size: int, engine_id: str | None = None
     ) -> LayoutDescEntry:
@@ -552,7 +601,16 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        self._layout_desc_registry = LayoutDescRegistry()
+        # A shallow copy: the caller's config is also serialized (runtime
+        # plugins, trace headers), which a bound method of the registry
+        # cannot be. copy.copy, unlike dataclasses.replace, does not rerun
+        # the config's validation.
+        own_config = copy.copy(storage_manager_config)
+        own_config.object_group_kind_resolver = (
+            self._layout_desc_registry.find_object_group_kind
+        )
+        self._storage_manager = StorageManager(own_config)
         self._stores_unfull_chunks = any(
             c.tag == UNFULL_CHUNK_L1_TAG
             for c in storage_manager_config.l1_manager_configs
@@ -570,7 +628,6 @@ class MPCacheServerContext:
             self._default_token_hasher, ttl=session_ttl_seconds
         )
         self._event_bus = get_event_bus()
-        self._layout_desc_registry = LayoutDescRegistry()
 
     def close(self) -> None:
         """
