@@ -6,6 +6,10 @@ wrapped with ``NativeConnectorL2Adapter``.  I/O is dispatched through a
 C++ worker-thread pool with eventfd-driven completions, giving a true
 I/O queue depth on a single Python thread.
 
+A load that finds a file shorter than the object, such as one a host crash
+left empty before its data reached the disk, misses and removes the file, so
+the next store writes the object again.
+
 **Required fields:**
 
 - ``base_path``: Directory for storing KV cache files.
