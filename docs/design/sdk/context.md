@@ -61,14 +61,26 @@ LMCacheSDKContext                                                    QRingBuffer
 `connect()` builds the context, then `register_caches()` runs once (for the `QUERY` kind the
 model name is suffixed `##query`):
 
+The selected `engine_id` scopes lookup, object layout and Q ring transfers.
+The SDK selects a sole group automatically. Untagged registrations count as one
+group, so mixing them with named engines requires an explicit ID.
+
 1. HTTP `/config` → `chunk_size`.
 2. HTTP `/status` → this kind's registration (`cache_context_meta` / `kv_cache_layout` for KV,
    `q_context_meta` / `q_ring_layout` for query) and qstore's `object_layouts`: per object
    group, its kind, window, and one chunk's tensor shapes and dtypes.
-3. Check the layout is dense: one kernel group, one full-attention object group without a
+   Use the registration's `chunk_size` for alignment and transfers. Older servers
+   omit this field, so the SDK keeps the default from `/config` in that case.
+3. Create the gRPC request client after both HTTP responses have been parsed.
+4. Check the layout is dense: one kernel group, one full-attention object group without a
    window, uncompressed and chunk-aligned; `world_size == 1` (TP 1).
-4. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
+5. `GET_Q_RING` → the ring's instance ID, IPC handles, used blocks and `num_alloc`; map the
    handles (`RingMapping`).
+
+During `connect()`, the SDK reads the configured client key once and uses it for
+gRPC and both HTTP requests. The HTTP requests carry the key as a Bearer token.
+If either metadata request fails, the SDK propagates the error without opening
+a gRPC channel. Request URL validation therefore follows the HTTP requests.
 
 ## Flows
 
@@ -101,8 +113,8 @@ in L1, copies the pieces in, and commits). Query tensors are read-only.
 `LMCacheSDKContext`, on which retrieve / store / close are **methods**. `LMCacheSDKContext` /
 `LMCacheSDKCacheKind` / `LMCacheSDKError` are exported from `lmcache.sdk`.
 
-- **`connect(url, http_url, model_name, timeout=60.0)`** — open the request client, fetch config,
-  run the handshake; returns an `LMCacheSDKContext`.
+- **`connect(url, http_url, model_name, timeout=60.0)`** — fetch the HTTP metadata,
+  open the request client, and register the caches. Returns an `LMCacheSDKContext`.
 - **`ctx.retrieve(tokens, cache_salt="")`** → contiguous CPU `[2, num_layers, hit_tokens,
   hidden_dim]` for the cached prefix, or `None` (empty/sub-chunk input, or nothing cached).
 - **`ctx.store(kv, tokens, cache_salt="")`** → `bool`. `kv` is `[2, L, T, D]`; `len(tokens)`

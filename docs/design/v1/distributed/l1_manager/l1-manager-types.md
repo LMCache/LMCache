@@ -18,7 +18,7 @@ they share is in [staging-and-write-tags.md](staging-and-write-tags.md).
 ## One medium per manager
 
 A manager has exactly one medium: `backend_type` (an `L1BackendType`:
-`DRAM`, `DEVDAX` or `GDS`) names it, `get_capacity_bytes()` is one number,
+`DRAM`, `DEVDAX`, `GDS` or `STORAGE`) names it, `get_capacity_bytes()` is one number,
 and every object the manager reports in an `L1ObjectMeta` carries that
 `backend_type`. The former hybrid DRAM + Device-DAX tier (a DRAM pool
 spilling into a DAX arena inside one manager) is gone: configure a `DRAM` and
@@ -59,7 +59,7 @@ every medium. Each medium now says once what it is:
     `None` (slab offsets, no host buffer).
 
 Per manager, `report_status()` reports `"backend"` (the `backend_type` wire
-value: `dram`, `devdax`, `gds`) and `memory_configured_bytes`
+value: `dram`, `devdax`, `gds`, `storage`) and `memory_configured_bytes`
 (`get_capacity_bytes()`); there is no per-backend dict inside one manager.
 
 ## Factory
@@ -78,12 +78,13 @@ only production caller; tests build single managers with
 ## Write placement
 
 ```text
-StorageManager.reserve_write(keys, layout)
+StorageManager.reserve_write(keys, layout, allowed_l1_memory_tags=None)
     |
-    | write_policy.select_write_targets(keys, [L1ManagerInterface...])
+    | candidates = L1s whose memory tags are in allowed_l1_memory_tags (all if None)
+    | write_policy.select_write_targets(keys, candidates)
     v
 { l1_manager_id -> [keys] }        one target per key, no retry elsewhere
-    |  validated first: ids registered, every key exactly once
+    |  validated first: ids among the candidates, every key exactly once
     v
 L1[id].reserve_write(keys, ...)    per id; OUT_OF_MEMORY stays the key's result
 ```
@@ -96,9 +97,11 @@ every key to the first L1 in placement order, and unfull-chunk keys
 (`is_unfull_chunk`) to the L1 tagged `_unfull_chunks`. The policy sees the live L1
 manager instances, so it can place by tags, usage or configuration; its
 answer must place every key exactly once, which `reserve_write` checks before
-touching any L1. Objects carry their owner id, so completion
-(`finish_write(keys, l1_owners)`, owners from `l1_owners_of(objects)`)
-never re-runs the policy; see [../storage_manager.md](../storage_manager.md).
+touching any L1. A caller that passes `allowed_l1_memory_tags` narrows the managers the
+policy sees; a policy needs no change for it, because it already chooses among
+the managers it is given. `reserve_write` returns the owner of each reserved key, so
+completion (`finish_write(keys, l1_owners)`) never re-runs the policy; see
+[../storage_manager.md](../storage_manager.md).
 
 ## Shadow L1
 
@@ -142,16 +145,17 @@ finish_write_and_reserve_read ──► resident, read-locked ──► readers
   storage manager knows no borrower; the prefetch controller excludes `SHADOW`
   affinity from `NO_LOCK`.
 - **Borrowers**: the GPU-direct peer adapter (`p2p_gdr`,
-  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)).
+  [../l2_adapters/gdr_peer_l2_adapter.md](../l2_adapters/gdr_peer_l2_adapter.md)),
+  and `fs_native` on a `"segment": "storage"` shadow, beside its DRAM L1
+  ([file_dma.md](../../multiprocess/object_group_transfer/file_dma.md)).
 
 ## Addressing one L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager whose
-`get_memory_tags()` equals `tags` (`ValueError` for zero or several). The P2P
-controller resolves `(DRAM, LOCAL)` this way and registers that manager's
-`get_l1_memory_desc()` with the transfer channel; the `/reconfigure/dax/l1/*`
-routes resolve `(CXL, LOCAL)` and narrow it to `DevDaxL1Manager` (`409` when
-there is no Device-DAX L1 or more than one). See
+`StorageManager.describe_l1_memory()` reports each L1's memory tags,
+`get_l1_memory_desc()` and read TTL by owner id: the P2P controller finds the
+`(DRAM, LOCAL)` entry there and registers its buffer with the transfer
+channel. The `/reconfigure/dax/l1/*` routes act on the one `(CXL, LOCAL)` L1
+(`StorageManager._devdax_l1()`, `409` when there is none or more than one). See
 [../memory_tags.md](../memory_tags.md).
 
 ## Tests

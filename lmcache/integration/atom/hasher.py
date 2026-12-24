@@ -41,7 +41,7 @@ class ChunkHasher(Protocol):
         ...
 
 
-class TokenChainHasher:
+class TokenChainHasher(ChunkHasher):
     """LMCache's chunk hasher, over the same hashing the server uses.
 
     Args:

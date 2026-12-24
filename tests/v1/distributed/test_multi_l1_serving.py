@@ -11,7 +11,12 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, MemorySegment, ObjectKey
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    MemorySegment,
+    ObjectKey,
+)
 from lmcache.v1.distributed.config import (
     DevDaxL1ManagerConfig,
     DRAML1ManagerConfig,
@@ -20,8 +25,12 @@ from lmcache.v1.distributed.config import (
     parse_args,
 )
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY, single_row_spec
+from lmcache.v1.distributed.storage_manager import StorageManager
+from tests.v1.distributed.utils import (
+    ROUND_ROBIN_WRITE_POLICY,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 import lmcache.v1.distributed.storage_manager as storage_module
 
 LAYOUT = MemoryLayoutDesc([torch.Size([4096])], [torch.uint8])
@@ -105,33 +114,28 @@ def test_dram_devdax_serving_round_trip(tmp_path: Path) -> None:
     storage = StorageManager(config)
     keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "multi-serving", 0) for i in range(3)]
     try:
-        owners = []
+        owners: dict[ObjectKey, L1ManagerId] = {}
         for index, key in enumerate(keys):
-            objects = storage.reserve_write([key], LAYOUT)
+            objects, key_owners = storage.reserve_write([key], LAYOUT)
             tensor = objects[key].tensor
             assert tensor is not None
             tensor.fill_(index + 1)
             del tensor
-            owners.append(objects[key].get_l1_manager())
-            storage.finish_write(list(objects), l1_owners_of(objects))
-        assert owners[0] == owners[2] and owners[0] != owners[1]
+            owners.update(key_owners)
+            storage.finish_write(list(objects), key_owners)
+        assert owners[keys[0]] == owners[keys[2]] != owners[keys[1]]
         handle = storage.submit_prefetch_task(
             single_row_spec(keys, LAYOUT, num_kv_readers=2)
         )
-        assert storage.wait_prefetch_status(handle, 5)
-        result = storage.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
         assert result is not None and result.hit_cells[0].popcount() == 3
         for _ in range(2):
-            with storage.read_prefetched_results(
-                keys, result.l1_owners
-            ) as read_objects:
-                assert read_objects is not None
-                for index, obj in enumerate(read_objects):
-                    assert obj.tensor is not None and bool(
-                        torch.all(obj.tensor == index + 1)
-                    )
-                completion = storage.prepare_read_completion(keys, result.l1_owners)
-            storage.finish_read_by_owner(completion)
+            _, read_objects = storage.unsafe_read(keys, result.l1_owners)
+            for index, obj in enumerate(read_objects):
+                assert obj.tensor is not None and bool(
+                    torch.all(obj.tensor == index + 1)
+                )
+            storage.finish_read(keys, l1_owners=result.l1_owners)
         assert storage.get_l1_usage() == (12288, 16384)
         assert storage.memcheck()
         statuses = storage.report_status()["l1_managers"]
@@ -177,11 +181,11 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
     keys = [ObjectKey(ObjectKey.IntHash2Bytes(i), "affinity", 0) for i in range(3)]
     try:
         for key in keys:
-            objects = storage.reserve_write([key], LAYOUT)
+            objects, owners = storage.reserve_write([key], LAYOUT)
             tensor = objects[key].tensor
             assert tensor is not None
             tensor.fill_(9)
-            storage.finish_write(list(objects), l1_owners_of(objects))
+            storage.finish_write(list(objects), owners)
         # Drop the last Device-DAX view so the arena can be unmapped on close.
         del tensor, objects
         assert {
@@ -202,18 +206,15 @@ def test_affinity_binds_first_dram_l1_after_devdax(tmp_path: Path) -> None:
         assert len(list(archive.glob("*.data"))) == 1
         storage.clear()
         handle = storage.submit_prefetch_task(single_row_spec([keys[1]], LAYOUT))
-        assert storage.wait_prefetch_status(handle, 5)
-        result = storage.query_prefetch_status(handle)
+        result = wait_for_prefetch_result(storage, handle, timeout=5)
         assert result is not None and result.l2_hit_count == 1
         status = storage.report_status()["l1_managers"]
         assert status["dax"]["memory_used_bytes"] == 0
         assert status["archive"]["read_locked_count"] == 1
-        with storage.read_prefetched_results(
-            [keys[1]], result.l1_owners
-        ) as read_objects:
-            assert read_objects is not None and read_objects[0].tensor is not None
-            assert bool(torch.all(read_objects[0].tensor == 9))
-        storage.finish_read_prefetched([keys[1]], l1_owners=result.l1_owners)
+        _, read_objects = storage.unsafe_read([keys[1]], result.l1_owners)
+        assert read_objects[0].tensor is not None
+        assert bool(torch.all(read_objects[0].tensor == 9))
+        storage.finish_read([keys[1]], l1_owners=result.l1_owners)
         assert storage.get_l1_usage()[0] == 0
         storage.delete_l2_adapter(0)
         assert storage.report_status()["num_l2_adapters"] == 0
