@@ -303,6 +303,20 @@ class FSL2Adapter(L2AdapterInterface):
         self._read_ahead_size = config.read_ahead_size
         self._use_odirect = config.use_odirect
         self._use_crc32 = config.checksum == "crc32"
+        # When a compression serde is configured, stored files are
+        # smaller than the L1 buffer capacity.  Accept variable-size
+        # reads and call set_used_size() on the MemoryObj.
+        # Only compression (accel_kv_compress) produces variable-size
+        # output.
+        self._variable_size = (
+            config.serde_config is not None
+            and config.serde_config.type == "accel_kv_compress"
+        )
+        if self._variable_size and self._use_crc32:
+            # The trailer would be read back as part of a short payload.
+            raise ValueError(
+                "checksum='crc32' is not supported with the accel_kv_compress serde"
+            )
         self._os_disk_bs = 0
         # O_DIRECT fallbacks repeat for every object of a misaligned or
         # refusing deployment, so each kind is logged once per adapter.
@@ -851,20 +865,26 @@ class FSL2Adapter(L2AdapterInterface):
                         file_path,
                         dst_buf,
                     )
-                    if num_read != expected:
+                    if num_read == expected:
+                        if not verified:
+                            continue
+                    elif self._variable_size and num_read:
+                        # A compressed object fills only part of the buffer.
+                        objects[i].set_used_size(num_read)
+                    else:
                         logger.warning(
                             "Incomplete O_DIRECT read for %s: expected %d, got %d",
                             file_path.name,
                             expected,
                             num_read or 0,
                         )
-                    elif verified:
-                        bitmap.set(i)
-                        logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
-                            file_path.name,
-                            num_read,
-                        )
+                        continue
+                    bitmap.set(i)
+                    logger.debug(
+                        "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                        file_path.name,
+                        num_read,
+                    )
                     continue
 
                 # Standard async path with optional
@@ -886,17 +906,21 @@ class FSL2Adapter(L2AdapterInterface):
                         else:
                             num_read = n_head
 
-                    if num_read != expected:
+                    if num_read == expected:
+                        if self._use_crc32 and not await self._loop.run_in_executor(
+                            None, self._crc32_matches, file_path, dst_buf
+                        ):
+                            continue
+                    elif self._variable_size and num_read:
+                        # A compressed object fills only part of the buffer.
+                        objects[i].set_used_size(num_read)
+                    else:
                         logger.warning(
                             "Incomplete read for %s: expected %d, got %d",
                             file_path.name,
                             expected,
                             num_read,
                         )
-                        continue
-                    if self._use_crc32 and not await self._loop.run_in_executor(
-                        None, self._crc32_matches, file_path, dst_buf
-                    ):
                         continue
 
                     bitmap.set(i)
