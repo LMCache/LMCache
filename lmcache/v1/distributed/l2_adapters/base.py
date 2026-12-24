@@ -310,10 +310,17 @@ class L2AdapterInterface(ABC):
         """
         pass
 
+    @property
+    def supports_early_prefix_miss(self) -> bool:
+        """Return whether a lookup can finish on a first-key miss."""
+        return False
+
     def submit_lookup_and_lock_2d_task(
         self,
         key_groups: list[GroupedObjectKeys],
         skip: list[Bitmap] | None = None,
+        *,
+        allow_early_prefix_miss: bool = False,
     ) -> L2TaskId:
         """
         Submit a task that looks up and locks the objects of a request, given
@@ -329,6 +336,10 @@ class L2AdapterInterface(ABC):
                 ``keys[i]``. A set bit means the caller does not need that
                 cell. ``None`` means skip nothing. This is a hint: the
                 adapter may still look up and lock a skipped cell.
+            allow_early_prefix_miss (bool): For a single prefix row, permit
+                a miss on the first key to return a full-width zero bitmap
+                without locking later keys. The default implementation ignores
+                this hint and reports all hits.
 
         Returns:
             L2TaskId: the task id, to pass to

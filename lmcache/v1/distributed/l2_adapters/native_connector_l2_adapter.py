@@ -35,7 +35,12 @@ import threading
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
+from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
+    MemoryLayoutDesc,
+    MemoryTags,
+    ObjectKey,
+)
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.distributed.l2_adapters.base import (
@@ -173,6 +178,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         pad_buffers_to_alignment: bool = False,
         store_alignment: int = 0,
         file_path: Callable[[ObjectKey], str] | None = None,
+        submit_prefix_exists: Callable[[list[str]], int] | None = None,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -197,9 +203,12 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 byte boundary. Zero uses the full physical slot.
             file_path: The file that holds a key, for loads into shadow L1
                 views; None if the backend has no files.
+            submit_prefix_exists: Optional native lookup that may return all
+                zeros on a first-key miss. Returns a normal lookup future id.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
+        self._submit_prefix_exists = submit_prefix_exists
         self._client_fd: int = int(native_client.event_fd())
         self._type_name: str = type_name or type(native_client).__name__
         self._extra_status: dict[str, Any] = dict(extra_status or {})
@@ -333,19 +342,29 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         group_layout_descs: dict[int, MemoryLayoutDesc],
     ) -> L2TaskId:
-        key_strings = [_object_key_to_string(k) for k in keys]
+        """Look up all keys and lock every hit."""
+        return self._submit_lookup(keys, self._client.submit_batch_exists)
 
-        with self._lock:
-            task_id = self._get_next_task_id()
-            future_id = int(self._client.submit_batch_exists(key_strings))
-            self._pending_ops[future_id] = (
-                self._OP_LOOKUP,
-                task_id,
-                len(keys),
-                list(keys),
-            )
+    @property
+    def supports_early_prefix_miss(self) -> bool:
+        """Whether the native connector can publish a decisive prefix miss."""
+        return self._submit_prefix_exists is not None
 
-        return task_id
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+        *,
+        allow_early_prefix_miss: bool = False,
+    ) -> L2TaskId:
+        """Use the optional prefix lookup for a single opted-in row."""
+        if (
+            allow_early_prefix_miss
+            and self._submit_prefix_exists is not None
+            and len(key_groups) == 1
+        ):
+            return self._submit_lookup(key_groups[0].keys, self._submit_prefix_exists)
+        return super().submit_lookup_and_lock_2d_task(key_groups, skip)
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._lock:
@@ -530,6 +549,22 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             self._completed_loads[task_id] = bitmap
         self._notify_keys_accessed(bitmap.gather(keys))
         self._load_efd.notify()
+        return task_id
+
+    def _submit_lookup(
+        self, keys: list[ObjectKey], submit: Callable[[list[str]], int]
+    ) -> L2TaskId:
+        """Register the keys before the demux thread can process the result."""
+        key_strings = [_object_key_to_string(key) for key in keys]
+        with self._lock:
+            task_id = self._get_next_task_id()
+            future_id = int(submit(key_strings))
+            self._pending_ops[future_id] = (
+                self._OP_LOOKUP,
+                task_id,
+                len(keys),
+                list(keys),
+            )
         return task_id
 
     def _get_next_task_id(self) -> L2TaskId:

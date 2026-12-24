@@ -6,6 +6,10 @@ connector, targeting **Redis** or **Valkey** servers. I/O is dispatched
 through a C++ worker-thread pool. Dragonfly speaks the same protocol and has
 its own page: :doc:`dragonfly`.
 
+When RESP is the only eligible L2 tier, a prefix lookup with one full-attention
+row and no L1 hits can return an empty prefix as soon as the first key misses.
+Workers still finish the remaining requests. No configuration flag is needed.
+
 **Required fields:**
 
 - ``host``: Redis/Valkey server hostname or IP.

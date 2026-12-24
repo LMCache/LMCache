@@ -194,7 +194,10 @@ afterwards.
    non-draining adapter, over the full key list. The controller uses the
    adapter's 2D pair (`submit_lookup_and_lock_2d_task(key_groups)` with no
    skip mask, `query_lookup_and_lock_2d_result(task_id, key_groups)`), so the
-   rows reach the adapter as they are. As each result arrives
+   rows reach the adapter as they are. With a single eligible adapter that
+   supports early prefix misses, one full-attention row, `"prefix"` fetching
+   and no L1 hits, the controller passes `allow_early_prefix_miss=True`:
+   no other tier can supply the first key. As each result arrives
    (`_poll_lookup_results`) it becomes that adapter's row in `l2_locked_keys`:
    every set bit is a lock the adapter holds.
 3. **Plan** (`_plan_load`). Call `policy.plan_load` on the two maps. Release
