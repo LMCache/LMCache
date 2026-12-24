@@ -27,6 +27,7 @@ from lmcache.v1.distributed.serde.asym_k16_v8 import (
 )
 from lmcache.v1.distributed.serde.multi import MemoryObjGroup
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.distributed.kv_codec import ScaleScope
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
 
@@ -200,3 +201,91 @@ def test_estimate_serialized_size_meets_actual_blob_length() -> None:
         f"actual blob {n} bytes exceeded estimate {capacity}; "
         f"estimate must be a true upper bound"
     )
+
+
+def test_storage_only_round_trip_per_layer_head() -> None:
+    """PER_LAYER_HEAD round-trips K bit-exact and V accurately per head."""
+    s = AsymK16V8MultiSerializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+    d = AsymK16V8MultiDeserializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+
+    magnitudes = torch.tensor([1.0, 100.0, 0.01, 50.0], dtype=torch.bfloat16)
+    v = magnitudes[None, None, :, None].expand(2, 4, 4, 16).contiguous()
+    k = _bf16_tensor(*v.shape, seed=7)
+
+    buf = _byte_buffer(k.numel() * 2 + v.numel() + 2048)
+    s.serialize(
+        _grp(_FakeMemoryObj(tensor=k), _FakeMemoryObj(tensor=v)), buf, _TEST_KEY
+    )
+
+    k_out = _FakeMemoryObj(tensor=torch.zeros_like(k))
+    v_out = _FakeMemoryObj(tensor=torch.zeros_like(v))
+    d.deserialize(buf, _grp(k_out, v_out), _TEST_KEY)
+
+    assert torch.equal(k_out.tensor, k)
+    torch.testing.assert_close(v_out.tensor.float(), v.float(), rtol=2e-2, atol=1e-4)
+
+
+def test_storage_only_round_trip_per_page_head_hnd() -> None:
+    """PER_PAGE_HEAD with HND layout (page_axis > head_axis) round-trips accurately."""
+    s = AsymK16V8MultiSerializer(
+        scale_scope=ScaleScope.PER_PAGE_HEAD, head_axis=0, page_axis=1
+    )
+    d = AsymK16V8MultiDeserializer(
+        scale_scope=ScaleScope.PER_PAGE_HEAD, head_axis=0, page_axis=1
+    )
+
+    magnitudes = torch.tensor(
+        [[1.0, 100.0], [0.01, 10.0], [50.0, 0.1], [0.5, 200.0]],
+        dtype=torch.bfloat16,
+    )
+    v = magnitudes[:, :, None, None].expand(4, 2, 8, 16).contiguous()
+    k = _bf16_tensor(*v.shape, seed=8)
+
+    buf = _byte_buffer(k.numel() * 2 + v.numel() + 2048)
+    s.serialize(
+        _grp(_FakeMemoryObj(tensor=k), _FakeMemoryObj(tensor=v)), buf, _TEST_KEY
+    )
+
+    k_out = _FakeMemoryObj(tensor=torch.zeros_like(k))
+    v_out = _FakeMemoryObj(tensor=torch.zeros_like(v))
+    d.deserialize(buf, _grp(k_out, v_out), _TEST_KEY)
+
+    assert torch.equal(k_out.tensor, k)
+    torch.testing.assert_close(v_out.tensor.float(), v.float(), rtol=2e-2, atol=1e-4)
+
+
+def test_storage_only_k_only_read_skips_v_dequant_for_per_page_head() -> None:
+    """Passing (K_out, None) must skip V dequantization even for PER_PAGE_HEAD."""
+    s = AsymK16V8MultiSerializer(
+        scale_scope=ScaleScope.PER_PAGE_HEAD, head_axis=0, page_axis=1
+    )
+    # Deserializer does not even specify page_axis because V is skipped.
+    d = AsymK16V8MultiDeserializer(scale_scope=ScaleScope.PER_PAGE_HEAD)
+
+    k = _bf16_tensor(4, 2, 8, 16, seed=9)
+    v = _bf16_tensor(4, 2, 8, 16, seed=10)
+    buf = _byte_buffer(k.numel() * 2 + v.numel() + 2048)
+    s.serialize(
+        _grp(_FakeMemoryObj(tensor=k), _FakeMemoryObj(tensor=v)), buf, _TEST_KEY
+    )
+
+    k_out = _FakeMemoryObj(tensor=torch.zeros_like(k))
+    d.deserialize(buf, _grp(k_out, None), _TEST_KEY)
+    assert torch.equal(k_out.tensor, k)
+
+
+def test_storage_only_k_only_read_skips_v_dequant_for_per_layer_head() -> None:
+    """Passing (K_out, None) must skip V dequantization for PER_LAYER_HEAD."""
+    s = AsymK16V8MultiSerializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+    d = AsymK16V8MultiDeserializer(scale_scope=ScaleScope.PER_LAYER_HEAD)
+
+    k = _bf16_tensor(2, 4, 4, 16, seed=11)
+    v = _bf16_tensor(2, 4, 4, 16, seed=12)
+    buf = _byte_buffer(k.numel() * 2 + v.numel() + 2048)
+    s.serialize(
+        _grp(_FakeMemoryObj(tensor=k), _FakeMemoryObj(tensor=v)), buf, _TEST_KEY
+    )
+
+    k_out = _FakeMemoryObj(tensor=torch.zeros_like(k))
+    d.deserialize(buf, _grp(k_out, None), _TEST_KEY)
+    assert torch.equal(k_out.tensor, k)
