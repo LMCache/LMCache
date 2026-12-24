@@ -557,6 +557,7 @@ class TestBenchCommandOrchestrator:
                 choices=[
                     Choice(
                         delta=ChoiceDelta(content="Hi"),
+                        finish_reason="stop",
                         index=0,
                     )
                 ],
@@ -622,12 +623,13 @@ class TestBenchCommandOrchestrator:
             ChoiceDelta,
         )
 
-        def _make_chunk(content="", usage=None):
+        def _make_chunk(content="", usage=None, finish_reason=None):
             choices = []
-            if content:
+            if content or finish_reason is not None:
                 choices.append(
                     Choice(
-                        delta=ChoiceDelta(content=content),
+                        delta=ChoiceDelta(content=content or None),
+                        finish_reason=finish_reason,
                         index=0,
                     )
                 )
@@ -648,7 +650,7 @@ class TestBenchCommandOrchestrator:
 
         async def _fake_stream(*_args, **_kwargs):
             yield _make_chunk(content="Hello")
-            yield _make_chunk(content=" world")
+            yield _make_chunk(content=" world", finish_reason="stop")
             yield _make_chunk(usage=usage)
 
         mock_client = MagicMock()
@@ -710,12 +712,13 @@ class TestBenchCommandOrchestrator:
             ChoiceDelta,
         )
 
-        def _make_chunk(content="", usage=None):
+        def _make_chunk(content="", usage=None, finish_reason=None):
             choices = []
-            if content:
+            if content or finish_reason is not None:
                 choices.append(
                     Choice(
-                        delta=ChoiceDelta(content=content),
+                        delta=ChoiceDelta(content=content or None),
+                        finish_reason=finish_reason,
                         index=0,
                     )
                 )
@@ -735,7 +738,7 @@ class TestBenchCommandOrchestrator:
         )
 
         async def _fake_stream(*_args, **_kwargs):
-            yield _make_chunk(content="Hello")
+            yield _make_chunk(content="Hello", finish_reason="stop")
             yield _make_chunk(usage=usage)
 
         mock_client = MagicMock()
