@@ -9,7 +9,7 @@ completion instead of hanging forever:
 """
 
 # Standard
-from typing import Any
+from typing import Protocol
 import select
 import socket
 import time
@@ -77,8 +77,16 @@ def _make_dead_socket() -> socket.socket:
     return s
 
 
+class _CompletionClient(Protocol):
+    """Native connector client subset used to await completions."""
+
+    def event_fd(self) -> int: ...
+
+    def drain_completions(self) -> list[tuple[int, bool, str, list[bool] | None]]: ...
+
+
 def _wait_for_completions(
-    client: Any, count: int, timeout: float = _COMPLETION_TIMEOUT
+    client: _CompletionClient, count: int, timeout: float = _COMPLETION_TIMEOUT
 ) -> list[tuple[int, bool, str, list[bool] | None]]:
     poller = select.poll()
     poller.register(client.event_fd(), select.POLLIN)

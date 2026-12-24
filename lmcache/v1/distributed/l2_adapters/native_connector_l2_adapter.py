@@ -283,7 +283,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                         "that keeps growing without returning to zero points "
                         "at a native completion that never arrived."
                     ),
-                    NativeConnectorL2Adapter.collect_pending_entries_observations,
+                    NativeConnectorL2Adapter._collect_pending_entries_observations,
                 )
 
         # Background demux thread
@@ -492,10 +492,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # Pending-Entry Gauge
     # ---------------------------------------------------------------
 
-    def get_pending_entry_counts(self) -> dict[str, int]:
+    def _get_pending_entry_counts(self) -> dict[str, int]:
         """Entry counts of the pending-state dicts, keyed by dict name.
 
-        Feeds ``collect_pending_entries_observations`` (the
+        Feeds ``_collect_pending_entries_observations`` (the
         ``lmcache_mp.l2_adapter_pending_entries`` gauge callback).  Zero
         counts are included so a backlog draining back to zero stays
         observable.
@@ -512,7 +512,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             }
 
     @classmethod
-    def collect_pending_entries_observations(
+    def _collect_pending_entries_observations(
         cls,
     ) -> list[tuple[int | float, dict[str, object]]]:
         """Aggregate pending-entry counts across live adapters.
@@ -532,7 +532,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             adapters = list(cls._gauge_instances)
         totals: dict[tuple[str, str], int] = {}
         for adapter in adapters:
-            for map_name, count in adapter.get_pending_entry_counts().items():
+            for map_name, count in adapter._get_pending_entry_counts().items():
                 pair = (adapter._type_name, map_name)
                 totals[pair] = totals.get(pair, 0) + count
         observations: list[tuple[int | float, dict[str, object]]] = [

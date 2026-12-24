@@ -824,6 +824,7 @@ class TestNativePluginFactory:
         )
         adapter = create_l2_adapter_from_registry(cfg)
         assert isinstance(adapter, NativeConnectorL2Adapter)
+        assert adapter.report_status()["type"] == "native_plugin"
         adapter.close()
 
     def test_import_error_raises(self, monkeypatch):

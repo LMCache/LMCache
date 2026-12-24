@@ -706,7 +706,7 @@ visible.
 
 | OTel metric name | Prometheus name | Type | Source of truth | Calculation |
 |---|---|---|---|---|
-| `lmcache_mp.l2_adapter_pending_entries` | `lmcache_mp_l2_adapter_pending_entries` | ObservableGauge (attrs: `l2_name`, `map`) | `NativeConnectorL2Adapter.collect_pending_entries_observations()` | `len()` of each pending dict per live adapter at scrape time |
+| `lmcache_mp.l2_adapter_pending_entries` | `lmcache_mp_l2_adapter_pending_entries` | ObservableGauge (attrs: `l2_name`, `map`) | `NativeConnectorL2Adapter._collect_pending_entries_observations()` | `len()` of each pending dict per live adapter at scrape time |
 
 Attributes:
 

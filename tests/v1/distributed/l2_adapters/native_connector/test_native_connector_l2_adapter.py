@@ -44,6 +44,10 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.platform import consume_fd, create_event_notifier
 
+# Importing this sets the process-wide MeterProvider with an
+# InMemoryMetricReader; the pending-entry gauge reports into it.
+from tests.v1.mp_observability.subscribers.metrics.otel_setup import reader as _reader
+
 _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
@@ -79,6 +83,33 @@ def _install_fake_fs_client(
     fake_module = ModuleType("lmcache.lmcache_fs")
     monkeypatch.setattr(fake_module, "LMCacheFSClient", _FakeFSClient, raising=False)
     monkeypatch.setitem(sys.modules, "lmcache.lmcache_fs", fake_module)
+
+
+def _pending_entry_values(l2_name: str) -> dict[str, float]:
+    """Read the pending-entry gauge from the shared OTel reader.
+
+    Args:
+        l2_name: Adapter type name to filter attribute sets by.
+
+    Returns:
+        Mapping of ``map`` attribute name to the current gauge value.
+    """
+    data = _reader.get_metrics_data()
+    values: dict[str, float] = {}
+    if data is None:
+        return values
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.name != "lmcache_mp.l2_adapter_pending_entries":
+                    continue
+                for dp in metric.data.data_points:
+                    if not hasattr(dp, "value"):
+                        continue
+                    attrs = dict(dp.attributes)
+                    if attrs.get("l2_name") == l2_name:
+                        values[str(attrs["map"])] = float(dp.value)
+    return values
 
 
 class _CaptureHandler(logging.Handler):
@@ -1253,7 +1284,9 @@ class TestFSNativeL2AdapterConfig:
         )
         adapter = create_l2_adapter(config)
         try:
-            assert adapter.report_status()["pad_buffers_to_alignment"] is use_odirect
+            status = adapter.report_status()
+            assert status["type"] == "fs_native"
+            assert status["pad_buffers_to_alignment"] is use_odirect
         finally:
             adapter.close()
 
@@ -2070,7 +2103,7 @@ class StalledStoreConnector(MockNativeConnector):
         super().__init__()
         self._held_fids: list[int] = []
 
-    def submit_batch_set(self, keys: list[str], memoryviews: list) -> int:
+    def submit_batch_set(self, keys: list[str], memoryviews: list[memoryview]) -> int:
         del keys, memoryviews
         with self._lock:
             fid = self._next_id
@@ -2096,7 +2129,7 @@ class TestPendingEntriesGauge:
             objs: list[MemoryObj] = [create_memory_obj(size=64) for _ in range(2)]
             adp.submit_store_task(keys, objs)
 
-            assert adp.get_pending_entry_counts() == {
+            assert _pending_entry_values("stalled") == {
                 "pending_ops": 1,
                 "pending_store_sizes": 1,
                 "pending_delete_events": 0,
@@ -2106,7 +2139,7 @@ class TestPendingEntriesGauge:
             assert wait_for_event_fd(adp.get_store_event_fd(), timeout=5.0)
 
             # Zero counts are still reported so a drain is observable.
-            assert adp.get_pending_entry_counts() == {
+            assert _pending_entry_values("stalled") == {
                 "pending_ops": 0,
                 "pending_store_sizes": 0,
                 "pending_delete_events": 0,
@@ -2121,22 +2154,13 @@ class TestPendingEntriesGauge:
         adp_b = NativeConnectorL2Adapter(client_b, _MEMORY_TAGS, type_name="stalled")
         b_closed = False
 
-        def stalled_totals() -> dict[str, int | float]:
-            return {
-                str(attrs["map"]): count
-                for count, attrs in (
-                    NativeConnectorL2Adapter.collect_pending_entries_observations()
-                )
-                if attrs["l2_name"] == "stalled"
-            }
-
         try:
             for adp in (adp_a, adp_b):
                 adp.submit_store_task(
                     [create_object_key(1)], [create_memory_obj(size=64)]
                 )
 
-            assert stalled_totals() == {
+            assert _pending_entry_values("stalled") == {
                 "pending_ops": 2,
                 "pending_store_sizes": 2,
                 "pending_delete_events": 0,
@@ -2144,7 +2168,7 @@ class TestPendingEntriesGauge:
 
             adp_b.close()
             b_closed = True
-            assert stalled_totals() == {
+            assert _pending_entry_values("stalled") == {
                 "pending_ops": 1,
                 "pending_store_sizes": 1,
                 "pending_delete_events": 0,
