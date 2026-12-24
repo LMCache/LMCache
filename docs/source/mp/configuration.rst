@@ -694,11 +694,11 @@ with ``--gds-l1-backend opends``.
 `OpenDS <https://github.com/xnvme/opends>`_ is a vendor-neutral
 accelerator direct storage API modeled on cuFile. Its ``aisio`` backend moves
 data between NVMe and GPU memory by PCIe P2P DMA through xNVMe, with no kernel
-driver in the data path. LMCache needs OpenDS 0.3.0 or
+driver in the data path. LMCache needs OpenDS 0.5.0 or
 later and its ``opends`` Python package, which loads the library. Like cuFile
 it uses a filesystem slab: ``--gds-l1-path`` names an NVMe directory and the
 slab file can share the disk with other data. Unlike cuFile,
-LMCache does not create the slab file (see the note below). OpenDS
+LMCache keeps an existing slab file (see the note below). OpenDS
 registers only ``O_DIRECT`` descriptors, so
 ``--no-gds-l1-use-direct-io`` is rejected.
 
@@ -768,37 +768,31 @@ through openEuler ``libnds.so`` and the ``nds_p2p`` driver
    different one.
 
    The OpenDS stack must run before the LMCache server starts: xNVMe's
-   ``homi`` holds the NVMe controller, ``qublk`` exports the drive for the
-   slab's filesystem, and ``xal-server`` publishes that filesystem's extent
-   index. `Getting started <https://github.com/xnvme/opends/tree/v0.3.0#getting-started>`_
+   ``homi`` holds the NVMe controller, and ``qublk`` exports the drive for
+   the slab's filesystem.
+   `Getting started <https://github.com/xnvme/opends/tree/v0.6.0#getting-started>`_
    in the OpenDS README lists what the machine needs and brings the stack up.
-   The LMCache server takes the two variables that guide sets for an
-   application, ``OPENDS_XAL_SHM`` and ``OPENDS_HOMI_MNT``; the README also
-   describes the other ``OPENDS_*`` settings (IO threads, queue depth, CPU
-   mask). aisio captures the CUDA context current when the slab opens,
-   PyTorch's primary context, and accepts IO from every thread on it.
+   The LMCache server takes the variable that guide sets for an application,
+   ``OPENDS_HOMI_MNT``, and ``--gds-l1-path`` must be on the filesystem
+   mounted there. The README also describes the other ``OPENDS_*`` settings
+   (IO threads, queue depth, CPU mask). aisio captures the CUDA context
+   current when the slab opens, PyTorch's primary context, and accepts IO
+   from every thread on it.
 
-   aisio reads through the extent index that ``xal-server`` takes when it
-   starts, and blocks allocated later are not in it. LMCache therefore opens
-   an existing slab and never creates or resizes one. Preallocate
-   ``<path>/lmcache_gds_slab.bin`` at the size of ``--l1-size-gb`` before the
-   step of that guide that starts ``xal-server``, or restart ``xal-server``
-   afterwards. The slab stays usable across restarts until its size changes.
-   With the drive mounted at ``/mnt/nvme``:
+   LMCache creates ``<path>/lmcache_gds_slab.bin`` when it is missing, and
+   resizes an existing slab to ``--l1-size-gb`` without emptying it, unlike
+   the other file backends. The cached objects of an earlier run are not
+   restored. aisio writes by DMA only into blocks that hold data, and the
+   first write to a block goes through the kernel-mounted filesystem. A kept
+   slab keeps the DMA path for the blocks that an earlier run wrote. OpenDS
+   takes a lease on the slab, so the server must own the file or hold
+   ``CAP_LEASE``. With the drive mounted at ``/mnt/nvme`` and the stack up:
 
    .. code-block:: bash
 
-      # before xal-server starts
-      fallocate -l 100G /mnt/nvme/lmcache/lmcache_gds_slab.bin
-
-      # with the stack up
-      export OPENDS_XAL_SHM=/xal_dev0 OPENDS_HOMI_MNT=/mnt/nvme
+      export OPENDS_HOMI_MNT=/mnt/nvme
       lmcache server --l1-size-gb 100 --eviction-policy LRU \
           --gds-l1-path /mnt/nvme/lmcache --gds-l1-backend opends
-
-   This is a limit of the current OpenDS release. Once OpenDS resolves the
-   extents of a file when the file is used, LMCache can create the slab
-   itself, as it does for the other file backends.
 
 .. list-table::
    :header-rows: 1
