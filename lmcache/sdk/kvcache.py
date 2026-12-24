@@ -6,6 +6,9 @@ SDK for retrieving and storing KV cache tensors.
 # Future
 from __future__ import annotations
 
+# Standard
+from contextlib import ExitStack
+
 # First Party
 from lmcache.sdk.context import LMCacheSDKCacheKind, LMCacheSDKContext
 from lmcache.v1.common.logging import init_logger
@@ -42,5 +45,8 @@ def connect(
         timeout=timeout,
         engine_id=engine_id,
     )
-    ctx.register_caches()
+    with ExitStack() as cleanup:
+        cleanup.callback(ctx.close)
+        ctx.register_caches()
+        cleanup.pop_all()
     return ctx
