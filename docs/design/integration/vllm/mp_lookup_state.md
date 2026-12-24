@@ -35,10 +35,33 @@ Each server runs its own chain; no server waits for another's ack.
        (lookup result = 0, final)                            NEEDS_REQUERY ─┘
 ```
 
-When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
-Each server that reported more than the minimum gets a `free_lookup_locks` for
-`[min, hits)`, because those chunks are locked but will never be retrieved.
-`get_full_hit_tokens()` is the minimum of the servers' attention coverage.
+Hits are reported in tokens. TP shards reuse the shortest reported prefix,
+rounded down to a full chunk if the hits differ. Each server releases any
+unused tail, excluding the prefix already covered by the engine.
+`get_full_hit_tokens()` reports advisory attention coverage.
+
+## Pipeline stages
+
+Each pipeline stage has a separate model namespace. With identical hits all
+stages can restore that prefix. If only partial tails differ, each stage
+already holds the same full chunks, so only the extra tails are released.
+
+A stage serving three chunks may hold recurrent state only at chunk three.
+If its peer serves two, reusing two without another lookup would be unsafe.
+For token lookups from zero with at least one full chunk in common, a
+stage that already holds the exact shorter boundary keeps its read lock.
+The other stages release their original reads and enter `RELEASING`.
+After those releases succeed, the scheduler retries only those stages at
+the shorter whole prefix. It polls each new acknowledgement before
+querying that stage. The request ID, token bytes, stage namespace and
+cache salt stay unchanged.
+
+Reuse requires an exact hit at the requested boundary on every stage.
+Failed releases, ineligible requests and a second mismatch yield zero.
+An interrupted pipeline lookup releases confirmed reads above the
+engine-covered prefix, including a read retained during a retry.
+The connector never guesses the range of an unanswered stage.
+The usual deadline and late-reply rules apply.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.
@@ -117,8 +140,9 @@ The scheduler thread calls everything else.
   or session TTL): a lookup whose result was never queried is abandoned
   (`StorageManager.abandon_prefetch_task`), which releases its read locks
   unless they are older than the read-lock TTL. A lookup whose result was
-  queried is not covered: if the request is aborted before its retrieve or
-  FREE_LOOKUP_LOCKS, its locks still expire with the TTL.
+  queried is not covered by session destruction. The pipeline lookup
+  requests releases for known results when interrupted. Replies arriving
+  after close and releases overtaken by END_SESSION still rely on the TTL.
 - A request id reused while the old state still has a QUERY_PREFETCH_STATUS
   in flight can let that query consume the new lookup's job. Connector paths
   reuse an id only after the old lookup resolved, so this does not occur

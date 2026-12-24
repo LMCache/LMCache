@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -19,7 +19,10 @@ import torch
 from lmcache import torch_dev
 from lmcache.integration.request_telemetry.factory import RequestTelemetryFactory
 from lmcache.integration.vllm.experimental import dispatch
-from lmcache.integration.vllm.mp_lookup_state import LookupState
+from lmcache.integration.vllm.mp_lookup_state import (
+    LookupState,
+    _PipelineLookupState,
+)
 from lmcache.integration.vllm.mp_server_launcher import (
     maybe_start_mp_server_from_url,
     wait_for_mp_server_from_url,
@@ -452,12 +455,20 @@ class ParallelStrategy:
     @property
     def kv_tp_size(self) -> int:
         """Tensor-parallel size as seen from a single LMCache server."""
-        return self.tp_size // self.n_servers
+        return min(self.tp_size, self.ranks_per_server)
 
     @property
     def ranks_per_server(self) -> int:
         """Workers assigned to one MP server in a contiguous rank block."""
         return max(1, self.vllm_world_size // self.n_servers)
+
+
+def _server_model_name(model: str, strategy: ParallelStrategy, index: int) -> str:
+    """Keep stage-local ranks distinct even when MP servers share storage."""
+    if strategy.n_servers == 1 or strategy.pp_size == 1:
+        return model
+    partition = os.environ.get("VLLM_PP_LAYER_PARTITION") or "auto"
+    return f"{model}#pp={strategy.pp_size}:{partition}:stage={index}"
 
 
 def _normalize_adapter_init_args(
@@ -686,6 +697,10 @@ class LMCacheMPSchedulerAdapter:
         self.model_name = model_name
         self.engine_id = engine_id
         self.parallel_strategy = parallel_strategy
+        self._server_models = {
+            url: _server_model_name(model_name, parallel_strategy, index)
+            for index, url in enumerate(self._server_urls)
+        }
         self._snapshot_scheduler_id = uuid.uuid4().hex
         self._snapshot_sequence = 0
 
@@ -773,7 +788,7 @@ class LMCacheMPSchedulerAdapter:
                 self._kv_event_subscriptions[url] = MPKVEventSubscriber(
                     client,
                     self.instance_id,
-                    self.model_name,
+                    self._server_models[url],
                     partial(self._drain_kv_event_updates, url),
                 )
             self._ensure_heartbeat_started()
@@ -912,7 +927,12 @@ class LMCacheMPSchedulerAdapter:
 
         # Do not wait for the acknowledgement here: that is a full server
         # round trip on the scheduler thread.
-        lookup = LookupState(
+        lookup_factory = (
+            partial(_PipelineLookupState, stage_models=self._server_models)
+            if self.parallel_strategy.pp_size > 1 and len(self.req_clients) > 1
+            else LookupState
+        )
+        lookup = lookup_factory(
             key,
             self.req_clients,
             tp_size=self.tp_size,
@@ -1111,9 +1131,13 @@ class LMCacheMPSchedulerAdapter:
             request_configs=request_configs,
         ).no_worker_id_version()
         for url in self._server_urls:
-            self.req_clients[url].free_lookup_locks(
-                base_key, self.tp_size, extra_ranges
+            model = self._server_models[url]
+            key = (
+                base_key
+                if model == base_key.model_name
+                else replace(base_key, model_name=model)
             )
+            self.req_clients[url].free_lookup_locks(key, self.tp_size, extra_ranges)
 
     def end_session(self, request_id: str) -> None:
         """
@@ -1158,7 +1182,7 @@ class LMCacheMPSchedulerAdapter:
 
         for url in self._server_urls:
             self.req_clients[url].report_block_allocation(
-                os.getpid(), self.model_name, records
+                os.getpid(), self._server_models[url], records
             )
 
     def report_request_snapshot(
@@ -1186,8 +1210,13 @@ class LMCacheMPSchedulerAdapter:
             scheduling_policy=scheduling_policy,
             requests=requests,
         )
-        for client in self.req_clients.values():
-            client.report_request_snapshot(snapshot)
+        for url, client in self.req_clients.items():
+            model = self._server_models[url]
+            client.report_request_snapshot(
+                snapshot
+                if model == self.model_name
+                else replace(snapshot, model_name=model)
+            )
         return True
 
     # Helper functions
@@ -1525,7 +1554,11 @@ class LMCacheMPWorkerAdapter:
         # Prevents re-reporting the same ID after drain clears tracking sets.
         self._returned_finished: set[str] = set()
 
-        self.model_name = model_name
+        self.model_name = _server_model_name(
+            model_name,
+            parallel_strategy,
+            parallel_strategy.vllm_worker_id // parallel_strategy.ranks_per_server,
+        )
         self.parallel_strategy = parallel_strategy
 
         # Read chunk size from lmcache
