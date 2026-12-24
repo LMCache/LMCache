@@ -72,6 +72,39 @@ def _native_client_target(
 class TestRESPL2AdapterFromDict:
     """Env var fallbacks through ``from_dict`` and the real adapter factory."""
 
+    def test_factory_passes_resp_type_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The factory labels the adapter ``resp`` for status and metrics."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import native_connector_l2_adapter
+
+        captured: dict[str, object] = {}
+
+        class FakeClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+
+        fake_module = ModuleType("lmcache.lmcache_redis")
+        fake_module.LMCacheRedisClient = FakeClient  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "lmcache.lmcache_redis", fake_module)
+
+        def _fake_adapter(
+            client: object, memory_tags: object, **kwargs: object
+        ) -> tuple[str, object]:
+            del memory_tags
+            captured.update(kwargs)
+            return ("wrapped", client)
+
+        monkeypatch.setattr(
+            native_connector_l2_adapter,
+            "NativeConnectorL2Adapter",
+            _fake_adapter,
+        )
+        config = _parse({"type": "resp", "host": "redis.local", "port": 6379})
+        create_l2_adapter_from_registry(config)
+        assert captured["type_name"] == "resp"
+
     @pytest.mark.parametrize(
         "spec, expected",
         [

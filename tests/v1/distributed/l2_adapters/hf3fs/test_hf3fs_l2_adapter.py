@@ -21,9 +21,11 @@ Runtime test gating:
 # Standard
 from collections.abc import Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 import os
 import shutil
+import sys
 import time
 import uuid
 
@@ -366,7 +368,7 @@ def hf3fs_l2_adapter(hf3fs_native_client):
     adapter = NativeConnectorL2Adapter(
         client,
         _MEMORY_TAGS,
-        type_name="Hf3fsL2Adapter",
+        type_name="hf3fs",
     )
     # Closing only the client leaves the demux thread running, and it can
     # abort the interpreter at exit.
@@ -772,7 +774,7 @@ class TestHf3fsAdapterFactory:
             adapter = NativeConnectorL2Adapter(
                 client,
                 _MEMORY_TAGS,
-                type_name="Hf3fsL2Adapter",
+                type_name="hf3fs",
             )
             assert adapter is not None
         finally:
@@ -801,6 +803,52 @@ class TestHf3fsAdapterFactory:
 
         with pytest.raises(RuntimeError, match="requires the C\\+\\+ extension"):
             _create_hf3fs_l2_adapter(config)
+
+    def test_factory_passes_hf3fs_type_name(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The factory labels the adapter ``hf3fs`` for status and metrics."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import native_connector_l2_adapter
+
+        class _FakeHf3fsClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+
+        fake_module = ModuleType("lmcache.lmcache_hf3fs")
+        fake_module.LMCacheHf3fsClient = _FakeHf3fsClient  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "lmcache.lmcache_hf3fs", fake_module)
+
+        captured: dict[str, Any] = {}
+
+        def _fake_adapter(
+            client: object, memory_tags: object, **kwargs: Any
+        ) -> tuple[str, object]:
+            del memory_tags
+            captured.update(kwargs)
+            return ("wrapped", client)
+
+        monkeypatch.setattr(
+            native_connector_l2_adapter,
+            "NativeConnectorL2Adapter",
+            _fake_adapter,
+        )
+        base_dir = tmp_path / "a"
+        base_dir.mkdir()
+        config = Hf3fsL2AdapterConfig.from_dict(
+            {
+                "mount_point": str(tmp_path),
+                "base_paths": str(base_dir),
+                "num_workers": 2,
+            }
+        )
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.hf3fs_l2_adapter import (
+            _create_hf3fs_l2_adapter,
+        )
+
+        _create_hf3fs_l2_adapter(config)
+        assert captured["type_name"] == "hf3fs"
 
 
 # =============================================================================

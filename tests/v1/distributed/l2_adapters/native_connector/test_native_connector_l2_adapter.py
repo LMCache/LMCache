@@ -38,10 +38,15 @@ from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
 from lmcache.v1.platform import consume_fd, create_event_notifier
+
+# Importing this sets the process-wide MeterProvider with an
+# InMemoryMetricReader; the pending-entry gauge reports into it.
+from tests.v1.mp_observability.subscribers.metrics.otel_setup import reader as _reader
 
 _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
@@ -78,6 +83,33 @@ def _install_fake_fs_client(
     fake_module = ModuleType("lmcache.lmcache_fs")
     monkeypatch.setattr(fake_module, "LMCacheFSClient", _FakeFSClient, raising=False)
     monkeypatch.setitem(sys.modules, "lmcache.lmcache_fs", fake_module)
+
+
+def _pending_entry_values(l2_name: str) -> dict[str, float]:
+    """Read the pending-entry gauge from the shared OTel reader.
+
+    Args:
+        l2_name: Adapter type name to filter attribute sets by.
+
+    Returns:
+        Mapping of ``map`` attribute name to the current gauge value.
+    """
+    data = _reader.get_metrics_data()
+    values: dict[str, float] = {}
+    if data is None:
+        return values
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.name != "lmcache_mp.l2_adapter_pending_entries":
+                    continue
+                for dp in metric.data.data_points:
+                    if not hasattr(dp, "value"):
+                        continue
+                    attrs = dict(dp.attributes)
+                    if attrs.get("l2_name") == l2_name:
+                        values[str(attrs["map"])] = float(dp.value)
+    return values
 
 
 class _CaptureHandler(logging.Handler):
@@ -1252,7 +1284,9 @@ class TestFSNativeL2AdapterConfig:
         )
         adapter = create_l2_adapter(config)
         try:
-            assert adapter.report_status()["pad_buffers_to_alignment"] is use_odirect
+            status = adapter.report_status()
+            assert status["type"] == "fs_native"
+            assert status["pad_buffers_to_alignment"] is use_odirect
         finally:
             adapter.close()
 
@@ -2050,3 +2084,96 @@ class TestPadBuffersToAlignment:
             assert adp_padded.get_usage().total_bytes_used == 4096
         finally:
             adp_padded.close()
+
+
+# =============================================================================
+# Pending-Entries Gauge Tests
+# =============================================================================
+
+
+class StalledStoreConnector(MockNativeConnector):
+    """Mock whose store submissions stay pending until ``release()``.
+
+    Lets tests observe non-zero pending-map counts deterministically:
+    the base mock pushes its completion inside ``submit_batch_set``, so
+    the demux thread drains it before the test can look.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._held_fids: list[int] = []
+
+    def submit_batch_set(self, keys: list[str], memoryviews: list[memoryview]) -> int:
+        del keys, memoryviews
+        with self._lock:
+            fid = self._next_id
+            self._next_id += 1
+            self._held_fids.append(fid)
+        return fid
+
+    def release(self) -> None:
+        """Push a success completion for every held store submission."""
+        with self._lock:
+            held = list(self._held_fids)
+            self._held_fids.clear()
+        for fid in held:
+            self._push_completion(fid, True, "", None)
+
+
+class TestPendingEntriesGauge:
+    def test_counts_rise_and_drain_to_zero(self) -> None:
+        client = StalledStoreConnector()
+        adp = NativeConnectorL2Adapter(client, _MEMORY_TAGS, type_name="stalled")
+        try:
+            keys = [create_object_key(i) for i in range(2)]
+            objs: list[MemoryObj] = [create_memory_obj(size=64) for _ in range(2)]
+            adp.submit_store_task(keys, objs)
+
+            assert _pending_entry_values("stalled") == {
+                "pending_ops": 1,
+                "pending_store_sizes": 1,
+                "pending_delete_events": 0,
+            }
+
+            client.release()
+            assert wait_for_event_fd(adp.get_store_event_fd(), timeout=5.0)
+
+            # Zero counts are still reported so a drain is observable.
+            assert _pending_entry_values("stalled") == {
+                "pending_ops": 0,
+                "pending_store_sizes": 0,
+                "pending_delete_events": 0,
+            }
+        finally:
+            adp.close()
+
+    def test_aggregation_sums_same_type_and_skips_closed(self) -> None:
+        client_a = StalledStoreConnector()
+        client_b = StalledStoreConnector()
+        adp_a = NativeConnectorL2Adapter(client_a, _MEMORY_TAGS, type_name="stalled")
+        adp_b = NativeConnectorL2Adapter(client_b, _MEMORY_TAGS, type_name="stalled")
+        b_closed = False
+
+        try:
+            for adp in (adp_a, adp_b):
+                adp.submit_store_task(
+                    [create_object_key(1)], [create_memory_obj(size=64)]
+                )
+
+            assert _pending_entry_values("stalled") == {
+                "pending_ops": 2,
+                "pending_store_sizes": 2,
+                "pending_delete_events": 0,
+            }
+
+            adp_b.close()
+            b_closed = True
+            assert _pending_entry_values("stalled") == {
+                "pending_ops": 1,
+                "pending_store_sizes": 1,
+                "pending_delete_events": 0,
+            }
+        finally:
+            adp_a.close()
+            if not b_closed:
+                adp_b.close()
