@@ -87,8 +87,8 @@ Validated models
       **Engine documentation:**
       `MiniMax-M2 SGLang cookbook
       <https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M2>`_,
-      `MiniMax M2.5/M2.1/M2 usage guide
-      <https://docs.sglang.io/docs/basic_usage/minimax_m2>`_.
+      `MiniMax-M2.5 SGLang cookbook
+      <https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M2.5>`_.
 
       **Status:** Not validated with LMCache.
 
