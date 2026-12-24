@@ -421,6 +421,13 @@ def test_list_keys_endpoint_filters_and_paginates():
         assert l2["total"] == 1
         assert [p["backend"] for p in l2["keys"][0]["placements"]] == ["fs"]
 
+        for name in ("lmcache_server_id", "instance_id"):
+            for server, total in (("node-a", 2), ("node-b", 0)):
+                listed = client.get("/directory/keys", params={name: server}).json()
+                assert listed["total"] == total
+        two_servers = {"lmcache_server_id": "node-a", "instance_id": "node-b"}
+        assert client.get("/directory/keys", params=two_servers).status_code == 422
+
         page = client.get("/directory/keys", params={"offset": 1, "limit": 1}).json()
         assert page["total"] == 2
         assert len(page["keys"]) == 1

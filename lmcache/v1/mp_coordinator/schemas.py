@@ -10,16 +10,18 @@ This module holds HTTP models only.
 """
 
 # Standard
-from typing import Annotated
+from typing import Annotated, Any
 import base64
 import ipaddress
 
 # Third Party
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     Field,
     StringConstraints,
+    computed_field,
     field_validator,
     model_validator,
 )
@@ -117,7 +119,61 @@ def decode_tokens(tokens_b64: str) -> np.ndarray:
     return np.frombuffer(raw, dtype="<u4").astype(np.uint64)
 
 
-class RegisterRequest(BaseModel):
+#: The names a request may use for an MP server's id. ``instance_id`` is the old
+#: one; the server's own API uses it for an engine worker.
+_SERVER_ID_NAMES = AliasChoices("lmcache_server_id", "instance_id")
+
+
+class _ServerRequest(BaseModel):
+    """A request that names one MP server.
+
+    Attributes:
+        instance_id: The server's id, sent as ``lmcache_server_id`` or as
+            ``instance_id``.
+    """
+
+    instance_id: str = Field(validation_alias=_SERVER_ID_NAMES)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_two_server_ids(cls, data: Any) -> Any:
+        """Reject a body whose two names hold different ids (surfaced as 422).
+
+        Args:
+            data: The raw request body.
+
+        Returns:
+            The unchanged body.
+
+        Raises:
+            ValueError: The names disagree, so the target is ambiguous.
+        """
+        if (
+            isinstance(data, dict)
+            and {"lmcache_server_id", "instance_id"} <= set(data)
+            and data["lmcache_server_id"] != data["instance_id"]
+        ):
+            raise ValueError("lmcache_server_id and instance_id differ")
+        return data
+
+
+class _ServerReply(BaseModel):
+    """A reply about one MP server, which carries the id under both names.
+
+    Attributes:
+        instance_id: The server's id under its old name.
+    """
+
+    instance_id: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def lmcache_server_id(self) -> str:
+        """The server's id."""
+        return self.instance_id
+
+
+class RegisterRequest(_ServerRequest):
     """Body of a ``POST /instances`` registration request.
 
     Attributes:
@@ -141,7 +197,9 @@ class RegisterRequest(BaseModel):
             Optional -- 0 when P2P is disabled.
     """
 
-    instance_id: Annotated[str, StringConstraints(strip_whitespace=True)] = ""
+    instance_id: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(
+        default="", validation_alias=_SERVER_ID_NAMES
+    )
     ip: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     http_port: int = Field(ge=1, le=65535)
     metadata: dict[str, str] = Field(default_factory=dict)
@@ -166,7 +224,7 @@ class RegisterRequest(BaseModel):
         return _validate_instance_host(value)
 
 
-class RegisterResponse(BaseModel):
+class RegisterResponse(_ServerReply):
     """Reply to a successful ``POST /instances``.
 
     Attributes:
@@ -174,18 +232,15 @@ class RegisterResponse(BaseModel):
         re_registered: ``True`` if this replaced an existing registration.
     """
 
-    instance_id: str
     re_registered: bool
 
 
-class HeartbeatResponse(BaseModel):
+class HeartbeatResponse(_ServerReply):
     """Reply to a successful ``PUT /instances/{id}/heartbeat``.
 
     Attributes:
         instance_id: The instance whose heartbeat was recorded.
     """
-
-    instance_id: str
 
 
 # -- Quota management --------------------------------------------------------
@@ -310,7 +365,7 @@ class ModuleMemoryStatus(BaseModel):
     usage_ratio: float | None = None
 
 
-class InstanceMemoryStatus(BaseModel):
+class InstanceMemoryStatus(_ServerReply):
     """One MP server's memory compartments.
 
     Attributes:
@@ -324,7 +379,6 @@ class InstanceMemoryStatus(BaseModel):
             Shared pools are reported at the fleet level instead.
     """
 
-    instance_id: str
     registered: bool
     declared_capacity: bool
     modules: list[ModuleMemoryStatus] = Field(default_factory=list)
@@ -705,7 +759,7 @@ class BlendLookupResponse(BaseModel):
     matches: list[BlendMatchModel] = Field(default_factory=list)
 
 
-class PrefetchRequest(KeysOrTokensRequest):
+class PrefetchRequest(_ServerRequest, KeysOrTokensRequest):
     """Body of ``POST /cache/prefetches`` on the coordinator.
 
     Asks the coordinator to warm one MP server's L1 with the named chunks, in
@@ -719,7 +773,6 @@ class PrefetchRequest(KeysOrTokensRequest):
         engine_id: Optional layout registration to select on that server.
     """
 
-    instance_id: str
     engine_id: str | None = None
 
     @model_validator(mode="after")
@@ -742,7 +795,7 @@ class PrefetchRequest(KeysOrTokensRequest):
         return self
 
 
-class PrefetchResponse(BaseModel):
+class PrefetchResponse(_ServerReply):
     """Reply to ``POST /cache/prefetches`` on the coordinator.
 
     Attributes:
@@ -755,7 +808,6 @@ class PrefetchResponse(BaseModel):
             sequence was shorter than one chunk).
     """
 
-    instance_id: str
     request_id: str = ""
     chunks: int = 0
     status: str
@@ -816,7 +868,7 @@ class PinListResponse(BaseModel):
     pins: list[PinnedKeyInfo] = Field(default_factory=list)
 
 
-class DeleteRequest(KeysOrTokensRequest):
+class DeleteRequest(_ServerRequest, KeysOrTokensRequest):
     """Body of ``POST /cache/delete`` on the coordinator.
 
     Content is named in either form of :class:`KeysOrTokensRequest`; the
@@ -834,7 +886,6 @@ class DeleteRequest(KeysOrTokensRequest):
             token form. An empty list requests exact matching.
     """
 
-    instance_id: str
     tier: Tier = Tier.ALL
     force: bool = False
     optional_tags: list[Annotated[str, StringConstraints(min_length=1)]] = Field(
@@ -856,7 +907,7 @@ class DeleteRequest(KeysOrTokensRequest):
         return self
 
 
-class DeleteResponse(BaseModel):
+class DeleteResponse(_ServerReply):
     """Reply to ``POST /cache/delete`` on the coordinator.
 
     Attributes:
@@ -872,7 +923,6 @@ class DeleteResponse(BaseModel):
         status: ``"deleted"`` / ``"noop"``.
     """
 
-    instance_id: str
     requested: int = 0
     affected: int = 0
     skipped: int = 0
