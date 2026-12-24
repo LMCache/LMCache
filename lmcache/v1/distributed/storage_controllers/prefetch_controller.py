@@ -1318,8 +1318,14 @@ class PrefetchController(StorageControllerInterface):
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
     ) -> None:
-        """Create the in-flight prefetch request and start the lookup phase"""
+        """Start eligible lookups, keeping hits from tiers that can serve them.
+
+        Each accepted lookup can acquire L2 locks. Keep polling it even if
+        another adapter rejects submission. If all adapters reject the
+        lookup, finish from L1.
+        """
         request = _build_request(request_id, spec)
+        # Register before locking so a failed start can release the L1 hits.
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
         self._lock_l1_keys(request)
@@ -1331,30 +1337,32 @@ class PrefetchController(StorageControllerInterface):
             if self._is_l2_eligible(request, adapter_idx)
         }
 
-        # No eligible L2 adapter, or no L2 result could change the plan: serve
-        # from L1 alone, on this thread. The request was registered before
-        # locking so a failed start can be aborted; retire it here like
-        # _advance_request does.
-        if not active_adapters or not _needs_l2_lookup(
+        if active_adapters and _needs_l2_lookup(
             request.key_groups,
             request.key_states.l1_locked_keys,
             request.fetching_policy,
         ):
+            # P2P requires equal-length rows, so submit the full key groups.
+            for adapter_idx, adapter in active_adapters.items():
+                try:
+                    task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
+                # Isolate each plugin call in the controller's background
+                # loop. Adapters do not share a submission exception type.
+                except Exception:
+                    logger.exception(
+                        "L2 adapter %d rejected lookup for prefetch request %d",
+                        adapter_idx,
+                        request_id,
+                    )
+                    continue
+                request.inflight_lookup_tasks[adapter_idx] = task_id
+
+        if not request.inflight_lookup_tasks:
             self._report_lookup_finished(request)
             self._plan_load(request, {})
             self._finish_request(request)
             self._retire_request(request)
             return
-
-        # TODO(ApostaC): Here, we submit the full keys to L2 adapters.
-        # In the future, we can do `All keys - L1 hit keys` to reduce the
-        # L2 lookup overhead.
-        # However, for P2P case, this will require the storage manager to
-        # support unequal length of key groups. We left this as future refactor
-        # TODOs.
-        for adapter_idx, adapter in active_adapters.items():
-            task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
-            request.inflight_lookup_tasks[adapter_idx] = task_id
 
         self._event_bus.publish(
             Event(

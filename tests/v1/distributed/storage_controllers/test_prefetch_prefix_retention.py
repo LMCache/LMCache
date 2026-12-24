@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
+from unittest.mock import patch
 
 # Third Party
 import pytest
@@ -41,6 +42,9 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
+from tests.v1.distributed.utils import wait_until
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 
@@ -185,6 +189,79 @@ def resident_keys(manager: DramL1Manager, keys: list[ObjectKey]) -> set[ObjectKe
     released = manager.finish_read(present)
     assert all(result == L1Error.SUCCESS for result in released.values())
     return set(present)
+
+
+@pytest.mark.parametrize(
+    ("adapter_count", "failures", "error"),
+    [
+        (2, (1,), RuntimeError),
+        (2, (0,), OSError),
+        (2, (0, 1), ValueError),
+        (2, (0,), TypeError),
+        (3, (1,), TypeError),
+    ],
+    ids=["last", "first", "all", "unexpected_first", "unexpected_middle"],
+)
+@pytest.mark.parametrize("lock_mode", [PrefetchLockMode.NO_LOCK, PrefetchLockMode.LOCK])
+def test_failed_lookup_submission_preserves_available_prefix(
+    adapter_count: int,
+    failures: tuple[int, ...],
+    error: type[Exception],
+    lock_mode: PrefetchLockMode,
+) -> None:
+    """Retain the available prefix and return every healthy adapter's locks."""
+    groups = make_groups((0,))
+    keys = groups[0].keys
+    events: list[Event] = []
+    with ExitStack() as stack:
+        bus = init_event_bus(EventBusConfig(enabled=True))
+        stack.callback(init_event_bus, EventBusConfig(enabled=False))
+        stack.callback(bus.stop)
+        bus.subscribe(EventType.L2_PREFETCH_LOOKUP_SUBMITTED, events.append)
+        bus.start()
+        # Stop the controller before closing any adapter it may still poll.
+        adapter_stack = stack.enter_context(ExitStack())
+        cache = stack.enter_context(cache_context())
+        controller = cache.controller
+        seed_l1(cache.managers[0], keys[:1])
+        adapters = [cache.adapter]
+        for index in range(1, adapter_count):
+            config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+            other = MockL2Adapter(config)
+            adapter_stack.callback(other.close)
+            controller.add_adapter(
+                index, other, L2AdapterDescriptor(index=index, config=config)
+            )
+            adapters.append(other)
+        for index, adapter in enumerate(adapters):
+            if index in failures:
+                stack.enter_context(
+                    patch.object(
+                        adapter,
+                        "submit_lookup_and_lock_2d_task",
+                        side_effect=error("lookup submission failed"),
+                    )
+                )
+            else:
+                seed_l2(adapter, keys)
+        result = prefetch(controller, PrefetchTaskSpec(groups, lock_mode=lock_mode))
+
+        assert result.l1_hit_count == 1
+        accepted = adapter_count - len(failures)
+        expected = keys if accepted else keys[:1]
+        assert result.l2_hit_count == len(expected) - 1
+        manager = cache.managers[0]
+        if lock_mode == PrefetchLockMode.LOCK:
+            assert set(result.l1_owners) == set(expected)
+            assert not any(manager.is_key_evictable(key) for key in expected)
+            manager.finish_read(expected)
+        assert all(manager.is_key_evictable(key) for key in expected)
+        assert wait_until(
+            lambda: all(a.debug_get_locked_key_count() == 0 for a in adapters)
+        )
+    assert [event.metadata["adapter_count"] for event in events] == (
+        [accepted] if accepted else []
+    )
 
 
 @pytest.mark.parametrize(
