@@ -125,7 +125,7 @@ class RuntimePluginLauncher:
             env["PYTHONUNBUFFERED"] = "1"
 
             proc = subprocess.Popen(
-                [interpreter, str(file)],
+                [*interpreter, str(file)],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -135,7 +135,7 @@ class RuntimePluginLauncher:
             logger.info(
                 "Launched runtime plugin: %s with %s",
                 file,
-                interpreter,
+                " ".join(interpreter),
             )
 
             # Start thread to capture output continuously
@@ -145,16 +145,29 @@ class RuntimePluginLauncher:
         except Exception as e:
             logger.error("Failed to launch plugin %s: %s", file, e)
 
-    def _get_interpreter(self, file: Path) -> str:
-        """Get interpreter from first line comment"""
-        interpreters = []
+    def _get_interpreter(self, file: Path) -> list[str]:
+        """Get the interpreter command for a plugin file.
+
+        The shebang is split the way the Linux kernel does it: an interpreter
+        path, then everything after it as at most one argument.
+
+        Args:
+            file: Plugin file whose first line may be a shebang.
+
+        Returns:
+            The interpreter path, followed by the shebang argument if any.
+
+        Raises:
+            ValueError: If the file type is not supported or no interpreter exists.
+        """
+        candidates: list[list[str]] = []
         try:
             with open(file, "r", encoding="utf-8") as f:
                 first_line = f.readline().strip()
                 if first_line.startswith("#!"):
-                    # Extract interpreter
-                    interpreter_str = first_line[2:].strip()
-                    interpreters.append(interpreter_str)
+                    shebang = first_line[2:].split(None, 1)
+                    if shebang:
+                        candidates.append(shebang)
         except Exception as e:
             logger.error(
                 "Error reading interpreter from runtime plugin file %s - "
@@ -162,25 +175,32 @@ class RuntimePluginLauncher:
                 file,
                 e,
             )
-            pass
 
         # Fallback to default interpreters
         if file.suffix == ".py":
-            interpreters.append("python")
-            interpreters.append("python3")
+            candidates.append(["python"])
+            candidates.append(["python3"])
         elif file.suffix == ".sh":
-            interpreters.append("bash")
+            candidates.append(["bash"])
         else:
             raise ValueError(f"Plugin type {file.suffix} not supported ")
 
         # Try each interpreter until we find one that exists
-        for interpreter in interpreters:
-            interpreter = interpreter.strip()
+        for interpreter, *argument in candidates:
             resolved_interpreter = shutil.which(interpreter)
-            if resolved_interpreter:
-                return resolved_interpreter
+            if not resolved_interpreter:
+                continue
+            # env itself always exists, so check the program it is asked to run
+            if (
+                argument
+                and Path(interpreter).name == "env"
+                and not argument[0].startswith("-")
+                and not shutil.which(argument[0])
+            ):
+                continue
+            return [resolved_interpreter, *argument]
 
-        raise ValueError(f"No valid interpreter found for {file} from {interpreters}")
+        raise ValueError(f"No valid interpreter found for {file} from {candidates}")
 
     def _capture_plugin_output(self, proc: subprocess.Popen, plugin_name: str):
         """Continuously capture and log plugin output"""
