@@ -865,10 +865,14 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-policy``
      - *required*
      - Eviction policy.
-       Choices: ``LRU``, ``ARC``, ``IsolatedLRU``, ``noop``.
+       Choices: ``LRU``, ``FIFO``, ``ARC``, ``ComputeAware``, ``IsolatedLRU``, ``noop``.
        ``ARC`` adaptively balances recently created keys and frequently
        accessed keys. It keeps key-only ghost history for completed policy
        evictions; no KV data is retained in the ghost lists.
+       ``ComputeAware`` tracks parent-child prefix links so only deepest
+       resident leaf chunks are eligible candidates, scoring leaves by linear
+       prefix-depth recomputation cost over per-request logical recency to
+       avoid mid-prefix eviction holes.
        Use ``noop`` for buffer-only mode where L1 acts as a pure
        write buffer (data is deleted from L1 after L2 store).
        ``IsolatedLRU`` maintains one LRU list per ``cache_salt``

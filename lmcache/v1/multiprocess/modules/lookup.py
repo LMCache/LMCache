@@ -14,6 +14,8 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    CHUNK_POSITION_ATTRIBUTE,
+    PARENT_CHUNK_HASH_ATTRIBUTE,
     L1ManagerId,
     ObjectKey,
     PrefetchHandle,
@@ -579,15 +581,24 @@ class LookupModule(DiscoverableModule, EngineModule):
         # Only sets an event: the callback runs on the prefetch controller's
         # thread, or on this one when the request is served from L1 alone.
         finished = threading.Event()
+        key_groups = ipc_key_to_grouped_object_keys(
+            key,
+            suffix_hashes,
+            list(range(attn_desc.num_object_groups)),
+            group_layout_descs,
+            attn_desc,
+            shard_replication_desc,
+        )
+        for row in key_groups:
+            for idx, obj_key in enumerate(row.keys):
+                pos = start_chunk + idx
+                obj_key.extra_attributes[CHUNK_POSITION_ATTRIBUTE] = pos
+                if pos > 0:
+                    obj_key.extra_attributes[PARENT_CHUNK_HASH_ATTRIBUTE] = (
+                        chunk_hashes[pos - 1]
+                    )
         spec = PrefetchTaskSpec(
-            key_groups=ipc_key_to_grouped_object_keys(
-                key,
-                suffix_hashes,
-                list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
-            ),
+            key_groups=key_groups,
             on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(

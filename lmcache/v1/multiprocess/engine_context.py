@@ -13,7 +13,9 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    CHUNK_POSITION_ATTRIBUTE,
     DEFAULT_SHARD_REPLICATION_DESC,
+    PARENT_CHUNK_HASH_ATTRIBUTE,
     REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
     L1ManagerId,
@@ -706,7 +708,10 @@ class MPCacheServerContext:
 
         Returns:
             The i-th element is the list of ObjectKeys for
-            ``object_group_ids[i]``.
+            ``object_group_ids[i]``. Each key's ``extra_attributes`` carries
+            :data:`CHUNK_POSITION_ATTRIBUTE` (0-based chunk index) and, when
+            ``pos > 0``, :data:`PARENT_CHUNK_HASH_ATTRIBUTE` (preceding chunk
+            hash).
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None``, no KV cache is
@@ -729,15 +734,33 @@ class MPCacheServerContext:
         # A partial chunk past the last chunk boundary is not a full chunk;
         # an unfull chunk's key comes from resolve_unfull_chunk_obj_keys.
         full_chunk_end = key.end - key.end % chunk_size
-        chunk_hashes = [
-            TokenHasher.hash_to_bytes(h)
-            for h in session.get_hashes(key.start, full_chunk_end)
-        ]
+        base_pos = key.start // chunk_size
+        prev_hash: bytes | None = None
+        if full_chunk_end > key.start and base_pos > 0:
+            raw_hashes = session.get_hashes(key.start - chunk_size, full_chunk_end)
+            prev_hash = TokenHasher.hash_to_bytes(raw_hashes[0])
+            chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in raw_hashes[1:]]
+        else:
+            chunk_hashes = [
+                TokenHasher.hash_to_bytes(h)
+                for h in session.get_hashes(key.start, full_chunk_end)
+            ]
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
-        return ipc_key_to_object_keys(
+        per_group_keys = ipc_key_to_object_keys(
             key, chunk_hashes, object_group_ids, shard_replication_desc
         )
+        for group_keys in per_group_keys:
+            for idx, obj_key in enumerate(group_keys):
+                pos = base_pos + idx
+                obj_key.extra_attributes[CHUNK_POSITION_ATTRIBUTE] = pos
+                if pos > 0:
+                    parent_hash = prev_hash if idx == 0 else chunk_hashes[idx - 1]
+                    if parent_hash is not None:
+                        obj_key.extra_attributes[PARENT_CHUNK_HASH_ATTRIBUTE] = (
+                            parent_hash
+                        )
+        return per_group_keys
 
     def resolve_unfull_chunk_obj_keys(
         self,
