@@ -101,7 +101,10 @@ the extensible KV cache and `enable_cumem_allocator` select the VMM wrapper.
 An explicit `lmcache.mp.use_vmm_api` value overrides detection. Before vLLM
 settles the extensible-cache default, the connector declares exportable VMM
 access unless the user explicitly disables it; this lets vLLM and LMCache
-agree on the allocator without a circular configuration dependency.
+agree on the allocator without a circular configuration dependency. On a
+platform other than CUDA and ROCm vLLM has no exportable KV cache and refuses
+to start when a connector asks for one, so there the connector declares none
+unless `lmcache.mp.use_vmm_api` is set.
 
 `use_vmm_api` composes with `isolated_ipc`, enforced per allocation at
 wrap time: the fabric kind is isolation-clean (inline blob; the IMEX
