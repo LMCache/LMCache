@@ -32,7 +32,6 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
                                int num_workers, int ior_entries, int io_depth,
                                int numa_id, size_t iov_size, int time_out,
                                bool enable_key_buffer, bool shard_dirs,
-                               bool collect_file_sizes,
                                WorkerPoolConfig worker_pool_config)
     : ConnectorBase(num_workers, std::move(worker_pool_config)),
       mount_point_(std::move(mount_point)),
@@ -42,8 +41,7 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
       iov_size_(iov_size),
       time_out_(time_out),
       buffer_enabled_(enable_key_buffer),
-      shard_dirs_(shard_dirs),
-      collect_file_sizes_(collect_file_sizes) {
+      shard_dirs_(shard_dirs) {
   // Debug print worker pool configuration
   fprintf(stderr,
           "[LMCache HF3FS] Worker pool: num_workers=%d, "
@@ -98,14 +96,12 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
     }
   }
 
-  if (buffer_enabled_ || collect_file_sizes_) {
+  if (buffer_enabled_) {
     fprintf(stderr,
-            "[LMCache HF3FS] Startup scan enabled (buffer=%d, "
-            "collect_sizes=%d), begin scan...\n",
-            buffer_enabled_, collect_file_sizes_);
+            "[LMCache HF3FS] Startup scan enabled (key buffer),"
+            " begin scan...\n");
     auto t0 = std::chrono::high_resolution_clock::now();
-    // A single pass gathers key-buffer entries (when ``buffer_enabled_``)
-    // and/or usage (key, size) pairs (when ``collect_file_sizes_``).
+    // A single pass gathers key-buffer entries.
     const size_t skipped_names = scan_existing_keys();
     auto t1 = std::chrono::high_resolution_clock::now();
     auto elapsed_ms =
@@ -113,11 +109,10 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
     // ``skipped_names`` counts .data files whose name cannot be turned back
     // into a key -- the long-name fallback ("l-<sha256>.data") in particular.
     fprintf(stderr,
-            "[LMCache HF3FS] End of scan, scanned %zu keys / %zu sized "
-            "entries from %zu base_path(s), skipped %zu undecodable name(s), "
-            "elapsed %ld ms\n",
-            key_buffer_.size(), existing_keys_with_sizes_.size(),
-            base_paths_.size(), skipped_names, elapsed_ms);
+            "[LMCache HF3FS] End of scan, scanned %zu keys from"
+            " %zu base_path(s), skipped %zu undecodable name(s),"
+            " elapsed %ld ms\n",
+            key_buffer_.size(), base_paths_.size(), skipped_names, elapsed_ms);
   } else {
     fprintf(stderr, "[LMCache HF3FS] Startup scan disabled, skipped\n");
   }
@@ -662,25 +657,21 @@ DeleteResult Hf3fsConnector::do_single_delete_result(WorkerHf3fsConn& conn,
 }
 
 /**
- * Scan all base_paths in parallel, populating the key buffer and/or
- * collecting on-disk file sizes.
+ * Scan all base_paths in parallel, populating the key buffer.
  *
  * The scan roots are the base paths, or with ``shard_dirs_`` the first-level
  * shard directories under every base path. Each thread scans one slice of
  * directories into a private local set to avoid contention,
  * then all local sets are merged into a global set in a single-threaded pass.
  *
- * The scan is gated on buffer_enabled_ || collect_file_sizes_:
- *  when buffer_enabled_ is True, filenames are gathered into ``key_buffer_``;
- *  when collect_file_sizes_ is True, the on-disk ``file_size`` of every valid
- * ``.data`` file is gathered alongside the key into
- * ``existing_keys_with_sizes_``.
+ * The scan is gated on buffer_enabled_: filenames are gathered into
+ * ``key_buffer_``.
  *
  * Called from the constructor (single-threaded, before workers start).
  *
  * @return the number of ".data" files whose filename could not be turned back
  *   into a wire key (foreign files and the irreversible "l-<sha256>.data"
- *   long-name fallback). Their bytes are not accounted.
+ *   long-name fallback).
  */
 size_t Hf3fsConnector::scan_existing_keys() {
   if (base_paths_.empty()) {
@@ -715,8 +706,6 @@ size_t Hf3fsConnector::scan_existing_keys() {
   std::vector<std::thread> threads;
   threads.reserve(static_cast<size_t>(num_workers));
   std::vector<std::unordered_set<std::string>> local_sets(num_workers);
-  std::vector<std::unordered_map<std::string, uint64_t>> local_sizeds(
-      num_workers);
   // Per-thread count of ".data" files whose name is not reversible to a key.
   std::vector<size_t> local_skipped(num_workers, 0);
 
@@ -732,8 +721,7 @@ size_t Hf3fsConnector::scan_existing_keys() {
         std::vector<std::string>(
             scan_roots.begin() + static_cast<std::ptrdiff_t>(start),
             scan_roots.begin() + static_cast<std::ptrdiff_t>(end)),
-        std::ref(local_sets[i]), std::ref(local_sizeds[i]),
-        std::ref(local_skipped[i]));
+        std::ref(local_sets[i]), std::ref(local_skipped[i]));
   }
 
   for (auto& t : threads) {
@@ -748,24 +736,6 @@ size_t Hf3fsConnector::scan_existing_keys() {
       for (const auto& key : local_sets[i]) {
         key_buffer_.Insert(key);
       }
-    }
-  }
-  if (collect_file_sizes_) {
-    // Maps deduplicate by wire key (first occurrence wins), so a name
-    // reachable through overlapping base_paths is charged once.
-    size_t duplicates = 0;
-    for (int i = 0; i < num_workers; ++i) {
-      for (auto& [wire_key, file_size] : local_sizeds[i]) {
-        if (!existing_keys_with_sizes_.emplace(wire_key, file_size).second) {
-          ++duplicates;
-        }
-      }
-    }
-    if (duplicates > 0) {
-      fprintf(stderr,
-              "[LMCache HF3FS] Usage scan: dropped %zu duplicate name(s) "
-              "from overlapping base_path(s)\n",
-              duplicates);
     }
   }
 
@@ -787,34 +757,26 @@ size_t Hf3fsConnector::scan_existing_keys() {
  * Without sharding, each root is a base path holding the .data files. With
  * sharding, each root is a first-level shard directory and the .data files
  * live one level below it. Every regular ".data" file that decodes to a
- * well-formed key is inserted into the local set, and (when
- * ``collect_file_sizes_``) its on-disk ``file_size`` recorded into the
- * local sized map.
+ * well-formed key is inserted into the local set.
  *
  * Called from worker threads spawned in scan_existing_keys().
  *
  * @param scan_roots Base paths, or first-level shard directories
  * @param local_set Set to populate with recovered keys
- * @param local_sized Map to populate with wire key -> on-disk file size
- *   when usage accounting is enabled
  * @param local_skipped Incremented for every ".data" file whose name cannot be
- *   reversed into a wire key, so the caller can report the under-count
+ *   reversed into a wire key, so the caller can report them
  */
-void Hf3fsConnector::scan_workers_(
-    const std::vector<std::string>& scan_roots,
-    std::unordered_set<std::string>& local_set,
-    std::unordered_map<std::string, uint64_t>& local_sized,
-    size_t& local_skipped) {
+void Hf3fsConnector::scan_workers_(const std::vector<std::string>& scan_roots,
+                                   std::unordered_set<std::string>& local_set,
+                                   size_t& local_skipped) {
   std::error_code ec;
   auto scan_files = [&](const std::filesystem::path& directory) {
     std::error_code dir_ec;
     std::filesystem::directory_iterator it(directory, dir_ec);
     if (dir_ec) {
-      // A base path that cannot be opened yields an empty scan, which the
-      // usage accounting cannot tell apart from "the volume is empty": usage
-      // would stay at zero and eviction would never trigger. Say so loudly.
+      // A directory that cannot be opened contributes nothing to the scan.
       const std::string path = directory.string();
-      fprintf(stderr, "[LMCache HF3FS] Usage scan: cannot open %s: %s\n",
+      fprintf(stderr, "[LMCache HF3FS] Startup scan: cannot open %s: %s\n",
               path.c_str(), dir_ec.message().c_str());
       return;
     }
@@ -845,24 +807,6 @@ void Hf3fsConnector::scan_workers_(
       if (buffer_enabled_) {
         local_set.insert(recovered);
       }
-      if (collect_file_sizes_) {
-        std::error_code size_ec;
-        const uint64_t fs_size = entry.file_size(size_ec);
-        if (size_ec) {
-          // file_size() yields (uintmax)-1 on error. Charging that would
-          // saturate the usage fraction and make the controller reclaim every
-          // tracked key, so the file is skipped instead. It stays reachable:
-          // the key buffer above was already populated and exists/delete build
-          // the path from the key.
-          const std::string path = entry.path().string();
-          fprintf(stderr,
-                  "[LMCache HF3FS] Usage scan: file_size(%s) failed: %s,"
-                  " skipped\n",
-                  path.c_str(), size_ec.message().c_str());
-          continue;
-        }
-        local_sized.emplace(std::move(recovered), fs_size);
-      }
     }
   };
 
@@ -874,7 +818,7 @@ void Hf3fsConnector::scan_workers_(
     std::error_code root_ec;
     std::filesystem::directory_iterator root_it(root, root_ec);
     if (root_ec) {
-      fprintf(stderr, "[LMCache HF3FS] Usage scan: cannot open %s: %s\n",
+      fprintf(stderr, "[LMCache HF3FS] Startup scan: cannot open %s: %s\n",
               root.c_str(), root_ec.message().c_str());
       continue;
     }

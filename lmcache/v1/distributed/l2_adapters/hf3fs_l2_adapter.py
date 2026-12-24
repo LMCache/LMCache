@@ -13,12 +13,11 @@ from __future__ import annotations
 
 # Standard
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
         L1MemoryDesc,
-        L2AdapterListener,
     )
 
 # First Party
@@ -27,10 +26,6 @@ from lmcache.v1.distributed.api import (
     MemoryResidency,
     MemorySegment,
     MemoryTags,
-    ObjectKey,
-)
-from lmcache.v1.distributed.key_codec import (
-    decode_storage_key,
 )
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
@@ -243,153 +238,6 @@ class Hf3fsL2AdapterConfig(L2AdapterConfigBase):
         )
 
 
-class Hf3fsNativeL2Adapter(NativeConnectorL2Adapter):
-    """hf3fs adapter that pre-seeds eviction usage accounting.
-
-    When capacity accounting is enabled (``max_capacity_gb > 0``), the
-    adapter hydrates its usage from the ``.data`` files already present
-    on the 3FS ``base_paths`` at construction time.
-
-    The sizes come from the client's startup scan, so hydration only
-    yields data when the client was built with
-    ``collect_file_sizes=True`` (the factory sets exactly that for
-    ``max_capacity_gb > 0``). Against a client that skipped the scan the
-    adapter still works, it just starts from zero usage."""
-
-    def __init__(
-        self,
-        native_client: Any,
-        memory_tags: MemoryTags = _HF3FS_MEMORY_TAGS,
-        *,
-        max_capacity_gb: float = 0,
-        type_name: str = "Hf3fsL2Adapter",
-        extra_status: dict[str, Any] | None = None,
-        pad_buffers_to_alignment: bool = False,
-    ) -> None:
-        """Wrap a 3FS native client and seed usage from its startup scan.
-
-        Usage accounting for pre-existing files is charged here, at the
-        end of construction, from the ``{key: size}`` dict the client
-        gathered while scanning ``base_paths``. Only the *listener
-        notification* is deferred: ``register_listener`` replays the keys
-        the adapter currently holds (``_key_sizes``) to every listener as
-        it registers, so a policy attached after construction still learns
-        the pre-existing keys.
-
-        Args:
-            native_client: Pybind-wrapped ``LMCacheHf3fsClient``.
-            memory_tags: Memory tags describing the 3FS storage medium;
-                defaults to remote storage.
-            max_capacity_gb: Declared capacity in GiB; ``> 0`` triggers
-                usage hydration from existing files at startup.
-            type_name: Stable adapter type label for status reporting.
-            extra_status: Extra key-value pairs merged into
-                ``report_status()``.
-            pad_buffers_to_alignment: See
-                ``NativeConnectorL2Adapter.__init__``.
-        """
-        super().__init__(
-            native_client,
-            memory_tags=memory_tags,
-            max_capacity_gb=max_capacity_gb,
-            type_name=type_name,
-            extra_status=extra_status,
-            pad_buffers_to_alignment=pad_buffers_to_alignment,
-        )
-        self._seed_usage_from_startup_scan()
-
-    def _seed_usage_from_startup_scan(self) -> None:
-        """Charge pre-existing 3FS files to usage accounting (once).
-
-        The startup scan reports undecoded wire keys, and they are decoded
-        here with ``decode_storage_key`` - the same codec that produced them
-        on the store path.
-        """
-        try:
-            existing = self._client.get_existing_keys_with_sizes()
-        except AttributeError:
-            # An extension built without the startup-scan API. Usage then
-            # starts at zero, which is exactly the pre-hydration behaviour.
-            logger.warning(
-                "Hf3fs client exposes no startup scan; usage accounting starts at zero"
-            )
-            return
-        except Exception:
-            logger.exception(
-                "Hf3fs startup scan failed; usage accounting starts at zero, "
-                "so eviction under-triggers until this process rewrites "
-                "trigger_watermark worth of data"
-            )
-            return
-
-        keys: list[ObjectKey] = []
-        sizes: list[int] = []
-        skipped = 0
-        skipped_bytes = 0
-        first_skipped: str | None = None
-        for wire_key, size in existing.items():
-            try:
-                key = decode_storage_key(wire_key)
-            except ValueError:
-                skipped += 1
-                skipped_bytes += int(size)
-                if first_skipped is None:
-                    first_skipped = wire_key
-                continue
-            keys.append(key)
-            sizes.append(int(size))
-
-        if skipped:
-            # Names that cannot be reversed (notably the irreversible
-            # "l-<sha256>.data" fallback for names over NAME_MAX) leave usage
-            # under-counted, which under-evicts.
-            logger.warning(
-                "Hf3fs startup scan: %d file(s) totalling %d byte(s) have no "
-                "recoverable key and are not charged to usage (first: %s)",
-                skipped,
-                skipped_bytes,
-                first_skipped,
-            )
-
-        if not keys:
-            return
-
-        # Record per-key sizes so a later ``delete()`` debits the correct
-        # byte size (the native delete completion carries no sizes).
-        with self._lock:
-            for key, size in zip(keys, sizes, strict=True):
-                if key not in self._key_sizes:
-                    self._key_sizes[key] = size
-
-        # Charge through the base helper so the startup seed and the store
-        # completion path update usage in exactly the same way. The connector
-        # deduplicates the scan by wire key, so every entry is a distinct key.
-        self._record_stored_bytes(keys, sizes)
-
-    def register_listener(self, listener: "L2AdapterListener") -> None:
-        """Register a listener and seed it with the keys the adapter holds.
-
-        The seed comes from ``_key_sizes`` - the live keys, filled by the
-        startup scan and store completions and popped on delete - so a
-        listener registered late never sees an evicted key.
-
-        Args:
-            listener: The listener to register; it immediately receives
-                the current keys as if they were just stored.
-        """
-        super().register_listener(listener)
-        with self._lock:
-            current = list(self._key_sizes.items())
-        if not current:
-            return
-        keys = [key for key, _ in current]
-        sizes = [size for _, size in current]
-        try:
-            listener.on_l2_keys_stored(keys, sizes)
-        except Exception as e:
-            logger.warning("Hf3fs usage hydration listener bootstrap failed: %s", e)
-
-
 def _create_hf3fs_l2_adapter(
     config: L2AdapterConfigBase,
     l1_memory_desc: Optional[L1MemoryDesc] = None,
@@ -418,7 +266,6 @@ def _create_hf3fs_l2_adapter(
         time_out=200,
         enable_key_buffer=config.enable_key_buffer,
         shard_dirs=config.shard_dirs,
-        collect_file_sizes=(config.max_capacity_gb > 0),
         per_op_workers=config.per_op_workers,
     )
     logger.info(
@@ -430,7 +277,7 @@ def _create_hf3fs_l2_adapter(
         config.max_capacity_gb,
         config.enable_key_buffer,
     )
-    return Hf3fsNativeL2Adapter(
+    return NativeConnectorL2Adapter(
         native_client,
         _HF3FS_MEMORY_TAGS,
         type_name="Hf3fsL2Adapter",

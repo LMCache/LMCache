@@ -85,15 +85,10 @@ The **BUILD_HF3FS** environment variable controls compilation:
     :ref:`L2 Eviction <l2-eviction-adapter-support>` in the L2 storage overview
     for the supported policies and configuration.
 
-  - Restarting LMCache instance will **not** silently under-count usage. HF3FS
-    adapter performs a startup scan of every ``base_paths`` directory and pre-seeds
-    usage accounting with the real on-disk byte size of every existing KVCache
-    file whose name still encodes its key. Two cases cannot be attributed to any
-    key and stay uncounted; both are reported on stderr at startup: the
-    ``base_paths`` directories that cannot be opened, and a file whose name was
-    replaced by the irreversible ``l-<sha256>.data`` digest because it exceeded
-    ``NAME_MAX``. Usage is therefore a lower bound, so a miss under-evicts instead
-    of over-evicting.
+  - Restart recovery is **not** supported: usage accounting starts at zero
+    for every process. KVCache files left by previous runs are not counted
+    and are not evicted by watermark policy until this process rewrites or
+    deletes them.
 
   - Multiple instances sharing the same ``base_paths`` are **prohibited** when
     watermark eviction is enabled, as this can lead to confusion in

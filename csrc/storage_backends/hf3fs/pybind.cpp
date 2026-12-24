@@ -36,11 +36,11 @@ PYBIND11_MODULE(lmcache_hf3fs, m) {
                        int num_workers, int ior_entries, int io_depth,
                        int numa_id, size_t iov_size, int time_out,
                        bool enable_key_buffer, bool shard_dirs,
-                       bool collect_file_sizes, py::object per_op_workers) {
+                       py::object per_op_workers) {
              return new lmcache::connector::Hf3fsConnector(
                  std::move(mount_point), std::move(base_paths), num_workers,
                  ior_entries, io_depth, numa_id, iov_size, time_out,
-                 enable_key_buffer, shard_dirs, collect_file_sizes,
+                 enable_key_buffer, shard_dirs,
                  lmcache::connector::pybind_utils::parse_per_op_workers(
                      per_op_workers));
            }),
@@ -49,15 +49,6 @@ PYBIND11_MODULE(lmcache_hf3fs, m) {
            py::arg("io_depth") = 0, py::arg("numa_id") = -1,
            py::arg("iov_size") = 209715200, py::arg("time_out") = 200,
            py::arg("enable_key_buffer") = true, py::arg("shard_dirs") = false,
-           py::arg("collect_file_sizes") = false,
            py::arg("per_op_workers") = py::none())
-          LMCACHE_BIND_CONNECTOR_METHODS(lmcache::connector::Hf3fsConnector)
-
-      // The startup scan result: a wire_key -> file_size dict covering the
-      // KV files found under base_paths, or an empty dict when
-      // collect_file_sizes was disabled.
-      .def("get_existing_keys_with_sizes",
-           &lmcache::connector::Hf3fsConnector::existing_keys_with_sizes,
-           "Return a {wire_key: size} dict from the startup scan. Decode the "
-           "wire keys with lmcache.v1.distributed.key_codec.");
+          LMCACHE_BIND_CONNECTOR_METHODS(lmcache::connector::Hf3fsConnector);
 }

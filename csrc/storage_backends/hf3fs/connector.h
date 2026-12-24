@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -135,9 +134,6 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
    * @param shard_dirs Store each file under two chunk-hash prefix
    * subdirectories (``<base>/ab/cd/<file>``) instead of directly in the base
    * path (default false)
-   * @param collect_file_sizes Collect (wire key, on-disk file size) pairs for
-   * every existing ``.data`` file during the startup scan so the caller can
-   * pre-seed eviction usage accounting (default false)
    * @param worker_pool_config Per-operation worker lane configuration
    * (default empty, uses shared worker pool). Maps lane keys
    * ("lookup", "retrieve", "store", "delete") to worker counts.
@@ -150,23 +146,8 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
                  int num_workers, int ior_entries = 256, int io_depth = 0,
                  int numa_id = -1, size_t iov_size = 209715200,
                  int time_out = 200, bool enable_key_buffer = true,
-                 bool shard_dirs = false, bool collect_file_sizes = false,
+                 bool shard_dirs = false,
                  WorkerPoolConfig worker_pool_config = {});
-
-  /// Return the wire-key-to-file-size map collected during the startup scan.
-  ///
-  /// Populated only when ``collect_file_sizes`` was true at construction
-  /// (i.e. the caller needs usage accounting for eviction). Empty
-  /// otherwise. Safe to call after construction; the scan is performed
-  /// once, before worker threads start. The key is the wire key (as
-  /// produced by ``keys.h::filename_to_key``) and is returned undecoded:
-  /// turning it back into an ObjectKey is the job of the Python codec in
-  /// ``lmcache.v1.distributed.key_codec``, which owns that format
-  /// (cache_salt and the identity-tags field of tagged keys included).
-  const std::unordered_map<std::string, uint64_t>& existing_keys_with_sizes()
-      const {
-    return existing_keys_with_sizes_;
-  }
 
   ~Hf3fsConnector() override = default;
 
@@ -202,19 +183,12 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
   concurrent_hash::sharded_flat_hash_set<std::string> created_dirs_;
   void ensure_parent_dir_(const std::string& file_path);
 
-  // Usage-accounting scan results: wire key -> on-disk file size, collected
-  // when ``collect_file_sizes_`` is true. Deduplicated by key; consumed by
-  // the Python adapter to pre-seed eviction usage accounting.
-  const bool collect_file_sizes_;
-  std::unordered_map<std::string, uint64_t> existing_keys_with_sizes_;
-
   /// Scan base_paths (or their shard subdirectories) once at construction.
   /// @return count of ".data" files whose name cannot be reversed into a wire
-  /// key, i.e. bytes that usage accounting can never attribute to a key.
+  /// key.
   size_t scan_existing_keys();
   void scan_workers_(const std::vector<std::string>& base_paths,
                      std::unordered_set<std::string>& local_set,
-                     std::unordered_map<std::string, uint64_t>& local_sized,
                      size_t& local_skipped);
   void buffer_add_(const std::string& key);
   void buffer_remove_(const std::string& key);

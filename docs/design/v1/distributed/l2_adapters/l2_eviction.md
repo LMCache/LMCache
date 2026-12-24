@@ -221,7 +221,7 @@ capacity) can omit steps 2–6 and rely on the base class no-op defaults.
 | `RawBlockL2Adapter`        | ✓ (skips locked) | ✓ | stored, accessed, deleted |
 | `FSL2Adapter`              | ✓ (best-effort) | total only (no max cap) | stored, accessed, deleted |
 | `NativeConnectorL2Adapter` | ✓ (via `submit_batch_delete`; skips keys a borrowed view holds) | ✓ (client-side, requires `max_capacity_gb`) | stored, deleted |
-| `Hf3fsNativeL2Adapter`   | ✓ (via `do_single_delete_result()`) | ✓ (client-side; seeded from `base_paths` at startup) | stored, accessed, deleted |
+| `Hf3fsL2Adapter`           | ✓ (via `do_single_delete_result()`) | ✓ (client-side; starts at zero; no restart recovery) | stored, accessed, deleted |
 
 **Note on `NativeConnectorL2Adapter`:** Eviction support requires two things:
 
@@ -235,35 +235,12 @@ capacity) can omit steps 2–6 and rely on the base class no-op defaults.
    size tracking for `get_usage()`. Without it, `get_usage()` returns `(-1, -1)` and
    the eviction controller will not trigger.
 
-**Note on `Hf3fsNativeL2Adapter`:** Usage is seeded from storage rather than
-starting at zero, so a restart does not under-count a volume that already holds data:
-
-1. **Usage source.** When `max_capacity_gb > 0`, the factory builds the client with
-   `collect_file_sizes=True`. The connector startup scan (a single pass over
-   `base_paths`, gated on `buffer_enabled_ || collect_file_sizes_`) then reports
-   every `.data` file together with its on-disk size, deduplicated by wire key so a
-   name reachable through overlapping `base_paths` is charged once, and the adapter
-   charges those bytes at the end of `__init__`. With `max_capacity_gb == 0` no usage
-   scan runs and behaviour is unchanged.
-2. **Per-key sizes are seeded too.** The native delete completion reports only which
-   keys were removed, and the base class debits `self._key_sizes.pop(key, 0)`. A
-   pre-existing key must therefore be present in `_key_sizes` with its real size,
-   otherwise every reclaim of it debits 0 bytes, usage never falls, and eviction
-   cycles accomplish nothing.
-3. **Re-store cannot double-count.** A key already in `_key_sizes` is charged 0 bytes
-   by the base class first-store-wins rule in `NativeConnectorL2Adapter`, so writing
-   a pre-existing key again does not inflate usage.
-4. **One `base_paths` per instance.** With eviction enabled, several LMCache
-   instances must not share the same `base_paths`: usage is counted from the shared
-   directory while victims are chosen per instance, so each instance would try to
-   reclaim the whole pool. The constraint is documented, not enforced at startup.
-5. **Usage is a lower bound.** Two kinds of file cannot be attributed to a key and are
-   left uncharged: a `base_paths` directory that cannot be opened, and a file whose
-   name exceeded `NAME_MAX` and was replaced by the irreversible `l-<sha256>.data`
-   digest (`encode_fs_filename`). Both are announced at startup — the scan logs the
-   unopenable directory and a `skipped N undecodable name(s)` count, and the adapter
-   warns with the number of files and bytes it could not decode. Under-counting
-   under-evicts, which is the safe direction; over-counting would reclaim everything.
+**Note on the `Hf3fsL2Adapter` config:** Restart recovery is **not supported**. Usage
+accounting starts at zero for every process: the connector performs no usage
+scan, and `.data` files left by previous runs are invisible to eviction (not
+charged, never picked as victims) until this process rewrites or deletes them.
+`max_capacity_gb > 0` still declares capacity and drives usage accounting for
+objects stored by the current process.
 
 **Note on `FSL2Adapter`:** `delete()` and the listener events are implemented, so
 the base class tracks `total_bytes_used` from the store / delete notifications.
