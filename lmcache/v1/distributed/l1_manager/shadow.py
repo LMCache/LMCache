@@ -38,6 +38,7 @@ _BACKEND_BY_SEGMENT: dict[MemorySegment, L1BackendType] = {
     MemorySegment.DRAM: L1BackendType.DRAM,
     MemorySegment.CXL: L1BackendType.DEVDAX,
     MemorySegment.GDS: L1BackendType.GDS,
+    MemorySegment.STORAGE: L1BackendType.STORAGE,
 }
 
 

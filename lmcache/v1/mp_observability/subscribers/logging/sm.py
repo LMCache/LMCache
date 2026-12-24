@@ -20,11 +20,13 @@ logger = init_logger(__name__)
 
 
 class SMLoggingSubscriber(EventSubscriber):
-    """Logs StorageManager events at debug level."""
+    """Logs StorageManager events: read failures as warnings, the rest at
+    debug level."""
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         return {
             EventType.SM_READ_FINISHED: self._on_read_finished,
+            EventType.SM_READ_FAILED: self._on_read_failed,
             EventType.SM_WRITE_RESERVED: self._on_write_reserved,
             EventType.SM_WRITE_FINISHED: self._on_write_finished,
         }
@@ -34,6 +36,16 @@ class SMLoggingSubscriber(EventSubscriber):
             "SM read finished: %d succeeded, %d failed",
             len(event.metadata["succeeded_keys"]),
             len(event.metadata["failed_keys"]),
+        )
+
+    def _on_read_failed(self, event: Event) -> None:
+        # A warning, not debug: the reader held read locks on these keys,
+        # so losing them is an anomaly worth seeing without debug logs.
+        logger.warning(
+            "SM read failed (%s) for %d prefetched key(s): %s",
+            event.metadata["reason"],
+            len(event.metadata["keys"]),
+            event.metadata["keys"],
         )
 
     def _on_write_reserved(self, event: Event) -> None:

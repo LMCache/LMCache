@@ -414,6 +414,30 @@ class L2AdapterConfigBase(ABC):
             MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
         )
 
+    def get_borrowed_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """
+        Return the shadow L1 memory tags this adapter can also load into.
+
+        A prefetch whose caller will retrieve the objects borrows them into
+        such an L1 if one is configured. Stores, and prefetches for later use,
+        go through the L1 of get_wanted_l1_memory_tags.
+
+        Returns:
+            The tags; empty if the adapter only copies.
+        """
+        return ()
+
+    def validate_l1_borrowing(self) -> None:
+        """Check whether objects borrowed into a shadow L1 can be read.
+
+        Called before the adapter is created, if an L1 with one of
+        get_borrowed_l1_memory_tags is configured.
+
+        Raises:
+            ValueError: If they cannot. The default accepts.
+        """
+        return
+
 
 # -----------------------------------------------------------------------------
 # Main config: list of adapter configs (order = adapter order)

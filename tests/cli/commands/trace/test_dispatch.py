@@ -26,15 +26,16 @@ class _FakeSM:
     """Minimal StorageManager stand-in for dispatcher tests.
 
     Records each call into ``self.calls`` so assertions can match
-    forwarded arguments exactly.  For the context-manager entry, it
-    returns a tiny object whose ``__enter__``/``__exit__`` push into
-    ``self.events`` so the FIFO ordering can be verified.
+    forwarded arguments exactly.  ``unsafe_read`` leaves out the keys in
+    ``missing``, like a read of keys the caller holds no lock on.
     """
 
-    def __init__(self, owner: int | None = None) -> None:
+    def __init__(
+        self, owner: int | None = None, missing: tuple[ObjectKey, ...] = ()
+    ) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.events: list[str] = []
         self._owner = owner
+        self._missing = set(missing)
 
     def reserve_write(self, **kw: Any) -> tuple[dict[Any, Any], dict[Any, int]]:
         self.calls.append(("reserve_write", kw))
@@ -52,20 +53,12 @@ class _FakeSM:
     def finish_read(self, **kw: Any) -> None:
         self.calls.append(("finish_read", kw))
 
-    def read_prefetched_results(self, keys: list[ObjectKey]) -> "_FakeCM":
-        return _FakeCM(self, keys)
-
-
-class _FakeCM:
-    def __init__(self, parent: _FakeSM, keys: list[ObjectKey]) -> None:
-        self._parent = parent
-        self._keys = keys
-
-    def __enter__(self) -> None:
-        self._parent.events.append(f"enter-{len(self._keys)}")
-
-    def __exit__(self, *_exc: object) -> None:
-        self._parent.events.append(f"exit-{len(self._keys)}")
+    def unsafe_read(
+        self, keys: list[ObjectKey], l1_owners: Any = None
+    ) -> tuple[list[ObjectKey], list[object]]:
+        self.calls.append(("unsafe_read", {"keys": keys}))
+        found = [k for k in keys if k not in self._missing]
+        return found, [object() for _ in found]
 
 
 def _key(i: int) -> ObjectKey:
@@ -154,6 +147,22 @@ class TestDefaultDispatcher:
         )
         assert ctx.write_owners == {}
 
+    def test_overlapping_writers_of_one_key_each_finish_their_own_write(self):
+        sm = _FakeSM(owner=7)
+        ctx = ReplayContext(sm=sm)
+        d = build_default_dispatcher()
+        for name in ("reserve_write", "finish_write"):
+            for tag in ("a", "b"):
+                args = {"keys": [_key(1)], "writer_tag": tag}
+                d.dispatch(f"{_SM_PREFIX}.{name}", ctx, args)
+        assert sm.calls[2:] == [
+            (
+                "finish_write",
+                {"keys": [_key(1)], "l1_owners": {_key(1): 7}, "writer_tag": tag},
+            )
+            for tag in ("a", "b")
+        ]
+
     def test_finish_write_without_reservation_is_warning_only(self):
         """Keys with no replayed reservation are skipped; the rest still finish."""
         sm = _FakeSM(owner=7)
@@ -170,27 +179,57 @@ class TestDefaultDispatcher:
             ("finish_write", {"keys": [_key(1)], "l1_owners": {_key(1): 7}}),
         ]
 
-    def test_read_prefetched_enter_exit_fifo(self):
-        """Two overlapping contexts with identical keys exit in FIFO order."""
+    def test_legacy_read_context_replays_as_unsafe_read(self):
+        """A recorded read context reads through ``unsafe_read`` and, when
+        every key was read, leaves the read locks for a later finish_read."""
         sm = _FakeSM()
         ctx = ReplayContext(sm=sm)
         d = build_default_dispatcher()
-
         keys = [_key(1), _key(2)]
+
+        d.dispatch(
+            f"{_SM_PREFIX}.read_prefetched_results.__enter__", ctx, {"keys": keys}
+        )
+        d.dispatch(
+            f"{_SM_PREFIX}.read_prefetched_results.__exit__", ctx, {"keys": keys}
+        )
+
+        assert sm.calls == [("unsafe_read", {"keys": keys})]
+        assert ctx.open_read_contexts == {}
+
+    def test_legacy_failed_read_releases_the_read_keys_on_exit(self):
+        """A recorded read that could not read every key releases the keys
+        it did read when its context exits, as the recorded run did."""
+        sm = _FakeSM(missing=(_key(2),))
+        ctx = ReplayContext(sm=sm)
+        d = build_default_dispatcher()
+        keys = [_key(1), _key(2), _key(3)]
+
+        d.dispatch(
+            f"{_SM_PREFIX}.read_prefetched_results.__enter__", ctx, {"keys": keys}
+        )
+        assert sm.calls == [("unsafe_read", {"keys": keys})]
+        d.dispatch(
+            f"{_SM_PREFIX}.read_prefetched_results.__exit__", ctx, {"keys": keys}
+        )
+
+        assert sm.calls[1:] == [("finish_read", {"keys": [_key(1), _key(3)]})]
+
+    def test_legacy_read_contexts_exit_in_fifo_order(self):
+        """Two overlapping contexts with identical keys exit in FIFO order."""
+        keys = [_key(1), _key(2)]
+        sm = _FakeSM()
+        ctx = ReplayContext(sm=sm)
+        d = build_default_dispatcher()
         enter = f"{_SM_PREFIX}.read_prefetched_results.__enter__"
         exit_ = f"{_SM_PREFIX}.read_prefetched_results.__exit__"
 
         d.dispatch(enter, ctx, {"keys": keys})
         d.dispatch(enter, ctx, {"keys": keys})
-        assert sm.events == ["enter-2", "enter-2"]
-        # Both contexts share the same key tuple.
-        assert tuple(keys) in ctx.open_read_contexts
         assert len(ctx.open_read_contexts[tuple(keys)]) == 2
-
         d.dispatch(exit_, ctx, {"keys": keys})
-        assert sm.events == ["enter-2", "enter-2", "exit-2"]
+        assert len(ctx.open_read_contexts[tuple(keys)]) == 1
         d.dispatch(exit_, ctx, {"keys": keys})
-        assert sm.events == ["enter-2", "enter-2", "exit-2", "exit-2"]
         # Fully drained → dict cleaned up.
         assert ctx.open_read_contexts == {}
 
@@ -206,4 +245,4 @@ class TestDefaultDispatcher:
                 {"keys": [_key(1)]},
             )
         # No crash, no effect on sm.
-        assert sm.events == []
+        assert sm.calls == []
