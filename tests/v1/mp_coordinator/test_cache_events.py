@@ -747,6 +747,55 @@ def test_bus_stop_flushes_buffered_events():
     assert sink.closed is True
 
 
+def test_bus_overflow_is_reported_in_dropped_events():
+    """Events the bus discards never reach the subscriber, so the next
+    batch must carry the bus's discard count for the gate to see the loss."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink))
+    # The bus is never started, so nothing drains: the first event fills
+    # the queue and the next two are discarded.
+    for hash_byte in (1, 2, 3):
+        bus.publish(
+            Event(
+                event_type=EventType.L2_KEYS_STORED,
+                metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    # stop() drains the queue, then shuts the subscriber down, which
+    # flushes the one event that was delivered.
+    bus.stop()
+
+    [[batch]] = sink.published
+    assert len(batch.entries) == 1
+    assert batch.dropped_events == 2
+
+
+def test_flush_during_drain_reports_bus_overflow():
+    """A flush triggered while the bus is still dispatching must already
+    carry the discards, since drop notices only run after dispatch."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink, flush_interval=0.0))
+    for hash_byte in (1, 2, 3):
+        bus.publish(
+            Event(
+                event_type=EventType.L2_KEYS_STORED,
+                metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    # One drain pass: with no flush interval, delivering the queued event
+    # flushes it right away, before the bus sends its drop notices.
+    bus._drain_all()
+
+    [[batch]] = sink.published
+    assert batch.dropped_events == 2
+
+
 # -- HTTP sink end-to-end -------------------------------------------------------
 
 
