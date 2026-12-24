@@ -40,7 +40,7 @@ enum class DeleteResult : uint8_t {
 
 /*
 shared communication state between threads executing a single batch operation.
-all threads need to complete before the completion is sent.
+Failed EXISTS batches report the first error while other tiles drain.
 
 tiling refers to dividing work for batched operations between threads
 beforehand.
