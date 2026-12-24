@@ -9,6 +9,9 @@ import errno
 import importlib.util
 import os
 import select
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -33,6 +36,7 @@ from lmcache.v1.memory_management import (
     TensorMemoryObj,
 )
 from lmcache.v1.platform import consume_fd
+from tests.import_utils import lmcache_subprocess_env
 
 _ALIGNMENT = 4096
 _CHUNK_SIZE = 4096
@@ -560,6 +564,105 @@ def test_posix_client_direct_io_aligned_round_trip(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*.tmp.*"))
 
 
+# Reports a 2 MiB f_bsize, as 3FS does, and logs whether each open of a data
+# file asks for O_DIRECT.
+_LARGE_BLOCK_SIZE_SHIM = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/statvfs.h>
+
+int statvfs(const char *path, struct statvfs *info) {
+  int (*real)(const char *, struct statvfs *) = dlsym(RTLD_NEXT, "statvfs");
+  int status = real(path, info);
+  info->f_bsize = 2 << 20;
+  return status;
+}
+
+#define WRAP_OPEN(name)                                                  \\
+  int name(const char *path, int flags, ...) {                           \\
+    int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, #name);       \\
+    va_list args;                                                        \\
+    va_start(args, flags);                                               \\
+    int mode = (flags & O_CREAT) ? va_arg(args, int) : 0;                \\
+    va_end(args);                                                        \\
+    if (strstr(path, ".data")) {                                         \\
+      FILE *log = fopen(getenv("OPEN_LOG"), "a");                        \\
+      fprintf(log, "%s %s\\n", (flags & O_CREAT) ? "store" : "load",     \\
+              (flags & O_DIRECT) ? "direct" : "buffered");               \\
+      fclose(log);                                                       \\
+    }                                                                    \\
+    return real(path, flags, mode);                                      \\
+  }
+WRAP_OPEN(open)
+WRAP_OPEN(open64)
+"""
+
+
+def _small_alignment_round_trip(base_path: Path) -> None:
+    """Round-trip one buffer that is 4096-byte but not 2 MiB aligned."""
+    _, arena = _aligned_arena_to(4 << 20, 2 << 20)
+    length = 3 * _ALIGNMENT
+    source_view = _arena_view(arena, _ALIGNMENT, length)
+    arena[_ALIGNMENT : _ALIGNMENT + length].fill_(91)
+    destination_offset = (2 << 20) + _ALIGNMENT
+    destination_view = _arena_view(arena, destination_offset, length)
+    arena[destination_offset : destination_offset + length].zero_()
+
+    client = _make_posix_client(base_path, arena)
+    try:
+        _client_round_trip(client, [_client_key(1)], [source_view], [destination_view])
+    finally:
+        client.close()
+    assert bytes(destination_view) == bytes(source_view)
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+def test_posix_client_direct_io_with_large_filesystem_block_size(
+    tmp_path: Path,
+) -> None:
+    """4096-byte aligned buffers use direct I/O when f_bsize is much larger.
+
+    3FS and NFS report their preferred I/O size as f_bsize, but accept
+    direct I/O with 4096-byte alignment. The round trip runs in a child process
+    because the shim has to be preloaded.
+    """
+    supported, reason = _supports_direct_io(tmp_path)
+    if not supported:
+        pytest.skip(reason)
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("a C compiler is needed to build the statvfs shim")
+    assert compiler is not None
+
+    source = tmp_path / "shim.c"
+    source.write_text(_LARGE_BLOCK_SIZE_SHIM)
+    shim = tmp_path / "shim.so"
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-o", str(shim), str(source), "-ldl"],
+        check=True,
+    )
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    open_log = tmp_path / "opens.log"
+    subprocess.run(
+        [sys.executable, __file__, str(storage)],
+        check=True,
+        env={
+            **lmcache_subprocess_env(),
+            "LD_PRELOAD": str(shim),
+            "OPEN_LOG": str(open_log),
+        },
+        timeout=60,
+    )
+    assert open_log.read_text().splitlines() == ["store direct", "load direct"]
+
+
 @requires_nixl_integration
 @requires_nixl_extension
 def test_posix_client_direct_io_misaligned_address_round_trip(
@@ -847,3 +950,8 @@ def test_object_public_round_trip_and_capabilities() -> None:
         adapter.submit_unlock(keys)
     finally:
         adapter.close()
+
+
+if __name__ == "__main__":
+    # Child process of test_posix_client_direct_io_with_large_filesystem_block_size.
+    _small_alignment_round_trip(Path(sys.argv[1]))

@@ -161,12 +161,15 @@ registration or transfer error fails that load batch. Delete removes the
 deterministic file.
 
 Set ``use_direct_io`` to ``"true"`` to request direct I/O for eligible FILE
-buffers. The connector reads the target filesystem's direct-I/O alignment
-from ``statvfs(file_path).f_bsize`` and decides eligibility per buffer: a
-buffer uses direct I/O only when both its address and its byte length are
-exact multiples of that alignment. An address- or length-misaligned buffer
-automatically falls back to buffered I/O for that descriptor instead of
-failing, so one batched request can mix both descriptor forms:
+buffers. The required alignment is the filesystem's block size
+(``statvfs(file_path).f_bsize``), but at most 4096 bytes, or the disk's logical
+block size if that is larger. The cap matters on 3FS and NFS, which report a
+large preferred I/O size there but accept direct I/O with 4096-byte alignment.
+Eligibility is decided per buffer: a buffer uses direct I/O only when both its
+address and its byte length are exact multiples of that alignment. An address-
+or length-misaligned buffer automatically falls back to buffered I/O for that
+descriptor instead of failing, so one batched request can mix both descriptor
+forms:
 
 .. code-block:: text
 
@@ -316,11 +319,11 @@ Buffer is outside the registered L1 arena
 
 Direct I/O is not used for some buffers
    Eligibility is per buffer: the buffer address and byte length must both be
-   exact multiples of the filesystem's direct-I/O alignment, read from
-   ``statvfs(file_path).f_bsize``. Misaligned buffers fall back to buffered
+   exact multiples of the required alignment: 4096 bytes on most filesystems
+   (see ``use_direct_io`` above). Misaligned buffers fall back to buffered
    I/O for that descriptor instead of failing, so this is a performance
-   observation, not an error. Keep ``--l1-align-bytes`` at or above the
-   filesystem block size so the adapter's padded L1 slots stay eligible.
+   observation, not an error. Keep ``--l1-align-bytes`` at or above that
+   alignment so the adapter's padded L1 slots stay eligible.
 
 OBJ authentication or lookup fails
    Check the credential provider, bucket, endpoint, scheme, region, and path
