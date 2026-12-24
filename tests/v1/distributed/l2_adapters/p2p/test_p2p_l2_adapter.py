@@ -823,7 +823,7 @@ def test_status_does_not_count_a_timed_out_load() -> None:
     with _adapter(load_timeout_s=0.0) as (adapter, req_client, _tc_ctx, tc_client, _n):
         _lock_on_peer(adapter, req_client, keys, [10])
         tc_client.query_status.return_value = TransferChannelTransferResult(
-            finished=True, succeeded_mask=[True]
+            finished=False
         )
         objects = [MagicMock(shm_offset=1000, shm_byte_length=10)]
         task_id = adapter.submit_load_task(keys, objects)
@@ -848,11 +848,44 @@ def test_load_not_finished_returns_none():
         assert adapter.query_load_result(task_id) is None
 
 
+@pytest.mark.parametrize(
+    "succeeded_mask", [[True, True], [True, False], [False, False]]
+)
+def test_load_deadline_preserves_completed_result(succeeded_mask: list[bool]) -> None:
+    keys = [_key(0), _key(1)]
+    objects = [MagicMock(shm_offset=10 * i, shm_byte_length=10) for i in range(2)]
+    with (
+        _adapter(load_timeout_s=1.0) as (adapter, _mq, _tc_ctx, tc_client, _notifier),
+        patch.object(p2p_mod.time, "monotonic", return_value=100.0) as clock,
+    ):
+        for i, key in enumerate(keys):
+            adapter._remote_addresses[key] = TransferChannelAddress(
+                offset=10 * i, size=10
+            )
+        task_id = adapter.submit_load_task(keys, objects)
+        clock.return_value = 102.0
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True,
+            succeeded_mask=succeeded_mask,
+        )
+        bitmap = adapter.query_load_result(task_id)
+        assert bitmap is not None
+        assert [bitmap.test(i) for i in range(len(keys))] == succeeded_mask
+        status = adapter.report_status()
+        assert status["loaded_objects"] == sum(succeeded_mask)
+        assert status["loaded_bytes"] == 10 * sum(succeeded_mask)
+        assert adapter.query_load_result(task_id) is None
+        tc_client.query_status.assert_called_once()
+
+
 def test_load_deadline_expired_yields_failure():
     keys = [_key(0)]
     with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_client, _notifier):
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
         tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False
+        )
         destination = MagicMock(shm_offset=0, shm_byte_length=10)
         task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
