@@ -67,6 +67,33 @@ class TestObjectKey:
         assert out == k
         assert out.object_group_id == 7
 
+    def test_cache_salt_and_tags_roundtrip(self):
+        """Identity fields that scope storage namespaces survive a trace."""
+        k = ObjectKey(
+            chunk_hash=b"\x00\x01\x02",
+            model_name="m",
+            kv_rank=42,
+            cache_salt="alice",
+            tags={"kv_dtype": "bf16", "revision": "abc123"},
+        )
+        out = _roundtrip(k)
+        assert out == k
+        assert out.cache_salt == "alice"
+        assert dict(out.identity.tags) == {
+            "kv_dtype": "bf16",
+            "revision": "abc123",
+        }
+
+    def test_record_without_identity_fields_decodes_to_defaults(self):
+        """Keys recorded before salt/tags were carried keep their defaults."""
+        encoded = codecs.encode_value(
+            ObjectKey(chunk_hash=b"\x01", model_name="m", kv_rank=1)
+        )
+        del encoded["v"]["cache_salt"]
+        del encoded["v"]["tags"]
+        decoded = codecs.decode_value(encoded)
+        assert decoded == ObjectKey(chunk_hash=b"\x01", model_name="m", kv_rank=1)
+
     def test_inside_list(self):
         keys = [
             ObjectKey(chunk_hash=b"a", model_name="m", kv_rank=1),
