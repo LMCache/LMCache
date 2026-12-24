@@ -47,6 +47,7 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.transport.errors import InvalidRequestError
 
 if TYPE_CHECKING:
     # First Party
@@ -436,17 +437,24 @@ class P2PController(DiscoverableModule, EngineModule):
 
         Returns:
             A list of TransferChannelAddress objects if the lookup is complete,
-            or None if the lookup is still in progress or the result has been
-            queried. (Exactly once request)
+            or None if the lookup is still in progress.
+
+        Raises:
+            InvalidRequestError: ``task_id`` is unknown here: never issued,
+                issued before a restart, dropped as abandoned, or its result
+                was already returned (it is handed out exactly once). Not None,
+                which would have the requester ask again until its lookup
+                deadline.
         """
         with self._job_lock:
             job = self._jobs.get(task_id)
         if job is None:
-            logger.warning(
-                "P2P lookup job %d not found (already consumed or invalid)",
-                task_id,
+            message = (
+                f"P2P lookup job {task_id} is unknown (result already returned, "
+                "dropped as abandoned, or issued before a restart)"
             )
-            return None
+            logger.warning(message)
+            raise InvalidRequestError(message)
 
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:

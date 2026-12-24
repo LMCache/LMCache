@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import cast
+from unittest.mock import patch
 import itertools
 import os
 import time
@@ -38,6 +39,9 @@ if not torch_dev.is_available():
 nixl = pytest.importorskip("nixl")
 
 # First Party
+from lmcache.v1.common.transfer_channel.api import (  # noqa: E402
+    TransferChannelAddress,
+)
 from lmcache.v1.distributed.api import (  # noqa: E402
     MemoryLayoutDesc,
     ObjectKey,
@@ -87,6 +91,11 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
+from lmcache.v1.transport.errors import (  # noqa: E402
+    MPRequestError,
+    MPServerUnavailableError,
+)
+from lmcache.v1.transport.futures import MessagingFuture  # noqa: E402
 from tests.v1.distributed.utils import (  # noqa: E402
     l1_managers_of,
     record_l1_managers,
@@ -103,6 +112,8 @@ def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _NUM_KEYS = 3
+_LOOKUP_TIMEOUT_S = 10.0
+
 _port_counter = itertools.count(18300)
 
 
@@ -331,7 +342,7 @@ def _p2p_pair(
                 P2PL2AdapterConfig(
                     peer.mq_url,
                     peer.tc_url,
-                    lookup_timeout_s=10.0,
+                    lookup_timeout_s=_LOOKUP_TIMEOUT_S,
                     write_enabled=write_enabled,
                 )
             )
@@ -587,3 +598,55 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
             assert peer.l1.report_status()["read_locked_count"] == 1
         finally:
             client.close()
+
+
+def test_a_lookup_whose_answer_was_lost_is_a_prompt_miss() -> None:
+    """When the peer handed out a lookup's result but the answer never
+    arrived, the peer refuses the retried query. The lookup is then a miss at
+    once, not at ``lookup_timeout_s``, although the peer holds the key."""
+    keys = [_key(0)]
+    with _p2p_pair() as pair:
+        reserved, owners = pair.peer_sm.reserve_write(keys, _LAYOUT)
+        pair.peer_sm.finish_write(list(reserved), owners)
+        real_query = P2PClient.p2p_query_lookup_results
+        lost: list[list[TransferChannelAddress]] = []
+        refusals: list[str] = []
+
+        def lose_the_result(
+            client: P2PClient, task_id: int
+        ) -> MessagingFuture[list[TransferChannelAddress] | None]:
+            """Query the peer, but cut off the first answer with addresses."""
+            relayed: MessagingFuture[list[TransferChannelAddress] | None] = (
+                MessagingFuture()
+            )
+
+            def relay(
+                answer: MessagingFuture[list[TransferChannelAddress] | None],
+            ) -> None:
+                try:
+                    addresses = answer.result()
+                except MPRequestError as exc:
+                    refusals.append(exc.code)
+                    relayed.set_exception(exc)
+                    return
+                if addresses is not None and not lost:
+                    lost.append(addresses)
+                    relayed.set_exception(
+                        MPServerUnavailableError("UNAVAILABLE", "cut off")
+                    )
+                    return
+                relayed.set_result(addresses)
+
+            real_query(client, task_id).add_done_callback(relay)
+            return relayed
+
+        with patch.object(P2PClient, "p2p_query_lookup_results", lose_the_result):
+            started = time.monotonic()
+            task_id = pair.adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+            bitmap = _poll(lambda: pair.adapter.query_lookup_and_lock_result(task_id))
+            waited = time.monotonic() - started
+
+        assert [address.is_valid() for address in lost[0]] == [True]
+        assert waited < _LOOKUP_TIMEOUT_S / 2
+        assert refusals == ["INVALID_ARGUMENT"]
+        assert bitmap is not None and bitmap.popcount() == 0

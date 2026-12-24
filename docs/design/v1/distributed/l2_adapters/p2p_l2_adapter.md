@@ -121,6 +121,11 @@ shared with those callbacks and guarded by a lock. Failures stay bounded:
   connection is seen to drop, and a copy of one stuck behind an unready
   channel or a silent peer would wait the same way;
 - a failed query is retried once, and a second failure is a miss;
+- a query for a task the peer does not know fails instead of answering "still in
+  progress", so the lookup is a miss after the retry. This happens when the
+  answer that carried the result was lost, because the peer hands a result out
+  once, or when the peer restarted after the ack and has not issued that task id
+  again;
 - the lookup deadline (`lookup_timeout_s`) still bounds the whole lookup;
 - a lookup acknowledgement that fails because the peer is down
   (`UNAVAILABLE` or `CANCELLED`) or past the ~3 s lookup RPC deadline (a
@@ -173,7 +178,7 @@ those keys as if the peer never had them.
 On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 `--p2p-lookup-timeout` that the requester never queried, scanning at most once
 per timeout. Their read locks are
-left to expire by TTL; a late query gets `None` and counts as a miss.
+left to expire by TTL; a late query fails and counts as a miss.
 
 ## Store
 
