@@ -124,7 +124,7 @@ def seed_l2(adapter: MockL2Adapter, keys: list[ObjectKey]) -> None:
         tensor = torch.zeros(LAYOUT.shapes[0], dtype=LAYOUT.dtypes[0])
         objects.append(
             TensorMemoryObj(
-                raw_data=tensor,
+                raw_data=tensor.view(torch.uint8),
                 metadata=MemoryObjMetadata(
                     shape=LAYOUT.shapes[0],
                     dtype=LAYOUT.dtypes[0],
