@@ -24,7 +24,7 @@ import httpx
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_coordinator.schemas import RegisterRequest, RegisterResponse
-from lmcache.v1.rpc_utils import get_ip
+from lmcache.v1.server_common.rpc_utils import get_ip
 
 logger = init_logger(__name__)
 

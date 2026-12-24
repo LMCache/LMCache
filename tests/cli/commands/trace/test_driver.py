@@ -39,15 +39,22 @@ from lmcache.v1.distributed.config import (
     L1MemoryManagerConfig,
     StorageManagerConfig,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
-from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
+from lmcache.v1.mp_observability.trace.decorator import (
+    publish_call_event,
+    set_tracing_enabled,
+)
 from lmcache.v1.mp_observability.trace.format import encode_header, encode_record
 from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
 
 # Test helpers
-from tests.v1.distributed.utils import single_row_spec
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    record_l1_managers,
+    single_row_spec,
+)
 import lmcache.v1.mp_observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
@@ -96,6 +103,11 @@ def _make_layout() -> MemoryLayoutDesc:
 
 
 @pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
 def restore_global_bus():
     saved = _bus_module._global_bus
     yield
@@ -111,6 +123,27 @@ def trace_path(tmp_path):
 def _flush(bus: EventBus) -> None:
     time.sleep(0.25)
     bus._drain_all()
+
+
+_SM_PREFIX = "lmcache.v1.distributed.storage_manager.StorageManager"
+
+
+def _legacy_read(sm: StorageManager, keys: list[ObjectKey]) -> int:
+    """Read *keys* and record it as older StorageManagers traced a read.
+
+    Those recorded a ``read_prefetched_results`` context as one
+    ``__enter__`` and one ``__exit__`` record, which old trace files
+    still carry.
+
+    Returns:
+        The number of keys read.
+    """
+    publish_call_event(
+        f"{_SM_PREFIX}.read_prefetched_results.__enter__", {"keys": keys}
+    )
+    found_keys, _ = sm.unsafe_read(keys)
+    publish_call_event(f"{_SM_PREFIX}.read_prefetched_results.__exit__", {"keys": keys})
+    return len(found_keys)
 
 
 # ---------------------------------------------------------------------------
@@ -154,18 +187,17 @@ class TestRecordReplayRoundtrip:
     def test_unfinished_replay_releases_read_locks(
         self, trace_path: str, error_type: type[BaseException] | None
     ) -> None:
-        """Release unfinished reads on EOF or interruption before closing the driver."""
+        """Release an old trace's unfinished read on EOF or interruption."""
         keys = [_make_key(0)]
         layout = _make_layout()
 
         def script(sm: StorageManager) -> None:
             """Record a complete read cycle."""
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             sm.submit_prefetch_task(single_row_spec(keys, layout))
-            with sm.read_prefetched_results(keys):
-                pass
-            sm.finish_read_prefetched(keys)
+            _legacy_read(sm, keys)
+            sm.finish_read(keys)
 
         def interrupt(qualname: str, latency_s: float, failed: bool) -> None:
             """Interrupt after entering the replayed read context."""
@@ -197,7 +229,7 @@ class TestRecordReplayRoundtrip:
                 # Retain the traceback so cleanup cannot rely on garbage collection.
                 with pytest.raises(error_type, match="stop replay") as _raised:
                     driver.run(on_record=interrupt)
-            assert driver.storage_manager.delete_l1_keys(keys) == (1, 0)
+            assert delete_l1_keys(driver.storage_manager, keys) == (1, 0)
 
     def test_reserve_and_finish_write_replay(self, trace_path):
         sm_config = _make_sm_config()
@@ -205,9 +237,9 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             assert len(reserved) == 3
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -221,18 +253,18 @@ class TestRecordReplayRoundtrip:
         assert result.header_digest == result.replay_config_digest
 
     def test_full_prefetch_cycle_replay(self, trace_path):
+        """An old trace whose reads are ``read_prefetched_results`` records
+        replays without failures."""
         sm_config = _make_sm_config()
         layout = _make_layout()
         keys = [_make_key(i) for i in range(3)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
             handle = sm.submit_prefetch_task(single_row_spec(keys, layout))
             assert handle is not None
-            with sm.read_prefetched_results(keys) as objs:
-                assert objs is not None
-                assert len(objs) == 3
+            assert _legacy_read(sm, keys) == 3
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -262,8 +294,8 @@ class TestRecordReplayRoundtrip:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
-            sm.finish_write(keys, l1_owners_of(reserved))
+            reserved, owners = sm.reserve_write(keys, layout)
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 
@@ -361,9 +393,9 @@ class TestPacing:
         keys = [_make_key(0)]
 
         def script(sm: StorageManager) -> None:
-            reserved = sm.reserve_write(keys, layout)
+            reserved, owners = sm.reserve_write(keys, layout)
             time.sleep(0.05)  # force a gap
-            sm.finish_write(keys, l1_owners_of(reserved))
+            sm.finish_write(keys, owners)
 
         _record_sequence(trace_path, sm_config, script)
 

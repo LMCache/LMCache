@@ -15,8 +15,8 @@ sequenceDiagram
     participant Co as coordinator
     participant M as mp server
 
-    Cl->>Co: POST /cache/prefetches {instance_id, keys | model_name, world_size, token_ids, cache_salt}
-    Co->>M: POST /cache/prefetches (the supplied form only)
+    Cl->>Co: POST /cache/prefetches {instance_id, engine_id?, keys | token_ids, ...}
+    Co->>M: POST /cache/prefetches (supplied form and optional engine_id)
     M-->>Co: {request_id, chunks, status: "submitted"}
     Co-->>Cl: {instance_id, request_id, chunks, status}
     loop until completed
@@ -44,9 +44,28 @@ reactively and releases nothing; see the warm-prefetch endpoint reference in
 lifecycle. There is no background polling on either side: the submit and
 status calls are quick and the client drives completion on demand.
 
+## Engine selection
+
+`instance_id` selects the MP server. The optional `engine_id` selects a
+registration on that server for either request form. The coordinator forwards
+the ID only when supplied. For example, if engines A and B serve the same
+model at the same world size with chunk sizes 256 and 512, selecting B for
+512 tokens warms one chunk.
+
+Both `PrefetchService.submit` and `PrefetchService.submit_keys` accept a new
+keyword-only argument, `engine_id: str | None = None`. Existing callers can
+omit it. An explicit ID must match the model and world size, even if a legacy
+registration exists. Without an ID, the server prefers the legacy registration
+for that pair, then accepts a single match or equivalent registrations.
+
+The server reads one registration per request. The token path hashes with
+that registration's token hasher. Both paths use its group layouts, attention
+windows and shard counts, so a concurrent re-registration cannot mix two
+layouts in one job. Status polling still uses only the server and request IDs.
+
 ## Components
 
-- **`schemas.py`** — `PrefetchRequest {instance_id, keys | model_name,
+- **`schemas.py`** — `PrefetchRequest {instance_id, engine_id?, keys | model_name,
   world_size, token_ids, cache_salt}` (a `KeysOrTokensRequest`) and
   `PrefetchResponse {instance_id, request_id, chunks, status}`.
 - **`controllers/prefetch_manager.py`** — `PrefetchManager`. `submit_prefetch`
@@ -89,8 +108,13 @@ loops) so request handlers can issue outbound calls.
 - **Unknown `instance_id`** → 404 (synchronous, before any outbound call).
 - **Target unreachable / non-2xx submit** → 502 from the coordinator (the
   caller learns the submit failed, unlike a fire-and-forget dispatch).
-- **Target has no layout for `(model_name, world_size)`** → the server returns
-  503 (`Unavailable`), surfaced to the caller via the 502/proxy path.
+- **Layout selection fails** → the MP server returns 503 (`Unavailable`) and
+  the coordinator returns 502. This happens when no usable layout exists,
+  an explicit ID is unknown or mismatched, or an omitted ID leaves conflicting
+  registrations without a legacy entry. In the last case, pass `engine_id`.
+- **Mixed versions** → upgrade the MP server first, then the coordinator.
+  An older coordinator can drop the ID and an older server can ignore it,
+  accepting the request with a different layout.
 - **Client abandons polling** → the server's job lingers as a small handle
   entry (no lock held, no L1 pinned) until polled or swept — see the no-lock
   lifecycle in `docs/source/mp/http_api.rst` (warm-prefetch endpoint).
@@ -99,7 +123,7 @@ loops) so request handlers can issue outbound calls.
 
 The coordinator only routes submit + status; it does not track which keys a
 node already holds or retry. Completion is observed via the status endpoint
-(the warm acquires no read-lock, so it emits no `SM_READ_PREFETCHED_FINISHED`;
+(the warm acquires no read-lock, so it emits no `SM_READ_FINISHED`;
 the load itself still surfaces through the controller's
 `L2_PREFETCH_LOAD_COMPLETED` event).
 

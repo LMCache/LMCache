@@ -16,14 +16,14 @@ retrieve: local L1 ─PCIe─► GPU             retrieve: owner DRAM ─RDMA─
 unlock:   after the copy                   unlock:   after the last local reader
 ```
 
-**Status: the adapter is not selectable yet.** This document covers the
-adapter (L2 adapter type `p2p_gdr`) and its read interface. Nothing in the
-server creates one: the load mode that selects it, the shadow L1 the server
-adds for it, and the retrieve path that reads borrowed objects into GPU
-memory land in follow-up changes. Borrowed objects are indexed by a DRAM
-shadow L1
+This document covers the adapter (L2 adapter type `p2p_gdr`) and its read
+interface. `--p2p-load-mode gdr` selects it: the server then adds a DRAM
+shadow L1 (`shadow.dram`), and the P2P controller creates one `p2p_gdr`
+adapter per peer. Borrowed objects are indexed by that shadow L1
 ([`../l1_manager/l1-manager-types.md`](../l1_manager/l1-manager-types.md)),
-which the adapter wants through its memory tags `((DRAM, SHADOW),)`.
+which the adapter wants through its memory tags `((DRAM, SHADOW),)`. The
+retrieve path that reads them into GPU memory is `NicDmaContext`
+([copy paths](../../multiprocess/lmcache_driven_transfer_copy_paths.md)).
 
 ## Classes
 
@@ -33,7 +33,8 @@ which the adapter wants through its memory tags `((DRAM, SHADOW),)`.
 - Each lookup hit adds one reservation for its key.
 - `submit_load_task` binds the shadow L1's `BorrowedMemoryObj` placeholder to
   one reservation, which becomes the object's lease. Nothing is copied.
-- `submit_unlock` returns the reservations that were not borrowed.
+- `submit_unlock` returns the reservations that were not borrowed. For a key
+  the load bound it returns nothing, also when another request holds one.
 - Ending a lease fires the unlock RPC without waiting for the answer, so
   `finish_read` never blocks on the owner.
 - `close` refuses while a lease is live or a read is in flight; the caller

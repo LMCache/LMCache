@@ -12,7 +12,7 @@
 # Environment variables (all optional, defaults shown):
 #   LMCACHE_BENCH_TRANSFER_MODE  lmcache_driven|engine_driven
 #                                (default: engine_driven)
-#   LMCACHE_REQUEST_TRANSPORT    zmq|grpc|grpc-aio|grpc-native (default: grpc)
+#   LMCACHE_REQUEST_TRANSPORT    grpc|grpc-aio|grpc-native (default: grpc)
 #   LMCACHE_HTTP_PORT            HTTP port            (default: 18080)
 #   LMCACHE_REQUEST_PORT         request RPC port     (default: 15555)
 #   LMCACHE_LOG_FILE             server log path      (default: /tmp/...)
@@ -29,7 +29,7 @@ echo "    Python: $(python3 --version 2>&1 || true)"
 
 TRANSFER_MODE="${LMCACHE_BENCH_TRANSFER_MODE:-engine_driven}"
 HTTP_PORT="${LMCACHE_HTTP_PORT:-18080}"
-REQUEST_PORT="${LMCACHE_REQUEST_PORT:-${LMCACHE_ZMQ_PORT:-15555}}"
+REQUEST_PORT="${LMCACHE_REQUEST_PORT:-15555}"
 LOG_FILE="${LMCACHE_LOG_FILE:-/tmp/cpu_server_bench_lmcache.log}"
 HEALTHCHECK_TIMEOUT="${LMCACHE_HEALTHCHECK_TIMEOUT:-60}"
 BENCH_NUM_REQUESTS="${BENCH_NUM_REQUESTS:-3}"
@@ -49,7 +49,6 @@ esac
 # --grpc-server-mode aio and native.
 TRANSPORT_ARGS=(--transport "${REQUEST_TRANSPORT}")
 case "${REQUEST_TRANSPORT}" in
-  zmq) REQUEST_SCHEME="tcp" ;;
   grpc) REQUEST_SCHEME="grpc" ;;
   grpc-aio|grpc-native)
     REQUEST_SCHEME="grpc"
@@ -58,7 +57,7 @@ case "${REQUEST_TRANSPORT}" in
     ;;
   *)
     echo "!! Unknown LMCACHE_REQUEST_TRANSPORT='${REQUEST_TRANSPORT}'"
-    echo "   Valid values: zmq, grpc, grpc-aio, grpc-native"
+    echo "   Valid values: grpc, grpc-aio, grpc-native"
     exit 1
     ;;
 esac

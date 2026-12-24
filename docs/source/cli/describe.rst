@@ -192,6 +192,9 @@ Options
    * - ``--url``
      - Server URL. Defaults per target: ``http://localhost:8080`` for
        ``kvcache``, ``http://localhost:8000`` for ``engine``.
+   * - ``--api-key-file PATH``
+     - API key file for a server that requires one (``kvcache`` only). See
+       :ref:`cli-authentication`.
    * - ``--format``
      - Output format: ``terminal`` (default) or ``json``.
    * - ``--output PATH``

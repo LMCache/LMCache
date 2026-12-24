@@ -83,6 +83,15 @@ class GDSBackend(ABC):
     def deregister_stream(self, raw_stream: int) -> None:
         """Release registration after IO completes, leaving the stream alive."""
 
+    def supports_aligned_streams(self) -> bool:
+        """Whether register_aligned_stream is available; False by default."""
+        return False
+
+    def register_aligned_stream(self, raw_stream: int) -> None:
+        """Register a stream whose IO is all 4 KiB aligned: buffer offset,
+        file offset and size. deregister_stream releases it."""
+        raise NotImplementedError(f"The {self.name} backend has no aligned streams")
+
     def close_driver(self) -> None:
         """Release this owner's session use; unused/repeated releases do nothing."""
         if self._driver is not None:

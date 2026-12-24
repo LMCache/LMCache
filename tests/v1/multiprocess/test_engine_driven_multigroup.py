@@ -34,8 +34,14 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -58,6 +64,8 @@ from lmcache.v1.transport.tensor_wire import (
     encode_grouped_tensors,
     encode_tensors,
 )
+
+_GROUP_TOKEN_HASHER = TokenHasher(chunk_size=8)
 
 
 def _detected_block_size(kv_caches: dict[str, torch.Tensor]) -> int:
@@ -101,7 +109,9 @@ def _group_metadata(chunk_tokens: int = 8) -> EngineDrivenContextMetadata:
 
 
 @pytest.mark.cuda
-def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
+def test_shm_strategy_multigroup_store_and_retrieve_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Per-group reserve on store; retrieve misses until every group commits."""
     # Marked cuda so suites that deselect with -m "not cuda" (the XPU unit
     # lane) never collect this at all. The runtime check below still covers
@@ -121,7 +131,9 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         InlineTransferStrategy,
         ShmTransferStrategy,
     )
+    from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 
+    record_l1_managers(monkeypatch)
     config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
@@ -159,7 +171,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
             key=key,
             instance_id=7,
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         ctx = prep.context
@@ -176,7 +189,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
                 instance_id=7,
                 cpu_data=b"",
                 context=metadata,
-                resolve_obj_keys=lambda _k: group_keys[0],
+                resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+                token_hasher=_GROUP_TOKEN_HASHER,
             )
             is True
         )
@@ -185,12 +199,13 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         # production the connector's lookup reserve-reads the matching keys
         # first. Simulate that prefetch per group before retrieving.
         for g_keys in group_keys:
-            sm.l1_managers()[0].reserve_read(g_keys)
+            l1_managers_of(sm)[0].reserve_read(g_keys)
 
         ret = strategy.prepare_retrieve(
             key=key,
             instance_id=7,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         assert ret.success is True
@@ -205,7 +220,8 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         ret_miss = strategy.prepare_retrieve(
             key=key,
             instance_id=7,
-            resolve_obj_keys=lambda _k: partial_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: partial_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=partial_keys,
         )
         assert ret_miss.success is False
@@ -492,12 +508,8 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
 
 
 class _FakeMemoryObj:
-    def __init__(self, shape, l1_manager_id: int = 0):
+    def __init__(self, shape):
         self.tensor = torch.zeros(shape)
-        self._l1_manager_id = l1_manager_id
-
-    def get_l1_manager(self) -> int:
-        return self._l1_manager_id
 
 
 class _FakeStorageManager:
@@ -514,34 +526,35 @@ class _FakeStorageManager:
         self.finished_owners: set[int] = set()
         self.finished_reads: list[ObjectKey] = []
         self.read_owners: list[Any] = []
-        self.deleted: list[ObjectKey] = []
+        self.aborted: list[ObjectKey] = []
+        self.aborted_owners: set[int] = set()
 
     def reserve_write(self, obj_keys, _layout):
+        """Reserve each key in the L1 numbered by its object group."""
         reserved = {}
         for obj_key in obj_keys:
             gid = obj_key.object_group_id
-            obj = _FakeMemoryObj(self._shapes[gid], l1_manager_id=gid)
+            obj = _FakeMemoryObj(self._shapes[gid])
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
-        return reserved
+        return reserved, {k: k.object_group_id for k in reserved}
 
     def finish_write(self, keys, l1_owners):
         self.finished_owners.update(l1_owners[k] for k in keys)
         self.finished_writes.extend(keys)
 
-    def delete_l1_keys(self, keys, force=False):
-        self.deleted.extend(keys)
+    def abort_write(self, keys, l1_owners):
+        self.aborted_owners.update(l1_owners[k] for k in keys)
+        self.aborted.extend(keys)
         for key in keys:
             self.objs.pop(key, None)
-        return len(keys), 0
 
-    @contextmanager
-    def read_prefetched_results(self, obj_keys, l1_owners=None):
+    def unsafe_read(self, obj_keys, l1_owners=None):
         self.read_owners.append(l1_owners)
-        objs = [self.objs[k] for k in obj_keys if k in self.objs]
-        yield objs if len(objs) == len(obj_keys) else []
+        found = [k for k in obj_keys if k in self.objs]
+        return found, [self.objs[k] for k in found]
 
-    def finish_read_prefetched(self, keys, l1_owners=None):
+    def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
 
 
@@ -552,7 +565,7 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     the request's L1 owners."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
-    owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    owners = {_obj_key(1, 0): L1ManagerId(0), _obj_key(1, 1): L1ManagerId(1)}
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,
@@ -576,7 +589,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
             instance_id=7,
             cpu_data=encode_grouped_tensors([([0, 1], g) for g in payload]),
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         is True
@@ -588,7 +602,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     ret = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: group_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=group_keys,
     )
     assert ret.success is True
@@ -610,15 +625,16 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     ret_miss = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: partial_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: partial_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=partial_keys,
     )
     assert ret_miss.success is False
 
 
 def test_inline_strategy_group_miss_releases_later_groups() -> None:
-    """A group that misses ends the retrieve without leaving the groups after
-    it read-locked."""
+    """A group that misses ends the retrieve without leaving its read keys or
+    the groups after it read-locked."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -636,7 +652,8 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
             [([0, 1], [torch.zeros(shapes[g])] * 2) for g in (0, 1)]
         ),
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: group_keys[0],
+        resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=group_keys,
     )
 
@@ -644,17 +661,18 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
     ret = strategy.prepare_retrieve(
         key=key,
         instance_id=7,
-        resolve_obj_keys=lambda _k: missing_first[0],
+        resolve_obj_keys=lambda _key, _hasher: missing_first[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=missing_first,
     )
     assert ret.success is False
-    assert sm.finished_reads == group_keys[1]
+    assert sm.finished_reads == [_obj_key(1, 0), *group_keys[1]]
 
 
 def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
     """A chunk whose shape disagrees with the reserved object fails the store,
-    and the unwritten reservations are released and deleted -- they must not
-    wedge later writes or surface as garbage cache hits."""
+    and the unwritten reservations are aborted by owner, never admitted --
+    they must not wedge later writes or surface as garbage cache hits."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 4, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -679,15 +697,17 @@ def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
             instance_id=7,
             cpu_data=encode_grouped_tensors([([0, 1], g) for g in payload]),
             context=metadata,
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
         is False
     )
-    # Every reservation was finished (written or released) and the two
-    # mismatched group-1 objects were deleted rather than left as garbage.
-    assert set(sm.finished_writes) == set(group_keys[0]) | set(group_keys[1])
-    assert set(sm.deleted) == set(group_keys[1])
+    # The written group-0 objects were finished; the two mismatched group-1
+    # reservations were aborted in their own L1 rather than admitted.
+    assert set(sm.finished_writes) == set(group_keys[0])
+    assert set(sm.aborted) == set(group_keys[1])
+    assert sm.aborted_owners == {1}
     assert _obj_key(1, 1) not in sm.objs
     assert _obj_key(2, 1) not in sm.objs
 
@@ -739,6 +759,14 @@ def test_single_compressed_group_worker_server_roundtrip(
     key = IPCCacheServerKey.from_token_ids(
         "compressed", 1, 0, [1] * 1536, start=0, end=1536, request_id="compressed"
     )
+    engine.layout_desc_registry.register(
+        "compressed",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_tokens * 2,
+        "blake3",
+        engine_id="other",
+    )
     try:
         worker.register(
             source,
@@ -755,13 +783,14 @@ def test_single_compressed_group_worker_server_roundtrip(
                 )
             ],
             lmcache_chunk_tokens=chunk_tokens,
+            engine_id="replica",
         )
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
+        client.lookup(key, 1, "replica").result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == 3 * chunk_tokens
@@ -1071,7 +1100,8 @@ def test_inline_strategy_multigroup_rejects_payload_before_storage(
             instance_id=7,
             cpu_data=make_payload(shapes),
             context=_group_metadata(),
-            resolve_obj_keys=lambda _k: group_keys[0],
+            resolve_obj_keys=lambda _key, _hasher: group_keys[0],
+            token_hasher=_GROUP_TOKEN_HASHER,
             group_keys=group_keys,
         )
     assert sm.objs == {}
@@ -1350,7 +1380,7 @@ class _FakeShmStorageManager(_FakeStorageManager):
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
         self.reserved.extend(obj_keys)
-        return reserved
+        return reserved, dict.fromkeys(reserved, 0)
 
     def finish_write(self, keys, l1_owners):
         self.finished_writes.extend(keys)
@@ -1401,7 +1431,8 @@ def test_inline_strategy_writes_only_the_chunks_the_payload_names() -> None:
         instance_id=7,
         cpu_data=payload,
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=_GROUP_KEYS,
     )
     assert set(sm.objs) == set(_GROUP_KEYS[0]) | {_GROUP_KEYS[1][2]}
@@ -1414,7 +1445,8 @@ def test_shm_strategy_reserves_no_slot_for_skipped_chunks() -> None:
         key=_KEY,
         instance_id=7,
         context=_group_metadata(),
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=_GROUP_KEYS,
         skipped_chunks=((), (0, 1)),
     )
@@ -1441,7 +1473,8 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     response = strategy.prepare_retrieve(
         key=_KEY,
         instance_id=7,
-        resolve_obj_keys=lambda _k: _GROUP_KEYS[0],
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
         group_keys=narrowed,
         group_first_chunk=[0, 2],
     )

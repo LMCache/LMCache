@@ -35,7 +35,7 @@ from abc import abstractmethod
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any, Iterable, cast
+from typing import Any, Callable, Iterable, cast
 import functools
 import itertools
 import threading
@@ -59,17 +59,20 @@ from lmcache.v1.distributed.l2_adapters.config import (
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_factory
-from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
-from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.transport.errors import (
+    REQUEST_FAILURES,
+    MPRequestError,
+    MPServerUnavailableError,
+)
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 
 logger = init_logger(__name__)
 
-_LOOKUP_RPC_TIMEOUT_S = 3.0
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
 
 
@@ -92,6 +95,7 @@ class _LoadTask:
     keys: list[ObjectKey]
     read_task_id: int
     deadline: float
+    objects: list[MemoryObj] = field(default_factory=list)
     failed: bool = False
 
 
@@ -251,6 +255,97 @@ def _unregister_from_notifier(fd: int) -> None:
         notifier.unregister_fd(fd)
 
 
+class _PeerHealth:
+    """Skips a peer that stopped answering lookups until it answers a probe.
+
+    Args:
+        peer_url: The peer's RPC endpoint, for the log.
+        send_probe: Sends one probe; its future completes when the peer
+            answers it, or fails with the call's error.
+    """
+
+    def __init__(
+        self, peer_url: str, send_probe: Callable[[], MessagingFuture[None]]
+    ) -> None:
+        self._peer_url = peer_url
+        self._send_probe = send_probe
+        # Probe and ack callbacks run on the gRPC channel's thread.
+        self._lock = threading.Lock()
+        self._healthy = True
+        self._probing = False
+        self._closed = False
+
+    @property
+    def is_healthy(self) -> bool:
+        """Whether lookups are sent to the peer."""
+        return self._healthy
+
+    def check_health(self) -> bool:
+        """Return whether to send a lookup; if not, probe the peer.
+
+        Returns:
+            True if the peer is healthy. False if it is marked, in which case
+            a probe is sent unless one is already in flight.
+        """
+        with self._lock:
+            if self._healthy:
+                return True
+            if self._probing:
+                return False
+            self._probing = True
+        # Outside the lock: a probe that is already done runs its callback here.
+        self._send_probe().add_done_callback(self._on_probe_done)
+        return False
+
+    def close(self) -> None:
+        """Stop marking the peer: closing the client cancels calls in flight."""
+        with self._lock:
+            self._closed = True
+
+    def observe(self, future: MessagingFuture[int]) -> None:
+        """Mark the peer if a lookup ack failed because it is unreachable.
+
+        Args:
+            future: The completed ``p2p_lookup_and_lock`` future.
+        """
+        try:
+            future.result()
+        # Broad like _on_lookup_ack: other errors are that lookup's miss, and
+        # one escaping a callback would only be logged again.
+        except Exception as exc:
+            if not (
+                isinstance(exc, MPServerUnavailableError)
+                or (isinstance(exc, MPRequestError) and exc.code == "DEADLINE_EXCEEDED")
+            ):
+                return
+            with self._lock:
+                if self._closed or not self._healthy:
+                    return
+                self._healthy = False
+            logger.exception(
+                "P2P lookup to %s failed; skipping the peer until a probe is answered",
+                self._peer_url,
+            )
+
+    def _on_probe_done(self, future: MessagingFuture[None]) -> None:
+        """End the probe; an answered one clears the mark.
+
+        Args:
+            future: The completed probe future.
+        """
+        try:
+            future.result()
+        # A failure only ends this probe: the next lookup sends another.
+        except REQUEST_FAILURES:
+            with self._lock:
+                self._probing = False
+            return
+        with self._lock:
+            self._probing = False
+            self._healthy = True
+        logger.info("P2P peer %s answered a probe; looking it up again", self._peer_url)
+
+
 class PeerL2AdapterBase(L2AdapterInterface):
     """Shared control plane for adapters that read one peer's region.
 
@@ -297,6 +392,11 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 config.peer_mq_server_url,
             )
             resources.callback(self._req_client.close)
+            self._health = _PeerHealth(
+                config.peer_mq_server_url, self._req_client.probe
+            )
+            # Runs before the client closes (LIFO).
+            resources.callback(self._health.close)
             self._store_efd = create_event_notifier()
             resources.callback(self._store_efd.close)
             self._lookup_efd = create_event_notifier()
@@ -376,7 +476,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
         task = _LookupTask(
             keys=keys,
             deadline=now + self._config.lookup_timeout_s,
-            ack_deadline=now + _LOOKUP_RPC_TIMEOUT_S,
+            ack_deadline=now + LOOKUP_RPC_TIMEOUT_S,
             # The owner's read-lock TTL starts when it handles the lookup;
             # this earlier timestamp bounds it from the borrower's side.
             started_at=now,
@@ -386,7 +486,13 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._closed:
                 task.failed = True
                 return task_id
+            if not self._health.check_health():
+                task.failed = True
+                self._lookup_efd.notify()
+                return task_id
             future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+            # Before _on_lookup_ack, which logs a failure only while healthy.
+            future.add_done_callback(self._health.observe)
             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
         return task_id
 
@@ -455,9 +561,12 @@ class PeerL2AdapterBase(L2AdapterInterface):
         self._resources.close()
 
     def report_status(self) -> dict[str, Any]:
-        """Return health, the peer endpoint and the in-flight lookup count."""
+        """Return health, the peer endpoint and the in-flight lookup count.
+
+        ``is_healthy`` is False while lookups to the peer are skipped.
+        """
         return {
-            "is_healthy": True,
+            "is_healthy": self._health.is_healthy,
             "peer_mq_server_url": self._config.peer_mq_server_url,
             "in_flight_lookups": len(self._lookup_tasks),
         }
@@ -515,7 +624,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
         # escapes the callback is only logged, leaving the task pending until
         # its ack deadline.
         except Exception:
-            if not self._closed:
+            if not self._closed and self._health.is_healthy:
                 logger.exception(
                     "P2P lookup submit to %s failed; treating as a miss",
                     self._config.peer_mq_server_url,
@@ -701,6 +810,9 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         self._unlock_sent_at = 0.0
         self._load_results: dict[L2TaskId, Bitmap] = {}
         self._next_load_task = 0
+        # Per key, how many bound reservations still await the prefetch
+        # controller's unlock call.
+        self._bound_pending_unlock: dict[ObjectKey, int] = {}
         super().__init__(config)
 
     def submit_lookup_and_lock_task(
@@ -751,6 +863,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
             )
             self._bind_borrowed_object(cast(BorrowedMemoryObj, obj), address, lease)
             self._pop_reservation(key)
+            self._bound_pending_unlock[key] = self._bound_pending_unlock.get(key, 0) + 1
             with self._borrow_lock:
                 self._leases.add(record)
             bitmap.set(i)
@@ -763,17 +876,20 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Return one reservation per key to the owner.
 
+        The unlock that follows a load returns nothing for a key the load
+        bound: the reservations still queued belong to other requests.
+
         Args:
             keys: Keys whose reservation to return; a key with none is skipped.
         """
-        PeerL2AdapterBase.submit_unlock(
-            self,
-            _unexpired(
-                (key, self._pop_reservation(key))
-                for key in keys
-                if self._reservations.get(key)
-            ),
-        )
+        unbound = []
+        for key in keys:
+            pending = self._bound_pending_unlock.pop(key, 0)
+            if pending > 1:
+                self._bound_pending_unlock[key] = pending - 1
+            if not pending and self._reservations.get(key):
+                unbound.append((key, self._pop_reservation(key)))
+        PeerL2AdapterBase.submit_unlock(self, _unexpired(unbound))
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Return which keys of a load task were bound, once.
@@ -841,7 +957,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
         if keys:
             try:
                 self._req_client.p2p_unlock_objects(keys).result(
-                    timeout=_LOOKUP_RPC_TIMEOUT_S
+                    timeout=LOOKUP_RPC_TIMEOUT_S
                 )
             except Exception:
                 logger.exception("Peer unlock failed; the owner's TTL reclaims it")
@@ -896,7 +1012,7 @@ class BorrowingPeerL2AdapterBase(PeerL2AdapterBase):
             # for good: after the RPC timeout this lease sends past it.
             if (
                 self._unlock_in_flight
-                and now - self._unlock_sent_at < _LOOKUP_RPC_TIMEOUT_S
+                and now - self._unlock_sent_at < LOOKUP_RPC_TIMEOUT_S
             ):
                 return
             self._unlock_in_flight = True
@@ -943,6 +1059,15 @@ class P2PL2Adapter(PeerL2AdapterBase):
         # runs the region hook so nothing is acquired after it returns.
         self._load_tasks: dict[L2TaskId, _LoadTask] = {}
         self._remote_addresses: dict[ObjectKey, TransferChannelAddress] = {}
+        # Per key, how many lookup hits have not been unlocked yet.
+        self._locked_lookups: dict[ObjectKey, int] = {}
+        # Objects and payload bytes read successfully from this peer so far.
+        # With one adapter per peer, comparing them across a requester's
+        # adapters shows which holders serve its loads. _loaded_lock keeps
+        # the pair consistent for /status, which reads it from another thread.
+        self._loaded_lock = threading.Lock()
+        self._loaded_objects: int = 0
+        self._loaded_bytes: int = 0
         # Stores in flight to the peer. With writes enabled this, the store
         # task-id counter and the completed stores are shared between the
         # store loop thread and the request client's receive thread.
@@ -978,7 +1103,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """
         super().submit_unlock(keys)
         for key in keys:
-            self._remote_addresses.pop(key, None)
+            others = self._locked_lookups.pop(key, 1) - 1
+            if others > 0:
+                self._locked_lookups[key] = others
+            else:
+                self._remote_addresses.pop(key, None)
 
     # --------------------
     # Store Interface
@@ -1094,6 +1223,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             keys=keys,
             read_task_id=read_task_id,
             deadline=time.monotonic() + self._config.load_timeout_s,
+            objects=list(objects),
         )
         return task_id
 
@@ -1114,9 +1244,15 @@ class P2PL2Adapter(PeerL2AdapterBase):
             return None
 
         bitmap = Bitmap(len(task.keys))
+        loaded_bytes = 0
         for i, succeeded in enumerate(result.succeeded_mask):
             if succeeded:
                 bitmap.set(i)
+                loaded_bytes += task.objects[i].shm_byte_length
+        loaded_objects = bitmap.popcount()
+        with self._loaded_lock:
+            self._loaded_objects += loaded_objects
+            self._loaded_bytes += loaded_bytes
         del self._load_tasks[task_id]
         return bitmap
 
@@ -1129,8 +1265,11 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return MemoryTags(MemorySegment.DRAM, MemoryResidency.REMOTE)
 
     def report_status(self) -> dict:
+        """Return the peer endpoint and load/store state."""
         with self._store_lock:
             in_flight_stores = len(self._store_tasks)
+        with self._loaded_lock:
+            loaded_objects, loaded_bytes = self._loaded_objects, self._loaded_bytes
         return {
             **super().report_status(),
             "type": "P2PL2Adapter",
@@ -1138,6 +1277,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._config.peer_transfer_channel_server_url
             ),
             "in_flight_loads": len(self._load_tasks),
+            "loaded_objects": loaded_objects,
+            "loaded_bytes": loaded_bytes,
             "write_enabled": self._config.write_enabled,
             "in_flight_stores": in_flight_stores,
         }
@@ -1356,6 +1497,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             if addr.is_valid():
                 bitmap.set(i)
                 self._remote_addresses[key] = addr
+                self._locked_lookups[key] = self._locked_lookups.get(key, 0) + 1
         return bitmap
 
 
