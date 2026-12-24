@@ -4,6 +4,8 @@ use std::ffi::CString;
 use std::os::unix::io::RawFd;
 
 use crate::error::DeviceError;
+#[cfg(target_os = "linux")]
+use crate::sys::BLKDISCARD;
 use crate::sys::{errno, BLKGETSIZE64};
 
 // POSIX guarantees EINTR means no bytes were transferred, so the same
@@ -92,6 +94,57 @@ pub(crate) fn fd_size_bytes(fd: RawFd) -> Result<u64, DeviceError> {
         return Err(DeviceError::io(errno(), "fstat failed"));
     }
     Ok(st.st_size as u64)
+}
+
+// Discard a byte range: BLKDISCARD on a block device, a punched hole in a
+// regular file. Any other file type, such as an NVMe character device, gets
+// EOPNOTSUPP.
+#[cfg(target_os = "linux")]
+pub(crate) fn discard_range(fd: RawFd, offset: u64, length: u64) -> Result<(), DeviceError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat writes into the provided stat struct.
+    if unsafe { libc::fstat(fd, &mut st as *mut libc::stat) } != 0 {
+        return Err(DeviceError::io(errno(), "fstat failed"));
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFBLK => {
+            let range: [u64; 2] = [offset, length];
+            // SAFETY: BLKDISCARD reads a [start, length] pair and does not keep
+            // the pointer after the call returns.
+            if unsafe { libc::ioctl(fd, BLKDISCARD, range.as_ptr()) } != 0 {
+                return Err(DeviceError::io(errno(), "BLKDISCARD failed"));
+            }
+        }
+        libc::S_IFREG => {
+            // SAFETY: fallocate takes only scalar arguments.
+            let rc = unsafe {
+                libc::fallocate(
+                    fd,
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset as libc::off_t,
+                    length as libc::off_t,
+                )
+            };
+            if rc != 0 {
+                return Err(DeviceError::io(errno(), "fallocate punch hole failed"));
+            }
+        }
+        _ => {
+            return Err(DeviceError::io(
+                libc::EOPNOTSUPP,
+                "discard requires a block device or a regular file",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn discard_range(_fd: RawFd, _offset: u64, _length: u64) -> Result<(), DeviceError> {
+    Err(DeviceError::io(
+        libc::EOPNOTSUPP,
+        "discard is only supported on Linux",
+    ))
 }
 
 /// Check if device path is a character device (e.g., /dev/ng0n1)
