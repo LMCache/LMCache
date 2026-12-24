@@ -186,6 +186,13 @@ class L2AdapterConfigBase(ABC):
     #: several instances (e.g. one S3 bucket or shared filesystem).
     shared: bool = False
 
+    #: ``True`` when this adapter's index carries no read priority among the
+    #: adjacent marked adapters in priority order, so a complete copy may be
+    #: read from any of them. Only prefetch source selection reads it. Set by
+    #: the code that creates the adapter, never from user config, so
+    #: configured order is kept.
+    interchangeable: bool = False
+
     #: Populated by ``_parse_persist_config`` after ``from_dict``.
     #: Defaults to ``PersistConfig()`` (persist enabled).
     persist_config: PersistConfig = PersistConfig()
