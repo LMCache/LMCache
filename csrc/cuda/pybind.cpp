@@ -410,4 +410,11 @@ PYBIND11_MODULE(cuda_ops, m) {
     }
     return out;
   });
+  m.def("record_completion_token_on_stream", &record_completion_token_on_stream,
+        py::arg("cuda_stream_ptr"), py::arg("token"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("wait_recorded_completion_tokens", &wait_recorded_completion_tokens,
+        py::arg("timeout_us") = 0, py::call_guard<py::gil_scoped_release>());
+  m.def("wake_recorded_completions", &wake_recorded_completions,
+        py::call_guard<py::gil_scoped_release>());
 }

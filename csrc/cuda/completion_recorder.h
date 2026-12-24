@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -36,10 +37,18 @@ class CompletionRecorder {
   void push(std::unique_ptr<PendingCompletion> completion);
   std::vector<std::unique_ptr<PendingCompletion>> drain();
 
+  // Zero-serde token path with condition-variable wakeup.
+  void push_token(uint64_t token);
+  std::vector<uint64_t> wait_and_drain_tokens(int64_t timeout_us);
+  void wake();
+
  private:
   CompletionRecorder() = default;
   std::mutex mutex_;
+  std::condition_variable cv_;
   std::vector<std::unique_ptr<PendingCompletion>> buffer_;
+  std::vector<uint64_t> token_buffer_;
+  uint64_t wake_epoch_ = 0;
 };
 
 // Schedule a completion record. Called WITHOUT the GIL.
@@ -49,3 +58,10 @@ void record_completion_on_stream(int64_t cuda_stream_ptr,
 using CompletionDrainResult = std::vector<std::pair<std::string, std::string>>;
 
 CompletionDrainResult drain_recorded_completions();
+
+// Schedule a zero-serde uint64 completion token. Called WITHOUT the GIL.
+void record_completion_token_on_stream(int64_t cuda_stream_ptr, uint64_t token);
+
+std::vector<uint64_t> wait_recorded_completion_tokens(int64_t timeout_us);
+
+void wake_recorded_completions();
