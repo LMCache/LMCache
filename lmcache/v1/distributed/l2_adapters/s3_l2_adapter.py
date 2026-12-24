@@ -16,12 +16,14 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 from urllib.parse import quote as url_quote
 from urllib.parse import urlencode
 import asyncio
 import ctypes
 import threading
+import time
 import xml.etree.ElementTree as ET
 
 if TYPE_CHECKING:
@@ -62,6 +64,16 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+_CLOSE_DRAIN_TIMEOUT_S = 10.0
+
+
+@dataclass
+class _InflightS3Request:
+    """Tracks an active ``awscrt.s3.S3Request`` until ``on_done`` finishes."""
+
+    done_event: threading.Event
+    req: Optional[object] = None
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +483,11 @@ class S3L2Adapter(L2AdapterInterface):
         self._connection_disabled = False
 
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._inflight_requests: dict[int, _InflightS3Request] = {}
+        self._next_req_token: int = 0
+        self._closed = False
+        self._drained = False
 
         # Background asyncio event loop.
         self._loop = asyncio.new_event_loop()
@@ -480,8 +497,6 @@ class S3L2Adapter(L2AdapterInterface):
             name="s3-l2-adapter-loop",
         )
         self._loop_thread.start()
-
-        self._closed = False
 
         logger.info(
             "Initialized S3L2Adapter (endpoint=%s region=%s "
@@ -519,20 +534,18 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._connection_disabled or self._closed:
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
-                disabled = True
+                short_circuit = True
             else:
-                disabled = False
+                short_circuit = False
+                asyncio.run_coroutine_threadsafe(
+                    self._execute_store(list(keys), list(objects), task_id),
+                    self._loop,
+                )
 
-        if disabled:
+        if short_circuit:
             self._store_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_store(list(keys), list(objects), task_id),
-            self._loop,
-        )
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -551,20 +564,18 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._connection_disabled or self._closed:
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
-                disabled = True
+                short_circuit = True
             else:
-                disabled = False
+                short_circuit = False
+                asyncio.run_coroutine_threadsafe(
+                    self._execute_lookup(list(keys), task_id),
+                    self._loop,
+                )
 
-        if disabled:
+        if short_circuit:
             self._lookup_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_lookup(list(keys), task_id),
-            self._loop,
-        )
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -593,20 +604,18 @@ class S3L2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._connection_disabled or self._closed:
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
-                disabled = True
+                short_circuit = True
             else:
-                disabled = False
+                short_circuit = False
+                asyncio.run_coroutine_threadsafe(
+                    self._execute_load(list(keys), list(objects), task_id),
+                    self._loop,
+                )
 
-        if disabled:
+        if short_circuit:
             self._load_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_load(list(keys), list(objects), task_id),
-            self._loop,
-        )
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -623,7 +632,7 @@ class S3L2Adapter(L2AdapterInterface):
 
         # Filter out locked keys — they're being read right now.
         with self._lock:
-            if self._connection_disabled:
+            if self._connection_disabled or self._closed:
                 return
             deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
 
@@ -690,9 +699,9 @@ class S3L2Adapter(L2AdapterInterface):
             prefix = f"{model_name}@"
 
         with self._lock:
-            if self._connection_disabled:
+            if self._connection_disabled or self._closed:
                 raise RuntimeError(
-                    "S3 connection disabled (circuit-broken); listing unavailable"
+                    "S3 connection disabled or adapter closed; listing unavailable"
                 )
 
         fut = asyncio.run_coroutine_threadsafe(
@@ -729,50 +738,175 @@ class S3L2Adapter(L2AdapterInterface):
         """Return the memory tags of this adapter: remote storage."""
         return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
-    def close(self) -> None:
-        if self._closed:
+    @staticmethod
+    def _cancel_s3_request(s3_req: object) -> None:
+        """Best-effort cancellation of an in-flight ``S3Request``."""
+        cancel_fn = getattr(s3_req, "cancel", None)
+        if cancel_fn is None:
             return
-        self._closed = True
-
-        async def _stop_tasks():
-            tasks = [
-                t
-                for t in asyncio.all_tasks(self._loop)
-                if t is not asyncio.current_task()
-            ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        if self._loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
-                    timeout=5
-                )
-            except Exception:
-                pass
-            self._loop.call_soon_threadsafe(self._loop.stop)
-
-        self._loop_thread.join(timeout=5)
         try:
-            self._loop.close()
+            cancel_fn()
         except Exception:
-            pass
+            logger.debug("S3Request.cancel() raised during teardown", exc_info=True)
 
-        self._store_efd.close()
-        self._lookup_efd.close()
-        self._load_efd.close()
+    def _create_s3_request(
+        self,
+        *,
+        request_type,
+        request: HttpRequest,
+        operation_name: Optional[str] = None,
+        on_headers=None,
+        on_body=None,
+        on_done=None,
+    ):
+        """Construct and track an ``awscrt.s3.S3Request`` until ``on_done`` finishes."""
+        with self._lock:
+            if self._closed or self._s3_client is None:
+                raise RuntimeError("S3L2Adapter is closed")
+            req_token = self._next_req_token
+            self._next_req_token += 1
+            done_event = threading.Event()
+            entry = _InflightS3Request(done_event=done_event)
+            self._inflight_requests[req_token] = entry
+            s3_client = self._s3_client
+            creds_provider = self._credentials_provider
 
-        # Drop awscrt references so their native event loops / host
-        # resolver threads / epoll fds can be reaped immediately rather
-        # than surviving until this adapter is garbage-collected. Without
-        # this, spinning up many adapters in a process (e.g. a test
-        # module with per-test fixtures) can pile up FDs and exhaust
-        # ``ulimit -n`` on CI runners.
-        self._s3_client = None
-        self._credentials_provider = None
-        logger.info("S3L2Adapter closed")
+        def _wrapped_on_done(*args, **kwargs):
+            try:
+                if on_done is not None:
+                    on_done(*args, **kwargs)
+            finally:
+                with self._lock:
+                    self._inflight_requests.pop(req_token, None)
+                done_event.set()
+
+        try:
+            s3_req = s3.S3Request(
+                client=s3_client,
+                type=request_type,
+                request=request,
+                operation_name=operation_name,
+                on_headers=on_headers,
+                on_body=on_body,
+                on_done=_wrapped_on_done,
+                credential_provider=creds_provider,
+                region=self._region,
+            )
+        except Exception:
+            with self._lock:
+                self._inflight_requests.pop(req_token, None)
+            done_event.set()
+            raise
+
+        should_cancel = False
+        with self._lock:
+            if req_token in self._inflight_requests:
+                entry.req = s3_req
+                should_cancel = self._closed
+        if should_cancel:
+            self._cancel_s3_request(s3_req)
+        return s3_req
+
+    def close(self) -> None:
+        """Cancel and drain in-flight S3 requests, then tear down resources.
+
+        Rejects new submissions immediately and waits up to
+        ``_CLOSE_DRAIN_TIMEOUT_S`` for active native requests and the
+        background event-loop thread to finish. Safe to retry if a prior call
+        timed out, and idempotent once teardown completes. Must not be called
+        from the adapter's own event-loop thread.
+
+        Raises:
+            RuntimeError: If in-flight requests, pending tasks, or the
+                event-loop thread do not finish before the timeout.
+        """
+        with self._lock:
+            self._closed = True
+            if self._drained:
+                return
+
+        with self._close_lock:
+            with self._lock:
+                if self._drained:
+                    return
+
+            # Cancel and drain native S3Requests *before* cancelling Python asyncio
+            # tasks. Cancelling asyncio.wrap_future(finished_future) prematurely marks
+            # the CRT's concurrent.futures.Future as CANCELLED, causing CRT _on_finish
+            # to raise InvalidStateError before invoking on_done.
+            deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_S
+            while True:
+                with self._lock:
+                    entries = list(self._inflight_requests.values())
+                if not entries:
+                    break
+                for entry in entries:
+                    if entry.req is not None:
+                        self._cancel_s3_request(entry.req)
+                for entry in entries:
+                    remaining = deadline - time.monotonic()
+                    if not entry.done_event.is_set() and (
+                        remaining <= 0 or not entry.done_event.wait(timeout=remaining)
+                    ):
+                        raise RuntimeError(
+                            "Timed out waiting for in-flight S3 requests to "
+                            "drain on close"
+                        )
+
+            async def _stop_tasks() -> None:
+                tasks = [
+                    t
+                    for t in asyncio.all_tasks(self._loop)
+                    if t is not asyncio.current_task()
+                ]
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            if self._loop.is_running():
+                remaining = max(deadline - time.monotonic(), 0.05)
+                stop_fut = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
+                try:
+                    stop_fut.result(timeout=remaining)
+                except TimeoutError as exc:
+                    stop_fut.cancel()
+                    raise RuntimeError(
+                        "Timed out waiting for S3L2Adapter tasks to cancel on close"
+                    ) from exc
+                self._loop.call_soon_threadsafe(self._loop.stop)
+
+            remaining = max(deadline - time.monotonic(), 0.05)
+            self._loop_thread.join(timeout=remaining)
+            if self._loop_thread.is_alive():
+                raise RuntimeError(
+                    "Timed out waiting for S3L2Adapter event-loop thread to "
+                    "exit on close"
+                )
+
+            try:
+                self._loop.close()
+            except RuntimeError:
+                logger.debug(
+                    "S3L2Adapter event loop already closed during teardown",
+                    exc_info=True,
+                )
+
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
+
+            # Drop awscrt references so their native event loops / host
+            # resolver threads / epoll fds can be reaped immediately rather
+            # than surviving until this adapter is garbage-collected. Without
+            # this, spinning up many adapters in a process (e.g. a test
+            # module with per-test fixtures) can pile up FDs and exhaust
+            # ``ulimit -n`` on CI runners.
+            with self._lock:
+                self._s3_client = None
+                self._credentials_provider = None
+                self._drained = True
+            logger.info("S3L2Adapter closed")
 
     # ------------------------------------------------------------------
     # Internal: event loop & S3 request helpers
@@ -810,14 +944,11 @@ class S3L2Adapter(L2AdapterInterface):
                     except Exception:
                         pass
 
-        s3_req = s3.S3Request(
-            client=self._s3_client,
-            type=s3.S3RequestType.DEFAULT,
+        s3_req = self._create_s3_request(
+            request_type=s3.S3RequestType.DEFAULT,
             request=req,
             operation_name="HeadObject",
             on_headers=on_headers,
-            credential_provider=self._credentials_provider,
-            region=self._region,
         )
         return s3_req, captured
 
@@ -834,6 +965,8 @@ class S3L2Adapter(L2AdapterInterface):
         progress = {"received": 0}
 
         def on_body(chunk, offset, **kwargs):
+            if self._closed:
+                raise RuntimeError(f"S3 GET aborted for {key_str}: adapter closing")
             n = len(chunk)
             if offset < 0 or offset + n > capacity:
                 # Never write outside the caller's buffer. Raising here
@@ -850,20 +983,19 @@ class S3L2Adapter(L2AdapterInterface):
             progress["received"] += n
 
         def on_done(error=None, status_code=None, **kwargs):
+            if self._closed:
+                return
             ok = (status_code in (200, 206)) or (status_code is None and error is None)
             if error or not ok:
                 raise RuntimeError(
                     f"S3 GET failed for {key_str}: {error or status_code}"
                 )
 
-        s3_req = s3.S3Request(
-            client=self._s3_client,
-            type=s3.S3RequestType.GET_OBJECT,
+        s3_req = self._create_s3_request(
+            request_type=s3.S3RequestType.GET_OBJECT,
             request=req,
             on_body=on_body,
             on_done=on_done,
-            credential_provider=self._credentials_provider,
-            region=self._region,
         )
         return s3_req, progress
 
@@ -883,18 +1015,17 @@ class S3L2Adapter(L2AdapterInterface):
 
         def on_done(error=None, status_code=None, **kwargs):
             captured["status"] = status_code
+            if self._closed:
+                return
             if error or status_code not in (200, 201):
                 raise RuntimeError(
                     f"S3 PUT failed for {key_str}: {error or status_code}"
                 )
 
-        s3_req = s3.S3Request(
-            client=self._s3_client,
-            type=s3.S3RequestType.PUT_OBJECT,
+        s3_req = self._create_s3_request(
+            request_type=s3.S3RequestType.PUT_OBJECT,
             request=req,
             on_done=on_done,
-            credential_provider=self._credentials_provider,
-            region=self._region,
         )
         return s3_req
 
@@ -907,21 +1038,20 @@ class S3L2Adapter(L2AdapterInterface):
 
         def on_done(error=None, status_code=None, **kwargs):
             captured["status"] = status_code or captured["status"]
+            if self._closed:
+                return
             # 204 is standard for DeleteObject, 200 also tolerated.
             if error or captured["status"] not in (200, 204):
                 raise RuntimeError(
                     f"S3 DELETE failed for {key_str}: {error or captured['status']}"
                 )
 
-        s3_req = s3.S3Request(
-            client=self._s3_client,
-            type=s3.S3RequestType.DEFAULT,
+        s3_req = self._create_s3_request(
+            request_type=s3.S3RequestType.DEFAULT,
             request=req,
             operation_name="DeleteObject",
             on_headers=on_headers,
             on_done=on_done,
-            credential_provider=self._credentials_provider,
-            region=self._region,
         )
         return s3_req
 
@@ -964,21 +1094,20 @@ class S3L2Adapter(L2AdapterInterface):
 
         def on_done(error=None, status_code=None, **kwargs):
             captured["status"] = status_code or captured["status"]
+            if self._closed:
+                return
             if error or captured["status"] != 200:
                 raise RuntimeError(
                     f"S3 ListObjectsV2 failed: {error or captured['status']}"
                 )
 
-        s3_req = s3.S3Request(
-            client=self._s3_client,
-            type=s3.S3RequestType.DEFAULT,
+        s3_req = self._create_s3_request(
+            request_type=s3.S3RequestType.DEFAULT,
             request=req,
             operation_name="ListObjectsV2",
             on_body=on_body,
             on_headers=on_headers,
             on_done=on_done,
-            credential_provider=self._credentials_provider,
-            region=self._region,
         )
         return s3_req, body_chunks, captured
 
@@ -1071,7 +1200,8 @@ class S3L2Adapter(L2AdapterInterface):
                 newly_stored_keys.append(key)
                 newly_stored_sizes.append(size)
 
-        self._record_connection_outcome(last_error if not success else None)
+        if not self._closed:
+            self._record_connection_outcome(last_error if not success else None)
 
         bytes_transferred = sum(newly_stored_sizes)
         with self._lock:
@@ -1149,10 +1279,11 @@ class S3L2Adapter(L2AdapterInterface):
                     self._object_size_cache[key_str] = length
                     self._locked_keys[key] += 1
 
-        if any_success:
-            self._record_connection_outcome(None)
-        elif last_error is not None:
-            self._record_connection_outcome(last_error)
+        if not self._closed:
+            if any_success:
+                self._record_connection_outcome(None)
+            elif last_error is not None:
+                self._record_connection_outcome(last_error)
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
@@ -1235,10 +1366,11 @@ class S3L2Adapter(L2AdapterInterface):
             bitmap.set(idx)
             any_success = True
 
-        if any_success:
-            self._record_connection_outcome(None)
-        elif last_error is not None:
-            self._record_connection_outcome(last_error)
+        if not self._closed:
+            if any_success:
+                self._record_connection_outcome(None)
+            elif last_error is not None:
+                self._record_connection_outcome(last_error)
 
         with self._lock:
             self._completed_load_tasks[task_id] = bitmap
