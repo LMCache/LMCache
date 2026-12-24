@@ -5,7 +5,7 @@ Unit tests for RuntimePluginLauncher.
 
 # Standard
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import tempfile
 
 # Third Party
@@ -95,7 +95,10 @@ def test_launch_plugins_python_file(
     mock_popen.return_value = mock_proc
 
     # Mock interpreter resolution
-    mock_which.return_value = "/usr/bin/python3"
+    mock_which.side_effect = {
+        "/usr/bin/env": "/usr/bin/env",
+        "python3": "/usr/bin/python3",
+    }.get
 
     launcher = RuntimePluginLauncher(
         config_with_location, role=None, worker_count=1, worker_id=0
@@ -107,8 +110,7 @@ def test_launch_plugins_python_file(
         # Should create process
         assert mock_popen.called
         call_args = mock_popen.call_args[0][0]
-        assert call_args[0] == "/usr/bin/python3"
-        assert str(call_args[1]) == str(plugin_file)
+        assert call_args == ["/usr/bin/env", "python3", str(plugin_file)]
 
         # Should start thread for output capture
         assert mock_thread.called
@@ -131,13 +133,15 @@ def test_get_interpreter_python(temp_plugin_dir):
         "lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which"
     ) as mock_which:
         # Mock which to return the interpreter for shebang
-        mock_which.return_value = "/usr/bin/python3"
+        mock_which.side_effect = {
+            "/usr/bin/env": "/usr/bin/env",
+            "python3": "/usr/bin/python3",
+        }.get
         interpreter = launcher._get_interpreter(python_file)
 
-        assert interpreter == "/usr/bin/python3"
-        # Should try shebang interpreter first
-        mock_which.assert_called_once_with("/usr/bin/env python3")
+        assert interpreter == ["/usr/bin/env", "python3"]
         # Should NOT try fallback interpreters since shebang interpreter is found
+        assert call("python") not in mock_which.call_args_list
 
 
 def test_get_interpreter_bash(temp_plugin_dir):
@@ -156,7 +160,7 @@ def test_get_interpreter_bash(temp_plugin_dir):
         mock_which.return_value = "/bin/bash"
         interpreter = launcher._get_interpreter(bash_file)
 
-        assert interpreter == "/bin/bash"
+        assert interpreter == ["/bin/bash"]
         # Should try shebang interpreter first
         mock_which.assert_called_once_with("/bin/bash")
         # Should NOT try fallback bash since shebang interpreter is found
@@ -182,9 +186,40 @@ def test_get_interpreter_no_shebang(temp_plugin_dir):
         interpreter = launcher._get_interpreter(python_file)
 
         # Should return python (first in the fallback list)
-        assert interpreter == "/usr/bin/python"
+        assert interpreter == ["/usr/bin/python"]
         # Should try python first, then stop since it's found
         mock_which.assert_called_once_with("python")
+
+
+@pytest.mark.parametrize(
+    ("shebang", "expected"),
+    [
+        ("#!/usr/bin/env python3.14", ["/usr/bin/env", "python3.14"]),
+        ("#!/opt/venv/bin/python -u", ["/opt/venv/bin/python", "-u"]),
+        ("#!/usr/bin/env -S python3.14 -u", ["/usr/bin/env", "-S python3.14 -u"]),
+        ("#!/usr/bin/env missing", ["/usr/bin/python"]),
+        ("#!/opt/missing/python -u", ["/usr/bin/python"]),
+        ("#!", ["/usr/bin/python"]),
+    ],
+)
+def test_get_interpreter_shebang_argument(temp_plugin_dir, shebang, expected):
+    """Test that a shebang argument is kept, and a missing program falls back."""
+    python_file = Path(temp_plugin_dir) / "test.py"
+    python_file.write_text(f"{shebang}\nprint('test')")
+
+    config = MockConfig()
+    launcher = RuntimePluginLauncher(config, role=None, worker_count=1, worker_id=0)
+
+    with patch(
+        "lmcache.v1.server_common.plugin.runtime_plugin_launcher.shutil.which"
+    ) as mock_which:
+        mock_which.side_effect = {
+            "/usr/bin/env": "/usr/bin/env",
+            "python3.14": "/usr/local/bin/python3.14",
+            "/opt/venv/bin/python": "/opt/venv/bin/python",
+            "python": "/usr/bin/python",
+        }.get
+        assert launcher._get_interpreter(python_file) == expected
 
 
 def test_get_interpreter_unsupported_type(temp_plugin_dir):
