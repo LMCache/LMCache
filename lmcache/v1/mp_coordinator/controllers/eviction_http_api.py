@@ -54,7 +54,10 @@ from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 from lmcache.v1.multiprocess.cache_control.object_service import MAX_DELETE_BATCH
 
 if TYPE_CHECKING:
@@ -449,8 +452,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             ``DeleteResponse`` with ``requested`` distinct chunks,
-            ``affected`` keys removed, and ``skipped`` keys refused (L1 locks
-            reported by the node, plus L2 pins held back here).
+            ``affected`` keys the node accepted for deletion, and ``skipped``
+            keys held back here for an L2 pin. The node does not report which
+            keys it removed; that arrives through its delete events.
 
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is
@@ -465,8 +469,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 status_code=404,
                 detail=f"no MP server registered with instance_id={body.instance_id!r}",
             )
+        optional_tags = (
+            controller.resolve_token_delete_optional_tags(body.optional_tags_override)
+            if body.token_ids
+            else frozenset()
+        )
         resolved, chunks = _resolve_request_keys(body, ctx.token_hasher)
-        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(resolved)
+        resolved = ctx.views.get(KeyDirectory).get_stored_keys_of_chunks(
+            resolved, optional_tags=optional_tags
+        )
 
         if not chunks:
             return DeleteResponse(
@@ -488,8 +499,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             delete_keys = resolved
             pin_skipped = 0
 
-        node_deleted = 0
-        node_skipped = 0
+        node_accepted = 0
         client = get_outbound_client(request)
         url = instance_url(target, "/cache/objects")
         # The node refuses more than MAX_DELETE_BATCH keys per request, and
@@ -513,11 +523,10 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                     status_code=502,
                     detail=(
                         f"delete to {body.instance_id!r} failed after "
-                        f"{node_deleted} keys were deleted: {exc}"
+                        f"{node_accepted} keys were accepted: {exc}"
                     ),
                 ) from None
-            node_deleted += result.get("deleted", 0)
-            node_skipped += result.get("skipped", 0)
+            node_accepted += result.get("accepted", 0)
 
         if touches_l2 and body.force:
             before = controller.capture()
@@ -532,19 +541,20 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
                 raise HTTPException(
                     status_code=503,
                     detail=(
-                        f"{node_deleted} keys deleted on {body.instance_id!r}, "
+                        f"{node_accepted} keys accepted for deletion on "
+                        f"{body.instance_id!r}, "
                         f"but dropping their pins was not saved; the pins are "
                         f"kept: {exc}"
                     ),
                 ) from None
 
-        # ``skipped`` = L1 keys the node refused (locks) + L2 keys held back
-        # for a pin.
+        # ``skipped`` = L2 keys held back for a pin; the node reports no
+        # per-key outcome.
         return DeleteResponse(
             instance_id=body.instance_id,
             requested=chunks,
-            affected=node_deleted,
-            skipped=node_skipped + pin_skipped,
+            affected=node_accepted,
+            skipped=pin_skipped,
             status="deleted",
         )
 
@@ -566,11 +576,10 @@ def _resolve_request_keys(
         keys = [encoded.to_object_key() for encoded in body.keys]
         return keys, len({key.chunk_hash for key in keys})
     try:
-        return resolve_object_keys(
-            token_hasher,
+        return resolve_chunk_object_keys(
+            hash_token_ids(token_hasher, body.token_ids),
             body.model_name,
             body.world_size,
-            body.token_ids,
             body.cache_salt,
             tags=body.tags,
         )

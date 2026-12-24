@@ -14,6 +14,7 @@ from lmcache.lmcache_native import TTLLock
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     L1BackendType,
+    L1ManagerId,
     MemoryLayoutDesc,
     MemoryTags,
     ObjectKey,
@@ -41,13 +42,13 @@ _l1_manager_ids = count()
 MAX_READ_LOCK_COUNT = 128
 
 
-def next_l1_manager_id() -> int:
+def next_l1_manager_id() -> L1ManagerId:
     """Return a fresh process-local L1 identity.
 
     Every L1 binding draws from this counter, so the identity doubles as
     the owner tag stamped on memory objects and stays unique across bindings.
     """
-    return next(_l1_manager_ids)
+    return L1ManagerId(next(_l1_manager_ids))
 
 
 def validate_read_locks(read_locks: int) -> int:
@@ -263,7 +264,7 @@ class BaseL1Manager(L1ManagerInterface):
                 )
 
     @property
-    def l1_manager_id(self) -> int:
+    def l1_manager_id(self) -> L1ManagerId:
         """Return this manager's stable process-local memory-object owner tag."""
         return self._l1_manager_id
 
@@ -1170,6 +1171,11 @@ class BaseL1Manager(L1ManagerInterface):
 
         Returns:
             The L1ObjectState if the object exists, None otherwise.
+
+        Note:
+            This method exists for tests only. Production code must not
+            call it: the returned state is the manager's internal record
+            and is not safe to use outside the manager's lock.
         """
         return self._objects.get(key, None)
 

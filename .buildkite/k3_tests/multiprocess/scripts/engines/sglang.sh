@@ -5,7 +5,7 @@ export ENGINE_NAME="SGLang"
 export ENGINE_DEFAULT_MODEL="Qwen/Qwen3-14B"
 
 ENGINE_SUPPORTED_TRANSFER_MODES=(lmcache_driven engine_driven)
-ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(zmq grpc)
+ENGINE_SUPPORTED_REQUEST_TRANSPORTS=(grpc)
 
 # TODO(chunxiaozheng): Enable engine-driven hybrid-model coverage after the
 # shared EngineDrivenTransferContext supports multiple transfer groups.
@@ -51,6 +51,11 @@ engine_configure_workload() {
     case "$test_name" in
         hma_dsv4_correctness)
             export ENGINE_LAUNCH_PROFILE=hma_dsv4_correctness
+            ;;
+        multi_chunk_size)
+            # Keep short startup requests below one page so the LMCache
+            # heartbeat starts after both SGLang instances have registered.
+            export SGLANG_PAGE_SIZE=16
             ;;
         long_doc_qa)
             # vLLM's stricter defaults are calibrated against its own
@@ -160,6 +165,10 @@ engine_launch() {
     local log_file="$4"
     shift 4
     local -a mode_args=()
+
+    if [[ -n "${SGLANG_PAGE_SIZE:-}" ]]; then
+        set -- --page-size "$SGLANG_PAGE_SIZE" "$@"
+    fi
 
     if [[ "$mode" == "lmcache" ]]; then
         engine_write_lmcache_config

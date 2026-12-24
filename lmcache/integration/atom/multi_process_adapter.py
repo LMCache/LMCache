@@ -16,7 +16,6 @@ import uuid
 
 # Third Party
 import torch
-import zmq
 
 # First Party
 from lmcache.v1.client.chunk_hashes import ChunkHashCache
@@ -130,6 +129,7 @@ class AtomMPTransferSpec:
     start: int = 0
     end: int = 0
     chunk_hashes: bytes | None = None
+    cache_salt: str = ""
 
 
 class AtomMPSchedulerAdapter:
@@ -142,7 +142,7 @@ class AtomMPSchedulerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -150,7 +150,8 @@ class AtomMPSchedulerAdapter:
         mq_timeout: float = DEFAULT_MQ_TIMEOUT,
         client_chunk_hashes: bool = False,
     ) -> None:
-        client = RequestClientFactory.create(server_url, context=context)
+        # ``context`` is unused; ATOM still passes a ZMQ context.
+        client = RequestClientFactory.create(server_url)
         self._model_name = model_name
         self._parallel = parallel_config
         self._mq_timeout = mq_timeout
@@ -168,7 +169,7 @@ class AtomMPSchedulerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM scheduler MQ client after init failure",
+                    "Failed to close ATOM scheduler request client after init failure",
                     exc_info=True,
                 )
             raise
@@ -189,6 +190,7 @@ class AtomMPSchedulerAdapter:
         request_id: str,
         token_ids: Sequence[int],
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> None:
         """Submit a lookup once for ``request_id``.
 
@@ -225,6 +227,7 @@ class AtomMPSchedulerAdapter:
             request_id=request_id,
             worker_id=None,
             chunk_hashes=chunk_hashes,
+            cache_salt=cache_salt,
         )
         self._client.lookup(key, self._parallel.tp_size).result(
             timeout=self._mq_timeout
@@ -237,12 +240,12 @@ class AtomMPSchedulerAdapter:
             return self._lookup_results[request_id]
         if request_id not in self._pending_lookups:
             return 0
-        result = self._client.query_prefetch_status(request_id).result(
+        status = self._client.query_prefetch_status(request_id).result(
             timeout=self._mq_timeout
         )
-        if result is None:
+        matched_tokens = status.restorable_hit_tokens
+        if matched_tokens is None:
             return None
-        matched_tokens = int(result)
         self._lookup_results[request_id] = matched_tokens
         return matched_tokens
 
@@ -253,13 +256,18 @@ class AtomMPSchedulerAdapter:
         end: int,
         request_id: str,
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> None:
         """Release lookup locks for an ATOM token range.
 
         ``chunk_hashes`` (``lmcache_chunk_hashes`` of the prompt's complete
         chunks in ``[0, end)``) name the prompt in place of ``token_ids``;
-        requires ``client_chunk_hashes=True``.
+        requires ``client_chunk_hashes=True``. An ``end`` inside a chunk
+        releases only the whole chunks below it: the lookup's chunk-aligned
+        hit locked no unfull chunk, and the server releases one at any
+        unaligned end.
         """
+        end = end // self.lmcache_tokens_per_chunk * self.lmcache_tokens_per_chunk
         if chunk_hashes is not None:
             chunk_hashes = _caller_chunk_hashes(
                 chunk_hashes,
@@ -276,6 +284,7 @@ class AtomMPSchedulerAdapter:
             request_id=request_id,
             worker_id=None,
             chunk_hashes=chunk_hashes,
+            cache_salt=cache_salt,
         )
         self._client.free_lookup_locks(key, self._parallel.tp_size)
 
@@ -298,7 +307,9 @@ class AtomMPSchedulerAdapter:
         try:
             self._client.close()
         except Exception:
-            logger.warning("Failed to close ATOM scheduler MQ client", exc_info=True)
+            logger.warning(
+                "Failed to close ATOM scheduler request client", exc_info=True
+            )
 
     def _create_key(
         self,
@@ -308,6 +319,7 @@ class AtomMPSchedulerAdapter:
         request_id: str,
         worker_id: int | None,
         chunk_hashes: bytes | None = None,
+        cache_salt: str = "",
     ) -> IPCCacheServerKey:
         if chunk_hashes is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -325,6 +337,7 @@ class AtomMPSchedulerAdapter:
                 start=start,
                 end=end,
                 request_id=request_id,
+                cache_salt=cache_salt,
             )
         if self._hash_cache is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -335,6 +348,7 @@ class AtomMPSchedulerAdapter:
                 start=start,
                 end=end,
                 request_id=request_id,
+                cache_salt=cache_salt,
             )
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
@@ -344,6 +358,7 @@ class AtomMPSchedulerAdapter:
             start=start,
             end=end,
             request_id=request_id,
+            cache_salt=cache_salt,
         )
 
 
@@ -357,7 +372,7 @@ class AtomMPWorkerAdapter:
     def __init__(
         self,
         server_url: str,
-        context: zmq.Context,
+        context: object | None,
         model_name: str,
         block_size: int,
         parallel_config: AtomMPParallelConfig,
@@ -367,7 +382,8 @@ class AtomMPWorkerAdapter:
         transfer_mode: str | None = None,
         client_chunk_hashes: bool = False,
     ) -> None:
-        client = RequestClientFactory.create(server_url, context=context)
+        # ``context`` is unused; ATOM still passes a ZMQ context.
+        client = RequestClientFactory.create(server_url)
         self._model_name = model_name
         self._block_size = block_size
         self._parallel = parallel_config
@@ -389,7 +405,7 @@ class AtomMPWorkerAdapter:
                 client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker MQ client after init failure",
+                    "Failed to close ATOM worker request client after init failure",
                     exc_info=True,
                 )
             raise
@@ -615,7 +631,7 @@ class AtomMPWorkerAdapter:
                 self._client.close()
             except Exception:
                 logger.warning(
-                    "Failed to close ATOM worker MQ client during shutdown",
+                    "Failed to close ATOM worker request client during shutdown",
                     exc_info=True,
                 )
             finally:
@@ -886,6 +902,7 @@ class AtomMPWorkerAdapter:
                 start=spec.start,
                 end=spec.end,
                 request_id=request_id,
+                cache_salt=spec.cache_salt,
             )
         if self._hash_cache is not None:
             return IPCCacheServerKey.from_chunk_hashes(
@@ -898,6 +915,7 @@ class AtomMPWorkerAdapter:
                 start=spec.start,
                 end=spec.end,
                 request_id=request_id,
+                cache_salt=spec.cache_salt,
             )
         return IPCCacheServerKey.from_token_ids(
             model_name=self._model_name,
@@ -907,4 +925,5 @@ class AtomMPWorkerAdapter:
             start=spec.start,
             end=spec.end,
             request_id=request_id,
+            cache_salt=spec.cache_salt,
         )
