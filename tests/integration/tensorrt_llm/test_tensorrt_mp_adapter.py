@@ -11,6 +11,9 @@ import sys
 # Third Party
 import pytest
 
+# First Party
+from lmcache.v1.common.custom_types import PrefetchStatus
+
 
 @pytest.fixture
 def trt_mp_module(monkeypatch: pytest.MonkeyPatch):
@@ -107,7 +110,7 @@ def test_lookup_uses_block_aligned_server_chunk_size(
     module = trt_mp_module
     client = MagicMock(name="req_client")
     client.get_chunk_size.return_value.result.return_value = 250
-    client.query_prefetch_status.return_value.result.return_value = 0
+    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(0)
     monkeypatch.setattr(
         module.RequestClientFactory,
         "create",
@@ -183,7 +186,9 @@ def test_lookup_carries_trt_prefix_hit_hint(trt_mp_module) -> None:
     scheduler._model_name = "m"
     scheduler._world_size = 1
     scheduler._req_client = MagicMock(name="req_client")
-    scheduler._req_client.query_prefetch_status.return_value.result.return_value = 0
+    scheduler._req_client.query_prefetch_status.return_value.result.return_value = (
+        PrefetchStatus(0)
+    )
     request = SimpleNamespace(request_id=7, get_tokens=lambda beam: list(range(16)))
 
     assert scheduler.get_num_new_matched_tokens(request, 4) == (0, False)
@@ -238,7 +243,9 @@ def test_retrieve_covers_only_the_locked_range(
     module = trt_mp_module
     client = MagicMock(spec=module.RequestClient)
     client.get_chunk_size.return_value.result.return_value = 16
-    client.query_prefetch_status.return_value.result.return_value = cached
+    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(
+        cached
+    )
     monkeypatch.setattr(
         module.RequestClientFactory, "create", MagicMock(return_value=client)
     )

@@ -35,6 +35,8 @@ CXL = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
 GDS = MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL)
 LOCAL_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
 REMOTE_STORAGE = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+DEFAULT_L1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+UNFULL_L1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_unfull_chunks")
 
 
 class _TaggedL1:
@@ -86,6 +88,50 @@ def _devdax_file(tmp_path: Path) -> str:
 # ---------------------------------------------------------------------------
 # Affinity resolution
 # ---------------------------------------------------------------------------
+
+
+def test_equality_and_hashing_are_exact_over_every_field() -> None:
+    assert DEFAULT_L1 == MemoryTags(
+        MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default"
+    )
+    assert DEFAULT_L1 != UNFULL_L1
+    assert DEFAULT_L1 != DRAM
+    assert DEFAULT_L1 not in frozenset({DRAM})
+    assert len({DEFAULT_L1, UNFULL_L1, DRAM}) == 3
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        pytest.param(DRAM, True, id="id-left-out"),
+        pytest.param(
+            MemoryTags(MemorySegment.ANY, MemoryResidency.LOCAL), True, id="any-segment"
+        ),
+        pytest.param(
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.ANY),
+            True,
+            id="any-residency",
+        ),
+        pytest.param(
+            MemoryTags(MemorySegment.ANY, MemoryResidency.ANY, id="_default"),
+            True,
+            id="id-only",
+        ),
+        pytest.param(DEFAULT_L1, True, id="same-location"),
+        pytest.param(UNFULL_L1, False, id="other-id"),
+        pytest.param(CXL, False, id="other-segment"),
+        pytest.param(
+            MemoryTags(MemorySegment.ANY, MemoryResidency.REMOTE),
+            False,
+            id="other-residency",
+        ),
+    ],
+)
+def test_matches_treats_any_as_a_wildcard_in_each_field(
+    pattern: MemoryTags, expected: bool
+) -> None:
+    assert pattern.matches(DEFAULT_L1) is expected
+    assert DEFAULT_L1.matches(pattern) is expected
 
 
 def test_resolve_picks_first_matching_l1_in_placement_order() -> None:

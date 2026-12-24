@@ -40,9 +40,6 @@ nixl = pytest.importorskip("nixl")
 # First Party
 from lmcache.v1.distributed.api import (  # noqa: E402
     MemoryLayoutDesc,
-    MemoryResidency,
-    MemorySegment,
-    MemoryTags,
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (  # noqa: E402
@@ -64,7 +61,6 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (  # noqa: E402
 from lmcache.v1.distributed.p2p import P2PClient  # noqa: E402
 from lmcache.v1.distributed.storage_manager import (  # noqa: E402
     StorageManager,
-    l1_owners_of,
 )
 from lmcache.v1.distributed.transfer_channel import (  # noqa: E402
     delete_transfer_channel_context,
@@ -91,9 +87,21 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (  # noqa: E
 from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa: E402
     build_grpc_request_server,
 )
-from tests.v1.distributed.utils import single_row_spec  # noqa: E402
+from tests.v1.distributed.utils import (  # noqa: E402
+    l1_managers_of,
+    record_l1_managers,
+    single_row_spec,
+    wait_for_prefetch_result,
+)
 
 _PAGE = 4096
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 _NUM_KEYS = 3
 _port_counter = itertools.count(18300)
 
@@ -237,9 +245,7 @@ def _peer_side(
     peer_tc_ctx = None
     request_server: GrpcMultiprocessServerBase | None = None
     try:
-        peer_l1 = peer_sm.get_l1_manager_by_tags(
-            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-        )
+        (peer_l1,) = l1_managers_of(peer_sm)
         peer_l1_desc = peer_l1.get_l1_memory_desc()
         assert peer_l1_desc is not None
         peer_tc_url = _next_url()
@@ -343,7 +349,7 @@ def test_p2p_adapter_end_to_end() -> None:
         peer_sm, adapter, local_buf = pair.peer_sm, pair.adapter, pair.local_buf
 
         # --- Peer side: store known objects in L1 ---
-        reserved = peer_sm.reserve_write(keys, _LAYOUT)
+        reserved, owners = peer_sm.reserve_write(keys, _LAYOUT)
         peer_objects: dict[ObjectKey, MemoryObj] = {}
         expected_values: dict[ObjectKey, int] = {}
         for i, key in enumerate(keys):
@@ -355,7 +361,7 @@ def test_p2p_adapter_end_to_end() -> None:
             peer_tensor.fill_(value)
             peer_objects[key] = peer_obj
             expected_values[key] = value
-        peer_sm.finish_write(list(reserved), l1_owners_of(reserved))
+        peer_sm.finish_write(list(reserved), owners)
 
         # Lookup: every key is resident on the peer.
         lookup_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
@@ -378,6 +384,9 @@ def test_p2p_adapter_end_to_end() -> None:
             assert torch.all(page == expected_values[key]), (
                 f"page {i} did not receive the peer's bytes"
             )
+        status = adapter.report_status()
+        assert status["loaded_objects"] == _NUM_KEYS
+        assert status["loaded_bytes"] == sum(o.shm_byte_length for o in local_objs)
 
         # Unlock: releases the peer locks and clears the stashed addresses.
         adapter.submit_unlock(keys)
@@ -470,13 +479,13 @@ def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> 
 def _write_objects(sm: StorageManager, keys: list[ObjectKey], first_value: int) -> None:
     """Write one object per key in a single store, filled with consecutive
     values starting at ``first_value``."""
-    reserved = sm.reserve_write(keys, _LAYOUT)
+    reserved, owners = sm.reserve_write(keys, _LAYOUT)
     assert len(reserved) == len(keys)
     for i, key in enumerate(keys):
         tensor = reserved[key].tensor
         assert tensor is not None
         tensor.fill_(first_value + i)
-    sm.finish_write(keys, l1_owners_of(reserved))
+    sm.finish_write(keys, owners)
 
 
 def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> None:
@@ -493,9 +502,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
         )
         adapter_id = None
         try:
-            main_l1 = main_sm.get_l1_manager_by_tags(
-                MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-            )
+            (main_l1,) = l1_managers_of(main_sm)
             main_l1_desc = main_l1.get_l1_memory_desc()
             assert main_l1_desc is not None
             main_tc_url = _next_url()
@@ -543,18 +550,16 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
             handle = main_sm.submit_prefetch_task(
                 single_row_spec(spilled, _LAYOUT, fetching_policy="full")
             )
-            assert main_sm.wait_prefetch_status(handle, timeout=10.0)
-            result = main_sm.query_prefetch_status(handle)
+            result = wait_for_prefetch_result(main_sm, handle, timeout=10.0)
             assert result is not None
             assert result.l2_hit_cells[0].popcount() == len(spilled)
-            with main_sm.read_prefetched_results(spilled) as objects:
-                assert objects is not None
-                for obj, value in zip(objects, spilled_values, strict=True):
-                    tensor = obj.tensor
-                    assert tensor is not None
-                    assert torch.all(tensor == value)
+            _, objects = main_sm.unsafe_read(spilled)
+            for obj, value in zip(objects, spilled_values, strict=True):
+                tensor = obj.tensor
+                assert tensor is not None
+                assert torch.all(tensor == value)
             del objects
-            main_sm.finish_read_prefetched(spilled)
+            main_sm.finish_read(spilled)
         finally:
             # As the P2P controller does: the peer adapter goes away before
             # the storage manager closes.
@@ -570,8 +575,8 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
     does."""
     keys = [_key(0)]
     with _peer_side() as peer:
-        reserved = peer.sm.reserve_write(keys, _LAYOUT)
-        peer.sm.finish_write(list(reserved), l1_owners_of(reserved))
+        reserved, owners = peer.sm.reserve_write(keys, _LAYOUT)
+        peer.sm.finish_write(list(reserved), owners)
         client = P2PClient(peer.mq_url)
         try:
             assert client.probe().result(5) is None
