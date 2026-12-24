@@ -55,9 +55,11 @@ prefix. It polls each new acknowledgement before querying that stage. The
 request ID, token bytes, stage namespace and cache salt stay unchanged.
 
 Only identical replies at the requested boundary permit reuse. Failed
-releases, ineligible requests or a second mismatch yield zero. Closing a
-pending retry releases any confirmed reads. The usual deadline and
-late-reply rules apply.
+releases, ineligible requests or a second mismatch yield zero. When an initial pipeline
+lookup or a retry is interrupted, request the release of each stage's
+confirmed read range above the engine-covered prefix. Never guess the
+range of an unanswered stage. The usual deadline and late-reply rules
+apply.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.
@@ -136,8 +138,9 @@ The scheduler thread calls everything else.
   or session TTL): a lookup whose result was never queried is abandoned
   (`StorageManager.abandon_prefetch_task`), which releases its read locks
   unless they are older than the read-lock TTL. A lookup whose result was
-  queried is not covered: if the request is aborted before its retrieve or
-  FREE_LOOKUP_LOCKS, its locks still expire with the TTL.
+  queried is not covered by session destruction. The pipeline lookup
+  requests releases for known results when interrupted. Replies arriving
+  after close and releases overtaken by END_SESSION still rely on the TTL.
 - A request id reused while the old state still has a QUERY_PREFETCH_STATUS
   in flight can let that query consume the new lookup's job. Connector paths
   reuse an id only after the old lookup resolved, so this does not occur

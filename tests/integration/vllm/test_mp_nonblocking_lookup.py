@@ -606,6 +606,32 @@ def test_pipeline_failed_release_still_drains_the_other_stage(
 
 
 @pytest.mark.parametrize("cancel", [True, False])
+def test_pipeline_interrupted_lookup_releases_only_confirmed_reads(
+    make_adapter: AdapterFactory, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """Losing the other stage must not strand the first stage's read locks."""
+    now = [10.0]
+    monkeypatch.setattr(adapter_module.time, "monotonic", lambda: now[0])
+    adapter, clients = make_adapter(2, pipeline=True, timeout=5)
+    adapter.maybe_submit_lookup_request(
+        "r", pack_token_ids(range(256)), start=64, cache_salt="tenant"
+    )
+    for client in clients:
+        client.ack.set_result(None)
+    clients[0].status.set_result(PrefetchStatus(128))
+    if cancel:
+        adapter.cleanup_lookup_result("r")
+    else:
+        now[0] += 6
+    assert adapter.check_lookup_result("r") == 0
+    adapter.cleanup_lookup_result("r")
+    (key,) = clients[0].frees
+    assert (key.start, key.end, key.cache_salt) == (64, 128, "tenant")
+    assert key.model_name == clients[0].lookups[0].model_name
+    assert not clients[1].frees
+
+
+@pytest.mark.parametrize("cancel", [True, False])
 def test_pipeline_interrupted_recheck_releases_the_confirmed_stage(
     make_adapter: AdapterFactory, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:

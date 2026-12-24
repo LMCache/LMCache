@@ -105,7 +105,7 @@ class LookupState:
           threads.
     """
 
-    _require_equal_full_chunks = False
+    _pipeline_stages = False
 
     def __init__(
         self,
@@ -166,7 +166,7 @@ class LookupState:
             future.add_done_callback(functools.partial(self.on_lookup_finished, url))
 
     def close(self) -> None:
-        """Stop sending RPCs; an unresolved result becomes 0."""
+        """Stop lookup, releasing confirmed pipeline reads if still pending."""
         with self._lock:
             if self._result is None:
                 self._stop_incomplete_lookup()
@@ -342,9 +342,9 @@ class LookupState:
         return sent_queries
 
     def _stop_incomplete_lookup(self) -> None:
-        """Close an unfinished lookup and return any confirmed retry locks."""
+        """Release confirmed pipeline reads on cancellation or timeout."""
         self._result = 0
-        if not self._retry_end:
+        if not self._pipeline_stages:
             return
         for server in self._servers.values():
             end = server.hit_tokens if server.phase is _Phase.RESOLVED else 0
@@ -356,7 +356,7 @@ class LookupState:
                     reply = future.result(timeout=0)
                     if reply is not None:
                         end = reply.restorable_hit_tokens or 0
-            if end:
+            if end > server.key.start:
                 key = replace(server.key, end=end)
                 server.future = server.client.free_lookup_locks(key, self._tp_size)
                 server.deadline = time.monotonic() + self._timeout
@@ -459,10 +459,7 @@ class LookupState:
             retry_end = 0
             if self._retry_end:
                 common_tokens = 0
-            elif (
-                self._require_equal_full_chunks
-                and common_tokens // chunk != longest // chunk
-            ):
+            elif self._pipeline_stages and common_tokens // chunk != longest // chunk:
                 # The longer stage may not hold state at the shorter
                 # boundary. Recheck it once, only for a full token lookup.
                 if self._key.start == 0 and not self._key.chunk_hashes:
@@ -531,7 +528,7 @@ class LookupState:
 class _PipelineLookupState(LookupState):
     """Each server owns a different layer range and its own cache keys."""
 
-    _require_equal_full_chunks = True
+    _pipeline_stages = True
 
     def __init__(
         self,
