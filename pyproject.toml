@@ -221,15 +221,15 @@ fi
 # 8.9:  L4, L40, L40S
 # 9.0:  GH200, H200, H100
 # 10.0: GB200, B200; also GB300, B300 (sm_103) via the SM100 family / forward-compat
+# 10.7: Rubin (R100, R200 and VR200)
 # 11.0: Thor (SM110)
 # 12.0: RTX 50-series, RTX Pro; DGX Spark / GB10 (sm_121) via the SM120 family
 # CUDA 13 dropped support for compute capability 7.0 (Volta).
-environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt", LMCACHE_RUST_CORE_BIN = "/opt/lmcache-rust-bin"}
+environment = {TORCH_CUDA_ARCH_LIST = "7.5;8.0;8.6;8.9;9.0;10.0;10.7;11.0;12.0", ENABLE_CXX11_ABI = "1", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cu130", PIP_CONSTRAINT = "/project/cibw-constraints.txt", LMCACHE_RUST_CORE_BIN = "/opt/lmcache-rust-bin"}
 
-# Use the PyTorch manylinux image version '2_28' that contains CUDA 13.0
-manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"
-# aarch64 (Grace-Blackwell) CUDA 13.0 builder image (glibc 2.28 based).
-manylinux-aarch64-image = "docker.io/pytorch/manylinuxaarch64-builder:cuda13.0"
+# CUDA 13.5 builds native SM107 kernels. Keep the cu130 Torch index above.
+manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.5"
+manylinux-aarch64-image = "docker.io/pytorch/manylinuxaarch64-builder:cuda13.5"
 
 [tool.cibuildwheel.linux]
 environment-pass = ["LMCACHE_BUILD_RUST_CORE"]
