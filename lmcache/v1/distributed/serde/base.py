@@ -206,6 +206,31 @@ class SerdeProcessor(abc.ABC):
         """
         raise NotImplementedError
 
+    # ----- Bytes I/O -----
+
+    @property
+    def supports_bytes_io(self) -> bool:
+        """Whether this processor implements
+        :meth:`submit_serialize_to_bytes` and accepts sources whose
+        ``byte_array`` is plain ``bytes`` when deserializing, such as
+        ``BytesBufferMemoryObj``. Defaults to False.
+        """
+        return False
+
+    def submit_serialize_to_bytes(
+        self,
+        src_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> "tuple[SerdeTaskId, list[bytes]]":
+        """Submit a serialization into new ``bytes`` objects, each exactly
+        the serialized size.
+
+        The task completes through :meth:`query_serialize_result`. Once it
+        reports success, the returned list holds one ``bytes`` per source,
+        in order. Only call this when :attr:`supports_bytes_io` is True.
+        """
+        raise NotImplementedError
+
     # ----- Size estimation -----
 
     @abc.abstractmethod
