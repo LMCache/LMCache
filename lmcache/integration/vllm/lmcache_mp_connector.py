@@ -162,10 +162,26 @@ _REVISION_TAG_KEY = "lmcache.tag.revision"
 _KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
 
 
-def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
+def _kv_dtype_tag(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig | None"
+) -> str:
     """Return the KV dtype signature this engine tags its objects with.
 
-    ``cache_dtype`` wins when it is set; ``auto`` means the model dtype.
+    ``cache_dtype`` wins when it is set; ``auto`` means the model dtype. The
+    Mamba state dtypes join the signature only for a model with Mamba layers.
+    vLLM resolves them per platform even when nothing is allocated with them
+    (its CPU platform can set the SSM dtype to ``float32`` for every model),
+    so tagging them there would keep engines that store identical bytes from
+    sharing a cache.
+
+    Args:
+        vllm_config: The engine's vLLM config.
+        kv_cache_config: vLLM's resolved KV cache config, or None when vLLM
+            gave the connector none. The Mamba state dtypes are then tagged
+            as set, because Mamba layers cannot be ruled out.
+
+    Returns:
+        The signature, e.g. ``"bf16"`` or ``"bf16|ssm:f32"``.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
     cache_dtype = getattr(cache_config, "cache_dtype", None)
@@ -181,6 +197,8 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
         skip_spec = ",".join(sorted({str(item).strip() for item in skip_layers}))
         auto_code = kv_dtype_tag_code(model_dtype)
         parts.append(f"skip:{skip_spec}|auto:{auto_code}")
+    if kv_cache_config is not None and not model_has_mamba_layers(kv_cache_config):
+        return "|".join(parts)
     # Mamba groups are not described by an explicit cache_dtype.
     mamba_dtype = getattr(cache_config, "mamba_cache_dtype", None)
     if mamba_dtype not in (None, "", "auto"):
@@ -735,7 +753,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Identity tag sent with every request; empty when the engine pinned no
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
-        self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
+        self._kv_dtype_tag = _kv_dtype_tag(vllm_config, kv_cache_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
