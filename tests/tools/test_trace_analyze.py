@@ -3,6 +3,7 @@
 
 # Standard
 from pathlib import Path
+import argparse
 import json
 import struct
 
@@ -311,6 +312,12 @@ def test_parse_size(text: str, expected: int) -> None:
 def test_parse_size_rejects_garbage() -> None:
     with pytest.raises(Exception, match="not a size"):
         parse_size("many")
+
+
+@pytest.mark.parametrize("text", ["nan", "NaN", "inf", "Infinity", "1e400", "1e308G"])
+def test_parse_size_rejects_non_finite(text: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_size(text)
 
 
 def test_default_capacities_cover_trace() -> None:
