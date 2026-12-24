@@ -84,6 +84,7 @@ def test_connector_multiserver_autostart_fails_before_network(
             kv_connector_extra_config=extra,
             get_from_extra_config=extra.get,
             is_kv_producer=True,
+            is_kv_consumer=True,
         ),
         parallel_config=SimpleNamespace(
             world_size=2, data_parallel_size=1, pipeline_parallel_size=1
@@ -132,6 +133,7 @@ def test_connector_single_server_autostart_keeps_resolved_endpoint(
             kv_connector_extra_config=extra,
             get_from_extra_config=extra.get,
             is_kv_producer=True,
+            is_kv_consumer=True,
         ),
         parallel_config=SimpleNamespace(
             world_size=2, data_parallel_size=1, pipeline_parallel_size=1
@@ -186,6 +188,7 @@ def test_worker_vmm_ipc_follows_resolved_vllm_config(
             kv_connector_extra_config=extra,
             get_from_extra_config=extra.get,
             is_kv_producer=True,
+            is_kv_consumer=True,
         ),
         parallel_config=SimpleNamespace(
             world_size=2,
