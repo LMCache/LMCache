@@ -442,6 +442,7 @@ def test_auto_non_cuda_context_does_not_require_event_ipc(
 
     class MusaDevice:
         type = "musa"
+        index = None
 
     monkeypatch.setattr(worker_transfer, "get_device", lambda _tensor: MusaDevice())
     monkeypatch.setattr(worker_transfer, "_supports_async_primitives", lambda: False)
@@ -2759,6 +2760,64 @@ def test_engine_driven_context_shm_close_defers_release_past_drain_timeout() -> 
         worker.join(timeout=5.0)
         assert released.wait(timeout=5.0)
         assert context._shm is None
+    finally:
+        shm_munmap(addr, 4096)
+        shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_deferred_release_uses_closing_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferred release thread unpins on the closing thread's device."""
+    # First Party
+    from lmcache.v1.client.transfer_context import shm as shm_module
+
+    shm_name = f"lmcache_test_defer_dev_{os.getpid()}"
+    addr = _create_shm_segment(shm_name, 4096)
+    try:
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 4])],
+                    dtypes=[torch.float32],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=4096,
+        )
+        context.drain_timeout_s = 0.1
+        context._pinned = True  # _pinned_ptr stays 0, so unpinning is a no-op
+        fake_torch_dev = MagicMock()
+        fake_torch_dev.current_device.return_value = 1
+        monkeypatch.setattr(shm_module, "torch_dev", fake_torch_dev)
+        release_threads: list[str] = []
+        fake_torch_dev.set_device.side_effect = lambda _d: release_threads.append(
+            threading.current_thread().name
+        )
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def _transfer() -> None:
+            with context.transfer_guard():
+                entered.set()
+                finish.wait(timeout=10.0)
+
+        worker = threading.Thread(target=_transfer)
+        worker.start()
+        assert entered.wait(timeout=5.0)
+        context.close()
+        finish.set()
+        worker.join(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while context._shm is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert context._shm is None
+        fake_torch_dev.set_device.assert_called_once_with(1)
+        assert release_threads == [f"lmcache-shm-release-{shm_name}"]
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
