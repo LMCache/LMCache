@@ -243,6 +243,26 @@ def test_pipeline_rejects_incomplete_or_aliased_stages(
 
 
 @pytest.mark.parametrize(
+    "urls", [[" ", ""], ["node0:5555", "node1:5555", "node2:5555"]]
+)
+def test_rejects_invalid_tensor_shard_count(
+    mock_io: SimpleNamespace, urls: list[str]
+) -> None:
+    """Each server needs a whole number of local TP readers, even under -O."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.server_urls": urls},
+        )
+    )
+    pc = config.parallel_config
+    pc.world_size, pc.tensor_parallel_size, pc.pipeline_parallel_size = 4, 4, 1
+    with pytest.raises(ValueError, match="n_servers"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
+@pytest.mark.parametrize(
     "field", ["prefill_context_parallel_size", "decode_context_parallel_size"]
 )
 def test_pipeline_rejects_context_parallel_shards(

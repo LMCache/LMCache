@@ -35,10 +35,29 @@ Each server runs its own chain; no server waits for another's ack.
        (lookup result = 0, final)                            NEEDS_REQUERY ─┘
 ```
 
-When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
-Each server that reported more than the minimum gets a `free_lookup_locks` for
-`[min, hits)`, because those chunks are locked but will never be retrieved.
-`get_full_hit_tokens()` is the minimum of the servers' attention coverage.
+Hits are reported in tokens. TP shards reuse the shortest reported prefix,
+rounded down to a full chunk if the hits differ. Each server releases any
+unused tail, excluding the prefix already covered by the engine.
+`get_full_hit_tokens()` reports advisory attention coverage.
+
+## Pipeline stages
+
+Each pipeline stage has a separate model namespace. With identical hits all
+stages can restore that prefix. If only partial tails differ, each stage
+already holds the same full chunks, so only the extra tails are released.
+
+A stage serving three chunks may hold recurrent state only at chunk three.
+If its peer serves two, reusing two without another lookup would be unsafe.
+For token lookups from zero with at least one full chunk in common, all
+stages release their first reservations and enter `RELEASING`. The scheduler
+polls those replies before sending one fresh LOOKUP for the shorter whole
+prefix. It polls each new acknowledgement before querying that stage. The
+request ID, token bytes, stage namespace and cache salt stay unchanged.
+
+Only identical replies at the requested boundary permit reuse. Failed
+releases, ineligible requests or a second mismatch yield zero. Closing a
+pending retry releases any confirmed reads. The usual deadline and
+late-reply rules apply.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.

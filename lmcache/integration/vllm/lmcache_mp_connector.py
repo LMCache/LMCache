@@ -836,6 +836,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # The server count is derived from lmcache.mp.server_urls.
         n_servers = len(server_urls)
+        if not n_servers:
+            raise ValueError(
+                "n_servers must be positive. Set at least one non-empty "
+                "endpoint in lmcache.mp.server_urls."
+            )
         if (
             is_mp_server_autostart_enabled(
                 vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -888,9 +893,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 )
 
         validate_dcp_support(vllm_config, n_servers, kv_cache_config)
-        assert pc.world_size % n_servers == 0, (
-            f"world_size ({pc.world_size}) must be divisible by n_servers ({n_servers})"
-        )
+        if pc.world_size % n_servers:
+            raise ValueError(
+                f"world_size ({pc.world_size}) must be divisible by "
+                f"n_servers ({n_servers})"
+            )
 
         parallel_strategy = build_parallel_strategy_from_vllm_config(
             vllm_config, n_servers

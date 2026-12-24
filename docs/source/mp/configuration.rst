@@ -1063,11 +1063,15 @@ its locally-assigned server (global ranks are sliced into contiguous
 blocks, one block per server). For pipeline parallelism with multiple
 servers, list one distinct endpoint per stage in pipeline rank order.
 Each stage's entire TP group must share a local server for GPU transfers.
-The scheduler must be able to reach every endpoint. All stages must
-report the same hit length. If they disagree, the connector releases
-the reads and skips external reuse for that lookup. A longer hit need
-not retain recurrent state at a shorter boundary. Multi-server PP does
-not support data parallelism or context parallelism.
+The scheduler must be able to reach every endpoint. If stages agree on
+the number of full chunks but report different partial tails, the
+connector releases the tails and reuses the full chunks. A longer hit
+may lack recurrent state at a shorter boundary. When stages disagree on
+full chunks, the connector releases the reads before checking the shorter
+whole-chunk prefix once on every stage. This check requires a nonempty
+prefix and a token lookup starting at zero. If the check is unavailable or
+any stage cannot restore that prefix, vLLM recomputes the prompt.
+Multi-server PP does not support data parallelism or context parallelism.
 
 For example, with TP=2 and PP=2 on two nodes, ranks 0 and 1 use the
 first server, and ranks 2 and 3 use the second. Pass the same ordered
