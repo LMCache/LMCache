@@ -96,9 +96,15 @@ whether vLLM can select an external connector module:
        the name to the connector shipped by the LMCache package.
      - Use the connector and server protocol supported by that vLLM release,
        or upgrade vLLM before relying on a newer LMCache connector feature.
-   * - ``>= 0.20.0``
+   * - ``0.20.x``, ``0.21.x``
+     - vLLM's bundled ``LMCacheMPConnector``. vLLM can load an external
+       implementation, but the connector shipped by LMCache does not import on
+       these releases: it needs ``KVCacheSpecKind``, added in vLLM ``0.22.0``.
+     - Do not set ``kv_connector_module_path``; use the bundled connector, or
+       upgrade vLLM to ``0.22.0`` or newer.
+   * - ``>= 0.22.0``
      - The name still defaults to vLLM's bundled connector, but vLLM can load
-       an external implementation.
+       the implementation shipped by LMCache.
      - Set ``kv_connector_module_path`` explicitly when using the connector
        shipped by LMCache.
 
@@ -132,7 +138,7 @@ same row or column are interchangeable.
      - Version point
      - Meaning
    * - vLLM external MP connector
-     - vLLM ``>= 0.20.0``
+     - vLLM ``>= 0.22.0``
      - The LMCache-shipped connector can be selected with
        ``kv_connector_module_path``. The vLLM bundled connector remains the
        default unless it is overridden.
