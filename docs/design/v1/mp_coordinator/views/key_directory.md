@@ -94,6 +94,10 @@ The lookups this serves:
   (`get_token_ids(chunk_hashes)`, served by `POST /directory/lookup`'s
   keys form). Content only — the stored position reaches the blend path
   as a match's `old_st`, never as a standalone lookup.
+  The directory lock covers only the read of the array references. The
+  conversion to one `list[int]` per chunk runs after the lock is
+  released: a binding's array is read-only and is replaced, never
+  changed in place.
 - **prefix tokens → keys**: stateless — `POST /directory/lookup`'s
   tokens form recomputes keys from the sequence; no index involved.
 - **fragment tokens → keys** (blend-style): rolling
@@ -233,8 +237,9 @@ groups selected by its per-leg read set (see
 ingest gate (list order; per-instance emission order required).
 Duplicates and stale batches are counted in the response, not errors.
 See [ingest.md](../ingest.md).
-- `POST /directory/lookup` — resolve content to placements **and** token
-ids, in either direction (POST because the payload rides in the body).
+- `POST /directory/lookup` — resolve keys to placements **and** token
+ids, or tokens to keys and placements (POST because the payload rides in
+the body).
 Supply exactly one of: `keys` (resolve keys directly) or `token_ids`
 (prefix-exact resolution via the fleet `TokenHasher` + per-rank fan-out,
 expanded to every stored object group -- see *Object groups* above;
@@ -242,7 +247,9 @@ requires `model_name` / `world_size` / `cache_salt`
 since key identity includes them — and the sequence must be the
 request's whole prefix, since chunk hashes are prefix-chained). One
 result per resolved key, request order, with placements, token ids,
-and `access_count`. Unknown keys get empty lists and `0`.
+and `access_count`. Unknown keys get empty lists and `0`. The tokens
+form leaves `token_ids` empty: the caller sent those tokens, and for a
+long prompt the reply would repeat the whole request body.
 Position-independent token matching arrives with the content index
 (M2).
 - `GET /directory/keys` — paginated listing (`offset`/`limit`) with

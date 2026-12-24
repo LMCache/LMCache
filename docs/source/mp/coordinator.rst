@@ -1083,8 +1083,8 @@ repeat keys (snapshot semantics).
 ``POST /directory/lookup``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Resolve cache content to its placements and token ids. One endpoint, two
-forms -- supply exactly one:
+Resolve cache content to its placements. One endpoint, two forms -- supply
+exactly one:
 
 * **keys form** -- ``{"keys": [...]}``: resolve keys you already have (e.g.
   from ``GET /directory/keys``).
@@ -1153,9 +1153,11 @@ forms -- supply exactly one:
 ``chunks`` is the number of complete chunks the tokens resolved to (keys form:
 the number of keys requested); ``results`` has one entry per resolved key, in
 request order (tokens form: ``chunks`` x the per-rank fan-out). ``placements``
-is empty for keys the directory does not know; ``token_ids`` is empty when the
-directory has no tokens for the key's chunk (never stored with token reporting
-on, or not yet re-reported after an event gap). ``access_count`` is the number
+is empty for keys the directory does not know. ``token_ids`` is the chunk's
+tokens in the keys form, and is empty when the directory has no tokens for the
+key's chunk (never stored with token reporting on, or not yet re-reported after
+an event gap). The tokens form always leaves ``token_ids`` empty: the caller
+already has the tokens it sent. To read a chunk's tokens, look it up by key. ``access_count`` is the number
 of ``access`` events applied to the key, ``0`` for unknown keys.
 
 ``tags`` is optional (default ``{}``) in both forms. For token-addressed
@@ -1175,12 +1177,12 @@ namespace. Tag names must be nonempty strings and values must be strings.
 
 .. code-block:: bash
 
-    # Tokens form -- where is this prompt cached, and what does each chunk hold?
+    # Tokens form -- where is this prompt cached?
     curl -s -X POST http://localhost:9300/directory/lookup \
       -H 'Content-Type: application/json' \
       -d '{"token_ids": [15496, 11, 995], "model_name": "m", "world_size": 1}'
 
-    # Keys form -- keys taken from GET /directory/keys:
+    # Keys form -- keys taken from GET /directory/keys; also returns each chunk's tokens:
     curl -s -X POST http://localhost:9300/directory/lookup \
       -H 'Content-Type: application/json' \
       -d '{"keys": [{"chunk_hash_hex": "aa12...", "model_name": "m", "kv_rank": 0}]}'
