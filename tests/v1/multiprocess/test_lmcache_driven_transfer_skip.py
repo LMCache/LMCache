@@ -133,6 +133,9 @@ def _staging_context(
     context.kv_layer_groups_manager = SimpleNamespace(
         num_kernel_groups=num_kernel_groups,
         object_groups=object_groups,
+        kernel_groups=[
+            SimpleNamespace(tokens_per_block=1) for _ in range(num_kernel_groups)
+        ],
         get_subchunk_sw_size_tokens=lambda group: window_tokens,
     )
     context.stage_block_ids.side_effect = lambda ids: ids
@@ -775,6 +778,37 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert unfull_transfers == [0, 1]
     # The bytes of the load are what the two copies report.
     assert _end_marker_bytes(EventType.MP_RETRIEVE_END) == (2 * _UNFULL_COPIED_BYTES)
+
+
+def test_retrieve_does_not_write_a_null_lead_block(monkeypatch):
+    """A hit the engine continues past needs no lead block when that block
+    ends right before the window: the engine nulled it, and the null block
+    must not be written. A lead block the engine kept is still loaded."""
+    module, _reads, _transfers = _make_module(
+        monkeypatch, 1, num_chunks_in_sw=[1, 1], group_kinds=("attention",) * 2
+    )
+    context = module.get_and_touch_context_entry(1).cache_context
+    context.lmcache_tokens_per_chunk = 4
+    context.calculate_num_blocks = lambda num_tokens, group: num_tokens // 2
+    manager = context.kv_layer_groups_manager
+    manager.kernel_groups = [SimpleNamespace(tokens_per_block=2)] * 2
+    manager.get_subchunk_sw_size_tokens = lambda group: 2
+    module.context.resolve_obj_keys.return_value = [[], []]
+    module.context.resolve_unfull_chunk_obj_keys.return_value = ["g0u", "g1u"]
+    monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
+    transfers: list[tuple[list, list, list]] = []
+
+    def transfer_unfull_chunk(cc, block_ids, skips, leads, *args):
+        transfers.append((block_ids.host, skips, leads))
+        return _UNFULL_COPIED_BYTES
+
+    monkeypatch.setattr(mod, "transfer_unfull_chunk", transfer_unfull_chunk)
+
+    # Three tokens in two blocks: group 0's lead block is the null block.
+    _handle, ok = module.retrieve(_unfull_key(), 1, [[0, 5], [6, 7]], b"x").result()
+
+    assert ok is True
+    assert transfers == [([[5], [6, 7]], [0, 0], [0, 1])] * 2
 
 
 def _no_unfull(chunk_size: int) -> bool:

@@ -965,14 +965,16 @@ class EngineDrivenTransferContext(TransferContext):
         ``engine_type`` selects the KV layout normalization used during
         registration and subsequent gather/scatter operations.
 
-        With multiple ``engine_group_infos`` or a single compressed group, the layers
-        are partitioned by :class:`KVLayerGroupsManager` and each group is
+        With multiple ``engine_group_infos``, or a single group that is
+        compressed or windowed (its out-of-window chunks are null blocks that
+        must not be stored), the layers are partitioned by
+        :class:`KVLayerGroupsManager` and each group is
         described by its own :class:`GroupLayout` and gathered/scattered with
         that group's block-id list (uniform coverage: every group stores and
         retrieves every chunk; sliding-window groups keep only the trailing
         window of each chunk). Works over both transports: SHM gathers into
         server-reserved slots, inline sends a typed group-major envelope.
-        Uncompressed single-group registration keeps the legacy path (see
+        A single uncompressed full-attention group keeps the legacy path (see
         ``_single_group_block_ids``). Compressed groups size their buffers in
         physical slots while block counts and windows remain in logical tokens.
         """
@@ -999,7 +1001,11 @@ class EngineDrivenTransferContext(TransferContext):
         group_layouts: list[GroupLayout] = []
         group_states: list[_GroupState] = []
         if len(engine_group_infos) > 1 or (
-            engine_group_infos and engine_group_infos[0].tokens_per_block > block_size
+            engine_group_infos
+            and (
+                engine_group_infos[0].tokens_per_block > block_size
+                or engine_group_infos[0].sw_size_tokens != -1
+            )
         ):
             # One LMCache chunk must cover a whole number of blocks of EVERY
             # group. Prefer the chunk size the adapter knows: blocks_in_chunk

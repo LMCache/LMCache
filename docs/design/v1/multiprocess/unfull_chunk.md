@@ -441,16 +441,18 @@ copy does not wait behind a host-to-GPU copy of the ids.
 
 This case is only for sliding-window groups with window `W < C`.
 
-Such a group keeps `keep = W / T` blocks per chunk. The next token after `B`
-looks at tokens `[B - W + 1, B)`. A full chunk ends on a block edge, so that
-range fits in `keep` blocks. A tail can end inside a block, and then the range
-touches `keep + 1` blocks. Example with `T = 4`, `W = 8`, `keep = 2`, a tail
-of `n` tokens:
+Such a group keeps `keep = W / T` blocks per chunk. An exact hit recomputes
+the tail's last token `B - 1` (see [Full-prompt hit](#full-prompt-hit)), whose
+window starts at `B - W`, one token before the window of the next token `B`. So
+a tail must hold `[B - W, B)`. A full chunk ends on a block edge, so that range
+fits in `keep` blocks. A tail that ends inside a block touches `keep + 1`
+blocks. Example with `T = 4`, `W = 8`, `keep = 2`, a tail of `n` tokens:
 
 ```text
-n = 9   window [2, 9)   blocks 0 1 2   -> keep + 1, lead block 0
-n = 11  window [4, 11)  blocks 1 2     -> keep
-n = 13  window [6, 13)  blocks 1 2 3   -> keep + 1, lead block 1
+n = 9   window [1, 9)   blocks 0 1 2   -> keep + 1, lead block 0
+n = 11  window [3, 11)  blocks 0 1 2   -> keep + 1, lead block 0
+n = 12  window [4, 12)  blocks 1 2     -> keep
+n = 13  window [5, 13)  blocks 1 2 3   -> keep + 1, lead block 1
 ```
 
 The extra first block is the *lead block*. Both sides work out whether it is
@@ -474,8 +476,12 @@ multiple of `T`.)
   the object like any other. A tail that does not fit (`None`) is not stored,
   so a retrieve never meets one. With 4 batch slots this cannot happen: each
   lead region is one block, no larger than the regular region it follows.
-- On the decode side the lead block is the first block vLLM keeps
-  (`get_num_skipped_tokens = B - W + 1`), so it is allocated, not null.
+- On the decode side the lead block is normally the first block vLLM keeps
+  (`get_num_skipped_tokens = B - W + 1`), so it is allocated. The exception is
+  a hit reported as `B` (the prompt continues past the tail) with
+  `B - W + 1` on a block edge: the lead block ends right before the window, so
+  vLLM nulled it. Nothing reads it, and the retrieve leaves it out rather than
+  write the null block.
 - A sliding-window model's grid is its scheduler block, which is a whole
   number of window blocks, so its grid tails end on block edges and never
   need a lead block. The lead block matters for models whose grid is finer
