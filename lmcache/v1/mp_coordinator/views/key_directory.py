@@ -14,7 +14,8 @@ See ``docs/design/v1/mp_coordinator/views/key_directory.md``.
 from __future__ import annotations
 
 # Standard
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 import threading
@@ -41,6 +42,7 @@ from lmcache.v1.mp_coordinator.metric_sources import (
     register_metric_source,
 )
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    CaptureConflictError,
     Durability,
     DurableComponent,
     PersistenceType,
@@ -69,6 +71,16 @@ capture written on one machine restores on another."""
 
 # Shared empty array for chunks whose content is unknown.
 _NO_TOKENS = np.empty(0, dtype=_TOKEN_DTYPE)
+
+CAPTURE_PART_SIZE = 1000
+"""Keys or chunks :meth:`KeyDirectory.capture` reads in one hold of the
+directory lock; one part of this size holds the lock for about a
+millisecond. The lists of the keys and of one instance's L1 keys are
+each taken in one hold, whatever this size is."""
+
+_CAPTURE_ATTEMPTS = 2
+"""Copies :meth:`KeyDirectory.capture` starts before it gives up: the
+first, and one more if the directory was written during the first."""
 
 
 @dataclass(frozen=True)
@@ -188,6 +200,10 @@ class _TokenBinding:
         )
 
 
+class _DirectoryChanged(Exception):
+    """The directory was written since a capture started copying it."""
+
+
 class KeyDirectory(
     View, CacheEventConsumer, Durability, DurableComponent, MetricSource
 ):
@@ -200,10 +216,25 @@ class KeyDirectory(
 
     Fragment (blend) lookup is off until :meth:`enable_blend_lookup` is
     called, so a fleet that does not run CacheBlend hashes no content.
+
+    Args:
+        capture_part_size: Keys or chunks :meth:`capture` reads in one
+            hold of the directory lock.
+
+    Raises:
+        ValueError: If ``capture_part_size`` is < 1.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, capture_part_size: int = CAPTURE_PART_SIZE) -> None:
+        if capture_part_size < 1:
+            raise ValueError(
+                f"capture_part_size must be >= 1 (got {capture_part_size})"
+            )
+        self._capture_part_size = capture_part_size
         self._lock = threading.Lock()
+        # Counts the writes to what capture() saves, so a capture that
+        # releases the lock between parts can tell it read one state.
+        self._version = 0
         self._directory: dict[ObjectKey, _KeyRecord] = {}
         self._placement_stats = {
             Tier.L1: _TierPlacementStats(),
@@ -288,6 +319,7 @@ class KeyDirectory(
             batch: The admitted batch.
         """
         with self._lock:
+            self._version += 1
             l1_keys = self._l1_keys_by_instance.setdefault(batch.instance_id, set())
             for entry in batch.entries:
                 self._apply_entry(l1_keys, batch, entry)
@@ -583,6 +615,7 @@ class KeyDirectory(
             instance_id: The instance whose L1 placements to drop.
         """
         with self._lock:
+            self._version += 1
             removed = self._drop_l1_placements(instance_id)
             self._l1_keys_by_instance.pop(instance_id, None)
         if removed:
@@ -604,7 +637,15 @@ class KeyDirectory(
         return PersistenceType.CHECKPOINT
 
     def capture(self) -> Mapping[str, object]:
-        """Return the directory's contents.
+        """Return the directory's contents, as they were at one moment.
+
+        The copy is taken in parts of ``capture_part_size`` keys, and the
+        directory lock is released after each part, so a lookup that
+        arrives during a capture waits for one hold instead of for the
+        whole copy. The longest holds are not the parts: listing the keys,
+        and listing one instance's L1 keys, each take one hold that grows
+        with the number of keys. Call it with ingest quiesced: a write
+        between two parts makes the copy start again, once.
 
         Returns:
             ``{"keys": [(key, last_access, access_count, [placement, ...]), ...],
@@ -613,35 +654,24 @@ class KeyDirectory(
             The blend index is derived, so it is absent. Missing keys are
             not captured: a restored chunk is claimed by the keys it still
             has until one of them leaves.
+
+        Raises:
+            CaptureConflictError: If the directory was written during the
+                copy and during the one that replaced it. The directory
+                is unaffected, and a later capture can succeed.
         """
-        with self._lock:
-            keys = [
-                (
-                    encode_key(key),
-                    record.last_access,
-                    record.access_count,
-                    [_encode_placement(p) for p in record.placements],
+        for _ in range(_CAPTURE_ATTEMPTS):
+            try:
+                return self._copy_in_parts()
+            except _DirectoryChanged:
+                logger.warning(
+                    "The key directory was written while a capture copied it; "
+                    "a writer did not wait for the quiesce"
                 )
-                for key, record in self._directory.items()
-            ]
-            positions = {key: index for index, key in enumerate(self._directory)}
-            return {
-                "keys": keys,
-                "bindings": [
-                    (
-                        chunk_hash,
-                        binding.token_offset,
-                        binding.token_ids.astype(
-                            _CAPTURED_TOKEN_DTYPE, copy=False
-                        ).tobytes(),
-                    )
-                    for chunk_hash, binding in self._token_bindings.items()
-                ],
-                "l1_keys_by_instance": {
-                    instance_id: [positions[key] for key in l1_keys if key in positions]
-                    for instance_id, l1_keys in self._l1_keys_by_instance.items()
-                },
-            }
+        raise CaptureConflictError(
+            f"the key directory changed during each of {_CAPTURE_ATTEMPTS} "
+            "copies; a writer is not held by the quiesce"
+        )
 
     def restore(self, state: Mapping[str, object]) -> None:
         """Load a captured directory into an empty one.
@@ -664,6 +694,7 @@ class KeyDirectory(
         bindings = cast("list[tuple[bytes, int, bytes]]", state["bindings"])
         l1_by_instance = cast("Mapping[str, list[int]]", state["l1_keys_by_instance"])
         with self._lock:
+            self._version += 1
             if self._directory or self._l1_keys_by_instance:
                 raise ValueError(
                     "restore() requires an empty directory (holds "
@@ -752,6 +783,113 @@ class KeyDirectory(
                     for lookup_type, stats in self._lookups.items()
                 },
             )
+
+    # -- Capture internals (call without self._lock) ---------------------------
+
+    def _copy_in_parts(self) -> Mapping[str, object]:
+        """Copy what :meth:`capture` returns, releasing the lock between parts.
+
+        A hold of the lock reads what a batch can change. Keys and token
+        arrays are immutable once stored, so they are encoded after the
+        lock is released. That keeps one hold short, and gives a waiting
+        lookup time to take the lock before the next part. Each part is
+        read into flat lists, not into a tuple per key: short-lived
+        containers by the million make a full garbage collection, which
+        stops every thread, more likely.
+
+        The dicts are never iterated across a release: their keys are
+        listed in one hold, then looked up a part at a time. Every hold
+        confirms the directory is as it was at the first one, so every
+        listed key is still there and the parts are one state.
+
+        Returns:
+            The capture.
+
+        Raises:
+            _DirectoryChanged: If the directory was written since the copy
+                started.
+        """
+        part_size = self._capture_part_size
+        with self._lock:
+            version = self._version
+            keys = list(self._directory)
+        captured_keys: list[object] = []
+        for start in range(0, len(keys), part_size):
+            keys_in_part = keys[start : start + part_size]
+            with self._locked_at(version):
+                records = [self._directory[key] for key in keys_in_part]
+                last_accesses = [record.last_access for record in records]
+                access_counts = [record.access_count for record in records]
+                placements = [
+                    [_encode_placement(p) for p in record.placements]
+                    for record in records
+                ]
+            captured_keys.extend(
+                zip(
+                    map(encode_key, keys_in_part),
+                    last_accesses,
+                    access_counts,
+                    placements,
+                    strict=True,
+                )
+            )
+
+        with self._locked_at(version):
+            chunk_hashes = list(self._token_bindings)
+        captured_bindings: list[object] = []
+        for start in range(0, len(chunk_hashes), part_size):
+            hashes_in_part = chunk_hashes[start : start + part_size]
+            with self._locked_at(version):
+                bindings = [self._token_bindings[h] for h in hashes_in_part]
+                token_offsets = [binding.token_offset for binding in bindings]
+                token_arrays = [binding.token_ids for binding in bindings]
+            captured_bindings.extend(
+                zip(
+                    hashes_in_part,
+                    token_offsets,
+                    (
+                        token_ids.astype(_CAPTURED_TOKEN_DTYPE, copy=False).tobytes()
+                        for token_ids in token_arrays
+                    ),
+                    strict=True,
+                )
+            )
+
+        with self._locked_at(version):
+            instance_ids = list(self._l1_keys_by_instance)
+        positions = {key: index for index, key in enumerate(keys)}
+        l1_keys_by_instance: dict[str, list[int]] = {}
+        for instance_id in instance_ids:
+            # A set cannot be read in parts, so one hold lists the keys of
+            # one instance: references only, about 25 ms per million keys.
+            with self._locked_at(version):
+                l1_keys = list(self._l1_keys_by_instance[instance_id])
+            l1_keys_by_instance[instance_id] = [
+                positions[key] for key in l1_keys if key in positions
+            ]
+        return {
+            "keys": captured_keys,
+            "bindings": captured_bindings,
+            "l1_keys_by_instance": l1_keys_by_instance,
+        }
+
+    @contextmanager
+    def _locked_at(self, version: int) -> Iterator[None]:
+        """Hold the directory lock for one part of a capture.
+
+        Args:
+            version: ``self._version`` when the capture started copying.
+
+        Yields:
+            With the lock held and the directory as it was at ``version``.
+
+        Raises:
+            _DirectoryChanged: If the directory was written since.
+        """
+        with self._lock:
+            if self._version != version:
+                raise _DirectoryChanged
+            yield
 
     # -- Internals (call with self._lock held) --------------------------------
 
