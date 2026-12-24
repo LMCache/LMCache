@@ -750,10 +750,61 @@ def test_cpu_events_keep_tagged_and_untagged_announcements_separate(
     stored = module.read_kv_events("model", 0, 8)
     assert [r.kind for r in stored.events] == ["stored", "stored"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[tagged])
+    assert not module.read_kv_events("model", stored.next_cursor, 8).events
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[plain])
+    assert not module.read_kv_events("model", stored.next_cursor, 8).events
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[plain])
     removed = module.read_kv_events("model", stored.next_cursor, 8)
     assert [r.kind for r in removed.events] == ["removed"]
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[plain])
-    assert not module.read_kv_events("model", removed.next_cursor, 8).events
+
+
+def _salted_keys() -> list[ObjectKey]:
+    """The same chunk stored by two tenants."""
+    rank = ObjectKey.ComputeKVRank(1, 0, 1, 0)
+    return [
+        ObjectKey(bytes([1]) * 32, "model", rank, cache_salt=salt)
+        for salt in ("tenant-a", "tenant-b")
+    ]
+
+
+def test_cpu_events_withdraw_a_hash_only_with_its_last_salt() -> None:
+    """A record cannot name the salt, so one tenant's eviction must not hide
+    the copy another tenant still holds (#5694)."""
+    module, bus = _event_module(size=8)
+    first, second = _salted_keys()
+    _bind_kv(bus, [first])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[first, second])
+    stored = module.read_kv_events("model", 0, 8)
+    assert [r.kind for r in stored.events] == ["stored", "stored"]
+
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[first])
+    assert not module.read_kv_events("model", stored.next_cursor, 8).events
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[second])
+    removed = module.read_kv_events("model", stored.next_cursor, 8)
+    assert [(r.kind, r.block_hashes) for r in removed.events] == [
+        ("removed", [first.chunk_hash])
+    ]
+
+
+def test_bus_loss_forgets_the_chunks_announced_before_it() -> None:
+    """After a loss, a hash announced once again is withdrawn by one eviction."""
+    module, bus = _event_module(size=8, bus=EventBus(EventBusConfig(max_queue_size=1)))
+    first, second = _salted_keys()
+    _bind_kv(bus, [first])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[first, second])
+    lost = Event(
+        EventType.L1_WRITE_FINISHED, metadata={"keys": [], "l1_tag": "_default"}
+    )
+    bus.publish(lost)
+    bus.publish(lost)
+    bus.stop()
+    marker = module.read_kv_events("model", 0, 8)
+    assert marker.lost and not marker.events
+
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[first])
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[first])
+    after = module.read_kv_events("model", marker.next_cursor, 8)
+    assert [r.kind for r in after.events] == ["stored", "removed"]
 
 
 @pytest.mark.parametrize("world_size", [1, 2])
