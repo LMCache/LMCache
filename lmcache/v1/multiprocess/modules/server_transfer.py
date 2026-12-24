@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 import abc
+import time
 
 # Third Party
 import torch
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.storage_manager import StorageManager
 
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
+PendingShmWrite = tuple[dict[ObjectKey, L1ManagerId], float]
+PendingShmRead = tuple[list[ObjectKey], float]
 
 logger = init_logger(__name__)
 
@@ -52,10 +55,11 @@ def create_transfer_strategy(
     | None = None,
     shm_name: str,
     pool_size: int,
-    pending_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]],
-    pending_reads: dict[TransferKey, list[ObjectKey]],
+    pending_writes: dict[TransferKey, PendingShmWrite],
+    pending_reads: dict[TransferKey, PendingShmRead],
     pending_lock: LockType,
     transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
+    clock: Callable[[], float] = time.monotonic,
 ) -> "TransferStrategy":
     """Create the non-GPU transfer strategy for a registered context.
 
@@ -63,12 +67,14 @@ def create_transfer_strategy(
         storage_manager: Storage manager used by the selected strategy.
         shm_name: Shared-memory pool name advertised to workers.
         pool_size: Shared-memory pool size in bytes.
-        pending_writes: Map of pending SHM write reservations keyed by transfer
-            key; each value maps the reserved keys to their L1 owner.
-        pending_reads: Map of pending SHM read reservations keyed by transfer key.
+        pending_writes: Map of pending SHM write reservations and preparation
+            timestamps keyed by transfer key.
+        pending_reads: Map of pending SHM read reservations and preparation
+            timestamps keyed by transfer key.
         pending_lock: Lock guarding shared pending SHM reservation state.
         transfer_key_factory: Factory for `(instance_id, key, tags)` lookup keys
             used in the pending SHM reservation maps.
+        clock: Monotonic clock used to timestamp SHM reservations.
 
     Returns:
         ``ShmTransferStrategy`` when SHM is configured with a non-empty pool name and
@@ -85,6 +91,7 @@ def create_transfer_strategy(
             fallback_strategy=InlineTransferStrategy(
                 storage_manager, read_owner_resolver
             ),
+            clock=clock,
         )
 
     logger.info("Using safe inline engine-driven transfer strategy")
@@ -504,11 +511,12 @@ class ShmTransferStrategy(TransferStrategy):
     def __init__(
         self,
         storage_manager: "StorageManager",
-        pending_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]],
-        pending_reads: dict[TransferKey, list[ObjectKey]],
+        pending_writes: dict[TransferKey, PendingShmWrite],
+        pending_reads: dict[TransferKey, PendingShmRead],
         pending_lock: LockType,
         transfer_key_factory: Callable[[IPCCacheServerKey, int], TransferKey],
         fallback_strategy: InlineTransferStrategy,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Initialize SHM transfer strategy.
 
@@ -520,6 +528,7 @@ class ShmTransferStrategy(TransferStrategy):
             transfer_key_factory: Factory for `(instance_id, key, tags)` transfers.
             fallback_strategy: Safe inline fallback for non-empty ``cpu_data``
                 payloads.
+            clock: Monotonic clock used to timestamp SHM reservations.
         """
         self._storage_manager = storage_manager
         self._pending_writes = pending_writes
@@ -527,6 +536,7 @@ class ShmTransferStrategy(TransferStrategy):
         self._pending_lock = pending_lock
         self._transfer_key_factory = transfer_key_factory
         self._fallback_strategy = fallback_strategy
+        self._clock = clock
 
     def prepare_store(
         self,
@@ -610,8 +620,9 @@ class ShmTransferStrategy(TransferStrategy):
                 empty["group_ids"] = []
             return PrepareStoreResponse(context=empty)
         transfer_key = self._transfer_key_factory(key, instance_id)
+        prepared_at = self._clock()
         with self._pending_lock:
-            self._pending_writes[transfer_key] = owners
+            self._pending_writes[transfer_key] = (owners, prepared_at)
         ctx: dict[str, Any] = {"slots": slots, "chunk_indices": chunk_indices}
         if grouped:
             ctx["group_ids"] = group_ids
@@ -649,8 +660,9 @@ class ShmTransferStrategy(TransferStrategy):
             pending = self._pending_writes.pop(transfer_key, None)
         if pending is None:
             return False
-        if pending:
-            self._storage_manager.finish_write(list(pending.keys()), l1_owners=pending)
+        owners, _ = pending
+        if owners:
+            self._storage_manager.finish_write(list(owners.keys()), l1_owners=owners)
         return True
 
     def prepare_retrieve(
@@ -713,8 +725,9 @@ class ShmTransferStrategy(TransferStrategy):
                 chunk_indices.append(firsts[gid] + pos)
 
         transfer_key = self._transfer_key_factory(key, instance_id)
+        prepared_at = self._clock()
         with self._pending_lock:
-            self._pending_reads[transfer_key] = all_prefetched
+            self._pending_reads[transfer_key] = (all_prefetched, prepared_at)
         ctx: dict[str, Any] = {"slots": slots}
         if grouped:
             ctx["group_ids"] = group_ids
@@ -729,7 +742,7 @@ class ShmTransferStrategy(TransferStrategy):
         """Release pending SHM read locks for the completed retrieve request."""
         transfer_key = self._transfer_key_factory(key, instance_id)
         with self._pending_lock:
-            prefetched_keys = self._pending_reads.pop(transfer_key, [])
-        if prefetched_keys:
-            self._storage_manager.finish_read(prefetched_keys)
+            pending = self._pending_reads.pop(transfer_key, None)
+        if pending is not None and pending[0]:
+            self._storage_manager.finish_read(pending[0])
         return True
