@@ -15,6 +15,9 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
+import asyncio
+import os
+import select
 import threading
 import time
 
@@ -48,11 +51,17 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l1_manager import DramL1Manager, ShadowL1Manager
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
+)
+from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
+    FSNativeL2AdapterConfig,
 )
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -82,6 +91,8 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
@@ -750,6 +761,123 @@ class TestMultiAdapterPrefetch:
             a.close()
 
 
+class TestAbortDuringLoads:
+    def test_buffers_stay_reserved_until_the_other_load_ends(self, l1_manager):
+        """One adapter's load fails with an error while another's still runs:
+        the running load can still write its buffers, so nothing is freed,
+        and no result is published, until it reports."""
+        failing, running = make_adapter(), make_adapter()
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
+        store_keys_in_l2(failing, keys[:2], layout)
+        store_keys_in_l2(running, keys[2:], layout)
+        release, polled_after_failure, failed = Event(), Event(), Event()
+        real_query = running.query_load_result
+
+        def fail(task_id: L2TaskId) -> Bitmap | None:
+            failed.set()
+            raise RuntimeError("load failure injected by the test")
+
+        def query_when_released(task_id: L2TaskId) -> Bitmap | None:
+            if release.is_set():
+                return real_query(task_id)
+            if failed.is_set():
+                polled_after_failure.set()
+            return None
+
+        def wake_and_check() -> bool:
+            os.eventfd_write(running.get_load_event_fd(), 1)
+            return polled_after_failure.is_set()
+
+        ctrl = make_controller(l1_manager, [failing, running])
+        ctrl.start()
+        try:
+            with (
+                patch.object(failing, "query_load_result", side_effect=fail),
+                patch.object(
+                    running, "query_load_result", side_effect=query_when_released
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                assert wait_for_condition(wake_and_check)
+                assert l1_manager.get_staging_memory_usage() > 0
+                assert ctrl.query_prefetch_result(req_id) is None
+
+                release.set()
+                wake_and_check()
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_absent(l1_manager, keys)
+            for adapter in (failing, running):
+                assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            for adapter in (failing, running):
+                adapter.close()
+
+    def test_loads_that_ended_together_do_not_hold_the_abort(self, l1_manager):
+        """Each load signals once. When both ended before the loop polled, the
+        error of the first must not leave the second waiting for a signal."""
+        failing, finished = make_adapter(), make_adapter()
+        keys = [make_object_key(i) for i in range(4)]
+        store_keys_in_l2(failing, keys[:2], make_layout())
+        store_keys_in_l2(finished, keys[2:], make_layout())
+        real_submit = finished.submit_load_task
+
+        def submit_and_let_both_end(*args, **kwargs) -> L2TaskId:
+            # Runs on the loop thread, so it cannot poll in the meantime.
+            task_id = real_submit(*args, **kwargs)
+            for adapter in (failing, finished):
+                assert select.select([adapter.get_load_event_fd()], [], [], 5.0)[0]
+            return task_id
+
+        ctrl = make_controller(l1_manager, [failing, finished])
+        ctrl.start()
+        try:
+            with (
+                patch.object(
+                    failing, "query_load_result", side_effect=RuntimeError("injected")
+                ),
+                patch.object(
+                    finished, "submit_load_task", side_effect=submit_and_let_both_end
+                ),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            for adapter in (failing, finished):
+                assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            for adapter in (failing, finished):
+                adapter.close()
+
+    def test_error_after_a_load_was_read_does_not_wait_for_it(self, l1_manager):
+        """A load reports only once, so an error while admitting its result
+        must abort the request at once instead of polling the load again."""
+        adapter = make_adapter()
+        keys = [make_object_key(i) for i in range(2)]
+        store_keys_in_l2(adapter, keys, make_layout())
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            with patch.object(
+                l1_manager,
+                "finish_write_and_reserve_read",
+                side_effect=RuntimeError("admission failure injected by the test"),
+            ):
+                req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+                result = wait_for_result(ctrl, req_id)
+            assert row_bits(result) == []
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+
+
 # =============================================================================
 # No hits and L1-only paths
 # =============================================================================
@@ -1323,24 +1451,47 @@ class TestL2LockRelease:
 # =============================================================================
 
 
+class GatedLoadAdapter(MockL2Adapter):
+    """MockL2Adapter that holds load completion until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.release = Event()
+
+    async def _execute_load_in_loop(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        task_id: L2TaskId,
+    ) -> None:
+        while not self.release.is_set():
+            await asyncio.sleep(0.005)
+        await super()._execute_load_in_loop(keys, objects, task_id)
+
+
 class TestAdmission:
     def test_admits_more_than_eight_below_watermark(self, l1_manager):
         """Requests whose loads stay far below the watermark are all in
         flight at once, past the old fixed limit of eight."""
-        adapter = make_adapter(bandwidth_gb=0.001)
+        adapter = GatedLoadAdapter()
         layout = make_layout()
         all_keys = [make_object_key(i) for i in range(12)]
         store_keys_in_l2(adapter, all_keys, layout)
         ctrl = make_controller(l1_manager, [adapter])
         ctrl.start()
-
-        req_ids = [ctrl.submit_prefetch_request(single_row_spec([k])) for k in all_keys]
-        all_in_flight = wait_for_condition(
-            lambda: ctrl.report_status()["in_flight_request_count"] == len(all_keys)
-        )
-        results = [wait_for_result(ctrl, r, timeout=15.0) for r in req_ids]
-        ctrl.stop()
-        adapter.close()
+        try:
+            req_ids = [
+                ctrl.submit_prefetch_request(single_row_spec([k])) for k in all_keys
+            ]
+            all_in_flight = wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_request_count"] == len(all_keys)
+            )
+            adapter.release.set()
+            results = [wait_for_result(ctrl, r, timeout=15.0) for r in req_ids]
+        finally:
+            adapter.release.set()
+            ctrl.stop()
+            adapter.close()
 
         assert all_in_flight
         assert [row_bits(r) for r in results] == [[0]] * len(all_keys)
@@ -2521,8 +2672,9 @@ def make_borrower(
 
 def make_borrowing_controller(
     l1_manager: DramL1Manager,
-    adapter: BorrowingMockL2Adapter | None,
+    adapter: L2AdapterInterface | None,
     shadow: ShadowL1Manager | None,
+    config: L2AdapterConfigBase | None = None,
 ) -> PrefetchController:
     """A controller over one local L1, the shadow if given, and the borrower
     (adapter 0) if given."""
@@ -2538,7 +2690,9 @@ def make_borrowing_controller(
         ],
         l2_adapters=adapters,
         adapter_descriptors=[
-            L2AdapterDescriptor(index=0, config=BorrowingMockL2AdapterConfig())
+            L2AdapterDescriptor(
+                index=0, config=config or BorrowingMockL2AdapterConfig()
+            )
             for _ in adapters
         ],
         policy=DefaultPrefetchPolicy(),
@@ -2682,6 +2836,51 @@ class TestBorrowing:
             assert adapter.debug_get_locked_key_count() == 1
             assert shadow.finish_read([key], read_locks=2)[key] == L1Error.SUCCESS
             assert_l2_unlocked(adapter)
+        finally:
+            ctrl.stop()
+            adapter.close()
+            shadow.close()
+
+    @pytest.mark.parametrize("lock_mode", list(PrefetchLockMode))
+    def test_one_file_adapter_borrows_now_and_copies_for_later(
+        self, l1_manager, tmp_path, lock_mode
+    ):
+        """With a DRAM and a file shadow L1, LOCK borrows the file, which is
+        not deleted until its reader finishes; NO_LOCK loads it into DRAM."""
+        shadow = ShadowL1Manager(
+            ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+        )
+        config = FSNativeL2AdapterConfig(str(tmp_path))
+        adapter = create_l2_adapter(config)
+        key = make_object_key(0)
+        layout = make_layout()
+        path = tmp_path / encode_fs_filename(key)
+        path.write_bytes(bytes(layout.shapes[0].numel() * layout.dtypes[0].itemsize))
+        ctrl = make_borrowing_controller(l1_manager, adapter, shadow, config)
+        ctrl.start()
+        try:
+            result = wait_for_result(
+                ctrl,
+                ctrl.submit_prefetch_request(
+                    single_row_spec([key], lock_mode=lock_mode)
+                ),
+            )
+            assert result is not None and row_bits(result) == [0]
+            if lock_mode == PrefetchLockMode.NO_LOCK:
+                assert l1_manager.reserve_read([key])[key][0] == L1Error.SUCCESS
+                l1_manager.finish_read([key])
+                l1_manager.delete([key])
+            else:
+                assert result.l1_owners == {key: shadow.l1_manager_id}
+                assert_absent(l1_manager, [key])
+                view = shadow.unsafe_read([key])[key][1]
+                assert isinstance(view, BorrowedMemoryObj)
+                assert view.source == f"file://{path}"
+                adapter.delete([key])
+                assert path.exists()
+                shadow.finish_read([key])
+            adapter.delete([key])
+            assert not path.exists()
         finally:
             ctrl.stop()
             adapter.close()

@@ -1,17 +1,20 @@
 # LMCache client payload image: the lmcache-client wheel plus grpcio, installed
 # under /payload. The ENTRYPOINT copies that tree into $SHARED_DIR.
 #
-# The wheel's native extension is built for one Python minor, CPU arch and the
-# torch pinned in pyproject_client.toml, so the image is too.
+# The image bundles every Python minor that lmcache-client has a wheel for
+# (regular CPython builds; free-threaded cp3XXt wheels are skipped). The
+# wheels for different minors differ only in their extension modules, whose
+# file names carry the minor (lmcache_native.cpython-312-*.so, ...), so the
+# trees merge into one /payload and each interpreter loads its own build. The
+# extensions are built for the torch pinned in pyproject_client.toml.
 #
 # Build from PyPI:
 #   docker build -f docker/Dockerfile.payload.client \
-#     --build-arg PYTHON_VERSION=3.12 --build-arg LMCACHE_CLIENT=lmcache-client==0.5.9 \
-#     -t <registry>/lmcache-client-payload:0.5.9-py3.12 .
+#     --build-arg LMCACHE_CLIENT_VERSION=0.6.0rc2 \
+#     -t <registry>/lmcache-client-payload:0.6.0rc2 .
 #
-# Build from a local wheel (e.g. from .github/scripts/build_client_wheel.sh --cibuildwheel dist):
-#   docker build -f docker/Dockerfile.payload.client --build-context client-wheels=dist \
-#     --build-arg LMCACHE_CLIENT=/wheels/lmcache_client-<version>-cp312-cp312-manylinux_<...>.whl ...
+# Build from local wheels (e.g. from .github/scripts/build_client_wheel.sh --cibuildwheel dist):
+#   docker build -f docker/Dockerfile.payload.client --build-context client-wheels=dist ...
 #
 # Smoke test:
 #   docker run --rm -e SHARED_DIR=/out -v "$PWD/out:/out" <registry>/lmcache-client-payload:...
@@ -23,33 +26,52 @@ FROM scratch AS client-wheels
 #################### INSTALL ####################
 FROM --platform=$BUILDPLATFORM python:3.12-slim AS install
 
-# Python minor to install the wheel and grpcio for.
-ARG PYTHON_VERSION=3.12
-# Client requirement (pin the version) or wheel path under /wheels.
-ARG LMCACHE_CLIENT=lmcache-client
+# lmcache-client version to fetch from PyPI when client-wheels has no wheels.
+ARG LMCACHE_CLIENT_VERSION=
 ARG TARGETARCH
 
 # Cross-installs for the target platform, so the build stage runs natively.
 # Only lmcache-client and grpcio; the other client dependencies (torch, numpy,
-# protobuf, ...) are not included.
+# protobuf, ...) are not included. grpcio is pinned to the version picked for
+# the first minor, so its pure-Python files match across minors.
 RUN --mount=type=bind,from=client-wheels,target=/wheels \
     set -eux; \
     case "${TARGETARCH}" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \
-    install() { \
-        pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
-            --target /payload --no-deps --only-binary=:all: \
-            --implementation cp --python-version "${PYTHON_VERSION}" \
-            --platform "manylinux_2_28_${arch}" --platform "manylinux_2_17_${arch}" \
-            --platform "manylinux2014_${arch}" "$@"; \
-    }; \
-    install "${LMCACHE_CLIENT}"; \
-    grpcio="$(sed -n 's/^Requires-Dist: \(grpcio[^;]*\).*/\1/p' /payload/lmcache_client-*.dist-info/METADATA)"; \
-    test -n "${grpcio}"; \
-    install "${grpcio}"; \
+    src=/wheels; \
+    if ! ls /wheels/lmcache_client-*-cp3*_"${arch}".whl >/dev/null 2>&1; then \
+        test -n "${LMCACHE_CLIENT_VERSION}"; \
+        src=/tmp/wheels; mkdir -p "${src}"; \
+        python3 -c 'import json, sys, urllib.request as r; v, a, d = sys.argv[1:]; [r.urlretrieve(f["url"], d + "/" + f["filename"]) for f in json.load(r.urlopen(f"https://pypi.org/pypi/lmcache-client/{v}/json"))["urls"] if f["filename"].endswith(f"_{a}.whl")]' \
+            "${LMCACHE_CLIENT_VERSION}" "${arch}" "${src}"; \
+    fi; \
+    grpcio=; \
+    for wheel in "${src}"/lmcache_client-*-cp3*_"${arch}".whl; do \
+        minor="$(basename "${wheel}" | sed -nE 's/.*-cp3([0-9]+)-cp3\1-.*/3.\1/p')"; \
+        [ -n "${minor}" ] || continue; \
+        target="/stage/${minor}"; \
+        install() { \
+            pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
+                --target "${target}" --no-deps --only-binary=:all: \
+                --implementation cp --python-version "${minor}" \
+                --platform "manylinux_2_28_${arch}" --platform "manylinux_2_17_${arch}" \
+                --platform "manylinux2014_${arch}" "$@"; \
+        }; \
+        install "${wheel}"; \
+        if [ -z "${grpcio}" ]; then \
+            grpcio="$(sed -n 's/^Requires-Dist: \(grpcio[^;]*\).*/\1/p' "${target}"/lmcache_client-*.dist-info/METADATA)"; \
+            test -n "${grpcio}"; \
+            install "${grpcio}"; \
+            grpcio="grpcio==$(sed -n 's/^Version: //p' "${target}"/grpcio-*.dist-info/METADATA)"; \
+        else \
+            install "${grpcio}"; \
+        fi; \
+        mkdir -p /payload; \
+        cp -a "${target}/." /payload/; \
+    done; \
     rm -rf /payload/bin; \
     test -f /payload/lmcache/__init__.py; \
     test -d /payload/grpc; \
-    ls /payload
+    ls /payload/lmcache/lmcache_native.*.so /payload/grpc/_cython/cygrpc.*.so
 
 #################### PAYLOAD ####################
 FROM busybox:1.37

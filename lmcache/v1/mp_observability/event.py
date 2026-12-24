@@ -35,6 +35,7 @@ class EventType(Enum):
 
     # StorageManager events
     SM_READ_FINISHED = "sm.read.finished"
+    SM_READ_FAILED = "sm.read.failed"
     SM_WRITE_RESERVED = "sm.write.reserved"
     SM_WRITE_FINISHED = "sm.write.finished"
 

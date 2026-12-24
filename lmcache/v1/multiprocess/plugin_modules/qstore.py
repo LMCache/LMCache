@@ -14,6 +14,7 @@ when the server is started with
 # Standard
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 import math
 import threading
@@ -28,8 +29,7 @@ from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheS
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
-from lmcache.v1.distributed.storage_manager import l1_owners_of
+from lmcache.v1.distributed.api import L1ManagerId, MemoryTags, ObjectKey
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -541,13 +541,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(
-                cache_context,
-                {
-                    manager.l1_manager_id: manager.get_memory_tags()
-                    for manager in self._ctx.storage_manager.l1_managers()
-                },
-            )
+            build_dma_contexts(cache_context, self._l1_memory_tags)
             rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
@@ -754,6 +748,7 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
 
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -764,10 +759,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
-                        obj_keys, layout_desc
-                    )
+                    (
+                        reserved_dict,
+                        reserved_owners,
+                    ) = self._ctx.storage_manager.reserve_write(obj_keys, layout_desc)
                     all_dict.update(reserved_dict)
+                    l1_owners.update(reserved_owners)
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -790,7 +787,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         transfer_key=transfer_key,
                     )
 
-                l1_owners = l1_owners_of(all_dict)
                 store_succeeded = True
             except Exception:
                 logger.exception("Cannot store Q keys due to exception")
@@ -1135,11 +1131,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
             )
             for obj_key in group_keys
         ]
-        storage_manager = self._ctx.storage_manager
-        storage_manager.finish_read_by_owner(
-            storage_manager.prepare_read_completion(
-                keys, self._ctx.get_read_owners(key.request_id)
-            )
+        self._ctx.storage_manager.finish_read(
+            keys, l1_owners=self._ctx.get_read_owners(key.request_id)
         )
 
     def _wait_for_sdk_gpu_copy(
@@ -1225,7 +1218,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         storage_manager = self._ctx.storage_manager
         read_owners = self._ctx.get_read_owners(key.request_id)
         retained = [obj_key for group in plan for obj_key in group.keys]
-        read_completion = storage_manager.prepare_read_completion(retained, read_owners)
+        if read_owners is None:
+            # A single L1 holds every read lock.
+            (only_l1,) = self._l1_memory_tags
+            release_owners = dict.fromkeys(retained, only_l1)
+        else:
+            release_owners = {k: read_owners[k] for k in retained}
         succeeded = False
         with (
             torch_dev.device(cache_context.device),
@@ -1266,8 +1264,8 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 if retained:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
-                        "finish_read_by_owner",
-                        read_completion,
+                        "finish_read",
+                        release_owners,
                     )
         if succeeded:
             logger.info(
@@ -1333,8 +1331,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         kv.chunk_size,
                         object_group_id=group.object_group_id,
                     )
-                    reserved = storage_manager.reserve_write(group.keys, layout_desc)
+                    reserved, reserved_owners = storage_manager.reserve_write(
+                        group.keys, layout_desc
+                    )
                     all_dict.update(reserved)
+                    l1_owners.update(reserved_owners)
                     for obj_key in group.keys:
                         # Keys the storage manager skipped (e.g. already
                         # stored) leave their pieces unread.
@@ -1347,7 +1348,6 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                                 to_ring=False,
                             )
                         cursor += group.num_pieces
-                l1_owners = l1_owners_of(all_dict)
                 succeeded = True
             except Exception:
                 logger.exception("Cannot store raw objects due to exception")
@@ -1367,3 +1367,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 time.perf_counter() - st,
             )
         return event_backend.export_event(event, cache_context.device), succeeded
+
+    @cached_property
+    def _l1_memory_tags(self) -> dict[L1ManagerId, MemoryTags]:
+        """The memory tags of each L1 by owner id, read once: they are fixed
+        for the storage manager's lifetime."""
+        return {
+            owner: info.memory_tags
+            for owner, info in self._ctx.storage_manager.describe_l1_memory().items()
+        }

@@ -308,14 +308,26 @@ class TestLoadDeadline:
                     raise RuntimeError("late adapter result error")
                 return result
 
+            # Only the abort polls the slow load, which has not signaled.
+            slow_polled = threading.Event()
+            query_slow = slow.query_load_result
+
+            def record_slow_poll(task_id):
+                slow_polled.set()
+                return query_slow(task_id)
+
             monkeypatch.setattr(failing, "query_load_result", fail_after_load)
+            monkeypatch.setattr(slow, "query_load_result", record_slow_poll)
             failing.release_loads()
-            assert wait_for_condition(lambda: failing.debug_get_locked_key_count() == 0)
+            assert slow_polled.wait(10.0)
             assert slow.debug_get_locked_key_count() == 1
-            assert l1_manager.report_status()["staging_object_count"] == 1
+            assert l1_manager.report_status()["staging_object_count"] == 2
             slow.release_loads()
             assert wait_for_condition(lambda: in_flight_count(ctrl) == 0)
-            assert wait_for_condition(lambda: slow.debug_get_locked_key_count() == 0)
+            for adapter in (failing, slow):
+                assert wait_for_condition(
+                    lambda a=adapter: a.debug_get_locked_key_count() == 0
+                )
             assert l1_manager.report_status()["staging_object_count"] == 0
             assert ctrl.query_prefetch_result(req) is None
             assert l1_manager.unsafe_read(keys[:1])[keys[0]][0] == L1Error.SUCCESS
@@ -325,6 +337,64 @@ class TestLoadDeadline:
             failing.close()
             slow.close()
             fast.close()
+
+    def test_deadline_bounds_the_wait_of_an_aborting_request(
+        self, l1_manager, monkeypatch
+    ):
+        """An error leaves the request waiting for its other load. The caller
+        still gets its miss at the deadline, and the buffers stay reserved."""
+        failing, slow, fast = (make_gated_adapter() for _ in range(3))
+        fast.release_loads()
+        clock = FakeClock()
+        ctrl = make_controller_multi(
+            l1_manager, [failing, slow, fast], clock, timeout=5.0
+        )
+        keys = [make_object_key(i) for i in range(3)]
+        slow_polled = threading.Event()
+        query_slow = slow.query_load_result
+
+        def record_slow_poll(task_id):
+            slow_polled.set()
+            return query_slow(task_id)
+
+        monkeypatch.setattr(
+            failing, "query_load_result", Mock(side_effect=RuntimeError("injected"))
+        )
+        monkeypatch.setattr(slow, "query_load_result", record_slow_poll)
+        ctrl.start()
+        try:
+            for adapter, key in zip((fast, failing, slow), keys, strict=True):
+                store_keys_in_l2(adapter, [key], make_layout())
+            req = submit(ctrl, keys)
+            assert fast.load_result_consumed.wait(10.0)
+            assert slow.load_entered.wait(10.0)
+            failing.release_loads()
+            assert slow_polled.wait(10.0)
+            assert ctrl.query_prefetch_result(req) is None
+
+            clock.advance(10.0)
+            result = wait_for_result(ctrl, req)
+            assert result is not None
+            assert result.hit_cells[0].get_indices_list() == []
+            assert wait_for_condition(
+                lambda: l1_manager.report_status()["read_locked_count"] == 0
+            )
+            assert l1_manager.report_status()["staging_object_count"] == 2
+            assert slow.debug_get_locked_key_count() == 1
+
+            slow.release_loads()
+            assert wait_for_condition(lambda: in_flight_count(ctrl) == 0)
+            assert l1_manager.report_status()["staging_object_count"] == 0
+            for adapter in (failing, slow, fast):
+                assert wait_for_condition(
+                    lambda a=adapter: a.debug_get_locked_key_count() == 0
+                )
+            assert ctrl.query_prefetch_result(req) is None
+            assert ctrl.report_status()["deadline_timeout_count"] == 1
+        finally:
+            ctrl.stop()
+            for adapter in (failing, slow, fast):
+                adapter.close()
 
     @pytest.mark.parametrize("fail_load", [False, True])
     def test_timeout_during_load_preserves_buffers_and_allows_retry(
