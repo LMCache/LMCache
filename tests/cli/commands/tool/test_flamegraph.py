@@ -38,6 +38,19 @@ def test_flamegraph_is_discovered() -> None:
     assert args.tool_target == "flamegraph"
 
 
+@pytest.mark.parametrize("pid", ["0", "-1", "-42"])
+def test_flamegraph_rejects_non_positive_pid(
+    pid: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Non-positive ``--pid`` values are rejected at parse time."""
+    parser = argparse.ArgumentParser()
+    ToolCommand().register(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["tool", "flamegraph", "--pid", pid])
+    assert excinfo.value.code == 2
+    assert "--pid" in capsys.readouterr().err
+
+
 def test_recorder_failure_exits_nonzero(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

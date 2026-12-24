@@ -180,3 +180,19 @@ def test_attach_without_perf_map_warns_on_stderr(
     err = capsys.readouterr().err
     assert "WARNING" in err and "PYTHONPERFSUPPORT=1" in err
     assert not any("WARNING" in line for line in captured_logs)
+
+
+@pytest.mark.parametrize("pid", [0, -1, -os.getpgrp()])
+def test_record_attached_rejects_non_positive_pid(
+    failed_recorder: Mock, tmp_path: Path, pid: int
+) -> None:
+    """Non-positive PIDs raise ProfileError instead of targeting process groups."""
+    with pytest.raises(ProfileError, match="positive"):
+        profiling.record_attached(
+            pid=pid,
+            mode="gil",
+            output=str(tmp_path / "out.svg"),
+            flamegraph_dir="",
+            duration=1,
+            log=lambda _message: None,
+        )
