@@ -1289,7 +1289,8 @@ def add_storage_manager_args(
         default="default",
         help="L2 store policy. Determines which adapters receive each key "
         "and whether keys are deleted from L1 after L2 store. "
-        "Default is 'default' (store all keys to all adapters, keep L1).",
+        "Default is 'default' (store all keys to all adapters, keep L1). "
+        "'no_write_l2' stores nothing to L2 at write time and keeps L1.",
     )
     policy_group.add_argument(
         "--l2-prefetch-policy",
