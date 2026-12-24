@@ -13,10 +13,12 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     L1ManagerId,
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -468,6 +470,30 @@ class LookupModule(DiscoverableModule, EngineModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
+        # An APC-shrink re-lookup still holds the read locks of the lookup it
+        # replaces: the connector frees them only with the FREE after this
+        # lookup. Report them as held, or admission waits for them until the
+        # read-lock TTL expires them. Full chunks only: an unfull chunk has
+        # its own, smaller layout, and leaving it out can only under-count.
+        held_bytes = 0
+        prev_key = session.lookup_ipc_key
+        if (
+            (key.request_configs or {}).get("lmcache.hint.holds_previous_lookup")
+            and prev_key is not None
+            and session.prefetch_hit_chunks > 0
+        ):
+            prev_layout = session.lookup_layout or registration
+            prev_group_layouts = prev_layout.group_layout_descs or {}
+            for obj_key in resolve_prefetched_obj_keys(
+                self._ctx,
+                prev_key,
+                session.prefetch_hit_chunks,
+                session.prefetch_locked_gids,
+                prev_layout.token_hasher,
+                prev_layout,
+            ):
+                obj_layout = prev_group_layouts[obj_key.object_group_id]
+                held_bytes += get_size_bytes(obj_layout.shapes, obj_layout.dtypes)
         session.begin_lookup(key, registration)
 
         group_layout_descs = registration.group_layout_descs
@@ -589,6 +615,10 @@ class LookupModule(DiscoverableModule, EngineModule):
                 shard_replication_desc,
             ),
             on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
+            held_bytes=held_bytes,
+            # Those locks are freed only after this lookup runs, so it must not
+            # queue behind a NORMAL request that waits for them.
+            priority=PrefetchPriority.HIGH if held_bytes else PrefetchPriority.NORMAL,
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
