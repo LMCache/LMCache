@@ -94,3 +94,62 @@ def test_cached_tokens_come_from_prompt_tokens_details(
         _answer, metrics = request.send_request("prompt")
 
     assert metrics["cached_tokens"] == ("Cached tokens", expected)
+
+
+class _TimedStream:
+    """An SSE body where each line arrives 100 ms after the previous one."""
+
+    def __init__(self, lines: list[str], clock: list[float]) -> None:
+        self._lines = [line.encode() for line in lines]
+        self._clock = clock
+
+    def __enter__(self) -> "_TimedStream":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def readline(self) -> bytes:
+        self._clock[0] += 0.1
+        return self._lines.pop(0) if self._lines else b""
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"reasoning": "Let me think"},
+        {"reasoning_content": "Let me think"},
+        {"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]},
+    ],
+)
+def test_chat_ttft_counts_reasoning_and_tool_call_tokens(
+    delta: dict[str, object],
+) -> None:
+    chunks = [
+        {"choices": [{"delta": delta}]},
+        {"choices": [{"delta": delta}]},
+        {"choices": [{"delta": {"content": "Hi"}}]},
+        {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 3}},
+    ]
+    lines = [f"data: {json.dumps(chunk)}\n" for chunk in chunks] + ["data: [DONE]\n"]
+    clock = [0.0]
+    request = Request(
+        "http://engine.test",
+        "model",
+        max_tokens=128,
+        timeout=5.0,
+        completions_only=False,
+        chat_first=True,
+    )
+
+    with (
+        patch(
+            "lmcache.cli.commands.query._request.urllib.request.urlopen",
+            return_value=_TimedStream(lines, clock),
+        ),
+        patch("lmcache.cli.commands.query._request.time.time", lambda: clock[0]),
+    ):
+        answer, metrics = request.send_request("prompt")
+
+    assert answer == "Hi"
+    assert metrics["ttft_ms"][1] == pytest.approx(100.0)
