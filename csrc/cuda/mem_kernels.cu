@@ -57,6 +57,17 @@ inline void check_head_size(const EngineKVFormat engine_kv_format,
               static_cast<int>(engine_kv_format));
 }
 
+inline bool uses_explicit_block_stride(const EngineKVFormat engine_kv_format,
+                                       const int block_size,
+                                       const int64_t block_stride_elems) {
+  return block_size > 0 && block_stride_elems > 0 &&
+         (engine_kv_format == EngineKVFormat::NL_X_NB_BS_HS ||
+          engine_kv_format == EngineKVFormat::NL_X_NB_NH_BS_TWO_HS ||
+          engine_kv_format == EngineKVFormat::NL_X_NB_NH_BS_CS ||
+          engine_kv_format == EngineKVFormat::NL_X_NB_BS_NH_TWO_HS ||
+          engine_kv_format == EngineKVFormat::NL_X_NB_BS_NH_CS);
+}
+
 template <typename scalar_t, EngineKVFormat format>
 __global__ void single_layer_kv_transfer_kernel(
     scalar_t* __restrict__ lmc_key_value_cache,
@@ -140,9 +151,8 @@ page_buffer_offset(const int k_or_v, const int token_idx,
   block_size:        BS — number of token slots per block
   head_size:         HS in xword units — only used by HND formats to decompose
   scalar_offset into (head_idx, head_offset)
-  block_stride_xwords: physical per-block step (xword units) — only used by
-  blocks-first cross-layer formats, whose block step spans every layer's
-  bytes (and, in HMA-shared pools, other groups' bytes too)
+  block_stride_xwords: physical per-block step (xword units), used by
+  blocks-first formats and padded MLA pages
 
   The job of page_buffer_offset is to translate these logical arguments into a
   physical address based on the EngineKVFormat.
@@ -181,6 +191,15 @@ page_buffer_offset(const int k_or_v, const int token_idx,
   }
   // MLA format
   else if constexpr (format == EngineKVFormat::NL_X_NB_BS_HS) {
+    if (block_size > 0 && block_stride_xwords > 0) {
+      const int64_t block_idx =
+          static_cast<int64_t>(token_idx) / block_size;
+      const int64_t block_offset =
+          static_cast<int64_t>(token_idx) % block_size;
+      return block_idx * block_stride_xwords +
+             block_offset * static_cast<int64_t>(scalars_per_token) +
+             scalar_offset;
+    }
     return static_cast<int64_t>(token_idx) * scalars_per_token + scalar_offset;
   }
   // vllm flash attention (HND) — physical: [2, NB, NH, BS, HS]
@@ -702,6 +721,11 @@ void multi_layer_kv_transfer_fused_ptr(
     const EngineKVFormat engine_kv_format, const int block_size,
     const int head_size, const int64_t block_stride_elems) {
   int copy_size = num_origin_elements * element_size;
+  const int64_t block_stride_bytes =
+      lmc::uses_explicit_block_stride(engine_kv_format, block_size,
+                                      block_stride_elems)
+          ? block_stride_elems * element_size
+          : 0;
 #ifndef LAUNCH_FUSED_TRANSFER
   #define LAUNCH_FUSED_TRANSFER(type)                                         \
     do {                                                                      \
@@ -712,11 +736,11 @@ void multi_layer_kv_transfer_fused_ptr(
           block_size, head_size, block_stride_elems);                         \
     } while (0)
 #endif
-  if (copy_size % 8 == 0) {
+  if (copy_size % 8 == 0 && block_stride_bytes % 8 == 0) {
     LAUNCH_FUSED_TRANSFER(int64_t);
-  } else if (copy_size % 4 == 0) {
+  } else if (copy_size % 4 == 0 && block_stride_bytes % 4 == 0) {
     LAUNCH_FUSED_TRANSFER(int32_t);
-  } else if (copy_size % 2 == 0) {
+  } else if (copy_size % 2 == 0 && block_stride_bytes % 2 == 0) {
     LAUNCH_FUSED_TRANSFER(int16_t);
   } else {
     LAUNCH_FUSED_TRANSFER(int8_t);
@@ -735,7 +759,13 @@ void multi_layer_kv_transfer(
     const int head_size, const int skip_prefix_n_tokens,
     const int64_t block_stride_elems) {
   int num_origin_elements = key_value.size(3);
-  int copy_size = num_origin_elements * key_value.element_size();
+  const int element_size = static_cast<int>(key_value.element_size());
+  int copy_size = num_origin_elements * element_size;
+  const int64_t block_stride_bytes =
+      lmc::uses_explicit_block_stride(engine_kv_format, block_size,
+                                      block_stride_elems)
+          ? block_stride_elems * element_size
+          : 0;
 #ifndef LAUNCH_MULTI_LAYER_KV_TRANSFER
   #define LAUNCH_MULTI_LAYER_KV_TRANSFER(type)                          \
     do {                                                                \
@@ -745,11 +775,11 @@ void multi_layer_kv_transfer(
           head_size, skip_prefix_n_tokens, block_stride_elems);         \
     } while (0)
 #endif
-  if (copy_size % 8 == 0) {
+  if (copy_size % 8 == 0 && block_stride_bytes % 8 == 0) {
     LAUNCH_MULTI_LAYER_KV_TRANSFER(int64_t);
-  } else if (copy_size % 4 == 0) {
+  } else if (copy_size % 4 == 0 && block_stride_bytes % 4 == 0) {
     LAUNCH_MULTI_LAYER_KV_TRANSFER(int32_t);
-  } else if (copy_size % 2 == 0) {
+  } else if (copy_size % 2 == 0 && block_stride_bytes % 2 == 0) {
     LAUNCH_MULTI_LAYER_KV_TRANSFER(int16_t);
   } else {
     LAUNCH_MULTI_LAYER_KV_TRANSFER(int8_t);
