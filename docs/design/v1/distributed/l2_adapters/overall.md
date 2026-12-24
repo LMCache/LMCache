@@ -93,6 +93,8 @@ submit_unlock(keys) -> None
 
 - **Locking:** `lookup_and_lock` atomically checks which keys exist and acquires
   L2-side locks on found keys. This prevents L2 eviction between lookup and load.
+  On a shared backend the lock must be visible to every adapter that can
+  `delete` the same objects, not only to the adapter that took the lock.
 - **Fine-grained results:** Returns a `Bitmap` where bit `i` is set if `keys[i]`
   was found and locked.
 - **One-shot query:** `query_lookup_and_lock_result` returns `None` while pending,
