@@ -241,8 +241,10 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
                 curr_start = memory_obj.meta.address
                 curr_size = memory_obj.meta.phy_size
                 curr_count = 1
-            elif curr_start + curr_size == memory_obj.meta.address:
-                # Adjacent block, extend current
+            elif curr_start + curr_size == memory_obj.meta.address and not (
+                self.address_manager._starts_segment(memory_obj.meta.address)
+            ):
+                # Adjacent block within the same segment, extend current
                 curr_size += memory_obj.meta.phy_size
                 curr_count += 1
             else:
