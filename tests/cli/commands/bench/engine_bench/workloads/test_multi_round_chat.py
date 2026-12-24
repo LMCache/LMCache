@@ -442,6 +442,17 @@ class TestMultiRoundChatOnRequestFinished:
         assert w._sessions[0].exchanges == [("What is 2+2?", "4")]
         assert w._sessions[0].in_flight is False
 
+    def test_failed_request_releases_session_without_recording_history(self) -> None:
+        w, *_ = _make_workload()
+        w._pending_info["s0_r0"] = (0, "What is 2+2?")
+        w._sessions[0].in_flight = True
+
+        # Failed requests complete with an empty output (see RequestSender).
+        w.on_request_finished("s0_r0", "")
+
+        assert w._sessions[0].exchanges == []
+        assert w._sessions[0].in_flight is False
+
     def test_ignores_unknown_request(self) -> None:
         w, *_ = _make_workload()
         # Should not raise
