@@ -7,6 +7,9 @@ from pathlib import Path
 import errno
 import os
 import select
+import shutil
+import subprocess
+import sys
 import time
 
 # Third Party
@@ -27,6 +30,7 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from tests.import_utils import lmcache_subprocess_env
 
 try:
     # First Party
@@ -355,14 +359,135 @@ def test_finished_reads_return_their_budget(tmp_path: Path) -> None:
 def test_disk_block_size_reports_odirect_alignment_unit(
     tmp_path: Path, use_odirect: bool
 ) -> None:
-    """With O_DIRECT on, the client reports the filesystem block size it
-    aligns transfers to; with O_DIRECT off it reports 0."""
+    """With O_DIRECT on, the client reports the block size it aligns transfers
+    to, which never exceeds the filesystem's; with O_DIRECT off it reports 0."""
     client = LMCacheFSClient(str(tmp_path), 1, "", use_odirect, 0, 0, 0)
     try:
-        expected = os.statvfs(tmp_path).f_bsize if use_odirect else 0
-        assert client.disk_block_size() == expected
+        block_size = client.disk_block_size()
+        if use_odirect:
+            assert 0 < block_size <= os.statvfs(tmp_path).f_bsize
+        else:
+            assert block_size == 0
     finally:
         client.close()
+
+
+# Reports a 2 MiB f_bsize, as 3FS does, and logs whether each open of a data
+# file asks for O_DIRECT.
+_LARGE_BLOCK_SIZE_SHIM = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/statvfs.h>
+
+int statvfs(const char *path, struct statvfs *info) {
+  int (*real)(const char *, struct statvfs *) = dlsym(RTLD_NEXT, "statvfs");
+  int status = real(path, info);
+  info->f_bsize = 2 << 20;
+  return status;
+}
+
+#define WRAP_OPEN(name)                                                  \\
+  int name(const char *path, int flags, ...) {                           \\
+    int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, #name);       \\
+    const char *storage = getenv("STORAGE_DIR");                         \\
+    va_list args;                                                        \\
+    va_start(args, flags);                                               \\
+    int mode = (flags & O_CREAT) ? va_arg(args, int) : 0;                \\
+    va_end(args);                                                        \\
+    if (strncmp(path, storage, strlen(storage)) == 0) {                  \\
+      FILE *log = fopen(getenv("OPEN_LOG"), "a");                        \\
+      fprintf(log, "%s %s\\n", (flags & O_CREAT) ? "store" : "load",     \\
+              (flags & O_DIRECT) ? "direct" : "buffered");               \\
+      fclose(log);                                                       \\
+    }                                                                    \\
+    return real(path, flags, mode);                                      \\
+  }
+WRAP_OPEN(open)
+WRAP_OPEN(open64)
+
+// With _FORTIFY_SOURCE, an open() without a mode calls these instead.
+int __open_2(const char *path, int flags) { return open(path, flags); }
+int __open64_2(const char *path, int flags) { return open64(path, flags); }
+"""
+
+
+# Round-trips one buffer that is 4096-byte but not 2 MiB aligned.
+_SMALL_ALIGNMENT_ROUND_TRIP = """
+import ctypes, select, sys
+from lmcache.lmcache_fs import LMCacheFSClient
+
+base_path, key = sys.argv[1:]
+alignment, large_block = 4096, 2 << 20
+size = 2 * alignment
+raw = bytearray(4 * large_block)
+base = ctypes.addressof(ctypes.c_char.from_buffer(raw))
+start = -base % large_block + alignment
+source = memoryview(raw)[start : start + size]
+source[:] = bytes(i % 251 for i in range(size))
+destination = memoryview(raw)[start + large_block :][:size]
+
+client = LMCacheFSClient(base_path, 1, "", True, 0, 0, 0)
+for submit, buffer in (
+    (client.submit_batch_set, source),
+    (client.submit_batch_get, destination),
+):
+    submit([key], [buffer])
+    select.select([client.event_fd()], [], [])
+    [(_, ok, error, _)] = client.drain_completions()
+    assert ok, error
+client.close()
+assert destination == source
+"""
+
+
+def test_odirect_is_used_with_large_filesystem_block_size(tmp_path: Path) -> None:
+    """4096-byte aligned buffers use O_DIRECT when f_bsize is much larger.
+
+    3FS and NFS report their preferred I/O size as f_bsize, but accept
+    O_DIRECT with 4096-byte alignment. The round trip runs in a child process
+    because the shim has to be preloaded.
+    """
+    try:
+        os.close(os.open(tmp_path / "probe", os.O_CREAT | os.O_WRONLY | os.O_DIRECT))
+    except (AttributeError, OSError) as e:
+        pytest.skip(f"O_DIRECT is not supported here: {e}")
+    compiler = shutil.which("cc") or ""
+    if not compiler:
+        pytest.skip("a C compiler is needed to build the statvfs shim")
+
+    source = tmp_path / "shim.c"
+    source.write_text(_LARGE_BLOCK_SIZE_SHIM)
+    shim = tmp_path / "shim.so"
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-o", str(shim), str(source), "-ldl"],
+        check=True,
+    )
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    open_log = tmp_path / "opens.log"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _SMALL_ALIGNMENT_ROUND_TRIP,
+            str(storage),
+            encode_storage_key(_make_key(1)),
+        ],
+        check=True,
+        env={
+            **lmcache_subprocess_env(),
+            "LD_PRELOAD": str(shim),
+            "STORAGE_DIR": f"{storage}/",
+            "OPEN_LOG": str(open_log),
+        },
+        timeout=60,
+    )
+    assert open_log.read_text().splitlines() == ["store direct", "load direct"]
 
 
 @pytest.mark.parametrize("num_read_workers", [0, 4])

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "connector.h"
+#if defined(__linux__)
+  #include <sys/sysmacros.h>  // major(), minor(); <sys/types.h> on macOS
+#endif
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -11,6 +16,39 @@
 
 namespace lmcache {
 namespace connector {
+
+// ---------------------------------------------------------------
+// O_DIRECT alignment
+// ---------------------------------------------------------------
+
+// Logical block size of the disk holding `path`, or 0 if there is no such disk
+// (network and FUSE filesystems) or sysfs does not report it.
+static size_t device_logical_block_size(const std::string& path) {
+  struct stat info{};
+  if (::stat(path.c_str(), &info) != 0) return 0;
+  const std::string device = "/sys/dev/block/" +
+                             std::to_string(major(info.st_dev)) + ":" +
+                             std::to_string(minor(info.st_dev));
+  // A partition has no queue/ of its own; its parent disk does.
+  for (const char* queue : {"/queue", "/../queue"}) {
+    std::ifstream file(device + queue + "/logical_block_size");
+    size_t size = 0;
+    if (file >> size) return size;
+  }
+  return 0;
+}
+
+// Address and length alignment required of O_DIRECT buffers under `path`.
+// f_bsize is the preferred I/O size, not the O_DIRECT requirement: 3FS
+// reports 2 MiB and NFS its wsize, while both accept 4096-byte alignment.
+// Cap it at 4096, which covers 512 and 4096-byte sectors, or at the disk's
+// logical block size if that is larger.
+static size_t odirect_alignment(const std::string& path,
+                                size_t filesystem_block_size) {
+  constexpr size_t kDefaultAlignment = 4096;
+  return std::min(filesystem_block_size,
+                  std::max(kDefaultAlignment, device_logical_block_size(path)));
+}
 
 // ---------------------------------------------------------------
 // read/write helpers
@@ -106,14 +144,14 @@ FSConnector::FSConnector(std::string base_path, int num_workers,
     std::filesystem::create_directories(tmp_path);
   }
 
-  // Query disk block size for O_DIRECT
+  // Query the buffer alignment for O_DIRECT
   if (use_odirect_) {
     struct statvfs st;
     if (statvfs(base_path_.c_str(), &st) != 0) {
       throw std::runtime_error("statvfs failed for " + base_path_ + ": " +
                                std::string(strerror(errno)));
     }
-    disk_block_size_ = st.f_bsize;
+    disk_block_size_ = odirect_alignment(base_path_, st.f_bsize);
   }
 
   // Readers first.  On failure join whatever started: the destructor does
