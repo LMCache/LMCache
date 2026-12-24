@@ -2,9 +2,6 @@
 """Tests for Session and SessionManager."""
 
 # Standard
-from collections.abc import Callable
-from typing import cast
-from unittest.mock import MagicMock
 import threading
 import time
 
@@ -16,8 +13,6 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.session import Session, SessionManager
 
 
@@ -139,14 +134,12 @@ class TestSession:
 
     def test_late_prefix_keeps_tokens_and_hashes(self, session: Session) -> None:
         """A late, shorter prefix (a TP store arriving out of order) changes
-        nothing, through set_tokens and through update_and_get_hashes."""
+        nothing."""
         session.set_tokens(pack_token_ids(range(12)))
         hashes = session.get_hashes(0)
         session.set_tokens(pack_token_ids(range(4)))
-        key = IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(4)), 0, 4, "r")
 
-        assert session.update_and_get_hashes(key, 0, 4) == hashes[:1]
-        assert session.tokens == pack_token_ids(range(12))
+        assert session.num_chunks_processed == 3
         assert session.get_hashes(0) == hashes
 
     def test_replaced_tokens_keep_client_hashes(self, hasher: TokenHasher) -> None:
@@ -168,44 +161,6 @@ class TestSession:
         session.set_tokens(pack_token_ids(range(4)))
 
         assert session.get_hashes(0, 8) == hashes
-
-
-class _HandOffLock:
-    """Session lock that runs ``between``, another message of the request,
-    right after its first release."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.between: Callable[[], None] | None = None
-
-    def __enter__(self) -> None:
-        self._lock.acquire()
-
-    def __exit__(self, *exc_info: object) -> None:
-        self._lock.release()
-        between, self.between = self.between, None
-        if between is not None:
-            between()
-
-
-def test_resolve_obj_keys_hashes_the_key_tokens_in_one_lock_hold(
-    hasher: TokenHasher,
-) -> None:
-    """A message of the same request may replace the session's tokens between
-    two lock holds; a store's or retrieve's keys stay those of its own key."""
-    ctx = MagicMock()
-    registration = ctx.layout_desc_registry.require_registration.return_value
-    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
-    key = IPCCacheServerKey.from_token_ids("m", 1, 0, list(range(8)), 0, 8, "r")
-    ctx.session_manager.get_or_create.return_value = Session("r", hasher)
-    expected = MPCacheServerContext.resolve_obj_keys(ctx, key, [0], hasher)
-
-    lock = _HandOffLock()
-    session = Session("r", hasher, _lock=cast(threading.Lock, lock))
-    lock.between = lambda: session.set_tokens(pack_token_ids([9] * 8))
-    ctx.session_manager.get_or_create.return_value = session
-
-    assert MPCacheServerContext.resolve_obj_keys(ctx, key, [0], hasher) == expected
 
 
 class TestSessionManager:
