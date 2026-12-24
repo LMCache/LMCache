@@ -249,11 +249,13 @@ class FakeHeartbeatThread:
 def _make_worker_adapter(
     extra_config: dict[str, object] | None = None,
     parallel_strategy: ParallelStrategy | None = None,
+    vllm_block_size: int = 16,
 ) -> LMCacheMPWorkerAdapter:
     """Construct a worker adapter with the standard test arguments; the
     network boundary must already be patched (see ``fake_adapter``).
-    ``extra_config`` forwards ``lmcache.mp.*`` overrides, and
-    ``parallel_strategy`` overrides the default single-rank placement."""
+    ``extra_config`` forwards ``lmcache.mp.*`` overrides,
+    ``parallel_strategy`` overrides the default single-rank placement, and
+    ``vllm_block_size`` is the scheduler block size."""
     if parallel_strategy is None:
         parallel_strategy = ParallelStrategy(
             vllm_world_size=1,
@@ -266,7 +268,7 @@ def _make_worker_adapter(
         server_url="tcp://127.0.0.1:0",
         context=None,
         model_name="test-model",
-        vllm_block_size=16,
+        vllm_block_size=vllm_block_size,
         parallel_strategy=parallel_strategy,
         mq_timeout=5.0,
         extra_config=extra_config,
@@ -1086,26 +1088,45 @@ def test_kernel_paged_groups_transfer_page_ids(fake_adapter, monkeypatch):
     assert contexts[0].submit_retrieve.call_args.args[3] == expected
 
 
-def test_kernel_paged_single_group_counts_pages_per_chunk(fake_adapter, monkeypatch):
-    """A single kernel-paged group is sized in page IDs per chunk: a 256-token
-    chunk of 16-token blocks paged at 8 tokens is 32 page IDs."""
-    adapter, _send_mock, _ = fake_adapter
+@pytest.mark.parametrize("scheduler_block_size", [16, 32])
+@pytest.mark.parametrize(
+    ("pages_per_block", "expected_ids", "expected_count"),
+    [(1, [3], 16), (2, [6, 7], 32)],
+    ids=["block-paged", "kernel-paged"],
+)
+def test_single_group_counts_its_own_ids_per_chunk(
+    fake_adapter,
+    monkeypatch,
+    scheduler_block_size,
+    pages_per_block,
+    expected_ids,
+    expected_count,
+):
+    """A single group's 256-token chunk is counted in the IDs that group
+    sends: 16 IDs for 16-token blocks, 32 when those blocks are paged at 8
+    tokens. The scheduler's block size is the lcm over every group, so it can
+    exceed the block size of the only group a pipeline stage holds; the count
+    does not depend on it."""
+    _, _send_mock, _ = fake_adapter
+    adapter = _make_worker_adapter(vllm_block_size=scheduler_block_size)
     contexts = _patch_transfer_context_factory(monkeypatch)
     monkeypatch.setattr(adapter, "_ensure_heartbeat_started", lambda: None)
     adapter.register_kv_caches(
         _cuda_kv_caches(),
-        engine_group_infos=[EngineGroupInfo(0, (0,), tokens_per_block=8)],
-        kernel_pages_per_block=[2],
+        engine_group_infos=[
+            EngineGroupInfo(0, (0,), tokens_per_block=16 // pages_per_block)
+        ],
+        kernel_pages_per_block=[pages_per_block],
     )
 
     adapter.submit_store_request("store", _op([[3]]), None)
 
-    assert adapter.transfer_blocks_in_chunk == 32
-    assert contexts[0].register.call_args.args[3] == 32
-    assert contexts[0].submit_store.call_args.args[3] == [[6, 7]]
-    assert contexts[0].submit_store.call_args.args[5] == 32
-    # The vLLM-facing chunk size stays in vLLM blocks.
-    assert adapter.num_blocks_per_chunk() == 16
+    assert adapter.transfer_blocks_in_chunk == expected_count
+    assert contexts[0].register.call_args.args[3] == expected_count
+    assert contexts[0].submit_store.call_args.args[3] == [expected_ids]
+    assert contexts[0].submit_store.call_args.args[5] == expected_count
+    # The vLLM-facing chunk size stays in scheduler blocks.
+    assert adapter.num_blocks_per_chunk() == 256 // scheduler_block_size
 
 
 def test_register_kv_caches_rejects_mismatched_kernel_page_counts(fake_adapter):

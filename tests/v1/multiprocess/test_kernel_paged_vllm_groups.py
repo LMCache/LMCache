@@ -5,8 +5,8 @@ When the attention backend cannot page at the configured block size, vLLM
 pages the tensor at a smaller kernel block size, so block ID ``b`` covers
 pages ``b*k .. b*k+k-1``. The vLLM connector describes such a group per page
 (``create_engine_group_infos_from_vllm``) and expands its block IDs to page IDs
-(``expand_block_ids_to_kernel_pages``). These tests feed exactly that to a real
-worker transfer context and server and check that every page of each block
+(``expand_block_ids_to_kernel_pages``). These tests drive the connector's
+worker adapter against a real server and check that every page of each block
 moves, which ``dev`` got wrong by reading the extra pages as slot compression.
 
 Tensors are ``[2, NB, X, X, HS]`` with the two middle axes equal, so the block
@@ -25,11 +25,15 @@ import torch
 # First Party
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
-    expand_block_ids_to_kernel_pages,
+)
+from lmcache.integration.vllm.vllm_multi_process_adapter import (
+    LMCacheMPWorkerAdapter,
+    LoadStoreOp,
+    ParallelStrategy,
 )
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -42,6 +46,7 @@ from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
     EngineDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
 CHUNK_TOKENS = 32
@@ -85,26 +90,23 @@ def _round_trip(
     store_ids: list[list[int]],
     retrieve_ids: list[list[int]],
     first_chunk_hits: bool = True,
+    scheduler_block_tokens: int = BLOCK_TOKENS,
 ) -> dict[str, torch.Tensor]:
-    """Register ``source`` the way the vLLM connector does, store it from
-    ``store_ids``, then retrieve into zeroed tensors at ``retrieve_ids``.
+    """Register a copy of ``source`` through the connector's worker adapter,
+    store it from ``store_ids``, zero it, then retrieve at ``retrieve_ids``.
 
-    Block IDs are vLLM block IDs, one list per vLLM group; they are expanded
-    to page IDs as the connector's worker adapter does. ``first_chunk_hits`` is
-    whether a prompt of only the first chunk must hit after the store.
+    Block IDs are vLLM block IDs, one list per vLLM group; the adapter expands
+    them to page IDs and counts the chunk in the IDs it sends.
+    ``first_chunk_hits`` is whether a prompt of only the first chunk must hit
+    after the store. ``scheduler_block_tokens`` is vLLM's scheduler block size.
+
+    Returns:
+        The registered tensors after the retrieve.
     """
+    tensors = {name: tensor.clone() for name, tensor in source.items()}
     infos, pages_per_block = create_engine_group_infos_from_vllm(
-        kv_cache_config, source
+        kv_cache_config, tensors
     )
-
-    def to_pages(block_ids: list[list[int]]) -> list[list[int]]:
-        return [
-            expand_block_ids_to_kernel_pages(block_ids[info.engine_group_id], k)
-            for info, k in zip(infos, pages_per_block, strict=True)
-        ]
-
-    # The adapter counts a single group's chunk in the IDs it sends.
-    blocks_in_chunk = CHUNK_TOKENS // infos[0].tokens_per_block
     shm_name = f"lmcache_l1_pool_test_kernel_paged_{uuid4().hex}" if use_shm else ""
     config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
@@ -117,31 +119,56 @@ def _round_trip(
     engine = MPCacheServerContext(config, chunk_size=CHUNK_TOKENS)
     module = EngineDrivenTransferModule(engine)
     lookup = LookupModule(engine)
+    # Without the registration target the adapter's first heartbeat finds no
+    # registration, and transfers submitted while it recovers are dropped.
+    management = ManagementModule(
+        engine,
+        [module],
+        registration_targets={"register_kv_cache_engine_driven_context": module},
+    )
     server = create_request_server(
-        [module, lookup], MPServerConfig(host="127.0.0.1", port=port)
+        [module, lookup, management], MPServerConfig(host="127.0.0.1", port=port)
     )
     server.start()
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{port}")
-    worker = EngineDrivenTransferContext(1, client)
-    destination = {name: torch.zeros_like(t) for name, t in source.items()}
+    adapter = LMCacheMPWorkerAdapter(
+        server_url=f"grpc://127.0.0.1:{port}",
+        context=None,
+        model_name="kp",
+        vllm_block_size=scheduler_block_tokens,
+        parallel_strategy=ParallelStrategy(
+            vllm_world_size=1, vllm_worker_id=0, tp_size=1, pp_size=1, n_servers=1
+        ),
+        extra_config={
+            "lmcache.mp.mq_timeout": 5.0,
+            "lmcache.mp.mp_transfer_mode": "engine_driven",
+        },
+    )
+    token_bytes = pack_token_ids([1] * NUM_TOKENS)
     key = IPCCacheServerKey.from_token_ids(
-        "kp", 1, 0, [1] * NUM_TOKENS, start=0, end=NUM_TOKENS, request_id="kp"
+        "kp", 1, None, [1] * NUM_TOKENS, start=0, end=NUM_TOKENS, request_id="kp"
     )
     try:
-        worker.register(
-            source,
+        adapter.register_kv_caches(
+            tensors,
+            engine_group_infos=infos,
+            layout_hints={},
+            kernel_pages_per_block=pages_per_block,
+        )
+        adapter.submit_store_request(
+            "kp",
+            LoadStoreOp(token_bytes, store_ids, start=0, end=NUM_TOKENS),
+            None,
+        )
+        assert adapter.store_futures["kp"].result(timeout=5)
+        first_chunk = IPCCacheServerKey.from_token_ids(
             "kp",
             1,
-            blocks_in_chunk,
-            5.0,
-            engine_group_infos=infos,
-            lmcache_chunk_tokens=CHUNK_TOKENS,
-        )
-        assert worker.submit_store(
-            key.request_id, key, source, to_pages(store_ids), None, blocks_in_chunk
-        ).result(timeout=5)
-        first_chunk = IPCCacheServerKey.from_token_ids(
-            "kp", 1, 0, [1] * CHUNK_TOKENS, start=0, end=CHUNK_TOKENS, request_id="kp1"
+            None,
+            [1] * CHUNK_TOKENS,
+            start=0,
+            end=CHUNK_TOKENS,
+            request_id="kp1",
         )
         client.lookup(first_chunk, 1).result(timeout=5)
         assert client.wait_prefetch_status("kp1", 5).result(timeout=10) == (
@@ -153,37 +180,46 @@ def _round_trip(
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == NUM_TOKENS
         )
-        assert worker.submit_retrieve(
-            key.request_id,
-            key,
-            destination,
-            to_pages(retrieve_ids),
+        for tensor in tensors.values():
+            tensor.zero_()
+        adapter.submit_retrieve_request(
+            "kp",
+            LoadStoreOp(token_bytes, retrieve_ids, start=0, end=NUM_TOKENS),
             None,
-            blocks_in_chunk,
-        ).result(timeout=5)
+        )
+        retrieve_future, _ = adapter.retrieve_futures["kp"]
+        assert retrieve_future.result(timeout=5)
         client.end_session(key.request_id).result(timeout=5)
-        unregistration = worker.unregister()
-        assert unregistration is not None
-        unregistration.result(timeout=5)
     finally:
-        worker.close()
+        adapter.shutdown()
         client.close()
         server.close()
+        management.close()
         lookup.close()
         module.close()
         engine.close()
-    return destination
+    return tensors
 
 
+@pytest.mark.parametrize(
+    "scheduler_block_tokens",
+    [BLOCK_TOKENS, 2 * BLOCK_TOKENS],
+    ids=["scheduler-block-is-group-block", "scheduler-block-is-larger"],
+)
+@pytest.mark.parametrize("pages_per_block", [1, 2])
 @pytest.mark.parametrize("use_shm", [False, True], ids=["inline", "shm"])
-def test_single_kernel_paged_group_moves_every_page(
-    use_shm: bool, unused_tcp_port: int
+def test_single_full_attention_group_moves_every_page(
+    use_shm: bool,
+    pages_per_block: int,
+    scheduler_block_tokens: int,
+    unused_tcp_port: int,
 ) -> None:
-    """Retrieving into other vLLM blocks restores both pages of each block,
-    and pages outside the request stay untouched."""
-    source = {
-        "layer.0": _cache(NUM_BLOCKS * PAGES_PER_BLOCK, PAGE_TOKENS, seed=1),
-    }
+    """Retrieving into other vLLM blocks restores every page of each block,
+    and pages outside the request stay untouched. The scheduler's block size
+    is the lcm over every group, so a pipeline stage holding only this group
+    can see a larger one; the chunk is still counted in this group's pages."""
+    k = pages_per_block
+    source = {"layer.0": _cache(NUM_BLOCKS * k, BLOCK_TOKENS // k, seed=1)}
     kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(
@@ -202,11 +238,12 @@ def test_single_kernel_paged_group_moves_every_page(
         source,
         [store_ids],
         [retrieve_ids],
+        scheduler_block_tokens=scheduler_block_tokens,
     )
 
     expected = torch.zeros_like(source["layer.0"])
     for s, d in zip(store_ids, retrieve_ids, strict=True):
-        expected[:, _pages(d)] = source["layer.0"][:, _pages(s)]
+        expected[:, d * k : (d + 1) * k] = source["layer.0"][:, s * k : (s + 1) * k]
     assert torch.equal(destination["layer.0"], expected)
 
 

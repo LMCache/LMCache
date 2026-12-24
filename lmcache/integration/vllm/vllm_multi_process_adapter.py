@@ -1643,15 +1643,19 @@ class LMCacheMPWorkerAdapter:
     def transfer_blocks_in_chunk(self) -> int:
         """Block IDs per chunk in the units the transfer context receives.
 
-        Equals :meth:`num_blocks_per_chunk` (vLLM blocks, what the scheduler
-        sees) except for a single kernel-paged group, whose chunk is counted
-        in page IDs because the single-group transfer path sizes its buffers
-        from this count. Multi-group contexts derive a per-group count from
-        ``tokens_per_block`` and ignore it.
+        The single-group transfer path sizes its buffers from this count, so a
+        single group's chunk is counted in the IDs that group sends (page IDs
+        when it is kernel-paged). :meth:`num_blocks_per_chunk` does not fit:
+        it counts scheduler blocks, whose size is the lcm over every group and
+        can exceed the block size of the only group this rank holds.
+        Multi-group contexts derive a per-group count from
+        ``tokens_per_block`` and ignore this one. Without a reported
+        ``tokens_per_block`` the group uses the scheduler block size.
         """
-        if len(self._kernel_pages_per_block) == 1:
-            (pages_per_block,) = self._kernel_pages_per_block
-            return self.blocks_in_chunk * pages_per_block
+        if len(self.engine_group_infos) == 1:
+            (info,) = self.engine_group_infos
+            if info.tokens_per_block:
+                return self.lmcache_tokens_per_chunk // info.tokens_per_block
         return self.blocks_in_chunk
 
     def register_kv_caches(
