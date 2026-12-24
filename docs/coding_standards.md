@@ -42,8 +42,9 @@ All Python files must have `# SPDX-License-Identifier: Apache-2.0` as the first 
 
 ### 2.2 Runtime Validation
 
-- **Never use `assert` for runtime-dependent checks** (e.g., config validation, input validation). Assertions are stripped by `python -O`. Use explicit `if ...: raise ValueError(...)` instead.
-- Only use `assert` for development-time invariant checks that indicate programmer errors.
+- **Never use `assert` in production code**, including for internal invariants and type narrowing. Tests may use `assert`.
+- Python removes assertions under `python -O`. When a check is necessary, use an explicit condition and raise an appropriate exception, such as `ValueError` for invalid input.
+- The `ban-production-assert` pre-commit hook checks staged changes under `lmcache/`. It allows existing assertions in the same file. To check a committed branch, run `pre-commit run ban-production-assert --from-ref origin/dev --to-ref HEAD` against the upstream base.
 
 ---
 
@@ -500,7 +501,7 @@ Reviews should **not** focus on:
 
 | Severity | Meaning | Examples |
 |----------|---------|----------|
-| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, public interface added or its arguments changed without a linked CODEOWNER-approved issue or design doc (Section 4.7), new branch on a concrete input type in a general workflow (Section 4.7), poor architectural decision, ambiguous return values, `assert` used for runtime validation, **breaking change that leaves unchanged callers broken** |
+| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, public interface added or its arguments changed without a linked CODEOWNER-approved issue or design doc (Section 4.7), new branch on a concrete input type in a general workflow (Section 4.7), poor architectural decision, ambiguous return values, `assert` in production code, **breaking change that leaves unchanged callers broken** |
 | **warning** | Should fix | Docstring could be more detailed, tests that test implementation details, user-facing feature with no end-to-end test (Section 5.2), naming could be clearer, code could be more modular, catch-all data class that carries fields for unrelated modules (Section 4.7), missing `strict=True` on `zip` of parallel lists, **caller assumptions weakened without audit** |
 | **info** | Suggestion only, non-blocking | Optional naming improvement, minor refactor for readability, style preference, **backwards-compatible extension where a cleaner API break might be justified** |
 
