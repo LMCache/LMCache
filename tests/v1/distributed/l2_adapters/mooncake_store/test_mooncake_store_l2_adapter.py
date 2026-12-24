@@ -990,6 +990,29 @@ class TestMooncakeStoreIntegration:
         # Unlock
         self.adapter.submit_unlock([key])
 
+    @pytest.mark.parametrize("dest_size", [64, 256], ids=["undersized", "oversized"])
+    def test_load_rejects_size_mismatched_destination(self, dest_size):
+        """A stored object is a hit only for a destination of the exact same size."""
+        key = create_object_key(70000 + dest_size)
+        store_obj = create_memory_obj(size=128, fill_value=3.0)
+        exact_obj = create_memory_obj(size=128, fill_value=0.0)
+        mismatched_obj = create_memory_obj(size=dest_size, fill_value=0.0)
+
+        store_tid = self.adapter.submit_store_task([key], [store_obj])
+        assert wait_for_event_fd(self.adapter.get_store_event_fd())
+        assert self.adapter.pop_completed_store_tasks()[store_tid].is_successful()
+
+        load_tid = self.adapter.submit_load_task(
+            [key, key], [exact_obj, mismatched_obj]
+        )
+        assert wait_for_event_fd(self.adapter.get_load_event_fd())
+        bitmap = self.adapter.query_load_result(load_tid)
+        assert bitmap.test(0) is True
+        assert bitmap.test(1) is False
+        assert torch.equal(exact_obj.tensor, store_obj.tensor)
+
+        self.adapter.submit_unlock([key])
+
     def test_batch_store_lookup_load(self):
         """Batch workflow with multiple objects."""
         n = 10
