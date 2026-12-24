@@ -65,7 +65,7 @@ module lmcache/v1/distributed/api.py
     def __post_init__(self) -> None doc=-
     @property def l1_hit_count(self) -> int doc=7ce377836ff5
     @property def l2_hit_count(self) -> int doc=abff763d497e
-  frozen class PrefetchTaskSpec doc=dd09e48a424a
+  frozen class PrefetchTaskSpec doc=a9c9f225da54
     decorators: @dataclass(frozen=True)
     key_groups: list[GroupedObjectKeys]
     fetching_policy: FetchingPolicy = 'prefix'
@@ -76,6 +76,7 @@ module lmcache/v1/distributed/api.py
     held_bytes: int = 0
     on_lookup_finished: Callable[[list['Bitmap']], None] | None = None
     on_prefetch_finished: Callable[[list['Bitmap'], dict[ObjectKey, L1ManagerId]], None] | None = None
+    deadline_at: float | None = None
     def __post_init__(self) -> None doc=-
     @property def group_layout_descs(self) -> dict[int, MemoryLayoutDesc] doc=0ca14995ad8c
     @property def group_size(self) -> int doc=49568257de43
@@ -129,6 +130,7 @@ module lmcache/v1/distributed/internal_api.py
     def close(self) -> None doc=009e877a957d
     @property def config(self) -> 'L1ManagerConfig' doc=47bf81248370
     def delete(self, keys: list[ObjectKey], force: bool=False) -> dict[ObjectKey, L1Error] doc=9e3367ef772b
+    def finish_prefetch(self, keys: list[ObjectKey], tag: str='') -> dict[ObjectKey, L1Error] doc=719ad9e7b33b
     def finish_read(self, keys: list[ObjectKey], read_locks: int=1) -> dict[ObjectKey, L1Error] doc=bc8e6593db30
     def finish_write(self, keys: list[ObjectKey], tag: str='') -> dict[ObjectKey, L1Error] doc=791ca90eed86
     def finish_write_and_delete(self, keys: list[ObjectKey], tag: str='') -> dict[ObjectKey, L1Error] doc=94f68c6e9249
@@ -265,9 +267,10 @@ module lmcache/v1/distributed/storage_controllers/eviction_controller.py
     def stop(self) -> None doc=-
 
 module lmcache/v1/distributed/storage_controllers/prefetch_controller.py
+  non-frozen class CallerState
   non-frozen class InFlightPrefetchRequest
-  frozen class PrefetchController(StorageControllerInterface) doc=cec166c7cfae
-    def __init__(self, l1_managers: list[L1ManagerInterface], l1_manager_descriptors: list[L1ManagerDescriptor], l2_adapters: list[L2AdapterInterface], adapter_descriptors: list[L2AdapterDescriptor], policy: PrefetchPolicy, inflight_watermark: float=0.5) -> None doc=-
+  frozen class PrefetchController(StorageControllerInterface) doc=c909d049aeba
+    def __init__(self, l1_managers: list[L1ManagerInterface], l1_manager_descriptors: list[L1ManagerDescriptor], l2_adapters: list[L2AdapterInterface], adapter_descriptors: list[L2AdapterDescriptor], policy: PrefetchPolicy, inflight_watermark: float=0.5, l2_load_timeout: float | None=None, clock: Callable[[], float]=time.monotonic) -> None doc=-
     def abandon_prefetch_request(self, request_id: PrefetchRequestId) -> dict[ObjectKey, L1ManagerId] doc=378241e5a0a3
     def add_adapter(self, adapter_id: int, adapter: L2AdapterInterface, descriptor: L2AdapterDescriptor) -> None doc=27c38af668f2
     def query_prefetch_result(self, request_id: PrefetchRequestId) -> PrefetchResult | None doc=3df63fc1d8e9
@@ -278,6 +281,7 @@ module lmcache/v1/distributed/storage_controllers/prefetch_controller.py
     def submit_prefetch_request(self, spec: PrefetchTaskSpec) -> PrefetchRequestId doc=86b29bc3ffee
   non-frozen class PrefetchKeyState
   non-frozen class PrefetchPhase
+  non-frozen class ResourceState
 
 module lmcache/v1/distributed/storage_controllers/prefetch_policy.py
   non-frozen class BufferOnlyPrefetchPolicy

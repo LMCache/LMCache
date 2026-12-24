@@ -19,12 +19,14 @@ releasing a request at any point is a walk over its maps.
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
 import enum
 import itertools
+import math
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -43,7 +45,7 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.bitmap_ops.fold import all_grouped, fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -403,7 +405,8 @@ def _tags_allowed(tags: MemoryTags, allowed: frozenset[MemoryTags] | None) -> bo
 
 
 def _build_request(
-    request_id: PrefetchRequestId, spec: PrefetchTaskSpec
+    request_id: PrefetchRequestId,
+    spec: PrefetchTaskSpec,
 ) -> "InFlightPrefetchRequest":
     """Create the in-flight request for ``spec`` in the lookup phase."""
     return InFlightPrefetchRequest(
@@ -411,6 +414,7 @@ def _build_request(
         key_groups=spec.key_groups,
         fetching_policy=spec.fetching_policy,
         lock_mode=spec.lock_mode,
+        deadline_at=spec.deadline_at,
         allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
         allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
         on_lookup_finished=spec.on_lookup_finished,
@@ -465,6 +469,22 @@ class PrefetchPhase(enum.Enum):
     PLAN_AND_LOAD = enum.auto()
 
 
+class CallerState(enum.Enum):
+    """Caller-facing lifecycle of a prefetch result."""
+
+    ACTIVE = enum.auto()
+    PUBLISHED = enum.auto()
+    PUBLISHED_TIMEOUT = enum.auto()
+
+
+class ResourceState(enum.Enum):
+    """Lifecycle of the locks and buffers held by a prefetch request."""
+
+    ACTIVE = enum.auto()
+    DRAINING = enum.auto()
+    RETIRED = enum.auto()
+
+
 @dataclass
 class InFlightPrefetchRequest:
     """Tracks a single prefetch request across its lifecycle phases."""
@@ -509,9 +529,14 @@ class InFlightPrefetchRequest:
     # first load result is admitted.
     l2_loaded_cells: Bitmap2D = field(default_factory=lambda: Bitmap2D([]))
 
-    # Every cell an allowed L1 held or an L2 lookup pinned, recorded before
-    # the plan trims anything; reported as found_cells at finish.
+    # Snapshot of hits found by the L1 lock pass and L2 lookups.
     found_cells: Bitmap2D = field(init=False)
+
+    caller_state: CallerState = CallerState.ACTIVE
+    resource_state: ResourceState = ResourceState.ACTIVE
+
+    # Absolute monotonic deadline, or None when unarmed.
+    deadline_at: float | None = None
 
     # private fields
     _flattened_keys: list[ObjectKey] = field(init=False, repr=False)
@@ -623,6 +648,9 @@ class PrefetchController(StorageControllerInterface):
             buffers being staged, lookups not yet planned, and loaded
             objects still read-locked for a request that has not consumed
             them.
+        l2_load_timeout: Read-locked prefetch budget in seconds, including
+            queueing and lookup. None disables it; NO_LOCK is exempt.
+        clock: Monotonic clock used for deadlines; injectable for tests.
     """
 
     # Singleton dispatch for the in-flight load gauges: tests may construct
@@ -640,6 +668,8 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        l2_load_timeout: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -663,6 +693,18 @@ class PrefetchController(StorageControllerInterface):
         }
 
         self._inflight_watermark = inflight_watermark
+        if l2_load_timeout is not None and not (
+            math.isfinite(l2_load_timeout) and l2_load_timeout > 0
+        ):
+            raise ValueError(
+                "l2_load_timeout must be a finite positive number of seconds "
+                f"or None to disable (got {l2_load_timeout})"
+            )
+        self._l2_load_timeout = l2_load_timeout
+        self._clock = clock
+        # In-flight read-locked requests with an active caller deadline.
+        self._armed: dict[PrefetchRequestId, float] = {}
+        self._status_deadline_timeouts = 0
 
         # Adapters being removed: adapter id -> event set once detached.
         self._draining: dict[int, threading.Event] = {}
@@ -782,24 +824,30 @@ class PrefetchController(StorageControllerInterface):
             before this returns. Otherwise they run on the controller's
             thread.
         """
+        use_l2 = spec.allowed_l2_memory_tags != frozenset() and bool(self._l2_adapters)
         with self._submission_lock:
             request_id = self._next_request_id
             self._next_request_id += 1
-        with self._prefetch_results_lock:
-            self._requests_awaiting_result.add(request_id)
+            with self._prefetch_results_lock:
+                self._requests_awaiting_result.add(request_id)
+            if use_l2:
+                timeout = (
+                    self._l2_load_timeout
+                    if spec.lock_mode is PrefetchLockMode.LOCK
+                    else None
+                )
+                deadline_at = None if timeout is None else self._clock() + timeout
+                spec = replace(spec, deadline_at=deadline_at)
+                self._submission_queue.append((request_id, spec))
 
-        allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
-        if allows_no_l2 or not self._l2_adapters:
+        if not use_l2:
             request = _build_request(request_id, spec)
             self._lock_l1_keys(request)
             self._report_lookup_finished(request)
-            self._plan_load(request, {})
             self._finish_request(request)
             return request_id
 
-        with self._submission_lock:
-            self._submission_queue.append((request_id, spec))
-            self._submission_efd.notify()
+        self._submission_efd.notify()
         return request_id
 
     def query_prefetch_result(
@@ -858,6 +906,11 @@ class PrefetchController(StorageControllerInterface):
         lookup_phase_count = sum(
             1 for request in in_flight if request.phase == PrefetchPhase.LOOKUP
         )
+        draining_request_count = sum(
+            1
+            for request in in_flight
+            if request.resource_state is ResourceState.DRAINING
+        )
         return {
             "is_healthy": is_healthy,
             "thread_alive": is_healthy,
@@ -872,6 +925,8 @@ class PrefetchController(StorageControllerInterface):
             "num_l2_adapters": len(self._l2_adapters),
             "num_active_adapters": len(self._l2_adapters) - len(self._draining),
             "num_draining_adapters": len(self._draining),
+            "deadline_timeout_count": self._status_deadline_timeouts,
+            "draining_request_count": draining_request_count,
         }
 
     def _get_adapter_state_observations(
@@ -1055,7 +1110,7 @@ class PrefetchController(StorageControllerInterface):
             # First, apply runtime add/remove of the L2 adapters.
             self._apply_pending_adapter_ops(poller)
 
-            ready = poller.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
+            ready = poller.poll(self._next_poll_timeout_ms())
 
             signaled_adapters: dict[PrefetchPhase, set[int]] = {
                 phase: set() for phase in PrefetchPhase
@@ -1098,6 +1153,15 @@ class PrefetchController(StorageControllerInterface):
                         )
                         self._abort_request(request)
 
+            # Signaled completions take precedence over deadline expiry.
+            try:
+                if self._l2_load_timeout is not None:
+                    self._expire_due_requests(self._clock())
+            except Exception:
+                logger.exception(
+                    "Unexpected error expiring deadline-due prefetch requests"
+                )
+
             try:
                 self._start_pending_requests()
             except Exception:
@@ -1117,19 +1181,36 @@ class PrefetchController(StorageControllerInterface):
         """State-transition dispatcher by phase: poll signaled adapters for
         the request's current phase via the per-phase helper, then trigger
         the phase transition when done."""
-        phase_adapters = signaled_adapters[request.phase]
+        # Consuming the last lookup changes the derived phase.
+        phase = request.phase
+        phase_adapters = signaled_adapters[phase]
         if not phase_adapters:
             return
         if request.aborting:
             self._abort_request(request)
             return
-        if request.phase == PrefetchPhase.LOOKUP:
+        draining = request.resource_state is ResourceState.DRAINING
+        if phase == PrefetchPhase.LOOKUP:
             self._poll_lookup_results(request, phase_adapters)
+            if draining:
+                if request.all_lookups_done():
+                    self._finish_drain(request)
+                return
             if request.all_lookups_done():
+                if request.deadline_at is not None:
+                    now = self._clock()
+                    if request.deadline_at <= now:
+                        self._enter_drain_only(request, now, phase)
+                        self._finish_drain(request)
+                        return
                 self._report_lookup_finished(request)
                 self._transition_to_load_phase(request)
-        elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
+        elif phase == PrefetchPhase.PLAN_AND_LOAD:
             self._poll_load_results(request, phase_adapters)
+            if draining:
+                if request.all_loads_done():
+                    self._finish_drain(request)
+                return
 
         # A request leaves the load phase once no load task is outstanding,
         # whether the plan was empty or every adapter has been admitted.
@@ -1246,7 +1327,10 @@ class PrefetchController(StorageControllerInterface):
         while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
             request_id, spec = queue.popleft()
             try:
-                self._start_lookup_phase(request_id, spec)
+                if spec.deadline_at is not None and spec.deadline_at <= self._clock():
+                    self._expire_queued_request(request_id, spec)
+                else:
+                    self._start_lookup_phase(request_id, spec)
             except Exception:
                 logger.exception("Failed starting prefetch request %d", request_id)
                 request = self._in_flight_requests.get(request_id)
@@ -1318,9 +1402,11 @@ class PrefetchController(StorageControllerInterface):
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
     ) -> None:
-        """Create the in-flight prefetch request and start the lookup phase"""
+        """Create an in-flight request and start its L2 lookup phase."""
         request = _build_request(request_id, spec)
         self._in_flight_requests[request_id] = request
+        if spec.deadline_at is not None:
+            self._armed[request_id] = spec.deadline_at
         flattened_keys = request.get_flattened_keys()
         self._lock_l1_keys(request)
 
@@ -1341,7 +1427,6 @@ class PrefetchController(StorageControllerInterface):
             request.fetching_policy,
         ):
             self._report_lookup_finished(request)
-            self._plan_load(request, {})
             self._finish_request(request)
             self._retire_request(request)
             return
@@ -1423,6 +1508,8 @@ class PrefetchController(StorageControllerInterface):
         self,
         request: InFlightPrefetchRequest,
         active_l2_descs: dict[int, L2AdapterDescriptor],
+        *,
+        preserve_l2_locks: bool = False,
     ) -> MapState:
         """Plan on the current locked maps, release every lock outside the
         plan, and set the locked maps to the plan.
@@ -1431,23 +1518,26 @@ class PrefetchController(StorageControllerInterface):
             request: The request to plan; its locked maps are the input.
             active_l2_descs: The L2 adapters the plan may load from. An empty
                 dict plans on L1 alone.
+            preserve_l2_locks: Exclude pending loads from the plan and keep
+                their L2 locks for drain cleanup.
 
         Returns:
             The L2 cells the plan dropped, per adapter, with their L2 locks
             already returned.
         """
         states = request.key_states
+        l2_candidates = MapState() if preserve_l2_locks else states.l2_locked_keys
         load_plan = self._policy.plan_load(
             key_groups=request.key_groups,
             l1_locked_keys=states.l1_locked_keys,
-            l2_locked_keys=states.l2_locked_keys,
+            l2_locked_keys=l2_candidates,
             l1_manager_descs=self._l1_manager_descriptors,
             l2_adapter_descs=active_l2_descs,
             fetching_policy=request.fetching_policy,
         )
 
         l1_dropped = states.l1_locked_keys - load_plan.l1_planned_keys
-        l2_dropped = states.l2_locked_keys - load_plan.l2_planned_keys
+        l2_dropped = l2_candidates - load_plan.l2_planned_keys
         for l1_idx, cells in l1_dropped.items():
             for row, keys in _gather_keys_by_row(request.key_groups, cells):
                 if keys:
@@ -1458,7 +1548,8 @@ class PrefetchController(StorageControllerInterface):
                 self._l2_adapters[l2_idx].submit_unlock(keys)
 
         states.l1_locked_keys = load_plan.l1_planned_keys.copy()
-        states.l2_locked_keys = load_plan.l2_planned_keys.copy()
+        if not preserve_l2_locks:
+            states.l2_locked_keys = load_plan.l2_planned_keys.copy()
         return l2_dropped
 
     def _poll_lookup_results(
@@ -1486,11 +1577,14 @@ class PrefetchController(StorageControllerInterface):
             if result is None:
                 continue
 
-            # Update the l2 locked key states. Every set bit is a lock this
-            # adapter holds, so the result is the adapter's locked map as is.
             l2_found_bitmap = Bitmap2D(result)
-            request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
-            request.found_cells += l2_found_bitmap
+            if request.resource_state is ResourceState.DRAINING:
+                keys = _gather_keys(request.key_groups, l2_found_bitmap)
+                if keys:
+                    self._l2_adapters[adapter_idx].submit_unlock(keys)
+            else:
+                request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
+                request.found_cells += l2_found_bitmap
 
             # Remove the completed lookup task from inflight_lookup_tasks
             del request.inflight_lookup_tasks[adapter_idx]
@@ -1742,7 +1836,8 @@ class PrefetchController(StorageControllerInterface):
         finished adapter's load into L1.
 
         For the finished loads, we will update the L1 object states accordingly.
-        - Successfully loaded objects: become read-locked.
+        - Successfully loaded objects: become read-locked, or only resident if
+          the caller already got its deadline fallback.
         - Failed objects: delete the staging buffers.
 
         Args:
@@ -1772,14 +1867,18 @@ class PrefetchController(StorageControllerInterface):
             failed_keys = _gather_keys(request.key_groups, failed)
 
             # Update L1 key status
-            for row, keys in _gather_keys_by_row(request.key_groups, loaded):
-                if keys:
-                    l1_manager.finish_write_and_reserve_read(
-                        keys, read_locks=row.num_kv_readers, tag=tag
-                    )
-            # Loads count against the watermark until their reader is done.
-            if loaded_keys:
-                l1_manager.track_prefetch_locked(loaded_keys)
+            if request.resource_state is ResourceState.DRAINING:
+                if loaded_keys:
+                    l1_manager.finish_prefetch(loaded_keys, tag=tag)
+            else:
+                for row, keys in _gather_keys_by_row(request.key_groups, loaded):
+                    if keys:
+                        l1_manager.finish_write_and_reserve_read(
+                            keys, read_locks=row.num_kv_readers, tag=tag
+                        )
+                # Loads count against the watermark until their reader is done.
+                if loaded_keys:
+                    l1_manager.track_prefetch_locked(loaded_keys)
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 
@@ -1789,14 +1888,15 @@ class PrefetchController(StorageControllerInterface):
             )
 
             # Update the key states and the inflight load tasks
-            if l1_idx in states.l1_locked_keys:
-                states.l1_locked_keys[l1_idx] += loaded
-            else:
-                states.l1_locked_keys[l1_idx] = loaded
-            if len(request.l2_loaded_cells) == 0:
-                request.l2_loaded_cells = loaded.copy()
-            else:
-                request.l2_loaded_cells += loaded
+            if request.resource_state is ResourceState.ACTIVE:
+                if l1_idx in states.l1_locked_keys:
+                    states.l1_locked_keys[l1_idx] += loaded
+                else:
+                    states.l1_locked_keys[l1_idx] = loaded
+                if len(request.l2_loaded_cells) == 0:
+                    request.l2_loaded_cells = loaded.copy()
+                else:
+                    request.l2_loaded_cells += loaded
             states.l1_reserved_keys[l1_idx] -= planned
             del states.l2_locked_keys[adapter_idx]
 
@@ -1839,25 +1939,20 @@ class PrefetchController(StorageControllerInterface):
     # Completion and cleanup
     # =========================================================================
 
-    def _finish_request(self, request: InFlightPrefetchRequest) -> None:
-        """Settle the request's L1 locks and publish its result.
+    def _finish_request(
+        self, request: InFlightPrefetchRequest, *, timed_out: bool = False
+    ) -> int:
+        """Publish usable hits once, release excluded locks, and refresh LRU.
 
-        The prefetch policy plans once more on the L1 locks alone: the cells
-        it keeps are the hit, and the rest are released. Touch hit keys in
-        chunk order so eviction prioritizes earlier chunks across groups.
-
-        Args:
-            request: The request to finish. Its L2 locked map and reserved
-                map hold nothing at this point.
-
-        Note:
-            Reads and writes only ``request.key_states`` and the result
-            store.
+        Plan again using the L1 locks. On timeout, outstanding L2 loads
+        keep their locks and staging buffers until they finish.
+        Return the retained chunk count for deadline metrics.
         """
+        if request.caller_state is not CallerState.ACTIVE:
+            return 0
+
         states = request.key_states
-        # A failed load can leave less in L1 than was planned; the policy
-        # decides what the cells that did land still serve.
-        self._plan_load(request, {})
+        self._plan_load(request, {}, preserve_l2_locks=timed_out)
         hit_cells = _merged_or_zeros(states.l1_locked_keys, request.key_groups)
 
         for l1_idx, locked in states.l1_locked_keys.items():
@@ -1894,28 +1989,38 @@ class PrefetchController(StorageControllerInterface):
                 if request.lock_mode == PrefetchLockMode.LOCK
                 else {},
             ),
+            timed_out=timed_out,
         )
         logger.debug(
-            "Prefetch request %d completed: %d hit cells (%d from L1, %d from L2)",
+            "Prefetch request %d %s: %d hit cells (%d from L1, %d from L2)",
             request.request_id,
+            "timed out" if timed_out else "completed",
             hit_cells.popcount(),
             l1_hit_cells.popcount(),
             l2_hit_cells.popcount(),
         )
+        if not timed_out:
+            return 0
+        if request.fetching_policy == "prefix":
+            windows = [group.sliding_window_size for group in request.key_groups]
+            hit_length, _ = fold_unfold_grouped(hit_cells.to_list(), windows)
+            return hit_length
+        return all_grouped(hit_cells.to_list())[0].popcount()
 
     def _publish_result(
-        self, request: InFlightPrefetchRequest, result: PrefetchResult
+        self,
+        request: InFlightPrefetchRequest,
+        result: PrefetchResult,
+        *,
+        timed_out: bool,
     ) -> None:
-        """Store the request's result and call its ``on_prefetch_finished``.
-
-        If the request was abandoned, nothing is stored or called and, under
-        ``LOCK``, the read locks its hit retained are released here, since
-        no caller will release them.
-
-        Args:
-            request: The request whose result is ready.
-            result: The result to publish.
-        """
+        """Disarm the deadline and publish the result if it is still wanted."""
+        if request.caller_state is not CallerState.ACTIVE:
+            return
+        request.caller_state = (
+            CallerState.PUBLISHED_TIMEOUT if timed_out else CallerState.PUBLISHED
+        )
+        self._armed.pop(request.request_id, None)
         with self._prefetch_results_lock:
             abandoned = request.request_id not in self._requests_awaiting_result
             if not abandoned:
@@ -1932,7 +2037,7 @@ class PrefetchController(StorageControllerInterface):
         # Under NO_LOCK the hit keeps no lock, and its map still names the
         # keys _finish_request already released.
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
-            self._release_all_locks(request)
+            self._release_l1_read_locks(request)
 
     def _take_load_result(
         self, request: InFlightPrefetchRequest, adapter_idx: int
@@ -1993,7 +2098,19 @@ class PrefetchController(StorageControllerInterface):
         if request.inflight_load_tasks:
             request.aborting = True
             return
-        self._release_all_locks(request)
+        self._release_all_locks(
+            request,
+            release_l1_read_locks=(
+                request.resource_state is not ResourceState.DRAINING
+            ),
+        )
+        self._publish_miss(request, timed_out=False)
+        self._retire_request(request)
+
+    def _publish_miss(
+        self, request: InFlightPrefetchRequest, *, timed_out: bool
+    ) -> None:
+        """Publish a miss for every cell unless a result is already out."""
         empty = Bitmap2D.zeros(len(request.key_groups), len(request.key_groups[0].keys))
         if request.on_lookup_finished is not None:
             request.found_cells = empty.zeros_like()
@@ -2005,8 +2122,8 @@ class PrefetchController(StorageControllerInterface):
                 l1_hit_cells=empty.zeros_like().to_list(),
                 l2_hit_cells=empty.zeros_like().to_list(),
             ),
+            timed_out=timed_out,
         )
-        self._retire_request(request)
 
     def _report_lookup_finished(self, request: InFlightPrefetchRequest) -> None:
         """Call the request's ``on_lookup_finished`` with the cells found,
@@ -2049,15 +2166,26 @@ class PrefetchController(StorageControllerInterface):
             )
 
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
-        """Remove a finished request from the in-flight table."""
+        """Remove a finished request from in-flight tracking once."""
+        if request.resource_state is ResourceState.RETIRED:
+            return
+        request.resource_state = ResourceState.RETIRED
+        self._armed.pop(request.request_id, None)
         self._in_flight_requests.pop(request.request_id, None)
 
-    def _release_all_locks(self, request: InFlightPrefetchRequest) -> None:
+    def _release_all_locks(
+        self,
+        request: InFlightPrefetchRequest,
+        *,
+        release_l1_read_locks: bool = True,
+    ) -> None:
         """Return every lock and buffer the request's key states record.
 
         L2 read locks are returned, reserved L1 staging buffers are deleted,
         and L1 read locks are released. Outstanding lookup tasks are left to
         complete on their own; so are loads, but only at shutdown.
+
+        Set release_l1_read_locks=False to preserve published caller locks.
         """
         states = request.key_states
         tag = _get_prefetch_write_tag(request.request_id)
@@ -2069,14 +2197,177 @@ class PrefetchController(StorageControllerInterface):
             keys = _gather_keys(request.key_groups, cells)
             if keys:
                 self._l1_managers[l1_idx].finish_write_and_delete(keys, tag=tag)
-        for l1_idx, cells in states.l1_locked_keys.items():
+        if release_l1_read_locks:
+            self._release_l1_read_locks(request)
+        request.key_states = PrefetchKeyState()
+
+    def _release_l1_read_locks(self, request: InFlightPrefetchRequest) -> None:
+        for l1_idx, cells in request.key_states.l1_locked_keys.items():
             for row, keys in _gather_keys_by_row(request.key_groups, cells):
                 if keys:
                     self._l1_managers[l1_idx].finish_read(
                         keys, read_locks=row.num_kv_readers
                     )
+        request.key_states.l1_locked_keys = MapState()
 
-        request.key_states = PrefetchKeyState()
+    def _next_poll_timeout_ms(self) -> int:
+        """Return the poll interval bounded by the nearest armed deadline.
+
+        Skip unarmed queued entries. The disabled path never reads the clock.
+        """
+        if self._l2_load_timeout is None:
+            return PREFETCH_LOOP_POLL_TIMEOUT_MS
+
+        nearest = min(self._armed.values()) if self._armed else None
+        for queue in (self._high_priority_queue, self._pending_queue):
+            for _, spec in queue:
+                if spec.deadline_at is None:
+                    continue
+                if nearest is None or spec.deadline_at < nearest:
+                    nearest = spec.deadline_at
+                break
+        if nearest is None:
+            return PREFETCH_LOOP_POLL_TIMEOUT_MS
+
+        remaining_ms = (nearest - self._clock()) * 1000.0
+        if remaining_ms <= 0:
+            return 0
+        return math.ceil(min(float(PREFETCH_LOOP_POLL_TIMEOUT_MS), remaining_ms))
+
+    def _expire_due_requests(self, now: float) -> None:
+        """Publish due fallbacks, retaining resources still owned by L2 I/O."""
+        if self._l2_load_timeout is None:
+            return
+
+        for request_id, deadline_at in list(self._armed.items()):
+            if deadline_at > now:
+                continue
+            request = self._in_flight_requests.get(request_id)
+            if request is None or request.caller_state is not CallerState.ACTIVE:
+                self._armed.pop(request_id, None)
+                continue
+            self._enter_drain_only(request, now, request.phase)
+            if not request.inflight_lookup_tasks and not request.inflight_load_tasks:
+                self._finish_drain(request)
+
+        # Armed deadlines are ordered within each queue.
+        for queue in (self._high_priority_queue, self._pending_queue):
+            exempt: list[tuple[PrefetchRequestId, PrefetchTaskSpec]] = []
+            while queue:
+                request_id, spec = queue[0]
+                if spec.deadline_at is None:
+                    exempt.append(queue.popleft())
+                elif spec.deadline_at <= now:
+                    queue.popleft()
+                    self._expire_queued_request(request_id, spec)
+                else:
+                    break
+            queue.extendleft(reversed(exempt))
+
+    def _expire_queued_request(
+        self,
+        request_id: PrefetchRequestId,
+        spec: PrefetchTaskSpec,
+    ) -> None:
+        """Publish an expired queued request's L1 hits without starting L2 I/O."""
+        request = _build_request(request_id, spec)
+        flattened_keys = request.get_flattened_keys()
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L2_PREFETCH_LOOKUP_SUBMITTED,
+                metadata={
+                    "request_id": request_id,
+                    "key_count": len(flattened_keys),
+                    "adapter_count": 0,
+                    "key_count_per_salt": Counter(
+                        key.cache_salt for key in flattened_keys
+                    ),
+                },
+            )
+        )
+        self._finish_timeout(request, "queued", self._clock())
+        request.resource_state = ResourceState.RETIRED
+
+    def _finish_timeout(
+        self,
+        request: InFlightPrefetchRequest,
+        phase: Literal["queued", "lookup", "load"],
+        now: float,
+    ) -> None:
+        """Publish the fallback, leaving pending I/O alone.
+
+        The fallback is a miss if it fails or the request is aborting.
+        """
+        retained_chunks = 0
+        try:
+            if phase == "queued":
+                self._lock_l1_keys(request)
+            self._report_lookup_finished(request)
+            if not request.aborting:
+                retained_chunks = self._finish_request(request, timed_out=True)
+        except Exception:
+            logger.exception(
+                "Prefetch %d failed during %s fallback", request.request_id, phase
+            )
+        if request.caller_state is CallerState.ACTIVE:
+            self._release_l1_read_locks(request)
+            self._publish_miss(request, timed_out=True)
+
+        self._status_deadline_timeouts += 1
+        budget = self._l2_load_timeout
+        elapsed = (
+            now - (request.deadline_at - budget)
+            if request.deadline_at is not None and budget is not None
+            else budget
+        )
+        total_chunks = len(request.key_groups[0].keys)
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.L2_PREFETCH_DEADLINE,
+                metadata={
+                    "request_id": request.request_id,
+                    "phase": phase,
+                    "budget_seconds": budget,
+                    "elapsed_seconds": elapsed,
+                    "retained_chunks": retained_chunks,
+                    "missed_chunks": max(0, total_chunks - retained_chunks),
+                },
+            )
+        )
+
+    def _enter_drain_only(
+        self, request: InFlightPrefetchRequest, now: float, phase: PrefetchPhase
+    ) -> None:
+        """Publish a timeout fallback while preserving outstanding I/O.
+
+        Pending loads keep staging buffers and L2 locks until completion.
+        Lookup locks are released as each result arrives.
+        """
+        if (
+            request.caller_state is not CallerState.ACTIVE
+            or request.resource_state is not ResourceState.ACTIVE
+        ):
+            return
+
+        if phase is PrefetchPhase.LOOKUP:
+            for adapter_idx, cells in request.key_states.l2_locked_keys.items():
+                keys = _gather_keys(request.key_groups, cells)
+                if keys:
+                    self._l2_adapters[adapter_idx].submit_unlock(keys)
+            request.key_states.l2_locked_keys = MapState()
+
+        self._finish_timeout(
+            request, "lookup" if phase is PrefetchPhase.LOOKUP else "load", now
+        )
+        request.resource_state = ResourceState.DRAINING
+
+    def _finish_drain(self, request: InFlightPrefetchRequest) -> None:
+        """Retire completed drain work without releasing caller-owned locks."""
+        if request.resource_state is not ResourceState.DRAINING:
+            return
+        if request.inflight_lookup_tasks or request.inflight_load_tasks:
+            return
+        self._retire_request(request)
 
     def _cleanup_in_flight_requests(self) -> None:
         """Release resources for any in-flight requests during shutdown."""
@@ -2086,5 +2377,11 @@ class PrefetchController(StorageControllerInterface):
                 request.request_id,
                 len(request.get_flattened_keys()),
             )
-            self._release_all_locks(request)
+            self._release_all_locks(
+                request,
+                release_l1_read_locks=(
+                    request.resource_state is not ResourceState.DRAINING
+                ),
+            )
             self._retire_request(request)
+        self._armed.clear()

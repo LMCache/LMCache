@@ -817,6 +817,8 @@ class PrefetchTaskSpec:
             mapping (``PrefetchResult.l1_owners``): each key the request holds
             read-locked, mapped to the id of the L1 manager holding it. It is
             empty under ``NO_LOCK``. ``None`` reports nothing.
+        deadline_at: Controller-assigned monotonic deadline for this submission;
+            None when disabled. Not a cross-process timestamp.
 
     Note:
         The completion callbacks must not block and must not call back into
@@ -858,6 +860,7 @@ class PrefetchTaskSpec:
     on_prefetch_finished: (
         Callable[[list["Bitmap"], dict[ObjectKey, L1ManagerId]], None] | None
     ) = None
+    deadline_at: float | None = None
 
     def __post_init__(self) -> None:
         if not self.key_groups:
