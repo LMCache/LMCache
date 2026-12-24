@@ -80,6 +80,16 @@ class NativePluginL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb = d.get("max_capacity_gb", 0)
         if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
             raise ValueError("max_capacity_gb must be a non-negative number")
+        if max_capacity_gb > 0 and d.get("eviction") is None:
+            logger.warning(
+                "native_plugin: max_capacity_gb=%s is declared for %s but no "
+                "'eviction' block is configured, so it is used for usage "
+                "accounting only and does not bound storage. Add an "
+                '"eviction" block to enforce it, e.g. '
+                '"eviction": {"eviction_policy": "LRU"}.',
+                max_capacity_gb,
+                module_path,
+            )
 
         return cls(
             module_path=module_path,
@@ -107,9 +117,10 @@ class NativePluginL2AdapterConfig(L2AdapterConfigBase):
             '"class_name": "MyConnectorClient", '
             '"adapter_params": '
             '{"host": "localhost", "port": 1234}}\n'
-            "- max_capacity_gb (float): max L2 capacity "
-            "in GB for usage tracking / eviction "
-            "(default 0 = disabled)"
+            "- max_capacity_gb (float): declared L2 capacity in GB "
+            "for usage accounting (default 0 = disabled). Does not "
+            "bound storage by itself; add an 'eviction' block "
+            "to enforce it"
         )
 
 
