@@ -300,10 +300,15 @@ def test_servers_of_one_pool_borrow_each_others_kv(cluster: _Cluster) -> None:
         time.sleep(0.01)
 
 
-def test_view_borrowed_before_an_owner_restart_is_not_read(cluster: _Cluster) -> None:
+@pytest.mark.parametrize("new_id", ["owner", "owner-2"])
+def test_view_borrowed_before_an_owner_restart_is_not_read(
+    cluster: _Cluster, new_id: str
+) -> None:
     """The poll that sees the owner's new session ends the views borrowed
-    before it. Once their readers finished, the next poll reconnects the
-    owner, and a new request for the same key borrows afresh."""
+    before it, also when the owner came back under another instance id and
+    the coordinator still lists the old one. Once their readers finished, the
+    next poll reconnects the owner, and a new request for the same key borrows
+    afresh."""
     borrower, controller = cluster.borrower, cluster.controllers["borrower"]
     cluster.store(37)
     cluster.discover()
@@ -313,14 +318,26 @@ def test_view_borrowed_before_an_owner_restart_is_not_read(cluster: _Cluster) ->
     (entry,) = [i for i in cluster.instances if i["instance_id"] == "owner"]
     slab = DevDaxSlab.from_metadata(entry["metadata"])
     assert slab is not None
-    entry["metadata"] = replace(slab, session_id="restarted").to_metadata()
+    metadata = replace(slab, session_id="restarted").to_metadata()
+    if new_id == "owner":
+        entry["metadata"] = metadata
+    else:
+        cluster.instances.append(
+            {
+                **entry,
+                "instance_id": new_id,
+                "mq_port": len(cluster.instances) + 1,
+                "metadata": metadata,
+                "registration_time": 1.0,
+            }
+        )
     cluster.discover()
     assert borrower.unsafe_read([KEY], l1_owners)[0] == []
     assert controller.report_status()["p2p_peers"] == []
 
     borrower.finish_read([KEY], l1_owners=l1_owners)
     cluster.discover()
-    assert controller.report_status()["p2p_peers"] == ["owner"]
+    assert controller.report_status()["p2p_peers"] == [new_id]
     l1_owners = cluster.borrow()
     assert borrower.unsafe_read([KEY], l1_owners)[0] == [KEY]
     borrower.finish_read([KEY], l1_owners=l1_owners)

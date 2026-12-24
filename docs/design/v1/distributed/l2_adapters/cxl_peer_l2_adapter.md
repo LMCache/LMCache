@@ -70,7 +70,10 @@ Approval: pending.
   close the adapter and leaves L1 open, as for any borrowing adapter; the
   owner's read TTL reclaims the lock.
 - **Owner restart**: the owner registers a new `session_id` and its peers
-  close the adapter, which ends the old leases. Until then a retrieve can copy
+  close the adapter, which ends the old leases. If it comes back under another
+  instance id, the latest registration of a slab holds it: the old id's
+  adapter closes at the same poll, although the coordinator still lists it.
+  Until then a retrieve can copy
   bytes the new owner already overwrote; nothing in the pool itself marks the
   restart. Peer RPCs do not carry the session either. If the owner comes back
   on the same port, which needs a pinned `--p2p-rpc-port`, an unlock for an
