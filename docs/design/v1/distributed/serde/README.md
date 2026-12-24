@@ -96,13 +96,15 @@ classes and register a factory.
 
 ### `Serializer.estimate_serialized_size(layout_desc) -> int`
 
-- Called once per batch to size the temp buffer **before** any work.
+- Called once per distinct layout in a batch to size its temp buffers
+  **before** any work.
 - Must be an **upper bound** on the actual serialized output. Include
   any safety margin inside this method (the fp8 serializer returns
   `1.5 × num_elements` for exactly this reason).
 - Must only depend on `layout_desc` (shapes + dtypes). The wrapper
-  uses the first object's layout to size temps for the whole batch,
-  so a data-dependent estimate would break all-or-nothing allocation.
+  groups objects by layout and sizes each group's temps from its own
+  layout, so a data-dependent estimate would break all-or-nothing
+  allocation.
 
 ### `Deserializer.deserialize(src, dst, key) -> None`
 

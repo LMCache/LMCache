@@ -78,6 +78,21 @@ def commit_objects(
     return keys, objs
 
 
+def commit_objects_with_layouts(
+    l1: DramL1Manager, layouts: list[MemoryLayoutDesc]
+) -> tuple[list[ObjectKey], list[MemoryObj]]:
+    """Write one resident object per layout into L1 and return keys and objects."""
+    keys = [make_key(i) for i in range(len(layouts))]
+    objs: list[MemoryObj] = []
+    for key, layout in zip(keys, layouts, strict=True):
+        reserved = l1.reserve_write([key], [False], layout)
+        error, obj = reserved[key]
+        assert error is L1Error.SUCCESS and obj is not None
+        assert l1.finish_write([key])[key] is L1Error.SUCCESS
+        objs.append(obj)
+    return keys, objs
+
+
 def l1_usage(l1: DramL1Manager) -> tuple[int, int]:
     """Return (used bytes, staging bytes): what a leaked temp would inflate."""
     return l1.get_memory_usage()[0], l1.get_staging_memory_usage()
@@ -149,6 +164,8 @@ class FakeInnerAdapter(L2AdapterInterface):
 
         self.store_calls: list[list[ObjectKey]] = []
         self.load_calls: list[list[ObjectKey]] = []
+        self.store_object_sizes: list[list[int]] = []
+        self.load_object_sizes: list[list[int]] = []
         self.store_submitted = threading.Event()
         self.passthrough_calls: list[tuple[str, tuple[object, ...]]] = []
         self.lookup_bitmap = Bitmap(2)
@@ -174,6 +191,7 @@ class FakeInnerAdapter(L2AdapterInterface):
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
         self.store_calls.append(list(keys))
+        self.store_object_sizes.append([obj.get_size() for obj in objects])
         if self.fail_submit_store:
             raise RuntimeError("injected inner submit_store_task failure")
         task_id = self._new_task_id()
@@ -209,6 +227,7 @@ class FakeInnerAdapter(L2AdapterInterface):
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
         self.load_calls.append(list(keys))
+        self.load_object_sizes.append([obj.get_size() for obj in objects])
         if self.fail_submit_load:
             raise RuntimeError("injected inner submit_load_task failure")
         task_id = self._new_task_id()
@@ -344,6 +363,13 @@ class FakeSerde(SerdeProcessor):
         with self._task_lock:
             self._next_id += 1
             return self._next_id
+
+
+class LayoutSizingSerde(FakeSerde):
+    """Fake serde whose temp size depends on the KV element count."""
+
+    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        return sum(shape.numel() for shape in layout_desc.shapes) + 1
 
 
 @pytest.fixture
@@ -544,6 +570,38 @@ def test_load_failure_at_any_stage_reports_no_hits_and_releases_temps(
     # filled.
     assert wait_for_load_result(wrapper, task_id).popcount() == 0
     assert l1_usage(l1) == baseline
+
+
+@pytest.mark.parametrize("direction", ["store", "load"])
+def test_mixed_layout_groups_get_temp_buffers_sized_per_group(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    direction: str,
+) -> None:
+    """A batch spanning several layouts reserves each group's temps with that
+    group's serialized size."""
+    layouts = [
+        MemoryLayoutDesc(shapes=[torch.Size([16])], dtypes=[torch.bfloat16]),
+        MemoryLayoutDesc(shapes=[torch.Size([128])], dtypes=[torch.float32]),
+    ]
+    keys, objs = commit_objects_with_layouts(l1, layouts)
+    inner.load_hits = [0, 1]
+    wrapper = SerdeL2AdapterWrapper(inner, LayoutSizingSerde(), l1)
+    try:
+        baseline = l1_usage(l1)
+        if direction == "store":
+            task_id = wrapper.submit_store_task(keys, objs)
+            assert wait_for_store_result(wrapper, task_id).is_successful()
+            sizes = inner.store_object_sizes[0]
+        else:
+            task_id = wrapper.submit_load_task(keys, objs)
+            assert wait_for_load_result(wrapper, task_id).popcount() == 2
+            sizes = inner.load_object_sizes[0]
+
+        assert sizes == [17, 129]
+        assert l1_usage(l1) == baseline
+    finally:
+        wrapper.close()
 
 
 # =============================================================================

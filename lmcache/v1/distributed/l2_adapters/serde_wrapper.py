@@ -30,6 +30,7 @@ invariants don't need to change.
 from __future__ import annotations
 
 # Standard
+from collections import defaultdict
 from dataclasses import dataclass, field
 import enum
 import select
@@ -634,40 +635,46 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
         Args:
             keys: Original logical keys; used only to derive temp keys.
             objects: Source (store) or destination (load) MemoryObjs.
-                All entries must share a single ``(shape, dtype)`` — the
-                caller (store/prefetch controller) is responsible for
-                shape-grouping before submission.
+                Entries may span several ``(shape, dtype)`` layouts; each
+                distinct layout is reserved with its own serialized size.
         """
-        shape_0 = objects[0].get_shapes()
-        dtype_0 = objects[0].get_dtypes()
         temp_keys = [make_temp_key(k) for k in keys]
-        layout = serialized_layout_desc(
-            MemoryLayoutDesc(shapes=shape_0, dtypes=dtype_0), self._serde
-        )
-        results = self._l1_manager.reserve_write(
-            keys=temp_keys,
-            is_temporary=[True] * len(temp_keys),
-            layout_desc=layout,
-            tag=_L1_WRITE_TAG,
-        )
-        # First pass: collect every key whose reserve_write succeeded.
-        # We must scan the full list (not bail on the first failure)
-        # so a mixed-success result still releases all reserved keys.
+        layout_groups: dict[tuple, list[ObjectKey]] = defaultdict(list)
+        for temp_key, obj in zip(temp_keys, objects, strict=True):
+            layout_key = (tuple(obj.get_shapes()), tuple(obj.get_dtypes()))
+            layout_groups[layout_key].append(temp_key)
+
         successful_temp_keys: list[ObjectKey] = []
-        for temp_key in temp_keys:
-            r = results.get(temp_key)
-            if r is not None and r[0] == L1Error.SUCCESS:
-                successful_temp_keys.append(temp_key)
-        if len(successful_temp_keys) != len(temp_keys):
-            self._release_write_temps(successful_temp_keys)
-            return temp_keys, None
-        temp_objs: list[MemoryObj] = []
-        for temp_key in temp_keys:
-            temp_obj = results[temp_key][1]
-            # Every key succeeded above, and a successful reservation carries
-            # its object.
-            assert temp_obj is not None
-            temp_objs.append(temp_obj)
+        temp_obj_by_key: dict[ObjectKey, MemoryObj] = {}
+        for (shapes, dtypes), group_temp_keys in layout_groups.items():
+            layout = serialized_layout_desc(
+                MemoryLayoutDesc(shapes=list(shapes), dtypes=list(dtypes)),
+                self._serde,
+            )
+            results = self._l1_manager.reserve_write(
+                keys=group_temp_keys,
+                is_temporary=[True] * len(group_temp_keys),
+                layout_desc=layout,
+                tag=_L1_WRITE_TAG,
+            )
+            # First pass: collect every key whose reserve_write succeeded.
+            # We must scan the full list (not bail on the first failure)
+            # so a mixed-success result still releases all reserved keys.
+            group_successful: list[ObjectKey] = []
+            for temp_key in group_temp_keys:
+                r = results.get(temp_key)
+                if r is not None and r[0] == L1Error.SUCCESS:
+                    group_successful.append(temp_key)
+                    temp_obj = r[1]
+                    # A successful reservation carries its object.
+                    assert temp_obj is not None
+                    temp_obj_by_key[temp_key] = temp_obj
+            if len(group_successful) != len(group_temp_keys):
+                self._release_write_temps(successful_temp_keys + group_successful)
+                return temp_keys, None
+            successful_temp_keys.extend(group_successful)
+
+        temp_objs = [temp_obj_by_key[temp_key] for temp_key in temp_keys]
         return temp_keys, temp_objs
 
     def _release_write_temps(self, temp_keys: list[ObjectKey]) -> None:
