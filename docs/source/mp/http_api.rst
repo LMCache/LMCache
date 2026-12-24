@@ -1489,6 +1489,10 @@ independent servers can share one device the same way.
 string such as ``"16GiB"``), and optional ``offset`` (non-negative byte count
 or size string, default ``0``): where in the device the mapping starts. A
 range that overlaps one this pool already maps is rejected with ``409``.
+``device_path`` must resolve strictly inside the configured Device-DAX root
+(defaulting to the parent directory of ``--l1-devdax-path``, or overridden via
+``--l1-devdax-root`` / ``root``); paths outside that directory or escaping it
+via ``..`` or symlinks are rejected with ``400``.
 
 **Response** (``200 OK``): ``{"added": <arena>}``.
 
