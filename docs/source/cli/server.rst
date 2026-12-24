@@ -135,6 +135,12 @@ Commonly used flags include:
        GPU memory at retrieve; requires ``--p2p-transfer-engine nixl``,
        excludes ``--enable-p2p-write`` and ``--grpc-server-mode sync``. See
        :ref:`p2p-gpu-direct-borrowing`.
+   * - ``--p2p-serve-local-l2``
+     - Also serve peers from local storage L2, loading a hit into the DRAM L1
+       first (off by default; requires a single L1, so it excludes
+       ``--p2p-load-mode gdr``, and
+       ``--l1-read-ttl-seconds`` above ``--p2p-lookup-timeout`` plus
+       ``--p2p-load-timeout``).
    * - ``--server-module JSON``
      - Import out-of-tree ``DiscoverableModule`` classes. Repeatable.
        See :doc:`/developer_guide/extending_lmcache/server_modules`.

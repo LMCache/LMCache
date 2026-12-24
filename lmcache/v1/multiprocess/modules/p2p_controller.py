@@ -30,6 +30,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
@@ -63,6 +64,12 @@ _MAX_MISSES = 3
 
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+
+# L2 that --p2p-serve-local-l2 serves peers from: storage on this host. Excludes the
+# P2P adapters themselves (a peer's DRAM, REMOTE), so a lookup never recurses.
+_P2P_SERVE_L2_TAGS = MemoryTags(
+    segment=MemorySegment.STORAGE, residency=MemoryResidency.LOCAL
+)
 
 # Keeps peer writes apart from this server's own stores. A peer's commit can
 # arrive after its reservation expired, and must not act on a local store that
@@ -212,6 +219,11 @@ class P2PController(DiscoverableModule, EngineModule):
         coordinator_config: Coordinator connection used for peer discovery.
         instance_id: Stable id of this instance, used to exclude itself from the
             discovered peer set.
+
+    Raises:
+        ValueError: If ``serve_local_l2`` is set on a server with several L1
+            managers, or with an L1 read TTL not above the lookup and load
+            timeouts together.
     """
 
     module_name = "p2p_controller"
@@ -234,6 +246,23 @@ class P2PController(DiscoverableModule, EngineModule):
         coordinator_config: CoordinatorConfig,
         instance_id: str,
     ) -> None:
+        if p2p_config.serve_local_l2 and (
+            len(ctx.storage_manager.describe_l1_memory()) > 1
+        ):
+            # With several L1s an L2 load lands in the adapter's affinity L1,
+            # which may not be the L1 the transfer channel exposes to peers.
+            raise ValueError("--p2p-serve-local-l2 requires a single L1 manager")
+        if p2p_config.serve_local_l2:
+            # A peer's read lock lives from the lookup (which may wait on an
+            # L2 load) to the end of its read, so the TTL must outlast both.
+            _, l1_info = _find_p2p_l1(ctx.storage_manager)
+            read_ttl = l1_info.read_ttl_seconds
+            if read_ttl <= p2p_config.lookup_timeout + p2p_config.load_timeout:
+                raise ValueError(
+                    f"--p2p-serve-local-l2 needs --l1-read-ttl-seconds ({read_ttl}) "
+                    "above --p2p-lookup-timeout plus --p2p-load-timeout "
+                    f"({p2p_config.lookup_timeout} + {p2p_config.load_timeout})"
+                )
         self._ctx = ctx
         self._p2p_config = p2p_config
         self._instance_id = instance_id
@@ -357,8 +386,10 @@ class P2PController(DiscoverableModule, EngineModule):
     ) -> int:
         """Submit a lookup and lock.
 
-        Read-locks every L1-resident key (sparse; gaps allowed), not only
-        the contiguous prefix.
+        Read-locks every key resident in the DRAM L1 (sparse; gaps allowed),
+        not only the contiguous prefix. With ``serve_local_l2``, keys found only in
+        local storage L2 are loaded into the DRAM L1 and locked too, so the
+        result may stay pending until those loads finish.
 
         Args:
             keys: the list of object keys to look up and lock.
@@ -368,26 +399,28 @@ class P2PController(DiscoverableModule, EngineModule):
         Returns:
             A unique task id (int) for querying the lookup status later
         """
-        # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
-        now = time.monotonic()
-        if now - self._last_drop_time >= self._p2p_config.lookup_timeout:
-            self._last_drop_time = now
-            self._drop_abandoned_jobs(now)
+        self._drop_abandoned_jobs()
         with self._job_lock:
             task_id = self._next_task_id
             self._next_task_id += 1
 
         key_groups = _group_keys_by_object_group_and_rank(keys, group_layout_descs)
         if key_groups:
-            # NOTE: only objects already resident in the local DRAM L1 (the L1
-            # registered with the transfer channel) are locked, from no other
-            # L1 and no L2; "full" keeps every resident key, gaps allowed.
+            # NOTE: only objects in the local DRAM L1 (the L1 registered with
+            # the transfer channel) are locked, from no other L1; with
+            # serve_local_l2, keys in local storage L2 are first loaded into that
+            # L1. "full" keeps every found key, gaps allowed.
             handle = self._ctx.storage_manager.submit_prefetch_task(
                 PrefetchTaskSpec(
                     key_groups=key_groups,
                     fetching_policy="full",
                     allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-                    allowed_l2_memory_tags=frozenset(),
+                    allowed_l2_memory_tags=(
+                        frozenset({_P2P_SERVE_L2_TAGS})
+                        if self._p2p_config.serve_local_l2
+                        else frozenset()
+                    ),
+                    priority=PrefetchPriority.PEER,
                 ),
                 external_request_id=f"p2p-{task_id}",
             )
@@ -450,7 +483,7 @@ class P2PController(DiscoverableModule, EngineModule):
 
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
-            # Still in progress (only possible once L2 prefetch is enabled).
+            # Still loading from L2 (serve_local_l2); the peer asks again.
             return None
 
         addresses = self._build_addresses(job, result.hit_cells)
@@ -569,17 +602,17 @@ class P2PController(DiscoverableModule, EngineModule):
         owner, _ = _find_p2p_l1(self._ctx.storage_manager)
         return owner
 
-    def _drop_abandoned_jobs(self, now: float) -> None:
-        """Drop finished jobs older than the lookup timeout, draining results.
-
-        Args:
-            now: ``time.monotonic()`` at the call; jobs submitted more than
-                one lookup timeout before it are abandoned.
+    def _drop_abandoned_jobs(self) -> None:
+        """Drop jobs older than the lookup timeout and release their locks.
 
         Note:
-            Read locks are left to the L1 read TTL; unlocking after expiry
-            could release a later reader's lock.
+            Scans at most once per lookup timeout. A job still loading is
+            dropped too: its prefetch releases every lock when it ends.
         """
+        now = time.monotonic()
+        if now - self._last_drop_time < self._p2p_config.lookup_timeout:
+            return
+        self._last_drop_time = now
         cutoff = now - self._p2p_config.lookup_timeout
         with self._job_lock:
             stale = [
@@ -587,20 +620,11 @@ class P2PController(DiscoverableModule, EngineModule):
                 for task_id, job in self._jobs.items()
                 if job.submitted_at < cutoff
             ]
-            jobs = [(task_id, self._jobs.pop(task_id)) for task_id in stale]
-        unfinished: list[tuple[int, _P2PLookupJob]] = []
-        for task_id, job in jobs:
-            if self._ctx.storage_manager.query_prefetch_status(job.handle) is None:
-                unfinished.append((task_id, job))
+            jobs = [self._jobs.pop(task_id) for task_id in stale]
+        for job in jobs:
+            self._ctx.storage_manager.abandon_prefetch_task(job.handle)
         if jobs:
-            logger.debug(
-                "Dropped %d abandoned P2P lookup jobs (%d still running)",
-                len(jobs) - len(unfinished),
-                len(unfinished),
-            )
-        if unfinished:
-            with self._job_lock:
-                self._jobs.update(unfinished)
+            logger.debug("Dropped %d abandoned P2P lookup jobs", len(jobs))
 
     def _build_addresses(
         self,
@@ -658,6 +682,8 @@ class P2PController(DiscoverableModule, EngineModule):
         Returns:
             A summary of the cycle's resulting state and adapter changes.
         """
+        # Also here: without new peer lookups nothing else would scan.
+        self._drop_abandoned_jobs()
         try:
             instances = self._fetch_instances()
         except httpx.TimeoutException:

@@ -261,9 +261,14 @@ PrefetchTaskSpec(
 P2P serving passes `allowed_l1_memory_tags=frozenset({(DRAM, LOCAL)})` and
 `allowed_l2_memory_tags=frozenset()`: a peer lookup only locks what this node
 already holds in its DRAM L1, the L1 registered with the transfer channel, and
-never recurses into this node's L2 adapters (including its own P2P adapters). Serving peers from local L2 is a
-follow-up: it moves P2P lookups onto the asynchronous L2 path, which interacts
-with the requester-side lookup timeouts.
+never recurses into this node's L2 adapters (including its own P2P adapters).
+With `--p2p-serve-local-l2` it passes
+`allowed_l2_memory_tags=frozenset({(STORAGE, LOCAL)})` instead: a key held only in local storage L2 is loaded into L1 and
+locked, and the peer's `p2p_query_lookup_results` returns `None` (pending)
+until the load finishes; the requester re-polls within its lookup timeout. The
+P2P adapters are `(DRAM, REMOTE)`, so the lookup still never recurses. The flag
+requires a single L1, because an L2 load lands in the adapter's affinity L1,
+which with several L1s may not be the one the transfer channel exposes.
 
 ## Delete targeting
 
