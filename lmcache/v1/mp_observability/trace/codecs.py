@@ -37,6 +37,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
     PrefetchLockMode,
+    PrefetchPriority,
     PrefetchTaskSpec,
 )
 
@@ -239,10 +240,13 @@ def _dec_torch_dtype(name: str) -> torch.dtype:
 
 
 def _enc_attn_window(d: AttnWindowDesc) -> dict[str, object]:
-    return {
+    encoded: dict[str, object] = {
         "num_chunks_in_sw": list(d.num_chunks_in_sw),
         "world_size": d.world_size,
     }
+    if d.group_kinds:
+        encoded["group_kinds"] = list(d.group_kinds)
+    return encoded
 
 
 def _dec_attn_window(raw: dict[str, Any] | list[int]) -> AttnWindowDesc:
@@ -251,6 +255,7 @@ def _dec_attn_window(raw: dict[str, Any] | list[int]) -> AttnWindowDesc:
     return AttnWindowDesc(
         num_chunks_in_sw=list(raw["num_chunks_in_sw"]),
         world_size=raw.get("world_size", 1),
+        group_kinds=tuple(raw.get("group_kinds", ())),
     )
 
 
@@ -316,6 +321,8 @@ def _enc_prefetch_task_spec(s: PrefetchTaskSpec) -> dict[str, Any]:
         "lock_mode": encode_value(s.lock_mode),
         "allowed_l1_memory_tags": _enc_allowed_tags(s.allowed_l1_memory_tags),
         "allowed_l2_memory_tags": _enc_allowed_tags(s.allowed_l2_memory_tags),
+        "priority": s.priority.name,
+        "held_bytes": s.held_bytes,
     }
 
 
@@ -326,6 +333,8 @@ def _dec_prefetch_task_spec(d: dict[str, Any]) -> PrefetchTaskSpec:
         lock_mode=decode_value(d["lock_mode"]),
         allowed_l1_memory_tags=_dec_allowed_tags(d["allowed_l1_memory_tags"]),
         allowed_l2_memory_tags=_dec_allowed_tags(d["allowed_l2_memory_tags"]),
+        priority=PrefetchPriority[d.get("priority", PrefetchPriority.NORMAL.name)],
+        held_bytes=d.get("held_bytes", 0),
     )
 
 
