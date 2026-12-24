@@ -184,7 +184,7 @@ class MetadataPersister(MetricSource):
         """
         try:
             document = json.loads(raw)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise MetadataFormatError(f"not JSON: {e}") from e
         if not isinstance(document, dict):
             raise MetadataFormatError(f"holds a {type(document).__name__}")
