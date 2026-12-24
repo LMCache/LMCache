@@ -1,7 +1,9 @@
 # Store Policy
 
 `lmcache/v1/distributed/storage_controllers/store_policy.py`,
-`lmcache/v1/distributed/storage_controllers/p2p_store_policy.py`
+`lmcache/v1/distributed/storage_controllers/deferred_store_policy.py`,
+`lmcache/v1/distributed/storage_controllers/p2p_store_policy.py`,
+`lmcache/v1/distributed/storage_controllers/second_hit_store_policy.py`
 
 A store policy answers two questions for the `StoreController` after an
 object has been written to L1:
@@ -10,7 +12,15 @@ object has been written to L1:
 2. `select_l1_deletions(keys, adapter)`: after `adapter` stored `keys`
    successfully, which of them leave L1.
 
-The store flow around these two calls is described in
+A policy that defers initial L1 writes and re-evaluates L1-resident keys on
+subsequent read-hit accesses subclasses `DeferredStorePolicy(StorePolicy)` and
+implements a third method:
+
+3. `select_access_targets(keys, adapters)`: which remaining unrouted L2
+   adapters get L1-resident deferred keys that just received a real cache-hit
+   access.
+
+The store flow around these calls is described in
 [`l2_adapters/overall.md`](../l2_adapters/overall.md#storecontroller).
 
 ## Interface
@@ -46,6 +56,7 @@ that controller's loop thread, so a policy may keep plain (unlocked) state.
 | `default` | `DefaultStorePolicy` | every key to every adapter | none |
 | `skip_l1` | `BufferOnlyStorePolicy` | every key to every adapter | every key, after any successful store |
 | `p2p` | `P2PStorePolicy` | see below | keys stored into a peer |
+| `second_hit` | `SecondHitStorePolicy` | keys on their second observation (in-L1 reuse or ghost-history hit) to every adapter | none |
 
 Select one with `--l2-store-policy`. A new policy is a module in
 `storage_controllers/` that calls `register_store_policy(name, cls)` at
@@ -120,3 +131,103 @@ adapter config because that is the only per-adapter data a policy receives.
 `--l2-store-policy` is `default`. With another policy chosen explicitly, that
 policy decides what goes to peers and the threshold does not apply. The two
 selections are independent: each replaces only a policy left at `default`.
+
+## `SecondHitStorePolicy`
+
+Applies the S3-FIFO / 2Q flash-admission principle to LMCache's tiered storage
+so one-hit long-document scans do not amplify writes or congest L2 write queues
+(for example NVMe/SSD/disk backends):
+
+```
+L1 write (1st time) ──► select_store_targets records identity in ghost history,
+                         returns {} (deferred in L1)
+                         │
+                         ├─► never accessed before L1 eviction ─► 0 L2 bytes written
+                         │     │
+                         │     └─► rewritten later while still in ghost history
+                         │           ─► select_store_targets admits to L2 immediately
+                         │
+                         └─► real cache-hit access in L1 (PrefetchController L1 hit
+                             or LookupModule GPU-covered prefix touch)
+                               ─► StoreController calls select_access_targets
+                                  with unrouted active adapters only
+                               ─► admitted to L2 regardless of ghost window size;
+                                  cleared from deferred set
+```
+
+Select it with `--l2-store-policy second_hit`.
+
+### Deferred Access Re-evaluation via `DeferredStorePolicy`
+
+Policies that opt into deferred L1 access re-evaluation subclass
+`DeferredStorePolicy(StorePolicy)` (`deferred_store_policy.py`). This preserves
+the frozen `StorePolicy` interface and keeps write-only policies (`default`,
+`skip_l1`, `p2p`) completely unaffected:
+
+- **Zero overhead for write-only policies:** When the policy does not implement
+  `DeferredStorePolicy`, `StoreController` installs the plain `StoreListener`
+  whose `on_l1_keys_accessed` is a no-op (no lock, no list copy, no eventfd
+  wakeup) and never populates `_deferred_adapters`. `P2PStorePolicy`'s
+  single-peer routing and below-threshold local retention are therefore 100%
+  untouched.
+- **Maintenance vs. cache-hit touches (`MAINTENANCE_TOUCH_ATTRIBUTE`):**
+  `LookupModule.end_session()` touches every chunk of a finished request (even
+  freshly written cold chunks) solely to preserve LRU prefix eviction order. It
+  tags those keys with `MAINTENANCE_TOUCH_ATTRIBUTE = True` in
+  `extra_attributes`. Eviction policies still refresh recency, while
+  `StoreController`'s access-tracking listener ignores maintenance touches so
+  single-request cold scans write 0 bytes to L2. Genuine cache-hit touches
+  (`PrefetchController` L1 hits and `LookupModule.lookup` engine-covered prefix
+  touches) do not set the flag and trigger deferred promotion.
+- **Per-key causal order & lifecycle hygiene:**
+  - The internal access-tracking listener stores accessed keys in an
+    insertion-ordered deduplicated map, discards any earlier access of a key
+    when a fresh `on_l1_keys_write_finished` arrives in the same poll round,
+    prunes deleted keys from both pending writes and accesses, and guards
+    notifier calls against post-`close()` callbacks.
+  - On each deferred access, `StoreController` queues keys under the same
+    in-flight budget discipline and calls
+    `select_access_targets(group, remaining_descriptors)` with **only** the
+    active adapters that have not yet received a store for those keys.
+  - Dynamically attaching an adapter (`add_adapter`) adds the new adapter ID to
+    existing resident deferred entries; removing an adapter, deleting a key
+    from L1, rewriting a key, or stopping the controller clears stale entries
+    so memory stays bounded by resident L1 keys.
+
+### Policy State and Semantics
+
+- **Ghost history:** `SecondHitStorePolicy` keeps an `OrderedDict` of
+  `ObjectKeyIdentity` entries bounded to `max_history_entries` (default
+  `262_144`). Because `StorePolicy` methods run exclusively on the owning
+  `StoreController`'s loop thread, this structure needs no lock.
+- **`select_store_targets(keys, adapters)` (initial L1 write):**
+  - Returns `{}` immediately when `keys` or `adapters` is empty.
+  - Deduplicates repeated identities within a single call so one batch counts
+    as at most one observation per identity.
+  - For each distinct `key.identity`:
+    - If already in the ghost history (post-eviction re-write), refreshes its
+      recency (`move_to_end`) and admits `key` to every adapter in `adapters`.
+    - Otherwise inserts `key.identity` into the ghost history (evicting the
+      oldest entry when full) and declines admission on this write.
+- **`select_access_targets(keys, adapters)` (L1-resident cache-hit access):**
+  - Returns `{}` when `keys` or `adapters` is empty.
+  - Deduplicates repeated identities within the call, records/refreshes each
+    identity in the ghost history, and admits every key to every adapter in
+    `adapters` regardless of whether its ghost entry was evicted while resident
+    in L1.
+- **`select_l1_deletions(keys, adapter)`:** always returns `[]`, keeping hot
+  reused objects in L1.
+
+### Workload Evaluation
+
+On a mixed 20% reused / 80% one-hit scan workload (200 chunks at 512 KiB each =
+100 MiB total L1 writes: 10 multi-turn sessions of 4 chunks interleaved with 10
+one-time long-document scans of 16 chunks, evaluated with `DramL1Manager`,
+`StoreController`, and `MockL2Adapter`):
+
+| L2 Capacity | Policy | L2 Bytes Written | Write Reduction | L2 Store Tasks | Hot L2 Hit Rate (post-L1 eviction) |
+|---|---|---|---|---|---|
+| 256 MiB (unconstrained) | `default` | 100.0 MiB (104,857,600 B) | — | 20 | 100.0% (40/40) |
+| 256 MiB (unconstrained) | `second_hit` | 20.0 MiB (20,971,520 B) | **80.0%** | 10 | **100.0%** (40/40) |
+| 32 MiB (capacity-bound) | `default` | 100.0 MiB (104,857,600 B) | — | 20 | 40.0% (16/40) |
+| 32 MiB (capacity-bound) | `second_hit` | 20.0 MiB (20,971,520 B) | **80.0%** | 10 | **100.0%** (40/40) |
