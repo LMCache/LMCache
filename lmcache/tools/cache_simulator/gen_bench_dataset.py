@@ -300,30 +300,34 @@ def run_gen_dataset(args: argparse.Namespace) -> None:
     loads the tokenizer, calls :func:`gen_bench_dataset`, and prints a
     summary.
 
+    Invalid timestamps stop the command before loading the tokenizer.
+
     Args:
         args: Parsed CLI namespace produced by a parser that was populated
             with :func:`add_gen_dataset_arguments`.
     """
-    # Lazy imports — keeps CLI startup fast
-    # Third Party
-    from transformers import AutoTokenizer
-
     # First Party
     from lmcache.tools.cache_simulator.simulator import load_lookup_events
 
     # ---- Load events -------------------------------------------------------
     print(f"Loading events from: {[str(p) for p in args.input]}", flush=True)
-    events = load_lookup_events(
-        args.input,
-        model=args.model,
-        max_samples=args.max_samples,
-    )
+    try:
+        events = load_lookup_events(
+            args.input,
+            model=args.model,
+            max_samples=args.max_samples,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if not events:
         print("No events found — nothing to write.", file=sys.stderr)
         sys.exit(1)
     print(f"Loaded {len(events):,} events.", flush=True)
 
     # ---- Load tokenizer ----------------------------------------------------
+    # Third Party
+    from transformers import AutoTokenizer
+
     print(f"Loading tokenizer: {args.tokenizer}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
 

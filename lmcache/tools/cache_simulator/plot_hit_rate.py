@@ -132,13 +132,20 @@ def run_sweep(args: argparse.Namespace) -> None:
     capacity PNG.  Called by both the module ``main()`` and by
     :class:`~lmcache.cli.commands.tool.ToolCommand`.
 
+    Invalid timestamps stop the command before sweeping capacities.
+
     Args:
         args: Parsed CLI arguments.  Must have the attributes registered by
             :func:`add_sweep_arguments`.
     """
     paths = [Path(p) for p in args.input]
     print(f"Loading lookup events from {[str(p) for p in paths]} …")
-    events = load_lookup_events(paths, model=args.model, max_samples=args.max_samples)
+    try:
+        events = load_lookup_events(
+            paths, model=args.model, max_samples=args.max_samples
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     print(f"Loaded {len(events):,} event(s)\n")
 
     if not events:

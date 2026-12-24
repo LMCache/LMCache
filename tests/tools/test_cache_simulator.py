@@ -4,6 +4,8 @@
 # Standard
 from pathlib import Path
 import json
+import subprocess
+import sys
 import tempfile
 
 # Third Party
@@ -19,6 +21,7 @@ from lmcache.tools.cache_simulator.simulator import (
     simulate,
     simulate_capacity_sweep,
 )
+from tests.import_utils import lmcache_subprocess_env
 
 # ---------------------------------------------------------------------------
 # LRUCacheFast
@@ -292,6 +295,78 @@ class TestLoadLookupEvents:
         events = load_lookup_events([path], max_samples=3)
         assert len(events) == 3
         path.unlink()
+
+    @pytest.mark.parametrize(
+        "value, limit",
+        [
+            ("NaN", None),
+            ("NaN", 1),
+            ("1e999", 1),
+            ("null", None),
+            ("true", None),
+            ('"1"', None),
+        ],
+    )
+    def test_invalid_timestamp(
+        self, tmp_path: Path, value: str, limit: int | None
+    ) -> None:
+        """Report the physical line even if the sample is already full."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            f'{{"timestamp": 0}}\n\n{{"timestamp": 1}}\n{{"timestamp": {value}}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=r"events\.jsonl:4: .*timestamp"):
+            load_lookup_events([path], max_samples=limit)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["simulate", "--cache-capacity-gib", "1"],
+            ["sweep"],
+            ["gen-dataset", "--tokenizer", "."],
+        ],
+    )
+    def test_cli_reports_invalid_timestamp(
+        self, tmp_path: Path, command: list[str]
+    ) -> None:
+        """Report the offending line without overwriting a previous run."""
+        path = tmp_path / "events.jsonl"
+        path.write_text('{"timestamp": 1}\n{"timestamp": NaN}\n', encoding="utf-8")
+        output = tmp_path / "report"
+        output.write_bytes(b"previous")
+        cli = [sys.executable, "-m", "lmcache.cli.main", "tool", "cache-simulator"]
+        result = subprocess.run(
+            [*cli, *command, "-i", str(path), "-n", "1", "-o", str(output)],
+            env=lmcache_subprocess_env(),
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 1, result.stderr
+        assert f"{path}:2:" in result.stderr and "timestamp" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert output.read_bytes() == b"previous"
+
+    def test_timestamp_after_model_filter(self, tmp_path: Path) -> None:
+        """Only validate timestamps of matching events and leave their fields intact."""
+        path = tmp_path / "events.jsonl"
+        events = [
+            {"model_name": "A", "timestamp": 10**400},
+            {"model_name": "A"},
+            {"model_name": "A", "timestamp": -0.0},
+        ]
+        path.write_text(
+            '{"model_name": "B", "timestamp": NaN}\n'
+            + "".join(json.dumps(row) + "\n" for row in events),
+            encoding="utf-8",
+        )
+        assert load_lookup_events([path], model="A") == [
+            events[1],
+            events[2],
+            events[0],
+        ]
 
     def test_skips_malformed_lines(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, dir="/tmp")
