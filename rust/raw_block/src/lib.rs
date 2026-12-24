@@ -114,6 +114,31 @@ impl IoUringWrapper {
         }
     }
 
+    fn ring_state(&self) -> (usize, bool) {
+        match self {
+            Self::Standard(ring) => {
+                let mut ring = ring.lock().unwrap();
+                let sq_len = {
+                    let mut sq = ring.submission();
+                    sq.sync();
+                    sq.len()
+                };
+                let cq_empty = ring.completion().is_empty();
+                (sq_len, cq_empty)
+            }
+            Self::Big(ring) => {
+                let mut ring = ring.lock().unwrap();
+                let sq_len = {
+                    let mut sq = ring.submission();
+                    sq.sync();
+                    sq.len()
+                };
+                let cq_empty = ring.completion().is_empty();
+                (sq_len, cq_empty)
+            }
+        }
+    }
+
     fn cancel_submitted(&self) -> io::Result<()> {
         let timeout = Some(io_uring::types::Timespec::new().sec(1));
         let cancel = io_uring::types::CancelBuilder::any();
@@ -742,6 +767,27 @@ impl IoCompletion {
         }
         guard.take().unwrap()
     }
+
+    #[cfg(test)]
+    fn wait_timeout(&self, timeout: Duration) -> Option<PyResult<()>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .result
+            .lock()
+            .expect("IoCompletion: mutex poisoned in wait_timeout()");
+        while guard.is_none() {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (g, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .expect("IoCompletion: condition variable wait_timeout failed");
+            guard = g;
+            if wait_res.timed_out() && guard.is_none() {
+                return None;
+            }
+        }
+        guard.take()
+    }
 }
 
 // Convert a batch's completion objects into a success bitmap and sparse errors.
@@ -967,7 +1013,7 @@ struct IoSubmission {
 }
 
 fn enqueue_if_running(
-    queue: &Mutex<Vec<IoSubmission>>,
+    queue: &Mutex<VecDeque<IoSubmission>>,
     shutdown: &AtomicBool,
     in_flight: &AtomicU64,
     submission: IoSubmission,
@@ -977,17 +1023,83 @@ fn enqueue_if_running(
         return Err(PyRuntimeError::new_err("io_uring worker stopped"));
     }
     in_flight.fetch_add(1, Ordering::Relaxed);
-    queue.push(submission);
+    queue.push_back(submission);
     Ok(())
 }
 
-fn stop_submissions(queue: &Mutex<Vec<IoSubmission>>, shutdown: &AtomicBool) {
+fn enqueue_batch_if_running(
+    queue: &Mutex<VecDeque<IoSubmission>>,
+    shutdown: &AtomicBool,
+    in_flight: &AtomicU64,
+    submissions: Vec<IoSubmission>,
+) -> PyResult<()> {
+    let mut queue = queue.lock().unwrap();
+    if shutdown.load(Ordering::Relaxed) {
+        return Err(PyRuntimeError::new_err("io_uring worker stopped"));
+    }
+    in_flight.fetch_add(submissions.len() as u64, Ordering::Relaxed);
+    queue.extend(submissions);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_batch_with_tracking(
+    batch_id: u64,
+    submissions: Vec<IoSubmission>,
+    comps: Vec<Arc<IoCompletion>>,
+    queue: &Mutex<VecDeque<IoSubmission>>,
+    shutdown: &AtomicBool,
+    in_flight_count: &AtomicU64,
+    batch_in_flight: &Mutex<HashMap<u64, BatchTracking>>,
+    batched_completions: &Mutex<HashMap<u64, Vec<Arc<IoCompletion>>>>,
+    batch_ready: &UringNotify,
+) {
+    debug_assert_eq!(submissions.len(), comps.len());
+    if submissions.is_empty() {
+        return;
+    }
+    let batch_len = submissions.len() as u64;
+    // Register completions and reserve the full batch in-flight count before
+    // exposing submissions to the worker so completions are visible even if
+    // the worker finishes immediately.
+    {
+        let mut completions = batched_completions.lock().unwrap();
+        completions
+            .entry(batch_id)
+            .or_default()
+            .extend(comps.iter().cloned());
+    }
+    {
+        let batch_map = batch_in_flight.lock().unwrap();
+        if let Some((batch_count, _)) = batch_map.get(&batch_id) {
+            batch_count.fetch_add(batch_len, Ordering::Relaxed);
+        }
+    }
+    match enqueue_batch_if_running(queue, shutdown, in_flight_count, submissions) {
+        Ok(()) => {
+            batch_ready.signal_producer();
+        }
+        Err(_) => {
+            for comp in &comps {
+                comp.set(Err(PyRuntimeError::new_err("io_uring worker stopped")));
+            }
+            let batch_map = batch_in_flight.lock().unwrap();
+            if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
+                if batch_count.fetch_sub(batch_len, Ordering::Relaxed) == batch_len {
+                    batch_cvar.notify_all();
+                }
+            }
+        }
+    }
+}
+
+fn stop_submissions(queue: &Mutex<VecDeque<IoSubmission>>, shutdown: &AtomicBool) {
     let _queue = queue.lock().unwrap();
     shutdown.store(true, Ordering::Relaxed);
 }
 
 fn fail_submissions(
-    queue: &Mutex<Vec<IoSubmission>>,
+    queue: &Mutex<VecDeque<IoSubmission>>,
     shutdown: &AtomicBool,
     worker_error: &Mutex<Option<String>>,
     error: io::Error,
@@ -1227,7 +1339,7 @@ mod submission_lifecycle_tests {
 
     #[test]
     fn stopped_queue_rejects_without_lifecycle_updates() {
-        let queue = Mutex::new(Vec::new());
+        let queue = Mutex::new(VecDeque::new());
         let shutdown = AtomicBool::new(false);
         let in_flight = AtomicU64::new(0);
         stop_submissions(&queue, &shutdown);
@@ -1240,7 +1352,7 @@ mod submission_lifecycle_tests {
     #[test]
     fn stop_and_enqueue_have_a_single_admission_boundary() {
         for _ in 0..64 {
-            let queue = Mutex::new(Vec::new());
+            let queue = Mutex::new(VecDeque::new());
             let shutdown = AtomicBool::new(false);
             let in_flight = AtomicU64::new(0);
             let barrier = Barrier::new(2);
@@ -1304,7 +1416,7 @@ struct RawBlockDevice {
     // Uses wrapper to support both standard and big entries for kernel compatibility
     ring: Option<IoUringWrapper>,
     // Queue for sending I/O requests from Python to worker thread
-    queue: Option<Arc<Mutex<Vec<IoSubmission>>>>,
+    queue: Option<Arc<Mutex<VecDeque<IoSubmission>>>>,
     // Background worker thread handle
     worker: Option<thread::JoinHandle<()>>,
     // Shutdown signal for worker thread
@@ -1490,7 +1602,7 @@ impl RawBlockDevice {
                     IoUringWrapper::Standard(std_ring)
                 }
             };
-            let queue = Arc::new(Mutex::new(Vec::<IoSubmission>::new()));
+            let queue = Arc::new(Mutex::new(VecDeque::<IoSubmission>::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let batch_ready = Arc::new(notify);
             let in_flight_count = Arc::new(AtomicU64::new(0));
@@ -1829,7 +1941,7 @@ impl RawBlockDevice {
                                             } else {
                                                 in_flight.remove(&user_data);
                                                 let mut queue = queue_clone.lock().unwrap();
-                                                queue.push(sub);
+                                                queue.push_front(sub);
                                             }
                                             continue;
                                         }
@@ -1922,7 +2034,7 @@ impl RawBlockDevice {
                                             } else {
                                                 in_flight.remove(&user_data);
                                                 let mut queue = queue_clone.lock().unwrap();
-                                                queue.push(sub);
+                                                queue.push_front(sub);
                                             }
                                             continue;
                                         }
@@ -1951,66 +2063,28 @@ impl RawBlockDevice {
                             continue;
                         }
 
-                        // Block on epoll only if there's truly nothing pending. The empty +
-                        // shutdown checks short-circuit so we don't sleep when a producer or
-                        // do_close() already left work for us. Race-free against a late
-                        // signal_producer(): eventfd is a counter, so a wake-up between the
-                        // check and wait() is buffered, not lost.
-                        if pending.is_empty() && !in_flight.is_empty() {
-                            let _ = ring_clone.submit();
-                        }
-                        if !shutdown_clone.load(Ordering::Relaxed)
-                            && pending.is_empty()
-                            && queue_clone.lock().unwrap().is_empty()
-                        {
-                            batch_ready_clone.wait(None);
-                        }
-
-                        let mut q = queue_clone.lock().unwrap();
-                        if !q.is_empty() {
-                            // Take all pending requests from our queue and submit them to io_uring.
-                            //
-                            // - Remove all pending requests from queue
-                            // - Check how much space is available in the ring (max 256 entries)
-                            // - If batch is larger than available space, put excess back in queue
-                            // - Increment in_flight_count for each request we're about to submit
-                            // - Build SQE (Submission Queue Entry) for each request
-                            // - Push SQEs to the ring
-                            // - Call submit() to send them to the kernel
-                            //
-                            // Fixed Buffer Support:
-                            // - If the buffer was pre-registered with register_fixed_buffers(),
-                            //   we use ReadFixed/WriteFixed for true zero-copy I/O
-                            // - Otherwise we use regular Read/Write with user-space pointers
-                            let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
-                            let batch_len = batch.len();
-
-                            // Submitted SQEs disappear from the SQ before completing.
-                            // Keep their CQ capacity reserved until they are reaped.
-                            ring_clone.submission_sync();
-                            let available = submission_capacity(
-                                ring_size,
-                                in_flight.len(),
-                                ring_clone.submission_len(),
-                            );
-                            let to_submit_count = std::cmp::min(available, batch_len);
-
-                            if to_submit_count < batch_len {
-                                let remaining: Vec<_> = batch[to_submit_count..].to_vec();
-                                if !remaining.is_empty() {
-                                    q.extend(remaining);
+                        // Dequeue only up to the currently available ring capacity so a full
+                        // ring never takes/clones the backlog or contends with producers.
+                        let (sq_len, _) = ring_clone.ring_state();
+                        let available = submission_capacity(ring_size, in_flight.len(), sq_len);
+                        if available > 0 {
+                            let batch: Vec<IoSubmission> = {
+                                let mut q = queue_clone.lock().unwrap();
+                                if q.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    let to_submit_count = available.min(q.len());
+                                    q.drain(..to_submit_count).collect()
                                 }
-                            }
+                            };
 
-                            drop(q);
-
-                            for sub in batch.iter().take(to_submit_count) {
+                            for sub in batch {
                                 let user_data = next_user_data;
                                 next_user_data = next_user_data.wrapping_add(1);
-                                match build_and_submit_sqe(&ring_clone, sub, user_data) {
+                                match build_and_submit_sqe(&ring_clone, &sub, user_data) {
                                     Ok(()) => {
                                         pending.push_back(user_data);
-                                        in_flight.insert(user_data, sub.clone());
+                                        in_flight.insert(user_data, sub);
                                     }
                                     Err(error) => {
                                         sub.completion.set(Err(error));
@@ -2023,9 +2097,8 @@ impl RawBlockDevice {
                                     }
                                 }
                             }
-                        } else {
-                            drop(q);
                         }
+
                         if !pending.is_empty() {
                             let result = submit_pending(&ring_clone, &mut pending);
                             if let Err(error) =
@@ -2039,6 +2112,27 @@ impl RawBlockDevice {
                                 );
                             }
                         }
+
+                        // Block on epoll when no further submission progress can be made right now:
+                        // either the ring has no free capacity (must wait for a CQE to retire an
+                        // in-flight request) or the producer queue is empty (must wait for a new
+                        // producer push or CQE). Every SQE (including short-I/O resubmissions) is
+                        // tracked in `pending` and flushed above, and the ring uses default
+                        // interrupt-driven completion (no IOPOLL/COOP_TASKRUN/DEFER_TASKRUN), so
+                        // when `pending` is empty all submitted work will notify `cq_efd` without
+                        // an extra `submit()`. Inspecting `ring_state()` under one lock avoids
+                        // sleeping if a CQE landed after the top-of-loop drain, and eventfd
+                        // counters preserve any wake-up arriving across the check/wait boundary.
+                        if !shutdown_clone.load(Ordering::Relaxed) && pending.is_empty() {
+                            let (sq_len, cq_empty) = ring_clone.ring_state();
+                            if cq_empty {
+                                let ring_full =
+                                    submission_capacity(ring_size, in_flight.len(), sq_len) == 0;
+                                if ring_full || queue_clone.lock().unwrap().is_empty() {
+                                    batch_ready_clone.wait(None);
+                                }
+                            }
+                        }
                     }
 
                     // SHUTDOWN: Wake up all waiting Python threads
@@ -2047,7 +2141,7 @@ impl RawBlockDevice {
                         let mut q = queue_clone
                             .lock()
                             .expect("Worker: queue mutex poisoned during shutdown");
-                        while let Some(mut sub) = q.pop() {
+                        while let Some(mut sub) = q.pop_front() {
                             let batch_id = sub.batch_id;
                             let _ = sub.bounce.take();
                             sub.completion.set(Err(PyRuntimeError::new_err(
@@ -2581,8 +2675,14 @@ impl RawBlockDevice {
         let batched_buffer_objs_cleanup = Arc::clone(&self.batched_buffer_objs);
 
         // Release the GIL while submitting I/O operations
+        let shutdown = Arc::clone(
+            self.shutdown
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("io_uring worker stopped"))?,
+        );
         let res = py.allow_threads(move || {
-            let mut submissions: Vec<(IoSubmission, Arc<IoCompletion>)> = Vec::with_capacity(n);
+            let mut submissions: Vec<IoSubmission> = Vec::with_capacity(n);
+            let mut comps: Vec<Arc<IoCompletion>> = Vec::with_capacity(n);
 
             // Prepare all requests, bounce buffers (if needed) and collect submission data.
             for i in 0..n {
@@ -2638,42 +2738,24 @@ impl RawBlockDevice {
                     nvme_cmd_data,
                 };
 
-                submissions.push((sub, comp));
+                submissions.push(sub);
+                comps.push(comp);
             }
 
-            for (sub, comp) in submissions {
-                // Increment per-batch in-flight count
-                {
-                    let batch_map = batch_in_flight.lock().unwrap();
-                    if let Some((batch_count, _)) = batch_map.get(&batch_id) {
-                        batch_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                {
-                    if let Err(error) = enqueue_if_running(
-                        &queue,
-                        self.shutdown.as_ref().expect("shutdown must exist"),
-                        &in_flight_count,
-                        sub,
-                    ) {
-                        comp.set(Err(error));
-                        let batch_map = batch_in_flight.lock().unwrap();
-                        if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
-                            if batch_count.fetch_sub(1, Ordering::Relaxed) == 1 {
-                                batch_cvar.notify_all();
-                            }
-                        }
-                    }
-                }
-                batch_ready.signal_producer();
-
-                // Store completion for error checking in wait_iouring
-                {
-                    let mut completions = batched_completions.lock().unwrap();
-                    let batch_completions = completions.entry(batch_id).or_default();
-                    batch_completions.push(comp);
-                }
-            }
+            // Record completions and reserve the full batch in-flight count once before
+            // exposing the batch to the worker, then enqueue all submissions and signal
+            // the worker once so io_uring receives the whole batch together.
+            enqueue_batch_with_tracking(
+                batch_id,
+                submissions,
+                comps,
+                &queue,
+                &shutdown,
+                &in_flight_count,
+                &batch_in_flight,
+                &batched_completions,
+                &batch_ready,
+            );
             Ok::<(), PyErr>(())
         });
 
@@ -3230,8 +3312,14 @@ impl RawBlockDevice {
         let batched_buffer_objs_cleanup = Arc::clone(&self.batched_buffer_objs);
 
         // Release the GIL while submitting I/O operations
+        let shutdown = Arc::clone(
+            self.shutdown
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("io_uring worker stopped"))?,
+        );
         let res = py.allow_threads(move || {
-            let mut submissions: Vec<(IoSubmission, Arc<IoCompletion>)> = Vec::with_capacity(n);
+            let mut submissions: Vec<IoSubmission> = Vec::with_capacity(n);
+            let mut comps: Vec<Arc<IoCompletion>> = Vec::with_capacity(n);
 
             // Per-item bounce decision mirrors `read_uring`.
             let needs_align = use_odirect || use_uring_cmd;
@@ -3305,43 +3393,21 @@ impl RawBlockDevice {
                     nvme_cmd_data: nvme_cmd_data.clone(),
                 };
 
-                submissions.push((sub, comp));
+                submissions.push(sub);
+                comps.push(comp);
             }
 
-            for (sub, comp) in submissions {
-                // Increment per-batch in-flight count
-                {
-                    let batch_map = batch_in_flight.lock().unwrap();
-                    if let Some((batch_count, _)) = batch_map.get(&batch_id) {
-                        batch_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-
-                {
-                    if let Err(error) = enqueue_if_running(
-                        &queue,
-                        self.shutdown.as_ref().expect("shutdown must exist"),
-                        &in_flight_count,
-                        sub,
-                    ) {
-                        comp.set(Err(error));
-                        let batch_map = batch_in_flight.lock().unwrap();
-                        if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
-                            if batch_count.fetch_sub(1, Ordering::Relaxed) == 1 {
-                                batch_cvar.notify_all();
-                            }
-                        }
-                    }
-                }
-                batch_ready.signal_producer();
-
-                // Store completion for error checking in wait_iouring
-                {
-                    let mut completions = batched_completions.lock().unwrap();
-                    let batch_completions = completions.entry(batch_id).or_default();
-                    batch_completions.push(comp);
-                }
-            }
+            enqueue_batch_with_tracking(
+                batch_id,
+                submissions,
+                comps,
+                &queue,
+                &shutdown,
+                &in_flight_count,
+                &batch_in_flight,
+                &batched_completions,
+                &batch_ready,
+            );
             Ok::<(), PyErr>(())
         });
 
