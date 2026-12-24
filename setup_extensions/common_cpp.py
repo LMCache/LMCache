@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Common C++ extension builders shared by all backends.
 
-These extensions (lmcache_native, Redis, filesystem)
-are always compiled regardless of which backend is selected.
+The full distribution builds these extensions (lmcache_native, Redis,
+filesystem) regardless of hardware backend. The client distribution builds
+only lmcache_native.
 """
 
 # Standard
@@ -81,6 +82,22 @@ def build_common_cpp(
     Returns:
         ``(ext_modules, cmdclass)`` tuple.
     """
+    return _build_common_cpp(profile, COMMON_EXTENSIONS)
+
+
+def _build_common_cpp(
+    profile: "BuildProfile | None",
+    specs: list[CommonExtSpec],
+) -> tuple[list["Extension"], dict[str, type]]:
+    """Build the selected common extension specifications.
+
+    Args:
+        profile: Resolved hardware profile, or ``None``.
+        specs: Specifications to materialize as extensions.
+
+    Returns:
+        ``(ext_modules, cmdclass)`` tuple.
+    """
     # Third Party
     from torch.utils import cpp_extension
 
@@ -95,7 +112,7 @@ def build_common_cpp(
                 ),
             },
         )
-        for spec in COMMON_EXTENSIONS
+        for spec in specs
     ]
     cmdclass = {"build_ext": cpp_extension.BuildExtension}
     return ext_modules, cmdclass

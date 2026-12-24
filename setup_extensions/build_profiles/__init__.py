@@ -128,7 +128,7 @@ class BuildProfile(ABC):
     def extra_cxx_flags_for(self, spec: "CommonExtSpec") -> list[str]:
         """Extra C++ compile flags for a given common extension.
 
-        Called once per spec in :data:`COMMON_EXTENSIONS`.  Default
+        Called once per selected common extension spec.  Default
         returns an empty list; subclasses override to inject per-extension
         flags (e.g. ABI defines).
         """
