@@ -137,7 +137,7 @@ def _make_free_locks_ctx(
         The configured MagicMock context.
     """
     ctx = MagicMock()
-    ctx.get_read_owners.return_value = None
+    ctx.storage_manager.is_multi_l1 = False
     token_hasher = MagicMock()
     token_hasher.chunk_size = 256
     token_hasher.compute_packed_chunk_hashes.return_value = chunk_hashes
@@ -349,7 +349,8 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
             free_key, [b"h0", b"h1"], [0], DEFAULT_SHARD_REPLICATION_DESC
         )[0]
     }
-    ctx.get_read_owners.return_value = owners
+    ctx.storage_manager.is_multi_l1 = True
+    session.get_prefetch_owners.return_value = owners
     ctx.storage_manager.query_prefetch_status.return_value = PrefetchResult(
         hit_cells=[Bitmap(3, 2)],
         l1_hit_cells=[Bitmap(3, 2)],
@@ -358,6 +359,7 @@ def test_server_free_lookup_locks_consumes_pending_result_first():
     )
     module = LookupModule(ctx)
     module._prefetch_jobs["req-sw"] = _PrefetchJob(
+        session=session,
         handle=PrefetchHandle(
             prefetch_request_id=0,
             external_request_id="req-sw",
@@ -394,6 +396,7 @@ def test_server_free_lookup_locks_while_prefetch_running_releases_nothing():
     ctx.storage_manager.query_prefetch_status.return_value = None
     module = LookupModule(ctx)
     module._prefetch_jobs["req-sw"] = _PrefetchJob(
+        session=ctx.session_manager.get.return_value,
         handle=PrefetchHandle(
             prefetch_request_id=0,
             external_request_id="req-sw",

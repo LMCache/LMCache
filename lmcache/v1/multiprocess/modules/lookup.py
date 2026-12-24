@@ -241,6 +241,9 @@ def resolve_prefetched_obj_keys(
 @dataclass
 class _PrefetchJob:
     handle: PrefetchHandle
+    # The request ID may be reused before the old session's destroy
+    # listener runs. Only this session can accept or abandon the result.
+    session: Session
     # Sliding window of each submitted key row, in row order; empty when no
     # prefetch was submitted.
     row_windows: tuple[int, ...]
@@ -277,6 +280,8 @@ class _PrefetchJob:
     # Set once the prefetch result can be queried. ``wait_prefetch_status``
     # waits on it.
     finished: threading.Event = field(default_factory=threading.Event)
+    # A poll and FREE must see the same one-shot result and lock record.
+    consume_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def chunk_size(self) -> int:
@@ -362,6 +367,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         and registers the job under ``key.request_id`` for later polling
         via query_prefetch_status. When the KV load policy declines the
         request, no prefetch is submitted and the job reports zero hits.
+        A new lookup replaces any unconsumed job for that request. Even
+        immediate misses belong to a session so they expire if never polled.
 
         Before a prefetch that could load from an L2 adapter, publishes the
         token bindings of the looked-up chunks for cache-event subscribers.
@@ -394,6 +401,24 @@ class LookupModule(DiscoverableModule, EngineModule):
         registration = self._ctx.layout_desc_registry.get_registration(
             model_name, world_size, engine_id
         )
+        token_hasher = (
+            registration.token_hasher
+            if registration is not None
+            else self._ctx.default_token_hasher
+        )
+        finished = threading.Event()
+        with self._prefetch_job_lock:
+            session = self._ctx.session_manager.get_or_create(
+                key.request_id, token_hasher if registration is not None else None
+            )
+            previous = self._prefetch_jobs.pop(key.request_id, None)
+            if registration is not None:
+                session.begin_lookup(key, registration)
+            # Submissions run outside the lock and can return out of order.
+            # The completion event uniquely identifies this lookup attempt.
+            session.extras["lookup.attempt"] = finished
+        if previous is not None:
+            self._abandon_job(previous)
         if registration is None:
             logger.error(
                 "No GPU context found for model %s with world size %d during lookup!",
@@ -402,12 +427,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             self._register_empty_prefetch_job(
                 key,
-                token_hasher=self._ctx.default_token_hasher,
+                session,
+                finished,
+                token_hasher=token_hasher,
                 early_exit_reason="no_gpu_context",
             )
             return
 
-        token_hasher = registration.token_hasher
         chunk_size = token_hasher.chunk_size
         chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
         # A prompt shorter than one chunk has no full-chunk hash. A connector
@@ -417,6 +443,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         if not chunk_hashes and key.end % chunk_size == 0:
             self._register_empty_prefetch_job(
                 key,
+                session,
+                finished,
                 token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
             )
@@ -459,8 +487,6 @@ class LookupModule(DiscoverableModule, EngineModule):
         # attention window.
         attn_desc = registration.attn_desc
         shard_replication_desc = registration.shard_replication_desc
-        session = self._ctx.session_manager.get_or_create(key.request_id, token_hasher)
-        session.update_from_key(key)
         start_chunk = min(max(0, key.start // chunk_size), len(chunk_hashes))
         # The engine-covered prefix is never looked up, so it is excluded from
         # the hit-rate denominator and reported separately.
@@ -468,7 +494,13 @@ class LookupModule(DiscoverableModule, EngineModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
-        session.begin_lookup(key, registration)
+        with self._prefetch_job_lock:
+            if (
+                self._ctx.session_manager.get(key.request_id) is not session
+                or session.extras.get("lookup.attempt") is not finished
+            ):
+                return
+            session.update_from_key(key)
 
         group_layout_descs = registration.group_layout_descs
         if not group_layout_descs:
@@ -480,6 +512,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             self._register_empty_prefetch_job(
                 key,
+                session,
+                finished,
                 token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
             )
@@ -500,6 +534,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             # declined tokens as unserved.
             self._register_empty_prefetch_job(
                 key,
+                session,
+                finished,
                 requested_tokens=looked_up_tokens,
                 token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
@@ -534,6 +570,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             # as the hit and probes the unfull chunk after it.
             self._register_empty_prefetch_job(
                 key,
+                session,
+                finished,
                 requested_tokens=probed_tokens,
                 token_hasher=token_hasher,
                 num_object_groups=attn_desc.num_object_groups,
@@ -578,7 +616,6 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         # Only sets an event: the callback runs on the prefetch controller's
         # thread, or on this one when the request is served from L1 alone.
-        finished = threading.Event()
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -597,6 +634,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         self._register_prefetch_job(
             _PrefetchJob(
                 handle=handle,
+                session=session,
                 row_windows=tuple(row.sliding_window_size for row in spec.key_groups),
                 request_id=key.request_id,
                 requested_tokens=probed_tokens,
@@ -660,7 +698,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Returns:
             Hit tokens (int) when done, None if the wait timed out, 0 if the
-            request_id is unknown (already completed and consumed, or invalid).
+            original job has been consumed, replaced or abandoned, or the
+            request_id is unknown.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.get(request_id)
@@ -673,7 +712,10 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         if not job.finished.wait(timeout):
             return None
-        return self.query_prefetch_status(request_id).restorable_hit_tokens
+        # A retry can reuse the id while this waiter sleeps. Only consume
+        # the job whose completion woke us.
+        result = self._consume_prefetch_result(job)
+        return result.restorable_hit_tokens if result is not None else 0
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
@@ -726,12 +768,11 @@ class LookupModule(DiscoverableModule, EngineModule):
         session = self._ctx.session_manager.get(key.request_id)
         if session is None:
             return
-        lookup_layout = (
-            session.lookup_layout
-            or self._ctx.layout_desc_registry.require_registration(
-                key.model_name, key.world_size
-            )
-        )
+        attempt = session.extras.get("lookup.attempt")
+        lookup_layout = session.lookup_layout
+        if lookup_layout is None:
+            # A lookup before model registration could not acquire locks.
+            return
         token_hasher = lookup_layout.token_hasher
         chunk_size = token_hasher.chunk_size
         if session.prefetch_hit_chunks < 0:
@@ -744,6 +785,11 @@ class LookupModule(DiscoverableModule, EngineModule):
             # so leave them to the controller and the read-lock TTL.
             with self._prefetch_job_lock:
                 job = self._prefetch_jobs.get(key.request_id)
+                if job is not None and (
+                    job.session is not session
+                    or session.extras.get("lookup.attempt") is not attempt
+                ):
+                    return
             if job is not None and self._consume_prefetch_result(job) is None:
                 logger.warning(
                     "free_lookup_locks for request %s while its prefetch is "
@@ -752,7 +798,22 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
                 return
 
-        hit_chunks = session.prefetch_hit_chunks
+        # A retry may have already published a new result on the same
+        # session while FREE was consuming the old one.
+        with self._prefetch_job_lock:
+            if (
+                self._ctx.session_manager.get(key.request_id) is not session
+                or session.extras.get("lookup.attempt") is not attempt
+            ):
+                return
+            hit_chunks = session.prefetch_hit_chunks
+            lookup_key = session.lookup_ipc_key
+            locked_gids = session.prefetch_locked_gids
+            owners = (
+                session.get_prefetch_owners()
+                if self._ctx.storage_manager.is_multi_l1
+                else None
+            )
         if hit_chunks < 0:
             # No lookup result exists (never looked up, or the session was
             # recreated after END_SESSION). L1 locks are anonymous refcounts:
@@ -766,7 +827,6 @@ class LookupModule(DiscoverableModule, EngineModule):
         # Release exactly the groups the prefetch locked (std lookup: all;
         # CB prefix leg: its prefix set) -- releasing an unlocked group
         # would drop another request's lock on the shared object key.
-        lookup_key = session.lookup_ipc_key
         lock_floor = lookup_key.start if lookup_key is not None else 0
         obj_keys: list[ObjectKey] = []
         if key.start < key.end:
@@ -776,7 +836,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     self._ctx,
                     replace(key, start=max(key.start, lock_floor)),
                     hit_chunks,
-                    session.prefetch_locked_gids,
+                    locked_gids,
                     token_hasher,
                     lookup_layout,
                 )
@@ -792,7 +852,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                     self._ctx,
                     replace(key, start=range_start, end=range_end),
                     range_end // chunk_size,
-                    session.prefetch_locked_gids,
+                    locked_gids,
                     token_hasher,
                     lookup_layout,
                 )
@@ -818,7 +878,6 @@ class LookupModule(DiscoverableModule, EngineModule):
         if not obj_keys:
             return
 
-        owners = self._ctx.get_read_owners(key.request_id)
         desc = lookup_layout.shard_replication_desc
         if owners is None:
             finish_lookup_read(self._ctx, key, obj_keys, None, desc)
@@ -865,17 +924,18 @@ class LookupModule(DiscoverableModule, EngineModule):
         if session is None:
             logger.warning("Session %s not found, skipping touch", request_id)
             return
-        if session.lookup_ipc_key is None:
+        touch_key, layout = session.lookup_ipc_key, session.lookup_layout
+        if touch_key is None and "store.touch" in session.extras:
+            touch_key, layout = session.extras["store.touch"]
+        if touch_key is None or layout is None:
             logger.warning(
-                "Session %s has no lookup ipc key, skipping touch",
+                "Session %s has no registered lookup, skipping touch",
                 request_id,
             )
             return
 
         chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
-        obj_keys = self._all_object_keys(
-            session.lookup_ipc_key, chunk_hashes, lookup_layout=session.lookup_layout
-        )
+        obj_keys = self._all_object_keys(touch_key, chunk_hashes, lookup_layout=layout)
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read, when we touch all keys,
@@ -920,12 +980,21 @@ class LookupModule(DiscoverableModule, EngineModule):
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 
     def _register_prefetch_job(self, job: _PrefetchJob) -> None:
+        """Return a late handle if its session ended or another lookup started."""
         with self._prefetch_job_lock:
-            self._prefetch_jobs[job.request_id] = job
+            if (
+                self._ctx.session_manager.get(job.request_id) is job.session
+                and job.session.extras.get("lookup.attempt") is job.finished
+            ):
+                self._prefetch_jobs[job.request_id] = job
+                return
+        self._abandon_job(job)
 
     def _register_empty_prefetch_job(
         self,
         key: IPCCacheServerKey,
+        session: Session,
+        finished: threading.Event,
         token_hasher: TokenHasher,
         requested_tokens: int = 0,
         num_object_groups: int = 1,
@@ -939,6 +1008,8 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Args:
             key: The lookup's cache key.
+            session: The session that started this lookup.
+            finished: Completion event of this lookup attempt.
             token_hasher: The model's registered hasher, or the server's
                 default hasher for an unregistered model.
             requested_tokens: Hit-rate denominator tokens; 0 on early exits.
@@ -955,10 +1026,10 @@ class LookupModule(DiscoverableModule, EngineModule):
                 set when every full chunk is engine-covered or the prompt has
                 no full chunk.
         """
-        finished = threading.Event()
         finished.set()
         self._register_prefetch_job(
             _PrefetchJob(
+                session=session,
                 handle=PrefetchHandle(
                     prefetch_request_id=-1,
                     external_request_id=key.request_id,
@@ -988,14 +1059,19 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
 
     def _consume_prefetch_result(self, job: _PrefetchJob) -> PrefetchStatus | None:
+        """Serialize the one-shot query and its handoff for this job only."""
+        with job.consume_lock:
+            return self._resolve_prefetch_result(job)
+
+    def _resolve_prefetch_result(self, job: _PrefetchJob) -> PrefetchStatus | None:
         """Hand a finished prefetch result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
         once), records the model-wide hit length, lock model and retained L1
         owners on the session, emits ``MP_LOOKUP_PREFETCH_END`` and drops the
-        job. This is the only path that moves lookup state into the session,
-        so ``query_prefetch_status`` and ``free_lookup_locks`` cannot disagree
-        about what a lookup locked.
+        job if it has not been replaced. If a retry or session cleanup
+        wins the race for the job, return the acquired locks and report a
+        miss without overwriting the new lookup's session state.
 
         Returns:
             The restorable hit and advisory FULL coverage for recurrent groups.
@@ -1004,48 +1080,86 @@ class LookupModule(DiscoverableModule, EngineModule):
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
+        with self._prefetch_job_lock:
+            if (
+                self._prefetch_jobs.get(job.request_id) is not job
+                or self._ctx.session_manager.get(job.request_id) is not job.session
+            ):
+                return PrefetchStatus(restorable_hit_tokens=0)
+            session = job.session
+            layout = session.lookup_layout
+            key = session.lookup_ipc_key
         result = self._ctx.storage_manager.query_prefetch_status(job.handle)
         if result is None:
+            with self._prefetch_job_lock:
+                if (
+                    self._prefetch_jobs.get(job.request_id) is not job
+                    or self._ctx.session_manager.get(job.request_id) is not session
+                ):
+                    return PrefetchStatus(restorable_hit_tokens=0)
             return None
-        if job.row_windows:
-            found_count, _retain = fold_unfold_grouped(
-                result.hit_cells, job.row_windows
-            )
-            l1_found_count, _l1_retain = fold_unfold_grouped(
-                result.l1_hit_cells, job.row_windows
-            )
-        else:
-            # Nothing was submitted (early exit), so nothing can be hit.
-            found_count = 0
-            l1_found_count = 0
+        tail_probe_start = time.monotonic()
+        handed_off = False
+        unfull_chunk_owners: dict[ObjectKey, L1ManagerId] = {}
+        try:
+            if job.row_windows:
+                found_count, _retain = fold_unfold_grouped(
+                    result.hit_cells, job.row_windows
+                )
+                l1_found_count, _l1_retain = fold_unfold_grouped(
+                    result.l1_hit_cells, job.row_windows
+                )
+            else:
+                # Nothing was submitted (early exit), so nothing can be hit.
+                found_count = 0
+                l1_found_count = 0
 
-        # The fold covers only the looked-up sub-range: the tier split is
-        # attributed on it, so the covered prefix never counts as an L1 hit.
-        l1_chunks = min(l1_found_count, found_count)
-        l2_chunks = found_count - l1_chunks
-        # The engine resolves the hit in absolute chunks; shift it back.
-        found_count += job.start_chunk
+            # The fold covers only the looked-up sub-range: the tier split is
+            # attributed on it, so the covered prefix never counts as an L1 hit.
+            l1_chunks = min(l1_found_count, found_count)
+            l2_chunks = found_count - l1_chunks
+            # The engine resolves the hit in absolute chunks; shift it back.
+            found_count += job.start_chunk
 
-        # Record the model-wide hit length on the session so a later
-        # free_lookup_locks can reconstruct which keys the prefetch
-        # read-locked (see ``unfold``: full-attention groups lock the whole
-        # hit prefix, sliding-window groups only its in-window suffix).
-        # The unfull chunk's owners join the full chunks', so a retrieve and
-        # free_lookup_locks release it on the L1 that holds its locks.
-        session = self._ctx.session_manager.get_or_create(
-            job.request_id, job.token_hasher
-        )
-        layout = session.lookup_layout
-        unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
-            self._lock_unfull_chunk(job.unfull_chunk_lookup_key, found_count, layout)
-            if job.unfull_chunk_lookup_key is not None and layout is not None
-            else (0, 0, {})
-        )
-        session.record_prefetch_result(
-            found_count,
-            tuple(range(job.attn_desc.num_object_groups)),
-            {**result.l1_owners, **unfull_chunk_owners},
-        )
+            # Record the model-wide hit length on the session so a later
+            # free_lookup_locks can reconstruct which keys the prefetch
+            # read-locked (see ``unfold``: full-attention groups lock the whole
+            # hit prefix, sliding-window groups only its in-window suffix).
+            # The unfull chunk's owners join the full chunks', so a retrieve and
+            # free_lookup_locks release it on the L1 that holds its locks.
+            unfull_chunk_boundary, unfull_chunk_probes, unfull_chunk_owners = (
+                self._lock_unfull_chunk(
+                    job.unfull_chunk_lookup_key, found_count, layout
+                )
+                if job.unfull_chunk_lookup_key is not None and layout is not None
+                else (0, 0, {})
+            )
+            owners = {**result.l1_owners, **unfull_chunk_owners}
+            with self._prefetch_job_lock:
+                if (
+                    self._prefetch_jobs.get(job.request_id) is not job
+                    or self._ctx.session_manager.get(job.request_id) is not session
+                ):
+                    return PrefetchStatus(restorable_hit_tokens=0)
+                session.record_prefetch_result(
+                    found_count, tuple(range(job.attn_desc.num_object_groups)), owners
+                )
+                del self._prefetch_jobs[job.request_id]
+                handed_off = True
+        finally:
+            if not handed_off:
+                # The one-shot result was consumed. Neither a failed tail
+                # probe nor a replacement can return its locks via abandon.
+                with self._prefetch_job_lock:
+                    if self._prefetch_jobs.get(job.request_id) is job:
+                        del self._prefetch_jobs[job.request_id]
+                if key is not None and layout is not None:
+                    self._release_consumed_reads(
+                        key, layout, result.l1_owners, job.handle.submit_time
+                    )
+                    self._release_consumed_reads(
+                        key, layout, unfull_chunk_owners, tail_probe_start
+                    )
 
         chunk_size = job.chunk_size
         covered_tokens = job.engine_covered_chunks * chunk_size
@@ -1092,9 +1206,6 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
         )
 
-        with self._prefetch_job_lock:
-            self._prefetch_jobs.pop(job.request_id, None)
-
         hit_tokens = unfull_chunk_boundary or found_count * chunk_size
         full_hit_tokens = None
         if "recurrent" in job.attn_desc.group_kinds and result.found_cells:
@@ -1114,6 +1225,26 @@ class LookupModule(DiscoverableModule, EngineModule):
             restorable_hit_tokens=hit_tokens,
             full_hit_tokens=full_hit_tokens,
         )
+
+    def _release_consumed_reads(
+        self,
+        key: IPCCacheServerKey,
+        layout: LayoutDescEntry,
+        owners: dict[ObjectKey, L1ManagerId],
+        submitted: float,
+    ) -> None:
+        """Release a discarded result without taking a later reader's lock."""
+        if not owners:
+            return
+        # The same TTL rule as abandon_prefetch_task applies after a query.
+        age = time.monotonic() - submitted
+        fresh = {
+            manager.l1_manager_id
+            for manager in self._ctx.storage_manager.l1_managers()
+            if age < manager.config.read_ttl_seconds
+        }
+        keys = [obj for obj, owner in owners.items() if owner in fresh]
+        finish_lookup_read(self._ctx, key, keys, owners, layout.shard_replication_desc)
 
     def _lock_unfull_chunk(
         self,
@@ -1214,16 +1345,21 @@ class LookupModule(DiscoverableModule, EngineModule):
         return 0, len(candidate_boundaries), {}
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
-        """Abandon the destroyed session's lookup job if its result was never
-        queried, which releases every lock the lookup holds.
+        """Abandon an unconsumed lookup when its session ends.
 
         A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
         releases its locks.
         """
         with self._prefetch_job_lock:
-            job = self._prefetch_jobs.pop(session.request_id, None)
-        if job is None:
-            return
+            job = self._prefetch_jobs.get(session.request_id)
+            if job is None or job.session is not session:
+                return
+            del self._prefetch_jobs[session.request_id]
+        self._abandon_job(job)
+
+    def _abandon_job(self, job: _PrefetchJob) -> None:
+        """Wake waiters because an abandoned task gets no completion callback."""
+        job.finished.set()
         self._ctx.storage_manager.abandon_prefetch_task(job.handle)
 
     def _active_prefetch_count(self) -> int:
