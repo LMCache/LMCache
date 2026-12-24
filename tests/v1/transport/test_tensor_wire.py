@@ -40,6 +40,28 @@ def test_tensor_wire_round_trip(dtype: torch.dtype) -> None:
     assert decoded[0].is_contiguous()
 
 
+@pytest.mark.parametrize("dtype", [torch.qint8, torch.quint8, torch.qint32])
+def test_tensor_wire_round_trip_quantized(dtype: torch.dtype) -> None:
+    """Round trip quantized dtypes without the direct-frombuffer reshape crash."""
+    # 12 bytes keeps the uint8 view valid for every dtype's itemsize.
+    raw = torch.arange(12, dtype=torch.uint8)
+    tensor = raw.view(dtype)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        decoded = decode_tensors(
+            encode_tensors([tensor]),
+            expected_shape=tensor.shape,
+            expected_dtype=dtype,
+            expected_count=1,
+        )
+
+    assert len(decoded) == 1
+    assert decoded[0].dtype == dtype
+    assert decoded[0].shape == tensor.shape
+    assert torch.equal(decoded[0].view(torch.uint8), raw)
+
+
 def test_tensor_wire_decoded_tensor_keeps_payload_alive() -> None:
     """Keep zero-copy tensor storage valid after the encoded payload is released."""
 
