@@ -426,6 +426,33 @@ def test_expired_write_reservation_is_reclaimed(shadow_1s: ShadowL1Manager) -> N
     assert shadow_1s.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, view)
 
 
+def test_expired_write_reservation_keeps_the_resident_lease() -> None:
+    """A placeholder whose write TTL lapsed is refused at admission, so the view
+    another reader holds keeps its own lease when the placeholder is swept."""
+    manager = ShadowL1Manager(
+        ShadowL1ManagerConfig(
+            tag="shadow",
+            segment=MemorySegment.DRAM,
+            read_ttl_seconds=300,
+            write_ttl_seconds=1,
+        )
+    )
+    try:
+        held = Lease()
+        view = _lend(manager, held)
+        expired = Lease()
+        _bind(_stage(manager, tag="expired"), expired)
+        time.sleep(1.2)
+        assert manager.finish_write_and_reserve_read([KEY], tag="expired")[KEY][0] == (
+            L1Error.KEY_IN_WRONG_STATE
+        )
+        _stage(manager, tag="next")  # any reservation sweeps
+        assert (held.releases, expired.releases) == (0, 1)
+        assert manager.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, view)
+    finally:
+        manager.close()
+
+
 def test_a_stale_unheld_view_does_not_refuse_a_fresh_one(
     shadow_1s: ShadowL1Manager,
 ) -> None:

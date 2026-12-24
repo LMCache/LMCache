@@ -179,7 +179,7 @@ class ShadowL1Manager(BaseL1Manager):
         for key in keys:
             staged = self._get_staging(key, tag)
             entry = self._objects.get(key)
-            if staged is None or entry is None:
+            if staged is None or entry is None or not staged.write_lock.is_locked():
                 continue
             obj = cast(BorrowedMemoryObj, staged.memory_obj)
             resident = cast(BorrowedMemoryObj, entry.memory_obj)
