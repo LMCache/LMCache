@@ -188,8 +188,14 @@ class ConnectorBase : public IStorageConnector {
   }
 
   std::vector<Completion> drain_completions() override {
-    // Drain the eventfd that triggered this drain_completions callback
-    drain_eventfd_();
+    // Drain the eventfd under comp_mu_ so close() cannot close the fd
+    // between the closed_ check and consume().
+    {
+      std::lock_guard<std::mutex> lk(comp_mu_);
+      if (!closed_.load(std::memory_order_acquire)) {
+        drain_eventfd_();
+      }
+    }
 
     std::vector<Completion> completions_list;
 
