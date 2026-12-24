@@ -45,6 +45,11 @@ shape.
 | `GET /instances/usage` | operator/scheduler | fleet memory view: per-server, per-module usage vs declared capacity |
 | `GET /instances/{instance_id}/usage` | operator/scheduler | one server's memory compartments |
 
+An MP server's id is `lmcache_server_id` in requests and replies. `instance_id`,
+its old name, is still accepted, and replies repeat the id under it; a request
+that sends both with different values gets a 422. Cache events, checkpoints and
+traces keep `instance_id`, so servers and files of either version stay readable.
+
 For server-initiated work (fleet-wide eviction, warm prefetch) a coordinator
 router resolves an instance's address from the registry (`ip` + `http_port`)
 and POSTs / DELETEs to that mp server's **specific** existing endpoint

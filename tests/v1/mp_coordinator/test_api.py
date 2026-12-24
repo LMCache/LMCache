@@ -23,13 +23,31 @@ def test_register_lists_then_deregister():
             json={"instance_id": "i1", "ip": "127.0.0.1", "http_port": 8080},
         )
         assert resp.status_code == 200
-        assert resp.json() == {"instance_id": "i1", "re_registered": False}
+        assert resp.json() == {
+            "lmcache_server_id": "i1",
+            "instance_id": "i1",
+            "re_registered": False,
+        }
 
         listed = client.get("/instances").json()["instances"]
         assert [i["instance_id"] for i in listed] == ["i1"]
 
         assert client.delete("/instances/i1").status_code == 204
         assert client.get("/instances").json()["instances"] == []
+
+
+def test_a_server_can_register_under_the_new_id_name() -> None:
+    with _client() as client:
+        server = {"ip": "127.0.0.1", "http_port": 8080}
+        resp = client.post("/instances", json={"lmcache_server_id": "i1"} | server)
+        assert resp.json()["lmcache_server_id"] == "i1"
+
+        listed = client.get("/instances").json()["instances"]
+        assert [i["lmcache_server_id"] for i in listed] == ["i1"]
+        assert client.put("/instances/i1/heartbeat").json() == {
+            "lmcache_server_id": "i1",
+            "instance_id": "i1",
+        }
 
 
 def test_instance_registration_validates_chunk_size() -> None:
@@ -46,6 +64,7 @@ def test_instance_registration_validates_chunk_size() -> None:
         )
         assert accepted.status_code == 200
         assert accepted.json() == {
+            "lmcache_server_id": "matching-size",
             "instance_id": "matching-size",
             "re_registered": False,
         }

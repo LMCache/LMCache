@@ -175,6 +175,7 @@ async def blend_lookup(
 async def list_directory_keys(
     request: Request,
     tier: Tier = Tier.ALL,
+    lmcache_server_id: str = "",
     instance_id: str = "",
     backend: str = "",
     offset: int = Query(default=0, ge=0),
@@ -188,8 +189,9 @@ async def list_directory_keys(
     Args:
         request: The FastAPI request carrying the coordinator context.
         tier: Keep placements on this tier (``all`` keeps every tier).
-        instance_id: Keep placements reported by this instance (empty
-            keeps every instance).
+        lmcache_server_id: Keep placements reported by this MP server (empty
+            keeps every server).
+        instance_id: The old name of ``lmcache_server_id``.
         backend: Keep placements on this backend (empty keeps every
             backend).
         offset: Matching keys to skip.
@@ -199,12 +201,20 @@ async def list_directory_keys(
         The number of keys matching the filters plus the requested page,
         each key with its matching placements, the number of token ids
         known for its chunk, and its access count.
+
+    Raises:
+        HTTPException: 422 if ``lmcache_server_id`` and ``instance_id`` differ.
     """
+    server_id = lmcache_server_id or instance_id
+    if instance_id not in ("", server_id):
+        raise HTTPException(
+            status_code=422, detail="lmcache_server_id and instance_id differ"
+        )
     directory = get_context(request).views.get(KeyDirectory)
 
     def _scan() -> DirectoryListResponse:
         """Page the directory and shape the rows for the wire."""
-        total, page = directory.list_keys(tier, instance_id, backend, offset, limit)
+        total, page = directory.list_keys(tier, server_id, backend, offset, limit)
         token_ids = directory.get_token_ids([key.chunk_hash for key in page])
         access_counts = directory.get_access_counts(list(page))
         return DirectoryListResponse(

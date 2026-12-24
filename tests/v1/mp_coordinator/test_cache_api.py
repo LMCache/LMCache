@@ -85,6 +85,31 @@ def test_prefetch_unknown_instance_returns_404():
         assert prefetch.stats().requests_submitted["unknown_server"] == 1
 
 
+@pytest.mark.parametrize("path", ["/cache/prefetches", "/cache/delete"])
+@pytest.mark.parametrize(
+    ("names", "status"),
+    [
+        ({"lmcache_server_id": "gone"}, 404),
+        ({"instance_id": "gone"}, 404),
+        ({"lmcache_server_id": "gone", "instance_id": "gone"}, 404),
+        ({"lmcache_server_id": "gone", "instance_id": "other"}, 422),
+        ({}, 422),
+    ],
+)
+def test_the_target_server_is_named_by_either_id_name(
+    path: str, names: dict[str, str], status: int
+) -> None:
+    """``instance_id`` is the old name of ``lmcache_server_id``: each one alone
+    picks the server, and two different ids are refused."""
+    body = _prefetch_body("unused")
+    del body["instance_id"]
+    with _client() as client:
+        resp = client.post(path, json=body | names)
+    assert resp.status_code == status, resp.text
+    if status == 404:
+        assert "'gone'" in resp.json()["detail"]
+
+
 def test_prefetch_rejected_engine_returns_502() -> None:
     def reject(request: httpx.Request) -> httpx.Response:
         assert json.loads(request.content)["engine_id"] == "unknown"
@@ -120,6 +145,7 @@ def test_prefetch_submit_then_status_proxy(selector: dict[str, str]) -> None:
         resp = client.post("/cache/prefetches", json=body)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
+            "lmcache_server_id": "mp-1",
             "instance_id": "mp-1",
             "request_id": "abc",
             "chunks": 2,
@@ -163,6 +189,7 @@ def test_prefetch_by_keys_omits_token_fields(selector: dict[str, str]) -> None:
 
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
+            "lmcache_server_id": "mp-1",
             "instance_id": "mp-1",
             "request_id": "abc",
             "chunks": 1,
@@ -589,6 +616,7 @@ def test_delete_short_sequence_is_noop():
         resp = client.post("/cache/delete", json=body)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
+            "lmcache_server_id": "mp-1",
             "instance_id": "mp-1",
             "requested": 0,
             "affected": 0,
@@ -1066,6 +1094,7 @@ def test_a_pin_by_key_holds_back_every_rank_from_a_delete_by_key():
 
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
+            "lmcache_server_id": "mp-1",
             "instance_id": "mp-1",
             "requested": 1,
             "affected": 0,
