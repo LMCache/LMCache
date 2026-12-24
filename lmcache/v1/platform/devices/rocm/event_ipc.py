@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in ROCm event IPC backend that waits for an event on the host.
+"""ROCm event IPC backends.
 
-A stream wait on another process's pending event can slow that process's
-kernels on ROCm: both hardware queues may share a compute pipe of the command
-processor. With ``LMCACHE_ROCM_HOST_EVENT_WAIT`` set, ``wait_event`` polls the
-event from the host until it has completed and queues nothing on the stream.
-See ``docs/design/v1/platform/devices/rocm/host_event_wait.md``.
+:class:`RocmEventIPCBackend` reuses interprocess events on the runtimes whose
+events can be reused (see ``lmcache.v1.platform.base.event_reuse``).
+
+:class:`RocmHostWaitEventIPCBackend` is the opt-in variant that also waits for
+an event on the host. A stream wait on another process's pending event can
+slow that process's kernels on ROCm: both hardware queues may share a compute
+pipe of the command processor. With ``LMCACHE_ROCM_HOST_EVENT_WAIT`` set,
+``wait_event`` polls the event from the host until it has completed and queues
+nothing on the stream. See
+``docs/design/v1/platform/devices/rocm/host_event_wait.md``.
 """
 
 # Standard
@@ -15,7 +20,7 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+from lmcache.v1.platform.base.event_reuse import ReusingEventIPCBackend
 
 logger = init_logger(__name__)
 
@@ -40,10 +45,62 @@ def is_rocm_host_event_wait_enabled() -> bool:
     )
 
 
-class RocmHostWaitEventIPCBackend(DefaultEventIPCBackend):
+# ``ihipIpcEventHandleType`` of an event backed by a ROCr signal that the
+# processes share. It is the first field of the handle, followed by the pid of
+# the process that created the event (hipamd ``hip_internal.hpp``).
+_HIP_SHARED_SIGNAL_EVENT = 1
+
+
+def is_shared_signal_event_handle(handle: bytes, pid: int) -> bool:
+    """Return whether ``handle`` is the one of a HIP event that can be reused.
+
+    HIP has two kinds of interprocess event. One is a ROCr signal shared by
+    the processes: an import follows every later record. The other is emulated
+    over shared memory (the only kind up to ROCm 7.2, and the fallback after
+    it): an import fails once the event has been recorded 32 times, and a
+    handle that is opened again does not see the pending record.
+
+    Args:
+        handle: Handle of an event this process created.
+        pid: This process's ID.
+
+    Returns:
+        True only for a handle laid out as a shared-signal event of ``pid``.
+    """
+    return (
+        len(handle) >= 8
+        and int.from_bytes(handle[:4], "little") == _HIP_SHARED_SIGNAL_EVENT
+        and int.from_bytes(handle[4:8], "little", signed=True) == pid
+    )
+
+
+class RocmEventIPCBackend(ReusingEventIPCBackend):
+    """ROCm event IPC backend: reuses the events that the processes share."""
+
+    def reuse_supported(self, device: object) -> bool:
+        """Return whether this HIP runtime shares interprocess events.
+
+        Reads the handle of a throwaway event on the current device.
+        """
+        probe = self.create_event(device)
+        return self.handle_reusable(
+            bytes(probe.ipc_handle())  # type: ignore[attr-defined]
+        )
+
+    def handle_reusable(self, handle: bytes) -> bool:
+        """Return whether ``handle`` is the one of a shared-signal event.
+
+        HIP chooses the kind per event: it falls back to an emulated event
+        when it cannot create the signal.
+        """
+        return is_shared_signal_event_handle(handle, os.getpid())
+
+
+class RocmHostWaitEventIPCBackend(RocmEventIPCBackend):
     """ROCm event IPC backend whose ``wait_event`` waits on the host.
 
-    Every other operation is the CUDA-style one of ``DefaultEventIPCBackend``.
+    Every other operation is the one of ``RocmEventIPCBackend``, so events
+    are reused as without the host wait.
 
     Args:
         event_module: Object exposing the CUDA-style ``Event`` class

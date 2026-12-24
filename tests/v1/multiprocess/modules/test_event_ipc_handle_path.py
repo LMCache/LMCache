@@ -259,6 +259,13 @@ def test_server_store_and_retrieve_delegate_event_ordering(
     for index, call in enumerate(backend.calls):
         if call[0] == "export":
             assert backend.calls[index - 1][0] == "record"
+    # Event reuse relies on this: the completion event is recorded behind the
+    # wait for the engine's event, on the same stream, so a completed transfer
+    # means the wait was consumed (event_ipc_abstraction.md, "Event reuse").
+    ordered = [call for call in backend.calls if call[0] in ("wait", "record")]
+    assert [call[0] for call in ordered] == ["wait", "record", "wait", "record"]
+    assert ordered[0][2] is ordered[1][2]
+    assert ordered[2][2] is ordered[3][2]
 
 
 def test_handle_path_has_no_musa_specific_imports_or_branches() -> None:
