@@ -1813,6 +1813,7 @@ class LMCacheMPWorkerAdapter:
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
                 engine_id=self.engine_id,
+                worker_id=self.worker_id,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
