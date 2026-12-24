@@ -164,6 +164,7 @@ def get_concrete_engine_kv_shape_from_shape_desc(
         "BS": shape_desc.bs,
         "NH": shape_desc.nh,
         "HS": shape_desc.hs,
+        "CS": shape_desc.hs,
         "PBS": shape_desc.nb * shape_desc.bs,
     }
     try:
