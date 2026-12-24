@@ -2,6 +2,12 @@
 """Tests for the fleet usage view (per-salt and per-instance byte totals,
 per tier, derived from the gate-admitted cache-event stream)."""
 
+# Standard
+import threading
+
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
@@ -9,6 +15,7 @@ from lmcache.v1.mp_coordinator.api import (
     CacheEventEntry,
     CacheEventType,
 )
+from lmcache.v1.mp_coordinator.utils.handoff_lock import HandoffLock
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
@@ -234,6 +241,61 @@ def test_fence_instance_is_idempotent():
     usage.fence_instance("node-a")
     usage.fence_instance("never-seen")
     assert usage.get_total_bytes(Tier.L1) == 0
+
+
+def test_fence_rejects_a_part_size_below_one():
+    with pytest.raises(ValueError, match="fence_part_size"):
+        CacheUsageManager(fence_part_size=0)
+
+
+def _fill_for_a_fence(usage: CacheUsageManager) -> None:
+    keys = [_key(i, salt) for i, salt in enumerate(["alice", "alice", "bob"] * 2)]
+    usage.consume(_l1_batch(keys, instance_id="node-a", size_bytes=100))
+    usage.consume(_l1_batch(keys[:2], instance_id="node-b", size_bytes=70))
+    usage.consume(_batch(keys[:3], instance_id="node-a", size_bytes=250))
+
+
+def test_fence_in_parts_serves_readers_and_ends_as_a_fence_in_one_part(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The bytes of a large instance are removed a part at a time, and a
+    reader that arrives during the fence waits for one part. The totals
+    fall as the parts go, and end where a fence in one part ends."""
+    in_parts = CacheUsageManager(fence_part_size=1)
+    in_one_part = CacheUsageManager(fence_part_size=1_000_000)
+    _fill_for_a_fence(in_parts)
+    _fill_for_a_fence(in_one_part)
+    l1_bytes_between_parts: list[int] = []
+    yield_to_waiters = HandoffLock.yield_to_waiters
+
+    def read_then_yield(lock: HandoffLock) -> None:
+        reader = threading.Thread(
+            target=lambda: l1_bytes_between_parts.append(
+                in_parts.get_total_bytes(Tier.L1)
+            ),
+            daemon=True,
+        )
+        reader.start()
+        reader.join(timeout=5)
+        assert not reader.is_alive(), "blocked on the usage view during a fence"
+        yield_to_waiters(lock)
+
+    monkeypatch.setattr(HandoffLock, "yield_to_waiters", read_then_yield)
+    in_parts.fence_instance("node-a")
+    monkeypatch.undo()
+    in_one_part.fence_instance("node-a")
+
+    # One placement of 100 bytes leaves in each part; 140 bytes stay.
+    assert l1_bytes_between_parts == [640, 540, 440, 340, 240]
+    assert in_parts.get_total_bytes(Tier.L1) == 140
+    assert in_parts.capture() == in_one_part.capture()
+    for tier in (Tier.L1, Tier.L2):
+        assert in_parts.get_bytes_by_salt(tier) == in_one_part.get_bytes_by_salt(tier)
+        assert in_parts.get_bytes_by_instance(tier) == (
+            in_one_part.get_bytes_by_instance(tier)
+        )
+    assert in_parts.get_bytes_by_instance(Tier.L1) == {"node-b": {"dram": 140}}
+    assert in_parts.get_total_bytes(Tier.L2) == 750
 
 
 def test_restore_after_fence_does_not_double_count():

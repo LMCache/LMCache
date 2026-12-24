@@ -4,9 +4,15 @@ detection, incarnation fencing, and what each of those hands to the
 registered consumers."""
 
 # Standard
+from collections.abc import Callable
+import threading
 import time
 
+# Third Party
+import pytest
+
 # First Party
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
     CacheEventBatch,
@@ -34,6 +40,45 @@ class _RecordingConsumer:
 
     def fence_instance(self, instance_id: str) -> None:
         self.fenced.append(instance_id)
+
+
+class _SlowFenceConsumer(_RecordingConsumer):
+    """Consumer whose fence lasts until the test ends it, as the removal
+    of a large instance's placements lasts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fence_started = threading.Event()
+        self.end_fence = threading.Event()
+        self.fences_running = 0
+        self.most_fences_at_once = 0
+        self.calls: list[str] = []
+
+    def consume(self, batch: CacheEventBatch) -> None:
+        super().consume(batch)
+        self.calls.append(f"batch {batch.instance_id}/{batch.incarnation}")
+
+    def fence_instance(self, instance_id: str) -> None:
+        self.fences_running += 1
+        self.most_fences_at_once = max(self.most_fences_at_once, self.fences_running)
+        self.fence_started.set()
+        assert self.end_fence.wait(timeout=10), "the test never ended the fence"
+        self.fences_running -= 1
+        super().fence_instance(instance_id)
+        self.calls.append(f"fence {instance_id}")
+
+
+def _start(action: Callable[[], object]) -> threading.Thread:
+    """Run ``action`` on its own thread, as a source or a worker would."""
+    thread = threading.Thread(target=action, daemon=True)
+    thread.start()
+    return thread
+
+
+def _finish(thread: threading.Thread) -> None:
+    """Wait for ``thread``; fail instead of hanging if it never ends."""
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "blocked on the gate"
 
 
 def _key(hash_byte: int) -> ObjectKey:
@@ -315,6 +360,142 @@ def test_drop_unknown_instance_is_noop_for_the_cursor():
     gate.drop_instance("ghost")
 
     assert gate.stats().streams == {}
+
+
+# -- A fence in progress -----------------------------------------------------
+#
+# A fence of a large instance lasts seconds. The gate does not hold its
+# lock for that time: it holds back the batches of the fenced instance
+# only.
+
+
+def test_a_batch_of_an_instance_waits_for_the_fence_of_that_instance():
+    """An instance that comes back while its old placements are removed:
+    its new batch is applied after the removal, so the removal cannot take
+    the new placements with it."""
+    directory, slow = KeyDirectory(), _SlowFenceConsumer()
+    gate = _gate(directory, slow)
+    gate.ingest(_batch(incarnation=1, seq=1, keys=[_key(1), _key(2)]))
+    dropping = _start(lambda: gate.drop_instance("node-a"))
+    assert slow.fence_started.wait(timeout=5)
+
+    returning = _start(
+        lambda: gate.ingest(_batch(incarnation=2, seq=1, keys=[_key(1), _key(3)]))
+    )
+    returning.join(timeout=0.2)
+    assert returning.is_alive(), "a batch was applied during its instance's fence"
+    assert directory.lookup([_key(1), _key(3)]) == [[], []]
+
+    slow.end_fence.set()
+    _finish(dropping)
+    _finish(returning)
+
+    assert slow.calls == ["batch node-a/1", "fence node-a", "batch node-a/2"]
+    kept, removed, new = directory.lookup([_key(1), _key(2), _key(3)])
+    assert [p.incarnation for p in kept] == [2]
+    assert removed == []
+    assert [p.incarnation for p in new] == [2]
+    assert directory.stats().l1_keys_by_instance == {"node-a": 2}
+    assert gate.stats().streams["node-a"].incarnation == 2
+
+
+def test_a_batch_waits_for_the_fence_its_own_new_incarnation_started():
+    """The fence a restart causes runs inside ``ingest``, and that batch
+    reaches the consumers only after it."""
+    slow = _SlowFenceConsumer()
+    gate = _gate(slow)
+    gate.ingest(_batch(incarnation=1, seq=1))
+
+    restarting = _start(lambda: gate.ingest(_batch(incarnation=2, seq=1)))
+    assert slow.fence_started.wait(timeout=5)
+    assert slow.calls == ["batch node-a/1"]
+    slow.end_fence.set()
+    _finish(restarting)
+
+    assert slow.calls == ["batch node-a/1", "fence node-a", "batch node-a/2"]
+
+
+def test_a_fence_does_not_hold_back_other_instances_or_readers_of_the_gate():
+    """During the fence of one instance the gate admits the batches of the
+    others, and answers ``stats`` and ``readmit_instance``: those run on
+    the event loop, which must not wait for a fence."""
+    slow = _SlowFenceConsumer()
+    gate = _gate(slow)
+    gate.ingest(_batch(instance_id="node-a", seq=1))
+    dropping = _start(lambda: gate.drop_instance("node-a"))
+    assert slow.fence_started.wait(timeout=5)
+    outcomes: list[IngestResult] = []
+
+    def use_the_gate() -> None:
+        outcomes.append(gate.ingest(_batch(instance_id="node-b", seq=1)))
+        gate.readmit_instance("node-c")
+        assert set(gate.stats().streams) == {"node-b"}
+
+    _finish(_start(use_the_gate))
+    slow.end_fence.set()
+    _finish(dropping)
+
+    assert outcomes == [IngestResult.ADMITTED]
+    assert slow.calls == ["batch node-a/1", "batch node-b/1", "fence node-a"]
+
+
+def test_two_fences_of_one_instance_run_one_after_the_other():
+    slow = _SlowFenceConsumer()
+    gate = _gate(slow)
+    gate.ingest(_batch(seq=1))
+    first = _start(lambda: gate.drop_instance("node-a"))
+    assert slow.fence_started.wait(timeout=5)
+
+    second = _start(lambda: gate.drop_instance("node-a"))
+    second.join(timeout=0.2)
+    assert second.is_alive()
+    slow.end_fence.set()
+    _finish(first)
+    _finish(second)
+
+    assert slow.fenced == ["node-a", "node-a"]
+    assert slow.most_fences_at_once == 1
+
+
+def test_fences_of_two_instances_do_not_wait_for_each_other():
+    slow = _SlowFenceConsumer()
+    gate = _gate(slow)
+    gate.ingest(_batch(instance_id="node-a", seq=1))
+    gate.ingest(_batch(instance_id="node-b", seq=1))
+    first = _start(lambda: gate.drop_instance("node-a"))
+    assert slow.fence_started.wait(timeout=5)
+    slow.fence_started.clear()
+
+    second = _start(lambda: gate.drop_instance("node-b"))
+    assert slow.fence_started.wait(timeout=5), "the second fence waited"
+    slow.end_fence.set()
+    _finish(first)
+    _finish(second)
+
+    assert sorted(slow.fenced) == ["node-a", "node-b"]
+    assert gate.stats().streams == {}
+
+
+def test_a_fence_in_progress_holds_back_a_quiesce():
+    """A checkpoint waits for the whole fence, so it never copies a
+    directory with half of an instance's placements removed."""
+    slow = _SlowFenceConsumer()
+    quiesce = QuiesceLock()
+    broadcaster = CacheEventBroadcaster()
+    broadcaster.register_consumer(slow)
+    gate = EventGate(broadcaster, quiesce)
+    gate.ingest(_batch(seq=1))
+    dropping = _start(lambda: gate.drop_instance("node-a"))
+    assert slow.fence_started.wait(timeout=5)
+
+    with pytest.raises(LMCacheTimeoutError):
+        with quiesce.quiesced(timeout=0.2):
+            pass
+
+    slow.end_fence.set()
+    _finish(dropping)
+    with quiesce.quiesced(timeout=5):
+        assert slow.fenced == ["node-a"]
 
 
 # -- Stats -------------------------------------------------------------------

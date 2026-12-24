@@ -61,6 +61,7 @@ lmcache/v1/mp_coordinator/
   config.py             # MPCoordinatorConfig (CLI flags only, no env vars)
   schemas.py            # Pydantic request/response models (shared wire contract)
   registrar.py          # mp-server-side register/heartbeat/deregister helpers
+  instance_departures.py # InstanceDepartures: fences a departed instance on a worker thread
   blend_index.py      # BlendIndex: fragment (blend) lookup over those bindings
   blend_client.py       # mp-server-side fragment-lookup query client
   ingest/
@@ -121,7 +122,10 @@ coordinators.
 
 Heartbeat is `PUT /instances/{id}/heartbeat` → `registry.update_heartbeat`; a
 404 tells the client to re-register. The health loop (in `app.py`, started by
-the lifespan) evicts instances whose heartbeat lapsed. Server push resolves
+the lifespan) evicts instances whose heartbeat lapsed. Removing what an
+evicted or deregistered instance held takes seconds for a large instance, so
+both hand it to `InstanceDepartures`, which runs it on a worker thread (see
+[ingest.md](ingest.md#a-fence-takes-seconds)). Server push resolves
 the address (`ip` + `http_port`) from the registry and calls the mp server's
 specific endpoint directly:
 
@@ -303,7 +307,9 @@ The previous design — `blend_directory.py` (`GlobalBlendMatcher`) with its own
 - Everything runs on the uvicorn event loop; the registry lock guards
   membership, other managers own their own locks. The ingest gate's lock
   is held across the consumer fan-out so an emitter's batches are applied
-  in admission order — consumers must not call back into the gate.
+  in admission order — consumers must not call back into the gate. It is
+  released during a fence, which instead holds back the batches of the
+  fenced instance only.
 - The health-check loop is an asyncio task started in the app lifespan; it
   evicts instances whose heartbeat lapsed (`instance_timeout`) and is cancelled
   on shutdown. `HEALTH_CHECK_INTERVAL = 0` disables the stale-instance loop
