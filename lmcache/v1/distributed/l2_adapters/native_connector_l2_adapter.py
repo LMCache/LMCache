@@ -255,6 +255,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         self._lock = threading.Lock()
 
         # Background demux thread
+        self._closed = False
         self._stop = threading.Event()
         self._demux_thread = threading.Thread(
             target=self._demux_loop,
@@ -418,6 +419,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         done_event = threading.Event()
 
         with self._lock:
+            if self._closed or self._stop.is_set():
+                return
             deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
             if not deletable:
                 return
@@ -488,6 +491,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         return self._memory_tags
 
     def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         self._stop.set()
         self._demux_thread.join(timeout=5)
 

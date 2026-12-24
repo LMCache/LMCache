@@ -427,11 +427,22 @@ class HFBucketL2Adapter(L2AdapterInterface):
 
         if not deletable:
             return
+        if not self._loop.is_running():
+            logger.warning(
+                "HFBucketL2Adapter delete skipped: event loop is not running"
+            )
+            return
 
-        future = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
+        coro = self._execute_delete(deletable)
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                coro,
+                self._loop,
+            )
+        except Exception as exc:
+            coro.close()
+            logger.warning("HFBucketL2Adapter delete failed: %s", exc)
+            return
         try:
             deleted_keys, deleted_sizes = future.result(timeout=30.0)
         except Exception as exc:
@@ -463,9 +474,10 @@ class HFBucketL2Adapter(L2AdapterInterface):
         return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
 
         async def _stop_tasks() -> None:
             tasks = [
