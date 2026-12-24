@@ -17,9 +17,10 @@ Code: `server_config.py` (capacity registry),
 ## Workflow
 
 A **compartment** is one thing that owns bytes: the L1 pool of one backing
-medium, or one L2 adapter. Identity is `(tier, backend)` — the same axis
-cache events already tag placements with, so the two halves join without
-translation.
+medium, or one L2 adapter. Identity is `(tier, backend, shared)` — the same
+axis cache events already tag placements with, so the two halves join without
+translation. A local `fs_native` adapter and a shared `fs_native` pool on one
+server are two compartments.
 
 **Declaring capacity** (MP server → coordinator):
 
@@ -103,8 +104,9 @@ Two gotchas:
   both and a reused seq is dropped as a duplicate.
 - The registry never sees a whole list, so it cannot reject a compartment
   declared twice in one declaration. It upserts; the last batch wins.
-  `_build_capacities` emits one entry per medium and adapter, so a correct
-  producer cannot do it.
+  `_build_capacities` emits one entry per medium and adapter, so this happens
+  only when one server has two L2 adapters of the same type and the same
+  `shared` value. Placement events cannot tell those apart either.
 
 ## Capacity is the declared usable size, not the live heap
 
