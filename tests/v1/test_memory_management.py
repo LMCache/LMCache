@@ -8,6 +8,7 @@ import torch
 
 # First Party
 from lmcache import device_ops, torch_dev, torch_device_type
+from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.memory_management import (
     BytesBufferMemoryObj,
     MemoryFormat,
@@ -130,6 +131,59 @@ def check_paged_allocator(allocator, shape, dtype, fmt, max_num_pages):
     assert allocator.memcheck()
 
     allocator.close()
+
+
+def test_tensor_memory_obj_requires_dtype():
+    metadata = MemoryObjMetadata(
+        shape=torch.Size([16]), dtype=None, address=0, phy_size=16, ref_count=0
+    )
+    with pytest.raises(ValueError, match="dtype must be specified for TensorMemoryObj"):
+        TensorMemoryObj(torch.zeros(16, dtype=torch.uint8), metadata, None)
+
+
+def test_allocate_rejects_shape_dtype_length_mismatch():
+    allocator = TensorMemoryAllocator(torch.zeros(4096, dtype=torch.uint8))
+    try:
+        with pytest.raises(
+            ValueError, match="shapes and dtypes must have the same length"
+        ):
+            allocator.allocate([torch.Size([16]), torch.Size([16])], torch.uint8)
+    finally:
+        allocator.close()
+
+
+def test_mixed_allocator_rejects_unmapped_numa_device():
+    with pytest.raises(ValueError, match="is not in the GPU NUMA mapping"):
+        MixedMemoryAllocator(4096, numa_mapping=NUMAMapping(gpu_to_numa_mapping={}))
+
+
+def test_paged_allocator_rejects_unaligned_buffer():
+    with pytest.raises(
+        ValueError, match="Buffer size 12 must be a multiple of align bytes 8"
+    ):
+        PagedTensorMemoryAllocator(
+            torch.zeros(12, dtype=torch.uint8),
+            [torch.Size([8])],
+            [torch.uint8],
+            MemoryFormat.KV_2LTD,
+        )
+
+
+@pytest.mark.parametrize(
+    "alloc_cls", [PinMemoryAllocator, GPUMemoryAllocator, MixedMemoryAllocator]
+)
+@pytest.mark.parametrize("missing", ["shapes", "dtypes", "fmt"])
+def test_paged_allocator_requires_layout_kwargs(alloc_cls, missing):
+    kwargs = {
+        "shapes": [torch.Size([32])],
+        "dtypes": [torch.uint8],
+        "fmt": MemoryFormat.KV_2LTD,
+    }
+    del kwargs[missing]
+    with pytest.raises(
+        ValueError, match=f"{missing} must be specified for paged memory allocator"
+    ):
+        alloc_cls(1 << 20, use_paging=True, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -944,6 +998,22 @@ class TestLazyMemoryAllocator:
                 final_size=self.FINAL_SIZE,
                 align_bytes=bad,
             )
+
+    def test_pin_memory_chunk_rejects_invalid_range(self, lazy_allocator_cls):
+        allocator = lazy_allocator_cls(
+            init_size=self.INIT_SIZE,
+            final_size=self.FINAL_SIZE,
+        )
+        try:
+            chunk = allocator.PIN_CHUNK_SIZE
+            with pytest.raises(ValueError, match="Offset must be aligned"):
+                allocator._pin_memory_chunk(1, chunk)
+            with pytest.raises(ValueError, match="Size must be aligned"):
+                allocator._pin_memory_chunk(0, 1)
+            with pytest.raises(ValueError, match="Pinning exceeds buffer size"):
+                allocator._pin_memory_chunk(self.FINAL_SIZE, chunk)
+        finally:
+            allocator.close()
 
 
 def _get_num_free_hugepages() -> int:

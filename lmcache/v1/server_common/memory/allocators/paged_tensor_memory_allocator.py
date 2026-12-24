@@ -60,11 +60,12 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
         # full chunk size bytes
         self.align_bytes = get_size_bytes(shapes, dtypes)
 
-        assert self.buffer_size % self.align_bytes == 0, (
-            f"Buffer size {self.buffer_size} must be a"
-            f" multiple of align bytes {self.align_bytes}"
-            " in paged memory allocator."
-        )
+        if self.buffer_size % self.align_bytes != 0:
+            raise ValueError(
+                f"Buffer size {self.buffer_size} must be a"
+                f" multiple of align bytes {self.align_bytes}"
+                " in paged memory allocator."
+            )
 
         self.paged_buffers = torch.split(self.buffer, self.align_bytes, dim=0)
 

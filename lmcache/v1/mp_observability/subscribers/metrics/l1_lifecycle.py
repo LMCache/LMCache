@@ -63,7 +63,8 @@ class L1LifecycleSubscriber(EventSubscriber):
             waiting for reuse.  Must be positive.  Default 300 s (5 min).
 
     Raises:
-        ValueError: If ``max_evict_reuse_wait`` is not positive.
+        ValueError: If ``sample_rate`` is not in (0, 1.0], or
+            ``max_evict_reuse_wait`` is not positive.
     """
 
     def __init__(
@@ -71,9 +72,8 @@ class L1LifecycleSubscriber(EventSubscriber):
         sample_rate: float = 0.01,
         max_evict_reuse_wait: float = 300.0,
     ) -> None:
-        assert 0 < sample_rate <= 1.0, (
-            f"sample_rate must be in (0, 1.0], got {sample_rate}"
-        )
+        if not 0 < sample_rate <= 1.0:
+            raise ValueError(f"sample_rate must be in (0, 1.0], got {sample_rate}")
         if max_evict_reuse_wait <= 0:
             raise ValueError(
                 f"max_evict_reuse_wait must be positive, got {max_evict_reuse_wait}"

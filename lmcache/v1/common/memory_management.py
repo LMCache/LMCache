@@ -515,9 +515,10 @@ class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
         if isinstance(dtypes, torch.dtype):
             dtypes = [dtypes]
 
-        assert len(shapes) == len(dtypes), (
-            f"shapes and dtypes must have the same length, "
-            f"got {len(shapes)} and {len(dtypes)}, "
-            f"shapes: {shapes}, dtypes: {dtypes}"
-        )
+        if len(shapes) != len(dtypes):
+            raise ValueError(
+                f"shapes and dtypes must have the same length, "
+                f"got {len(shapes)} and {len(dtypes)}, "
+                f"shapes: {shapes}, dtypes: {dtypes}"
+            )
         return shapes, dtypes
