@@ -25,7 +25,11 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.eviction import L1EvictionPolicy
-from lmcache.v1.distributed.eviction_policy import LRUEvictionPolicy
+from lmcache.v1.distributed.eviction_policy import (
+    ARCEvictionPolicy,
+    LRUEvictionPolicy,
+)
+from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
 
 # =============================================================================
@@ -57,6 +61,22 @@ def make_ipc_key(
         end=len(token_ids),
         request_id=request_id,
     )
+
+
+def _make_lookup_with_listener(
+    hasher: TokenHasher,
+    listener: L1EvictionPolicy,
+) -> tuple[LookupModule, SessionManager, MagicMock]:
+    """Wire LookupModule.end_session to an L1EvictionPolicy listener."""
+    ctx = MagicMock()
+    mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
+    ctx.session_manager = mgr
+    layout = MagicMock()
+    layout.attn_desc.num_object_groups = 1
+    layout.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    ctx.layout_desc_registry.require_registration.return_value = layout
+    ctx.storage_manager.touch_cached_keys.side_effect = listener.on_l1_keys_accessed
+    return LookupModule(ctx), mgr, ctx
 
 
 @pytest.fixture
@@ -348,3 +368,147 @@ class TestStoreListenerAccessedNoop:
         # Call the real method on the class
         StoreListener.on_l1_keys_accessed(listener, [make_key(1)])
         # Should not raise - that's the test
+
+
+class TestLookupModuleEndSessionMaintenanceTouch:
+    """Regression tests for end_session maintenance vs hit touches across batches."""
+
+    def test_multi_batch_full_miss_reorders_arc_t1_without_promoting_t2(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Multi-batch cold miss reorders ARC T1 without promoting to T2."""
+        arc = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(arc)
+        module, mgr, ctx = _make_lookup_with_listener(hasher, listener)
+
+        tokens = list(range(16))  # 4 chunks stored in 2 batches: [0, 1] then [2, 3]
+        ipc_key = make_ipc_key(tokens, chunk_size=4, request_id="req-cold-arc")
+        session = mgr.get_or_create("req-cold-arc")
+        session.update_from_key(ipc_key)
+        session.begin_lookup(ipc_key)
+        session.record_prefetch_result(0, (0,))
+
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        keys = ipc_key_to_object_keys(
+            ipc_key, chunk_hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+        listener.on_l1_keys_reserved_write(keys[:2])
+        listener.on_l1_keys_write_finished(keys[:2])
+        listener.on_l1_keys_reserved_write(keys[2:])
+        listener.on_l1_keys_write_finished(keys[2:])
+
+        # Before end_session, 2-batch writes leave T1 in [1, 0, 3, 2] order
+        assert arc.get_debug_state()["t1"] == [keys[1], keys[0], keys[3], keys[2]]
+
+        module.end_session("req-cold-arc")
+
+        ctx.storage_manager.touch_cached_keys.assert_called_once()
+        state = arc.get_debug_state()
+        assert state["t1"] == [keys[3], keys[2], keys[1], keys[0]]
+        assert state["t2"] == []
+
+    def test_multi_batch_full_miss_repairs_lru_suffix_first_order(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Multi-batch cold miss repairs suffix-first eviction order in LRU."""
+        lru = LRUEvictionPolicy()
+        listener = L1EvictionPolicy(lru)
+        module, mgr, _ctx = _make_lookup_with_listener(hasher, listener)
+
+        tokens = list(range(16))  # 4 chunks stored in 2 batches: [0, 1] then [2, 3]
+        ipc_key = make_ipc_key(tokens, chunk_size=4, request_id="req-cold-lru")
+        session = mgr.get_or_create("req-cold-lru")
+        session.update_from_key(ipc_key)
+        session.begin_lookup(ipc_key)
+        session.record_prefetch_result(0, (0,))
+
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        keys = ipc_key_to_object_keys(
+            ipc_key, chunk_hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+        listener.on_l1_keys_reserved_write(keys[:2])
+        listener.on_l1_keys_write_finished(keys[:2])
+        listener.on_l1_keys_reserved_write(keys[2:])
+        listener.on_l1_keys_write_finished(keys[2:])
+
+        # Before end_session, 2-batch writes leave LRU in [1, 0, 3, 2] order
+        assert lru.get_eviction_candidates(4) == [keys[1], keys[0], keys[3], keys[2]]
+
+        module.end_session("req-cold-lru")
+
+        assert lru.get_eviction_candidates(4) == [keys[3], keys[2], keys[1], keys[0]]
+
+    def test_partial_hit_with_multi_batch_tail_in_arc(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Partial hit with multi-batch tail promotes prefix and orders T1."""
+        arc = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(arc)
+        module, mgr, _ctx = _make_lookup_with_listener(hasher, listener)
+
+        tokens = list(range(16))  # chunk 0 hit; tail stored as [1, 2] then [3]
+        ipc_key = make_ipc_key(tokens, chunk_size=4, request_id="req-partial-arc")
+        session = mgr.get_or_create("req-partial-arc")
+        session.update_from_key(ipc_key)
+        session.begin_lookup(ipc_key)
+
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        keys = ipc_key_to_object_keys(
+            ipc_key, chunk_hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+
+        listener.on_l1_keys_reserved_write(keys[:1])
+        listener.on_l1_keys_write_finished(keys[:1])
+
+        session.record_prefetch_result(1, (0,))
+        listener.on_l1_keys_reserved_write(keys[1:3])
+        listener.on_l1_keys_write_finished(keys[1:3])
+        listener.on_l1_keys_reserved_write(keys[3:])
+        listener.on_l1_keys_write_finished(keys[3:])
+
+        module.end_session("req-partial-arc")
+
+        state = arc.get_debug_state()
+        assert state["t2"] == [keys[0]]
+        assert state["t1"] == [keys[3], keys[2], keys[1]]
+
+    def test_partial_hit_with_multi_batch_tail_in_lru(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Partial hit with multi-batch tail preserves tail-first LRU order."""
+        lru = LRUEvictionPolicy()
+        listener = L1EvictionPolicy(lru)
+        module, mgr, _ctx = _make_lookup_with_listener(hasher, listener)
+
+        tokens = list(range(16))  # chunk 0 hit; tail stored as [1, 2] then [3]
+        ipc_key = make_ipc_key(tokens, chunk_size=4, request_id="req-partial-lru")
+        session = mgr.get_or_create("req-partial-lru")
+        session.update_from_key(ipc_key)
+        session.begin_lookup(ipc_key)
+
+        chunk_hashes = [TokenHasher.hash_to_bytes(h) for h in session.get_hashes(0)]
+        keys = ipc_key_to_object_keys(
+            ipc_key, chunk_hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+        )[0]
+        unrelated = make_key(999)
+
+        listener.on_l1_keys_reserved_write(keys[:1])
+        listener.on_l1_keys_write_finished(keys[:1])
+        listener.on_l1_keys_reserved_write([unrelated])
+        listener.on_l1_keys_write_finished([unrelated])
+
+        session.record_prefetch_result(1, (0,))
+        listener.on_l1_keys_reserved_write(keys[1:3])
+        listener.on_l1_keys_write_finished(keys[1:3])
+        listener.on_l1_keys_reserved_write(keys[3:])
+        listener.on_l1_keys_write_finished(keys[3:])
+
+        module.end_session("req-partial-lru")
+
+        assert lru.get_eviction_candidates(5) == [
+            unrelated,
+            keys[3],
+            keys[2],
+            keys[1],
+            keys[0],
+        ]
