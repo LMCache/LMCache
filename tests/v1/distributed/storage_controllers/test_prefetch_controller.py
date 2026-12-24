@@ -96,6 +96,8 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBus
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
@@ -714,6 +716,69 @@ class TestRawBlockWorkerFailure:
 
 
 class TestMultiAdapterPrefetch:
+    @pytest.mark.parametrize(("fast_chunks", "slow_chunks"), [(2, 0), (1, 1), (1, 0)])
+    def test_lookup_coverage_does_not_skip_pending_adapter(
+        self, l1_manager, monkeypatch, fast_chunks, slow_chunks
+    ):
+        fast, slow = make_adapter(), make_adapter()
+        fast_queried, release_slow = Event(), Event()
+        fast_query = fast.query_lookup_and_lock_result
+        slow_lookup = slow._execute_lookup_in_the_loop
+        bus = EventBus()
+        events = []
+        bus.subscribe(EventType.L2_PREFETCH_LOOKUP_COMPLETED, events.append)
+
+        def query_fast(task_id):
+            result = fast_query(task_id)
+            if result is not None:
+                fast_queried.set()
+            return result
+
+        def lookup_slow(keys, task_id):
+            release_slow.wait()
+            slow_lookup(keys, task_id)
+
+        monkeypatch.setattr(fast, "query_lookup_and_lock_result", query_fast)
+        monkeypatch.setattr(slow, "_execute_lookup_in_the_loop", lookup_slow)
+        keys = [make_object_key(i) for i in range(2)]
+        cached_chunks = fast_chunks + slow_chunks
+        layout = make_layout()
+        store_keys_in_l2(fast, keys[:fast_chunks], layout)
+        store_keys_in_l2(slow, keys[fast_chunks:cached_chunks], layout)
+        with patch(
+            "lmcache.v1.distributed.storage_controllers.prefetch_controller.get_event_bus",
+            return_value=bus,
+        ):
+            ctrl = make_controller(l1_manager, [fast, slow])
+        bus.start()
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(single_row_spec(keys))
+            assert fast_queried.wait(timeout=5.0)
+            assert ctrl.query_prefetch_result(req_id) is None
+            release_slow.set()
+
+            assert row_bits(wait_for_result(ctrl, req_id)) == list(range(cached_chunks))
+            l1_manager.finish_read(keys[:cached_chunks])
+            assert_l2_unlocked(fast)
+            assert_l2_unlocked(slow)
+        finally:
+            release_slow.set()
+            ctrl.stop()
+            fast.close()
+            slow.close()
+            bus.stop()
+
+        assert len(events) == 1
+        assert events[0].metadata["request_id"] == req_id
+        lead = events[0].metadata["coverage_lead_ms"]
+        if fast_chunks == len(keys):
+            assert lead > 0
+        elif slow_chunks:
+            assert lead == 0
+        else:
+            assert lead is None
+
     def test_disjoint_adapters(self, l1_manager):
         """Adapter 0 has {0,1}, adapter 1 has {2,3} -> full prefix of 4."""
         adapters = [make_adapter(), make_adapter()]
