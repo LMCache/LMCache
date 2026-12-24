@@ -73,6 +73,7 @@ jobs:
       raw_block: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || inputs.force_rust == true || steps.filter.outputs.raw_block == 'true' }}
       hf3fs_native: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.hf3fs_native == 'true' }}
       token_drop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.token_drop == 'true' }}
+      auto_release: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.auto_release == 'true' }}
       python_versions: ${{ steps.python.outputs.versions }}
     steps:
       # Draft PR pushes run one representative Python; ready-for-review PRs
@@ -141,6 +142,34 @@ jobs:
               - 'tests/integration/vllm/experimental/test_token_drop_allocator_adapter.py'
               - 'tests/integration/vllm/experimental/test_token_drop_prefix_caching_publication_guard.py'
               - '.github/workflows/test.yml'
+            auto_release:
+              - '.github/scripts/release.py'
+              - '.github/workflows/auto_release.yml'
+              - '.github/workflows/publish.yml'
+              - 'tests/ci/test_auto_release.py'
+              - '.github/workflows/test.yml'
+
+  auto-release-tests:
+    needs: changes
+    if: needs.changes.outputs.auto_release == 'true'
+    name: Auto-release unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - name: Setup Python 3.12
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+      - name: Run auto-release unit tests
+        run: |
+          python -m pip install pytest pyyaml
+          python -m pytest -v tests/ci/test_auto_release.py
 
   test:
     needs: changes

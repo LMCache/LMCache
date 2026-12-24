@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/auto_release.yml:
+    # Remove when actionlint supports concurrency.queue.
+    # https://github.com/rhysd/actionlint/issues/657
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'

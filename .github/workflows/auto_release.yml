@@ -1,0 +1,197 @@
+name: Automated RC and Stable Release
+
+on:
+  schedule:
+    - cron: "0 2 */3 * *" # Every 3 days at 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Release operation to execute
+        required: true
+        type: choice
+        default: dry_run
+        options:
+          - dry_run
+          - run_rc
+          - promote_stable
+      candidate_rc_tag:
+        description: Candidate RC tag (required for promote_stable)
+        required: false
+        type: string
+        default: ""
+
+env:
+  LC_ALL: en_US.UTF-8
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan release cycle
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.repository == 'LMCache/LMCache' && vars.AUTO_RELEASE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      statuses: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.compute.outputs.mode }}
+      should_cut_rc: ${{ steps.compute.outputs.should_cut_rc }}
+      is_dry_run: ${{ steps.compute.outputs.is_dry_run }}
+      next_rc_tag: ${{ steps.compute.outputs.next_rc_tag }}
+      target_version: ${{ steps.compute.outputs.target_version }}
+      target_sha: ${{ steps.compute.outputs.target_sha }}
+      latest_stable: ${{ steps.compute.outputs.latest_stable }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Plan release
+        id: compute
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.triggering_actor }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_CANDIDATE_RC_TAG: ${{ inputs.candidate_rc_tag }}
+          RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
+        run: python3 .github/scripts/release.py plan
+
+  rc-publish:
+    name: Publish RC pre-release
+    needs: plan
+    if: >-
+      needs.plan.outputs.is_dry_run != 'true' &&
+      needs.plan.outputs.should_cut_rc == 'true' &&
+      github.repository == 'LMCache/LMCache' &&
+      (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE_ENABLED == 'true')
+    environment: rc-release
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Publish release candidate
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.triggering_actor }}
+          NEXT_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          RC_REQUIRED_CHECKS: ${{ vars.RC_REQUIRED_CHECKS }}
+        run: python3 .github/scripts/release.py publish-rc
+
+  stable-approve:
+    name: Approve stable promotion (lock-free)
+    needs: plan
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'promote_stable' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'LMCache/LMCache'
+    environment: stable-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Record approval context
+        env:
+          CANDIDATE_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
+          APPROVED_SHA: ${{ needs.plan.outputs.target_sha }}
+        run: |
+          echo "Environment approval granted for promote_stable (${CANDIDATE_RC_TAG} @ ${APPROVED_SHA})."
+
+  stable-promote:
+    name: Promote stable release
+    needs: [plan, stable-approve]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.stable-approve.result == 'success' &&
+      needs.plan.outputs.mode == 'promote_stable' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'LMCache/LMCache'
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Promote stable release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.triggering_actor }}
+          CANDIDATE_RC_TAG: ${{ needs.plan.outputs.next_rc_tag }}
+          CANDIDATE_SHA: ${{ needs.plan.outputs.target_sha }}
+        run: python3 .github/scripts/release.py promote-stable
