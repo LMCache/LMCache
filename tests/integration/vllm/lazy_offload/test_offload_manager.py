@@ -8,8 +8,10 @@ pool is the shared ``FakeBlockPool``.
 """
 
 # Standard
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from weakref import ref
 
 # Third Party
 import pytest
@@ -48,6 +50,7 @@ from lmcache.v1.common.token_codec import (  # noqa: E402
 )
 from tests.integration.vllm.lazy_offload.block_pool_fake import (  # noqa: E402
     TOKENS_PER_BLOCK,
+    FakeBlock,
     FakeBlockPool,
     give_real_hash,
     make_real_pool,
@@ -263,6 +266,38 @@ class TestRealBlockPool:
         assert stored.ref_cnt == 0
         assert real_free_block_ids(pool) == [stored.block_id]
         pool.free_blocks(spare)  # leave the pool balanced
+
+    def test_store_receipt_preserves_cached_victim(self) -> None:
+        """Reuse a written-back block after empty blocks and before cached peers."""
+        pool = make_real_pool(num_gpu_blocks=4)
+        if not hasattr(pool, "deprioritize_blocks"):
+            pytest.skip("vLLM lacks BlockPool.deprioritize_blocks")
+        manager = LazyOffloadManager(
+            {POLICY_CONFIG_KEY: LazyOffloadMode.EVICTION_AWARE.value},
+            [TOKENS_PER_BLOCK],
+            _FakeCompletionTracker(),
+        )
+        manager.bind_block_pool(pool)
+        stored, cached, empty = pool.get_new_blocks(3)
+        give_real_hash(stored, b"stored")
+        give_real_hash(cached, b"cached")
+        manager.add_store_candidate(
+            _make_store_metadata("req", [[stored.block_id]], 0, TOKENS_PER_BLOCK)
+        )
+        pool.free_blocks([stored, cached])
+        actions = manager.on_scheduler_step(
+            _make_scheduler_output(2 * TOKENS_PER_BLOCK)  # type: ignore[arg-type]
+        )
+        assert len(actions.stores_to_submit) == 1
+        pool.free_blocks([empty])
+        assert real_free_block_ids(pool) == [empty.block_id, cached.block_id]
+
+        manager.on_store_results(set(), {"req": 1})
+        assert real_free_block_ids(pool) == [
+            empty.block_id,
+            stored.block_id,
+            cached.block_id,
+        ]
 
     def test_rank_walk_rejects_a_queue_missing_its_tail_sentinel(self) -> None:
         """A head with no successor is not a shape vLLM maintains: the drain must fail
@@ -599,11 +634,102 @@ class TestDrainWiring:
 class TestStoreReceipts:
     """What a store receipt unpins, and when it ends the session."""
 
+    @pytest.fixture
+    def moved(self, monkeypatch: pytest.MonkeyPatch) -> list[list[int]]:
+        """Record the free blocks passed to vLLM's optional placement API."""
+        calls: list[list[int]] = []
+
+        def record(pool: FakeBlockPool, blocks: Iterable[FakeBlock]) -> None:
+            ids = [block.block_id for block in blocks]
+            assert set(ids) <= set(pool.free_block_ids())
+            calls.append(ids)
+
+        monkeypatch.setattr(FakeBlockPool, "deprioritize_blocks", record, raising=False)
+        return calls
+
+    @pytest.mark.parametrize(
+        ("mode", "event", "expected_calls"),
+        [
+            (LazyOffloadMode.EVICTION_AWARE, "success", [[1]]),
+            (LazyOffloadMode.EVICTION_AWARE, "first-worker-failed", []),
+            (LazyOffloadMode.EVICTION_AWARE, "last-worker-failed", []),
+            (LazyOffloadMode.EVICTION_AWARE, "orphaned", []),
+            (LazyOffloadMode.FIFO, "success", []),
+        ],
+    )
+    def test_only_successful_local_free_blocks_are_deprioritized(
+        self,
+        moved: list[list[int]],
+        mode: LazyOffloadMode,
+        event: str,
+        expected_calls: list[list[int]],
+    ) -> None:
+        """Wait for both workers and only move eligible blocks once, after release."""
+        harness = _make_manager_harness(
+            extra_config={
+                POLICY_CONFIG_KEY: mode.value,
+                "lmcache.mp.lazy_offload_threshold": 1,
+            },
+            expected_worker_count=2,
+        )
+        pool = harness.pool
+        _admit_op(harness, "req", [[1, 2, 3, 4]], 0, 4 * TOKENS_PER_BLOCK)
+        pool.make_free([1, 2, 3, 4])
+        if mode is LazyOffloadMode.FIFO:
+            _finish_request(harness, "req")
+        assert len(_drain(harness)) == 1
+
+        other_pool = FakeBlockPool()
+        pool.blocks[1].pool = ref(pool)
+        pool.touch([pool.blocks[2]])  # A prefix hit still owns this block.
+        pool.set_hash(3, None)
+        pool.blocks[4].pool = ref(other_pool)
+        if event == "orphaned":
+            harness.manager.on_request_reset("req")
+        first_failure = {"req"} if event == "first-worker-failed" else set()
+        last_failure = {"req"} if event == "last-worker-failed" else set()
+        harness.manager.on_store_results(first_failure, {"req": 1})
+        assert not moved and not pool.freed
+        harness.manager.on_store_results(last_failure, {"req": 1})
+        _report_store_complete(harness, "req", count=2)  # duplicate
+
+        assert moved == expected_calls
+        assert pool.freed == [[1, 2, 3, 4]]
+        assert pool.blocks[2].ref_cnt == 1
+
+    def test_reused_id_does_not_inherit_a_failed_store(
+        self, moved: list[list[int]]
+    ) -> None:
+        """A failure affects only its own batch, even when the id is reused."""
+        harness = _make_manager_harness()
+        for block_id in (1, 2):
+            _arrive_new_request(harness, "req")
+            _admit_op(harness, "req", [[block_id]], 0, TOKENS_PER_BLOCK)
+            harness.pool.make_free([block_id])
+            assert len(_drain(harness)) == 1
+            _finish_request(harness, "req")
+            if block_id == 1:
+                _report_store_failed(harness, "req")
+            else:
+                _report_store_complete(harness, "req")
+        assert moved == [[2]]
+
+    def test_coalesced_pins_release_twice_but_move_once(
+        self, moved: list[list[int]]
+    ) -> None:
+        """Two coalesced operations can pin the same physical block."""
+        harness = _make_manager_harness()
+        _admit_op(harness, "req", [[1, 2]], 0, 32)
+        _admit_op(harness, "req", [[2, 3]], 32, 64)
+        harness.pool.make_free([1, 2, 3])
+        assert len(_drain(harness)) == 1
+        assert harness.pool.blocks[2].ref_cnt == 2
+        _report_store_complete(harness, "req")
+        assert harness.pool.blocks[2].ref_cnt == 0
+        assert moved == [[1, 2, 3]]
+
     def test_receipt_unpins_at_free_queue_tail(self) -> None:
-        """A completed store is unpinned with no placement argument, so the blocks
-        rejoin the free queue behind entries already there, and a duplicate receipt
-        cannot unpin them a second time.
-        """
+        """Pools without deprioritize_blocks keep tail placement and unpin once."""
         harness = _make_manager_harness()
         _admit_op(harness, "req", [[5, 6]], 0, 32)
         harness.pool.make_free([5, 6])
