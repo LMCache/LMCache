@@ -360,7 +360,10 @@ def test_hotplug_error_status_code_is_preserved():
         },
     )
     assert resp.status_code == 507
-    assert resp.json() == {"error": "no active destination DAX capacity"}
+    assert resp.json() == {
+        "error": "no active destination DAX capacity",
+        "detail": "no active destination DAX capacity",
+    }
 
 
 def test_generic_backend_routes_payload_to_matching_reconfigurable_adapter():
@@ -401,7 +404,10 @@ def test_reconfigure_post_rejects_missing_backend_adapter():
     resp = _client(sm).post("/reconfigure/fake/l2/flip", json={"enabled": True})
 
     assert resp.status_code == 404
-    assert resp.json() == {"error": "fake adapter not found"}
+    assert resp.json() == {
+        "error": "fake adapter not found",
+        "detail": "fake adapter not found",
+    }
 
 
 def test_old_dax_routes_are_not_registered() -> None:

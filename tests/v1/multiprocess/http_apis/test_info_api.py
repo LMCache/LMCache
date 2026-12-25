@@ -42,7 +42,11 @@ def test_healthcheck_503_without_engine():
     client = TestClient(_make_app(engine=None))
     resp = client.get("/healthcheck")
     assert resp.status_code == 503
-    assert resp.json()["status"] == "unhealthy"
+    assert resp.json() == {
+        "status": "unhealthy",
+        "reason": "engine not initialized",
+        "detail": "engine not initialized",
+    }
 
 
 def test_healthcheck_healthy_with_engine():
@@ -56,7 +60,10 @@ def test_status_503_without_engine():
     client = TestClient(_make_app(engine=None))
     resp = client.get("/status")
     assert resp.status_code == 503
-    assert resp.json() == {"error": "engine not initialized"}
+    assert resp.json() == {
+        "error": "engine not initialized",
+        "detail": "engine not initialized",
+    }
 
 
 def test_status_reports_engine_status():

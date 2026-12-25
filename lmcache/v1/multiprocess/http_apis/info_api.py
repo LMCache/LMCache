@@ -15,10 +15,10 @@ from typing import Any
 
 # Third Party
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
 
 # First Party
 from lmcache.v1.common import utils
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 
 router = APIRouter()
 
@@ -44,12 +44,11 @@ async def healthcheck(request: Request) -> Any:
     """
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "unhealthy",
-                "reason": "engine not initialized",
-            },
+        return error_response(
+            503,
+            "engine not initialized",
+            legacy_key="reason",
+            extra={"status": "unhealthy"},
         )
 
     return {"status": "healthy"}
@@ -64,10 +63,7 @@ async def status(request: Request) -> Any:
     """
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "engine not initialized"},
-        )
+        return error_response(503, "engine not initialized")
     return engine.report_status()
 
 
