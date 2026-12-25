@@ -1062,3 +1062,11 @@ class TestS3L2AdapterListKeys:
             page.entries[0].key
             == create_object_key(0, model_name="m").to_encoded_object_key()
         )
+
+
+def test_close_before_event_loop_starts(
+    delayed_loop_start: threading.Event, adapter: S3L2Adapter
+) -> None:
+    """Closing a new adapter must also stop the loop before its first poll."""
+    adapter.close()
+    assert delayed_loop_start.is_set()
