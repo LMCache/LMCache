@@ -1881,3 +1881,91 @@ def test_overlap_retries_failed_key_while_own_write_runs(adapter):
     assert complete[second].bytes_transferred() == 2 * PAGE_SIZE
     assert attempts == {failed: 2, own: 1}
     assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+@pytest.mark.parametrize("dst_pages", [1, 3])
+def test_load_rejects_mismatched_destination_size(
+    tmp_path: Path, dst_pages: int
+) -> None:
+    """Loading into a shorter or longer destination must miss without writing it."""
+    buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu")
+    adpt, _, _ = create_adapter_for_path(tmp_path, buffer, persist_enabled=True)
+    listener = _RecordingListener()
+    adpt.register_listener(listener)
+    try:
+        k_ok = create_object_key(100)
+        k_mismatch = create_object_key(101)
+        store_and_wait(
+            adpt,
+            [k_ok, k_mismatch],
+            [
+                create_memory_obj(buffer, page_index=0, fill_value=11.0, num_pages=2),
+                create_memory_obj(buffer, page_index=2, fill_value=22.0, num_pages=2),
+            ],
+        )
+
+        tid = adpt.submit_lookup_and_lock_task([k_ok, k_mismatch], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd())
+        lookup_bm = adpt.query_lookup_and_lock_result(tid)
+        assert lookup_bm is not None and lookup_bm.test(0) and lookup_bm.test(1)
+
+        dst_ok = create_memory_obj(buffer, page_index=4, fill_value=0.0, num_pages=2)
+        dst_mismatch = create_memory_obj(
+            buffer, page_index=6, fill_value=99.0, num_pages=dst_pages
+        )
+        tid = adpt.submit_load_task([k_ok, k_mismatch], [dst_ok, dst_mismatch])
+        assert wait_for_event_fd(adpt.get_load_event_fd())
+        load_bm = adpt.query_load_result(tid)
+        assert load_bm is not None
+        assert load_bm.test(0)
+        assert not load_bm.test(1)
+
+        loaded_ok = buffer[4 * PAGE_SIZE : 6 * PAGE_SIZE].view(torch.float32)
+        assert torch.all(loaded_ok == 11.0)
+        untouched = buffer[6 * PAGE_SIZE : (6 + dst_pages) * PAGE_SIZE].view(
+            torch.float32
+        )
+        assert torch.all(untouched == 99.0)
+        assert listener.accessed == [[k_ok]]
+        assert os.path.exists(
+            os.path.join(tmp_path, _object_key_to_filename(k_mismatch))
+        )
+        adpt.submit_unlock([k_ok, k_mismatch])
+    finally:
+        adpt.close()
+
+
+@pytest.mark.parametrize("disk_pages", [1, 3])
+def test_load_rejects_on_disk_file_size_mismatch(
+    tmp_path: Path, disk_pages: int
+) -> None:
+    """If the on-disk file changes size after indexing, dynamic_load must miss."""
+    buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu")
+    adpt, _, _ = create_adapter_for_path(tmp_path, buffer, persist_enabled=True)
+    try:
+        key = create_object_key(200)
+        store_and_wait(
+            adpt,
+            [key],
+            [create_memory_obj(buffer, page_index=0, fill_value=7.0, num_pages=2)],
+        )
+
+        # Simulate another process replacing the file with a different size.
+        file_path = tmp_path / _object_key_to_filename(key)
+        file_path.write_bytes(b"\x55" * (disk_pages * PAGE_SIZE))
+
+        tid = adpt.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd())
+        adpt.query_lookup_and_lock_result(tid)
+
+        dst = create_memory_obj(buffer, page_index=2, fill_value=99.0, num_pages=2)
+        tid = adpt.submit_load_task([key], [dst])
+        assert wait_for_event_fd(adpt.get_load_event_fd())
+        load_bm = adpt.query_load_result(tid)
+        assert load_bm is not None and not load_bm.test(0)
+
+        untouched = buffer[2 * PAGE_SIZE : 4 * PAGE_SIZE].view(torch.float32)
+        assert torch.all(untouched == 99.0)
+        adpt.submit_unlock([key])
+    finally:
+        adpt.close()
