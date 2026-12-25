@@ -6,7 +6,7 @@ Configuration for distributed storage manager
 
 # Standard
 from dataclasses import dataclass, field, replace
-from typing import Literal, TypeVar, cast
+from typing import TypeVar, cast
 import argparse
 import json
 import math
@@ -91,6 +91,17 @@ def _parse_shared_devdax(raw: object) -> "SharedDevDaxConfig":
     )
 
 
+def _l1_eviction_policy(value: object) -> str:
+    """Validate an L1 selector without importing operator code."""
+    if isinstance(value, str):
+        if value in ("LRU", "ARC", "IsolatedLRU", "noop"):
+            return value
+        module, _, name = value.partition(":")
+        if name.isidentifier() and all(p.isidentifier() for p in module.split(".")):
+            return value
+    raise ValueError("Expected LRU, ARC, IsolatedLRU, noop or package.module:Class")
+
+
 def _parse_l1_common(
     cls: type[_L1ConfigT],
     values: dict[str, object],
@@ -145,9 +156,9 @@ def _parse_l1_common(
         raise ValueError(
             "eviction must contain policy, watermark and ratio settings only"
         )
-    policy = raw.get("eviction_policy", defaults.eviction_policy if defaults else None)
-    if policy not in ("LRU", "ARC", "IsolatedLRU", "noop"):
-        raise ValueError("An eviction policy is required for each L1")
+    policy = _l1_eviction_policy(
+        raw.get("eviction_policy", defaults.eviction_policy if defaults else None)
+    )
     eviction = replace(defaults or EvictionConfig(policy), **raw)
     for name in ("trigger_watermark", "eviction_ratio"):
         value = getattr(eviction, name)
@@ -574,7 +585,7 @@ class EvictionConfig:
     The configuration for eviction policies (L1 and optionally L2).
     """
 
-    eviction_policy: Literal["LRU", "ARC", "IsolatedLRU", "noop", "FIFO"]
+    eviction_policy: str
     """ The eviction policy to use. """
 
     trigger_watermark: float = field(default=0.8)
@@ -1242,13 +1253,13 @@ def add_storage_manager_args(
     )
     eviction_group.add_argument(
         "--eviction-policy",
-        type=str,
-        choices=["LRU", "ARC", "IsolatedLRU", "noop"],
+        type=_l1_eviction_policy,
+        metavar="POLICY",
         default=None,
-        help="The eviction policy to use ('LRU', 'ARC', 'IsolatedLRU', or 'noop'). "
+        help="L1 eviction policy: LRU, ARC, IsolatedLRU, noop or a trusted "
+        "package.module:Class with a no-argument constructor. "
         "'ARC' balances recent and frequently reused keys adaptively. "
-        "'IsolatedLRU' maintains one LRU list per cache_salt and requires "
-        "quotas keyed by cache_salt to be configured via the HTTP API.",
+        "L1 does not supply the cache_salt required by IsolatedLRU.",
     )
     eviction_group.add_argument(
         "--eviction-trigger-watermark",

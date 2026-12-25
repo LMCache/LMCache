@@ -189,7 +189,11 @@ class MPServerMessage(UsageMessage):
             l1_medium=l1_medium,
             l1_shm_enabled=len(l1_configs) == 1 and bool(memory_config.shm_name),
             eviction_policy=",".join(
-                c.eviction.eviction_policy for c in l1_configs if c.eviction is not None
+                "external"
+                if ":" in c.eviction.eviction_policy
+                else c.eviction.eviction_policy
+                for c in l1_configs
+                if c.eviction is not None
             ),
             l2_adapter_types=l2_adapter_types,
             l2_serde_types=l2_serde_types,

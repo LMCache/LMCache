@@ -850,6 +850,8 @@ Source: ``lmcache/v1/distributed/config.py``
      - ``300``
      - Time-to-live for each object's read lock (seconds).
 
+.. _mp-l1-eviction-policy:
+
 Eviction Policy
 ---------------
 
@@ -865,19 +867,16 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-policy``
      - *required*
      - Eviction policy.
-       Choices: ``LRU``, ``ARC``, ``IsolatedLRU``, ``noop``.
+       Use ``LRU``, ``ARC``, ``noop``, or a trusted
+       L1 policy class (``package.module:Class``).
        ``ARC`` adaptively balances recently created keys and frequently
        accessed keys. It keeps key-only ghost history for completed policy
        evictions; no KV data is retained in the ghost lists.
        Use ``noop`` for buffer-only mode where L1 acts as a pure
        write buffer (data is deleted from L1 after L2 store).
-       ``IsolatedLRU`` maintains one LRU list per ``cache_salt``
-       and requires per-``cache_salt`` quotas to be configured at
-       runtime via the ``/quota`` HTTP endpoints
-       (see :ref:`mp-http-quota-api`); a ``cache_salt`` with no
-       registered quota has an effective limit of ``0`` bytes,
-       so its data is evicted at the next eviction cycle
-       (allowlist semantics).
+       The parser also accepts ``IsolatedLRU``, but it requires a
+       ``cache_salt`` that L1 does not supply. Configure per-salt eviction
+       on the L2 adapter instead (see :ref:`mp-http-quota-api`).
    * - ``--eviction-trigger-watermark``
      - ``0.8``
      - Memory usage ratio (0.0--1.0) that triggers eviction.
@@ -888,6 +887,25 @@ Source: ``lmcache/v1/distributed/config.py``
        reach ``trigger_watermark * (1 - eviction_ratio)`` of L1, so locked data
        cannot fill L1 and block new KV and prefetches. At ``1.0`` this is 0, so
        they go out one batch at a time.
+
+To choose L1 victims with your own policy, install the package in the
+server environment and select the class at startup.
+
+.. code-block:: bash
+
+   lmcache server --l1-size-gb 8 --eviction-policy my_cache.eviction:PriorityLRU
+
+The class must extend ``lmcache.v1.distributed.eviction.EvictionPolicy``
+and accept no constructor arguments. Each L1 gets a separate instance.
+External policies must support global eviction. L1 does not supply a
+``cache_salt``, so policies declaring ``support_isolation`` are rejected.
+To override the default for one L1, set ``eviction.eviction_policy`` in
+its ``--l1-manager`` JSON. Shared Device-DAX still requires ``noop``.
+
+Policies run in the server process. Keep callbacks thread-safe, respect
+``key_eligible_filter`` and return ``DISCARD`` actions. Wait for
+``on_keys_removed`` to confirm deletion. Loading errors stop startup.
+L2 adapters accept only built-in eviction policies.
 
 L2 Policies
 -----------

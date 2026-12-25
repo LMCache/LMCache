@@ -16,7 +16,10 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
-from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
+from lmcache.v1.distributed.eviction_policy.factory import (
+    CreateEvictionPolicy,
+    create_l1_eviction_policy,
+)
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
@@ -103,7 +106,7 @@ class L1EvictionController(EvictionController):
     ):
         super().__init__()
         self._eviction_config = eviction_config
-        self._eviction_policy = CreateEvictionPolicy(eviction_config)
+        self._eviction_policy = create_l1_eviction_policy(eviction_config)
         self._l1_manager = l1_manager
         self._listener = L1EvictionPolicy(self._eviction_policy)
         self._l1_manager.register_listener(self._listener)
