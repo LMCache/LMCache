@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from dataclasses import dataclass
-from functools import cache, wraps
+from functools import cache, lru_cache, wraps
 from typing import Any, Callable, Optional, Protocol, Sequence, Tuple
 import ctypes
 import os
@@ -26,6 +26,28 @@ from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.platform import current_device_spec as current_device_spec  # noqa: F401
 
 logger = init_logger(__name__)
+
+
+@lru_cache(maxsize=128)
+def _group_offsets(
+    shapes: tuple[torch.Size, ...], dtypes: tuple[torch.dtype, ...]
+) -> tuple[int, ...]:
+    """Return shared byte boundaries for equal tensor layouts.
+
+    Args:
+        shapes: Ordered logical shapes of the tensor groups.
+        dtypes: Element types in the same order.
+
+    Returns:
+        Immutable byte offsets including zero and the total logical size.
+
+    Raises:
+        ValueError: If the number of shapes and element types differs.
+    """
+    offsets = [0]
+    for shape, dtype in zip(shapes, dtypes, strict=True):
+        offsets.append(offsets[-1] + shape.numel() * dtype.itemsize)
+    return tuple(offsets)
 
 
 # Cache for ctypes ubyte-array types keyed by length.
@@ -304,7 +326,14 @@ class TensorMemoryObj(MemoryObj):
         raw_data: torch.Tensor,
         metadata: MemoryObjMetadata,
         parent_allocator: Optional["MemoryAllocatorInterface"],
-    ):
+    ) -> None:
+        """Wrap a tensor and snapshot its immutable group offsets.
+
+        Args:
+            raw_data: Flat backing tensor for this block.
+            metadata: Block layout and reference counts.
+            parent_allocator: Owner that reclaims the buffer, if any.
+        """
         assert metadata.dtype is not None, "dtype must be specified for TensorMemoryObj"
         super().__init__(metadata)
         self.raw_data = raw_data
@@ -317,17 +346,14 @@ class TensorMemoryObj(MemoryObj):
         # paths must reset this to None along with the rest of the
         # per-allocation metadata.
         self._used_size_override: Optional[int] = None
-        # Calculate the prefix sum of the group sizes
-        # If there are two groups, the prefix sum will be
-        # [0, size_of_group_1, size_of_group_1 + size_of_group_2]
-        self.group_prefix_sum = [0]
-        if self.meta.shapes is not None and self.meta.dtypes is not None:
-            size_in_bytes = 0
-            for shape, dtype in zip(self.meta.shapes, self.meta.dtypes, strict=True):
-                size_in_bytes += shape.numel() * dtype.itemsize
-                self.group_prefix_sum.append(size_in_bytes)
+        # Keep one immutable table per hot layout instead of one GC-tracked
+        # list per resident block. Only layout data enters the bounded cache.
+        if metadata.shapes is not None and metadata.dtypes is not None:
+            self.group_prefix_sum = _group_offsets(
+                tuple(metadata.shapes), tuple(metadata.dtypes)
+            )
         else:
-            self.group_prefix_sum.append(self.meta.get_size())
+            self.group_prefix_sum = _group_offsets((metadata.shape,), (metadata.dtype,))
 
     def __del__(self):
         """
