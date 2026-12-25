@@ -20,7 +20,11 @@ from nixl._api import nixlBind
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
-from lmcache.v1.distributed.key_codec import format_storage_key
+from lmcache.v1.distributed.key_codec import (
+    encode_digest_storage_name,
+    format_storage_key,
+    model_separator_is_lossy,
+)
 
 
 def _object_key_to_filename(key: ObjectKey) -> str:
@@ -28,7 +32,10 @@ def _object_key_to_filename(key: ObjectKey) -> str:
 
     A non-empty ``cache_salt`` is appended as a trailing ``@``-delimited
     field, matching the S3 and filesystem L2 adapters. An empty salt retains
-    the exact legacy filename.
+    the exact legacy filename. A model name whose ``--`` substitution is
+    lossy (a literal ``--``, as in Hugging Face cache names, or one formed
+    across a slash boundary) would collide with a slash-encoded name, so
+    it takes a digest name instead; see ``model_separator_is_lossy``.
 
     Args:
         key: Key identifying the stored cache object.
@@ -36,6 +43,8 @@ def _object_key_to_filename(key: ObjectKey) -> str:
     Returns:
         A deterministic object name that is safe to use as a file name.
     """
+    if model_separator_is_lossy(key.model_name, "--"):
+        return encode_digest_storage_name(key, ".bin")
     return format_storage_key(
         key, "{model}_{rank}_{group}_{hash}{suffix}.bin", model_separator="--"
     )

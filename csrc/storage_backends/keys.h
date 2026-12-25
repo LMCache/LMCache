@@ -153,8 +153,26 @@ std::string key_to_filename(const std::string& key,
   const std::string& chunk_hash = parts[3];
   const std::string cache_salt = parts.size() >= 5 ? parts[4] : std::string();
 
+  // A model name whose '-SEP-' substitution does not round-trip (a
+  // literal '-SEP-', or one formed across a slash boundary) would
+  // collide with a slash-encoded name and load another model's KV
+  // bytes. Match key_codec.py: such keys take a digest name hashed
+  // over the canonical wire key, which keeps slashes and every field.
+  const std::string substituted =
+      replace_all(model_name, "/", PATH_SLASH_REPLACEMENT);
+  if (replace_all(substituted, PATH_SLASH_REPLACEMENT, "/") != model_name) {
+    const std::string digest_name = "l-" + detail::sha256_hex(key) + FILE_EXT;
+    if (!shard_directories) return digest_name;
+    if (chunk_hash.size() < 4) {
+      throw std::runtime_error(
+          "shard_dirs requires a chunk hash of at least two bytes");
+    }
+    return chunk_hash.substr(0, 2) + "/" + chunk_hash.substr(2, 2) + "/" +
+           digest_name;
+  }
+
   // Replace '/' with '-SEP-' for filesystem safety
-  std::string safe_model = replace_all(model_name, "/", PATH_SLASH_REPLACEMENT);
+  const std::string& safe_model = substituted;
 
   // Emit filename. Salt is appended at the tail so the unsalted shape
   // matches what older builds wrote to disk.
