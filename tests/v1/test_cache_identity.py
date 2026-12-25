@@ -3,7 +3,7 @@
 
 # Standard
 from collections import UserString
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 # Third Party
 import msgspec
@@ -60,15 +60,31 @@ def test_for_chunks_matches_constructed_identities() -> None:
     chunks = [(b"1234", 1), (b"5678", 3)]
 
     identities = ObjectKeyIdentity.for_chunks(
-        chunks, model_name="model", cache_salt="salt", tags={"b": "2", "a": "1"}
+        chunks,
+        model_name="model",
+        object_group_id=5,
+        cache_salt="salt",
+        tags={"b": "2", "a": "1"},
     )
 
     expected = [
-        ObjectKeyIdentity(h, r, "model", cache_salt="salt", tags={"a": "1", "b": "2"})
+        ObjectKeyIdentity(h, r, "model", 5, "salt", {"a": "1", "b": "2"})
         for h, r in chunks
     ]
     assert identities == expected
     assert list(map(hash, identities)) == list(map(hash, expected))
+
+
+def test_for_chunks_preserves_slotted_identity_fields() -> None:
+    """A batched identity must include fields stored outside the instance dict."""
+
+    @dataclass(frozen=True, slots=True)
+    class TaggedIdentity(ObjectKeyIdentity):
+        source: str = "local"
+
+    chunks = [(b"1234", 1), (b"5678", 3)]
+    identities = TaggedIdentity.for_chunks(chunks, model_name="model")
+    assert identities == [TaggedIdentity(h, r, "model") for h, r in chunks]
 
 
 @pytest.mark.parametrize(
