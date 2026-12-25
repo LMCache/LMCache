@@ -309,7 +309,7 @@ class TensorMemoryObj(MemoryObj):
         super().__init__(metadata)
         self.raw_data = raw_data
         self.valid = True
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.parent_allocator = parent_allocator
         # ``None`` means "use the layout-derived size from
         # group_prefix_sum"; a non-None value narrows the logical view to
@@ -348,7 +348,22 @@ class TensorMemoryObj(MemoryObj):
             self.parent_allocator.free(self)
 
     def invalidate(self):
-        self.valid = False
+        with self.lock:
+            self.valid = False
+
+    def claim_invalidate(self) -> bool:
+        """Atomically mark this object invalid once.
+
+        Returns:
+            True if this caller transitioned ``valid`` from True to False
+            (and therefore owns freeing the backing range); False if already
+            invalidated by another caller.
+        """
+        with self.lock:
+            if not self.valid:
+                return False
+            self.valid = False
+            return True
 
     def is_valid(self):
         return self.valid
@@ -416,6 +431,8 @@ class TensorMemoryObj(MemoryObj):
             self.meta.ref_count += 1
 
     def ref_count_down(self):
+        should_free = False
+        parent_allocator = None
         with self.lock:
             self.meta.ref_count -= 1
             if self.meta.ref_count < 0:
@@ -433,7 +450,10 @@ class TensorMemoryObj(MemoryObj):
                 and self.parent_allocator is not None
                 and self.meta.pin_count == 0
             ):
-                self.parent_allocator.free(self)
+                should_free = True
+                parent_allocator = self.parent_allocator
+        if should_free and parent_allocator is not None:
+            parent_allocator.free(self)
 
     def get_ref_count(self) -> int:
         with self.lock:
@@ -450,6 +470,8 @@ class TensorMemoryObj(MemoryObj):
             return True
 
     def unpin(self) -> bool:
+        should_free = False
+        parent_allocator = None
         with self.lock:
             self.meta.pin_count -= 1
 
@@ -460,7 +482,8 @@ class TensorMemoryObj(MemoryObj):
                         "This could cause memory leak"
                     )
                 else:
-                    self.parent_allocator.free(self)
+                    should_free = True
+                    parent_allocator = self.parent_allocator
 
             if self.meta.pin_count < 0:
                 logger.warning(
@@ -472,7 +495,9 @@ class TensorMemoryObj(MemoryObj):
                     self.meta.pin_count,
                 )
                 self.meta.pin_count = 0
-            return True
+        if should_free and parent_allocator is not None:
+            parent_allocator.free(self)
+        return True
 
     @property
     def metadata(self) -> MemoryObjMetadata:
@@ -1198,6 +1223,8 @@ class AddressManager:
 
     def _split_at_segments(self, start: int, size: int) -> list[FreeBlock]:
         """Cover ``[start, start + size)`` with blocks that cross no boundary."""
+        if size <= 0:
+            return []
         if self._segment is None:
             return [FreeBlock(start=start, size=size)]
         blocks = []
@@ -1389,14 +1416,28 @@ class AddressManager:
 
     @_lmcache_nvtx_annotate
     @synchronized("_lock")
-    def free(self, address: int, size: int):
+    def free(self, address: int, size: int) -> bool:
         """
         Free a previously allocated block of memory.
 
         Args:
             address: The starting address of the block to free.
             size: The size of the block to free. Should be greater than 0.
+
+        Returns:
+            True if the block was freed; False if rejected as out of range or
+            overlapping an already-free region.
         """
+        if size <= 0 or address < 0 or address + size > self._size:
+            logger.error(
+                "AddressManager.free: rejecting out-of-range block "
+                "[%d, %d) for heap size %d",
+                address,
+                address + size,
+                self._size,
+            )
+            return False
+
         new_free_block = FreeBlock(start=address, size=size)
         index = self._explicit_list.bisect_left(new_free_block)
         prev_block = self._explicit_list[index - 1] if index > 0 else None
@@ -1404,12 +1445,41 @@ class AddressManager:
             self._explicit_list[index] if index < len(self._explicit_list) else None
         )
 
-        coalesced = self._coalesce(new_free_block, prev_block, succ_block)
-        if not coalesced:
-            self._explicit_list.add(new_free_block)
+        if (
+            prev_block is not None and prev_block.start + prev_block.size > address
+        ) or (succ_block is not None and address + size > succ_block.start):
+            logger.error(
+                "AddressManager.free: rejecting overlapping double-free "
+                "[%d, %d) (prev=%s, succ=%s)",
+                address,
+                address + size,
+                prev_block,
+                succ_block,
+            )
+            return False
+
+        if (
+            self._segment is None
+            or address // self._segment == (address + size - 1) // self._segment
+        ):
+            coalesced = self._coalesce(new_free_block, prev_block, succ_block)
+            if not coalesced:
+                self._explicit_list.add(new_free_block)
+        else:
+            for block in self._split_at_segments(address, size):
+                blk_index = self._explicit_list.bisect_left(block)
+                blk_prev = self._explicit_list[blk_index - 1] if blk_index > 0 else None
+                blk_succ = (
+                    self._explicit_list[blk_index]
+                    if blk_index < len(self._explicit_list)
+                    else None
+                )
+                if not self._coalesce(block, blk_prev, blk_succ):
+                    self._explicit_list.add(block)
 
         # For debug
         self.total_allocated_size -= size
+        return True
 
     @synchronized("_lock")
     def sbrk(self, size: int):
@@ -1448,6 +1518,7 @@ class AddressManager:
         """
         return self._size - self.total_allocated_size
 
+    @synchronized("_lock")
     def check_consistency(self) -> bool:
         """
         Check if the address manager is consistent.
@@ -1455,11 +1526,30 @@ class AddressManager:
         Returns:
             True if consistent, False otherwise.
         """
-        # Check if free blocks are properly coalesced
+        if self.total_allocated_size < 0 or self.total_allocated_size > self._size:
+            return False
+
+        for block in self._explicit_list:
+            if (
+                block.size <= 0
+                or block.start < 0
+                or block.start + block.size > self._size
+            ):
+                return False
+            if self._segment is not None and (
+                block.start // self._segment
+                != (block.start + block.size - 1) // self._segment
+            ):
+                return False
+
+        # Check that free blocks are strictly non-overlapping and properly
+        # coalesced (adjacent blocks are allowed only across segment boundaries).
         for prev, succ in zip(
             self._explicit_list[:-1], self._explicit_list[1:], strict=False
         ):
-            if self._can_merge_with_prev(succ, prev):
+            if prev.start + prev.size > succ.start or self._can_merge_with_prev(
+                succ, prev
+            ):
                 return False
 
         # Check if total size matches
