@@ -198,8 +198,12 @@ jobs:
       LMCACHE_TRACK_USAGE: "false"
 
     steps:
+      # Ahead of the repo-wide v2.14.0 pin on purpose (#7099): on ubuntu-22.04,
+      # v2.14.0 intermittently breaks Checkout and then hangs in its post
+      # step until GitHub drops the runner about an hour later. v2.22.3+
+      # works around GitHub's DNS resolver / outbound proxy experiment.
       - name: Harden Runner
-        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
