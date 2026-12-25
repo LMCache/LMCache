@@ -173,7 +173,10 @@ def test_l1_dax_reconfigure_error_status_is_preserved() -> None:
     )
 
     assert response.status_code == 409
-    assert response.json() == {"error": "mapping conflict"}
+    assert response.json() == {
+        "error": "mapping conflict",
+        "detail": "mapping conflict",
+    }
     assert storage_manager.calls == [("add", (_EXTRA, _MAPPED_BYTES, 0))]
 
 

@@ -163,9 +163,14 @@ def reconfigure_error_response(exc: _ReconfigureErrorLike) -> JSONResponse:
             ``payload``.
 
     Returns:
-        A response with the error's status code and its payload as the body.
+        A response with the error's status code and its payload (guaranteed to
+        include ``detail``) as the body.
     """
-    return JSONResponse(status_code=exc.status_code, content=exc.payload)
+    content = dict(exc.payload)
+    if "detail" not in content:
+        error_text = content.get("error")
+        content["detail"] = error_text if isinstance(error_text, str) else str(exc)
+    return JSONResponse(status_code=exc.status_code, content=content)
 
 
 def get_engine_from_request(request: Request) -> object | None:

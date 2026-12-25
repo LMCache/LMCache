@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     OFFSET_ERROR,
     SIZE_ERROR,
@@ -61,7 +62,7 @@ def _dax_offset_bytes(offset: OffsetRequest | None) -> int | JSONResponse:
     try:
         return 0 if offset is None else resolve_offset_bytes(offset)
     except ValueError:
-        return JSONResponse(status_code=400, content={"error": OFFSET_ERROR})
+        return error_response(400, OFFSET_ERROR)
 
 
 def parse_dax_reconfigure_request(
@@ -75,7 +76,7 @@ def parse_dax_reconfigure_request(
             try:
                 size_bytes = resolve_size_bytes(add_body.size)
             except ValueError:
-                return JSONResponse(status_code=400, content={"error": SIZE_ERROR})
+                return error_response(400, SIZE_ERROR)
             offset_bytes = _dax_offset_bytes(add_body.offset)
             if isinstance(offset_bytes, JSONResponse):
                 return offset_bytes
@@ -108,7 +109,7 @@ def parse_dax_reconfigure_request(
             try:
                 size_bytes = resolve_size_bytes(resize_body.size)
             except ValueError:
-                return JSONResponse(status_code=400, content={"error": SIZE_ERROR})
+                return error_response(400, SIZE_ERROR)
             offset_bytes = _dax_offset_bytes(resize_body.offset)
             if isinstance(offset_bytes, JSONResponse):
                 return offset_bytes
