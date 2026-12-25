@@ -67,6 +67,22 @@ int main(int argc, char** argv) {
     }
     client.close();
   }
+  for (int io_depth : {-1, 1}) {
+    lmcache::connector::Hf3fsConnector client(argv[1], argv[1], 2, 256,
+                                              io_depth, -1, kIovSize, 200);
+    client.close();
+  }
+  for (int io_depth : {-2, 2}) {
+    bool rejected = false;
+    try {
+      lmcache::connector::Hf3fsConnector client(argv[1], argv[1], 2, 256,
+                                                io_depth, -1, kIovSize, 200);
+      client.close();
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    require(rejected, "io_depth outside [-1, 1] was accepted");
+  }
   require(hf3fs_mock::created > 0, "workers created no SDK resources");
   require(hf3fs_mock::created == hf3fs_mock::destroyed,
           "connector leaked SDK resources");
