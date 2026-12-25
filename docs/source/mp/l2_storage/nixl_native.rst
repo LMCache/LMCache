@@ -101,6 +101,15 @@ advertise neither or both storage segments, non-string backend parameters, and
 non-positive worker counts during startup. An inferred object strategy rejects
 eviction configuration because NIXL 1.3 does not expose object deletion.
 
+With ``backend: "HF3FS"``, the adapter registers the L1 arena with the
+``mem_config`` backend parameter set to ``"dram"``: an unset or ``"auto"``
+value becomes ``"dram"``, and ``"dram_zc"`` is rejected during startup. HF3FS
+zero-copy registration copies the arena into a new shared-memory file and maps
+that file over it. Whatever already uses the old pages keeps using them: the
+GPU on x86 servers with PCIe GPUs, another process in engine-driven mode, and
+the earlier workers, each of which registers the whole arena. Loads and stores
+would then silently miss the data the engine reads and writes.
+
 POSIX FILE example
 ------------------
 
