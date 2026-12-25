@@ -9,9 +9,11 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
+import struct
 import time
 
 # Third Party
+import msgspec
 import pytest
 
 # First Party
@@ -25,7 +27,7 @@ from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
     FleetEvictionController,
 )
 from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventBroadcaster
-from lmcache.v1.mp_coordinator.ingest.event_gate import EventGate
+from lmcache.v1.mp_coordinator.ingest.event_gate import EventGate, IngestResult
 from lmcache.v1.mp_coordinator.persistence.checkpoint import (
     CheckpointMonitor,
     load_checkpoint,
@@ -99,6 +101,56 @@ def _store(
 
 
 class TestRoundTrip:
+    def test_v1_restore_fences_only_the_restarted_server(self, tmp_path: Path) -> None:
+        """Two MP servers held the same L1 key before the coordinator upgrade."""
+        # Match the three sections written by 93cb69c, before cursors gained
+        # last_dropped_events. A round trip with today's writer misses this case.
+        key = (b"\x00\x00\x00\x01", "m", 0, 0, "")
+        placements = [
+            ("node-a", 7, "l1", "dram", 1024, False),
+            ("node-b", 9, "l1", "dram", 1024, False),
+        ]
+        sections = {
+            "key_directory": {
+                "keys": [(key, 1000.0, 0, placements)],
+                "bindings": [(key[0], -1, b"")],
+                "l1_keys_by_instance": {"node-a": [0], "node-b": [0]},
+            },
+            "cache_usage": {
+                "placements": [
+                    ("l1", key, "node-a", "dram", 1024),
+                    ("l1", key, "node-b", "dram", 1024),
+                ]
+            },
+            "stream_cursors": {
+                "cursors": {"node-a": (7, 1, False), "node-b": (9, 1, False)}
+            },
+        }
+        path = tmp_path / "checkpoint"
+        path.write_bytes(
+            struct.pack("<8sI", b"LMCKPT", 1) + msgspec.msgpack.encode(sections)
+        )
+
+        restored = _Coordinator()
+        load_checkpoint(LocalArtifactStore(path), restored.components)
+        owners = restored.directory.lookup([_key(1)])[0]
+        assert {p.instance_id for p in owners} == {"node-a", "node-b"}
+        assert restored.usage.get_key_bytes(Tier.L1, _key(1)) == 2048
+
+        # Replay B so we can't accidentally rebuild A's cursor before its restart.
+        replay = replace(
+            _store(seq=1, keys=[_key(1)], tier=Tier.L1, incarnation=9),
+            instance_id="node-b",
+        )
+        assert restored.gate.ingest(replay) == IngestResult.DUPLICATE
+
+        restart = _store(seq=1, keys=[_key(2)], tier=Tier.L1, incarnation=8)
+        assert restored.gate.ingest(restart) == IngestResult.ADMITTED
+        remaining = restored.directory.lookup([_key(1)])[0]
+        assert [p.instance_id for p in remaining] == ["node-b"]
+        assert restored.usage.get_key_bytes(Tier.L1, _key(1)) == 1024
+        assert restored.usage.get_total_bytes(Tier.L1) == 2048
+
     def test_a_restarted_coordinator_resumes(self, tmp_path: Path):
         """The whole point: what the fleet cached survives the process
         that learned it."""
