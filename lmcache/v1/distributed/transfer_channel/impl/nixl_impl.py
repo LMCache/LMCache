@@ -5,7 +5,6 @@
 from typing import TYPE_CHECKING, Optional, Union
 import importlib
 import itertools
-import math
 import threading
 import uuid
 
@@ -259,13 +258,22 @@ class NixlTransferChannelClient(TransferChannelClient):
             local_region: Local region of the transfer; None means L1.
 
         Raises:
-            ValueError: The two address lists differ in length.
+            ValueError: The two address lists differ in length, or an object
+                has different sizes on the two sides.
         """
         if len(local_addresses) != len(remote_addresses):
             raise ValueError(
                 "local_addresses and remote_addresses must have equal length "
                 f"({len(local_addresses)} != {len(remote_addresses)})"
             )
+        for idx, (local_addr, remote_addr) in enumerate(
+            zip(local_addresses, remote_addresses, strict=True)
+        ):
+            if local_addr.size != remote_addr.size:
+                raise ValueError(
+                    f"local_addresses[{idx}].size ({local_addr.size}) != "
+                    f"remote_addresses[{idx}].size ({remote_addr.size})"
+                )
 
         if local_region is None:
             local_region = self._ctx.default_region
@@ -462,7 +470,9 @@ class NixlTransferChannelContext(TransferChannelContext):
         size = self._region_sizes[self.default_region if region is None else region]
         out = []
         for offset, obj_size in lmcache_addresses:
-            if offset < 0 or offset + obj_size > size:
+            if obj_size <= 0:
+                raise ValueError(f"obj_size must be positive, got {obj_size}")
+            if offset < 0 or offset > size or obj_size > size - offset:
                 raise ValueError(
                     f"Object [{offset:#x}, {offset + obj_size:#x}) is outside the "
                     f"registered L1 region [0x0, {size:#x})"
@@ -535,12 +545,16 @@ class NixlTransferChannelContext(TransferChannelContext):
         """Translate (offset, size) addresses into page indices in the prepped dlist."""
         indices: list[int] = []
         for a in addresses:
+            if a.offset < 0:
+                raise ValueError(f"Address offset {a.offset} must be non-negative")
             if a.offset % self._align != 0:
                 raise ValueError(
                     f"Address offset {a.offset} is not aligned to {self._align}"
                 )
+            if a.size <= 0:
+                raise ValueError(f"Address size {a.size} must be positive")
             start = a.offset // self._align
-            n_pages = max(1, math.ceil(a.size / self._align))
+            n_pages = (a.size + self._align - 1) // self._align
             indices.extend(range(start, start + n_pages))
         return indices
 
