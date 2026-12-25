@@ -205,6 +205,42 @@ class TestIpcKeyToGroupedObjectKeys:
             (k for g in flat for k in g), key=repr
         )
 
+    @pytest.mark.parametrize("hashes", [[], [b"c0"], [b"c0", b"c1", b"c2"]])
+    def test_one_row_per_rank_with_every_chunk(self, hashes: list[bytes]):
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=8)
+        rows = ipc_key_to_grouped_object_keys(
+            _ipc_key(8), hashes, [0], {0: LAYOUT}, attn, DEFAULT_SHARD_REPLICATION_DESC
+        )
+
+        assert len(rows) == 8
+        assert len({row.keys[0].kv_rank for row in rows if row.keys}) == (
+            8 if hashes else 0
+        )
+        for row in rows:
+            assert [k.chunk_hash for k in row.keys] == hashes
+            assert len({k.kv_rank for k in row.keys}) <= 1
+            assert all(
+                k == ObjectKey(k.chunk_hash, "m", k.kv_rank, 0, "salt")
+                for k in row.keys
+            )
+
+    def test_missing_chunk_hash_raises(self):
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
+        hashes = [b"c0", None]
+        with pytest.raises(TypeError):
+            ipc_key_to_grouped_object_keys(
+                _ipc_key(2),
+                hashes,
+                [0],
+                {0: LAYOUT},
+                attn,
+                DEFAULT_SHARD_REPLICATION_DESC,
+            )
+        with pytest.raises(TypeError):
+            ipc_key_to_object_keys(
+                _ipc_key(2), hashes, [0], DEFAULT_SHARD_REPLICATION_DESC
+            )
+
     def test_worker_specific_key_yields_one_row_per_group(self):
         attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
         rows = ipc_key_to_grouped_object_keys(

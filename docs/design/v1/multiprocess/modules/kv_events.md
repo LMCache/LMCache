@@ -44,10 +44,41 @@ EventBus loss invalidates ownership and announcement state and appends a loss
 marker. Recovery reads the drop count before checking whether the queue is
 empty. If a producer refilled the queue during loss notification, the module
 discards queued events through an observed empty boundary, including the final
-event that establishes that boundary. Any overflow after that observation has
-a newer count and triggers another reset. A surviving queued completion cannot
-reconstruct readiness across a dropped eviction. Every required object must
-subsequently report a committed copy before another Stored is emitted.
+event that establishes that boundary. Only the types this channel subscribes to
+count towards that boundary: an event it never receives cannot establish one,
+so counting it would hold recovery open for good. Any overflow after that
+observation has a newer count and triggers another reset. Only an advanced
+count enters recovery: the bus dispatches its queue before notifying, so
+recovery can end inside that drain, and a repeat notification for the same
+overflow would otherwise discard events published after the reset. A surviving
+queued completion cannot reconstruct readiness across a dropped eviction. Every
+required object must subsequently report a committed copy before another Stored
+is emitted.
+
+## Token bindings
+
+A Stored record carries the chunk's tokens and parent hash, so a complete chunk
+is announced only if `MP_TOKENS` has bound its hash. Two operations publish
+that binding, each before its writes can finish:
+
+| Operation | Chunks it binds | Condition |
+| --- | --- | --- |
+| LMCache-driven STORE | the complete chunks it is about to write | always |
+| LOOKUP | the range it submits to prefetch | the load policy accepted the request and the server has an L2 adapter |
+
+LOOKUP binds because its prefetch can commit chunks that this server's engine
+never stored: objects loaded from a shared L2, or from a P2P peer attached as
+an L2 adapter. Such a copy is readable in the local L1 and is announced like a
+stored one. A binding is not residency: a lookup that misses, or a load that
+completes only some of a chunk's required objects, publishes no record.
+
+A temporary prefetch copy (`skip_l1`, which `--enable-p2p-write` selects) is
+announced when admitted and removed when its reader releases it.
+
+A chunk that commits without a binding is counted in `unbound_stores` and is
+not announced. This still applies to an engine-driven STORE, a qstore plugin
+store, a P2P peer write on the receiving server, a warm prefetch
+(`POST /cache/prefetches`) and a load submitted by the CacheBlend lookup.
 
 This implements the residency step of [issue #5932](https://github.com/LMCache/LMCache/issues/5932).
 The wire format, chunk hashes, token bindings, subscriptions, and engine

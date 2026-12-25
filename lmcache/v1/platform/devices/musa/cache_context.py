@@ -13,10 +13,12 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.utils import EngineType
+from lmcache.v1.common.buffer_registration import BufferRegistration
+from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import engine_group_layer_indices
 from lmcache.v1.common.kv_format import get_spec_class
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
     LayoutHints,
@@ -24,18 +26,13 @@ from lmcache.v1.common.utils import (
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.gpu_connector.gds_context import (
-    deregister_gds_gpu_buffer,
-    register_gds_gpu_buffer,
-)
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.cache_context import DeviceStagingCacheContext
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.common.group_view import EngineGroupInfo
-    from lmcache.v1.common.object_group_transfer import ObjectGroupTransfer
+    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 logger = init_logger(__name__)
 
@@ -254,7 +251,7 @@ class _TempMUSABuffer:
         )
 
 
-class MUSACacheContext(BaseCacheContext):
+class MUSACacheContext(DeviceStagingCacheContext):
     """Cache context for MUSA-backed KV tensors in MP handle mode."""
 
     device_type = "musa"
@@ -288,6 +285,7 @@ class MUSACacheContext(BaseCacheContext):
             ValueError: If reconstructed tensors are not MUSA tensors.
         """
         self._ipc_wrappers = tuple(kv_caches)
+        self._buffer_registration: BufferRegistration | None = None
         try:
             self._initialize(
                 kv_caches,
@@ -379,15 +377,8 @@ class MUSACacheContext(BaseCacheContext):
             device=self.device_,
             max_batch_size=4,
         )
-        self._gds_buffer_registered = False
         self.stream_ = torch_dev.Stream(device=self.device_)
         self.host_callback_stream_ = _MUSAHostCallbackStream(self.stream_)
-
-        # Register the staging buffer with all active GDS L1 contexts on the
-        # context's MUSA stream (mirrors the CUDA cache context).
-        with torch_dev.stream(self.stream_):
-            register_gds_gpu_buffer(self._temp_buffer.buffer)
-        self._gds_buffer_registered = True
 
         logger.debug(
             "MUSACacheContext: %d layers, %d blocks, dtype=%s",
@@ -395,54 +386,6 @@ class MUSACacheContext(BaseCacheContext):
             self.num_blocks,
             self.kv_layer_groups_manager_.kernel_groups[0].dtype,
         )
-
-    def close(self) -> None:
-        """Synchronize transfers and release receiver-side IPC owners.
-
-        Also deregisters the GDS staging buffer on the context's MUSA stream
-        before releasing IPC wrappers.
-
-        Returns:
-            None.
-
-        Raises:
-            RuntimeError: If the MUSA stream cannot be synchronized.
-        """
-        stream = getattr(self, "stream_", None)
-        temp_buffer = getattr(self, "_temp_buffer", None)
-        wrappers = getattr(self, "_ipc_wrappers", ())
-        if not wrappers and not getattr(self, "_gds_buffer_registered", False):
-            return
-        try:
-            synchronize = getattr(stream, "synchronize", None)
-            if callable(synchronize):
-                synchronize()
-
-            # Deregister only after a complete registration succeeded. A
-            # failed constructor may have created the staging buffer without
-            # owning a registration for it.
-            if (
-                getattr(self, "_gds_buffer_registered", False)
-                and temp_buffer is not None
-                and stream is not None
-            ):
-                with torch_dev.stream(stream):
-                    deregister_gds_gpu_buffer(temp_buffer.buffer)
-                self._gds_buffer_registered = False
-
-            kv_tensors = getattr(self, "kv_caches_", None)
-            if isinstance(kv_tensors, list):
-                kv_tensors.clear()
-        finally:
-            # IPC owners are independent of GDS registration and must be
-            # released even when synchronization or deregistration fails.
-            try:
-                for wrapper in wrappers:
-                    close = getattr(wrapper, "close", None)
-                    if callable(close):
-                        close()
-            finally:
-                self._ipc_wrappers = ()
 
     @property
     def stream(self) -> Any:
@@ -547,3 +490,7 @@ class MUSACacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)

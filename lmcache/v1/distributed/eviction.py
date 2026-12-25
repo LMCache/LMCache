@@ -8,6 +8,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Mapping
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
@@ -18,6 +19,7 @@ from lmcache.v1.distributed.internal_api import (
 from lmcache.v1.mp_coordinator.persistence.durable_component import PersistenceType
 
 
+@frozen_interface
 class EvictionPolicy:
     """
     Pure abstract base class for eviction policies.

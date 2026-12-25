@@ -19,7 +19,6 @@ import httpx
 import uvicorn
 
 # First Party
-from lmcache.security.http import HTTPBearerAuthenticationMiddleware
 from lmcache.v1.common.security.api_key import (
     APIKeyVerifier,
     add_api_key_args,
@@ -27,6 +26,7 @@ from lmcache.v1.common.security.api_key import (
     load_service_api_keys,
 )
 from lmcache.v1.common.security.bearer import bearer_authorization_header
+from lmcache.v1.server_common.security.http import HTTPBearerAuthenticationMiddleware
 
 _PACKAGE = "lmcache.lmcache_frontend"
 FRONTEND_BACKEND_API_KEY_ENV_VAR = "LMCACHE_FRONTEND_BACKEND_API_KEY"
@@ -99,6 +99,51 @@ except ImportError:
 
 # Create router
 router = APIRouter()
+
+
+def _management_node_location(
+    node_name: str, is_proxy: bool | None, proxy_id: str | None
+) -> tuple[list[dict[str, object]], int]:
+    """Locate exactly one node in an explicitly selected management namespace.
+
+    Args:
+        node_name: Original name of the selected row.
+        is_proxy: True for a top-level proxy, False for a child.
+        proxy_id: Original parent name, required only for a child.
+
+    Returns:
+        The registry-owned node list and the selected node's index.
+
+    Raises:
+        HTTPException: 400 for incomplete or conflicting selectors, 404 when
+            the parent or node is absent, or 409 for an ambiguous identity.
+    """
+    if is_proxy is None:
+        raise HTTPException(
+            status_code=400, detail="is_proxy is required with proxy_id"
+        )
+    if is_proxy:
+        if proxy_id is not None:
+            raise HTTPException(
+                status_code=400, detail="A proxy has no parent selector"
+            )
+        nodes = target_nodes
+    else:
+        if proxy_id is None:
+            raise HTTPException(status_code=400, detail="A child requires proxy_id")
+        parents = [proxy for proxy in target_nodes if proxy["name"] == proxy_id]
+        if not parents:
+            raise HTTPException(status_code=404, detail="Proxy not found")
+        if len(parents) != 1:
+            raise HTTPException(status_code=409, detail="Proxy identity is ambiguous")
+        nodes = parents[0].get("nodes", [])
+
+    matches = [i for i, node in enumerate(nodes) if node["name"] == node_name]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Node not found")
+    if len(matches) != 1:
+        raise HTTPException(status_code=409, detail="Node identity is ambiguous")
+    return nodes, matches[0]
 
 
 class _NodeRegistry:
@@ -608,17 +653,51 @@ async def add_node_to_proxy(proxy_name: str, request: Request):
 
 
 @router.put("/api/nodes/{node_name}")
-async def update_node(node_name: str, request: Request):
+async def update_node(
+    node_name: str,
+    request: Request,
+    is_proxy: bool | None = None,
+    proxy_id: str | None = None,
+) -> dict[str, str]:
     """Update a proxy or child node identified by ``node_name``.
 
-    Searches top-level proxies first, then children of every proxy,
-    so both direct proxies and supplier-discovered leaf nodes can be
-    updated through the same endpoint (mirrors ``proxy_request_by_name``).
+    Args:
+        node_name: Original name, before any rename in the request body.
+        request: JSON node configuration with name, host and port.
+        is_proxy: Optional query selector: True for a proxy, False for a child.
+        proxy_id: Original parent name, required with is_proxy=False.
+
+    Returns:
+        Success status and a message identifying a proxy or child update.
+
+    Raises:
+        HTTPException: 400 for invalid input or selectors, 404 for an absent
+            target, 409 for ambiguous scoped identity or a scoped rename
+            collision, or 500 for an unexpected failure.
+
+    With no selectors, preserves the legacy proxy-first lookup. Scoped calls
+    never fall back to another namespace and do not move children between
+    parents. A proxy's children are retained when omitted from the body.
     """
     try:
         updated_node = await request.json()
         if not validate_node(updated_node):
             raise HTTPException(status_code=400, detail="Invalid node format")
+
+        if is_proxy is not None or proxy_id is not None:
+            nodes, index = _management_node_location(node_name, is_proxy, proxy_id)
+            if any(
+                i != index and node["name"] == updated_node["name"]
+                for i, node in enumerate(nodes)
+            ):
+                raise HTTPException(status_code=409, detail="Node name already exists")
+            if is_proxy and "nodes" not in updated_node and "nodes" in nodes[index]:
+                updated_node["nodes"] = nodes[index]["nodes"]
+            nodes[index] = updated_node
+            return {
+                "status": "success",
+                "message": "Node updated" if is_proxy else "Child node updated",
+            }
 
         for i, node in enumerate(target_nodes):
             if node["name"] == node_name:
@@ -647,13 +726,37 @@ async def update_node(node_name: str, request: Request):
 
 
 @router.delete("/api/nodes/{node_name}")
-async def delete_node(node_name: str):
+async def delete_node(
+    node_name: str,
+    is_proxy: bool | None = None,
+    proxy_id: str | None = None,
+) -> dict[str, str]:
     """Delete a proxy or child node by ``node_name``.
 
-    Mirrors :func:`update_node`: matches top-level proxies first,
-    falls back to scanning children of each proxy.
+    Args:
+        node_name: Name of the selected row.
+        is_proxy: Optional query selector: True for a proxy, False for a child.
+        proxy_id: Parent name, required with is_proxy=False.
+
+    Returns:
+        Success status and a message identifying a proxy or child deletion.
+
+    Raises:
+        HTTPException: 400 for invalid selectors, 404 for an absent target,
+            409 for ambiguous scoped identity, or 500 for an unexpected failure.
+
+    Without selectors, preserves legacy proxy-first lookup. Explicit selectors
+    restrict deletion to exactly one row and never fall back to another scope.
     """
     try:
+        if is_proxy is not None or proxy_id is not None:
+            nodes, index = _management_node_location(node_name, is_proxy, proxy_id)
+            del nodes[index]
+            return {
+                "status": "success",
+                "message": "Node deleted" if is_proxy else "Child node deleted",
+            }
+
         original_count = len(target_nodes)
         _node_registry.replace(
             [node for node in target_nodes if node["name"] != node_name]

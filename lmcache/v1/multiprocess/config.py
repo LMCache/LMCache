@@ -12,7 +12,7 @@ import os
 import uuid
 
 # First Party
-from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
@@ -40,7 +40,7 @@ class _DeprecatedStoreTrue(argparse.Action):
 class MPServerConfig:
     """Configuration for the multiprocess cache server."""
 
-    transport: Literal["zmq", "grpc"] = "zmq"
+    transport: Literal["grpc"] = "grpc"
     """Request transport exposed by the cache server."""
 
     host: str = "localhost"
@@ -50,8 +50,8 @@ class MPServerConfig:
     """Request server port."""
 
     chunk_size: int = 256
-    """Minimum chunk size for KV cache operations. vLLM connector startup may
-    negotiate this upward to satisfy model-specific KV geometry."""
+    """Minimum chunk size for KV cache operations. Clients may resolve a larger
+    model-specific effective size before registration."""
 
     max_workers: int = 1
     """Base number of worker threads. Sets default for both GPU and CPU pools."""
@@ -114,12 +114,6 @@ class MPServerConfig:
     """Transfer mode: 'lmcache_driven' for server-driven transfer
     (STORE/RETRIEVE, supports CUDA IPC and CPU SHM), 'engine_driven' for
     engine-driven transfer (PREPARE/COMMIT), or 'auto' to enable both."""
-
-    rocm_host_event_wait: bool = False
-    """ROCm workaround: LMCache-driven STORE / RETRIEVE enqueue their copies
-    only once the engine's producer event has completed on the host, instead of
-    a stream wait on it; see lmcache.v1.multiprocess.rocm_host_event_wait.
-    LMCACHE_ROCM_HOST_EVENT_WAIT=1 enables it too. Ignored off ROCm."""
 
     isolated_ipc: bool = False
     """Whether IPC mechanisms must work across isolated containers (no shared
@@ -201,8 +195,8 @@ class MPServerConfig:
         Raises:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
-                below the 30 s floor, or the registration grace is below the
-                reap timeout.
+                below the 30 s floor, the registration grace is below the
+                reap timeout, or gdr is combined with the sync gRPC server.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
@@ -223,6 +217,9 @@ class MPServerConfig:
                 "worker registration grace must be >= the worker reap timeout "
                 f"({reap}s); got {grace}"
             )
+        if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
+            # A pending GDR retrieve would hold a sync gRPC worker thread.
+            raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
 
 
 @dataclass
@@ -267,6 +264,10 @@ class P2PConfig:
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
+    load_mode: Literal["l1", "gdr"] = "l1"
+    """l1: copy peer objects into the DRAM L1 at lookup. gdr: borrow them
+    and read them into GPU memory at retrieve."""
+
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
@@ -281,9 +282,16 @@ class P2PConfig:
         """Validate the write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout is not positive, the usage
+                threshold is outside (0, 1], or gdr is set without P2P,
+                with a transfer engine other than nixl or with writes.
         """
+        if self.is_borrowing and not self.enabled:
+            raise ValueError("--p2p-load-mode gdr needs --p2p-advertise-url")
+        if self.is_borrowing and self.transfer_engine != "nixl":
+            raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
+        if self.is_borrowing and self.enable_write:
+            raise ValueError("--p2p-load-mode gdr excludes --enable-p2p-write")
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -291,6 +299,11 @@ class P2PConfig:
                 "P2P write L1 usage threshold must be in (0, 1], got "
                 f"{self.write_l1_usage_threshold}"
             )
+
+    @property
+    def is_borrowing(self) -> bool:
+        """Whether peer objects stay on the peer (gdr)."""
+        return self.load_mode == "gdr"
 
     @property
     def enabled(self) -> bool:
@@ -318,6 +331,12 @@ class HTTPFrontendConfig:
 
     http_port: int = 8080
     """HTTP server port."""
+
+    http_log_level: str = "info"
+    """uvicorn log level, one of ``HTTP_LOG_LEVELS``."""
+
+    http_access_log: bool = True
+    """Whether uvicorn logs one line per HTTP request."""
 
 
 DEFAULT_HTTP_FRONTEND_CONFIG = HTTPFrontendConfig()
@@ -437,9 +456,9 @@ def add_mp_server_args(
     )
     mp_group.add_argument(
         "--transport",
-        choices=("zmq", "grpc"),
-        default="zmq",
-        help="Request transport exposed by the cache server. Default is zmq.",
+        choices=("grpc",),
+        default="grpc",
+        help="Request transport exposed by the cache server. Only grpc is supported.",
     )
     mp_group.add_argument(
         "--host",
@@ -457,8 +476,8 @@ def add_mp_server_args(
         "--chunk-size",
         type=int,
         default=256,
-        help="Minimum chunk size for KV cache operations. The vLLM connector "
-        "may negotiate this upward to satisfy model-specific KV geometry. "
+        help="Minimum chunk size for KV cache operations. Clients may resolve "
+        "a larger model-specific size before registration. "
         "Default is 256.",
     )
     mp_group.add_argument(
@@ -534,16 +553,6 @@ def add_mp_server_args(
         "'engine_driven' for engine-driven transfer (PREPARE/COMMIT), "
         "or 'auto' to enable both transfer paths. "
         "Default is 'lmcache_driven'.",
-    )
-    mp_group.add_argument(
-        "--rocm-host-event-wait",
-        action="store_true",
-        help="ROCm workaround: a stream wait on the serving engine's pending "
-        "event can slow the engine's kernels on the same hardware pipe. With "
-        "this flag STORE / RETRIEVE enqueue their copies only once that event "
-        "has completed (polled on the host). Enable it when this server runs "
-        "next to the engine on ROCm; ignored elsewhere. "
-        "LMCACHE_ROCM_HOST_EVENT_WAIT=1 enables it too. (Default is off)",
     )
     mp_group.add_argument(
         "--isolated-ipc",
@@ -735,7 +744,6 @@ def parse_args_to_mp_server_config(
         enable_dedup_content_kv=args.enable_dedup_content_kv,
         enable_blend_reorder=args.enable_blend_reorder,
         supported_transfer_mode=args.supported_transfer_mode,
-        rocm_host_event_wait=args.rocm_host_event_wait,
         isolated_ipc=args.isolated_ipc,
         runtime_plugin_config=RuntimePluginConfig(
             locations=(args.runtime_plugin_locations or []),
@@ -830,6 +838,18 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-load-mode",
+        type=str,
+        choices=["l1", "gdr"],
+        default="l1",
+        help=(
+            "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
+            "gdr: borrow them and read each into GPU memory at retrieve; "
+            "requires --p2p-transfer-engine nixl, excludes --enable-p2p-write "
+            "and --grpc-server-mode sync."
+        ),
+    )
     return parser
 
 
@@ -854,6 +874,7 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        load_mode=getattr(args, "p2p_load_mode", "l1"),
     )
 
 
@@ -884,6 +905,24 @@ def add_http_frontend_args(
         default=8080,
         help="Port to bind the HTTP server. Default is 8080.",
     )
+    http_group.add_argument(
+        "--http-log-level",
+        choices=HTTP_LOG_LEVELS,
+        default="info",
+        help=(
+            "Log level of the HTTP server (uvicorn), including its access "
+            "log. LMCACHE_LOG_LEVEL does not affect it. Default is info."
+        ),
+    )
+    http_group.add_argument(
+        "--http-access-log",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Log one line per HTTP request, including polled endpoints such "
+            "as /metrics and health probes. Default is on."
+        ),
+    )
     return parser
 
 
@@ -902,6 +941,8 @@ def parse_args_to_http_frontend_config(
     return HTTPFrontendConfig(
         http_host=args.http_host,
         http_port=args.http_port,
+        http_log_level=args.http_log_level,
+        http_access_log=args.http_access_log,
     )
 
 

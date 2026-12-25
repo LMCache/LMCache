@@ -11,9 +11,8 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.utils import EngineType
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -34,8 +33,8 @@ CHUNK_SIZE = 256
 CPU_BUFFER_SIZE = 5.0
 DEFAULT_TIMEOUT = 20.0
 pytestmark = pytest.mark.cuda
-RequestTransport = Literal["zmq", "grpc"]
-REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("zmq", "grpc")
+RequestTransport = Literal["grpc"]
+REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
 
 
 def _has_working_new_shared_cuda() -> bool:
@@ -171,8 +170,8 @@ def lookup_all(
             result = client.query_prefetch_status(lookup_key.request_id).result(
                 timeout=timeout
             )
-            if result is not None:
-                total += result // CHUNK_SIZE
+            if result.restorable_hit_tokens is not None:
+                total += result.restorable_hit_tokens // CHUNK_SIZE
                 break
     return total
 
@@ -323,8 +322,7 @@ def client(
     """
     Fixture that provides a request client for each test function.
     """
-    scheme = "tcp" if request_transport == "zmq" else "grpc"
-    server_url = f"{scheme}://{SERVER_HOST}:{SERVER_PORT}"
+    server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
     client = RequestClientFactory.create(server_url)
     yield client
     # Client cleanup
@@ -367,6 +365,7 @@ def registered_instance(
         {},
         [],
         None,
+        256,
     )
     result = future.result(timeout=DEFAULT_TIMEOUT)
     assert result is None, "Register should return None"
@@ -415,6 +414,7 @@ def test_register_unregister_kv_cache(
         {},
         [],
         None,
+        256,
     )
     result = future.result(timeout=DEFAULT_TIMEOUT)
     assert result is None

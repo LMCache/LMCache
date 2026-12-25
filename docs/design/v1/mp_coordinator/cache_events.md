@@ -143,7 +143,9 @@ listener plumbing or a dedicated flush task:
   zero with event reporting off (and no hashing anywhere: the directory
   indexes tokens by the chunk hash already in every key). Only
   worker 0 reports: bindings depend on token content alone, so one
-  report covers every rank's keys. Other store paths (engine-driven
+  report covers every rank's keys. A LOOKUP on a server with an L2
+  adapter publishes the same event for the chunks it may load, so L1
+  `STORE` entries of loaded chunks carry tokens too. Other store paths (engine-driven
   transfer, blend pre-computed docs, the qstore plugin module) do not emit
   bindings yet — the engine-driven path can publish the same event from
   its ``commit_store`` when it needs directory tokens.
@@ -190,7 +192,8 @@ listener plumbing or a dedicated flush task:
 
 L1 media are a closed set, hence the `L1BackendType` enum
 (`distributed/api.py`: `DRAM`, `DEVDAX`, `GDS`, one per `BaseL1Manager`
-subclass, the same vocabulary as the capacity declarations); L2 backends
+subclass that owns memory, and `STORAGE` for a shadow of files, the same
+vocabulary as the capacity declarations); L2 backends
 stay strings because adapter types are an open registry (plugins register
 new type names).
 

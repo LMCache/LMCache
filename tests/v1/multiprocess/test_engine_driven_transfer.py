@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, Protocol
@@ -18,30 +18,32 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.utils import EngineType
 from lmcache.v1.client.transfer_context.base import (
-    EngineDrivenContextMetadata,
     create_engine_driven_context,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
 from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
-from lmcache.v1.client.transfer_context.tensor_wire import (
-    decode_tensors,
-    encode_tensors,
-)
 from lmcache.v1.common.custom_types import (
+    EngineType,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextResponse,
 )
+from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.multiprocess.modules import server_transfer
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.platform.posix_shm import (
     shm_create_readwrite,
     shm_munmap,
     shm_open_pool_as_mmap,
     shm_unlink,
+)
+from lmcache.v1.transport.errors import InvalidRequestError
+from lmcache.v1.transport.tensor_wire import (
+    decode_tensors,
+    encode_tensors,
 )
 import lmcache.lmcache_native as lmcache_native
 
@@ -221,18 +223,21 @@ def _make_storage_manager_config(
 
 def _default_register_payload(
     instance_id: int = 1,
-    num_physical_slots: int | None = None,
+    chunk_size: int = 8,
+    num_physical_slots: int = 8,
+    block_size: int = 4,
 ) -> "RegisterEngineDrivenContextPayload":
     """Build a default non-GPU registration payload for server-side tests.
 
     Args:
         instance_id: Worker instance id to register. Defaults to ``1``.
-        num_physical_slots: Physical slots per gathered chunk. ``None`` uses
-            the legacy protocol behavior.
+        chunk_size: Effective logical tokens per LMCache chunk.
+        num_physical_slots: Physical slots per gathered chunk. Defaults to ``8``.
+        block_size: Logical tokens per paged block. Defaults to ``4``.
 
-    Uses fixed values ``model_name="m"``, ``world_size=1``, ``block_size=4``,
-    ``num_layers=2``, ``hidden_dim_size=16``, ``dtype_str="float32"``, and
-    ``use_mla=False`` for a compact baseline scenario used by most tests.
+    Uses fixed values ``model_name="m"``, ``world_size=1``, ``num_layers=2``,
+    ``hidden_dim_size=16``, ``dtype_str="float32"``, and ``use_mla=False`` for
+    a compact baseline scenario used by most tests.
     """
     # First Party
     from lmcache.v1.common.custom_types import RegisterEngineDrivenContextPayload
@@ -241,11 +246,12 @@ def _default_register_payload(
         instance_id=instance_id,
         model_name="m",
         world_size=1,
-        block_size=4,
+        block_size=block_size,
         num_layers=2,
         hidden_dim_size=16,
         dtype_str="float32",
         use_mla=False,
+        chunk_size=chunk_size,
         num_physical_slots=num_physical_slots,
     )
 
@@ -560,197 +566,6 @@ def test_create_transfer_context_handle_mode_unsupported_device_raises(
         )
 
 
-@pytest.mark.musa
-def test_musa_data_context_keeps_layout_validation_device_agnostic(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MUSA MP data path must not put device layout gates in transfer context."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    def _fake_compute_kv_layout(
-        *_args: Any, **_kwargs: Any
-    ) -> tuple[int, int, int, str, Any, int]:
-        return (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS,
-            2,
-        )
-
-    monkeypatch.setattr(worker_transfer, "compute_kv_layout", _fake_compute_kv_layout)
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: MagicMock(),
-    )
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-
-    ctx.register(
-        kv_caches=_make_hnd_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-
-@pytest.mark.musa
-def test_musa_data_context_store_uses_device_agnostic_gather(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stage3 store keeps MUSA native details behind block-transfer entry."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    class _FakeEngineDrivenContext:
-        def prepare_store(self, *_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        def commit_store(self, *_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        @contextmanager
-        def transfer_guard(self) -> Iterator[None]:
-            yield
-
-        def close(self) -> None:
-            return None
-
-    captured_kwargs: dict[str, Any] = {}
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    monkeypatch.setattr(
-        worker_transfer,
-        "compute_kv_layout",
-        lambda *_args, **_kwargs: (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
-            2,
-        ),
-    )
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: _FakeEngineDrivenContext(),
-    )
-
-    def _fake_gather(*_args: Any, **kwargs: Any) -> list[torch.Tensor]:
-        captured_kwargs.update(kwargs)
-        return [torch.zeros(2, 2, 8, 16)]
-
-    monkeypatch.setattr(worker_transfer, "gather_paged_kv_to_cpu", _fake_gather)
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-    ctx.register(
-        kv_caches=_make_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-    result = ctx.submit_store(
-        "req",
-        _default_key(),
-        _make_kv_caches(),
-        [[0, 1]],
-        MagicMock(),
-        2,
-    ).result()
-
-    assert result is True
-    assert "prefer_musa_native" not in captured_kwargs
-
-
-@pytest.mark.musa
-def test_musa_data_context_retrieve_uses_device_agnostic_scatter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stage3 retrieve keeps MUSA native details behind block-transfer entry."""
-    # First Party
-    from lmcache.v1.client import worker_transfer
-    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
-
-    class _FakeEngineDrivenContext:
-        def prepare_retrieve(
-            self, _key: Any, _instance_id: int, expected_count: int
-        ) -> list[torch.Tensor]:
-            captured_kwargs["expected_count"] = expected_count
-            return [torch.zeros(2, 2, 8, 16)]
-
-        def commit_retrieve(self, *_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        @contextmanager
-        def transfer_guard(self) -> Iterator[None]:
-            yield
-
-        def close(self) -> None:
-            return None
-
-    captured_kwargs: dict[str, Any] = {}
-    future = MagicMock()
-    future.result.return_value = RegisterEngineDrivenContextResponse()
-    monkeypatch.setattr(
-        worker_transfer,
-        "compute_kv_layout",
-        lambda *_args, **_kwargs: (
-            4,
-            2,
-            16,
-            "float32",
-            lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
-            2,
-        ),
-    )
-    monkeypatch.setattr(
-        worker_transfer,
-        "create_engine_driven_context",
-        lambda *_args, **_kwargs: _FakeEngineDrivenContext(),
-    )
-
-    def _fake_scatter(*_args: Any, **kwargs: Any) -> None:
-        captured_kwargs.update(kwargs)
-
-    monkeypatch.setattr(worker_transfer, "scatter_cpu_to_paged_kv", _fake_scatter)
-    req_client = MagicMock()
-    req_client.register_kv_cache_engine_driven_context.return_value = future
-    ctx = EngineDrivenTransferContext(1, req_client)
-    ctx.register(
-        kv_caches=_make_kv_caches(),
-        model_name="m",
-        world_size=1,
-        blocks_in_chunk=2,
-        mq_timeout=1.0,
-    )
-
-    result = ctx.submit_retrieve(
-        "req",
-        _default_key(),
-        _make_kv_caches(),
-        [[0, 1]],
-        MagicMock(),
-        2,
-    ).result()
-
-    assert result is True
-    assert "prefer_musa_native" not in captured_kwargs
-    assert captured_kwargs["expected_count"] == 1
-
-
 def test_create_transfer_context_env_var_overrides_default(
     monkeypatch: Any,
 ) -> None:
@@ -834,17 +649,6 @@ def test_compute_kv_layout_and_gather_scatter_roundtrip(
         scatter_cpu_to_paged_kv,
     )
 
-    def _vllm_detector_device_type() -> str:
-        """Keep the detector on the active accelerator, but bypass CPU hosts."""
-
-        return torch_device_type if torch_device_type != "cpu" else "cuda"
-
-    # Keep format discovery independent of the host running the test.
-    monkeypatch.setattr(
-        "lmcache.v1.common.kv_format.detectors.vllm.torch_device_type",
-        _vllm_detector_device_type(),
-    )
-
     source = {k: v.to(torch_device_type) for k, v in builder_fn().items()}
     (
         block_size,
@@ -901,10 +705,6 @@ def test_explicit_cpu_nhd_layout_preserves_physical_geometry(
         compute_kv_layout,
     )
 
-    monkeypatch.setattr(
-        "lmcache.v1.common.kv_format.detectors.vllm.torch_device_type",
-        "cpu",
-    )
     source = _make_fused_nhd_kv_caches(
         num_layers=2,
         num_blocks=16,
@@ -974,6 +774,40 @@ def test_engine_driven_register_sends_num_physical_slots(
         is req_client.unregister_kv_cache_engine_driven_context.return_value
     )
     req_client.unregister_kv_cache_engine_driven_context.assert_called_once_with(1)
+
+
+def test_engine_driven_register_rejects_inconsistent_single_group_chunk_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-group chunk must match its complete paged-block coverage."""
+    # First Party
+    from lmcache.v1.client import worker_transfer
+    from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
+
+    monkeypatch.setattr(
+        worker_transfer,
+        "compute_kv_layout",
+        lambda *_args, **_kwargs: (
+            16,
+            2,
+            576,
+            "float32",
+            lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS,
+            1,
+        ),
+    )
+    context = EngineDrivenTransferContext(1, MagicMock())
+
+    with pytest.raises(ValueError, match="positive multiple"):
+        context.register(
+            kv_caches=_make_fused_nhd_kv_caches(),
+            model_name="m",
+            world_size=1,
+            blocks_in_chunk=8,
+            mq_timeout=1.0,
+            layout_hints={"kv_layout": "NHD"},
+            lmcache_chunk_tokens=300,
+        )
 
 
 def test_engine_driven_context_unregister_lifecycle(
@@ -1100,18 +934,12 @@ def test_scatter_unpinned_chunks_survive_back_to_back_groups() -> None:
 
     # First Party
     from lmcache.v1.client.transfer_context.base import (
-        _detect_block_transfer_accepts_tensor,
         scatter_cpu_to_paged_kv,
     )
-    from lmcache.v1.platform import resolve_device_ops
 
     if not (torch_dev.is_available() and torch_device_type == "cuda"):
         _pytest.skip("needs CUDA and compiled block-transfer ops")
-    # The capability is per transfer op now, so ask the ops this test uses.
-    if _detect_block_transfer_accepts_tensor(
-        resolve_device_ops("cuda").multi_layer_block_kv_transfer
-    ):
-        _pytest.skip("needs CUDA and compiled block-transfer ops")
+    _pytest.importorskip("lmcache.cuda_ops")
 
     torch.manual_seed(0)
     dev = "cuda:0"
@@ -1171,14 +999,6 @@ def test_gather_sliding_window_allocates_window_sized_chunks(
     from lmcache.v1.client.transfer_context.base import (
         gather_paged_kv_to_cpu,
         scatter_cpu_to_paged_kv,
-    )
-
-    def _vllm_detector_device_type() -> str:
-        return torch_device_type if torch_device_type != "cpu" else "cuda"
-
-    monkeypatch.setattr(
-        "lmcache.v1.common.kv_format.detectors.vllm.torch_device_type",
-        _vllm_detector_device_type(),
     )
 
     num_layers, block_size, hidden_dim = 2, 4, 16
@@ -1609,24 +1429,53 @@ def test_server_register_and_find_non_cuda_context_layout(
 ) -> None:
     """Ensure backend-agnostic registration stores metadata and lookup finds layout."""
     module, _, _, ctx = server_module_factory(chunk_size=16)
-    response = module.register_kv_cache_engine_driven_context(
-        _default_register_payload(instance_id=1)
+    payload = _default_register_payload(
+        instance_id=1, chunk_size=16, num_physical_slots=16
     )
+    response = module.register_kv_cache_engine_driven_context(
+        msgspec.structs.replace(payload, worker_set_id="")
+    )
+    module.register_kv_cache_engine_driven_context(payload)
+    with pytest.raises(InvalidRequestError, match="worker_set_id cannot change"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(payload, worker_set_id="p1")
+        )
     assert response.shm_name == ""
     assert response.pool_size == 0
 
     layout = ctx.layout_desc_registry.find("m", 1)
     assert layout is not None
     assert layout.shapes[0] == torch.Size([2, 2, 16, 16])
+    assert ctx.layout_desc_registry.get_chunk_size("m", 1) == 16
+
+
+def test_server_rejects_invalid_single_group_chunk_geometry(
+    server_module_factory: ServerModuleFactory,
+) -> None:
+    """Server rejects logical chunks that the single-group layout cannot hold."""
+    module, _, _, _ = server_module_factory(chunk_size=256)
+    payload = _default_register_payload(
+        instance_id=11,
+        chunk_size=300,
+        num_physical_slots=300,
+        block_size=16,
+    )
+
+    with pytest.raises(ValueError, match="multiple of block_size"):
+        module.register_kv_cache_engine_driven_context(payload)
 
 
 def test_server_register_uses_worker_physical_slots(
     stub_lmcache_native: Any,
     server_module_factory: ServerModuleFactory,
 ) -> None:
-    """Server must not substitute its logical token chunk for physical slots."""
+    """Server keeps physical slots separate from the logical chunk size."""
     module, _, _, ctx = server_module_factory(chunk_size=256)
-    payload = _default_register_payload(instance_id=11, num_physical_slots=128)
+    payload = _default_register_payload(
+        instance_id=11,
+        chunk_size=256,
+        num_physical_slots=128,
+    )
 
     module.register_kv_cache_engine_driven_context(payload)
 
@@ -1656,6 +1505,7 @@ def test_register_multigroup_sizes_object_group_count(
         hidden_dim_size=16,
         dtype_str="float32",
         tokens_per_block=4,
+        num_physical_slots=16,
     )
     module.register_kv_cache_engine_driven_context(
         RegisterEngineDrivenContextPayload(
@@ -1667,6 +1517,8 @@ def test_register_multigroup_sizes_object_group_count(
             hidden_dim_size=16,
             dtype_str="float32",
             use_mla=False,
+            chunk_size=16,
+            num_physical_slots=16,
             group_layouts=[group, group],
         )
     )
@@ -1677,16 +1529,18 @@ def test_register_multigroup_sizes_object_group_count(
     assert set(group_descs) == {0, 1}
 
 
-@pytest.mark.parametrize("physical_slots", [None, 2, 64])
+@pytest.mark.parametrize("physical_slots", [2, 64])
 def test_register_group_physical_slots(
-    server_module_factory: ServerModuleFactory, physical_slots: int | None
+    server_module_factory: ServerModuleFactory, physical_slots: int
 ) -> None:
     """Group object sizes use physical slots without changing logical windows."""
     # First Party
     from lmcache.v1.common.custom_types import GroupLayout
 
     module, _, _, ctx = server_module_factory(chunk_size=512)
-    payload = _default_register_payload(instance_id=1)
+    payload = _default_register_payload(
+        instance_id=1, chunk_size=512, num_physical_slots=512
+    )
     payload.group_layouts = [
         GroupLayout(
             num_layers=1,
@@ -1702,9 +1556,7 @@ def test_register_group_physical_slots(
     module.register_kv_cache_engine_driven_context(payload)
     layouts = ctx.layout_desc_registry.find_group_layout_descs("m", 1)
     assert layouts is not None
-    assert layouts[0].shapes == [
-        torch.Size([1, 256 if physical_slots is None else physical_slots, 16])
-    ]
+    assert layouts[0].shapes == [torch.Size([1, physical_slots, 16])]
     assert layouts[0].dtypes == [torch.uint8]
 
 
@@ -1733,6 +1585,7 @@ def _register_windowed_three_group_instance(module: Any) -> None:
             hidden_dim_size=16,
             dtype_str="float32",
             tokens_per_block=4,
+            num_physical_slots=16,
             window_chunks=window_chunks,
         )
 
@@ -1746,6 +1599,8 @@ def _register_windowed_three_group_instance(module: Any) -> None:
             hidden_dim_size=16,
             dtype_str="float32",
             use_mla=False,
+            chunk_size=16,
+            num_physical_slots=16,
             group_layouts=[_group(0), _group(2), _group(1)],
         )
     )
@@ -1829,6 +1684,7 @@ def test_register_multigroup_registers_group_windows_and_kinds(
             hidden_dim_size=16,
             dtype_str="float32",
             tokens_per_block=4,
+            num_physical_slots=16,
             window_chunks=window_chunks,
             recurrent=recurrent,
         )
@@ -1843,6 +1699,8 @@ def test_register_multigroup_registers_group_windows_and_kinds(
             hidden_dim_size=16,
             dtype_str="float32",
             use_mla=False,
+            chunk_size=16,
+            num_physical_slots=16,
             group_layouts=[_group(0, False), _group(2, False), _group(1, True)],
         )
     )
@@ -1892,12 +1750,15 @@ def test_register_multigroup_sizes_each_group_by_its_kv_size(
             hidden_dim_size=16,
             dtype_str="float32",
             use_mla=use_mla,
+            chunk_size=16,
+            num_physical_slots=16,
             group_layouts=[
                 GroupLayout(
                     num_layers=1,
                     hidden_dim_size=16,
                     dtype_str="float32",
                     tokens_per_block=4,
+                    num_physical_slots=16,
                     kv_size=kv_size,
                 )
                 for kv_size in kv_sizes
@@ -1923,13 +1784,12 @@ def test_server_store_and_retrieve_cpu_chunks(
     target_tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj = MagicMock()
     mock_memory_obj.tensor = target_tensor
-    mock_storage.reserve_write.return_value = {"obj": mock_memory_obj}
+    mock_storage.reserve_write.return_value = ({"obj": mock_memory_obj}, {"obj": 0})
 
-    @contextmanager
-    def _read_prefetched_results(_keys: Any, l1_owners: Any = None) -> Any:
-        yield [mock_memory_obj]
-
-    mock_storage.read_prefetched_results.side_effect = _read_prefetched_results
+    mock_storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [mock_memory_obj],
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
     module, _, _, _ = server_module_factory(
@@ -1966,7 +1826,7 @@ def test_server_publishes_transfer_events(
     use_shm: bool,
 ) -> None:
     """Prepare/commit pairs report payload bytes and successful object counts."""
-    tensors = [torch.ones(2, 2, 8, 16) for _ in range(2)]
+    tensors = [torch.ones(2, 2, 16, 16) for _ in range(2)]
     objects = []
     for index, tensor in enumerate(tensors):
         memory_obj = MagicMock()
@@ -1976,16 +1836,11 @@ def test_server_publishes_transfer_events(
         objects.append(memory_obj)
     keys = ["obj0", "obj1"]
     storage = MagicMock()
-    storage.reserve_write.return_value = dict(zip(keys, objects, strict=True))
+    storage.reserve_write.return_value = (
+        dict(zip(keys, objects, strict=True)),
+        dict.fromkeys(keys, 0),
+    )
     storage.unsafe_read.return_value = (keys, objects)
-
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield objects
-
-    storage.read_prefetched_results.side_effect = read_prefetched
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(
             shm_name="events" if use_shm else "", pool_size=8192
@@ -1994,9 +1849,9 @@ def test_server_publishes_transfer_events(
         mock_storage=storage,
     )
     module.register_kv_cache_engine_driven_context(
-        _default_register_payload(instance_id=2)
+        _default_register_payload(instance_id=2, chunk_size=16, num_physical_slots=16)
     )
-    key = _default_key(tokens=16)
+    key = _default_key(tokens=32)
     events: list[Event] = []
     with patch.object(ctx.event_bus, "publish", side_effect=events.append):
         module.prepare_store(key, 2)
@@ -2019,7 +1874,7 @@ def test_server_publishes_transfer_events(
         assert start.metadata["transfer_key"] == end.metadata["transfer_key"]
         assert end.metadata[count_name] == 2
         assert end.metadata["total_bytes"] == sum(tensor.nbytes for tensor in tensors)
-        assert end.metadata["num_tokens"] == 16
+        assert end.metadata["num_tokens"] == 32
         assert end.metadata["engine_id"] == 2
         assert end.metadata["device"] == "cpu"
     assert events[1].metadata["transfer_key"] != events[4].metadata["transfer_key"]
@@ -2037,17 +1892,15 @@ def test_server_pages_inline_store_and_retrieve(
         memory_obj.tensor = torch.zeros(2, 2, 8, 16)
         objects[key_name] = memory_obj
     storage = MagicMock()
-    storage.reserve_write.side_effect = lambda obj_keys, _layout: {
-        k: objects[k] for k in obj_keys
-    }
+    storage.reserve_write.side_effect = lambda obj_keys, _layout: (
+        {k: objects[k] for k in obj_keys},
+        dict.fromkeys(obj_keys, 0),
+    )
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2096,27 +1949,82 @@ def test_server_pages_inline_store_and_retrieve(
         module.commit_store(key, 2, b"", 2, 5)
 
 
-@pytest.mark.parametrize("failure", ["miss", "raise"])
-def test_server_failed_retrieve_page_releases_later_pages(
-    server_module_factory: ServerModuleFactory, failure: str
+def test_server_page_range_uses_registered_chunk_size(
+    server_module_factory: ServerModuleFactory,
 ) -> None:
-    """A failed page ends the retrieve and releases the pages the worker skips."""
+    """Page bounds use the engine's registered size, not the server default."""
+    module, _, _, _ = server_module_factory(chunk_size=8)
+    module.register_kv_cache_engine_driven_context(
+        _default_register_payload(
+            instance_id=2,
+            chunk_size=16,
+            num_physical_slots=16,
+        )
+    )
+
+    with pytest.raises(ValueError, match="outside the key's 4 chunks"):
+        module.prepare_retrieve(_default_key(tokens=64), 2, 4, 1)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
+    """The chunks alias L1 memory, so their read locks outlive the encoding."""
+    obj_key = _group_obj_key(0, 0)
+    storage = MagicMock()
+    storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [MagicMock(tensor=torch.zeros(2, 2))],
+    )
+    strategy = server_transfer.InlineTransferStrategy(storage)
+
+    def encode(_tensors: list[torch.Tensor]) -> bytes:
+        storage.finish_read.assert_not_called()
+        if fails:
+            raise ValueError("encode failed")
+        return b"data"
+
+    with patch.object(server_transfer, "encode_tensors", side_effect=encode):
+        with pytest.raises(ValueError) if fails else nullcontext():
+            strategy.prepare_retrieve(
+                _default_key(), 2, lambda _key, _hasher: [obj_key], MagicMock()
+            )
+
+    storage.finish_read.assert_called_once_with([obj_key], l1_owners=None)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_released"),
+    [
+        ("miss", [["obj0"], ["obj2"]]),
+        ("raise", [["obj0"], ["obj2"]]),
+        # The failing page covers obj1 and obj2 but only obj1 is still
+        # readable: exactly the read subset is released.
+        ("partial", [["obj0"], ["obj1"]]),
+    ],
+)
+def test_server_failed_retrieve_page_releases_later_pages(
+    server_module_factory: ServerModuleFactory,
+    failure: str,
+    expected_released: list[list[str]],
+) -> None:
+    """A failed page ends the retrieve and releases the pages the worker
+    skips, plus the keys of the failed page that were read."""
     keys = ["obj0", "obj1", "obj2"]
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
+    def read(
         obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock] | None]:
+    ) -> tuple[list[str], list[MagicMock]]:
         if obj_keys == ["obj1"]:
             if failure == "raise":
                 raise RuntimeError("read failed")
-            yield None
-            return
-        yield [objects[k] for k in obj_keys]
+            return [], []
+        if obj_keys == ["obj1", "obj2"]:
+            return ["obj1"], [objects["obj1"]]
+        return list(obj_keys), [objects[k] for k in obj_keys]
 
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = read
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2133,9 +2041,10 @@ def test_server_failed_retrieve_page_releases_later_pages(
             with pytest.raises(RuntimeError):
                 module.prepare_retrieve(key, 2, 1, 1)
         else:
-            assert not module.prepare_retrieve(key, 2, 1, 1).success
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
-    assert released == [["obj0"], ["obj2"]]
+            count = 2 if failure == "partial" else 1
+            assert not module.prepare_retrieve(key, 2, 1, count).success
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
+    assert released == expected_released
     assert [event.event_type for event in events] == [
         EventType.MP_RETRIEVE_SUBMITTED,
         EventType.MP_RETRIEVE_START,
@@ -2162,7 +2071,7 @@ def test_server_page_without_inline_data_releases_later_pages(
     shm_answer = PrepareRetrieveResponse(success=True, data=b"", context={})
     with patch.object(strategy, "prepare_retrieve", return_value=shm_answer):
         module.prepare_retrieve(_default_key(tokens=24), 2, 0, 1)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     assert released == [["obj1", "obj2"]]
 
 
@@ -2176,13 +2085,10 @@ def test_server_commit_after_failed_retrieve_records_failure(
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2197,7 +2103,7 @@ def test_server_commit_after_failed_retrieve_records_failure(
         for page in range(pages_read):
             assert module.prepare_retrieve(key, 2, page, 1 if page < 2 else 0).success
         assert not module.commit_retrieve(key, 2, True)
-    released = [c.args[0] for c in storage.finish_read_prefetched.call_args_list]
+    released = [c.args[0] for c in storage.finish_read.call_args_list]
     if pages_read == 1:
         assert released == [["obj0"], ["obj1", "obj2"]]
     else:
@@ -2257,12 +2163,6 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
     tensor = torch.ones(2, 2, 8, 16)
     memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
 
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [memory_obj]
-
     key = _default_key()
     with (
         ExitStack() as patches,
@@ -2285,9 +2185,8 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         patches.enter_context(
             patch.object(ctx.event_bus, "publish", side_effect=events.append)
         )
-        storage.reserve_write.return_value = {"obj": memory_obj}
+        storage.reserve_write.return_value = ({"obj": memory_obj}, {"obj": 0})
         storage.unsafe_read.return_value = (["obj"], [memory_obj])
-        storage.read_prefetched_results.side_effect = read_prefetched
         clock.monotonic.return_value = 1000.0
         module.register_kv_cache_engine_driven_context(_default_register_payload())
         management = ManagementModule(
@@ -2340,7 +2239,7 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             )
             storage.finish_write.assert_not_called()
             if use_shm:
-                storage.finish_read_prefetched.assert_not_called()
+                storage.finish_read.assert_not_called()
 
             if operation == "store":
                 data = b"" if use_shm else encode_tensors([tensor])
@@ -2351,10 +2250,10 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
             if use_shm:
                 if operation == "store":
                     storage.finish_write.assert_called_once_with(
-                        ["obj"], l1_owners={"obj": memory_obj.get_l1_manager()}
+                        ["obj"], l1_owners={"obj": 0}
                     )
                 else:
-                    storage.finish_read_prefetched.assert_called_once_with(["obj"])
+                    storage.finish_read.assert_called_once_with(["obj"])
         finally:
             management.close()
             module.close()
@@ -2366,7 +2265,7 @@ def test_server_pairs_interleaved_worker_transfers(
 ) -> None:
     """Workers sharing a request retain distinct transfer keys through commit."""
     storage = MagicMock()
-    storage.reserve_write.return_value = {}
+    storage.reserve_write.return_value = ({}, {})
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         mock_storage=storage,
@@ -2426,7 +2325,7 @@ def test_server_shm_commit_store_allows_noop_when_all_keys_exist(
     """
     mock_storage = MagicMock()
     # Empty reserve_write indicates all object keys already exist in cache.
-    mock_storage.reserve_write.return_value = {}
+    mock_storage.reserve_write.return_value = ({}, {})
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2463,9 +2362,10 @@ def test_server_prepare_store_releases_unused_reserved_write_locks(
     mock_storage = MagicMock()
     memory_obj = MagicMock()
     memory_obj.tensor = None
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2486,7 +2386,7 @@ def test_server_prepare_store_releases_unused_reserved_write_locks(
     reserved_keys = mock_storage.reserve_write.call_args[0][0]
     mock_storage.finish_write.assert_called_once_with(
         reserved_keys,
-        l1_owners={k: memory_obj.get_l1_manager() for k in reserved_keys},
+        l1_owners=dict.fromkeys(reserved_keys, 0),
     )
 
 
@@ -2500,9 +2400,10 @@ def test_server_shm_transport_uses_engine_level_config(
     mock_memory_obj.tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: mock_memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, mock_memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
 
@@ -2535,7 +2436,9 @@ def test_server_engine_driven_reregister_returns_existing_shm_response(
             shm_name="lmcache_test_pool", pool_size=2048
         ),
     )
-    payload = _default_register_payload(instance_id=8)
+    payload = _default_register_payload(
+        instance_id=8, chunk_size=16, num_physical_slots=16
+    )
     first_response = module.register_kv_cache_engine_driven_context(payload)
     second_response = module.register_kv_cache_engine_driven_context(payload)
 
@@ -2543,6 +2446,14 @@ def test_server_engine_driven_reregister_returns_existing_shm_response(
     assert first_response.pool_size == 2048
     assert second_response.shm_name == "lmcache_l1_pool_lmcache_test_pool"
     assert second_response.pool_size == 2048
+    with pytest.raises(ValueError, match="already registered"):
+        module.register_kv_cache_engine_driven_context(
+            msgspec.structs.replace(
+                payload,
+                chunk_size=32,
+                num_physical_slots=32,
+            )
+        )
 
 
 def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
@@ -2555,9 +2466,10 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
     mock_memory_obj.tensor = torch.zeros(2, 2, 8, 16)
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
-    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: {
-        obj_key: mock_memory_obj for obj_key in obj_keys
-    }
+    mock_storage.reserve_write.side_effect = lambda obj_keys, *_args, **_kwargs: (
+        dict.fromkeys(obj_keys, mock_memory_obj),
+        dict.fromkeys(obj_keys, 0),
+    )
     mock_storage.unsafe_read.side_effect = lambda obj_keys: (
         obj_keys,
         [mock_memory_obj for _ in obj_keys],
@@ -2582,7 +2494,7 @@ def test_server_unregister_engine_driven_context_releases_pending_shm_locks(
     module.unregister_kv_cache(4)
 
     mock_storage.finish_write.assert_called_once()
-    mock_storage.finish_read_prefetched.assert_called_once()
+    mock_storage.finish_read.assert_called_once()
 
 
 def test_gather_paged_kv_with_chunk_indices_subset() -> None:
@@ -2654,7 +2566,7 @@ def test_server_prepare_store_includes_chunk_indices(
     mock_memory_obj.shm_offset = 0
     mock_memory_obj.shm_byte_length = 2048
     # Only obj2 (index 1) is reserved; obj1 (index 0) already exists in cache.
-    mock_storage.reserve_write.return_value = {obj2: mock_memory_obj}
+    mock_storage.reserve_write.return_value = ({obj2: mock_memory_obj}, {obj2: 0})
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h1", b"h2"]
 

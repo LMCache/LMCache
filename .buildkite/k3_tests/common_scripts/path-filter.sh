@@ -150,6 +150,13 @@ _path_filter_should_skip_for_pipeline() {
             fi
             return 1
             ;;
+        ascend)
+            if declare -F "_path_filter_ascend_should_skip" >/dev/null 2>&1; then
+                _path_filter_ascend_should_skip "$changed_file"
+                return $?
+            fi
+            return 1
+            ;;
         musa)
             # Placeholder only: no dedicated MUSA pipeline dir is introduced here.
             # Keep the platform kind explicit for future CI extension.
@@ -186,6 +193,7 @@ _path_filter_pipeline_kind() {
         *k3_tests/musa/pipeline.yml) echo musa ;;
         *k3_tests/rbln/pipeline.yml) echo rbln ;;
         *k3_tests/amd/pipeline.yml) echo amd ;;
+        *k3_tests/ascend/pipeline.yml) echo ascend ;;
         *) echo generic ;;
     esac
 }
@@ -195,9 +203,26 @@ _path_filter_load_device_filter() {
     local script_dir repo_root filter_script
 
     case "$pipeline_kind" in
-        xpu|amd|rbln) ;;
+        xpu|amd|rbln|ascend) ;;
         *) return 0 ;;
     esac
+
+    # Prefer an explicit trusted tree for filter.sh. The Ascend bootstrap sets
+    # LMCACHE_CI_TRUSTED_ROOT to a clean clone of dev so source does not execute
+    # a pull request's filter.sh from BUILDKITE_BUILD_CHECKOUT_PATH.
+    if [[ -n "${LMCACHE_CI_TRUSTED_ROOT:-}" ]]; then
+        filter_script="${LMCACHE_CI_TRUSTED_ROOT}/.buildkite/k3_tests/${pipeline_kind}/filter.sh"
+        if [[ ! -f "$filter_script" ]]; then
+            echo "path-filter: trusted tree has no ${pipeline_kind} filter; not loading the job checkout" >&2
+            return 0
+        fi
+        # shellcheck disable=SC1090
+        source "$filter_script"
+        if [[ -n "${FILTER_TRIGGER_CONDITION:-}" ]]; then
+            echo "path-filter: loaded trusted ${pipeline_kind} filter" >&2
+        fi
+        return 0
+    fi
 
     if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
         repo_root="$BUILDKITE_BUILD_CHECKOUT_PATH"

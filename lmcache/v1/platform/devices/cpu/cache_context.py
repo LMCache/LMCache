@@ -24,15 +24,15 @@ import os
 import torch
 
 # First Party
-from lmcache.utils import EngineType
+from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import engine_group_layer_indices
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import (
     LayoutHints,
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubStream
 
@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 
     # First Party
     from lmcache.v1.common.group_view import EngineGroupInfo
-    from lmcache.v1.common.object_group_transfer import ObjectGroupTransfer
     from lmcache.v1.platform.base.ipc_wrapper import KVCache
+    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 logger = init_logger(__name__)
 
@@ -95,6 +95,8 @@ class CPUCacheContext(BaseCacheContext):
 
         unwrapped = unwrap_kv_cache_tensors(kv_caches)
         self.device_ = torch.device("cpu")
+        if engine_type == EngineType.VLLM and not (layout_hints or {}).get("kv_layout"):
+            layout_hints = {**(layout_hints or {}), "kv_layout": "HND"}
 
         # Discover layout & build KV layer groups via the same path
         # GPUCacheContext uses, so we don't need to hand-roll any
@@ -224,8 +226,8 @@ class CPUCacheContext(BaseCacheContext):
             )
 
     def close(self) -> None:
-        """Release resources. No-op for CPU context (no GDS staging buffer)."""
-        pass
+        """Close the attached DMA contexts."""
+        self.close_dma_contexts()
 
     # -- Properties (same API as GPUCacheContext) --
 
@@ -456,3 +458,7 @@ class CPUCacheContext(BaseCacheContext):
             slot_bytes = numels * group.dtype.itemsize
             total += slot_bytes // compress_ratio
         return total
+
+    def create_dma_stream(self) -> StubStream:
+        """Return a new stream on the device for a DMA to own."""
+        return StubStream(device="cpu")

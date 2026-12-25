@@ -158,7 +158,7 @@ server lifecycle and all endpoint handlers. Available attributes
 
 The selected `RequestServer` is owned and closed by the FastAPI lifespan. It
 is exposed only through its transport-neutral protocol; endpoint handlers must
-not depend on a concrete ZMQ or gRPC server.
+not depend on a concrete gRPC server class.
 
 Access these via the `Request` object in your handler:
 

@@ -189,4 +189,4 @@ variable to the mount point directory of a real 3FS storage cluster:
 .. code-block:: bash
 
     HF3FS_MOUNT_POINT=/3fs/stage \
-    pytest tests/v1/distributed/test_hf3fs_l2_adapter.py -v
+    pytest tests/v1/distributed/l2_adapters/hf3fs/test_hf3fs_l2_adapter.py -v

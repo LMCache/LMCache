@@ -2,8 +2,9 @@
 """Open the Q ring owned by vLLM process, for the SDK's transfers.
 
 vLLM's worker captures each step's query rows into a paged Q ring
-(``lmcache.sdk.qringbuffer.QRingBuffer``) and stores full chunks to L1. The SDK
-borrows the ring's **free blocks**: the server copies cached L1 objects into them.
+(``lmcache.integration.vllm.experimental.qringbuffer.QRingBuffer``) and stores full
+chunks to L1. The SDK borrows the ring's **free blocks**: the server copies cached
+L1 objects into them.
 This module opens the ring through its own IPC handles, which the server forwards
 (``get_q_ring``), and holds what every transfer shares: the reservation of free
 pieces, so concurrent transfers use disjoint pieces, and the check that vLLM took
@@ -111,6 +112,7 @@ class RingMapping:
         model_name: The query model name (``<model>##query``).
         world_size: World size of the engine's registration.
         timeout: Timeout in seconds for each server call.
+        engine_id: Select rings for this engine, or all matching rings when omitted.
     """
 
     # Transferring all requests' KV cache at once slows down the transfer since
@@ -145,12 +147,15 @@ class RingMapping:
         model_name: str,
         world_size: int,
         timeout: float,
+        *,
+        engine_id: str | None = None,
     ) -> None:
         self._req_client = req_client
         self._model_name = model_name
         self._world_size = world_size
         self._timeout = timeout
         self._ring: MappedRing | None = None
+        self._engine_id = engine_id
 
     @property
     def req_client(self) -> RequestClient:
@@ -201,7 +206,7 @@ class RingMapping:
             ipc_collect()
 
     def get_ring(self) -> QRingInfo:
-        """Return the engine's ring as the server last saw it.
+        """Return a matching worker's ring, scoped by engine ID when set.
 
         With several engines of the model registered, keeps the open ring
         while it stays registered, and otherwise takes the first.
@@ -209,9 +214,9 @@ class RingMapping:
         Raises:
             RingStateError: If no ring is registered for the model.
         """
-        rings = self._req_client.get_q_ring(self._model_name, self._world_size).result(
-            timeout=self._timeout
-        )
+        rings = self._req_client.get_q_ring(
+            self._model_name, self._world_size, self._engine_id
+        ).result(timeout=self._timeout)
         if not rings:
             raise RingStateError(
                 f"no Q ring is registered for {self._model_name!r}; start vLLM "

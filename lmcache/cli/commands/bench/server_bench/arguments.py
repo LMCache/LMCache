@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime-independent argument registration for ``lmcache bench server``.
 
-Keep this module free of torch, zmq, and benchmark runtime imports so the
-lightweight CLI can show help and parse options before reporting missing
-runtime dependencies. The dtype help is checked against DTYPE_MAP in tests.
+The lightweight CLI imports this module to show help and parse options before
+loading torch or the benchmark runtime. The dtype help is checked against
+DTYPE_MAP in tests.
 """
 
 # Standard
 import argparse
+
+# First Party
+from lmcache.cli.http import add_api_key_file_arg
 
 _DEFAULT_SHAPE_SPEC = "(2,1024,16,8,128):float16:32"
 
@@ -26,8 +29,8 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument(
         "--rpc-url",
-        default="tcp://localhost:5555",
-        help=("MP request endpoint (default: tcp://localhost:5555)"),
+        default="grpc://localhost:5555",
+        help=("MP request endpoint (default: grpc://localhost:5555)"),
     )
     parser.add_argument(
         "--mode",
@@ -135,7 +138,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
             "'(1,1024,16,1,128):float16:4;"
             "(2,1024,16,8,128):float16:28'. "
             "All groups must share the same NB and BS. "
-            "See lmcache.v1.kv_layer_groups.parse_kvcache_shape_spec "
+            "See lmcache.v1.common.kv_layer_groups.parse_kvcache_shape_spec "
             "for the authoritative parser. Default: '%s'" % _DEFAULT_SHAPE_SPEC
         ),
     )
@@ -143,13 +146,25 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
         "--num-blocks",
         type=int,
         default=1024,
-        help="Paged blocks (default: 1024)",
+        help=(
+            "Fallback block count per group, including any reserved null block "
+            "(default: 1024)"
+        ),
     )
     kv.add_argument(
         "--block-size",
         type=int,
         default=16,
         help="Tokens per block (default: 16)",
+    )
+    kv.add_argument(
+        "--null-block-id",
+        type=int,
+        default=0,
+        help=(
+            "Match the server's --null-block-id (default: 0). "
+            "An ID in [0, NB) reserves one block per group."
+        ),
     )
 
     parser.add_argument(
@@ -189,6 +204,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
             "empty disables it; engine_driven mode skips HTTP checks"
         ),
     )
+    add_api_key_file_arg(parser)
 
     prof = parser.add_argument_group(
         "server profiling",

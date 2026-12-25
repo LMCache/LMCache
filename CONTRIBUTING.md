@@ -128,10 +128,10 @@ that wrote the change does not satisfy this gate.
 #### AI-assisted update loop
 
 Use `/create-pr-explainer` in Claude Code or `$create-pr-explainer` in Codex
-to generate the reviewer guide. Codex discovers the repository skill through
-`.agents/skills/create-pr-explainer`, a symlink to
+to decide whether a reviewer guide is needed. Both tools use
 [the shared workflow](.claude/skills/create-pr-explainer/SKILL.md).
-Both tools use that file for content, validation, and publication requirements.
+Use the workflow's criteria to skip, reuse, or generate the bilingual HTML.
+Record the decision for the current head in the PR description.
 
 For a PR containing AI-generated code, the same gate applies after every AI-assisted update,
 not just when the PR is first opened:
@@ -139,12 +139,15 @@ not just when the PR is first opened:
 1. Move the PR back to draft before asking reviewers to look at the new code.
 2. Re-evaluate and refresh the PR title and description against the new head, including
    claims, validation results, compatibility notes, and known gaps.
-3. Regenerate the HTML reviewer explainer and replace its attachment or link in the PR.
+3. Reassess the full PR and follow the explainer workflow. If keeping a guide
+   from an earlier head, check the cumulative changes since the explained
+   revision. Record both the explained and current SHAs and why a new guide
+   was unnecessary.
 4. Rerun relevant checks, then have the submitting human review every new or changed line.
 5. Mark the PR ready again only after the checklist reflects that latest human review.
 
-The HTML explainer should help a reviewer who has no prior context understand the change. It
-must be self-contained and include:
+When a guide is needed, make it self-contained so a reviewer without prior context can
+follow the change. Include:
 
 - a visual overview and a file-by-file explanation of the meaningful code changes;
 - end-to-end call-chain diagrams, including ownership boundaries and extension points;
@@ -153,8 +156,8 @@ must be self-contained and include:
 - compatibility and performance risks, validation evidence, missing coverage, and focused
   questions for reviewers.
 
-Write the explainer at the depth of a reviewer-facing technical article, not a decorative
-summary. A non-trivial PR should normally include at least three substantive visuals: a
+Write the explainer as a reviewer-facing technical article. For a non-trivial PR that needs
+a guide, normally include at least three substantive visuals: a
 before/after architecture view, an end-to-end sequence or data-flow view, and a
 responsibility/extension-boundary or test-coverage view. Tie diagrams and annotated code
 walkthroughs to real symbols, files, inputs, outputs, state transitions, error paths, and
@@ -164,10 +167,9 @@ fallback or rollout behavior, remaining gaps, and a concrete suggested review or
 When motion would materially clarify a call chain or state transition, add a lightweight
 animated or step-through diagram with visible pause, replay, or step controls. It must have
 a complete static fallback, respect `prefers-reduced-motion`, avoid distracting auto-looping,
-and work offline. Screenshots and decorative graphics do not count as substantive visuals;
-small or documentation-only changes may use fewer diagrams when the explainer states why.
+and work offline. Screenshots and decorative graphics do not count as substantive visuals.
 
-The AI tool must upload the `.html` file and put its link directly in the PR description. A
+When publishing a new guide, upload the `.html` file and link it in the PR description. A
 GitHub attachment that downloads the HTML for local viewing is acceptable. Do not post a
 separate comment or wrap one HTML file in a zip archive. Do not create or enable Pages,
 another repository, a branch, a gist, or a different hosting resource for the explainer.
@@ -193,9 +195,9 @@ operator-only changes from everything else, so a docs-only PR still runs most of
 | Check | Runs on | Covers |
 |---|---|---|
 | **DCO** | every PR | every commit carries a `Signed-off-by` trailer |
-| **Code Quality** | every PR outside `operator/` | `pre-commit run --all-files` — ruff, ruff-format, isort, mypy, codespell, clang-format, and the repo's local hooks (SPDX headers, banned APIs) |
-| **Test** | PRs to `dev` and `release-**` outside `operator/` | CPU-only unit tests, `pytest -m "not (cuda or musa or xpu or npu or neuron)"`, on Python 3.11–3.14 |
-| **CPU device** | every PR outside `operator/` | server benchmarks and vLLM end-to-end tests on CPU, on `ubuntu-22.04` and `macos-latest` |
+| **Code Quality** | ready-for-review PRs outside `operator/` | `pre-commit run --all-files` — ruff, ruff-format, isort, mypy, codespell, clang-format, and the repo's local hooks (SPDX headers, banned APIs) |
+| **Test** | PRs to `dev` and `release-**` outside `operator/`: drafts on Python 3.12; ready-for-review PRs after **Code Quality** passes, on the selected Python versions (default 3.11–3.14) | CPU-only unit tests, `pytest -m "not (cuda or musa or xpu or npu or neuron)"` |
+| **CPU device** | ready-for-review PRs to `dev` and `release-**` outside `operator/`, after **Code Quality** passes, on the selected OSes (default both) | server benchmarks and vLLM end-to-end tests on CPU, on `ubuntu-22.04` and `macos-latest` |
 | **CodeQL** | PRs to `dev` | static analysis of the Python code and the Actions workflows |
 | **Operator CI** | PRs touching `operator/` | the Go operator's own build and test suite |
 | **actionlint** | PRs touching `.github/workflows/` | workflow-file linting |
@@ -205,8 +207,22 @@ GPU coverage does not run in GitHub Actions. It runs on Buildkite — unit tests
 runner plus the vLLM integration suite — and posts its own `buildkite/...` check, so read
 that one too rather than only the green Actions checks.
 
-All of this runs on draft PRs as well, so you can open a draft and let CI tell you what is
-broken before you ask anyone to look.
+GitHub Actions CI runs in two layers:
+
+1. **Draft.** Only **Test** runs, on Python 3.12, so you can iterate quickly. Each push
+   cancels the previous in-flight run.
+2. **Ready for review.** Before you click **Ready for review**, tick in the **CI scope**
+   checklist of the PR description the Python versions for **Test** (`py3.11`–`py3.14`)
+   and the OSes for **CPU device** (`ubuntu-22.04`, `macos-latest`). A group with nothing
+   ticked runs every entry. **Code Quality** runs first, and **Test** / **CPU device**
+   start only after it passes. Converting the PR back to draft cancels the in-flight runs,
+   Buildkite builds included. If **Test** fails, the remaining **CPU device** jobs are
+   cancelled (PRs from branches of this repository). Tick `rust` to run the Rust raw-block
+   tests even when no raw-block file changed.
+
+The 1-GPU unit tests (`buildkite/k3-unit-tests`) do not run on drafts. They start when you
+click **Ready for review** and on every later push, in parallel with the checks above. The
+other Buildkite pipelines keep their own label-based triggers.
 
 If a check fails, open its log from the **Checks** tab on the PR, reproduce and fix it
 locally, and push again. Every push re-runs the checks and cancels the previous in-flight
@@ -254,6 +270,7 @@ source .venv/bin/activate
 uv pip install vllm/sglang/other engines
 
 # Install LMCache. Requires nvcc. Use --no-build-isolation to ensure torch compatibility.
+uv pip install -r requirements/build.txt
 uv pip install -e . --no-build-isolation
 
 # For ROCm build
@@ -279,8 +296,6 @@ pytest -xvs tests/v1/test_kv_cache_groups.py::test_function_name
 ```
 
 Test dependencies: `uv pip install -r requirements/test.txt`
-
-Pytest marker: `@pytest.mark.no_shared_allocator` disables the shared-allocator monkeypatch for a test.
 
 ### Testing Practices
 
