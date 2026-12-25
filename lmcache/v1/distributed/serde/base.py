@@ -68,7 +68,9 @@ class Serializer(abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return the byte size to allocate for the serialized temp buffer.
 
         Called BEFORE serialization to allocate the temp buffer. The
@@ -78,6 +80,10 @@ class Serializer(abc.ABC):
 
         Args:
             layout_desc: Memory layout of the source KV data.
+            key: Optional object key the buffer is being allocated for.
+                Serdes whose output size depends on the key's object group
+                (e.g. per-group codecs) use it; content- and group-agnostic
+                serdes ignore it, and callers that have no key may omit it.
 
         Returns:
             Number of bytes to allocate for the temp buffer.
@@ -209,7 +215,9 @@ class SerdeProcessor(abc.ABC):
     # ----- Size estimation -----
 
     @abc.abstractmethod
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return the byte size to allocate for the serialized temp buffer.
 
         The returned value is used directly as the buffer size — include
