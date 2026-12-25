@@ -24,7 +24,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.platform import resolve_kv_wrapper_factory
+from lmcache.v1.platform import resolve_device_ops, resolve_kv_wrapper_factory
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, set_fd_resolver
 from lmcache.v1.platform.devices.cuda import CudaDeviceSpec
 from lmcache.v1.platform.devices.cuda.ipc_wrapper import VmmCudaIPCWrapper
@@ -434,6 +434,35 @@ def test_to_tensor_without_resolver_raises(vmm_pool, clear_fd_resolver) -> None:
         clone = DeviceIPCWrapper.Deserialize(DeviceIPCWrapper.Serialize(wrapper))
         with pytest.raises(RuntimeError, match="resolver"):
             clone.to_tensor()
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two devices")
+@pytest.mark.parametrize("torch_fallback", [False, True], ids=["platform", "pytorch"])
+def test_failed_vmm_import_restores_callers_device(
+    vmm_pool, clear_fd_resolver, monkeypatch, torch_fallback
+) -> None:
+    """Resolve on the export device and restore the caller if fd lookup fails."""
+    if torch_fallback:
+        ops = resolve_device_ops("cuda")
+        monkeypatch.delattr(ops, "exchange_cuda_device", raising=False)
+        monkeypatch.delattr(ops, "maybe_exchange_cuda_device", raising=False)
+    wrapper = VMM_WRAPPER(vmm_pool.tensor(0, 1024))
+    observed = []
+
+    def fail_resolution(export_id: bytes) -> int:
+        observed.append(torch.cuda.current_device())
+        raise RuntimeError("test fd delivery failure")
+
+    set_fd_resolver(fail_resolution)
+    try:
+        clone = DeviceIPCWrapper.Deserialize(DeviceIPCWrapper.Serialize(wrapper))
+        with torch.cuda.device(1):
+            with pytest.raises(RuntimeError, match="test fd delivery failure"):
+                clone.to_tensor()
+            assert torch.cuda.current_device() == 1
+        assert observed == [0]
     finally:
         wrapper.close()
 
