@@ -2,9 +2,9 @@
 """gRPC request server on grpc.aio for multiprocess requests."""
 
 # Standard
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar, TypeVar
 import asyncio
 import threading
 
@@ -34,6 +34,62 @@ logger = init_logger(__name__)
 
 _STREAM_END = object()
 _STREAM_READ_AHEAD = 1
+_T = TypeVar("_T")
+
+
+class _SharedAioLoop:
+    """Keep LMCache aio servers on one loop for grpcio's completion queue."""
+
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _instance: ClassVar["_SharedAioLoop | None"] = None
+
+    def __init__(self) -> None:
+        self._users = 0  # Protected by _lock, including startup and shutdown.
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever,
+            daemon=True,
+            name="grpc-aio-loop",
+        )
+        self._thread.start()
+
+    @classmethod
+    def acquire(cls) -> "_SharedAioLoop":
+        """Acquire the process-local loop, creating it for the first server.
+
+        Returns:
+            The shared loop owner; the caller must call ``release`` once.
+        """
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            cls._instance._users += 1
+            return cls._instance
+
+    def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Submit a coroutine from a server thread and wait for its result.
+
+        Args:
+            coro: Coroutine to execute on the shared loop.
+
+        Returns:
+            The coroutine's result, propagating its exception on failure.
+        """
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+    def release(self) -> None:
+        """Release one server's ownership, stopping the loop after the last.
+
+        Call only after stopping that server's gRPC listener. Other servers
+        retain their loop until they release their own ownership.
+        """
+        with self._lock:
+            self._users -= 1
+            if self._users == 0:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join()
+                self._loop.close()
+                type(self)._instance = None
 
 
 class _AioServicer:
@@ -77,8 +133,10 @@ class _AioServicer:
 class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
     """Serve the gRPC request services on grpc.aio.
 
-    Calls are received on one event loop thread and handed to the handler
-    pools, so no gRPC thread sits waiting while a handler runs.
+    Calls are received on an event loop thread shared by LMCache aio servers
+    in this process and handed to per-server handler pools, so no gRPC thread
+    sits waiting while a handler runs. The last server to close releases the
+    shared loop.
     Handler types keep their meaning: ``SERIALIZED`` handlers run one at a time,
     normal ``BLOCKING`` handlers run on up to ``max_cpu_workers`` threads, and
     affinity handlers stay on the worker chosen for their client.
@@ -111,13 +169,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             max_workers=1,
             thread_name_prefix="grpc-serialized",
         )
-        self._loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(
-            target=self._loop.run_forever,
-            daemon=True,
-            name="grpc-aio-loop",
-        )
-        self._loop_thread.start()
+        self._aio_loop = _SharedAioLoop.acquire()
         try:
             self._server: grpc.aio.Server = self._run(self._create_server())
             self._bind(self._server)
@@ -257,7 +309,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
         )
 
     def _run(self, coro: Any) -> Any:
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        return self._aio_loop.run(coro)
 
     def _grpc_server(self) -> grpc.aio.Server:
         return self._server
@@ -273,9 +325,7 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
         self._run(self._server.stop(grace=None))
 
     def _release_threads(self, wait: bool) -> None:
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._loop_thread.join()
-        self._loop.close()
+        self._aio_loop.release()
         self._serialized_pool.shutdown(wait=wait)
         self._normal_pool.shutdown(wait=wait)
         super()._release_threads(wait)

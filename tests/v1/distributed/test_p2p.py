@@ -190,8 +190,9 @@ def test_independent_peer_channel(
     explicit_peer_port: bool,
     unused_tcp_port_factory: Callable[[], int],
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """P2P has its own port and lifetime with either worker transport."""
+    """P2P has an independent lifetime without asyncio callback errors."""
     keys = [ObjectKey(b"chunk", "model", 0)]
     layouts = {0: MemoryLayoutDesc([torch.Size([2, 4])], [torch.float16])}
     addresses = [TransferChannelAddress(offset=8, size=16)]
@@ -310,6 +311,12 @@ def test_independent_peer_channel(
         worker_client.close()
         worker.close()
         engine.close()
+
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "asyncio" and record.exc_info
+    ]
 
 
 _KEYS = [ObjectKey(b"chunk", "model", 0)]
