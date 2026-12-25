@@ -890,7 +890,8 @@ class TestReserveWrite:
         manager.close()
 
     def test_reserve_write_out_of_memory(self, small_l1_config, large_layout):
-        """Test that reserve_write returns OUT_OF_MEMORY when allocation fails."""
+        """A batch that does not fit reserves the prefix that fits; the rest
+        return OUT_OF_MEMORY."""
         manager = DramL1Manager(small_l1_config)
         keys = [make_object_key(i) for i in range(10)]
         is_temporary = [False] * 10
@@ -898,10 +899,11 @@ class TestReserveWrite:
         # Request more memory than available (8MB * 10 = 80MB > 64MB)
         result = manager.reserve_write(keys, is_temporary, large_layout)
 
-        # All keys should return OUT_OF_MEMORY
-        for key in keys:
-            assert result[key][0] == L1Error.OUT_OF_MEMORY
-            assert result[key][1] is None
+        fitted = [k for k in keys if result[k][0] == L1Error.SUCCESS]
+        assert 0 < len(fitted) < len(keys)
+        assert fitted == keys[: len(fitted)]
+        for key in keys[len(fitted) :]:
+            assert result[key] == (L1Error.OUT_OF_MEMORY, None)
 
         manager.close()
 
