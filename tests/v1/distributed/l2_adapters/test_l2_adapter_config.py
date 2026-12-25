@@ -4,6 +4,7 @@
 # Standard
 from dataclasses import replace
 import argparse
+import json
 import re
 
 # Third Party
@@ -43,6 +44,49 @@ def test_l2_adapter_help_example_is_valid() -> None:
     config = parse_args_to_l2_adapters_config(args)
 
     assert len(config.adapters) == 1
+
+
+MOCK_SPEC = {"type": "mock", "max_size_gb": 1, "mock_bandwidth_gb": 1}
+
+
+def _parse_adapter(spec: dict[str, object]) -> L2AdaptersConfig:
+    parser = argparse.ArgumentParser()
+    add_l2_adapters_args(parser)
+    args = parser.parse_args(["--l2-adapter", json.dumps(spec)])
+    return parse_args_to_l2_adapters_config(args)
+
+
+def test_l2_adapter_json_booleans_are_read_as_given() -> None:
+    """``persist_enabled`` and ``shared`` keep the JSON booleans they are given."""
+    spec = {**MOCK_SPEC, "persist_enabled": False, "shared": True}
+    adapter = _parse_adapter(spec).adapters[0]
+
+    assert adapter.persist_config.persist_enabled is False
+    assert adapter.shared is True
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (
+            {**MOCK_SPEC, "persist_enabled": "false"},
+            "persist_enabled must be a boolean",
+        ),
+        ({**MOCK_SPEC, "shared": "false"}, "shared must be a boolean"),
+        ({**MOCK_SPEC, "shared": 0}, "shared must be a boolean"),
+        (
+            {"type": "fault_inject", "inner": {**MOCK_SPEC, "shared": "false"}},
+            "shared must be a boolean",
+        ),
+        ({**MOCK_SPEC, "eviction": "LRU"}, "'eviction' must be a dict, got str"),
+    ],
+)
+def test_l2_adapter_rejects_mistyped_generic_fields(
+    spec: dict[str, object], message: str
+) -> None:
+    """A mistyped generic field is a ValueError, not a silent coercion or crash."""
+    with pytest.raises(ValueError, match=message):
+        _parse_adapter(spec)
 
 
 def test_wrapped_adapter_can_require_a_hugepage_l1() -> None:
