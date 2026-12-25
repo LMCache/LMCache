@@ -221,6 +221,16 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
   ``policy.get_eviction_actions``. Salts without an explicit quota use the
   registry's default limit; while it is unset (``None``) they are skipped
   entirely — see QuotaManager above. No network, no mutation.
+
+  Victims are **whole chunks**. A chunk is stored once per kv rank (and per
+  object group under ``--separate-object-groups``), each worker storing its
+  own share, so at TP=2 the LRU front can read ``A@r0, B@r0, A@r1, B@r1``.
+  Taking the first two would make both chunks misses while half their bytes
+  stay in quota. Each victim instead brings the other L2 shares of its chunk
+  (``KeyDirectory.get_stored_keys_of_chunks``, the lookup a delete by key
+  uses), and chunks are taken oldest first until the policy's key count is
+  reached: ``A@r0, A@r1``. Pins already cover a whole chunk, so a chunk's
+  shares are all eligible or none are.
 - ``run(runtime)`` — the ``Controller`` lifetime hook, an async context
   manager. Entering creates the loop task; ``EVICTION_CHECK_INTERVAL = 0``
   creates none. Exiting cancels the loop, then drains the dispatches
