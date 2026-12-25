@@ -234,6 +234,10 @@ class FakeHeartbeatThread:
         self.calls.append("stop")
         self.stop_requested = True
 
+    def wake(self) -> None:
+        """Record the wake without completing a probe synchronously."""
+        self.calls.append("wake")
+
     def simulate_successful_ping(self) -> None:
         """Mimic one successful heartbeat cycle: on the unhealthy->healthy
         edge the recover callback runs first, and the event is set only
@@ -514,6 +518,47 @@ def test_request_snapshots_do_not_wait_for_previous_reports(
     assert latest.scheduler_id == first.scheduler_id
     assert latest.sequence > first.sequence
     clients["server-b"].report_request_snapshot.assert_called_with(latest)
+
+
+def test_degraded_lookups_prompt_only_bounded_background_recovery(
+    snapshot_scheduler: tuple[LMCacheMPSchedulerAdapter, dict[str, MagicMock]],
+    monkeypatch,
+) -> None:
+    """A burst during recovery must not fan out probes or bypass health checks."""
+    adapter, clients = snapshot_scheduler
+    ids = list(range(256))
+    adapter.maybe_submit_lookup_request("warm", ids)
+    first, second = FakeHeartbeatThread.instances
+    first.health_event.clear()
+    for client in clients.values():
+        client.lookup.reset_mock()
+    clock = MagicMock()
+    clock.monotonic.return_value = 10.0
+    monkeypatch.setattr(adapter_mod, "time", clock)
+
+    for i in range(10):
+        assert not adapter.maybe_submit_lookup_request(str(i), ids)
+    assert first.calls.count("wake") == 1
+    assert "wake" not in second.calls
+    assert not adapter.is_healthy
+    clock.monotonic.return_value += adapter_mod.DEFAULT_HEARTBEAT_INTERVAL - 0.01
+    adapter.maybe_submit_lookup_request("before-deadline", ids)
+    assert first.calls.count("wake") == 1
+    second.health_event.clear()
+    adapter.maybe_submit_lookup_request("new-outage", ids)
+    assert second.calls.count("wake") == 1
+    second.simulate_successful_ping()
+    clock.monotonic.return_value = 10.0 + adapter_mod.DEFAULT_HEARTBEAT_INTERVAL
+    adapter.maybe_submit_lookup_request("later", ids)
+    assert first.calls.count("wake") == 2
+    for client in clients.values():
+        client.lookup.assert_not_called()
+
+    first.simulate_successful_ping()
+    assert adapter.is_healthy
+    adapter.maybe_submit_lookup_request("recovered", ids)
+    for client in clients.values():
+        client.lookup.assert_called_once()
 
 
 def test_request_snapshots_skip_unhealthy_servers(
