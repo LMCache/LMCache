@@ -150,6 +150,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._assigned: list["TopicPartition"] = []
         # The health loop samples a fixed replay boundary from broker watermarks.
         # Polling and ingestion never wait for that boundary.
+        self._assignment_epoch = 0
         self._replay_assignment: list["TopicPartition"] | None = None
         self._replay_bounds: dict[int, tuple[int, int]] = {}
         self._consumer = Consumer(
@@ -220,11 +221,22 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             next_offsets=self._next_offsets(),
         )
 
+    @property
+    def assignment_epoch(self) -> int:
+        """Return a counter that increases whenever the partition assignment changes.
+
+        The health loop uses this to notice a rebalance and check replay again
+        for the new assignment.
+        """
+        return self._assignment_epoch
+
     def initial_replay_caught_up(self) -> bool:
         """Check whether the assigned partitions reached a sampled end offset.
 
         Called by the health loop. Use a fixed end so events written during
-        recovery do not extend the wait for the retained backlog.
+        recovery do not extend the wait for the retained backlog. If retention
+        removes a sampled range before it is read, there is nothing left to
+        replay for that partition.
         """
         assigned = self._assigned
         if not assigned:
@@ -238,6 +250,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             partition_id = partition.partition
             next_offset = self._position.next_offset(partition.topic, partition_id)
             bounds = self._replay_bounds.get(partition_id)
+            cached = bounds is not None
             if bounds is None:
                 try:
                     low, high = self._consumer.get_watermark_offsets(
@@ -256,7 +269,22 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             if start == end:
                 # The partition had no retained records at the boundary.
                 continue
-            if next_offset is None or next_offset < end:
+            if next_offset is not None and next_offset >= end:
+                continue
+            if not cached:
+                caught_up = False
+                continue
+            # The cached end can fall out of retention before the poll thread
+            # reads it. Refresh the low watermark to see if the sampled range is
+            # gone instead of waiting for an offset that can no longer arrive.
+            try:
+                low, _ = self._consumer.get_watermark_offsets(
+                    partition, timeout=_POLL_TIMEOUT_SECONDS, cached=False
+                )
+            except self._kafka_exception:
+                caught_up = False
+                continue
+            if low < end:
                 caught_up = False
         return caught_up and assigned is self._assigned
 
@@ -291,6 +319,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             partition.offset = OFFSET_BEGINNING if next_offset is None else next_offset
         consumer.assign(partitions)
         self._assigned = list(partitions)
+        self._assignment_epoch += 1
         self._stats.partitions_assigned = len(partitions)
         logger.info(
             "Kafka ingest assigned %d partition(s): %s",

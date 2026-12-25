@@ -40,6 +40,7 @@ import lmcache.v1.mp_coordinator.ingest.kafka_event_source as kafka_event_source
 from .fake_kafka import (
     FakeKafkaBroker,
     FakeKafkaConsumer,
+    FakeTopicPartition,
     install_fake_confluent_kafka,
     uninstall_confluent_kafka,
 )
@@ -589,6 +590,137 @@ def test_app_reaps_unregistered_l1_replayed_from_kafka(
         assert previous_l2 > 0
         _record(broker, replace(_batch(3), tier=Tier.L2, backend="fs"))
         assert _wait_until(lambda: usage(client, "l2") > previous_l2)
+
+
+def test_replay_caught_up_handles_retention_past_sampled_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, kafka_consumer, _ = _source(monkeypatch, FakeKafkaBroker())
+    asyncio.run(source.start())
+    watermarks = iter([(0, 2), (1, 2), (2, 2)])
+    calls: list[tuple[int, int]] = []
+
+    def _watermarks(
+        partition: FakeTopicPartition,
+        timeout: float | None = None,
+        cached: bool = False,
+    ) -> tuple[int, int]:
+        assert cached is False
+        bounds = next(watermarks)
+        calls.append(bounds)
+        return bounds
+
+    monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _watermarks)
+    try:
+        assert source.initial_replay_caught_up() is False
+        assert source.initial_replay_caught_up() is False
+        assert source.initial_replay_caught_up() is True
+    finally:
+        asyncio.run(source.stop())
+
+    assert calls == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_app_rearms_replay_cleanup_after_assignment_epoch_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    consumers: list[FakeKafkaConsumer] = []
+
+    class _RebalancingConsumer(FakeKafkaConsumer):
+        def subscribe(
+            self,
+            topics: list[str],
+            on_assign: Callable[[object, list[FakeTopicPartition]], None] | None = None,
+        ) -> None:
+            self._on_assign = on_assign
+            self._topics = list(topics)
+            self.rebalance()
+
+        def rebalance(self) -> None:
+            if self._on_assign is None:
+                return
+            self._on_assign(self, [FakeTopicPartition(topic) for topic in self._topics])
+
+    def _factory(config: dict[str, str | int | bool]) -> FakeKafkaConsumer:
+        consumer = _RebalancingConsumer(broker, config)
+        consumers.append(consumer)
+        return consumer
+
+    install_fake_confluent_kafka(monkeypatch, consumer_factory=_factory)
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.3
+    )
+
+    def placements(client: TestClient) -> set[str]:
+        items = client.get("/directory/keys").json()["keys"]
+        return {p["instance_id"] for key in items for p in key["placements"]}
+
+    with TestClient(create_app(config)) as client:
+        # Let the first, empty assignment finish its grace period.
+        time.sleep(config.instance_timeout + config.health_check_interval * 4)
+        _record(broker, replace(_batch(1), instance_id="node-b"))
+        consumers[0].rebalance()
+        assert _wait_until(lambda: placements(client) == {"node-b"})
+        assert client.get("/quota", params={"tier": "l1"}).json()["total_gb"] > 0
+        assert _wait_until(
+            lambda: client.get("/quota", params={"tier": "l1"}).json()["total_gb"] == 0
+        )
+
+
+def test_replay_check_does_not_drop_an_instance_that_re_registers_mid_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+    consumers: list[FakeKafkaConsumer] = []
+
+    class _BlockingConsumer(FakeKafkaConsumer):
+        def __init__(
+            self, broker: FakeKafkaBroker, config: dict[str, str | int | bool]
+        ) -> None:
+            super().__init__(broker, config)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.blocked = False
+
+        def get_watermark_offsets(
+            self,
+            partition: FakeTopicPartition,
+            timeout: float | None = None,
+            cached: bool = False,
+        ) -> tuple[int, int]:
+            if not self.blocked:
+                self.blocked = True
+                self.entered.set()
+                assert self.release.wait(5.0)
+            return super().get_watermark_offsets(partition, timeout, cached)
+
+    def _factory(config: dict[str, str | int | bool]) -> FakeKafkaConsumer:
+        consumer = _BlockingConsumer(broker, config)
+        consumers.append(consumer)
+        return consumer
+
+    install_fake_confluent_kafka(monkeypatch, consumer_factory=_factory)
+    config = replace(
+        _app_config(_config()), health_check_interval=1.5, instance_timeout=0.2
+    )
+    body = {"instance_id": "node-a", "ip": "127.0.0.1", "http_port": 8080}
+
+    with TestClient(create_app(config)) as client:
+        consumer = consumers[0]
+        assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 1)
+        assert client.post("/instances", json=body).status_code == 200
+        try:
+            assert consumer.entered.wait(5.0)
+            # Re-register while the health pass waits on the replay check.
+            assert client.post("/instances", json=body).status_code == 200
+            assert client.put("/instances/node-a/heartbeat").status_code == 200
+        finally:
+            consumer.release.set()
+
+        _record(broker, _batch(2))
+        assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 2)
 
 
 def test_app_waits_for_slow_kafka_replay_and_keeps_returning_instances(

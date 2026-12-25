@@ -171,6 +171,8 @@ def create_app(
     restored_deadline = time.monotonic() + config.instance_timeout
     replayed_instances: set[str] = set()
     replayed_deadline: float | None = None
+    # Assignment epoch last confirmed caught up; 0 means none yet.
+    replay_checked_epoch = 0
     if config.metrics_enabled:
         # Every component with metrics registered itself as it was built.
         register_coordinator_metrics()
@@ -220,20 +222,25 @@ def create_app(
         only via ``DELETE`` events. Its capacity declaration goes too,
         as on ``DELETE /instances``; a server that was only slow
         redeclares when it re-registers.
+
+        The Kafka replay check runs before any membership is mutated, so
+        eviction and fencing stay synchronous on the event loop. A new
+        partition assignment triggers a fresh replay cleanup.
         """
-        nonlocal replayed_deadline
+        nonlocal replayed_deadline, replay_checked_epoch
+        if isinstance(event_source, KafkaCacheEventSource):
+            epoch = event_source.assignment_epoch
+            if epoch != replay_checked_epoch and await asyncio.to_thread(
+                event_source.initial_replay_caught_up
+            ):
+                replay_checked_epoch = epoch
+                replayed_instances.update(event_gate.stats().streams)
+                replayed_deadline = time.monotonic() + config.instance_timeout
         departed = _evict_stale(registry, config.instance_timeout)
         now = time.monotonic()
         if restored_instances and now >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
-        if (
-            isinstance(event_source, KafkaCacheEventSource)
-            and replayed_deadline is None
-            and await asyncio.to_thread(event_source.initial_replay_caught_up)
-        ):
-            replayed_instances.update(event_gate.stats().streams)
-            replayed_deadline = time.monotonic() + config.instance_timeout
         if (
             replayed_instances
             and replayed_deadline is not None
@@ -241,6 +248,7 @@ def create_app(
         ):
             departed += _unreturned_instances(registry, replayed_instances)
             replayed_instances.clear()
+            replayed_deadline = None
         for instance_id in set(departed):
             event_gate.drop_instance(instance_id)
             server_configs.forget(instance_id)
