@@ -94,6 +94,12 @@ class L1ManagerListener(EventListener):
     Listener for L1 manager events
     """
 
+    holds_written_keys: bool = False
+    """ If True, each key reported to ``on_l1_keys_write_finished`` is not
+    evictable until the listener passes it to
+    ``L1ManagerInterface.release_write_back_holds``. Explicit deletes ignore
+    the hold; an unreleased hold expires after the read TTL. """
+
     @abstractmethod
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]):
         """
@@ -309,6 +315,10 @@ class L1ManagerInterface(Protocol):
 
     def unregister_listener(self, listener: L1ManagerListener) -> None:
         """Remove a listener before its resources are closed."""
+        ...
+
+    def release_write_back_holds(self, keys: list[ObjectKey]) -> None:
+        """Release one hold per key taken for a ``holds_written_keys`` listener."""
         ...
 
     def reserve_read(
