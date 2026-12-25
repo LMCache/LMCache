@@ -78,6 +78,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter import (
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
     PrefetchController,
+    _exceeds_prefetch_budget,
     _get_max_load_bytes,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
@@ -114,6 +115,13 @@ FULL = FULL_ATTENTION_WINDOW_CHUNKS
 # =============================================================================
 # Helpers
 # =============================================================================
+
+
+def test_prefetch_budget_with_interface_only_manager():
+    manager = MagicMock(spec=L1ManagerInterface)
+    manager.get_prefetch_locked_bytes.return_value = 4096
+    assert not _exceeds_prefetch_budget(manager, 4096)
+    assert _exceeds_prefetch_budget(manager, 4095)
 
 
 def make_object_key(chunk_id: int, gid: int = 0, kv_rank: int = 0) -> ObjectKey:
@@ -2056,6 +2064,7 @@ _NOT_RACED_L1_CALLS = frozenset(
         "get_memory_usage",
         "get_staging_memory_usage",
         "get_prefetch_locked_bytes",
+        "prefetch_locked_bytes_exceed",
     }
 )
 
