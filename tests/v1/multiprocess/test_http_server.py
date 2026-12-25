@@ -26,6 +26,8 @@ from lmcache.v1.mp_coordinator.cache_events import (
     CacheEventSink,
 )
 from lmcache.v1.mp_observability.config import ObservabilityConfig
+from lmcache.v1.mp_observability.event import Event, EventType
+from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess import http_server as http_server_module
 from lmcache.v1.multiprocess.config import (
     CoordinatorConfig,
@@ -88,7 +90,7 @@ def _patch_lifespan_dependencies(
     coordinator_config: CoordinatorConfig,
     request_server: MagicMock,
     engine: MagicMock,
-    event_bus: MagicMock,
+    event_bus: EventBus | MagicMock,
 ) -> None:
     """Point the lifespan at stand-ins so it runs without a cache engine.
 
@@ -129,6 +131,38 @@ def _patch_lifespan_dependencies(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(http_server_module, "keep_registered", _never_registers)
+
+
+def test_lifespan_delivers_engine_teardown_events_before_stopping_bus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Engine teardown events must be delivered before the bus stops."""
+    calls: list[str] = []
+    bus = EventBus(EventBusConfig(enabled=True))
+    bus.subscribe(EventType.MP_STORE_END, lambda _event: calls.append("event"))
+    bus.start()
+
+    request_server = MagicMock()
+    request_server.close.side_effect = lambda: calls.append("server")
+    engine = MagicMock()
+
+    def _engine_close() -> None:
+        calls.append("engine")
+        bus.publish(Event(EventType.MP_STORE_END))
+
+    engine.close.side_effect = _engine_close
+    _patch_lifespan_dependencies(
+        monkeypatch, CoordinatorConfig(), request_server, engine, bus
+    )
+
+    async def exercise_lifespan() -> None:
+        async with http_server_module.lifespan(FastAPI()):
+            pass
+
+    asyncio.run(exercise_lifespan())
+
+    assert calls == ["server", "engine", "event"]
+    assert bus.queue_depth() == 0
 
 
 def test_event_reporting_builds_sink_from_transport_config(
