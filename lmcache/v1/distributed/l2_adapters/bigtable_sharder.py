@@ -6,19 +6,35 @@ from typing import Dict
 
 
 class BigtablePayloadSharder:
-    """Slices contiguous tensor bytes into layer groups and reassembles them."""
+    """Slices contiguous tensor bytes into layer groups and reassembles them.
 
-    def __init__(self, num_layers: int, layer_group_size: int, kv_size: int = 2):
+    A payload whose size is not a multiple of kv_size * num_layers has no
+    layer structure to slice along (for example an AES-GCM frame, which adds
+    a header and tag to the KV bytes). Such a payload is kept whole under
+    unsharded_qualifier, the column the adapter uses when sharding is
+    disabled.
+    """
+
+    def __init__(
+        self,
+        num_layers: int,
+        layer_group_size: int,
+        kv_size: int = 2,
+        unsharded_qualifier: str = "data",
+    ):
         """Initializes the BigtablePayloadSharder.
 
         Args:
             num_layers: Total number of layers.
             layer_group_size: Number of layers per group.
             kv_size: Size of KV dimensions (typically 2 for K and V).
+            unsharded_qualifier: Column qualifier for payloads that cannot
+                be split into layer groups.
         """
         self.num_layers = num_layers
         self.layer_group_size = layer_group_size
         self.kv_size = kv_size
+        self.unsharded_qualifier = unsharded_qualifier
 
     def get_group_qualifier(self, group_idx: int) -> str:
         """Generate the column qualifier name for a given group index.
@@ -41,15 +57,13 @@ class BigtablePayloadSharder:
 
         Returns:
             A dictionary mapping column qualifiers to their sharded bytes.
+            A payload that is not a multiple of kv_size * num_layers
+            bytes is returned whole under unsharded_qualifier.
         """
         total_bytes = len(payload)
 
-        # Verify divisibility
         if total_bytes % (self.kv_size * self.num_layers) != 0:
-            raise ValueError(
-                f"Payload size {total_bytes} is not a multiple of "
-                f"kv_size * num_layers ({self.kv_size * self.num_layers})"
-            )
+            return {self.unsharded_qualifier: bytes(payload)}
 
         layer_size = total_bytes // (self.kv_size * self.num_layers)
         shards: Dict[str, bytes] = {}
@@ -89,6 +103,10 @@ class BigtablePayloadSharder:
 
         if not shards:
             return b""
+
+        unsharded = shards.get(self.unsharded_qualifier)
+        if unsharded is not None:
+            return unsharded
 
         # Determine layer_size from the first available shard
         layer_size = None
