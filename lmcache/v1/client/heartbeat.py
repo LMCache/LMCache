@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Callable
+from typing import TypeVar
 import threading
 import time
 
@@ -14,9 +15,40 @@ from lmcache.v1.common.periodic_thread import (
     ThreadRunSummary,
 )
 from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
+_ProbeResult = TypeVar("_ProbeResult")
+
+
+def _wait_for_probe(
+    future: MessagingFuture[_ProbeResult], deadline: float
+) -> _ProbeResult | None:
+    """Wait within the shared heartbeat budget and cancel an abandoned probe.
+
+    Args:
+        future: Submitted probe future whose response is awaited.
+        deadline: Monotonic timestamp marking the end of the heartbeat budget.
+
+    Returns:
+        The probe response, or ``None`` if the budget already expired before
+        waiting (in which case ``future`` is cancelled).
+
+    Raises:
+        TimeoutError: If the local wait expires or the server disconnects
+            (after cancelling ``future``).
+        MPRequestError: If the server returns an RPC failure.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        future.cancel()
+        return None
+    try:
+        return future.result(timeout=remaining)
+    except REQUEST_FAILURES:
+        future.cancel()
+        raise
 
 
 def send_ping(
@@ -24,7 +56,7 @@ def send_ping(
     timeout: float,
     instance_id: int | None = None,
 ) -> bool:
-    """Send one MP server health probe.
+    """Send one MP server health probe and cancel it if the wait expires.
 
     Args:
         req_client: Request client used to send the probe.
@@ -35,9 +67,13 @@ def send_ping(
     Returns:
         ``True`` when the server responds healthy, otherwise ``False``.
     """
+    future = None
     try:
-        return req_client.ping(instance_id).result(timeout=timeout)
+        future = req_client.ping(instance_id)
+        return future.result(timeout=timeout)
     except TimeoutError:
+        if future is not None:
+            future.cancel()
         return False
     except Exception:
         logger.debug("LMCache heartbeat ping failed", exc_info=True)
@@ -54,6 +90,8 @@ def probe_worker_registration(
 
     If the registration probe fails, fall back to an ordinary ping only when
     capability discovery confirms the server does not support the probe.
+    All three requests share one deadline, including time spent submitting
+    each request. Cancel outstanding probes when that deadline expires.
 
     Args:
         req_client: Client used for the probe and any compatibility requests.
@@ -68,10 +106,7 @@ def probe_worker_registration(
     deadline = time.monotonic() + timeout
     try:
         probe = req_client.ping_registered(instance_id, registration_type)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        return probe.result(timeout=remaining)
+        return _wait_for_probe(probe, deadline)
     except REQUEST_FAILURES:
         logger.debug("Worker registration probe failed", exc_info=True)
 
@@ -79,19 +114,20 @@ def probe_worker_registration(
         return None
     try:
         capabilities = req_client.get_experimental()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        features = capabilities.result(timeout=remaining)
+        features = _wait_for_probe(capabilities, deadline)
     except REQUEST_FAILURES:
         logger.debug("Worker heartbeat capability check failed", exc_info=True)
         return None
-    if "ping_registered" in features:
+    if features is None or "ping_registered" in features:
         return None
-    remaining = deadline - time.monotonic()
-    if remaining > 0 and send_ping(req_client, remaining, instance_id):
-        return True
-    return None
+    if time.monotonic() >= deadline:
+        return None
+    try:
+        ping_future = req_client.ping(instance_id)
+        return True if _wait_for_probe(ping_future, deadline) else None
+    except REQUEST_FAILURES:
+        logger.debug("Worker heartbeat fallback ping failed", exc_info=True)
+        return None
 
 
 class HeartbeatThread(PeriodicThread):
