@@ -215,6 +215,7 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
             eviction_ratio=UNFULL_CHUNK_L1_EVICTION_RATIO,
             extra_logging_enabled=defaults.extra_logging_enabled,
             extra_logging_interval=defaults.extra_logging_interval,
+            eviction_check_interval=defaults.eviction_check_interval,
         ),
     )
 
@@ -588,6 +589,15 @@ class EvictionConfig:
 
     extra_logging_interval: float = field(default=10.0)
     """ Seconds between L1 memory usage log lines when extra logging is enabled. """
+
+    eviction_check_interval: float = field(default=1.0)
+    """ Seconds between two L1 eviction checks. """
+
+    def __post_init__(self) -> None:
+        # 0 would busy-spin the eviction thread.
+        interval = self.eviction_check_interval
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError(f"eviction_check_interval must be > 0, got {interval}")
 
 
 @dataclass
@@ -1264,6 +1274,13 @@ def add_storage_manager_args(
         help="The fraction of memory to evict when triggered (0.0 to 1.0). "
         "Default is 0.2.",
     )
+    eviction_group.add_argument(
+        "--eviction-check-interval",
+        type=float,
+        default=1.0,
+        help="Seconds between two L1 eviction checks. Allocation never evicts, "
+        "so writes must fit in the room freed by the last check. Default is 1.0.",
+    )
 
     # L2 Policies
     # Import here to break circular dependency:
@@ -1374,6 +1391,7 @@ def parse_args_to_config(
             args.eviction_ratio,
             getattr(args, "enable_extra_logging", False),
             getattr(args, "extra_logging_interval", 10.0),
+            eviction_check_interval=args.eviction_check_interval,
         )
         if args.eviction_policy is not None
         else None
@@ -1539,6 +1557,7 @@ def parse_args_to_config(
         eviction_ratio=args.eviction_ratio,
         extra_logging_enabled=getattr(args, "enable_extra_logging", False),
         extra_logging_interval=getattr(args, "extra_logging_interval", 10.0),
+        eviction_check_interval=args.eviction_check_interval,
     )
 
     config = StorageManagerConfig(

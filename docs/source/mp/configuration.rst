@@ -888,6 +888,10 @@ Source: ``lmcache/v1/distributed/config.py``
        reach ``trigger_watermark * (1 - eviction_ratio)`` of L1, so locked data
        cannot fill L1 and block new KV and prefetches. At ``1.0`` this is 0, so
        they go out one batch at a time.
+   * - ``--eviction-check-interval``
+     - ``1.0``
+     - Seconds between two L1 eviction checks. Allocation never evicts, so
+       writes must fit in the room freed by the last check.
 
 L2 Policies
 -----------
