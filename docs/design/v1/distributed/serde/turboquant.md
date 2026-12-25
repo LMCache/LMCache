@@ -124,6 +124,12 @@ The first dimension separates key and value tensors:
 * `src[0]`: key cache
 * `src[1]`: value cache
 
+KV tensors must have a floating-point dtype (`dtype.is_floating_point`).
+Non-floating-point KV dtypes — including untyped `torch.uint8` buffers such as
+vLLM `--kv-cache-dtype fp8`, which do not carry their FP8 encoding — are
+rejected with `ValueError` in `estimate_serialized_size()`, `serialize()`, and
+`deserialize()`.
+
 The serialized byte layout is:
 
 ```text

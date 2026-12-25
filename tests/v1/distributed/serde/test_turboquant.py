@@ -244,6 +244,59 @@ def test_estimate_serialized_size_rejects_bad_head_dim() -> None:
         serializer.estimate_serialized_size(layout)
 
 
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "turboquant_k8v4",
+        "turboquant_4bit_nc",
+        "turboquant_k3v4_nc",
+        "turboquant_3bit_nc",
+    ],
+)
+@pytest.mark.parametrize(
+    "kv_dtype",
+    [torch.uint8, torch.int8, torch.int32, torch.bool],
+)
+def test_turboquant_rejects_non_floating_point_kv_dtype(
+    preset: str,
+    kv_dtype: torch.dtype,
+) -> None:
+    """Non-floating-point KV dtypes (e.g. vLLM uint8 fp8) must raise ValueError."""
+    # First Party
+    from lmcache.v1.distributed.serde.turboquant import TurboQuantDeserializer
+
+    cfg = TurboQuantSerdeConfig(
+        preset=preset,
+        head_dim=128,
+        block_size=16,
+    )
+    serializer = TurboQuantSerializer(cfg)
+    deserializer = TurboQuantDeserializer(cfg)
+
+    shape = torch.Size([2, 6, 16, 256])
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[kv_dtype])
+    with pytest.raises(ValueError, match="floating-point KV tensors"):
+        serializer.estimate_serialized_size(layout)
+
+    kv_tensor = torch.zeros(shape, dtype=kv_dtype)
+    buf = torch.zeros(64 * 1024, dtype=torch.uint8)
+    key = _make_turboquant_object_key(0)
+
+    with pytest.raises(ValueError, match="floating-point KV tensors"):
+        serializer.serialize(
+            cast(MemoryObj, _FakeMemoryObj(kv_tensor)),
+            cast(MemoryObj, _FakeMemoryObj(buf)),
+            key,
+        )
+
+    with pytest.raises(ValueError, match="floating-point KV tensors"):
+        deserializer.deserialize(
+            cast(MemoryObj, _FakeMemoryObj(buf)),
+            cast(MemoryObj, _FakeMemoryObj(kv_tensor)),
+            key,
+        )
+
+
 # =============================================================================
 # GPU E2E test: StorageManager + SerdeL2AdapterWrapper + MockL2Adapter
 # =============================================================================
@@ -604,6 +657,90 @@ def test_turboquant_direct_roundtrip_cuda(
     assert ratio >= expected_ratio_lower_bound
     assert corr > corr_lower_bound, (
         f"low corr for preset={preset}: corr={corr}, mae={mae}, mse={mse}"
+    )
+
+
+@pytest.mark.skipif(
+    not torch_dev.is_available(),
+    reason="Requires torch_device_type",
+)
+@pytest.mark.parametrize(
+    ("preset", "corr_lower_bound"),
+    [
+        ("turboquant_k8v4", 0.95),
+        ("turboquant_4bit_nc", 0.90),
+        ("turboquant_k3v4_nc", 0.85),
+        ("turboquant_3bit_nc", 0.80),
+    ],
+)
+@pytest.mark.parametrize(
+    "fp8_dtype",
+    [torch.float8_e4m3fn, torch.float8_e5m2],
+)
+def test_turboquant_direct_roundtrip_typed_fp8_cuda(
+    preset: str,
+    corr_lower_bound: float,
+    fp8_dtype: torch.dtype,
+) -> None:
+    """Explicit floating-point FP8 KV tensors round-trip cleanly across all presets."""
+    # First Party
+    from lmcache.v1.distributed.serde.turboquant import TurboQuantDeserializer
+
+    device = torch.device(f"{torch_device_type}:0")
+    num_layers = 6
+    num_tokens = 128
+    num_heads = 8
+    head_dim = 128
+    hidden_dim = num_heads * head_dim
+
+    cfg = TurboQuantSerdeConfig(
+        preset=preset,
+        head_dim=head_dim,
+        block_size=16,
+    )
+
+    torch.manual_seed(2026)
+    shape = torch.Size([2, num_layers, num_tokens, hidden_dim])
+    original = (torch.randn(shape) * 2.0).to(fp8_dtype).to(device)
+
+    serializer = TurboQuantSerializer(cfg)
+    deserializer = TurboQuantDeserializer(cfg)
+
+    layout = MemoryLayoutDesc(shapes=[shape], dtypes=[fp8_dtype])
+    n_bytes = serializer.estimate_serialized_size(layout)
+
+    compressed = torch.empty(n_bytes, dtype=torch.uint8, device=device)
+    recovered = torch.empty_like(original)
+
+    written = serializer.serialize(
+        cast(MemoryObj, _FakeMemoryObj(original)),
+        cast(MemoryObj, _FakeMemoryObj(compressed)),
+        _make_turboquant_object_key(0),
+    )
+    assert written == n_bytes
+
+    deserializer.deserialize(
+        cast(MemoryObj, _FakeMemoryObj(compressed)),
+        cast(MemoryObj, _FakeMemoryObj(recovered)),
+        _make_turboquant_object_key(0),
+    )
+
+    # Skipped boundary layers [0, 1, 4, 5] must be bit-exact.
+    skipped = [0, 1, 4, 5]
+    assert torch.equal(
+        original[:, skipped].view(torch.uint8),
+        recovered[:, skipped].view(torch.uint8),
+    )
+
+    # Quantized middle layers [2, 3] must decode finite values closely correlated
+    # with the input.
+    orig_f = original[:, 2:4].float().flatten()
+    rec_f = recovered[:, 2:4].float().flatten()
+    assert torch.isfinite(rec_f).all(), f"NaN/Inf in recovered tensor for {preset}"
+
+    corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
+    assert corr > corr_lower_bound, (
+        f"low corr for preset={preset}, dtype={fp8_dtype}: corr={corr}"
     )
 
 

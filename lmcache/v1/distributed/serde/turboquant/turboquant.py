@@ -215,12 +215,30 @@ def _raw_group_nbytes(
     )
 
 
+def _validate_kv_dtype(dtype: torch.dtype) -> None:
+    """Validate that a KV tensor uses a floating-point dtype.
+
+    TurboQuant compresses and reconstructs KV elements numerically, so
+    non-floating-point tensors (including untyped ``torch.uint8`` buffers
+    such as vLLM ``--kv-cache-dtype fp8``, which do not identify their FP8
+    encoding) cannot be safely quantized.
+    """
+    if not dtype.is_floating_point:
+        raise ValueError(
+            "TurboQuant serde requires floating-point KV tensors "
+            f"(e.g. float16, bfloat16, float32), got {dtype}. "
+            "Untyped uint8 KV caches (such as vLLM --kv-cache-dtype fp8) "
+            "are not supported."
+        )
+
+
 def _serialized_nbytes_for_shape(
     shape: torch.Size,
     dtype: torch.dtype,
     cfg: TurboQuantSerdeConfig,
 ) -> int:
     """Return serialized size in bytes for one LMCache KV tensor."""
+    _validate_kv_dtype(dtype)
     num_layers, num_tokens, num_heads, _ = _validate_layout_shape(shape, cfg)
     num_blocks = math.ceil(num_tokens / cfg.block_size)
     quant_start, quant_end = _layer_ranges(num_layers, cfg)
@@ -543,7 +561,8 @@ class TurboQuantSerializer(Serializer):
 
         Raises:
             ValueError: If source or destination tensors are missing, if the
-                destination buffer is too small, if the destination dtype is not
+                source KV dtype is not floating-point, if the destination
+                buffer is too small, if the destination dtype is not
                 ``torch.uint8``, or if the KV tensor layout is unsupported.
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
                 memory for TurboQuant staging.
@@ -689,7 +708,8 @@ class TurboQuantDeserializer(Deserializer):
 
         Raises:
             ValueError: If source or destination tensors are missing, if the
-                source buffer is too small, if the source dtype is not
+                destination KV dtype is not floating-point, if the source
+                buffer is too small, if the source dtype is not
                 ``torch.uint8``, or if the destination KV tensor layout is
                 unsupported.
             RuntimeError: If CUDA is unavailable or no CUDA device has enough
