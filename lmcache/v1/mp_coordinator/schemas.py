@@ -12,7 +12,6 @@ This module holds HTTP models only.
 # Standard
 from typing import Annotated
 import base64
-import ipaddress
 
 # Third Party
 from pydantic import (
@@ -29,6 +28,7 @@ import numpy as np
 from lmcache.v1.distributed.api import EncodedObjectKey  # noqa: F401  re-exported
 from lmcache.v1.distributed.api import Tier, validate_identity_tags
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
+from lmcache.v1.mp_coordinator.config import validate_peer_host
 from lmcache.v1.mp_coordinator.views.key_directory import Placement
 from lmcache.v1.multiprocess.cache_control.key_resolver import (
     MAX_KEYS_PER_REQUEST,
@@ -44,35 +44,10 @@ def _validate_matching_tags(value: dict[str, str]) -> dict[str, str]:
 
 MatchingTags = Annotated[dict[str, str], AfterValidator(_validate_matching_tags)]
 
-_URL_HOST_DELIMITERS = frozenset("/\\:?#@[]")
-
 
 def _validate_instance_host(value: str) -> str:
-    """Validate an MP server address without resolving it.
-
-    Args:
-        value: A bare IPv4 address, IPv6 address, or resolver host name.
-
-    Returns:
-        The unchanged address after validation.
-
-    Raises:
-        ValueError: If ``value`` contains URL syntax or control characters.
-    """
-    try:
-        ipaddress.ip_address(value)
-    except ValueError:
-        if any(
-            char in _URL_HOST_DELIMITERS
-            or char.isspace()
-            or ord(char) < 0x20
-            or ord(char) == 0x7F
-            for char in value
-        ):
-            raise ValueError(
-                "ip must be a bare IP address or host name without URL delimiters"
-            ) from None
-    return value
+    """Validate an MP server address without resolving it."""
+    return validate_peer_host(value, field_name="ip")
 
 
 def encode_tokens(tokens: "list[int] | np.ndarray") -> str:
