@@ -814,6 +814,7 @@ def run_engine_bench(command: "BaseCommand", args: argparse.Namespace) -> None:
     try:
         workload.run(config.warmup_policy)
     finally:
+        stats_collector.stop()
         progress_monitor.stop()
 
     # 7. Final metrics
