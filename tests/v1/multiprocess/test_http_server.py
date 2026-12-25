@@ -45,6 +45,9 @@ def test_lifespan_owns_transport_neutral_request_server(
     """The HTTP lifecycle exposes and closes the transport-neutral RequestServer."""
     request_server = MagicMock()
     engine = MagicMock()
+    engine.close.side_effect = lambda: request_server.close.assert_called_once_with(
+        wait=True
+    )
     event_bus = MagicMock()
     mp_config = MagicMock()
     mp_config.runtime_plugin_config.locations = []
@@ -78,7 +81,7 @@ def test_lifespan_owns_transport_neutral_request_server(
 
     asyncio.run(exercise_lifespan())
 
-    request_server.close.assert_called_once_with()
+    request_server.close.assert_called_once_with(wait=True)
     engine.close.assert_called_once_with()
     event_bus.stop.assert_called_once_with()
 
@@ -160,7 +163,7 @@ def test_event_reporting_builds_sink_from_transport_config(
     asyncio.run(exercise_lifespan())
 
     event_bus.stop.assert_called_once_with()
-    request_server.close.assert_called_once_with()
+    request_server.close.assert_called_once_with(wait=True)
     engine.close.assert_called_once_with()
 
 
