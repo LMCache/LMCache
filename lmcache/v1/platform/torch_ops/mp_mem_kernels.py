@@ -424,8 +424,13 @@ def multi_layer_block_kv_transfer(
             skip_prefix_n_blocks,
         )
     elif format_spec.is_kv_second_tuple:
+        pairs = cast(list[list[torch.Tensor]], normalized)
+        if format_spec.is_hnd:
+            # Work in token-major views. Scatter still writes the engine's
+            # original storage, with no full-cache copy.
+            pairs = [[plane.transpose(1, 2) for plane in pair] for pair in pairs]
         _transfer_per_layer_kv_tuple(
-            normalized,
+            pairs,
             object_tensors,
             block_ids,
             n_block_ids,

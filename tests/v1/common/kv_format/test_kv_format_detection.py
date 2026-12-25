@@ -201,3 +201,12 @@ def test_vllm_tuple_equal_widths_stays_kv_pair():
     kv = [(_t(NB, BS, 1, HS), _t(NB, BS, 1, HS)) for _ in range(NL)]
     fmt, _ = detect_format(kv, EngineType.VLLM, {"kv_layout": "NHD"})
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
+
+
+def test_vllm_split_hnd_requires_trusted_layout() -> None:
+    """A legacy device default cannot distinguish NHD and HND pairs."""
+    kv = [[_t(NB, NH, BS, HS), _t(NB, NH, BS, HS)]]
+    with pytest.raises(ValueError, match="require an explicit KV layout"):
+        detect_format(
+            kv, EngineType.VLLM, {"kv_layout": "HND", "kv_layout_is_fallback": True}
+        )
