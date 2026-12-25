@@ -1,8 +1,8 @@
 # LMCache Rust core
 
-The extension exports `lmcache.v1.distributed._rust_core.ObjectKeyIdentity` with the
-six identity fields used by LMCache. The existing Python dataclass and server
-keep their current implementation.
+This crate builds `lmcache.v1.distributed._rust_core`, an optional Python
+extension for processing cache keys in batches and keeping cached data
+alive while readers use it. The server still uses the Python implementation.
 
 The main Linux CUDA and Apple Silicon CPU release wheels bundle the prebuilt
 extension. A regular source install uses Python and needs no Rust toolchain.
@@ -34,6 +34,6 @@ the LMCache Python test dependencies installed:
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    python -m pytest tests/v1/distributed/rust_core_contract/test_rust_object_key_identity.py
+    python -m pytest tests/v1/distributed/rust_core_contract
 )
 ```
