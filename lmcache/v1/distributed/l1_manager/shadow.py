@@ -183,7 +183,11 @@ class ShadowL1Manager(BaseL1Manager):
                 continue
             obj = cast(BorrowedMemoryObj, staged.memory_obj)
             resident = cast(BorrowedMemoryObj, entry.memory_obj)
-            if obj.is_bound and resident.same_bytes(obj):
+            if (
+                staged.write_lock.is_locked()
+                and obj.is_bound
+                and resident.same_bytes(obj)
+            ):
                 older = resident.lease
                 resident.replace_lease(obj.lease)
                 obj.replace_lease(older)

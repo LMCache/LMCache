@@ -1768,18 +1768,29 @@ class PrefetchController(StorageControllerInterface):
             l1_idx = self._get_load_l1(adapter_idx, request.lock_mode)
             l1_manager = self._l1_managers[l1_idx]
 
-            loaded_keys = _gather_keys(request.key_groups, loaded)
             failed_keys = _gather_keys(request.key_groups, failed)
 
-            # Update L1 key status
-            for row, keys in _gather_keys_by_row(request.key_groups, loaded):
-                if keys:
-                    l1_manager.finish_write_and_reserve_read(
-                        keys, read_locks=row.num_kv_readers, tag=tag
-                    )
+            # Update L1 key status. Admission can fail if the staging
+            # reservation was force-deleted or its write lock expired; only
+            # keys admitted read-locked belong to the request's state.
+            admitted = loaded.zeros_like()
+            for row_idx, (row, keys) in enumerate(
+                _gather_keys_by_row(request.key_groups, loaded)
+            ):
+                if not keys:
+                    continue
+                admit_res = l1_manager.finish_write_and_reserve_read(
+                    keys, read_locks=row.num_kv_readers, tag=tag
+                )
+                for col, key in zip(
+                    loaded[row_idx].get_indices_list(), keys, strict=True
+                ):
+                    if admit_res[key][0] == L1Error.SUCCESS:
+                        admitted[row_idx].set(col)
+            admitted_keys = _gather_keys(request.key_groups, admitted)
             # Loads count against the watermark until their reader is done.
-            if loaded_keys:
-                l1_manager.track_prefetch_locked(loaded_keys)
+            if admitted_keys:
+                l1_manager.track_prefetch_locked(admitted_keys)
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 
@@ -1790,13 +1801,13 @@ class PrefetchController(StorageControllerInterface):
 
             # Update the key states and the inflight load tasks
             if l1_idx in states.l1_locked_keys:
-                states.l1_locked_keys[l1_idx] += loaded
+                states.l1_locked_keys[l1_idx] += admitted
             else:
-                states.l1_locked_keys[l1_idx] = loaded
+                states.l1_locked_keys[l1_idx] = admitted
             if len(request.l2_loaded_cells) == 0:
-                request.l2_loaded_cells = loaded.copy()
+                request.l2_loaded_cells = admitted.copy()
             else:
-                request.l2_loaded_cells += loaded
+                request.l2_loaded_cells += admitted
             states.l1_reserved_keys[l1_idx] -= planned
             del states.l2_locked_keys[adapter_idx]
 
@@ -1816,10 +1827,10 @@ class PrefetchController(StorageControllerInterface):
                     event_type=EventType.L2_PREFETCH_LOAD_COMPLETED,
                     metadata={
                         "request_id": request.request_id,
-                        "loaded_count": len(loaded_keys),
+                        "loaded_count": len(admitted_keys),
                         "failed_count": len(failed_keys),
                         "key_count_per_salt": Counter(
-                            k.cache_salt for k in loaded_keys
+                            k.cache_salt for k in admitted_keys
                         ),
                     },
                 )
