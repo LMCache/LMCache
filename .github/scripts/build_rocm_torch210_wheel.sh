@@ -32,7 +32,7 @@ REPO_ROOT="${LMCACHE_REPO_ROOT:-/work/LMCache}"
 
 git config --global --add safe.directory "${REPO_ROOT}"
 
-"${PY}" "${SCRIPT_DIR}/validate_rocm_torch210_wheel.py" --runtime-only
+"${PY}" "${SCRIPT_DIR}/validate_rocm_torch_wheel.py" --runtime-only
 
 "${PY}" -m pip install --no-cache-dir \
     -r "${REPO_ROOT}/requirements/build.txt" \

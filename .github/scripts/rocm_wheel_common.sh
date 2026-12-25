@@ -77,7 +77,9 @@ assert_rocm_offload_arches() {
         "${wheel}" "${check_dir}"
     cuda_ops=$(find "${check_dir}" -name 'cuda_ops*.so' -print -quit)
     test -n "${cuda_ops}"
-    /opt/rocm/llvm/bin/llvm-objdump --offloading "${cuda_ops}" 2>/dev/null \
+    # ROCM_LLVM_OBJDUMP names the tool when ROCm is not installed under /opt/rocm.
+    "${ROCM_LLVM_OBJDUMP:-/opt/rocm/llvm/bin/llvm-objdump}" \
+        --offloading "${cuda_ops}" 2>/dev/null \
         | grep -oE 'gfx[0-9a-z]+' | sort -u \
         | tee "${check_dir}/gpu-archs.txt"
 

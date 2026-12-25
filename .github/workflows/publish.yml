@@ -92,7 +92,7 @@ jobs:
                         - '.github/scripts/build_musa_wheel.sh'
                         - '.github/scripts/build_rbln_wheel.sh'
                         - '.github/scripts/build_rocm_torch210_wheel.sh'
-                        - '.github/scripts/validate_rocm_torch210_wheel.py'
+                        - '.github/scripts/validate_rocm_torch_wheel.py'
                         - '!operator/**'
 
     # Build each artifact group in its own reusable workflow so that a
