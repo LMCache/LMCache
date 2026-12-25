@@ -657,3 +657,89 @@ def test_flush_inflight_stores_waits_for_pending_multigroup_gather(
     assert flushed.is_set()
     assert future.result(timeout=1) is True
     ctx.close()
+
+
+@pytest.mark.parametrize("num_groups", [1, 2], ids=["single_group", "multi_group"])
+def test_failed_gather_waits_for_queued_copies_inside_the_guard(
+    monkeypatch: pytest.MonkeyPatch, num_groups: int
+) -> None:
+    """A gather that raises after queuing copies into SHM slots waits for the
+    copy stream before the store leaves the transfer guard, so closing the
+    context cannot unmap the slots under those copies. The store fails."""
+    gather_gate = threading.Event()
+    gather_gate.set()
+    log: list[str] = []
+    # The context creates one stream, its copy stream.
+    copy_stream = object()
+
+    class _RecordingEvent(_FakeEvent):
+        _stream: object | None = None
+
+        def record(self, stream: object | None = None) -> None:
+            self._stream = stream
+            if stream is copy_stream:
+                log.append("event recorded on copy stream")
+
+        def synchronize(self) -> None:
+            if self._stream is copy_stream:
+                log.append("copy stream synchronized")
+
+    class _RecordingTorchDev(_FakeTorchDev):
+        def Stream(self) -> object:
+            return copy_stream
+
+        def Event(self, interprocess: bool = False) -> _FakeEvent:
+            return _RecordingEvent(gather_gate)
+
+    @contextmanager
+    def _guard() -> Iterator[None]:
+        try:
+            yield
+        finally:
+            log.append("guard released")
+
+    slots = [torch.zeros(2, 1, 1, 1) for _ in range(num_groups)]
+    if num_groups == 1:
+        monkeypatch.setattr(
+            async_engine_driven, "torch_dev", _RecordingTorchDev(gather_gate)
+        )
+        ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=1)
+        shm: Any = _FakeStoreContext(
+            commit_impl=lambda _c: True, prepare_result=(slots, [0])
+        )
+    else:
+        ctx, _ = _multigroup_async_context(
+            monkeypatch, gather_gate, torch_dev=_RecordingTorchDev(gather_gate)
+        )
+        shm = MagicMock()
+        shm.prepare_store_grouped.return_value = (slots, [0, 0], [0, 1])
+        shm.commit_store.return_value = True
+    shm.transfer_guard = _guard
+    ctx._engine_driven_context = shm
+
+    gathers = 0
+
+    def _gather(*_args: object, **kwargs: object) -> object:
+        # Each call queues its copies; the last one fails after that.
+        nonlocal gathers
+        gathers += 1
+        log.append("copies queued")
+        if gathers == num_groups:
+            raise RuntimeError("gather failed after queuing copies")
+        return kwargs["out"]
+
+    monkeypatch.setattr(async_engine_driven, "gather_paged_kv_to_cpu", _gather)
+    monkeypatch.setattr(worker_transfer, "gather_paged_kv_to_cpu", _gather)
+    kv = {f"layer_{gid}": torch.zeros(1) for gid in range(2)}
+
+    future = ctx.submit_store(
+        "r1", object(), kv, [[5]] * num_groups, _FakeEvent(gather_gate), 1
+    )
+
+    assert future.result(timeout=1) is False
+    assert log == ["copies queued"] * num_groups + [
+        "event recorded on copy stream",
+        "copy stream synchronized",
+        "guard released",
+    ]
+    ctx.close()
