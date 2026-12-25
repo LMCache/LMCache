@@ -841,7 +841,11 @@ The plugin buffers its stats and flushes them from a Python thread, holding the
 GIL for the whole batch. With the upstream default of 0.5 seconds, each flush
 can stall requests for several milliseconds under load, so LMCache sets
 ``GRPC_PYTHON_CENSUS_EXPORT_BATCH_INTERVAL_SECS`` to ``0.05`` unless you have
-already set it.
+already set it. When the server runs on ``--grpc-server-mode aio``, LMCache
+skips registering ``grpcio-observability``'s global plugin (avoiding the
+``grpc/grpc#43522`` census-mutex / GIL deadlock on ``grpc.aio``) and instead
+records the ``grpc.server.call.*`` metrics directly from a
+``grpc.aio.ServerInterceptor``.
 
 These metrics describe the gRPC transport itself, not cache hit/miss behavior.
 They use the upstream ``grpc.*`` namespace. On Prometheus, ``.`` is converted

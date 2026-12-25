@@ -415,6 +415,7 @@ def init_observability(
     obs_config: ObservabilityConfig,
     *,
     start_prometheus_http_server: bool = True,
+    register_grpc_otel_plugin: bool = True,
 ) -> EventBus:
     """Initialize OTel providers, EventBus, and register subscribers.
 
@@ -426,6 +427,12 @@ def init_observability(
         start_prometheus_http_server: Whether to start a standalone
             Prometheus HTTP server.  Set to ``False`` when an
             external HTTP framework already serves ``/metrics``.
+        register_grpc_otel_plugin: Whether to register ``grpcio-observability``'s
+            global ``OpenTelemetryPlugin`` when gRPC metrics are enabled.
+            ``False`` skips the global plugin for ``grpc.aio`` servers
+            (``grpc/grpc#43522``) while keeping OTel gRPC views and
+            :func:`~lmcache.v1.mp_observability.otel_init.grpc_metrics_enabled`
+            active for the aio server interceptor.
     """
     # First Party
     from lmcache.v1.mp_observability.event_bus import (
@@ -452,6 +459,7 @@ def init_observability(
             resource_attributes=resource_attrs,
             start_http_server=start_prometheus_http_server,
             enable_grpc_metrics=bool(obs_config.grpc_metrics_enabled),
+            register_grpc_otel_plugin=register_grpc_otel_plugin,
         )
 
     if obs_config.enabled and obs_config.tracing_enabled:

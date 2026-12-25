@@ -14,7 +14,15 @@ import grpc
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.security.api_key import APIKeyVerifier
+from lmcache.v1.mp_observability.otel_init import (
+    grpc_metrics_enabled,
+    grpc_otel_plugin_registered,
+    shutdown_grpc_otel_metrics,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType
+from lmcache.v1.multiprocess.transport.grpc_impl.aio_metrics import (
+    GrpcAioServerMetricsInterceptor,
+)
 from lmcache.v1.multiprocess.transport.grpc_impl.auth import (
     GrpcAioAuthenticationInterceptor,
 )
@@ -101,6 +109,15 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             authentication,
             rpc_client,
         )
+        if grpc_otel_plugin_registered():
+            # grpcio-observability deadlocks grpc.aio under concurrent load
+            # (grpc/grpc#43522); deregister it and record grpc.server.call.*
+            # via GrpcAioServerMetricsInterceptor instead.
+            shutdown_grpc_otel_metrics()
+            logger.info(
+                "Deregistered grpcio-observability global plugin for grpc.aio "
+                "server (grpc/grpc#43522); using GrpcAioServerMetricsInterceptor"
+            )
         # The loop must not block, so normal handlers need their own threads
         # here instead of the sync server's semaphore.
         self._normal_pool = ThreadPoolExecutor(
@@ -250,8 +267,12 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
         logger.info("LMCache gRPC cache server (aio) is running on %s", self._bind_url)
 
     async def _create_server(self) -> grpc.aio.Server:
+        interceptors: list[grpc.aio.ServerInterceptor] = []
+        if grpc_metrics_enabled():
+            interceptors.append(GrpcAioServerMetricsInterceptor())
+        interceptors.append(GrpcAioAuthenticationInterceptor(self._authentication))
         return grpc.aio.server(
-            interceptors=(GrpcAioAuthenticationInterceptor(self._authentication),),
+            interceptors=tuple(interceptors),
             migration_thread_pool=self._executor,
             options=GRPC_SERVER_OPTIONS,
         )
