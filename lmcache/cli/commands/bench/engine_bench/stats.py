@@ -26,7 +26,9 @@ class RequestResult:
     request_latency: float  # total request time (seconds)
     num_input_tokens: int  # from server usage report
     num_output_tokens: int  # tokens generated
-    decode_speed: float  # output tokens / decode time (tok/s)
+    # Tokens after the first / decode time (tok/s); 0.0 when there is no
+    # decode phase to measure, e.g. a single output token.
+    decode_speed: float
     submit_time: float  # absolute timestamp
     first_token_time: float  # absolute timestamp
     finish_time: float  # absolute timestamp
@@ -43,7 +45,7 @@ class AggregatedStats:
     elapsed_time: float  # seconds since benchmark start
 
     mean_ttft_ms: float
-    mean_decode_speed: float  # tok/s
+    mean_decode_speed: float  # tok/s, over requests with a decode phase
     mean_request_latency_ms: float
 
     input_throughput: float  # total input tokens / elapsed time
@@ -85,6 +87,7 @@ class StatsCollector:
         self._failed: int = 0
         self._sum_ttft: float = 0.0
         self._sum_decode_speed: float = 0.0
+        self._num_decode_speeds: int = 0
         self._sum_request_latency: float = 0.0
         self._total_input_tokens: int = 0
         self._total_output_tokens: int = 0
@@ -96,7 +99,9 @@ class StatsCollector:
             if result.successful:
                 self._successful += 1
                 self._sum_ttft += result.ttft
-                self._sum_decode_speed += result.decode_speed
+                if result.decode_speed > 0:
+                    self._sum_decode_speed += result.decode_speed
+                    self._num_decode_speeds += 1
                 self._sum_request_latency += result.request_latency
             else:
                 self._failed += 1
@@ -121,6 +126,7 @@ class StatsCollector:
             self._failed = 0
             self._sum_ttft = 0.0
             self._sum_decode_speed = 0.0
+            self._num_decode_speeds = 0
             self._sum_request_latency = 0.0
             self._total_input_tokens = 0
             self._total_output_tokens = 0
@@ -134,6 +140,7 @@ class StatsCollector:
             elapsed = time.monotonic() - self._start_time
             sum_ttft = self._sum_ttft
             sum_decode = self._sum_decode_speed
+            num_decode = self._num_decode_speeds
             sum_latency = self._sum_request_latency
             total_in = self._total_input_tokens
             total_out = self._total_output_tokens
@@ -146,7 +153,7 @@ class StatsCollector:
             failed_requests=failed,
             elapsed_time=elapsed,
             mean_ttft_ms=(sum_ttft / safe_successful) * 1000.0,
-            mean_decode_speed=sum_decode / safe_successful,
+            mean_decode_speed=sum_decode / max(num_decode, 1),
             mean_request_latency_ms=(sum_latency / safe_successful) * 1000.0,
             input_throughput=total_in / max(elapsed, 1e-9),
             output_throughput=total_out / max(elapsed, 1e-9),
@@ -181,7 +188,9 @@ class StatsCollector:
             )
 
         ttfts = sorted(r.ttft * 1000.0 for r in successful_results)
-        decode_speeds = sorted(r.decode_speed for r in successful_results)
+        decode_speeds = sorted(
+            r.decode_speed for r in successful_results if r.decode_speed > 0
+        )
         latencies = sorted(r.request_latency * 1000.0 for r in successful_results)
 
         return FinalStats(

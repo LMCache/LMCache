@@ -80,9 +80,9 @@ Prompt query:                                  9
 Input tokens:                             618.00
 Output tokens:                              9.00
 TTFT (ms):                                 26.88
-TPOT (ms/token):                            0.91
+TPOT (ms/token):                            1.02
 Total latency (ms):                        35.05
-Throughput (tokens/s):                   1100.64
+Throughput (tokens/s):                    979.19
 ================================================
 ```
 
@@ -104,6 +104,10 @@ Throughput (tokens/s):                   1100.64
 
 `output_tokens` uses the server's `completion_tokens` when present, including
 zero. The request's `max_tokens` is used only when the count is absent.
+
+`tpot_ms_per_token` and `throughput_tokens_per_s` cover the `output_tokens - 1`
+tokens after the first, which is part of `ttft_ms`. Both are 0 for a response of
+one token.
 
 ### `query kvcache`
 

@@ -295,10 +295,12 @@ def _stream(
         ttft_s = first_token_t - t0
         decode_time = t1 - first_token_t
     dt = t1 - t0
-    decoding_speed = (num_generated / decode_time) if decode_time > 0 else 0.0
-    tpot_s = (
-        (decode_time / num_generated) if num_generated > 0 and decode_time > 0 else 0.0
-    )
+    # decode_time starts at the first token, which prefill produced, so it spans
+    # num_generated - 1 tokens. One token has no decode phase.
+    num_decoded = num_generated - 1
+    has_decode = num_decoded > 0 and decode_time > 0
+    decoding_speed = (num_decoded / decode_time) if has_decode else 0.0
+    tpot_s = (decode_time / num_decoded) if has_decode else 0.0
     return {
         "answer": joined,
         "prompt_tokens": prompt_tokens,
