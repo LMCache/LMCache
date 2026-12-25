@@ -367,6 +367,23 @@ class TestExportConfig:
         with pytest.raises(ValueError, match="max output length cannot be specified"):
             run_engine_bench(BenchCommand(), args)
 
+    def test_unset_max_output_length_accepted_for_unsupported_workload(
+        self,
+        tmp_path,  # type: ignore[no-untyped-def]
+    ) -> None:
+        # Regression for #5623: --config and the interactive flow leave an
+        # unset max output length as None, which is not a user-set value.
+        export_path = tmp_path / "exported.json"
+        args = _make_args(
+            workload="random-prefill",
+            ldqa_max_output_length=None,
+            export_config=str(export_path),
+        )
+
+        run_engine_bench(BenchCommand(), args)
+
+        assert json.loads(export_path.read_text())["workload"] == "random-prefill"
+
     def test_export_config_excludes_lmcache_url(
         self,
         tmp_path,  # type: ignore[no-untyped-def]
