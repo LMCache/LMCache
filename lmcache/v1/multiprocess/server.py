@@ -414,8 +414,19 @@ def _start_cache_server(
             mp_config.transport,
         )
 
+    uses_grpc_aio = False
+    if mp_config.transport == "grpc" or mp_config.p2p_config.enabled:
+        # First Party
+        from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+            resolve_grpc_server_mode,
+        )
+
+        uses_grpc_aio = resolve_grpc_server_mode(mp_config.grpc_server_mode) == "aio"
+
     event_bus = init_observability(
-        obs_config, start_prometheus_http_server=start_prometheus_http_server
+        obs_config,
+        start_prometheus_http_server=start_prometheus_http_server,
+        register_grpc_otel_plugin=not uses_grpc_aio,
     )
 
     init_gc_monitor(obs_config.gc_monitor)
