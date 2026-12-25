@@ -460,6 +460,31 @@ class TestMultiRoundChatOnRequestFinished:
 
 
 class TestMultiRoundChatFullRun:
+    @pytest.mark.parametrize("failed_output", ["", "partial reply"])
+    def test_failed_turn_preserves_history(self, failed_output: str) -> None:
+        """The next turn retains only successful exchanges after a failure."""
+        cfg = _make_config(num_concurrent_users=1, qps=100.0, duration=0.2)
+        workload, sender, *_ = _make_workload(cfg)
+        prompts: list[list[dict[str, str]]] = []
+
+        async def send_request(
+            request_id: str, messages: list[dict[str, str]], max_tokens: int
+        ) -> RequestResult:
+            prompts.append(messages)
+            result = _make_mock_result(request_id)
+            result.successful = len(prompts) != 2
+            workload.request_finished(
+                result, "first reply" if result.successful else failed_output
+            )
+            return result
+
+        sender.send_request.side_effect = send_request
+        workload.run()
+
+        assert len(prompts) >= 3
+        assert prompts[1][-2] == {"role": "assistant", "content": "first reply"}
+        assert prompts[2][:-1] == prompts[1][:-1]
+
     def test_full_run(self) -> None:
         cfg = _make_config(
             num_concurrent_users=2,
