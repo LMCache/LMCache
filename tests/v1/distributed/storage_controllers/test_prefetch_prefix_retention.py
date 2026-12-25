@@ -5,7 +5,9 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from threading import Event
 from time import monotonic, sleep
+from unittest.mock import patch
 
 # Third Party
 import pytest
@@ -316,3 +318,37 @@ def test_empty_hits_leave_eviction_state_empty() -> None:
         assert [row.get_indices_list() for row in result.hit_cells] == [[], []]
         assert cache.policies[0].get_num_tracked_keys() == 0
         assert cache.managers[0].get_staging_memory_usage() == 0
+
+
+def test_remove_during_lookup_preserves_in_flight_hit() -> None:
+    """Draining after lookup submission must still serve a split-tier chunk."""
+    groups = make_groups((0, 1))
+    with cache_context() as cache:
+        seed_l1(cache.managers[0], groups[0].keys)
+        seed_l2(cache.adapter, groups[1].keys)
+        submit = cache.adapter.submit_lookup_and_lock_2d_task
+        drained: list[Event] = []
+
+        def submit_then_drain(key_groups: list[GroupedObjectKeys]) -> int:
+            # Queue removal on the controller thread before it polls the result.
+            task_id = submit(key_groups)
+            drained.append(cache.controller.request_remove_adapter(0))
+            return task_id
+
+        with patch.object(
+            cache.adapter, "submit_lookup_and_lock_2d_task", submit_then_drain
+        ):
+            result = prefetch(
+                cache.controller,
+                PrefetchTaskSpec(
+                    key_groups=groups,
+                    lock_mode=PrefetchLockMode.NO_LOCK,
+                    fetching_policy="whole_chunk",
+                ),
+            )
+
+        assert drained[0].wait(timeout=5)
+        assert result.l1_hit_count == result.l2_hit_count == 4
+        assert [row.get_indices_list() for row in result.hit_cells] == [
+            [0, 1, 2, 3]
+        ] * 2

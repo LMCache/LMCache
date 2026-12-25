@@ -1687,8 +1687,9 @@ class PrefetchController(StorageControllerInterface):
             l2_idx: The index of an attached L2 adapter.
 
         Returns:
-            ``True`` if the adapter is not draining, its memory tags are
-            allowed by the request, and it is not a borrower under ``NO_LOCK``.
+            ``True`` if the request may use this adapter under its memory
+            tags and lock mode. Draining excludes new lookups but allows
+            loads for lookups already completed by this request.
         """
         if (
             request.lock_mode == PrefetchLockMode.NO_LOCK
@@ -1697,7 +1698,11 @@ class PrefetchController(StorageControllerInterface):
         ):
             # A borrowed view cannot outlive the locks NO_LOCK releases.
             return False
-        return l2_idx not in self._draining and _tags_allowed(
+        # A drain can start between lookup submission and load planning.
+        # The adapter stays attached while the request holds its lookup locks.
+        if l2_idx in self._draining and l2_idx not in request.key_states.l2_locked_keys:
+            return False
+        return _tags_allowed(
             self._l2_adapters[l2_idx].get_memory_tags(),
             request.allowed_l2_memory_tags,
         )
