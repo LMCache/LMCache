@@ -614,20 +614,31 @@ class ConnectorBase : public IStorageConnector {
   }
 
   void handle_tile_completion(const Request& req, const Completion& comp) {
-    // record failure if any
+    const bool lookup = req.op == Op::BATCH_TILE_EXISTS;
     if (!comp.ok) {
-      req.batch->any_failed.store(true, std::memory_order_relaxed);
-      std::lock_guard<std::mutex> lk(req.batch->err_mu);
-      if (req.batch->first_error.empty()) {
+      const bool first = !req.batch->any_failed.exchange(
+          true, std::memory_order_relaxed);
+      if (first && lookup) {
+        // EXISTS owns its keys. Other operations must finish before the
+        // caller can release buffers or observe completed mutations.
+        Completion failure;
+        failure.future_id = req.future_id;
+        failure.ok = false;
+        failure.error = comp.error;
+        failure.result_bytes.assign(req.batch->per_key_results.size(), 0);
+        push_completion(std::move(failure));
+      } else if (first) {
+        std::lock_guard<std::mutex> lk(req.batch->err_mu);
         req.batch->first_error = comp.error;
       }
     }
 
-    // check if this is the last tile to complete
-    uint32_t tiles_left =
-        req.batch->remaining_tiles.fetch_sub(1, std::memory_order_relaxed) - 1;
-
-    if (tiles_left == 0) {
+    // Account for every tile and acquire earlier workers' result writes.
+    if (req.batch->remaining_tiles.fetch_sub(1, std::memory_order_acq_rel) ==
+        1) {
+      if (lookup && req.batch->any_failed.load(std::memory_order_relaxed)) {
+        return;  // The first failed tile already published this future.
+      }
       // last tile to finish - emit single completion for entire batch
       Completion batch_comp;
       batch_comp.future_id = req.future_id;
