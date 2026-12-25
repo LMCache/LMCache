@@ -39,7 +39,7 @@ class Probe : public lmcache::connector::ConnectorBase<int> {
     start_workers();
   }
   ~Probe() override { close(); }
-  std::promise<void> release;
+  std::promise<void> release_;
 
   lmcache::connector::Completion next(uint64_t id) {
     pollfd fd{event_fd(), POLLIN, 0};
@@ -79,7 +79,7 @@ class Probe : public lmcache::connector::ConnectorBase<int> {
     if (key == "hit" || key == "miss") return key == "hit";
     start_.arrive(worker_count_);
     if (key == "slow") {
-      require(release.get_future().wait_for(std::chrono::seconds(5)) ==
+      require(release_.get_future().wait_for(std::chrono::seconds(5)) ==
                   std::future_status::ready,
               "slow worker timed out");
       throw std::runtime_error("late");
@@ -98,7 +98,18 @@ void test_racing_errors_and_overlapping_lookup() {
   auto normal = probe.next(probe.submit_batch_exists({"miss", "hit"}));
   require(normal.ok && normal.result_bytes == std::vector<uint8_t>({0, 1}),
           "an overlapping lookup lost its per-key results");
-  probe.release.set_value();
+  probe.release_.set_value();
+  probe.check_drained();
+}
+
+void test_exists_failure_after_hit() {
+  Probe probe(2);
+  // Tile 0 records the hit before throwing. Tile 1 waits for release.
+  auto error = probe.next(probe.submit_batch_exists({"hit", "error", "slow"}));
+  require(!error.ok && error.error == "error", "expected failure after hit");
+  require(error.result_bytes == std::vector<uint8_t>({0, 0, 0}),
+          "failed EXISTS exposed a partial hit");
+  probe.release_.set_value();
   probe.check_drained();
 }
 
@@ -106,12 +117,13 @@ void test_first_error_before_late_failure() {
   Probe probe(2);
   auto error = probe.next(probe.submit_batch_exists({"first", "slow"}));
   require(!error.ok && error.error == "first", "wrong first error");
-  probe.release.set_value();
+  probe.release_.set_value();
   probe.check_drained();
 }
 }  // namespace
 
 int main() {
+  test_exists_failure_after_hit();
   test_racing_errors_and_overlapping_lookup();
   test_first_error_before_late_failure();
 }
