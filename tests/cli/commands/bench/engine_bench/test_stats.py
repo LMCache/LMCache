@@ -7,6 +7,9 @@ import json
 import threading
 import time
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.cli.commands.bench.engine_bench.config import EngineBenchConfig
 from lmcache.cli.commands.bench.engine_bench.stats import (
@@ -151,6 +154,16 @@ class TestStatsCollector:
         assert s.failed_requests == 1
         # Means over successful only
         assert abs(s.mean_ttft_ms - 300.0) < 1e-9
+
+    def test_requests_without_decode_do_not_lower_decode_speed(self) -> None:
+        c = StatsCollector()
+        c.on_request_finished(_make_result(request_id="r0", decode_speed=0.0))
+        c.on_request_finished(_make_result(request_id="r1", decode_speed=20.0))
+        c.on_request_finished(_make_result(request_id="r2", decode_speed=40.0))
+        final = c.get_final_stats()
+        assert final.successful_requests == 3
+        assert final.mean_decode_speed == pytest.approx(30.0)
+        assert final.p50_decode_speed == pytest.approx(30.0)
 
     def test_get_all_results_returns_copy(self) -> None:
         c = StatsCollector()

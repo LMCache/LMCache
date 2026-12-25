@@ -3,7 +3,7 @@
 
 # Standard
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import json
 
 # Third Party
@@ -94,3 +94,45 @@ def test_cached_tokens_come_from_prompt_tokens_details(
         _answer, metrics = request.send_request("prompt")
 
     assert metrics["cached_tokens"] == ("Cached tokens", expected)
+
+
+@pytest.mark.parametrize(
+    ("completion_tokens", "expected_tpot_ms", "expected_throughput"),
+    [(1, 0.0, 0.0), (5, 500.0, 2.0)],
+)
+def test_decode_metrics_exclude_the_first_token(
+    completion_tokens: int, expected_tpot_ms: float, expected_throughput: float
+) -> None:
+    """The first token is part of TTFT, so N tokens have N - 1 decode steps."""
+    chunks = [
+        {"choices": [{"text": "Hello"}]},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": completion_tokens},
+        },
+    ]
+    response = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    response += "data: [DONE]\n\n"
+    request = Request(
+        "http://engine.test",
+        "model",
+        max_tokens=128,
+        timeout=5.0,
+        completions_only=True,
+    )
+    # Request sent at 10 s, first token at 11 s, stream finished at 13 s.
+    clock = MagicMock()
+    clock.time.side_effect = [10.0, 11.0, 13.0]
+
+    with (
+        patch(
+            "lmcache.cli.commands.query._request.urllib.request.urlopen",
+            return_value=BytesIO(response.encode()),
+        ),
+        patch("lmcache.cli.commands.query._request.time", clock),
+    ):
+        _answer, metrics = request.send_request("prompt")
+
+    assert metrics["ttft_ms"][1] == pytest.approx(1000.0)
+    assert metrics["tpot_ms_per_token"][1] == pytest.approx(expected_tpot_ms)
+    assert metrics["throughput_tokens_per_s"][1] == pytest.approx(expected_throughput)
