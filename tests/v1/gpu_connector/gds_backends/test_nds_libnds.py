@@ -139,11 +139,11 @@ class TestContextLifecycle:
         with pytest.raises(OSError, match="nds_init"):
             instance.driver_open()
 
-    def test_driver_open_rejects_uapi_other_than_v0_1(
+    def test_driver_open_rejects_unknown_uapi_version(
         self, fake_cdll: _FakeCDLL, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A library that returns 0 but does not report v0.1 must not stay open."""
-        for version in (0, 0x0002):
+        """A library that returns 0 but reports an unknown UAPI must not stay open."""
+        for version in (0, 0x0002, 0x000B):
 
             def nds_init(param: Any, reported: int = version) -> int:
                 param._obj.version = reported
@@ -152,10 +152,25 @@ class TestContextLifecycle:
             monkeypatch.setattr(fake_cdll, "nds_init", nds_init, raising=False)
             fake_cdll.calls.clear()
             instance = OpenEulerNDSLibrary(library_path="/fake/libnds.so")
-            with pytest.raises(RuntimeError, match="need v0.1"):
+            with pytest.raises(RuntimeError, match="need v0.1 or v0.10"):
                 instance.driver_open()
             assert instance._driver_open is False
             assert len(fake_cdll.calls["nds_exit"]) == 1
+
+    def test_driver_open_accepts_sp5_uapi_v0_10(
+        self, fake_cdll: _FakeCDLL, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """openEuler 24.03 SP5 reports UAPI v0.10 with the same ctypes layout."""
+
+        def nds_init(param: Any) -> int:
+            param._obj.version = 0x000A
+            return 0
+
+        monkeypatch.setattr(fake_cdll, "nds_init", nds_init, raising=False)
+        instance = OpenEulerNDSLibrary(library_path="/fake/libnds.so")
+        instance.driver_open()
+        assert instance._driver_open is True
+        assert "nds_exit" not in fake_cdll.calls
 
     def test_driver_close_destroys_remaining_contexts(
         self, lib: OpenEulerNDSLibrary, fake_cdll: _FakeCDLL
