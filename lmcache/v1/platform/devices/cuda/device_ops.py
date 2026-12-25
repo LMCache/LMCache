@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA ops backend: bulk-bind the compiled ``lmcache.cuda_ops`` extension.
-
-:class:`CudaDeviceOps` owns CUDA-pointer tensor construction and calls
-:meth:`bind_native` in :meth:`ensure_native` to layer the compiled CUDA
-extension on top of the torch baseline. If the extension is missing, a warning
-is logged and the instance stays on the torch fallback (soft-fail, same as XPU).
-"""
+"""CUDA ops backend: bulk-bind the compiled ``lmcache.cuda_ops`` extension."""
 
 # Future
 from __future__ import annotations
@@ -21,7 +15,6 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import TransferDirection
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
@@ -48,8 +41,6 @@ _MEMCPY_D2D = 3
 #: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
 #: ``csrc/cuda/mp_mem_kernels.cu``).
 MAX_CHUNKS_PER_LAUNCH = 4
-
-logger = init_logger(__name__)
 
 
 class _CudaArrayWrapper:
@@ -114,12 +105,20 @@ def _copy_from_device_pointer(
     return tensor.view(*shape)
 
 
-class CudaDeviceOps(DeviceOps):
-    device_type: ClassVar[str] = "cuda"
+def _cuda_tensor_from_ptr(
+    ptr: int,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    try:
+        return _from_cuda_array_interface(ptr, shape, dtype, device)
+    except (RuntimeError, TypeError, ValueError):
+        return _copy_from_device_pointer(ptr, shape, dtype, device)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._block_transfer_kernel: Callable[..., None] | None = None
+
+class _CudaTorchDeviceOps(DeviceOps):
+    device_type: ClassVar[str] = "cuda"
 
     def tensor_from_ptr(
         self,
@@ -129,10 +128,7 @@ class CudaDeviceOps(DeviceOps):
         device: "torch.device",
     ) -> "torch.Tensor":
         """Create a CUDA tensor from a process-local device pointer."""
-        try:
-            return _from_cuda_array_interface(ptr, shape, dtype, device)
-        except (RuntimeError, TypeError, ValueError):
-            return _copy_from_device_pointer(ptr, shape, dtype, device)
+        return _cuda_tensor_from_ptr(ptr, shape, dtype, device)
 
     def lmcache_memcpy_async(
         self,
@@ -209,21 +205,28 @@ class CudaDeviceOps(DeviceOps):
                 raise RuntimeError(f"cudaMemcpyAsync failed with error code {error}")
             copied += copy_size
 
+
+class CudaDeviceOps(DeviceOps):
+    device_type: ClassVar[str] = "cuda"
+
+    def tensor_from_ptr(
+        self,
+        ptr: int,
+        shape: tuple[int, ...],
+        dtype: "torch.dtype",
+        device: "torch.device",
+    ) -> "torch.Tensor":
+        return _cuda_tensor_from_ptr(ptr, shape, dtype, device)
+
     def ensure_native(self) -> None:
         if self._native_bound:
             return
-        try:
-            # First Party
-            import lmcache.cuda_ops as native
-        except ImportError:
-            # Not installed: stay on the torch baseline without retrying.
-            self._native_bound = True
-            logger.warning(
-                "lmcache.cuda_ops compiled extension not found; "
-                "CudaDeviceOps stays on the torch baseline for all ops."
-            )
-            return
-        self._block_transfer_kernel = native.multi_layer_block_kv_transfer
+        # First Party
+        import lmcache.cuda_ops as native
+
+        self._block_transfer_kernel: Callable[..., None] = (
+            native.multi_layer_block_kv_transfer
+        )
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
 
@@ -239,7 +242,8 @@ class CudaDeviceOps(DeviceOps):
         engine_kv_format: lmcache_native.EngineKVFormat,
         skip_prefix_n_blocks: int,
     ) -> None:
-        args = (
+        transfer_with_address_kernel(
+            self._block_transfer_kernel,
             paged_buffer_ptrs_tensor,
             lmcache_objects_ptrs,
             block_ids,
@@ -249,12 +253,5 @@ class CudaDeviceOps(DeviceOps):
             lmcache_chunk_size,
             engine_kv_format,
             skip_prefix_n_blocks,
-        )
-        if self._block_transfer_kernel is None:
-            super().multi_layer_block_kv_transfer(*args)
-            return
-        transfer_with_address_kernel(
-            self._block_transfer_kernel,
-            *args,
             max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
         )
