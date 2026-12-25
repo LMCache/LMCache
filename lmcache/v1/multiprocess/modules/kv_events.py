@@ -75,7 +75,9 @@ class CommittedKVResidency:
 
     def __init__(self, layouts: LayoutDescRegistry) -> None:
         self._layouts = layouts
-        self._owners: dict[ObjectKey, set[str]] = {}
+        # Keyed by (kv_rank, object_group_id) so is_committed checks every
+        # shard of a chunk without constructing an ObjectKey per shard.
+        self._owners: dict[_ChunkKey, dict[tuple[int, int], set[str]]] = {}
 
     def commit(self, key: ObjectKey, l1_tag: str) -> None:
         """Record a completed readable copy; duplicate notifications are idempotent.
@@ -84,7 +86,8 @@ class CommittedKVResidency:
             key: The committed object, including rank, group, salt and identity tags.
             l1_tag: The L1 manager that completed the write.
         """
-        self._owners.setdefault(key, set()).add(l1_tag)
+        shards = self._owners.setdefault(_chunk_key(key), {})
+        shards.setdefault((key.kv_rank, key.object_group_id), set()).add(l1_tag)
 
     def evict(self, key: ObjectKey, l1_tag: str) -> None:
         """Forget one L1 copy, removing owner state when its final copy is gone.
@@ -93,11 +96,18 @@ class CommittedKVResidency:
             key: The object removed from L1.
             l1_tag: The L1 manager that removed it. Unknown copies are ignored.
         """
-        owners = self._owners.get(key)
+        chunk = _chunk_key(key)
+        shards = self._owners.get(chunk)
+        if shards is None:
+            return
+        shard = (key.kv_rank, key.object_group_id)
+        owners = shards.get(shard)
         if owners is not None:
             owners.discard(l1_tag)
             if not owners:
-                del self._owners[key]
+                del shards[shard]
+                if not shards:
+                    del self._owners[chunk]
 
     def is_committed(self, key: ObjectKey) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
@@ -114,14 +124,13 @@ class CommittedKVResidency:
         geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
         if not world_size or geometry is None:
             return False
+        shards = self._owners.get(_chunk_key(key))
+        if shards is None:
+            return False
         groups, replication = geometry
         return all(
-            ObjectKey(
-                identity=key.identity,
-                kv_rank=ObjectKey.ComputeKVRank(world_size, rank, world_size, rank),
-                object_group_id=group,
-            )
-            in self._owners
+            (ObjectKey.ComputeKVRank(world_size, rank, world_size, rank), group)
+            in shards
             for group in groups
             for rank in get_kv_worker_ids(
                 world_size,

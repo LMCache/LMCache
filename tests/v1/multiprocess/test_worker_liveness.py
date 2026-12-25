@@ -672,8 +672,13 @@ def test_cpu_events_require_every_committed_rank_and_group(groups: int) -> None:
     assert module.read_kv_events("model", first.next_cursor, 8).events == []
 
 
-def test_cpu_events_announce_and_withdraw_tagged_chunks() -> None:
-    """Identity tags and salt survive the completeness probe and final eviction."""
+@pytest.mark.parametrize(
+    "salt, revision", [("other", "pinned"), ("tenant", "other")], ids=["salt", "tags"]
+)
+def test_cpu_events_announce_and_withdraw_tagged_chunks(
+    salt: str, revision: str
+) -> None:
+    """Shards with matching hashes but different salts or tags cannot combine."""
     module, bus = _event_module(world_size=2)
     keys = [
         ObjectKey(
@@ -683,17 +688,23 @@ def test_cpu_events_announce_and_withdraw_tagged_chunks() -> None:
         )
         for rank in range(2)
     ]
+    other = [
+        ObjectKey(identity=key.identity, cache_salt=salt, tags={"revision": revision})
+        for key in keys
+    ]
     _bind_kv(bus, keys[:1])
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[keys[0], other[1]])
     assert not module.read_kv_events("model", 0, 8).events
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[1:])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[keys[1], other[0]])
     stored = module.read_kv_events("model", 0, 8)
-    assert [r.kind for r in stored.events] == ["stored"]
-    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[1:])
+    assert [r.kind for r in stored.events] == ["stored", "stored"]
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
     removed = module.read_kv_events("model", stored.next_cursor, 8)
     assert [(r.kind, r.block_hashes) for r in removed.events] == [
         ("removed", [keys[0].chunk_hash])
     ]
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[keys[0], other[1]])
+    assert not module.read_kv_events("model", removed.next_cursor, 8).events
 
 
 @pytest.mark.parametrize(
