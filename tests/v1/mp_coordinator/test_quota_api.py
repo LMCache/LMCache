@@ -6,6 +6,7 @@ view and to the eviction controller, which owns quota)."""
 
 # Third Party
 from fastapi.testclient import TestClient
+import pytest
 
 # First Party
 from lmcache.v1.mp_coordinator.app import create_app
@@ -96,6 +97,32 @@ def test_negative_limit_rejected():
     with _client() as client:
         resp = client.put("/quota/user-a", json={"limit_gb": -1.0})
         assert resp.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("path", "field"),
+    [("/quota/user-a", "limit_gb"), ("/quota/config", "default_limit_gb")],
+)
+@pytest.mark.parametrize(
+    "value", ["1e10", "1e300", "1e400", "Infinity", "-Infinity", "NaN"]
+)
+def test_limit_out_of_range_rejected(path, field, value):
+    """A limit above ``MAX_QUOTA_LIMIT_BYTES`` is a validation error, not a 500.
+
+    ``1e10`` GiB is finite in bytes but above the cap; ``1e300`` overflows
+    when converted to bytes; ``1e400`` is valid JSON that parses to ``inf``;
+    ``Infinity``, ``-Infinity`` and ``NaN`` are Python ``json`` extensions.
+    """
+    with _client() as client:
+        resp = client.put(
+            path,
+            content=f'{{"{field}": {value}}}'.encode(),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"][0]["loc"] == ["body", field]
+        assert client.get("/quota/user-a").json()["quota_exists"] is False
+        assert client.get("/quota/config").json() == {"default_limit_gb": None}
 
 
 def test_missing_body_rejected():
