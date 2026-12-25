@@ -101,14 +101,42 @@ FS_NAME_MAX_BYTES = 255
 FS_LONG_NAME_PREFIX = "l-"
 
 
+def model_separator_is_lossy(model_name: str, separator: str) -> bool:
+    """Whether replacing ``/`` with ``separator`` cannot be reversed.
+
+    A literal separator in the model name, or one formed across a slash
+    boundary (``-SEP/x`` with ``-SEP-``), makes two different model names
+    encode to the same storage name, so one model's KV bytes can be
+    loaded for another. Names for which the substitution round-trips
+    keep their existing storage name byte-for-byte.
+    """
+    return model_name.replace("/", separator).replace(separator, "/") != model_name
+
+
+def encode_digest_storage_name(key: ObjectKey, suffix: str) -> str:
+    """Return a non-reversible digest name for a lossy model name.
+
+    The digest covers the canonical storage key, which keeps slashes
+    and every matching field, so keys that collided under a separator
+    substitution get different names. The ``l-`` shape has no ``@``
+    fields, so it cannot collide with a reversible legacy name.
+    """
+    digest = hashlib.sha256(encode_storage_key(key).encode()).hexdigest()
+    return f"{FS_LONG_NAME_PREFIX}{digest}{suffix}"
+
+
 def encode_fs_filename(key: ObjectKey) -> str:
     """Return the Python/native FS filename, preserving legacy untagged names.
 
     A name over :data:`FS_NAME_MAX_BYTES` becomes ``l-<sha256>.data``. The
     fallback keeps key -> path deterministic for store, load and delete, but
     the name is no longer reversible; callers that enumerate a directory get
-    no key back for it.
+    no key back for it. A model name whose ``-SEP-`` substitution is lossy
+    (see :func:`model_separator_is_lossy`) takes the same digest shape,
+    hashed over the canonical key instead of the colliding filename.
     """
+    if model_separator_is_lossy(key.model_name, "-SEP-"):
+        return encode_digest_storage_name(key, ".data")
     name = format_storage_key(
         key,
         "{model}@{rank}@{group}@{hash}{suffix}.data",
