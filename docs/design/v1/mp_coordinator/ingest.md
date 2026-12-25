@@ -75,10 +75,12 @@ With Kafka transport, the health loop also checks the retained backlog after
 startup and after each partition assignment change. It samples a fixed set of
 partition end offsets and waits for replay to reach those offsets before starting
 a registration grace period. If retention advances past a sampled end before the
-partition is read, there is nothing left to replay for that boundary. After
-``instance_timeout``, it fences replayed instances that still have no registration.
-If the end offsets are unavailable, the replay cleanup waits. Message ingestion
-and the normal heartbeat sweep can continue.
+partition is read, or a confirmed partition EOF reaches that end, there is nothing
+left to replay for that boundary. A confirmed EOF also covers compacted offset
+gaps that do not move the low watermark. After ``instance_timeout``, it fences
+replayed instances that still have no registration. If the end offsets are
+unavailable, the replay cleanup waits. Message ingestion and the normal heartbeat
+sweep can continue.
 
 ## Sources
 

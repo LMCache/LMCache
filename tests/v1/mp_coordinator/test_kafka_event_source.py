@@ -40,6 +40,9 @@ import lmcache.v1.mp_coordinator.ingest.kafka_event_source as kafka_event_source
 from .fake_kafka import (
     FakeKafkaBroker,
     FakeKafkaConsumer,
+    FakeKafkaError,
+    FakeKafkaMessage,
+    FakeKafkaRecord,
     FakeTopicPartition,
     install_fake_confluent_kafka,
     uninstall_confluent_kafka,
@@ -467,6 +470,7 @@ def test_kafka_source_configures_resumable_consumer(
         "bootstrap.servers": _BOOTSTRAP_SERVERS,
         "group.id": _GROUP_ID,
         "client.id": "lmcache-coordinator",
+        "enable.partition.eof": True,
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
@@ -619,6 +623,58 @@ def test_replay_caught_up_handles_retention_past_sampled_end(
         asyncio.run(source.stop())
 
     assert calls == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_app_reaps_replayed_l1_when_compaction_hides_the_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+
+    class _CompactedTailConsumer(FakeKafkaConsumer):
+        def __init__(
+            self, broker: FakeKafkaBroker, config: dict[str, str | int | bool]
+        ) -> None:
+            super().__init__(broker, config)
+            self._eof_sent = False
+
+        def get_watermark_offsets(
+            self,
+            partition: FakeTopicPartition,
+            timeout: float | None = None,
+            cached: bool = False,
+        ) -> tuple[int, int]:
+            # Offsets 1 and 2 were removed by compaction; low stays at zero.
+            return 0, 3
+
+        def poll(self, timeout: float | None = None) -> FakeKafkaMessage | None:
+            message = super().poll(timeout)
+            if message is not None:
+                return message
+            if self._eof_sent:
+                return None
+            self._eof_sent = True
+            record = FakeKafkaRecord(topic=_TOPIC, key=None, value=None, offset=3)
+            return FakeKafkaMessage(
+                record, error=FakeKafkaError(FakeKafkaError._PARTITION_EOF)
+            )
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _CompactedTailConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.3
+    )
+
+    def l1_usage(client: TestClient) -> float:
+        return client.get("/quota", params={"tier": "l1"}).json()["total_gb"]
+
+    with TestClient(create_app(config)) as client:
+        assert _wait_until(lambda: l1_usage(client) > 0)
+        # No new record arrives after the compacted tail; the partition EOF
+        # still lets the replay grace period start and the stale L1 be reaped.
+        assert _wait_until(lambda: l1_usage(client) == 0)
 
 
 def test_app_rearms_replay_cleanup_after_assignment_epoch_changes(

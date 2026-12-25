@@ -133,7 +133,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
     ) -> None:
         try:
             # Third Party
-            from confluent_kafka import Consumer, KafkaException
+            from confluent_kafka import Consumer, KafkaError, KafkaException
         except ImportError as e:
             raise ImportError(
                 "The Kafka cache-event source needs confluent-kafka: "
@@ -143,6 +143,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._topic = config.topic
         self._position = position
         self._kafka_exception: type[Exception] = KafkaException
+        self._partition_eof_code = KafkaError._PARTITION_EOF
         # Counts written by the poll thread; unread_records is computed when
         # stats() is read.
         self._stats = KafkaSourceStats()
@@ -153,11 +154,16 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._assignment_epoch = 0
         self._replay_assignment: list["TopicPartition"] | None = None
         self._replay_bounds: dict[int, tuple[int, int]] = {}
+        # Partition EOFs confirmed by the consumer for the current assignment.
+        # They close offset gaps left by compaction without a low-watermark move.
+        self._eof_lock = threading.Lock()
+        self._eof_offsets: dict[tuple[str, int], int] = {}
         self._consumer = Consumer(
             {
                 "bootstrap.servers": config.bootstrap_servers,
                 "group.id": config.group_id,
                 "client.id": "lmcache-coordinator",
+                "enable.partition.eof": True,
                 "auto.offset.reset": "earliest",
                 # The checkpoint is the cursor. A committed offset would
                 # be a second one, advancing on its own timer, and a
@@ -235,8 +241,9 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
 
         Called by the health loop. Use a fixed end so events written during
         recovery do not extend the wait for the retained backlog. If retention
-        removes a sampled range before it is read, there is nothing left to
-        replay for that partition.
+        removes a sampled range before it is read, or a confirmed partition EOF
+        reaches the sampled end, there is nothing left to replay for that
+        partition.
         """
         assigned = self._assigned
         if not assigned:
@@ -244,6 +251,8 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         if assigned is not self._replay_assignment:
             self._replay_assignment = assigned
             self._replay_bounds.clear()
+        with self._eof_lock:
+            eof_offsets = dict(self._eof_offsets)
 
         caught_up = True
         for partition in assigned:
@@ -270,6 +279,11 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
                 # The partition had no retained records at the boundary.
                 continue
             if next_offset is not None and next_offset >= end:
+                continue
+            if eof_offsets.get((partition.topic, partition_id), -1) >= end:
+                # Compaction can remove the tail without moving the low
+                # watermark. A confirmed EOF at or past the sampled end means
+                # the consumer will not deliver anything else below it.
                 continue
             if not cached:
                 caught_up = False
@@ -312,6 +326,9 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         # Third Party
         from confluent_kafka import OFFSET_BEGINNING
 
+        # A rebalance invalidates EOFs confirmed for the previous assignment.
+        with self._eof_lock:
+            self._eof_offsets.clear()
         for partition in partitions:
             next_offset = self._position.next_offset(
                 partition.topic, partition.partition
@@ -336,6 +353,15 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
                 continue
             error = message.error()
             if error is not None:
+                code = error.code() if callable(getattr(error, "code", None)) else None
+                if code == self._partition_eof_code:
+                    eof_offset = message.offset()
+                    if eof_offset is not None:
+                        with self._eof_lock:
+                            self._eof_offsets[
+                                (message.topic(), message.partition())
+                            ] = eof_offset
+                    continue
                 logger.warning(
                     "Kafka cache-event consumer error on topic %s: %s",
                     self._topic,
