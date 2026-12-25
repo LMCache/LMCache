@@ -35,26 +35,27 @@ class _Buf:
         return memoryview(self._data)
 
 
-def _key(i: int) -> ObjectKey:
-    return ObjectKey(chunk_hash=i.to_bytes(32, "little"), model_name="m", kv_rank=0)
+def _key(i: int, long_names: bool) -> ObjectKey:
+    model_name = "m" * 240 if long_names else "m"
+    return ObjectKey(
+        chunk_hash=i.to_bytes(32, "little"), model_name=model_name, kv_rank=0
+    )
 
 
 def _install(crash_op: str, crash_at: int, mode: str) -> None:
     """Crash on the Nth logical filesystem call of one kind.
 
-    Store now runs its path/exists/open/replace calls on the adapter's executor
-    thread through ``os``; delete still goes through the ``aiofiles`` coroutine
-    wrappers. Patch the family the mode actually uses so one call still counts
-    as one operation, not as the ``os`` call a wrapper happens to make.
+    Both store and delete run their filesystem calls on executor threads
+    through ``os``; patch the family the mode actually uses so one call still
+    counts as one operation.
     """
 
-    counter = 0
+    counts: dict[str, int] = {}
 
     def wrap(name: str, fn):  # type: ignore[no-untyped-def]
         def inner(*args, **kwargs):  # type: ignore[no-untyped-def]
-            nonlocal counter
-            counter += 1
-            if name == crash_op and counter == crash_at:
+            counts[name] = counts.get(name, 0) + 1
+            if name == crash_op and counts[name] == crash_at:
                 os._exit(42)
             return fn(*args, **kwargs)
 
@@ -66,15 +67,8 @@ def _install(crash_op: str, crash_at: int, mode: str) -> None:
         os.replace = wrap("replace", os.replace)
         return
 
-    # Third Party
-    import aiofiles
-    import aiofiles.os
-
-    aiofiles.os.path.exists = wrap("exists", aiofiles.os.path.exists)
-    aiofiles.open = wrap("open", aiofiles.open)
-    aiofiles.os.replace = wrap("replace", aiofiles.os.replace)
-    aiofiles.os.stat = wrap("stat", aiofiles.os.stat)
-    aiofiles.os.unlink = wrap("unlink", aiofiles.os.unlink)
+    os.stat = wrap("stat", os.stat)
+    os.unlink = wrap("unlink", os.unlink)
 
 
 def main() -> int:
@@ -84,10 +78,11 @@ def main() -> int:
     ap.add_argument("--mode", choices=("store", "delete"), default="store")
     ap.add_argument("--crash-op", default="")
     ap.add_argument("--crash-at", type=int, default=0)
+    ap.add_argument("--long-names", action="store_true")
     args = ap.parse_args()
 
     adp = FSL2Adapter(FSL2AdapterConfig(base_path=args.dir))
-    keys = [_key(i) for i in range(args.keys)]
+    keys = [_key(i, args.long_names) for i in range(args.keys)]
     if args.mode == "delete":
         # Populate without injection, then crash the delete.
         task = adp.submit_store_task(

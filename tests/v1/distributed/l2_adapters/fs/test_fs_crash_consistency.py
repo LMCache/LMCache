@@ -7,6 +7,8 @@ The parent then asserts the invariants on the surviving directory:
 - I1: a visible ``.data`` file is complete (never a truncated payload).
 - I2: leftovers are staging files, not objects under their final name.
 - I4: a delete leaves a file either fully present or absent.
+- I5: a visible ``.key`` sidecar always has a complete ``.data`` file; the
+  sidecar is renamed into place last.
 
 The matrix is fixed and deterministic: no sleeps decide the crash point.
 """
@@ -27,20 +29,33 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(tmp_path: Path, mode: str, op: str, at: int) -> int:
+def _run(
+    tmp_path: Path,
+    mode: str,
+    op: str,
+    at: int,
+    *,
+    keys: int = 4,
+    long_names: bool = False,
+) -> int:
+    args = [
+        sys.executable,
+        str(_CHILD),
+        "--dir",
+        str(tmp_path),
+        "--mode",
+        mode,
+        "--crash-op",
+        op,
+        "--crash-at",
+        str(at),
+        "--keys",
+        str(keys),
+    ]
+    if long_names:
+        args.append("--long-names")
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(_CHILD),
-            "--dir",
-            str(tmp_path),
-            "--mode",
-            mode,
-            "--crash-op",
-            op,
-            "--crash-at",
-            str(at),
-        ],
+        args,
         capture_output=True,
         text=True,
         timeout=60,
@@ -73,3 +88,49 @@ def test_delete_crash_leaves_a_complete_or_absent_file(
         assert path.stat().st_size == len(_PAYLOAD), (path.name, path.stat().st_size)
     # A delete may complete zero or more files; each survivor must be whole.
     assert all(p.stat().st_size == len(_PAYLOAD) for p in _data_files(tmp_path))
+
+
+@pytest.mark.parametrize(("crash_at", "data_visible"), [(1, False), (2, True)])
+def test_long_name_crash_keeps_the_pair_consistent(
+    tmp_path: Path, crash_at: int, data_visible: bool
+) -> None:
+    """A long-name store renames the data first and the sidecar second.
+
+    Crash at replace #1 leaves neither file; crash at replace #2 leaves a
+    complete data file and no sidecar, the pre-sidecar shape readers accept.
+    """
+    rc = _run(tmp_path, "store", "replace", crash_at, keys=1, long_names=True)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+
+    data = _data_files(tmp_path)
+    sidecars = [p for p in tmp_path.iterdir() if p.suffix == ".key"]
+    if data_visible:
+        assert len(data) == 1
+        assert data[0].stat().st_size == len(_PAYLOAD)
+    else:
+        assert data == []
+    assert sidecars == [], "the sidecar must never be renamed before the data"
+    # I5: a visible sidecar always has a complete data file.
+    for sidecar in sidecars:
+        assert sidecar.with_suffix(".data").stat().st_size == len(_PAYLOAD)
+
+
+@pytest.mark.parametrize(("crash_at", "sidecar_visible"), [(1, True), (2, False)])
+def test_long_name_delete_crash_keeps_i5(
+    tmp_path: Path, crash_at: int, sidecar_visible: bool
+) -> None:
+    """Delete unlinks the sidecar first: no visible .key lacks its data.
+
+    Crash at unlink #1 leaves both files; crash at unlink #2 leaves the data
+    without its sidecar, the shape readers already accept.
+    """
+    rc = _run(tmp_path, "delete", "unlink", crash_at, keys=1, long_names=True)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+
+    data = _data_files(tmp_path)
+    sidecars = [p for p in tmp_path.iterdir() if p.suffix == ".key"]
+    assert len(data) == 1, "the data file must outlive its sidecar"
+    assert data[0].stat().st_size == len(_PAYLOAD)
+    assert len(sidecars) == (1 if sidecar_visible else 0)
+    for sidecar in sidecars:
+        assert sidecar.with_suffix(".data").stat().st_size == len(_PAYLOAD)

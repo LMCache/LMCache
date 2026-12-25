@@ -43,7 +43,12 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    FS_SIDECAR_SUFFIX,
+    encode_fs_filename,
+    encode_key_sidecar,
+    is_digest_fs_name,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -270,6 +275,7 @@ class FSL2Adapter(L2AdapterInterface):
     """
 
     _DELETE_CONCURRENCY = 64
+    _KEY_LOCK_SHARDS = 256
 
     # One executor job stores up to this many keys or bytes, whichever comes
     # first, so a batch cannot monopolise a worker while large objects are
@@ -324,6 +330,7 @@ class FSL2Adapter(L2AdapterInterface):
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
+        self._key_locks = tuple(threading.Lock() for _ in range(self._KEY_LOCK_SHARDS))
 
         # Background asyncio event loop
         self._loop = asyncio.new_event_loop()
@@ -458,9 +465,11 @@ class FSL2Adapter(L2AdapterInterface):
             keys: The object keys to delete.
 
         Note:
-            No per-key locks: a delete racing a load turns that load
-            into a miss; racing a store of the same key may leave the
-            key re-stored.
+            A delete racing a load turns that load into a miss. A delete
+            racing a store of a digest-named key shares the key lock with the
+            two renames that publish its data and sidecar, so the pair is never
+            split; a store that has not published yet may still re-store the
+            key after the delete.
         """
         if not keys:
             return
@@ -537,6 +546,23 @@ class FSL2Adapter(L2AdapterInterface):
 
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / encode_fs_filename(key)
+
+    def _key_to_sidecar_path(self, key: ObjectKey) -> Path:
+        return self._key_to_path(key).with_suffix(FS_SIDECAR_SUFFIX)
+
+    def _key_lock(self, key: ObjectKey) -> threading.Lock:
+        """Return the shard lock for a digest-named key's data/sidecar pair.
+
+        Store takes it around the two renames that publish the pair and delete
+        takes it around the two unlinks that remove it, so a concurrent delete
+        cannot observe or leave only one half of the pair. Loads stay lock-free.
+        """
+        return self._key_locks[hash(key) % len(self._key_locks)]
+
+    def _sidecar_tmp_path(self, tmp_path: Path, sidecar_path: Path) -> Path:
+        if self._relative_tmp_dir is not None:
+            return tmp_path.with_suffix(FS_SIDECAR_SUFFIX)
+        return sidecar_path.with_name(sidecar_path.name + ".tmp")
 
     async def _key_exists_on_disk(
         self,
@@ -687,6 +713,13 @@ class FSL2Adapter(L2AdapterInterface):
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
             if os.path.exists(file_path):
                 continue
+            digest_name = is_digest_fs_name(file_path.name)
+            sidecar_path = self._key_to_sidecar_path(key) if digest_name else None
+            sidecar_tmp = (
+                self._sidecar_tmp_path(tmp_path, sidecar_path)
+                if sidecar_path is not None
+                else None
+            )
             try:
                 buf = obj.byte_array
                 size = len(buf)
@@ -708,16 +741,52 @@ class FSL2Adapter(L2AdapterInterface):
                     with open(tmp_path, "ab") as f:
                         f.write(trailer)
                     size += len(trailer)  # the file length, as delete() reports
-                os.replace(tmp_path, file_path)
+                if digest_name:
+                    assert sidecar_tmp is not None
+                    fd = os.open(
+                        sidecar_tmp,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o644,
+                    )
+                    try:
+                        _write_full(fd, encode_key_sidecar(key).encode("utf-8"))
+                    finally:
+                        os.close(fd)
+                if digest_name:
+                    assert sidecar_path is not None
+                    assert sidecar_tmp is not None
+                    with self._key_lock(key):
+                        os.replace(tmp_path, file_path)
+                        # The data file is committed; a sidecar that cannot be
+                        # published leaves the pre-sidecar object, which is still
+                        # readable and must be accounted for. Retries skip the
+                        # existing data file.
+                        try:
+                            os.replace(sidecar_tmp, sidecar_path)
+                        except OSError:
+                            logger.exception(
+                                "FSL2Adapter stored %s but failed to publish its "
+                                "sidecar",
+                                file_path,
+                            )
+                            try:
+                                os.unlink(sidecar_tmp)
+                            except OSError:
+                                pass
+                else:
+                    os.replace(tmp_path, file_path)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    # Best-effort cleanup: the temp path may not exist, or a
-                    # pre-existing directory may occupy it. Never let cleanup
-                    # abort the rest of the batch.
-                    pass
+                for leftover in (tmp_path, sidecar_tmp):
+                    if leftover is None:
+                        continue
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        # Best-effort cleanup: the temp path may not exist, or a
+                        # pre-existing directory may occupy it. Never let cleanup
+                        # abort the rest of the batch.
+                        pass
                 failed = True
                 continue
             stored.append(key)
@@ -924,6 +993,50 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- delete ---------------------------------------------------------
 
+    def _delete_one_sync(self, key: ObjectKey) -> tuple[ObjectKey, int] | None:
+        """Delete one key's files on an executor thread.
+
+        A digest-named key takes its key lock around the sidecar and data
+        unlinks. The unlinks run in an executor thread so a delete never blocks
+        the event loop while it waits for a store's two renames to finish.
+        """
+        file_path = self._key_to_path(key)
+        digest_name = is_digest_fs_name(file_path.name)
+        if digest_name:
+            lock = self._key_lock(key)
+            lock.acquire()
+        else:
+            lock = None
+        try:
+            if digest_name:
+                # Sidecar first: a crash before the data unlink leaves a
+                # data-only file, never a sidecar without its data.
+                try:
+                    os.unlink(self._key_to_sidecar_path(key))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.exception(
+                        "FSL2Adapter failed to delete sidecar of %s",
+                        file_path,
+                    )
+                    return None
+            try:
+                size = os.stat(file_path).st_size
+                os.unlink(file_path)
+            except FileNotFoundError:
+                return None
+            except Exception:
+                logger.exception(
+                    "FSL2Adapter failed to delete %s",
+                    file_path,
+                )
+                return None
+            return key, size
+        finally:
+            if lock is not None:
+                lock.release()
+
     async def _execute_delete(
         self, keys: list[ObjectKey]
     ) -> tuple[list[ObjectKey], list[int]]:
@@ -931,20 +1044,10 @@ class FSL2Adapter(L2AdapterInterface):
         sem = asyncio.Semaphore(self._DELETE_CONCURRENCY)
 
         async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
-            file_path = self._key_to_path(key)
             async with sem:
-                try:
-                    size = (await aiofiles.os.stat(file_path)).st_size
-                    await aiofiles.os.unlink(file_path)
-                except FileNotFoundError:
-                    return None
-                except Exception:
-                    logger.exception(
-                        "FSL2Adapter failed to delete %s",
-                        file_path,
-                    )
-                    return None
-            return key, size
+                return await self._loop.run_in_executor(
+                    None, self._delete_one_sync, key
+                )
 
         results = await asyncio.gather(*(_delete_one(k) for k in keys))
 
