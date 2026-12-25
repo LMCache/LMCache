@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -24,7 +25,6 @@ namespace connector {
 namespace {
 
 std::atomic<uint64_t> next_file_device_id{1};
-std::atomic<uint64_t> next_temporary_id{1};
 
 uint64_t allocate_file_device_id() {
   uint64_t current = next_file_device_id.load(std::memory_order_relaxed);
@@ -53,10 +53,11 @@ std::string make_load_file_meta_info(const std::filesystem::path& path,
 
 std::filesystem::path make_temporary_path(
     const std::filesystem::path& final_path) {
-  std::filesystem::path candidate = final_path;
-  candidate += ".tmp." + std::to_string(next_temporary_id.fetch_add(
-                             1, std::memory_order_relaxed));
-  return candidate;
+  // The final basename can already use all NAME_MAX bytes. NIXL creates the
+  // file without O_EXCL, so the random name keeps concurrent stores apart.
+  std::random_device random;
+  return final_path.parent_path() /
+         (".tmp." + std::to_string(random()) + "." + std::to_string(random()));
 }
 
 void check_nixl(nixl_status_t status, const std::string& operation) {
