@@ -276,16 +276,16 @@ def test_late_shm_prepare_store_is_aborted_and_cannot_be_committed_by_replacemen
 
     with _real_engine_driven_server("store") as (module, lookup, context):
         storage = context.storage_manager
-        manager = storage.l1_managers()[0]
+        manager = storage._l1_managers[0]
         original_reserve = storage.reserve_write
         reserved_objects: dict[Any, Any] = {}
 
-        def _held_reserve(*args: Any, **kwargs: Any) -> dict[Any, Any]:
-            result = original_reserve(*args, **kwargs)
-            reserved_objects.update(result)
+        def _held_reserve(*args: Any, **kwargs: Any) -> Any:
+            reserved, owners = original_reserve(*args, **kwargs)
+            reserved_objects.update(reserved)
             entered.set()
             assert resume.wait(timeout=10)
-            return result
+            return reserved, owners
 
         monkeypatch.setattr(storage, "reserve_write", _held_reserve)
         module.register_kv_cache_engine_driven_context(
@@ -427,13 +427,13 @@ def test_paged_inline_retrieve_unregister_during_later_page_does_not_double_rele
 
         storage = context.storage_manager
         release_counts: list[Any] = []
-        original_finish = storage.finish_read_prefetched
+        original_finish = storage.finish_read
 
         def _track_finish(keys: Any, *args: Any, **kwargs: Any) -> Any:
             release_counts.extend(keys)
             return original_finish(keys, *args, **kwargs)
 
-        monkeypatch.setattr(storage, "finish_read_prefetched", _track_finish)
+        monkeypatch.setattr(storage, "finish_read", _track_finish)
 
         # Page 0 succeeds and records unread pages starting at chunk 1.
         resp0 = module.prepare_retrieve(key_a, 3, chunk_start=0, chunk_count=1)
@@ -505,13 +505,13 @@ def test_paged_inline_retrieve_unregister_during_first_page_releases_unread_once
 
         storage = context.storage_manager
         release_counts: list[Any] = []
-        original_finish = storage.finish_read_prefetched
+        original_finish = storage.finish_read
 
         def _track_finish(keys: Any, *args: Any, **kwargs: Any) -> Any:
             release_counts.extend(keys)
             return original_finish(keys, *args, **kwargs)
 
-        monkeypatch.setattr(storage, "finish_read_prefetched", _track_finish)
+        monkeypatch.setattr(storage, "finish_read", _track_finish)
 
         strategy = module._strategies[3]
         original_strategy_retrieve = strategy.prepare_retrieve
@@ -579,6 +579,7 @@ class _QStoreHarness:
         self.sdk_objects: list[TensorMemoryObj] = []
 
         storage = SimpleNamespace(
+            describe_l1_memory=lambda: {},
             get_l1_memory_tags=lambda *_a, **_k: None,
             reserve_write=self._reserve_write,
         )
@@ -629,14 +630,15 @@ class _QStoreHarness:
         key: IPCCacheServerKey,
         _groups: list[int],
         _token_hasher: TokenHasher | None = None,
+        *_extra: Any,
     ) -> list[list[str]]:
         return [["q-object" if key.model_name == self.Q_MODEL else "kv-object"]]
 
     def _reserve_write(
         self, keys: list[str], _layout: Any
-    ) -> dict[str, TensorMemoryObj]:
+    ) -> tuple[dict[str, TensorMemoryObj], dict[str, int]]:
         if not keys or keys[0] != "kv-object":
-            return {}
+            return {}, {}
         raw = torch.zeros(self.CHUNK * self.HIDDEN, dtype=torch.float32)
         meta = MemoryObjMetadata(
             shape=torch.Size([self.CHUNK * self.HIDDEN]),
@@ -647,9 +649,8 @@ class _QStoreHarness:
             fmt=MemoryFormat.KV_2LTD,
         )
         obj = TensorMemoryObj(raw, meta, parent_allocator=None)
-        obj.set_l1_manager(0)
         self.sdk_objects.append(obj)
-        return {k: obj for k in keys}
+        return {k: obj for k in keys}, {k: 0 for k in keys}
 
     def _make_ring(self, marker: int) -> tuple[torch.Tensor, Any]:
         tensor = torch.full(

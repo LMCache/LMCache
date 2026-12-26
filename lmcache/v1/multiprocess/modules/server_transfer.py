@@ -747,7 +747,7 @@ class ShmTransferStrategy(TransferStrategy):
             with self._pending_lock:
                 stale_reads = self._pending_reads.pop(transfer_key, None)
             if stale_reads:
-                self._storage_manager.finish_read_prefetched(stale_reads)
+                self._storage_manager.finish_read(stale_reads)
             raise ValueError(
                 "non-GPU context not registered (or reaped) for "
                 f"instance ID {instance_id}"
