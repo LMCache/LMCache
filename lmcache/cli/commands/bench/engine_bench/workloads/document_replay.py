@@ -59,8 +59,9 @@ async def _phase(
 
     def record(result: RequestResult, text: str) -> None:
         index = int(result.request_id)
-        if result.error:
-            raise RuntimeError(f"Request {index} failed: {result.error}")
+        if not result.successful:
+            reason = result.error or "stream returned no content or output tokens"
+            raise RuntimeError(f"Request {index} failed: {reason}")
         write(f"\nResponse of request {index}: {text}\n")
         stats.on_request_finished(result)
 

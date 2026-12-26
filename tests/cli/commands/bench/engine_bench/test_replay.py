@@ -49,6 +49,8 @@ def engine() -> Iterator[tuple[str, list[dict]]]:
                     },
                 }
             )
+            if payload["model"] == "empty-stream":
+                chunks.clear()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -186,3 +188,31 @@ def test_chat_replay(
     with (tmp_path / "summary.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     assert [row["question_id"] for row in rows[:2]] == ["1", "2"]
+
+
+def test_document_rejects_empty_stream(
+    engine: tuple[str, list[dict]], tmp_path: Path
+) -> None:
+    """A stream without content or token usage must fail before reporting TTFT."""
+    url, _ = engine
+    result = subprocess.run(
+        [
+            sys.executable,
+            *CLI,
+            "long-doc-replay",
+            "--base-url",
+            url,
+            "--model",
+            "empty-stream",
+            "--json-output",
+            "--max-inflight-requests",
+            "1",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "Request 0 failed" in result.stderr
+    assert not (tmp_path / "query_round.csv").exists()
