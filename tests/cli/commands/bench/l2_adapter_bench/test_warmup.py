@@ -175,7 +175,6 @@ def test_benchmark_excludes_warmup_from_reported_metrics(
             str(warmup),
             "--lookup-max-hit-rate",
             "1",
-            "--quiet",
             "--format",
             "json",
             "--output",
@@ -189,8 +188,11 @@ def test_benchmark_excludes_warmup_from_reported_metrics(
         with pytest.raises(SystemExit) as exc_info:
             command.execute(args)
         assert exc_info.value.code == 1
-        assert f"all measured {operation} rounds timed out" in capsys.readouterr().err
 
+    stderr = capsys.readouterr().err
+    if not expected_durations:
+        assert f"all measured {operation} rounds timed out" in stderr
+    assert "Warning:" not in stderr
     metrics = json.loads(output.read_text())["metrics"]["op_0"]
     measurement_rounds = len(rounds) - warmup
     assert metrics["rounds"] == measurement_rounds
@@ -239,8 +241,13 @@ def test_invalid_round_counts_are_usage_errors(
 
 
 @pytest.mark.parametrize("operation", ["store", "load"])
+@pytest.mark.parametrize("quiet", [False, True])
 def test_throughput_counts_only_transferred_bytes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    operation: str,
+    quiet: bool,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A full warmup, a no-op and a half transfer yield 0 and 0.5 MB/s."""
     adapter = Mock()
@@ -286,7 +293,7 @@ def test_throughput_counts_only_transferred_bytes(
             "2",
             "--warmup-rounds",
             "1",
-            "--quiet",
+            *(["--quiet"] if quiet else []),
             "--format",
             "json",
             "--output",
@@ -296,6 +303,17 @@ def test_throughput_counts_only_transferred_bytes(
     command.execute(args)
 
     metrics = json.loads(output.read_text())["metrics"]["op_0"]
+    captured = capsys.readouterr()
+    if quiet:
+        assert "Warning:" not in captured.err
+        assert not captured.out
+    else:
+        assert json.loads(captured.out)["metrics"]["op_0"] == metrics
+        assert captured.err.count("Warning:") == 1
+        assert (
+            f"Warning: {operation.title()} transferred 1024 of 4096 bytes"
+            in captured.err
+        )
     assert metrics["total_success"] == (4 if operation == "store" else 1)
     assert metrics["throughput_min_mbps"] == 0
     assert metrics["throughput_avg_mbps"] == 0.25

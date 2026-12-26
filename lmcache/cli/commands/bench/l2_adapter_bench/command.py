@@ -10,7 +10,7 @@ adapter benchmark.
 from __future__ import annotations
 
 # Standard
-from dataclasses import replace
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 import argparse
 import os
@@ -20,7 +20,7 @@ import sys
 from lmcache.cli.commands.base import nonnegative_int, positive_int
 from lmcache.cli.commands.bench.l2_adapter_bench.result import (
     BenchResult,
-    _TransferResult,
+    _MeasuredResult,
 )
 
 if TYPE_CHECKING:
@@ -265,7 +265,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
     def log(msg: str) -> None:
         # Per-round progress log; suppressed by --quiet.
         if not quiet:
-            print(msg)
+            print(msg, file=sys.stderr if args.format == "json" else sys.stdout)
 
     # Resolve L2 adapter JSON: CLI arg takes priority, then env var
     l2_adapter_specs = args.l2_adapter
@@ -493,7 +493,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
             )
         return load_obj_batches
 
-    results: list = []
+    results: list[_MeasuredResult] = []
     failed = False
 
     # Track the very last measured store round so we can verify it
@@ -527,7 +527,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
                 objs_for_round=_store_objs,
                 log=log,
             )
-            results.append(_strip_warmup(all_store, warmup))
+            results.append(all_store.without_warmup(warmup))
             # Last measured store round is total_rounds - 1.
             last_store_round_keys = _build_round_keys(total_rounds - 1)
             log("")
@@ -545,7 +545,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
                 expected_max_hit_rate=max_hit_rate,
                 expected_hit_count=expected_hit_count,
             )
-            results.append(_strip_warmup(all_lookup, warmup))
+            results.append(all_lookup.without_warmup(warmup))
             log("")
 
         # ---- Load ----
@@ -561,7 +561,7 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
                 objs_for_round=_load_objs,
                 log=log,
             )
-            results.append(_strip_warmup(all_load, warmup))
+            results.append(all_load.without_warmup(warmup))
             last_load_round_keys = _build_round_keys(total_rounds - 1)
             log("")
 
@@ -605,6 +605,18 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
             results=results,
         )
         for result in results:
+            moved, planned = result.transfer_totals()
+            if not quiet and moved < planned:
+                hint = (
+                    " Existing keys may have been skipped."
+                    if result.operation == "Store"
+                    else ""
+                )
+                print(
+                    f"Warning: {result.operation} transferred {moved} of {planned} "
+                    f"bytes in completed measurement rounds.{hint}",
+                    file=sys.stderr,
+                )
             if result.timed_out_rounds > 0 and not result.round_durations:
                 print(
                     f"Error: all measured {result.operation.lower()} rounds timed out.",
@@ -641,39 +653,13 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
 # ---------------------------------------------------------------------------
 
 
-def _strip_warmup(result: "BenchResult", warmup: int) -> "BenchResult":
-    """Exclude warmup attempts from the reported benchmark statistics.
-
-    Args:
-        result: Statistics for all attempted rounds.
-        warmup: Number of leading attempts to exclude, including timeouts.
-
-    Returns:
-        A copy with completed durations and transferred bytes kept in sync.
-    """
-    # Timed-out rounds have neither a duration nor a transfer measurement.
-    warmup_timeouts = sum(result.round_timed_out[:warmup])
-    warmup_completed = warmup - warmup_timeouts
-
-    measured = replace(
-        result,
-        round_durations=result.round_durations[warmup_completed:],
-        success_counts=result.success_counts[warmup:],
-        timed_out_rounds=result.timed_out_rounds - warmup_timeouts,
-        round_timed_out=result.round_timed_out[warmup:],
-    )
-    if isinstance(measured, _TransferResult):
-        measured.round_bytes_moved = measured.round_bytes_moved[warmup_completed:]
-    return measured
-
-
 def _emit_l2_adapter_metrics(
     command: "BaseCommand",
     args: argparse.Namespace,
     l2_adapter_json: str,
     keys_per_round: int,
     data_per_round_mb: float,
-    results: list,
+    results: Sequence[BenchResult],
 ) -> None:
     """Emit L2 adapter benchmark summary using the CLI metrics system."""
     title = "L2 Adapter Benchmark Result"

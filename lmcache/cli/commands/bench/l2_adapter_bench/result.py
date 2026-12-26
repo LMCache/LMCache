@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import statistics
 
 _KB = 1024
@@ -203,11 +203,47 @@ class BenchResult:
 
 
 @dataclass
-class _TransferResult(BenchResult):
-    """Store/load measurements with one byte count per completed duration."""
+class _MeasuredResult(BenchResult):
+    """Benchmark attempts with paired duration and payload measurements."""
 
-    round_bytes_moved: list[int] = field(default_factory=list)
+    _round_bytes_moved: list[int] = field(default_factory=list)
+
+    def record_round(
+        self, successes: int, elapsed: float | None, bytes_moved: int
+    ) -> None:
+        """Record key counts for every attempt and timing only for complete rounds.
+
+        Args:
+            successes: Successful keys, including partial results on timeout.
+            elapsed: Wall time in seconds, or None on timeout.
+            bytes_moved: Payload transferred, zero for lookup.
+        """
+        self.success_counts.append(successes)
+        self.round_timed_out.append(elapsed is None)
+        if elapsed is None:
+            self.timed_out_rounds += 1
+            return
+        self.round_durations.append(elapsed)
+        self._round_bytes_moved.append(bytes_moved)
+
+    def without_warmup(self, warmup: int) -> _MeasuredResult:
+        """Return measurements after the first warmup attempts, including timeouts."""
+        timeouts = sum(self.round_timed_out[:warmup])
+        completed = warmup - timeouts
+        return replace(
+            self,
+            round_durations=self.round_durations[completed:],
+            _round_bytes_moved=self._round_bytes_moved[completed:],
+            success_counts=self.success_counts[warmup:],
+            round_timed_out=self.round_timed_out[warmup:],
+            timed_out_rounds=self.timed_out_rounds - timeouts,
+        )
+
+    def transfer_totals(self) -> tuple[int, int]:
+        """Return actual and planned payload bytes for completed rounds only."""
+        planned = self.total_data_bytes_per_round * len(self.round_durations)
+        return sum(self._round_bytes_moved), planned
 
     def _bytes_for_round(self, index: int) -> int:
         """Return the measured payload for a completed round."""
-        return self.round_bytes_moved[index]
+        return self._round_bytes_moved[index]

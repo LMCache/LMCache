@@ -27,7 +27,7 @@ from lmcache.v1.memory_management import MemoryObj
 
 # Local
 from .data import wait_eventfd
-from .result import BenchResult, _TransferResult
+from .result import _MeasuredResult
 
 # Logger callable type: takes a single string and prints / logs it.
 LogFn = Callable[[str], None]
@@ -143,7 +143,7 @@ def bench_store(
     keys_for_round: KeyProvider,
     objs_for_round: ObjProvider,
     log: LogFn,
-) -> BenchResult:
+) -> _MeasuredResult:
     """Benchmark ``submit_store_task`` from first submit to last completion.
 
     Args:
@@ -160,7 +160,7 @@ def bench_store(
         Round statistics using bytes reported by completed store tasks
         for throughput. Timed-out rounds are excluded from throughput.
     """
-    result = _TransferResult(
+    result = _MeasuredResult(
         operation="Store",
         in_flight=in_flight,
         num_keys=num_keys,
@@ -189,22 +189,19 @@ def bench_store(
             if completed.get(tid, L2StoreResult(False, 0)).is_successful()
         )
 
-        result.round_timed_out.append(timed_out)
+        result.record_round(
+            success_keys,
+            None if timed_out else elapsed,
+            sum(task.bytes_transferred() for task in completed.values()),
+        )
         if timed_out:
             log(
                 f"  [Store] Round {r + 1}: TIMEOUT "
                 f"({len(completed)}/{len(task_ids)} tasks completed, "
                 f"success_keys={success_keys}/{in_flight * num_keys})"
             )
-            result.timed_out_rounds += 1
-            result.success_counts.append(success_keys)
             continue
 
-        result.round_durations.append(elapsed)
-        result.round_bytes_moved.append(
-            sum(task.bytes_transferred() for task in completed.values())
-        )
-        result.success_counts.append(success_keys)
         log(
             f"  [Store] Round {r + 1}: {elapsed * 1000:.2f} ms, "
             f"success_keys={success_keys}/{in_flight * num_keys}"
@@ -227,9 +224,9 @@ def bench_lookup(
     log: LogFn,
     expected_max_hit_rate: float = 0.0,
     expected_hit_count: int = 0,
-) -> BenchResult:
+) -> _MeasuredResult:
     """Benchmark ``submit_lookup_and_lock_task``."""
-    result = BenchResult(
+    result = _MeasuredResult(
         operation="Lookup",
         in_flight=in_flight,
         num_keys=num_keys,
@@ -263,19 +260,15 @@ def bench_lookup(
 
         total_found = sum(_bitmap_count(results.get(tid)) for tid in task_ids)
 
-        result.round_timed_out.append(timed_out)
+        result.record_round(total_found, None if timed_out else elapsed, 0)
         if timed_out:
             log(
                 f"  [Lookup] Round {r + 1}: TIMEOUT "
                 f"({len(results)}/{len(task_ids)} tasks completed, "
                 f"found={total_found}/{in_flight * num_keys})"
             )
-            result.timed_out_rounds += 1
-            result.success_counts.append(total_found)
             continue
 
-        result.round_durations.append(elapsed)
-        result.success_counts.append(total_found)
         log(
             f"  [Lookup] Round {r + 1}: {elapsed * 1000:.2f} ms, "
             f"found={total_found}/{in_flight * num_keys}"
@@ -298,14 +291,14 @@ def bench_load(
     keys_for_round: KeyProvider,
     objs_for_round: ObjProvider,
     log: LogFn,
-) -> BenchResult:
+) -> _MeasuredResult:
     """Benchmark ``submit_load_task`` with the same arguments as :func:`bench_store`.
 
     Returns:
         Round statistics using the number of loaded keys times their size
         for throughput. Timed-out rounds are excluded from throughput.
     """
-    result = _TransferResult(
+    result = _MeasuredResult(
         operation="Load",
         in_flight=in_flight,
         num_keys=num_keys,
@@ -335,20 +328,17 @@ def bench_load(
 
         total_loaded = sum(_bitmap_count(results.get(tid)) for tid in task_ids)
 
-        result.round_timed_out.append(timed_out)
+        result.record_round(
+            total_loaded, None if timed_out else elapsed, total_loaded * data_size
+        )
         if timed_out:
             log(
                 f"  [Load] Round {r + 1}: TIMEOUT "
                 f"({len(results)}/{len(task_ids)} tasks completed, "
                 f"loaded={total_loaded}/{in_flight * num_keys})"
             )
-            result.timed_out_rounds += 1
-            result.success_counts.append(total_loaded)
             continue
 
-        result.round_durations.append(elapsed)
-        result.round_bytes_moved.append(total_loaded * data_size)
-        result.success_counts.append(total_loaded)
         log(
             f"  [Load] Round {r + 1}: {elapsed * 1000:.2f} ms, "
             f"loaded={total_loaded}/{in_flight * num_keys}"
