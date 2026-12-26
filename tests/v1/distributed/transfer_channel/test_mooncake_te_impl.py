@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 import threading
+import weakref
 
 # Third Party
 import pytest
@@ -616,15 +617,31 @@ def test_close_returns_while_ticket_is_in_flight(
             drained.set()
 
     ticket.drain.side_effect = drain
-    monkeypatch.setattr(engine, "submit_scatter_read", lambda *_: ticket, raising=False)
+    # A stalled first transfer must not keep a completed sibling alive.
+    sibling_drained, sibling_released = threading.Event(), threading.Event()
+
+    class ReadyTicket:
+        drained = False
+
+        def drain(self, timeout_ms: int) -> None:
+            self.drained = True
+            sibling_drained.set()
+
+    tickets = [ReadyTicket(), ticket]
+    weakref.finalize(tickets[0], sibling_released.set)
+    monkeypatch.setattr(
+        engine, "submit_scatter_read", lambda *_: tickets.pop(), raising=False
+    )
     client = _make_client(engine)
-    client.submit_read(*_sample_addresses(1))
+    client.submit_read(*_sample_addresses(2))
 
     closer = threading.Thread(target=client.close, daemon=True)
     closer.start()
     closer.join(timeout=5)
     try:
         assert not closer.is_alive()
+        assert sibling_drained.wait(timeout=5)
+        assert sibling_released.wait(timeout=5)
         assert not ticket.drained
     finally:
         peer_done.set()

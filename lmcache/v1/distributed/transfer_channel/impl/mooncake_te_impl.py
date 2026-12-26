@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Union
 import os
 import threading
+import time
 
 # Third Party
 import msgspec
@@ -96,9 +97,17 @@ def _drain_tickets(tickets: list["ScatterTransferTicket"]) -> None:
 
     ``drain()`` releases the GIL. Destroying a live ticket waits with it held.
     """
-    for ticket in tickets:
-        while not ticket.drained:
-            ticket.drain(1_000)
+
+    def still_pending(ticket: "ScatterTransferTicket") -> bool:
+        ticket.drain(0)
+        return not ticket.drained
+
+    while tickets:
+        # The thread also holds this list in its args. Drop drained references
+        # in place so a hung peer cannot keep completed transfers alive.
+        tickets[:] = [ticket for ticket in tickets if still_pending(ticket)]
+        if tickets:
+            time.sleep(0.1)
 
 
 @dataclass
