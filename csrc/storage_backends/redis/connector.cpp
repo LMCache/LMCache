@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "connector.h"
+#include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <stdexcept>
 #include <string_view>
 
@@ -11,6 +13,30 @@ namespace connector {
 namespace {
 
 constexpr size_t kMaxRespLineLength = 1024 * 1024;
+// Limit outstanding replies to 16 KiB per worker, even for very large tiles.
+constexpr size_t kMaxExistsPipeline = 4096;
+
+void append_key_header(std::string& buf, const std::string& key) {
+  buf += '$';
+  buf += std::to_string(key.size());
+  buf += WorkerConn::crlf;
+  buf += key;
+  buf += WorkerConn::crlf;
+}
+
+size_t recv_some(int fd, char* buf, size_t len) {
+  ssize_t n;
+  do {
+    n = ::recv(fd, buf, len, 0);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    throw std::runtime_error("socket recv failed");
+  }
+  if (n == 0) {
+    throw std::runtime_error("socket recv failed: connection closed");
+  }
+  return static_cast<size_t>(n);
+}
 
 }  // namespace
 
@@ -34,6 +60,7 @@ void WorkerConn::connect(const std::string& h, int p) {
 
   if (err != 0) {
     ::close(fd);
+    fd = -1;
     throw std::runtime_error(std::string("getaddrinfo failed: ") +
                              gai_strerror(err));
   }
@@ -42,6 +69,7 @@ void WorkerConn::connect(const std::string& h, int p) {
   if (::connect(fd, result->ai_addr, result->ai_addrlen) < 0) {
     freeaddrinfo(result);
     ::close(fd);
+    fd = -1;
     throw std::runtime_error("connection failed");
   }
 
@@ -53,7 +81,7 @@ void WorkerConn::send_all(const void* data, size_t len) {
   size_t sent_so_far = 0;
   const char* ptr = static_cast<const char*>(data);
   while (sent_so_far < len) {
-    ssize_t n = ::send(fd, ptr + sent_so_far, len - sent_so_far, 0);
+    ssize_t n = ::send(fd, ptr + sent_so_far, len - sent_so_far, MSG_NOSIGNAL);
     if (n < 0) {
       if (errno == EINTR) {
         continue;  // retry on EINTR
@@ -87,15 +115,19 @@ void WorkerConn::send_multipart(
   size_t iov_idx = 0;
 
   while (sent_so_far < total_to_send) {
-    ssize_t n = ::writev(fd, &iov[iov_idx], iov.size() - iov_idx);
+    // close() can shut down this socket while AUTH is being sent.
+    struct msghdr msg = {};
+    msg.msg_iov = &iov[iov_idx];
+    msg.msg_iovlen = iov.size() - iov_idx;
+    ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
-      throw std::runtime_error("socket writev failed");
+      throw std::runtime_error("socket sendmsg failed");
     }
     if (n == 0) {
-      throw std::runtime_error("socket writev failed: connection closed");
+      throw std::runtime_error("socket sendmsg failed: connection closed");
     }
 
     sent_so_far += n;
@@ -120,17 +152,7 @@ void WorkerConn::recv_exactly(void* buf, size_t len) {
   size_t recv_so_far = 0;
   char* ptr = static_cast<char*>(buf);
   while (recv_so_far < len) {
-    ssize_t n = ::recv(fd, ptr + recv_so_far, len - recv_so_far, 0);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      throw std::runtime_error("socket recv failed");
-    }
-    if (n == 0) {
-      throw std::runtime_error("socket recv failed: connection closed");
-    }
-    recv_so_far += n;
+    recv_so_far += recv_some(fd, ptr + recv_so_far, len - recv_so_far);
   }
 }
 
@@ -200,12 +222,7 @@ const std::string& WorkerConn::make_key_header(const std::string& key) {
     key_header_buf.reserve(needed);
   }
 
-  key_header_buf += '$';
-  key_header_buf += std::to_string(key.size());
-  key_header_buf += crlf;
-  key_header_buf += key;
-  key_header_buf += crlf;
-
+  append_key_header(key_header_buf, key);
   return key_header_buf;
 }
 
@@ -240,19 +257,48 @@ RedisConnector::~RedisConnector() { close(); }
 
 WorkerConn RedisConnector::create_connection() {
   WorkerConn conn;
-  conn.connect(host_, port_);
-
   conn.username = username_;
   conn.password = password_;
-  conn.authenticate_if_needed();
+  // Keep eager setup, but let the first request retry a failed connection.
+  // Throwing here would exit the worker without completing queued batches.
+  try {
+    ensure_connected(conn);
+  } catch (const std::runtime_error& e) {
+    if (!is_stopping()) {
+      std::fprintf(stderr, "[LMCache Redis] initial connection failed: %s\n",
+                   e.what());
+    }
+  }
+  return conn;
+}
 
-  // track socket fd for shutdown
+void RedisConnector::ensure_connected(WorkerConn& conn) {
+  if (conn.fd >= 0) return;
+
+  conn.connect(host_, port_);
   {
     std::lock_guard<std::mutex> lk(worker_fds_mu_);
     worker_fds_.push_back(conn.fd);
   }
 
-  return conn;
+  // Register before AUTH so close() can interrupt a blocked handshake.
+  try {
+    if (is_stopping()) {
+      throw std::runtime_error("connector is closing");
+    }
+    conn.authenticate_if_needed();
+  } catch (const std::exception&) {
+    disconnect(conn);
+    throw;
+  }
+}
+
+void RedisConnector::disconnect(WorkerConn& conn) {
+  std::lock_guard<std::mutex> lk(worker_fds_mu_);
+  worker_fds_.erase(std::find(worker_fds_.begin(), worker_fds_.end(), conn.fd));
+  ::close(conn.fd);
+  conn.fd = -1;
+  conn.authed = false;
 }
 
 void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
@@ -261,6 +307,7 @@ void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
     throw std::runtime_error("buffer size mismatch");
   }
 
+  ensure_connected(conn);
   const std::string& size_header = conn.make_size_header(chunk_size);
   const std::string& key_header = conn.make_key_header(key);
 
@@ -299,7 +346,7 @@ void RedisConnector::do_single_set(WorkerConn& conn, const std::string& key,
     throw std::runtime_error("buffer size mismatch");
   }
 
-  // build headers using reusable buffers
+  ensure_connected(conn);
   const std::string& size_header = conn.make_size_header(chunk_size);
   const std::string& key_header = conn.make_key_header(key);
 
@@ -321,37 +368,65 @@ void RedisConnector::do_single_set(WorkerConn& conn, const std::string& key,
   }
 }
 
-// RESP EXISTS
 bool RedisConnector::do_single_exists(WorkerConn& conn,
                                       const std::string& key) {
-  // build key header using reusable buffer
-  const std::string& key_header = conn.make_key_header(key);
+  uint8_t result;
+  pipeline_exists(conn, &key, 1, &result);
+  return result != 0;
+}
 
-  // send EXISTS cmd
-  // iovec let's us combine pre-built parts and dynamic strings
-  conn.send_multipart({{conn.exists_prefix.data(), conn.exists_prefix.size()},
-                       {key_header.data(), key_header.size()}});
+void RedisConnector::do_batch_exists(WorkerConn& conn, const Request& req) {
+  for (size_t i = 0; i < req.keys.size(); i += kMaxExistsPipeline) {
+    const size_t count = std::min(kMaxExistsPipeline, req.keys.size() - i);
+    pipeline_exists(conn, req.keys.data() + i, count,
+                    req.batch->per_key_results.data() + req.start_idx + i);
+  }
+}
 
-  // parse response (either :0\r\n or :1\r\n)
-  char response[WorkerConn::exists_response_len];
-  conn.recv_exactly(response, WorkerConn::exists_response_len);
+void RedisConnector::pipeline_exists(WorkerConn& conn, const std::string* keys,
+                                     size_t count, uint8_t* results) {
+  ensure_connected(conn);
+  // Multi-key EXISTS returns only a total. Keep one command per result slot.
+  auto& buf = conn.key_header_buf;
+  buf.clear();
+  for (size_t i = 0; i < count; ++i) {
+    buf += conn.exists_prefix;
+    append_key_header(buf, keys[i]);
+  }
 
-  if (std::memcmp(response, WorkerConn::exists_one.data(),
-                  WorkerConn::exists_response_len) == 0) {
-    return true;
-  } else if (std::memcmp(response, WorkerConn::exists_zero.data(),
-                         WorkerConn::exists_response_len) == 0) {
-    return false;
-  } else {
-    throw std::runtime_error(
-        "EXISTS returned invalid response that wasn't :0\r\n or :1\r\n");
+  try {
+    conn.send_all(buf.data(), buf.size());
+
+    // The replies fit in the sent buffer. Decode complete frames as they
+    // arrive so a disconnect preserves the same valid prefix as single reads.
+    constexpr size_t len = WorkerConn::exists_response_len;
+    size_t received = 0;
+    size_t parsed = 0;
+    while (received < count * len) {
+      received +=
+          recv_some(conn.fd, buf.data() + received, count * len - received);
+      while (parsed < received / len) {
+        const std::string_view reply(buf.data() + parsed * len, len);
+        if (reply != WorkerConn::exists_one &&
+            reply != WorkerConn::exists_zero) {
+          throw std::runtime_error(
+              "EXISTS returned invalid response that wasn't :0\r\n or :1\r\n");
+        }
+        results[parsed++] = reply == WorkerConn::exists_one;
+      }
+    }
+  } catch (const std::runtime_error&) {
+    // Unread replies belong to this failed batch. Never replay it or let a
+    // subsequent operation consume those replies.
+    disconnect(conn);
+    throw;
   }
 }
 
 // RESP DEL
 bool RedisConnector::do_single_delete(WorkerConn& conn,
                                       const std::string& key) {
-  // build key header using reusable buffer
+  ensure_connected(conn);
   const std::string& key_header = conn.make_key_header(key);
 
   // send DEL cmd
