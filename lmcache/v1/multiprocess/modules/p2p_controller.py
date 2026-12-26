@@ -4,7 +4,8 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import cached_property, partial
+from typing import TYPE_CHECKING, cast
 import threading
 import time
 
@@ -31,14 +32,12 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface
+from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
+from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
 )
-from lmcache.v1.mp_observability.event import Event, EventType
-from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -48,6 +47,11 @@ from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+    from lmcache.v1.distributed.storage_manager import StorageManager
 
 logger = init_logger(__name__)
 
@@ -60,8 +64,35 @@ _MAX_MISSES = 3
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
-# L1 writer tag of objects a peer writes into this instance.
-_P2P_WRITE_TAG = "p2p"
+# Keeps peer writes apart from this server's own stores. A peer's commit can
+# arrive after its reservation expired, and must not act on a local store that
+# reserved the key since.
+_P2P_WRITER_TAG = "p2p"
+
+
+def _find_p2p_l1(storage_manager: "StorageManager") -> tuple[L1ManagerId, L1MemoryInfo]:
+    """Find the L1 that peers read and write: the one local DRAM L1.
+
+    Args:
+        storage_manager: The storage manager whose L1s are searched.
+
+    Returns:
+        The owner id and description of that L1.
+
+    Raises:
+        ValueError: The storage manager does not have exactly one local
+            DRAM L1.
+    """
+    matches = [
+        (owner, info)
+        for owner, info in storage_manager.describe_l1_memory().items()
+        if info.memory_tags == _P2P_L1_TAGS
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"P2P requires exactly one local DRAM L1, found {len(matches)}"
+        )
+    return matches[0]
 
 
 def _group_keys_by_object_group_and_rank(
@@ -217,6 +248,9 @@ class P2PController(DiscoverableModule, EngineModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
+        # Adapter id -> (peer id, transfer url) of refused removals, retried
+        # every cycle.
+        self._pending_removals: dict[int, tuple[str, str]] = {}
 
         self._instances_url = ""
         self._http_client: httpx.Client | None = None
@@ -234,20 +268,17 @@ class P2PController(DiscoverableModule, EngineModule):
             coordinator_config: Coordinator connection used for peer discovery.
 
         Raises:
-            ValueError: There is not exactly one local DRAM L1, or it exposes
-                no registerable memory buffer.
+            ValueError: There is not exactly one local DRAM L1, it exposes
+                no registerable memory buffer, or the L1 read TTL does not
+                exceed the load timeout enough.
         """
         # Peers read the L1 registered with the transfer channel: the one
         # local DRAM L1.
-        try:
-            l1_manager = self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
-        except ValueError as e:
-            raise ValueError(f"P2P requires exactly one local DRAM L1: {e}") from e
-        l1_memory_desc = l1_manager.get_l1_memory_desc()
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
+        l1_memory_desc = l1_info.memory_desc
         if l1_memory_desc is None:
             raise ValueError(
-                f"P2P requires a registerable L1 buffer; L1 "
-                f"{l1_manager.config.tag!r} exposes none"
+                "P2P requires a registerable L1 buffer; the local DRAM L1 exposes none"
             )
         initialize_transfer_channel_context(
             self._p2p_config.transfer_engine,
@@ -255,6 +286,13 @@ class P2PController(DiscoverableModule, EngineModule):
             listen_url=self._p2p_config.effective_listen_url,
             advertise_url=self._p2p_config.advertise_url,
         )
+        try:
+            self._peer_config_type().check_timeouts(
+                l1_info.read_ttl_seconds, self._p2p_config.load_timeout
+            )
+        except ValueError:
+            delete_transfer_channel_context()
+            raise
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
@@ -290,20 +328,22 @@ class P2PController(DiscoverableModule, EngineModule):
         }
 
     def close(self) -> None:
-        """Stop the poll thread and release peer adapters and the channel."""
+        """Stop the poll thread and release peer adapters.
+
+        The transfer channel stays open: the server deletes it after every
+        module and the storage manager closed.
+        """
         if self._poll_thread is not None:
             self._poll_thread.stop()
             self._poll_thread = None
 
         for peer_id in list(self._adapters.keys()):
             self._remove_adapter(peer_id)
+        self._retry_pending_removals()
 
         if self._http_client is not None:
             self._http_client.close()
             self._http_client = None
-
-        if self._p2p_config.enabled:
-            delete_transfer_channel_context()
 
     # -----------------------------------------------------------------
     # RPC Handlers
@@ -431,7 +471,9 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         if not keys:
             return
-        self._ctx.storage_manager.finish_read_prefetched(keys)
+        self._ctx.storage_manager.finish_read(
+            keys, l1_owners=dict.fromkeys(keys, self._p2p_l1_id)
+        )
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_reserve_write(
@@ -452,30 +494,20 @@ class P2PController(DiscoverableModule, EngineModule):
             of memory, the key is already resident here, or another peer
             write of the key is in progress.
         """
-        results = self._p2p_write_l1().reserve_write(
+        objects, _ = self._ctx.storage_manager.reserve_write(
             keys,
-            is_temporary=[False] * len(keys),
-            layout_desc=layout_desc,
-            tag=_P2P_WRITE_TAG,
+            layout_desc,
+            allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+            writer_tag=_P2P_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
-        oom_keys: list[ObjectKey] = []
         for key in keys:
-            err, obj = results[key]
+            obj = objects.get(key)
             if obj is None:
                 addresses.append(_INVALID_ADDRESS)
-                if err == L1Error.OUT_OF_MEMORY:
-                    oom_keys.append(key)
                 continue
             addresses.append(
                 TransferChannelAddress(offset=obj.shm_offset, size=obj.shm_byte_length)
-            )
-        if oom_keys:
-            get_event_bus().publish(
-                Event(
-                    event_type=EventType.L1_ALLOCATION_FAILED,
-                    metadata={"during": "p2p_store", "keys": oom_keys},
-                )
             )
         return addresses
 
@@ -492,14 +524,13 @@ class P2PController(DiscoverableModule, EngineModule):
             succeeded: Parallel to ``keys``: whether the requester's write of
                 that key completed. ``True`` commits the reservation, so the
                 object becomes readable here. ``False`` discards it and frees
-                its memory; the object never becomes readable.
+                its memory. The object never becomes readable.
 
         Returns:
-            Exactly one flag per key, in request order: ``True`` iff the key
-            was committed, so it is resident here when this call returns. It
-            is ``False`` for every key passed with ``succeeded=False``, and
-            for a key passed with ``succeeded=True`` that has no live
-            reservation (never reserved, or expired with the L1 write TTL).
+            The ``succeeded`` flags, one per key in request order. A key
+            whose reservation was already gone (expired with the L1 write
+            TTL, or deleted) is not detected: it is still reported ``True``
+            although it is not resident here.
 
         Raises:
             ValueError: If ``keys`` and ``succeeded`` differ in length.
@@ -509,28 +540,34 @@ class P2PController(DiscoverableModule, EngineModule):
         for key, ok in zip(keys, succeeded, strict=True):
             (written if ok else failed).append(key)
 
-        l1_manager = self._p2p_write_l1()
-        commit_results = l1_manager.finish_write(written, tag=_P2P_WRITE_TAG)
-        l1_manager.finish_write_and_delete(failed, tag=_P2P_WRITE_TAG)
-        return [
-            ok and commit_results[key] == L1Error.SUCCESS
-            for key, ok in zip(keys, succeeded, strict=True)
-        ]
+        # Every reservation of this controller is in the P2P L1.
+        storage_manager = self._ctx.storage_manager
+        storage_manager.finish_write(
+            written,
+            l1_owners=dict.fromkeys(written, self._p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        storage_manager.abort_write(
+            failed,
+            l1_owners=dict.fromkeys(failed, self._p2p_l1_id),
+            writer_tag=_P2P_WRITER_TAG,
+        )
+        return list(succeeded)
 
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
 
-    def _p2p_write_l1(self) -> L1ManagerInterface:
-        """Return the L1 that peers write into.
+    @cached_property
+    def _p2p_l1_id(self) -> L1ManagerId:
+        """The owner id of the local DRAM L1, read once: L1 ids are fixed for
+        the storage manager's lifetime.
 
         Raises:
             ValueError: There is not exactly one local DRAM L1.
         """
-        # TODO(ApostaC): go through StorageManager once it can reserve in an
-        # L1 chosen by memory tags, discard a reservation without admitting
-        # it, and report per-key commit results.
-        return self._ctx.storage_manager.get_l1_manager_by_tags(_P2P_L1_TAGS)
+        owner, _ = _find_p2p_l1(self._ctx.storage_manager)
+        return owner
 
     def _drop_abandoned_jobs(self, now: float) -> None:
         """Drop finished jobs older than the lookup timeout, draining results.
@@ -588,7 +625,10 @@ class P2PController(DiscoverableModule, EngineModule):
         if not found_keys:
             return addresses
 
-        good_keys, good_objs = self._ctx.storage_manager.unsafe_read(found_keys)
+        good_keys, good_objs = self._ctx.storage_manager.unsafe_read(
+            found_keys,
+            l1_owners=dict.fromkeys(found_keys, self._p2p_l1_id),
+        )
         obj_by_key = dict(zip(good_keys, good_objs, strict=True))
 
         positions: dict[ObjectKey, list[int]] = {}
@@ -725,6 +765,7 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         added = 0
         removed = 0
+        self._retry_pending_removals()
         for peer_id, inst in upstream.items():
             current = self._adapters.get(peer_id)
             if current is None:
@@ -772,12 +813,20 @@ class P2PController(DiscoverableModule, EngineModule):
             inst: The peer to connect to.
 
         Returns:
-            ``True`` if the adapter was created and tracked.
+            True if the adapter was created and tracked; False while an
+            earlier adapter of the same transfer url waits to be removed.
         """
-        # First Party
-        from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
-
-        config = P2PL2AdapterConfig(
+        if any(
+            url == inst.p2p_advertised_url for _, url in self._pending_removals.values()
+        ):
+            logger.debug(
+                "Not adding peer %s: an adapter for %s is still being removed",
+                inst.instance_id,
+                inst.p2p_advertised_url,
+            )
+            return False
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
+        config = self._peer_config_type()(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
             lookup_timeout_s=self._p2p_config.lookup_timeout,
@@ -785,6 +834,8 @@ class P2PController(DiscoverableModule, EngineModule):
             write_enabled=self._p2p_config.enable_write,
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            # Every node uses the same L1 read TTL, so the local one is the peer's.
+            read_ttl_s=l1_info.read_ttl_seconds,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
@@ -806,8 +857,19 @@ class P2PController(DiscoverableModule, EngineModule):
         )
         return True
 
+    def _peer_config_type(self) -> "type[P2PL2AdapterConfig]":
+        """The adapter config class of the configured load mode."""
+        return cast(
+            "type[P2PL2AdapterConfig]",
+            get_l2_adapter_config_class(
+                "p2p_gdr" if self._p2p_config.is_borrowing else "p2p"
+            ),
+        )
+
     def _remove_adapter(self, peer_id: str) -> None:
         """Drain and remove the peer L2 adapter for ``peer_id``.
+
+        A removal the storage manager refuses is retried every cycle.
 
         Args:
             peer_id: Instance id of the peer whose adapter to remove.
@@ -820,8 +882,25 @@ class P2PController(DiscoverableModule, EngineModule):
             self._ctx.storage_manager.delete_l2_adapter(adapter.adapter_id)
         except Exception:
             logger.exception("Failed to remove P2P adapter for peer %s", peer_id)
+            self._pending_removals[adapter.adapter_id] = (
+                peer_id,
+                adapter.p2p_advertised_url,
+            )
             return
         logger.debug("Removed P2P adapter for peer %s", peer_id)
+
+    def _retry_pending_removals(self) -> None:
+        """Retry every removal a previous cycle could not complete."""
+        for adapter_id, (peer_id, _) in list(self._pending_removals.items()):
+            try:
+                self._ctx.storage_manager.delete_l2_adapter(adapter_id)
+            except Exception as exc:
+                logger.debug(
+                    "P2P adapter for peer %s still cannot be removed: %s", peer_id, exc
+                )
+                continue
+            del self._pending_removals[adapter_id]
+            logger.debug("Removed P2P adapter for peer %s", peer_id)
 
     def _active_job_count(self) -> int:
         """Return the number of active P2P lookup jobs (thread-safe)."""

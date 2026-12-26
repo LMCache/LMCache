@@ -35,6 +35,7 @@ from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
+    PrefetchStatus,
     RequestSnapshotEntry,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
@@ -565,7 +566,7 @@ def test_scheduler_reset_cache_keeps_lookups_in_flight(
 
     assert adapter.reset_cache() is True
 
-    client.query_prefetch_status.return_value = ready_future(512)
+    client.query_prefetch_status.return_value = ready_future(PrefetchStatus(512))
     client.lookup.return_value.set_result(None)
     assert adapter.check_lookup_result("req-1") == 512
 
@@ -1651,6 +1652,60 @@ def test_worker_rebuilds_context_when_registration_is_missing(
         assert adapter.transfer_ctx is replacement
         old.close.assert_called_once()
         replacement.register.assert_called_once()
+    finally:
+        adapter.shutdown()
+
+
+@pytest.mark.parametrize("probes", [(None, True), (True, True)])
+def test_warmup_heartbeat_does_not_reregister_a_live_registration(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, probes: tuple[bool | None, bool]
+) -> None:
+    """Pings that warmup delays must not export KV memory again."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    results = iter(probes)
+    monkeypatch.setattr(
+        adapter_mod, "probe_worker_registration", lambda *a, **k: next(results)
+    )
+    monkeypatch.setattr(HeartbeatThread, "start", lambda self: None)
+    adapter.start_heartbeat(warming_up=True)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+
+    heartbeat._execute()
+    assert adapter.is_healthy is (probes[0] is True)
+    heartbeat._execute()
+    assert adapter.is_healthy
+    assert len(contexts) == 1
+
+
+def test_warmup_heartbeat_leaves_a_lost_registration_to_the_first_transfer(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker reaped in warmup recomputes its first load, then recovers."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    client = fake_adapter[1]
+    client.ping_registered.return_value.result.side_effect = lambda **kw: (
+        len(contexts) > 1
+    )
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    adapter.start_heartbeat(warming_up=True)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+    try:
+        deadline = time.monotonic() + 5
+        while heartbeat.total_runs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not adapter.is_healthy
+        assert len(contexts) == 1
+
+        # The default interval is 10 s: recovery within 5 s needs the wake.
+        adapter.submit_retrieve_request("first", _op([[0]]), None)
+        contexts[0].submit_retrieve.assert_not_called()
+        assert adapter._health_event.wait(timeout=5)
+        assert len(contexts) == 2
+        adapter.submit_retrieve_request("second", _op([[0]]), None)
+        contexts[1].submit_retrieve.assert_called_once()
     finally:
         adapter.shutdown()
 

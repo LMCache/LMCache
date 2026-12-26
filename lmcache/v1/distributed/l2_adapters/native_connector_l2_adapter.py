@@ -15,6 +15,8 @@ Architecture:
     submit call boundary.
   - Locking is client-side (refcount dict) since remote backends don't have
     our eviction concept.
+  - Borrowing (file_path set): a load into shadow L1 views binds each to its
+    file and keeps its key locked; the file DMA reads them at retrieve.
 """
 
 # Future
@@ -22,9 +24,11 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
-from functools import cache
-from typing import Any
+from collections.abc import Callable
+from functools import cache, partial
+from typing import Any, cast
 import ctypes
+import os
 import select
 import threading
 
@@ -38,10 +42,19 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
-from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
+from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
+    MemoryObj,
+    PendingRead,
+    TensorMemoryObj,
+)
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+
+def _read_by_file_dma(region_id: int, targets: object) -> PendingRead:
+    raise NotImplementedError("The file DMA reads a file view from its source")
 
 
 @cache
@@ -146,6 +159,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     _OP_LOAD = "load"
     _OP_DELETE = "delete"
 
+    # How long ``delete()`` waits for its batch. A delete that outlives the
+    # wait keeps running and is accounted when the backend completes it.
+    _DELETE_WAIT_S = 30.0
+
     def __init__(
         self,
         native_client: Any,
@@ -155,6 +172,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         extra_status: dict[str, Any] | None = None,
         pad_buffers_to_alignment: bool = False,
         store_alignment: int = 0,
+        file_path: Callable[[ObjectKey], str] | None = None,
     ) -> None:
         """Initialize the adapter over a native connector client.
 
@@ -177,6 +195,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 ``_obj_to_memoryview``.
             store_alignment: When padding is enabled, round stores to this
                 byte boundary. Zero uses the full physical slot.
+            file_path: The file that holds a key, for loads into shadow L1
+                views; None if the backend has no files.
         """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
@@ -225,6 +245,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         # Bridges the async store submit → demux completion gap so the
         # demux thread can fire ``_notify_keys_stored(keys, sizes)``.
         self._pending_store_sizes: dict[int, tuple[list[ObjectKey], list[int]]] = {}
+
+        self._file_path = file_path
 
         # Task ID counter
         self._next_task_id: L2TaskId = 0
@@ -348,6 +370,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
+        if self._file_path is not None and isinstance(objects[0], BorrowedMemoryObj):
+            return self._bind(keys, objects, self._file_path)
         key_strings = [_object_key_to_string(k) for k in keys]
         memviews = [
             _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
@@ -376,44 +400,50 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete a batch of keys from the remote backend.
 
+        Skips any key currently locked via ``_locked_keys`` so eviction does
+        not drop objects held for an in-flight load.
+
         Submits a batch delete to the native connector and blocks
         until the demux thread signals completion (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
-        tracking stays in sync.
+        tracking stays in sync, also for a delete that completes after
+        the wait timed out.
 
-        No-op if the connector does not expose ``submit_batch_delete``
-        or if the key list is empty.
+        No-op if the connector does not expose ``submit_batch_delete``,
+        if the key list is empty, or if every key is currently locked.
         """
         if not keys or not self._has_delete:
             return
 
-        key_strings = [_object_key_to_string(k) for k in keys]
         done_event = threading.Event()
 
         with self._lock:
+            deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
+            if not deletable:
+                return
+            key_strings = [_object_key_to_string(k) for k in deletable]
             task_id = self._get_next_task_id()
             future_id = int(self._client.submit_batch_delete(key_strings))
             self._pending_ops[future_id] = (
                 self._OP_DELETE,
                 task_id,
-                len(keys),
-                list(keys),
+                len(deletable),
+                deletable,
             )
             self._pending_delete_events[task_id] = done_event
 
         # Block until demux thread signals completion
-        if not done_event.wait(timeout=30.0):
+        if not done_event.wait(timeout=self._DELETE_WAIT_S):
             with self._lock:
                 self._pending_delete_events.pop(task_id, None)
-                # Note: _pending_ops entry may already be consumed
-                # by the demux thread; pop is safe either way.
-                for fid, entry in list(self._pending_ops.items()):
-                    if entry[1] == task_id:
-                        self._pending_ops.pop(fid, None)
-                        break
+            # Keep the pending op: the backend is still deleting, and the
+            # demux thread notifies the deleted keys when it completes.
+            # Dropping it would leave their bytes in the usage forever.
             logger.warning(
-                "delete() timed out after 30s for %d keys",
-                len(keys),
+                "delete() of %d keys still running after %.0fs; their usage "
+                "is released when it completes",
+                len(deletable),
+                self._DELETE_WAIT_S,
             )
             return
 
@@ -470,6 +500,37 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
     # Internal helpers
     # ---------------------------------------------------------------
+
+    def _bind(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        file_path: Callable[[ObjectKey], str],
+    ) -> L2TaskId:
+        """Bind shadow L1 views to their files instead of reading them; a file
+        that is gone is a miss."""
+        bitmap = Bitmap(len(keys))
+        # Outside the lock: a stat on a remote file system can be slow.
+        paths = [file_path(key) for key in keys]
+        present = [os.path.exists(path) for path in paths]
+        with self._lock:
+            for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
+                if not present[i]:
+                    continue
+                cast(BorrowedMemoryObj, obj).bind(
+                    (lambda: True, partial(self.submit_unlock, [key])),
+                    read_many=_read_by_file_dma,
+                    address=0,
+                    source=f"file://{paths[i]}",
+                )
+                # The lease: one more lock on the key, so delete skips it.
+                self._locked_keys[key] += 1
+                bitmap.set(i)
+            task_id = self._get_next_task_id()
+            self._completed_loads[task_id] = bitmap
+        self._notify_keys_accessed(bitmap.gather(keys))
+        self._load_efd.notify()
+        return task_id
 
     def _get_next_task_id(self) -> L2TaskId:
         """Increment and return the next task ID.

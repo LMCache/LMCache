@@ -7,14 +7,19 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Callable, Hashable, Sequence, cast
+from typing import Hashable, Mapping, Sequence, cast
 import enum
 
 # Third Party
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -24,8 +29,10 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
+    DMAFlushResult,
     current_dma_contexts,
 )
+from lmcache.v1.multiprocess.object_group_transfer.file_dma import FileDmaContext
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaContext,
     GpuDmaEngine,
@@ -48,10 +55,11 @@ class TransferEngine(enum.Enum):
     GPU_DMA = "gpu_dma"
     """Host memory (DRAM, DevDAX): a host/GPU copy."""
     NVME_DMA = "nvme_dma"
-    """Storage-backed object: a file read or write against GPU memory."""
+    """GDS slab object: a file read or write against GPU memory."""
+    FILE_DMA = "file_dma"
+    """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory. Not
-    implemented yet."""
+    """Object a peer owns: a transfer-channel read into GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -62,14 +70,15 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW): TransferEngine.NIC_DMA,
     # A borrow from shared CXL memory has a host pointer.
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
+    MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.FILE_DMA,
 }
 
 
 class _L1TagLookup(AttachedDMA):
-    """The storage manager's L1 tag lookup, held with the DMA contexts."""
+    """The memory tags of the server's L1s, held with the DMA contexts."""
 
-    def __init__(self, get_l1_memory_tags: Callable[[int], MemoryTags]) -> None:
-        self.get_l1_memory_tags = get_l1_memory_tags
+    def __init__(self, l1_memory_tags: Mapping[L1ManagerId, MemoryTags]) -> None:
+        self.l1_memory_tags = l1_memory_tags
 
     def close(self) -> None:
         """Nothing to release."""
@@ -92,20 +101,23 @@ def select_engine(
         L1 owns (host memory).
 
     Raises:
-        LookupError: The storage manager has no L1 with the owner's id.
-        KeyError: No engine moves objects with the L1's tags.
+        KeyError: The server has no L1 with the owner's id, or no engine
+            moves objects with the L1's tags.
     """
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
-    return ENGINE_BY_MEMORY_TAGS[lookup.get_l1_memory_tags(l1_manager_id)]
+    return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
+# Its one watcher thread serves both.
+_BORROWED_DMA = NicDmaEngine()
 _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.GPU_DMA: GpuDmaEngine(),
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
-    TransferEngine.NIC_DMA: NicDmaEngine(),
+    TransferEngine.FILE_DMA: _BORROWED_DMA,
+    TransferEngine.NIC_DMA: _BORROWED_DMA,
 }
 
 
@@ -128,7 +140,7 @@ def stage(
 
     Raises:
         ValueError: If a host-memory object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
     """
     _ENGINES[engine].stage(memory_objs, buffers, direction)
 
@@ -136,6 +148,7 @@ def stage(
 DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.GPU_DMA: GpuDmaContext,
     TransferEngine.NVME_DMA: NvmeDmaContext,
+    TransferEngine.FILE_DMA: FileDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
 }
 """Each engine's context class."""
@@ -143,27 +156,34 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 
 def build_dma_contexts(
     cache_context: BaseCacheContext,
-    get_l1_memory_tags: Callable[[int], MemoryTags],
+    l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
 ) -> None:
-    """Build and attach one context per engine.
+    """Build and attach GPU DMA and each engine the server's L1s select.
 
     Call once, before the first transfer. register_kv_cache does, for
     whatever cache context its hook returns.
 
     Args:
         cache_context: A cache context without DMA contexts.
-        get_l1_memory_tags: StorageManager.get_l1_memory_tags of the server's
-            storage manager; select_engine asks it.
+        l1_memory_tags: The memory tags of the server's L1s by L1 manager
+            id; select_engine looks an object's L1 up in it.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
+    engines = {TransferEngine.GPU_DMA} | {
+        ENGINE_BY_MEMORY_TAGS[tags]
+        for tags in l1_memory_tags.values()
+        if tags in ENGINE_BY_MEMORY_TAGS
+    }
     contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(get_l1_memory_tags)
+        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
+            if engine not in engines:
+                continue
             context = context_type(_ENGINES[engine], cache_context)
             contexts[engine] = context
             rollback.callback(context.close)
@@ -195,7 +215,12 @@ def maybe_execute_bulky_transfer(
     Returns:
         False if nothing was done: the run is then staged per batch.
     """
-    return get_dma_context(cache_context, engine).maybe_execute_bulky_transfer(transfer)
+    context = get_dma_context(cache_context, engine)
+    contexts = current_dma_contexts()
+    if contexts is not None:
+        # Noted before the call, so the request's flush reaches the context.
+        context = contexts.get(engine, lambda: context)
+    return context.maybe_execute_bulky_transfer(transfer)
 
 
 def maybe_execute_unfull_chunk_transfer(
@@ -231,7 +256,7 @@ def run_step(
 
     Raises:
         ValueError: If an object and its region differ in size.
-        NotImplementedError: If an object is owned by a peer.
+        NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
             queued on return.
     """
@@ -241,9 +266,9 @@ def run_step(
         contexts.get(engine, lambda: context).run_step(step)
         return
     context.run_step(step)
-    queued: list[bool] = []
+    queued: list[DMAFlushResult] = []
     context.flush(queued.append)
-    if queued != [True]:
+    if queued != [DMAFlushResult.OK]:
         raise RuntimeError(
             "This step's kernels are not queued when its transfer returns: "
             "call the transfer inside retrieve_dma_contexts()"

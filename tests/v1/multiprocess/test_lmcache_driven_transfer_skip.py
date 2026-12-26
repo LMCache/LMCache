@@ -19,6 +19,13 @@ import pytest
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -173,7 +180,15 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         [f"g{g}c{c}" for c in range(num_chunks)] for g in range(num_object_groups)
     ]
     ctx = MagicMock()
+    # One L1 holds every read lock, so the lookup reports no owners.
     ctx.get_read_owners.return_value = None
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(0): L1MemoryInfo(
+            memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            memory_desc=None,
+            read_ttl_seconds=300,
+        )
+    }
     ctx.default_chunk_size = 128
     ctx.null_block_id = 0
     ctx.resolve_obj_keys.return_value = obj_keys
@@ -232,9 +247,10 @@ def _make_checkpoint_module(
     module.context.layout_desc_registry.get_chunk_size.return_value = 2
     module.context.null_block_id = -1
     module.context.session_manager.get.return_value = None
-    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: {
-        key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys
-    }
+    module.context.storage_manager.reserve_write.side_effect = lambda keys, layout: (
+        {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys},
+        dict.fromkeys(keys, 0),
+    )
     monkeypatch.setattr(
         mod, "downsample_and_stage_block_ids", downsample_and_stage_block_ids
     )
@@ -422,9 +438,7 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     cache_context = module.get_and_touch_context_entry(1).cache_context
     cache_context.hold_imported_event.return_value = 7
     owners = {"g0c0": 10, "g0c1": 10, "g1c1": 20}
-    completion = [(10, ["g0c0", "g0c1"]), (20, ["g1c1"])]
     module.context.get_read_owners.return_value = owners
-    module.context.storage_manager.prepare_read_completion.return_value = completion
     callback = MagicMock()
     monkeypatch.setattr(mod, "submit_callback_to_stream", callback)
     cache_context.transfer_object_group.side_effect = RuntimeError(
@@ -440,14 +454,13 @@ def test_failed_copy_releases_all_retained_owners_on_stream(monkeypatch):
     ).result()
     assert not ok
     assert reads == [["g0c0", "g0c1"]]
-    module.context.storage_manager.prepare_read_completion.assert_called_once_with(
-        ["g0c0", "g0c1", "g1c1"], owners
-    )
+    # Every retained key is released with the prefetch owners, including the
+    # group the failed transfer never reached.
     assert callback.call_args_list == [
         call(cache_context.cupy_stream, "release_imported_event", (1, 7)),
-        call(cache_context.cupy_stream, "finish_read_by_owner", completion),
+        call(cache_context.cupy_stream, "finish_read", owners),
     ]
-    module.context.storage_manager.finish_read_prefetched.assert_not_called()
+    module.context.storage_manager.finish_read.assert_not_called()
 
 
 def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
@@ -469,8 +482,8 @@ def test_a_copy_that_may_still_run_is_not_signalled_as_done(monkeypatch):
             1,
             [[1, 2]],
             b"producer",
-        )
-    assert "finish_read_by_owner" not in [c.args[1] for c in callback.call_args_list]
+        ).result()
+    assert "finish_read" not in [c.args[1] for c in callback.call_args_list]
 
 
 def test_a_store_whose_copy_may_still_run_keeps_its_reservations(monkeypatch):
@@ -592,7 +605,8 @@ def _make_unfull_store_module(monkeypatch, obj_keys):
 
     def reserve_write(keys, layout, is_temporary=False):
         reserved.append((list(keys), is_temporary))
-        return {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        objects = {key: MagicMock(get_size=MagicMock(return_value=10)) for key in keys}
+        return objects, dict.fromkeys(keys, 0)
 
     module.context.storage_manager.reserve_write.side_effect = reserve_write
     unfull_transfers: list[tuple[int, list, list]] = []

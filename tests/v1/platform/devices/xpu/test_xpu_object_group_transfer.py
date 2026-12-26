@@ -55,7 +55,6 @@ from lmcache.v1.platform.devices.xpu.cache_context import (  # noqa: E402
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )
-from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
 import lmcache.lmcache_native as lmcache_native  # noqa: E402
 
 pytestmark = [
@@ -115,7 +114,7 @@ def _make_context(name: str) -> tuple[XPUCacheContext, list[torch.Tensor]]:
         [_FakeIPCWrapper(t) for t in tensors],  # type: ignore[misc]
         lmcache_tokens_per_chunk=chunk_tokens,
     )
-    build_dma_contexts(ctx, no_l1)
+    build_dma_contexts(ctx, {})
     assert ctx.get_engine_kv_format(0) == expected_fmt
     return ctx, tensors
 
@@ -504,7 +503,7 @@ def _make_hybrid_context(
         engine_group_infos=groups,
         separate_object_groups=separate_object_groups,
     )
-    build_dma_contexts(ctx, no_l1)
+    build_dma_contexts(ctx, {})
     manager = ctx.kv_layer_groups_manager
     # The expectations below index kernel groups by engine group.
     assert [g.engine_group_idx for g in manager.kernel_groups] == list(range(6))
