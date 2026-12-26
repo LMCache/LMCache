@@ -52,12 +52,33 @@ from lmcache.v1.transport.errors import InvalidRequestError
 from .server_transfer import (
     TransferKey,
     TransferStrategy,
+    abort_shm_write,
     create_transfer_strategy,
 )
 
 logger = init_logger(__name__)
 
 _TRANSFER_OBSERVATION_TIMEOUT_SECONDS = 120.0
+_DEFAULT_SHM_WRITE_TTL_SECONDS = 600.0
+
+
+def _resolve_shm_write_ttl_seconds(storage_manager: Any) -> float:
+    """Return the minimum positive L1 write-lease TTL, or the 600s default."""
+    l1_managers_fn = getattr(storage_manager, "l1_managers", None)
+    if not callable(l1_managers_fn):
+        return _DEFAULT_SHM_WRITE_TTL_SECONDS
+    try:
+        managers = l1_managers_fn()
+    except Exception:
+        return _DEFAULT_SHM_WRITE_TTL_SECONDS
+    ttls: list[float] = []
+    if isinstance(managers, Iterable):
+        for manager in managers:
+            config = getattr(manager, "config", None)
+            ttl = getattr(config, "write_ttl_seconds", None)
+            if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ttl > 0:
+                ttls.append(float(ttl))
+    return min(ttls) if ttls else _DEFAULT_SHM_WRITE_TTL_SECONDS
 
 
 @dataclass
@@ -133,6 +154,10 @@ class EngineDrivenTransferModule(
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
         self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]] = {}
+        self._pending_shm_write_times: dict[TransferKey, float] = {}
+        self._shm_write_ttl_seconds = _resolve_shm_write_ttl_seconds(
+            self._ctx.storage_manager
+        )
         self._pending_shm_reads: dict[TransferKey, list[ObjectKey]] = {}
         self._pending_shm_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
@@ -193,6 +218,10 @@ class EngineDrivenTransferModule(
             pending = list(self._pending_transfers.values())
             self._pending_transfers.clear()
             self._unread_retrieve_pages.clear()
+        with self._pending_shm_lock:
+            self._pending_shm_writes.clear()
+            self._pending_shm_write_times.clear()
+            self._pending_shm_reads.clear()
         for event, _ in pending:
             self._publish_transfer_end(event, False)
 
@@ -329,6 +358,8 @@ class EngineDrivenTransferModule(
             stale_writes = [k for k in self._pending_shm_writes if k[0] == instance_id]
             stale_reads = [k for k in self._pending_shm_reads if k[0] == instance_id]
             write_owners = [self._pending_shm_writes.pop(k) for k in stale_writes]
+            for k in stale_writes:
+                self._pending_shm_write_times.pop(k, None)
             read_obj_keys = [self._pending_shm_reads.pop(k) for k in stale_reads]
 
         for owners in write_owners:
@@ -565,6 +596,9 @@ class EngineDrivenTransferModule(
             pending_reads=self._pending_shm_reads,
             pending_lock=self._pending_shm_lock,
             transfer_key_factory=self._make_transfer_key,
+            pending_write_times=self._pending_shm_write_times,
+            write_ttl_seconds=self._shm_write_ttl_seconds,
+            clock=lambda: time.monotonic(),
         )
         with self._lock:
             self._engine_driven_contexts[payload.instance_id] = entry
@@ -1173,12 +1207,14 @@ class EngineDrivenTransferModule(
         )
 
     def _cleanup_expired_transfer_observations(self) -> ThreadRunSummary:
-        """End observations older than 120 seconds without reclaiming transfers.
+        """End observations older than 120 seconds and expire stale SHM writes.
 
-        Expiry publishes a zero-volume END event independently of worker reaping
-        and heartbeats. Registrations and SHM reservations stay intact: workers
-        may still be accessing those buffers. A late commit finalizes storage
-        normally without publishing a second END event.
+        Observation expiry publishes a zero-volume END event independently of
+        worker reaping and heartbeats, leaving live SHM reservations intact
+        while their L1 write lease is still valid so a slow commit can still
+        succeed. Once an uncommitted SHM store PREPARE outlives the L1 write
+        lease TTL, its record in ``_pending_shm_writes`` is removed and its
+        staging reservation aborted rather than finalized via ``finish_write``.
         """
         now = time.monotonic()
         with self._lock:
@@ -1194,4 +1230,36 @@ class EngineDrivenTransferModule(
                 event.metadata["transfer_key"],
             )
             self._publish_transfer_end(event, False)
-        return ThreadRunSummary(success=True, message=f"expired={len(pending)}")
+
+        with self._pending_shm_lock:
+            expired_shm_keys = [
+                transfer_key
+                for transfer_key in self._pending_shm_writes
+                if (
+                    (prepared_at := self._pending_shm_write_times.get(transfer_key))
+                    is not None
+                    and now - prepared_at >= self._shm_write_ttl_seconds
+                )
+            ]
+            expired_shm_writes = [
+                self._pending_shm_writes.pop(transfer_key)
+                for transfer_key in expired_shm_keys
+            ]
+            for transfer_key in expired_shm_keys:
+                self._pending_shm_write_times.pop(transfer_key, None)
+        for transfer_key, owners in zip(
+            expired_shm_keys, expired_shm_writes, strict=True
+        ):
+            logger.warning(
+                "Expired abandoned SHM store reservation for instance %d "
+                "(request_id=%s) after write lease TTL (%.1fs)",
+                transfer_key[0],
+                transfer_key[1].request_id,
+                self._shm_write_ttl_seconds,
+            )
+            abort_shm_write(self._ctx.storage_manager, owners)
+
+        message = f"expired={len(pending)}"
+        if expired_shm_writes:
+            message = f"{message}, expired_shm_writes={len(expired_shm_writes)}"
+        return ThreadRunSummary(success=True, message=message)
