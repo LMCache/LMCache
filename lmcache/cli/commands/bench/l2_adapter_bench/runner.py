@@ -27,7 +27,7 @@ from lmcache.v1.memory_management import MemoryObj
 
 # Local
 from .data import wait_eventfd
-from .result import BenchResult
+from .result import BenchResult, _TransferResult
 
 # Logger callable type: takes a single string and prints / logs it.
 LogFn = Callable[[str], None]
@@ -144,13 +144,23 @@ def bench_store(
     objs_for_round: ObjProvider,
     log: LogFn,
 ) -> BenchResult:
-    """Benchmark ``submit_store_task``.
+    """Benchmark ``submit_store_task`` from first submit to last completion.
 
-    For each round, ``in_flight`` independent submits are issued; the
-    round duration is the wall-clock time from the first submit until
-    every submit of that round has completed.
+    Args:
+        adapter: L2 adapter under test.
+        in_flight: Number of concurrent submissions per round.
+        num_keys: Keys per submission.
+        data_size: Payload bytes per key.
+        rounds: Total rounds including warmup.
+        keys_for_round: Supplies one key batch per submission.
+        objs_for_round: Supplies matching memory objects for each batch.
+        log: Receives progress messages.
+
+    Returns:
+        Round statistics using bytes reported by completed store tasks
+        for throughput. Timed-out rounds are excluded from throughput.
     """
-    result = BenchResult(
+    result = _TransferResult(
         operation="Store",
         in_flight=in_flight,
         num_keys=num_keys,
@@ -191,6 +201,9 @@ def bench_store(
             continue
 
         result.round_durations.append(elapsed)
+        result.round_bytes_moved.append(
+            sum(task.bytes_transferred() for task in completed.values())
+        )
         result.success_counts.append(success_keys)
         log(
             f"  [Store] Round {r + 1}: {elapsed * 1000:.2f} ms, "
@@ -286,8 +299,13 @@ def bench_load(
     objs_for_round: ObjProvider,
     log: LogFn,
 ) -> BenchResult:
-    """Benchmark ``submit_load_task``."""
-    result = BenchResult(
+    """Benchmark ``submit_load_task`` with the same arguments as :func:`bench_store`.
+
+    Returns:
+        Round statistics using the number of loaded keys times their size
+        for throughput. Timed-out rounds are excluded from throughput.
+    """
+    result = _TransferResult(
         operation="Load",
         in_flight=in_flight,
         num_keys=num_keys,
@@ -329,6 +347,7 @@ def bench_load(
             continue
 
         result.round_durations.append(elapsed)
+        result.round_bytes_moved.append(total_loaded * data_size)
         result.success_counts.append(total_loaded)
         log(
             f"  [Load] Round {r + 1}: {elapsed * 1000:.2f} ms, "

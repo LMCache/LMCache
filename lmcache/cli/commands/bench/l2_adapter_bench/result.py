@@ -125,12 +125,19 @@ class BenchResult:
 
     @property
     def per_round_throughput_mbps(self) -> list[float]:
+        """Return MB/s for each completed round, or an empty list for lookup.
+
+        Store and load runners report zero for rounds that moved no bytes,
+        even if the adapter acknowledged every key.
+        """
         if self.data_size_bytes <= 0:
             return []
-        bytes_per_round = self.total_data_bytes_per_round
         out: list[float] = []
-        for d in self.round_durations:
-            if d <= 0:
+        for i, d in enumerate(self.round_durations):
+            bytes_per_round = self._bytes_for_round(i)
+            if bytes_per_round == 0:
+                out.append(0.0)
+            elif d <= 0:
                 out.append(float("inf"))
             else:
                 out.append((bytes_per_round / _MB) / d)
@@ -189,3 +196,18 @@ class BenchResult:
         if self.total_keys <= 0:
             return 0.0
         return self.total_success / self.total_keys
+
+    def _bytes_for_round(self, index: int) -> int:
+        """Use the configured payload for results without transfer measurements."""
+        return self.total_data_bytes_per_round
+
+
+@dataclass
+class _TransferResult(BenchResult):
+    """Store/load measurements with one byte count per completed duration."""
+
+    round_bytes_moved: list[int] = field(default_factory=list)
+
+    def _bytes_for_round(self, index: int) -> int:
+        """Return the measured payload for a completed round."""
+        return self.round_bytes_moved[index]

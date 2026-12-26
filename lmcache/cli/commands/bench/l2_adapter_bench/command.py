@@ -10,6 +10,7 @@ adapter benchmark.
 from __future__ import annotations
 
 # Standard
+from dataclasses import replace
 from typing import TYPE_CHECKING
 import argparse
 import os
@@ -17,11 +18,14 @@ import sys
 
 # First Party
 from lmcache.cli.commands.base import nonnegative_int, positive_int
+from lmcache.cli.commands.bench.l2_adapter_bench.result import (
+    BenchResult,
+    _TransferResult,
+)
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.cli.commands.base import BaseCommand
-    from lmcache.cli.commands.bench.l2_adapter_bench.result import BenchResult
 
 
 # ---------------------------------------------------------------------------
@@ -638,26 +642,29 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
 
 
 def _strip_warmup(result: "BenchResult", warmup: int) -> "BenchResult":
-    """Drop the leading *warmup* rounds from a BenchResult."""
-    # First Party
-    from lmcache.cli.commands.bench.l2_adapter_bench.result import BenchResult
+    """Exclude warmup attempts from the reported benchmark statistics.
 
-    # Timed-out rounds have no duration entry, so skip only completed warmup rounds.
+    Args:
+        result: Statistics for all attempted rounds.
+        warmup: Number of leading attempts to exclude, including timeouts.
+
+    Returns:
+        A copy with completed durations and transferred bytes kept in sync.
+    """
+    # Timed-out rounds have neither a duration nor a transfer measurement.
     warmup_timeouts = sum(result.round_timed_out[:warmup])
     warmup_completed = warmup - warmup_timeouts
 
-    return BenchResult(
-        operation=result.operation,
-        in_flight=result.in_flight,
-        num_keys=result.num_keys,
-        data_size_bytes=result.data_size_bytes,
+    measured = replace(
+        result,
         round_durations=result.round_durations[warmup_completed:],
         success_counts=result.success_counts[warmup:],
         timed_out_rounds=result.timed_out_rounds - warmup_timeouts,
         round_timed_out=result.round_timed_out[warmup:],
-        expected_max_hit_rate=result.expected_max_hit_rate,
-        expected_hit_count=result.expected_hit_count,
     )
+    if isinstance(measured, _TransferResult):
+        measured.round_bytes_moved = measured.round_bytes_moved[warmup_completed:]
+    return measured
 
 
 def _emit_l2_adapter_metrics(

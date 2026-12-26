@@ -236,3 +236,67 @@ def test_invalid_round_counts_are_usage_errors(
 
     assert exc_info.value.code == 2
     assert f"argument {option}:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("operation", ["store", "load"])
+def test_throughput_counts_only_transferred_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
+) -> None:
+    """A full warmup, a no-op and a half transfer yield 0 and 0.5 MB/s."""
+    adapter = Mock()
+    adapter.submit_store_task.side_effect = range(3)
+    adapter.submit_load_task.side_effect = range(3)
+    adapter.pop_completed_store_tasks.side_effect = [
+        {0: L2StoreResult(True, 2048)},
+        {1: L2StoreResult(True, 0)},
+        {2: L2StoreResult(True, 1024)},
+    ]
+    adapter.query_load_result.side_effect = [
+        Mock(popcount=Mock(return_value=count)) for count in (2, 0, 1)
+    ]
+    monkeypatch.setattr(
+        "lmcache.v1.distributed.l2_adapters.create_l2_adapter",
+        Mock(return_value=adapter),
+    )
+    runner = "lmcache.cli.commands.bench.l2_adapter_bench.runner"
+    monkeypatch.setattr(f"{runner}.wait_eventfd", Mock(return_value=True))
+    monkeypatch.setattr(
+        f"{runner}.time",
+        SimpleNamespace(perf_counter=Mock(side_effect=[0, 1 / 512] * 3)),
+    )
+
+    command = L2AdapterBenchCommand()
+    parser = argparse.ArgumentParser()
+    command.register(parser.add_subparsers())
+    output = tmp_path / "throughput.json"
+    args = parser.parse_args(
+        [
+            "l2",
+            "--l2-adapter",
+            '{"type":"mock","max_size_gb":0.01,"mock_bandwidth_gb":1}',
+            "--only",
+            operation,
+            "--num-keys",
+            "2",
+            "--in-flight",
+            "1",
+            "--data-size-kb",
+            "1",
+            "--rounds",
+            "2",
+            "--warmup-rounds",
+            "1",
+            "--quiet",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+    )
+    command.execute(args)
+
+    metrics = json.loads(output.read_text())["metrics"]["op_0"]
+    assert metrics["total_success"] == (4 if operation == "store" else 1)
+    assert metrics["throughput_min_mbps"] == 0
+    assert metrics["throughput_avg_mbps"] == 0.25
+    assert metrics["throughput_max_mbps"] == 0.5
