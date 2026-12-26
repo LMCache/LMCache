@@ -248,6 +248,13 @@ def _set_entry_points(
     )
 
 
+def test_lazy_l1_has_no_extra_gate_by_default() -> None:
+    """A plugin without a pin backend keeps the independent pinning prerequisite."""
+    spec = _ExternalDeviceSpec()
+    assert not spec.is_pin_supported
+    assert spec.supports_lazy_l1()
+
+
 def test_builtin_discovery_is_scoped_to_devices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -33,29 +33,66 @@ class _FakeAclRt:
         self,
         register_code: int = 0,
         unregister_codes: list[int] | None = None,
+        npu: "_FakeNpu | None" = None,
+        register_codes: dict[int, int] | None = None,
     ) -> None:
         """Record calls and replay the configured AscendCL status codes.
 
         Args:
-            register_code: Status code every ``host_register`` call returns.
+            register_code: Default status code for ``host_register``.
             unregister_codes: Status codes ``host_unregister`` returns in
                 order; the last one repeats once the list is exhausted.
+            npu: Optional fake NPU used to record the current device.
+            register_codes: Per-device status overrides for ``host_register``.
         """
         self.register_code = register_code
         self.unregister_codes = unregister_codes if unregister_codes else [0]
+        self.npu = npu
+        self.register_codes = register_codes or {}
         self.register_calls: list[tuple[int, int, int]] = []
         self.unregister_calls: list[int] = []
+        self.register_devices: list[int] = []
+        self.unregister_devices: list[int] = []
 
     def host_register(self, ptr: int, size: int, flags: int) -> tuple[int, int]:
         """Record and emulate ``acl.rt.host_register``."""
         self.register_calls.append((ptr, size, flags))
+        if self.npu is not None:
+            self.register_devices.append(self.npu.current)
+            return 0xDEAD0000, self.register_codes.get(
+                self.npu.current, self.register_code
+            )
         return 0xDEAD0000, self.register_code
 
     def host_unregister(self, ptr: int) -> int:
         """Record and emulate ``acl.rt.host_unregister``."""
         self.unregister_calls.append(ptr)
+        if self.npu is not None:
+            self.unregister_devices.append(self.npu.current)
         index = min(len(self.unregister_calls), len(self.unregister_codes)) - 1
         return self.unregister_codes[index]
+
+
+class _FakeNpu:
+    """Stateful ``torch.npu`` double for multi-device pinning tests."""
+
+    def __init__(self, count: int, current: int = 0) -> None:
+        self.count = count
+        self.current = current
+        self.set_calls: list[int] = []
+
+    def is_available(self) -> bool:
+        return True
+
+    def device_count(self) -> int:
+        return self.count
+
+    def current_device(self) -> int:
+        return self.current
+
+    def set_device(self, device: int) -> None:
+        self.current = device
+        self.set_calls.append(device)
 
 
 def _install_acl_rt(
@@ -74,6 +111,7 @@ def _install_fake_npu(monkeypatch: pytest.MonkeyPatch) -> None:
         "npu",
         SimpleNamespace(
             is_available=lambda: True,
+            device_count=lambda: 1,
             current_device=lambda: 0,
             set_device=lambda device: None,
         ),
@@ -84,13 +122,68 @@ def _install_fake_npu(monkeypatch: pytest.MonkeyPatch) -> None:
 def _make_backend(
     monkeypatch: pytest.MonkeyPatch,
     rt: Any = "default",
+    npu: _FakeNpu | None = None,
 ) -> NpuPinMemoryBackend:
     """Build a backend against the fake ``acl``/``torch.npu`` seams."""
     if rt == "default":
         rt = _FakeAclRt()
     _install_acl_rt(monkeypatch, rt)
-    _install_fake_npu(monkeypatch)
+    if npu is None:
+        _install_fake_npu(monkeypatch)
+    else:
+        monkeypatch.setattr(torch, "npu", npu, raising=False)
     return NpuPinMemoryBackend()
+
+
+def test_pin_registers_all_visible_devices_and_unpins_in_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy MAPPED registration covers each device and restores the caller."""
+    npu = _FakeNpu(count=3, current=2)
+    rt = _FakeAclRt(npu=npu)
+    backend = _make_backend(monkeypatch, rt, npu)
+
+    ptr, size = 2 * PAGE + 0xABC, PAGE
+    assert backend.pin_memory(ptr, size) is True
+    assert rt.register_calls == [
+        (2 * PAGE, 2 * PAGE, 0),
+        (2 * PAGE, 2 * PAGE, 0),
+        (2 * PAGE, 2 * PAGE, 0),
+    ]
+    assert rt.register_devices == [0, 1, 2]
+    assert npu.current == 2
+
+    assert backend.unpin_memory(ptr) is True
+    assert rt.unregister_calls == [2 * PAGE, 2 * PAGE, 2 * PAGE]
+    assert rt.unregister_devices == [0, 1, 2]
+    assert npu.current == 2
+
+
+def test_pin_skips_already_registered_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 507910 duplicate is not owned and is not unregistered."""
+    npu = _FakeNpu(count=2)
+    rt = _FakeAclRt(npu=npu, register_codes={1: 507910})
+    backend = _make_backend(monkeypatch, rt, npu)
+
+    assert backend.pin_memory(PAGE, PAGE) is True
+    assert backend.unpin_memory(PAGE) is True
+    assert rt.unregister_devices == [0]
+
+
+def test_pin_rolls_back_on_later_device_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later context failure unregisters earlier successful contexts."""
+    npu = _FakeNpu(count=3, current=2)
+    rt = _FakeAclRt(npu=npu, register_codes={1: 12345})
+    backend = _make_backend(monkeypatch, rt, npu)
+
+    assert backend.pin_memory(PAGE, PAGE) is False
+    assert rt.unregister_devices == [0]
+    assert npu.current == 2
+    assert backend.unpin_memory(PAGE) is True
 
 
 def test_device_spec_registers_npu_pin_backend() -> None:
@@ -131,7 +224,7 @@ def test_failed_unregister_keeps_region_for_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed unregistration stays undoable instead of being dropped."""
-    rt = _FakeAclRt(unregister_codes=[507911, 0])
+    rt = _FakeAclRt(unregister_codes=[507899, 0])
     backend = _make_backend(monkeypatch, rt)
     backend.pin_memory(PAGE, PAGE)
 
@@ -296,6 +389,62 @@ def test_ctypes_fallback_used_when_acl_module_missing(
 
     assert backend.unpin_memory(PAGE) is True
     assert unregister.call_args.args[0].value == PAGE
+
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 2, raising=False)
+    assert backend.supports_lazy_l1() is True
+    assert backend.is_pin_supported
+
+
+def test_lazy_gate_does_not_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checking lazy support does not issue a registration."""
+    rt = _FakeAclRt()
+    backend = _make_backend(monkeypatch, rt)
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 2, raising=False)
+    assert backend.supports_lazy_l1()
+    assert not rt.register_calls
+
+
+@pytest.mark.parametrize(
+    ("lazy", "expect_lazy"),
+    [
+        (True, True),
+        (False, False),
+    ],
+)
+def test_l1_allocator_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    lazy: bool,
+    expect_lazy: bool,
+) -> None:
+    """Exercise the factory through the NPU spec without allocating a real pool."""
+    # First Party
+    from lmcache.v1.distributed import config as config_module
+    from lmcache.v1.distributed.memory_manager import l1_memory_manager as factory
+
+    rt = _FakeAclRt()
+    _install_acl_rt(monkeypatch, rt)
+    _install_fake_npu(monkeypatch)
+    spec = NpuDeviceSpec()
+    monkeypatch.setattr(config_module, "current_device_spec", spec)
+    monkeypatch.setattr(factory, "current_device_spec", spec)
+    config = config_module.L1MemoryManagerConfig(
+        size_in_bytes=64 << 20, use_lazy=lazy, shm_name="existing"
+    )
+    lazy_alloc, eager_alloc, unlink = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(factory, "LazyMemoryAllocator", lazy_alloc)
+    monkeypatch.setattr(factory, "MixedMemoryAllocator", eager_alloc)
+    monkeypatch.setattr(factory, "_unlink_stale_shm", unlink)
+
+    allocator = factory.create_memory_allocator(config)
+    assert allocator is (lazy_alloc if expect_lazy else eager_alloc).return_value
+    assert config.use_lazy is lazy and config.shm_name == "existing"
+    if lazy:
+        unlink.assert_not_called()
+    else:
+        assert not rt.register_calls
+        assert eager_alloc.call_args.kwargs["shm_name"] == "lmcache_l1_pool_existing"
 
 
 @pytest.mark.npu

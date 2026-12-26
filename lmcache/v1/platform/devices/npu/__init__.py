@@ -59,6 +59,12 @@ class NpuDeviceSpec(DeviceSpec):
     def pin_memory_backend(self) -> type[PinMemoryBackend] | None:
         return NpuPinMemoryBackend
 
+    def supports_lazy_l1(self) -> bool:
+        """Check whether lazy host registration is available on NPUs."""
+        backend = self._get_pin_backend()
+        assert isinstance(backend, NpuPinMemoryBackend)
+        return backend.supports_lazy_l1()
+
     @property
     def ipc_wrapper_cls(self) -> "type[NpuIPCWrapper]":
         """Plane-aggregating KV-cache IPC wrapper for Ascend."""

@@ -296,6 +296,14 @@ class DeviceSpec:
         """
         return self._get_pin_backend().unpin_memory(ptr)
 
+    def supports_lazy_l1(self) -> bool:
+        """Return whether the platform permits lazy L1 beyond basic pin support.
+
+        Pinning is checked separately. Platforms have no additional restrictions
+        unless they override this method.
+        """
+        return True
+
     @property
     def is_pin_supported(self) -> bool:
         """Whether the current platform supports memory pinning."""

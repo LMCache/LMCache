@@ -21,6 +21,10 @@ logger = init_logger(__name__)
 #: value.
 _ACL_HOST_REGISTER_MAPPED = 0
 
+#: AscendCL status codes for duplicate/already-unregistered host ranges.
+_ACL_HOST_MEMORY_ALREADY_REGISTERED = 507910
+_ACL_HOST_MEMORY_NOT_REGISTERED = 507911
+
 _ACL_SUCCESS = 0
 
 try:
@@ -141,7 +145,7 @@ def _bind_libascendcl(paths: list[str]) -> ctypes.CDLL | None:
     return None
 
 
-def _load_libascendcl() -> _AclRuntime | None:
+def _load_libascendcl() -> _LibascendclRuntime | None:
     """Load ``libascendcl`` via ctypes as an ``acl.rt``-shaped fallback.
 
     The :func:`ctypes.util.find_library` probe forks ``ldconfig`` and is
@@ -193,7 +197,12 @@ def _torch_npu_available() -> bool:
 
 
 class NpuPinMemoryBackend(PinMemoryBackend):
-    """Pin host memory for NPU DMA via AscendCL ``aclrtHostRegister``.
+    """Pin host memory for NPU DMA via AscendCL host registration.
+
+    Each range is registered with ``aclrtHostRegister(MAPPED)`` on every
+    visible device context, and unregistered on the same contexts. This
+    makes a shared host arena usable by all visible NPUs without relying on
+    a single context's registration being global.
 
     AscendCL requires a page-aligned ``ptr`` and a page-multiple ``size``,
     so registrations are widened to whole pages and keyed by the caller's
@@ -212,7 +221,7 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         ``libascendcl`` via ctypes) is skipped when it is absent. Probing
         here keeps :attr:`is_pin_supported` accurate before the first pin.
         """
-        self._registered_bases: dict[int, int] = {}
+        self._registrations: dict[int, tuple[int, list[int]]] = {}
         self._tls = threading.local()
         if _torch_npu_available():
             self._rt: _AclRuntime | None = _load_acl_rt() or _load_libascendcl()
@@ -267,14 +276,125 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         self._tls.ensured = True
         return True
 
+    def _pin_all_devices(self, ptr: int, base: int, reg_size: int) -> bool:
+        """Register ``base`` for every visible NPU context with MAPPED."""
+        rt = self._rt
+        if rt is None:
+            return False
+        # Third Party
+        import torch
+
+        npu = getattr(torch, "npu", None)
+        if npu is None:
+            return False
+        try:
+            device_count = int(npu.device_count())
+            previous_device = int(npu.current_device())
+        except Exception as exc:
+            logger.warning(
+                "NpuPinMemoryBackend: cannot enumerate NPU devices for "
+                "host pinning: %r",
+                exc,
+            )
+            return False
+        if device_count <= 0:
+            return False
+
+        registered_devices: list[int] = []
+        try:
+            for device in range(device_count):
+                npu.set_device(device)
+                _, ret = rt.host_register(base, reg_size, _ACL_HOST_REGISTER_MAPPED)
+                ret = int(ret)
+                if ret == _ACL_SUCCESS:
+                    registered_devices.append(device)
+                elif ret == _ACL_HOST_MEMORY_ALREADY_REGISTERED:
+                    continue
+                else:
+                    logger.warning(
+                        "aclrtHostRegister failed: ptr=%#x base=%#x size=%d "
+                        "device=%d ret=%d; rolling back",
+                        ptr,
+                        base,
+                        reg_size,
+                        device,
+                        ret,
+                    )
+                    self._rollback_registrations(rt, npu, base, registered_devices)
+                    return False
+            if not registered_devices:
+                logger.warning(
+                    "aclrtHostRegister registered no device context for "
+                    "ptr=%#x base=%#x size=%d",
+                    ptr,
+                    base,
+                    reg_size,
+                )
+                return False
+            self._registrations[ptr] = (base, registered_devices)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "aclrtHostRegister failed for ptr=%#x size=%d: %s",
+                ptr,
+                reg_size,
+                exc,
+            )
+            self._rollback_registrations(rt, npu, base, registered_devices)
+            return False
+        finally:
+            try:
+                npu.set_device(previous_device)
+            except Exception as exc:
+                logger.warning(
+                    "NpuPinMemoryBackend: failed to restore NPU device %d "
+                    "after host pinning: %r",
+                    previous_device,
+                    exc,
+                )
+
+    def _rollback_registrations(
+        self,
+        rt: _AclRuntime,
+        npu: object,
+        base: int,
+        devices: list[int],
+    ) -> None:
+        """Best-effort unregistration of partially completed host pins."""
+        for device in reversed(devices):
+            try:
+                npu.set_device(device)  # type: ignore[attr-defined]
+                ret = int(rt.host_unregister(base))
+                if ret not in (
+                    _ACL_SUCCESS,
+                    _ACL_HOST_MEMORY_NOT_REGISTERED,
+                ):
+                    logger.warning(
+                        "NpuPinMemoryBackend: rollback aclrtHostUnregister "
+                        "failed for base=%#x device=%d ret=%d",
+                        base,
+                        device,
+                        ret,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "NpuPinMemoryBackend: rollback unregister failed for "
+                    "base=%#x device=%d: %r",
+                    base,
+                    device,
+                    exc,
+                )
+
     def pin_memory(self, ptr: int, size: int, flags: int = 0) -> bool:
         """Page-lock ``[ptr, ptr + size)`` for async NPU DMA.
+
+        The range is registered with ``aclrtHostRegister(MAPPED)`` on every
+        visible device context so each card can use the shared host arena.
 
         Args:
             ptr: Raw host pointer to the memory region.
             size: Region size in bytes.
-            flags: Unused; AscendCL's only register type is
-                ``ACL_HOST_REGISTER_MAPPED``.
+            flags: Unused for the NPU backend.
 
         Returns:
             True if registration succeeded, False otherwise (callers degrade
@@ -288,25 +408,73 @@ class NpuPinMemoryBackend(PinMemoryBackend):
 
         base = round_down(ptr, _PAGE_SIZE)
         reg_size = round_up(size + (ptr - base), _PAGE_SIZE)
+        return self._pin_all_devices(ptr, base, reg_size)
+
+    def _unpin_all_devices(self, ptr: int, base: int, devices: list[int]) -> bool:
+        """Unregister host registrations on their owning device contexts."""
+        rt = self._rt
+        if rt is None:
+            return False
+        # Third Party
+        import torch
+
+        npu = getattr(torch, "npu", None)
+        if npu is None:
+            return False
         try:
-            _, ret = rt.host_register(base, reg_size, _ACL_HOST_REGISTER_MAPPED)
+            previous_device = int(npu.current_device())
         except Exception as exc:
             logger.warning(
-                "aclrtHostRegister failed for ptr=%#x size=%d: %s", ptr, size, exc
+                "NpuPinMemoryBackend: cannot get current NPU device for unpinning: %r",
+                exc,
             )
             return False
-        if ret != _ACL_SUCCESS:
-            logger.warning(
-                "aclrtHostRegister failed: ptr=%#x base=%#x size=%d ret=%d; "
-                "D2H/H2D will be synchronous",
-                ptr,
-                base,
-                reg_size,
-                ret,
-            )
-            return False
-        self._registered_bases[ptr] = base
-        return True
+
+        remaining = list(devices)
+        failed = False
+        try:
+            for device in list(devices):
+                try:
+                    npu.set_device(device)
+                    ret = int(rt.host_unregister(base))
+                except Exception as exc:
+                    logger.warning(
+                        "aclrtHostUnregister failed for ptr=%#x base=%#x device=%d: %s",
+                        ptr,
+                        base,
+                        device,
+                        exc,
+                    )
+                    failed = True
+                    continue
+                if ret in (_ACL_SUCCESS, _ACL_HOST_MEMORY_NOT_REGISTERED):
+                    if device in remaining:
+                        remaining.remove(device)
+                else:
+                    logger.warning(
+                        "aclrtHostUnregister failed: ptr=%#x base=%#x device=%d ret=%d",
+                        ptr,
+                        base,
+                        device,
+                        ret,
+                    )
+                    failed = True
+        finally:
+            try:
+                npu.set_device(previous_device)
+            except Exception as exc:
+                logger.warning(
+                    "NpuPinMemoryBackend: failed to restore NPU device %d "
+                    "after unpinning: %r",
+                    previous_device,
+                    exc,
+                )
+                failed = True
+        if remaining:
+            self._registrations[ptr] = (base, remaining)
+        else:
+            self._registrations.pop(ptr, None)
+        return not failed
 
     def unpin_memory(self, ptr: int) -> bool:
         """Unregister a previously pinned region.
@@ -325,21 +493,14 @@ class NpuPinMemoryBackend(PinMemoryBackend):
         rt = self._rt
         if rt is None:
             return False
-        base = self._registered_bases.get(ptr)
-        if base is None:
+        record = self._registrations.get(ptr)
+        if record is None:
             return True
-        try:
-            ret = rt.host_unregister(base)
-        except Exception as exc:
-            logger.warning("aclrtHostUnregister failed for ptr=%#x: %s", ptr, exc)
-            return False
-        if ret != _ACL_SUCCESS:
-            logger.warning(
-                "aclrtHostUnregister failed: ptr=%#x base=%#x ret=%d", ptr, base, ret
-            )
-            return False
-        del self._registered_bases[ptr]
-        return True
+        return self._unpin_all_devices(ptr, record[0], record[1])
+
+    def supports_lazy_l1(self) -> bool:
+        """Return whether lazy host registration is available on this NPU."""
+        return self.is_pin_supported
 
     @property
     def is_pin_supported(self) -> bool:

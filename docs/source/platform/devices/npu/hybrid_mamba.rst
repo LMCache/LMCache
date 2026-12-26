@@ -86,7 +86,7 @@ the version you run.
 
    lmcache server \
        --chunk-size 896 \
-       --eviction-policy LRU
+       --eviction-policy LRU --no-l1-use-lazy
 
 .. code-block:: bash
 
