@@ -301,3 +301,31 @@ class TestUpdateTableIdNumba:
         vals = np.empty(0, dtype=np.int64)
         update_table_id_numba(hashes, table, vals)
         assert all(v == -1 for v in table)
+
+
+class TestPackTokenIdsNumpyFastPath:
+    def test_ndarray_matches_list_and_slices(self) -> None:
+        from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
+
+        for dtype in (np.int32, np.int64, np.uint32, np.uint64):
+            arr = np.array([0, 1, 255, 65535, 151935, 0x7FFFFFFF], dtype=dtype)
+            lst = arr.tolist()
+            assert pack_token_ids(arr) == pack_token_ids(lst)
+            assert pack_token_ids(arr, 1, 5) == pack_token_ids(lst, 1, 5)
+            assert unpack_token_ids(pack_token_ids(arr)) == lst
+
+    def test_ndarray_overflow_raises(self) -> None:
+        from lmcache.v1.common.token_codec import pack_token_ids
+
+        for bad in (
+            np.array([-1, 2], dtype=np.int64),
+            np.array([1, 0x100000000], dtype=np.int64),
+            np.array([1, 0x100000000], dtype=np.uint64),
+        ):
+            with pytest.raises(OverflowError):
+                pack_token_ids(bad)
+
+    def test_ndarray_empty(self) -> None:
+        from lmcache.v1.common.token_codec import pack_token_ids
+
+        assert pack_token_ids(np.empty(0, dtype=np.int64)) == b""
