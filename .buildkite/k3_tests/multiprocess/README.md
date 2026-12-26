@@ -36,6 +36,37 @@ LMCACHE_REQUEST_TRANSPORT=grpc \
 
 CI runs every workload with `grpc`, which uses `grpc://` connector addresses.
 
+## vLLM benchmark reproducibility
+
+`vllm_bench` uses `RANDOM_SEED=0` by default so retries of one build generate
+the same requests. Set `RANDOM_SEED=<integer>` on a Buildkite build to override
+it. The weekly orchestrator forwards the top-level `env` object from
+`.buildkite/k3_tests/weekly/manifest.json` to each Buildkite build, so adding
+`"RANDOM_SEED": "777"` there selects that seed for a weekly run. One build
+accepts one integer and uses it for both baseline and LMCache; use separate
+builds for a multi-seed sweep rather than a comma-separated value.
+
+At exit, after result verification and any enabled cache-hit replay check,
+the workload writes `ci_results_<build>/vllm_bench/manifest.json` alongside
+the raw result JSON. The artifact paths below `ci_results_*/vllm_bench/`
+include it. Its `inputs`,
+`versions`, `checkout_sha`, `results`, and `verdict` record the attempt even
+when verification fails. `comparison.slowdown_percent` is null whenever no
+percentage could be computed; `comparison.comparison_error` then contains a
+stable reason such as `missing_baseline_result`, `invalid_lmcache_result`,
+`missing_baseline_throughput`, `zero_baseline_throughput`, or
+`baseline_disabled` for `LAUNCH_BASELINE=false`. A computed percentage has a
+null `comparison_error`, including when the 5% threshold fails. Non-finite
+throughput is reported as `invalid_<side>_throughput`; its summarized result
+value is null so the manifest remains strict JSON (`allow_nan=False`).
+`failure.stage` and `failure.reason` are null on PASS and identify the failed
+phase otherwise, including an early benchmark-command exit or cache-hit
+replay. An EXIT trap writes the final FAIL manifest, and the next attempt
+removes stale results before running. A process killed with `SIGKILL`, including
+a hard Buildkite timeout, cannot run the trap and therefore may leave no final
+manifest. These diagnostics do not change the throughput limit or the
+token/completed checks.
+
 ## vLLM sleep mode
 
 `sleep_mode` covers vLLM's sleep and wake-up on the extensible KV cache, which
