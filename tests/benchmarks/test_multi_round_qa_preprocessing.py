@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# Standard
+from pathlib import Path
+from types import ModuleType
 import json
 import runpy
 import sys
-from pathlib import Path
-from types import ModuleType
 
+# Third Party
 import pytest
 
 
