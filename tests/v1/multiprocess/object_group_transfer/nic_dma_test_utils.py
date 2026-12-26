@@ -190,8 +190,10 @@ class FakeCacheContext:
         self._own = self._slots(max_batch_size, 1)
         self._attached: dict[Any, Any] = {}
 
-    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
-        staging = self._slots(slots, alignment)
+    def allocate_dma_staging(
+        self, slots: int, alignment: int = 1, *, buffer_alignment: int = 1
+    ) -> SlotStaging:
+        staging = self._slots(slots, alignment, buffer_alignment=buffer_alignment)
         self.allocated.append(staging)
         return staging
 
@@ -219,13 +221,16 @@ class FakeCacheContext:
     def close(self) -> None:
         self.close_dma_contexts()
 
-    def _slots(self, slots: int, alignment: int) -> SlotStaging:
+    def _slots(
+        self, slots: int, alignment: int, *, buffer_alignment: int = 1
+    ) -> SlotStaging:
         return SlotStaging(
             [(torch.Size([CHUNK_BYTES]), torch.uint8)],
             [[0]],
             self.device,
             slots,
             alignment,
+            buffer_alignment=buffer_alignment,
         )
 
 

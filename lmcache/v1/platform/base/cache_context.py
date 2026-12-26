@@ -214,7 +214,9 @@ class BaseCacheContext(ABC):
         """
         return None
 
-    def allocate_dma_staging(self, slots: int, alignment: int = 1) -> SlotStaging:
+    def allocate_dma_staging(
+        self, slots: int, alignment: int = 1, buffer_alignment: int = 1
+    ) -> SlotStaging:
         """Allocate staging slots for a DMA that does not share the context's.
 
         Args:
@@ -222,9 +224,14 @@ class BaseCacheContext(ABC):
                 context's own slots.
             alignment: Byte boundary each object group starts on, e.g. 4096
                 for page-aligned I/O. 1 packs them with no padding.
+            buffer_alignment: Positive byte alignment for the base address
+                and total size. Does not change the spacing of object groups.
 
         Returns:
             The slots, in one allocation the DMA may register with its driver.
+
+        Raises:
+            ValueError: If buffer_alignment is not positive.
         """
         manager = self.kv_layer_groups_manager
         return SlotStaging(
@@ -236,6 +243,7 @@ class BaseCacheContext(ABC):
             self.device,
             slots,
             alignment,
+            buffer_alignment=buffer_alignment,
         )
 
     def create_dma_stream(self) -> Any:

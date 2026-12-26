@@ -6,6 +6,7 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING
+import math
 
 # Third Party
 import torch
@@ -25,6 +26,7 @@ class SlotStaging:
         device: torch.device,
         slots: int,
         alignment: int = 1,
+        buffer_alignment: int = 1,
     ) -> None:
         """
         Args:
@@ -34,7 +36,14 @@ class SlotStaging:
             slots: Number of slots.
             alignment: Byte boundary each object group starts on, e.g. 4096
                 for page-aligned I/O. 1 packs them with no padding.
+            buffer_alignment: Positive byte alignment for the base address
+                and total size. Does not change the spacing of object groups.
+
+        Raises:
+            ValueError: If buffer_alignment is not positive.
         """
+        if buffer_alignment < 1:
+            raise ValueError("buffer_alignment must be positive")
         self._slots = slots
         self._kernel_group_views = list(kernel_group_views)
         # (slot, kernel group) and (slot, object group) -> (offset, bytes).
@@ -58,10 +67,11 @@ class SlotStaging:
                     start,
                     offset - start,
                 )
-        size = -(-offset // alignment) * alignment
-        # Over-allocated, so an aligned view of size bytes fits.
-        storage = torch.empty(size + alignment - 1, dtype=torch.uint8, device=device)
-        first = -storage.data_ptr() % alignment
+        # Align the buffer base and size without changing object group offsets.
+        boundary = math.lcm(alignment, buffer_alignment)
+        size = -(-offset // boundary) * boundary
+        storage = torch.empty(size + boundary - 1, dtype=torch.uint8, device=device)
+        first = -storage.data_ptr() % boundary
         self._buffer = storage[first : first + size]
 
     @property

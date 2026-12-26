@@ -14,6 +14,7 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
+from lmcache.v1.gpu_connector._gds_backends import available_backends
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
@@ -183,6 +184,9 @@ class MPServerConfig:
 
     server_modules: list[ExtServerModuleSpec] = field(default_factory=list)
     """Out-of-tree ``DiscoverableModule`` classes to import explicitly."""
+
+    file_dma_backend: str = "cufile"
+    """GDS backend for STORAGE shadow reads, independent of the GDS L1 slab."""
 
     @property
     def enable_dedup_content(self) -> bool:
@@ -544,6 +548,14 @@ def add_mp_server_args(
         "Default is 'default'.",
     )
     mp_group.add_argument(
+        "--file-dma-backend",
+        type=str,
+        default=MPServerConfig.file_dma_backend,
+        choices=["auto", *available_backends()],
+        help="GDS backend for files borrowed through a storage shadow L1. "
+        "It must support regular files. Default is '%(default)s'.",
+    )
+    mp_group.add_argument(
         "--supported-transfer-mode",
         type=str,
         default="lmcache_driven",
@@ -744,6 +756,7 @@ def parse_args_to_mp_server_config(
         enable_dedup_content_kv=args.enable_dedup_content_kv,
         enable_blend_reorder=args.enable_blend_reorder,
         supported_transfer_mode=args.supported_transfer_mode,
+        file_dma_backend=args.file_dma_backend,
         isolated_ipc=args.isolated_ipc,
         runtime_plugin_config=RuntimePluginConfig(
             locations=(args.runtime_plugin_locations or []),
