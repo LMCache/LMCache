@@ -56,6 +56,16 @@ def pack_token_ids(
     """
     if end is None:
         end = len(token_ids)
+    if (
+        isinstance(token_ids, np.ndarray)
+        and token_ids.ndim == 1
+        and np.issubdtype(token_ids.dtype, np.integer)
+    ):
+        tokens = token_ids[start:end]
+        if tokens.dtype != np.uint32 and tokens.size:
+            if int(tokens.min()) < 0 or int(tokens.max()) > 0xFFFFFFFF:
+                raise OverflowError("LMCache token IDs must fit in uint32")
+        return tokens.astype(">u4", copy=False).tobytes()
     if isinstance(token_ids, array.array):
         if token_ids.typecode == "q":
             tokens = np.asarray(token_ids)[start:end]
