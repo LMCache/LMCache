@@ -26,6 +26,8 @@ See ``docs/design/v1/mp_coordinator/ingest.md``.
 """
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 import asyncio
@@ -133,7 +135,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
     ) -> None:
         try:
             # Third Party
-            from confluent_kafka import Consumer, KafkaException
+            from confluent_kafka import Consumer, KafkaError, KafkaException
         except ImportError as e:
             raise ImportError(
                 "The Kafka cache-event source needs confluent-kafka: "
@@ -143,16 +145,27 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._topic = config.topic
         self._position = position
         self._kafka_exception: type[Exception] = KafkaException
+        self._partition_eof_code = KafkaError._PARTITION_EOF
         # Counts written by the poll thread; unread_records is computed when
         # stats() is read.
         self._stats = KafkaSourceStats()
         # Replaced whole by each assignment, never changed in place.
         self._assigned: list["TopicPartition"] = []
+        # The health loop samples a fixed replay boundary from broker watermarks.
+        # Polling and ingestion never wait for that boundary.
+        self._assignment_epoch = 0
+        self._replay_assignment: list["TopicPartition"] | None = None
+        self._replay_bounds: dict[int, tuple[int, int]] = {}
+        # Partition EOFs confirmed by the consumer for the current assignment.
+        # They close offset gaps left by compaction without a low-watermark move.
+        self._assignment_lock = threading.Lock()
+        self._eof_offsets: dict[tuple[str, int], int] = {}
         self._consumer = Consumer(
             {
                 "bootstrap.servers": config.bootstrap_servers,
                 "group.id": config.group_id,
                 "client.id": "lmcache-coordinator",
+                "enable.partition.eof": True,
                 "auto.offset.reset": "earliest",
                 # The checkpoint is the cursor. A committed offset would
                 # be a second one, advancing on its own timer, and a
@@ -216,6 +229,92 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             next_offsets=self._next_offsets(),
         )
 
+    @property
+    def assignment_epoch(self) -> int:
+        """Return a counter that increases whenever the partition assignment changes.
+
+        The health loop uses this to notice a rebalance and check replay again
+        for the new assignment.
+        """
+        return self._assignment_epoch
+
+    @contextmanager
+    def assignment_guard(self) -> Iterator[int]:
+        """Keep an assignment stable while the health loop applies replay cleanup.
+
+        The poll thread publishes a new assignment under the same lock before
+        it can ingest from it. Keep broker calls and awaits outside this guard.
+        """
+        with self._assignment_lock:
+            yield self._assignment_epoch
+
+    def initial_replay_caught_up(self) -> bool:
+        """Check whether the assigned partitions reached a sampled end offset.
+
+        Called by the health loop. Use a fixed end so events written during
+        recovery do not extend the wait for the retained backlog. If retention
+        removes a sampled range before it is read, or a confirmed partition EOF
+        reaches the sampled end, there is nothing left to replay for that
+        partition.
+        """
+        with self._assignment_lock:
+            assigned = self._assigned
+            eof_offsets = dict(self._eof_offsets)
+        if not assigned:
+            return False
+        if assigned is not self._replay_assignment:
+            self._replay_assignment = assigned
+            self._replay_bounds.clear()
+
+        caught_up = True
+        for partition in assigned:
+            partition_id = partition.partition
+            next_offset = self._position.next_offset(partition.topic, partition_id)
+            bounds = self._replay_bounds.get(partition_id)
+            cached = bounds is not None
+            if bounds is None:
+                try:
+                    low, high = self._consumer.get_watermark_offsets(
+                        partition, timeout=_POLL_TIMEOUT_SECONDS, cached=False
+                    )
+                except self._kafka_exception:
+                    caught_up = False
+                    continue
+                if high < 0:
+                    caught_up = False
+                    continue
+                bounds = (low, high)
+                self._replay_bounds[partition_id] = bounds
+
+            start, end = bounds
+            if start == end:
+                # The partition had no retained records at the boundary.
+                continue
+            if next_offset is not None and next_offset >= end:
+                continue
+            if eof_offsets.get((partition.topic, partition_id), -1) >= end:
+                # Compaction can remove the tail without moving the low
+                # watermark. A confirmed EOF at or past the sampled end means
+                # the consumer will not deliver anything else below it.
+                continue
+            if not cached:
+                caught_up = False
+                continue
+            # The cached end can fall out of retention before the poll thread
+            # reads it. Refresh the low watermark to see if the sampled range is
+            # gone instead of waiting for an offset that can no longer arrive.
+            try:
+                low, _ = self._consumer.get_watermark_offsets(
+                    partition, timeout=_POLL_TIMEOUT_SECONDS, cached=False
+                )
+            except self._kafka_exception:
+                caught_up = False
+                continue
+            if low < end:
+                caught_up = False
+        with self._assignment_lock:
+            return caught_up and assigned is self._assigned
+
     # -- Poll thread -----------------------------------------------------------
 
     def _on_assign(
@@ -246,7 +345,12 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             )
             partition.offset = OFFSET_BEGINNING if next_offset is None else next_offset
         consumer.assign(partitions)
-        self._assigned = list(partitions)
+        # Publish the new assignment and invalidate its predecessor's EOFs
+        # together, before the poll thread can deliver any new records.
+        with self._assignment_lock:
+            self._eof_offsets.clear()
+            self._assigned = list(partitions)
+            self._assignment_epoch += 1
         self._stats.partitions_assigned = len(partitions)
         logger.info(
             "Kafka ingest assigned %d partition(s): %s",
@@ -263,6 +367,15 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
                 continue
             error = message.error()
             if error is not None:
+                code = error.code() if callable(getattr(error, "code", None)) else None
+                if code == self._partition_eof_code:
+                    eof_offset = message.offset()
+                    if eof_offset is not None:
+                        with self._assignment_lock:
+                            self._eof_offsets[
+                                (message.topic(), message.partition())
+                            ] = eof_offset
+                    continue
                 logger.warning(
                     "Kafka cache-event consumer error on topic %s: %s",
                     self._topic,

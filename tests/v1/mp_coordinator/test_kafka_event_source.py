@@ -2,8 +2,11 @@
 """Tests for the coordinator's Kafka cache-event source."""
 
 # Standard
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
+from types import SimpleNamespace
 import asyncio
+import threading
 import time
 
 # Third Party
@@ -32,12 +35,17 @@ from lmcache.v1.mp_coordinator.ingest.kafka_event_source import (
 from lmcache.v1.mp_coordinator.ingest.stream_position import StreamPosition
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
+import lmcache.v1.mp_coordinator.app as coordinator_app
 import lmcache.v1.mp_coordinator.ingest.kafka_event_source as kafka_event_source
 
 # Local
 from .fake_kafka import (
     FakeKafkaBroker,
     FakeKafkaConsumer,
+    FakeKafkaError,
+    FakeKafkaMessage,
+    FakeKafkaRecord,
+    FakeTopicPartition,
     install_fake_confluent_kafka,
     uninstall_confluent_kafka,
 )
@@ -464,6 +472,7 @@ def test_kafka_source_configures_resumable_consumer(
         "bootstrap.servers": _BOOTSTRAP_SERVERS,
         "group.id": _GROUP_ID,
         "client.id": "lmcache-coordinator",
+        "enable.partition.eof": True,
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
@@ -560,6 +569,363 @@ def test_app_drains_a_backlog_that_predates_it(
 
     with TestClient(create_app(_app_config(_config()))) as client:
         assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 2)
+
+
+def test_app_reaps_unregistered_l1_replayed_from_kafka(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    l1 = _batch(1)
+    l2 = replace(_batch(2), tier=Tier.L2, backend="fs")
+    _record(broker, l1, l2)
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: FakeKafkaConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=1.0
+    )
+
+    def usage(client: TestClient, tier: str) -> float:
+        return client.get("/quota", params={"tier": tier}).json()["total_gb"]
+
+    with TestClient(create_app(config)) as client:
+        assert _wait_until(lambda: usage(client, "l1") > 0 and usage(client, "l2") > 0)
+        assert _wait_until(lambda: usage(client, "l1") == 0)
+        previous_l2 = usage(client, "l2")
+        assert previous_l2 > 0
+        _record(broker, replace(_batch(3), tier=Tier.L2, backend="fs"))
+        assert _wait_until(lambda: usage(client, "l2") > previous_l2)
+
+
+def test_replay_caught_up_handles_retention_past_sampled_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, kafka_consumer, _ = _source(monkeypatch, FakeKafkaBroker())
+    asyncio.run(source.start())
+    watermarks = iter([(0, 2), (1, 2), (2, 2)])
+    calls: list[tuple[int, int]] = []
+
+    def _watermarks(
+        partition: FakeTopicPartition,
+        timeout: float | None = None,
+        cached: bool = False,
+    ) -> tuple[int, int]:
+        assert cached is False
+        bounds = next(watermarks)
+        calls.append(bounds)
+        return bounds
+
+    monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _watermarks)
+    try:
+        assert source.initial_replay_caught_up() is False
+        assert source.initial_replay_caught_up() is False
+        assert source.initial_replay_caught_up() is True
+    finally:
+        asyncio.run(source.stop())
+
+    assert calls == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_app_reaps_replayed_l1_when_compaction_hides_the_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+
+    class _CompactedTailConsumer(FakeKafkaConsumer):
+        def __init__(
+            self, broker: FakeKafkaBroker, config: dict[str, str | int | bool]
+        ) -> None:
+            super().__init__(broker, config)
+            self._eof_sent = False
+
+        def get_watermark_offsets(
+            self,
+            partition: FakeTopicPartition,
+            timeout: float | None = None,
+            cached: bool = False,
+        ) -> tuple[int, int]:
+            # Offsets 1 and 2 were removed by compaction; low stays at zero.
+            return 0, 3
+
+        def poll(self, timeout: float | None = None) -> FakeKafkaMessage | None:
+            message = super().poll(timeout)
+            if message is not None:
+                return message
+            if self._eof_sent:
+                return None
+            self._eof_sent = True
+            record = FakeKafkaRecord(topic=_TOPIC, key=None, value=None, offset=3)
+            return FakeKafkaMessage(
+                record, error=FakeKafkaError(FakeKafkaError._PARTITION_EOF)
+            )
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _CompactedTailConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.3
+    )
+
+    def l1_usage(client: TestClient) -> float:
+        return client.get("/quota", params={"tier": "l1"}).json()["total_gb"]
+
+    with TestClient(create_app(config)) as client:
+        assert _wait_until(lambda: l1_usage(client) > 0)
+        # No new record arrives after the compacted tail; the partition EOF
+        # still lets the replay grace period start and the stale L1 be reaped.
+        assert _wait_until(lambda: l1_usage(client) == 0)
+
+
+def test_app_rearms_replay_cleanup_after_assignment_epoch_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    consumers: list[FakeKafkaConsumer] = []
+
+    class _RebalancingConsumer(FakeKafkaConsumer):
+        def subscribe(
+            self,
+            topics: list[str],
+            on_assign: Callable[[object, list[FakeTopicPartition]], None] | None = None,
+        ) -> None:
+            self._on_assign = on_assign
+            self._topics = list(topics)
+            self.rebalance()
+
+        def rebalance(self) -> None:
+            if self._on_assign is None:
+                return
+            self._on_assign(self, [FakeTopicPartition(topic) for topic in self._topics])
+
+    def _factory(config: dict[str, str | int | bool]) -> FakeKafkaConsumer:
+        consumer = _RebalancingConsumer(broker, config)
+        consumers.append(consumer)
+        return consumer
+
+    install_fake_confluent_kafka(monkeypatch, consumer_factory=_factory)
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.3
+    )
+
+    def placements(client: TestClient) -> set[str]:
+        items = client.get("/directory/keys").json()["keys"]
+        return {p["instance_id"] for key in items for p in key["placements"]}
+
+    with TestClient(create_app(config)) as client:
+        # Let the first, empty assignment finish its grace period.
+        time.sleep(config.instance_timeout + config.health_check_interval * 4)
+        _record(broker, replace(_batch(1), instance_id="node-b"))
+        consumers[0].rebalance()
+        assert _wait_until(lambda: placements(client) == {"node-b"})
+        assert client.get("/quota", params={"tier": "l1"}).json()["total_gb"] > 0
+        assert _wait_until(
+            lambda: client.get("/quota", params={"tier": "l1"}).json()["total_gb"] == 0
+        )
+
+
+def test_app_defers_replay_cleanup_until_the_new_assignment_catches_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1), replace(_batch(1), instance_id="stale-node"))
+    permits = threading.Semaphore(0)
+    assign: Callable[[], None]
+
+    class _PausedRebalancingConsumer(FakeKafkaConsumer):
+        def subscribe(
+            self,
+            topics: list[str],
+            on_assign: Callable[[object, list[FakeTopicPartition]], None] | None = None,
+        ) -> None:
+            nonlocal assign
+            assert on_assign is not None
+            super().subscribe(topics, on_assign)
+
+            def reassign() -> None:
+                on_assign(self, [FakeTopicPartition(_TOPIC)])
+
+            assign = reassign
+
+        def poll(self, timeout: float | None = None) -> FakeKafkaMessage | None:
+            if not permits.acquire(timeout=0.005):
+                return None
+            return super().poll(timeout)
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _PausedRebalancingConsumer(broker, config),
+    )
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        coordinator_app, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+
+    health_pass: Callable[[], Awaitable[object]]
+    start_loop = coordinator_app.BackgroundLoops.start
+
+    def capture_health_pass(loops, name, interval, run_pass):
+        nonlocal health_pass
+        assert name == "health"
+        health_pass = run_pass
+        return start_loop(loops, name, interval, run_pass)
+
+    monkeypatch.setattr(coordinator_app.BackgroundLoops, "start", capture_health_pass)
+    config = replace(
+        _app_config(_config()), health_check_interval=3600.0, instance_timeout=30.0
+    )
+
+    def next_offset(client: TestClient) -> int | None:
+        source = client.get("/status").json()["event_source"]
+        return source["reads"]["next_offsets"].get("0")
+
+    def placements(client: TestClient) -> list[str]:
+        return sorted(
+            placement["instance_id"]
+            for key in client.get("/directory/keys").json()["keys"]
+            for placement in key["placements"]
+        )
+
+    with TestClient(create_app(config)) as client:
+        assert client.portal is not None
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 1)
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "stale-node"]
+
+        # The new assignment sees two more records for the same incarnation.
+        # Deliver only one so the old deadline passes during the new replay.
+        _record(broker, _batch(2))
+        _record(broker, _batch(3))
+        assign()
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 2)
+        clock.now = 1030.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "stale-node"]
+
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 3)
+        client.portal.call(health_pass)
+        clock.now = 1059.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "node-a", "stale-node"]
+
+        response = client.post(
+            "/instances",
+            json={"instance_id": "node-a", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        assert response.status_code == 200
+        clock.now = 1060.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "node-a"]
+
+
+def test_replay_check_does_not_drop_an_instance_that_re_registers_mid_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+    consumers: list[FakeKafkaConsumer] = []
+
+    class _BlockingConsumer(FakeKafkaConsumer):
+        def __init__(
+            self, broker: FakeKafkaBroker, config: dict[str, str | int | bool]
+        ) -> None:
+            super().__init__(broker, config)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.blocked = False
+
+        def get_watermark_offsets(
+            self,
+            partition: FakeTopicPartition,
+            timeout: float | None = None,
+            cached: bool = False,
+        ) -> tuple[int, int]:
+            if not self.blocked:
+                self.blocked = True
+                self.entered.set()
+                assert self.release.wait(5.0)
+            return super().get_watermark_offsets(partition, timeout, cached)
+
+    def _factory(config: dict[str, str | int | bool]) -> FakeKafkaConsumer:
+        consumer = _BlockingConsumer(broker, config)
+        consumers.append(consumer)
+        return consumer
+
+    install_fake_confluent_kafka(monkeypatch, consumer_factory=_factory)
+    config = replace(
+        _app_config(_config()), health_check_interval=1.5, instance_timeout=0.2
+    )
+    body = {"instance_id": "node-a", "ip": "127.0.0.1", "http_port": 8080}
+
+    with TestClient(create_app(config)) as client:
+        consumer = consumers[0]
+        assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 1)
+        assert client.post("/instances", json=body).status_code == 200
+        try:
+            assert consumer.entered.wait(5.0)
+            # Re-register while the health pass waits on the replay check.
+            assert client.post("/instances", json=body).status_code == 200
+            assert client.put("/instances/node-a/heartbeat").status_code == 200
+        finally:
+            consumer.release.set()
+
+        _record(broker, _batch(2))
+        assert _wait_until(lambda: client.get("/directory/keys").json()["total"] == 2)
+
+
+def test_app_waits_for_slow_kafka_replay_and_keeps_returning_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1), replace(_batch(2), instance_id="node-b", seq=1))
+    resume = threading.Event()
+
+    class _PausedConsumer(FakeKafkaConsumer):
+        def get_watermark_offsets(self, partition, timeout=None, cached=False):
+            if cached:
+                # The cached high offset may still predate the retained records.
+                return (0, 0)
+            return super().get_watermark_offsets(partition, timeout, cached)
+
+        def poll(self, timeout: float | None = None):
+            if not resume.wait(timeout=0.005):
+                return None
+            return super().poll(timeout)
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _PausedConsumer(broker, config),
+    )
+    config = replace(
+        _app_config(_config()), health_check_interval=0.05, instance_timeout=0.5
+    )
+
+    def placements(client: TestClient) -> set[str]:
+        items = client.get("/directory/keys").json()["keys"]
+        return {p["instance_id"] for key in items for p in key["placements"]}
+
+    with TestClient(create_app(config)) as client:
+        # The startup timeout elapses before Kafka delivers the backlog.
+        time.sleep(config.instance_timeout + config.health_check_interval)
+        resume.set()
+        assert _wait_until(lambda: placements(client) == {"node-a", "node-b"})
+        response = client.post(
+            "/instances",
+            json={"instance_id": "node-b", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        assert response.status_code == 200
+
+        def _only_live() -> bool:
+            assert client.put("/instances/node-b/heartbeat").status_code == 200
+            return placements(client) == {"node-b"}
+
+        assert _wait_until(_only_live)
+        assert placements(client) == {"node-b"}
 
 
 def test_app_status_page_reports_what_the_kafka_source_read(

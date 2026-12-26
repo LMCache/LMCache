@@ -169,6 +169,10 @@ def create_app(
     controller_status = ControllerStatus(type(c).__name__ for c in controllers.all())
     restored_instances = set(event_gate.stats().streams)
     restored_deadline = time.monotonic() + config.instance_timeout
+    replayed_instances: set[str] = set()
+    replayed_deadline: float | None = None
+    # Assignment epoch last confirmed caught up; 0 means none yet.
+    replay_checked_epoch = 0
     if config.metrics_enabled:
         # Every component with metrics registered itself as it was built.
         register_coordinator_metrics()
@@ -209,6 +213,11 @@ def create_app(
         if checkpoint_write.error is not None:
             raise CheckpointWriteError(checkpoint_write.error)
 
+    def _fence_instances(instances: Iterable[str]) -> None:
+        for instance_id in instances:
+            event_gate.drop_instance(instance_id)
+            server_configs.forget(instance_id)
+
     async def _evict_stale_instances() -> None:
         """One pass of the health loop.
 
@@ -218,14 +227,45 @@ def create_app(
         only via ``DELETE`` events. Its capacity declaration goes too,
         as on ``DELETE /instances``; a server that was only slow
         redeclares when it re-registers.
+
+        The Kafka replay check runs before any membership is mutated, so
+        eviction and fencing stay synchronous on the event loop. A new
+        partition assignment triggers a fresh replay cleanup.
         """
+        nonlocal replayed_deadline, replay_checked_epoch
+        if isinstance(event_source, KafkaCacheEventSource):
+            epoch = event_source.assignment_epoch
+            if epoch != replay_checked_epoch and await asyncio.to_thread(
+                event_source.initial_replay_caught_up
+            ):
+                # A rebalance can occur while the worker result is in flight.
+                with event_source.assignment_guard() as current_epoch:
+                    if current_epoch == epoch:
+                        replay_checked_epoch = epoch
+                        replayed_instances.update(event_gate.stats().streams)
+                        replayed_deadline = time.monotonic() + config.instance_timeout
         departed = _evict_stale(registry, config.instance_timeout)
-        if restored_instances and time.monotonic() >= restored_deadline:
+        now = time.monotonic()
+        if restored_instances and now >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
-        for instance_id in departed:
-            event_gate.drop_instance(instance_id)
-            server_configs.forget(instance_id)
+        _fence_instances(set(departed))
+
+        if (
+            isinstance(event_source, KafkaCacheEventSource)
+            and replayed_instances
+            and replayed_deadline is not None
+            and now >= replayed_deadline
+        ):
+            # The old candidates may already have new L1 placements. A new
+            # assignment must catch up and get its own full grace period.
+            with event_source.assignment_guard() as current_epoch:
+                if current_epoch == replay_checked_epoch:
+                    _fence_instances(
+                        _unreturned_instances(registry, replayed_instances)
+                    )
+                    replayed_instances.clear()
+                    replayed_deadline = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
