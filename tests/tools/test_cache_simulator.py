@@ -312,6 +312,202 @@ class TestLoadLookupEvents:
         assert len(events) == 2
         Path(f.name).unlink()
 
+    def test_nan_timestamp_raises_with_file_and_line(self):
+        path = self._write_jsonl(
+            [
+                {"timestamp": 0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256},
+                {"timestamp": 1, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256},
+                {"timestamp": 2, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256},
+                {
+                    "timestamp": float("nan"),
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {"timestamp": 0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256},
+            ]
+        )
+        try:
+            with pytest.raises(ValueError) as exc_info:
+                load_lookup_events([path], max_samples=2)
+            message = str(exc_info.value)
+            assert str(path) in message
+            assert ":4:" in message
+            assert "invalid timestamp" in message
+        finally:
+            path.unlink()
+
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            pytest.param(float("nan"), id="nan"),
+            pytest.param(float("inf"), id="pos-inf"),
+            pytest.param(float("-inf"), id="neg-inf"),
+        ],
+    )
+    def test_non_finite_timestamp_raises(self, timestamp):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": timestamp,
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                }
+            ]
+        )
+        try:
+            with pytest.raises(ValueError, match="invalid timestamp"):
+                load_lookup_events([path])
+        finally:
+            path.unlink()
+
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            pytest.param(True, id="bool"),
+            pytest.param("10", id="string"),
+            pytest.param(None, id="null"),
+        ],
+    )
+    def test_non_numeric_timestamp_raises(self, timestamp):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": timestamp,
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                }
+            ]
+        )
+        try:
+            with pytest.raises(ValueError, match="invalid timestamp"):
+                load_lookup_events([path])
+        finally:
+            path.unlink()
+
+    def test_nan_timestamp_rejected_without_sample_limit(self):
+        path = self._write_jsonl(
+            [
+                {"timestamp": 1.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256},
+                {
+                    "timestamp": float("nan"),
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+            ]
+        )
+        try:
+            with pytest.raises(ValueError, match="invalid timestamp"):
+                load_lookup_events([path], max_samples=None)
+        finally:
+            path.unlink()
+
+    def test_valid_integer_and_fractional_timestamps_sort(self):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": 1,
+                    "chunk_hashes": ["b"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {
+                    "timestamp": 0.5,
+                    "chunk_hashes": ["a"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+            ]
+        )
+        try:
+            events = load_lookup_events([path])
+            assert [e["chunk_hashes"] for e in events] == [["a"], ["b"]]
+            assert [e["timestamp"] for e in events] == [0.5, 1]
+        finally:
+            path.unlink()
+
+    def test_missing_timestamp_defaults_to_zero_when_sorting(self):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": 1.0,
+                    "chunk_hashes": ["late"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {"chunk_hashes": ["missing"], "seq_len": 0, "chunk_size": 256},
+            ]
+        )
+        try:
+            events = load_lookup_events([path])
+            assert [e["chunk_hashes"] for e in events] == [
+                ["missing"],
+                ["late"],
+            ]
+            assert "timestamp" not in events[0]
+        finally:
+            path.unlink()
+
+    def test_zero_and_fractional_timestamps_are_preserved(self):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": 0.5,
+                    "chunk_hashes": ["half"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {
+                    "timestamp": 0,
+                    "chunk_hashes": ["zero"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {
+                    "timestamp": 1,
+                    "chunk_hashes": ["one"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+            ]
+        )
+        try:
+            events = load_lookup_events([path])
+            assert [e["timestamp"] for e in events] == [0, 0.5, 1]
+            assert [e["chunk_hashes"] for e in events] == [["zero"], ["half"], ["one"]]
+        finally:
+            path.unlink()
+
+    def test_model_filter_runs_before_timestamp_validation(self):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": float("nan"),
+                    "model_name": "other",
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+                {
+                    "timestamp": 1.0,
+                    "model_name": "current",
+                    "chunk_hashes": ["ok"],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                },
+            ]
+        )
+        try:
+            events = load_lookup_events([path], model="current")
+            assert len(events) == 1
+            assert events[0]["model_name"] == "current"
+            assert events[0]["chunk_hashes"] == ["ok"]
+        finally:
+            path.unlink()
+
 
 # ---------------------------------------------------------------------------
 # simulate
