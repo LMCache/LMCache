@@ -12,6 +12,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.utils import make_page_buffer_shape_desc
 from lmcache.v1.multiprocess.native_completion import (
     DeviceHostFuncDispatcher,
     submit_callback_to_stream,
@@ -1583,3 +1584,51 @@ def test_tensor_from_ptr_routes_through_device_ops(
         "dtype": torch.float16,
         "device_type": "musa",
     }
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize("skip", [1, 4])
+@pytest.mark.parametrize("packed", [False, True])
+def test_cross_layer_load_with_skipped_prefix_and_partial_tail(
+    hnd: bool, skip: int, packed: bool
+) -> None:
+    """Skip part or all of the first chunk and stop before the final block."""
+    fmt = (
+        lmcache_native.EngineKVFormat.NB_NL_TWO_NH_BS_HS
+        if hnd
+        else lmcache_native.EngineKVFormat.NB_NL_TWO_BS_NH_HS
+    )
+    nl, nb, bs, nh, hs = 3, 7, 4, 2, 8
+    layout = (nh, bs) if hnd else (bs, nh)
+    dtype = torch.uint8 if packed else torch.float32
+    page = torch.full((nb, nl, 2, *layout, hs), 255, dtype=dtype)
+    desc = make_page_buffer_shape_desc(
+        page, fmt, layer_idx=0, num_layers_in_group=nl, num_blocks=nb, block_size=bs
+    )
+    ids = [5, 1, 3, 6, 0]
+    tokens = 3 * bs
+    values = torch.arange(2 * nl * 2 * tokens * nh * hs) % 251
+    kv = values.to(dtype).reshape(2, nl, 2 * tokens, nh * hs)
+    # FP8 chunks and byte pages carry the same bits, including NaNs.
+    chunks = kv.view(torch.float8_e4m3fn) if packed else kv
+    _py_ops.multi_layer_block_kv_transfer(
+        page,
+        list(chunks.split(tokens, dim=2)),
+        ids,
+        page.device,
+        lmcache_native.TransferDirection.H2D,
+        desc,
+        tokens,
+        fmt,
+        skip,
+    )
+
+    expected = torch.full_like(page, 255)
+    for i, block in enumerate(ids[skip:], start=skip):
+        for t in range(bs):
+            row = kv[:, :, i * bs + t].transpose(0, 1).reshape(nl, 2, nh, hs)
+            if hnd:
+                expected[block, :, :, :, t] = row
+            else:
+                expected[block, :, :, t] = row
+    assert torch.equal(page, expected)
