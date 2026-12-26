@@ -50,7 +50,6 @@ Welcome to LMCache!
   :class: only-dark no-scaled-link
 
 :raw-html:`<br />`
-
 Key features
 ------------
 
@@ -128,6 +127,20 @@ Documentation
 .. toctree::
    :maxdepth: 3
 
+   platform/index
+
+:raw-html:`<br />`
+
+.. toctree::
+   :maxdepth: 2
+
+   client/index
+
+:raw-html:`<br />`
+
+.. toctree::
+   :maxdepth: 3
+
    interacting_with_server
 
 :raw-html:`<br />`
@@ -192,12 +205,5 @@ Documentation
    :maxdepth: 2
 
    non_kv_cache/index
-
-:raw-html:`<br />`
-
-.. toctree::
-   :maxdepth: 2
-
-   legacy/index
 
 :raw-html:`<br />`

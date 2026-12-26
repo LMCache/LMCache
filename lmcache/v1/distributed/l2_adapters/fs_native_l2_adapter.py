@@ -11,6 +11,8 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Optional
+import os
+import tempfile
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
@@ -18,7 +20,14 @@ if TYPE_CHECKING:
     )
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import (
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+    ObjectKey,
+)
+from lmcache.v1.distributed.key_codec import encode_fs_filename
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
 )
@@ -32,6 +41,58 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 
 logger = init_logger(__name__)
 
+# Enough reader threads for the default 1536 MiB budget to bind at 6 MiB
+# objects (chunk_size 256), and for small objects to reach an array's
+# ceiling, which takes a few hundred reads in flight.  Idle readers hold no
+# file descriptor.
+DEFAULT_NUM_READ_WORKERS = 256
+
+
+def _validate_non_negative_int(name: str, raw: object) -> int:
+    """Return ``raw`` if it is a non-negative ``int``.
+
+    ``bool`` is rejected although it subclasses ``int``: ``true`` in a
+    config would otherwise mean one.
+
+    Raises:
+        ValueError: If ``raw`` is a bool, not an int, or negative.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}")
+    return raw
+
+
+def _warn_odirect_l1_misalignment(
+    block_size: int, base_path: str, l1_memory_desc: L1MemoryDesc
+) -> None:
+    """Warn when O_DIRECT transfers from the L1 arena cannot all be aligned.
+
+    O_DIRECT transfers whole L1 slots, which start at the arena base plus a
+    multiple of the L1 alignment and span a multiple of it.  Unless the
+    connector's block size divides both, some transfers fail and others
+    silently skip O_DIRECT.
+    """
+    if l1_memory_desc.align_bytes % block_size:
+        logger.warning(
+            "fs_native use_odirect=true: --l1-align-bytes (%d) is not a "
+            "multiple of the block size of %s (%d), so some transfers fail "
+            "and others skip O_DIRECT. Raise --l1-align-bytes or set "
+            "use_odirect: false.",
+            l1_memory_desc.align_bytes,
+            base_path,
+            block_size,
+        )
+    elif l1_memory_desc.ptr % block_size:
+        logger.warning(
+            "fs_native use_odirect=true: the L1 base address (%#x) is not a "
+            "multiple of the block size of %s (%d), so some transfers fail. "
+            "Only the lazy L1 allocator (--l1-use-lazy) aligns the base to "
+            "--l1-align-bytes; otherwise set use_odirect: false.",
+            l1_memory_desc.ptr,
+            base_path,
+            block_size,
+        )
+
 
 class FSNativeL2AdapterConfig(L2AdapterConfigBase):
     """
@@ -43,6 +104,14 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
     - num_workers: C++ worker threads for I/O (default 4).
     - relative_tmp_dir: relative sub-dir for temp files.
     - use_odirect: bypass page cache via O_DIRECT.
+    - num_read_workers: threads that run lookups and reads, and so the
+      maximum reads in flight (default 256).  0 keeps the legacy path,
+      where both run on the worker threads and the read depth against the
+      device therefore equals num_workers.
+    - read_max_bytes_in_flight: bytes the connector may keep outstanding
+      against the device.  0 selects 1536 MiB when num_read_workers is
+      positive; ignored otherwise.
+      See docs/source/mp/l2_storage/fs_native.rst for how to size both.
     - read_ahead_size: trigger filesystem readahead by
       reading this many bytes first (optional).
     - max_capacity_gb: declared L2 capacity in GB, used for usage
@@ -61,13 +130,33 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         use_odirect: bool = False,
         read_ahead_size: Optional[int] = None,
         max_capacity_gb: float = 0,
+        num_read_workers: int = DEFAULT_NUM_READ_WORKERS,
+        read_max_bytes_in_flight: int = 0,
     ):
+        """Build the config; see the class docstring for each field.
+
+        Raises:
+            ValueError: If ``num_read_workers`` or
+                ``read_max_bytes_in_flight`` is not a non-negative integer.
+        """
         self.base_path = base_path
         self.num_workers = num_workers
         self.relative_tmp_dir = relative_tmp_dir
         self.use_odirect = use_odirect
         self.read_ahead_size = read_ahead_size
         self.max_capacity_gb = max_capacity_gb
+        self.num_read_workers = _validate_non_negative_int(
+            "num_read_workers", num_read_workers
+        )
+        self.read_max_bytes_in_flight = _validate_non_negative_int(
+            "read_max_bytes_in_flight", read_max_bytes_in_flight
+        )
+        if num_read_workers == 0 and read_max_bytes_in_flight > 0:
+            logger.warning(
+                "fs_native: read_max_bytes_in_flight=%d is ignored because "
+                "num_read_workers=0 selects the legacy read path.",
+                read_max_bytes_in_flight,
+            )
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSNativeL2AdapterConfig":
@@ -113,7 +202,32 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             use_odirect=use_odirect,
             read_ahead_size=read_ahead_size,
             max_capacity_gb=float(max_capacity_gb),
+            num_read_workers=d.get("num_read_workers", DEFAULT_NUM_READ_WORKERS),
+            read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
         )
+
+    def get_borrowed_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the STORAGE shadow; none with a serde, whose files are not
+        the raw bytes a view stands for."""
+        if self.serde_config is not None:
+            return ()
+        return (MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW),)
+
+    def validate_l1_borrowing(self) -> None:
+        """Open a temporary file in base_path with O_DIRECT, as FILE_DMA does.
+
+        Raises:
+            ValueError: If that fails.
+        """
+        try:
+            os.makedirs(self.base_path, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.base_path) as file:
+                os.close(os.open(file.name, os.O_RDONLY | os.O_DIRECT))
+        except OSError as e:
+            raise ValueError(
+                "A storage shadow L1 needs O_DIRECT, which failed in "
+                f"{self.base_path}; remove the shadow L1 or move base_path: {e}"
+            ) from e
 
     @classmethod
     def help(cls) -> str:
@@ -127,6 +241,12 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             "sub-dir for temp files (default empty)\n"
             "- use_odirect (bool): bypass page cache "
             "via O_DIRECT (default false)\n"
+            "- num_read_workers (int): threads dedicated to "
+            "reads, decoupling device queue depth from "
+            "num_workers (default 256, 0 = legacy path)\n"
+            "- read_max_bytes_in_flight (int): bytes kept "
+            "outstanding against the device (default 0 = "
+            "1536 MiB when num_read_workers > 0)\n"
             "- read_ahead_size (int): trigger fs "
             "readahead by reading this many bytes "
             "first (optional)\n"
@@ -167,16 +287,34 @@ def _create_fs_native_l2_adapter(
         config.relative_tmp_dir,
         config.use_odirect,
         config.read_ahead_size or 0,
+        config.num_read_workers,
+        config.read_max_bytes_in_flight,
     )
+    if config.use_odirect and l1_memory_desc is not None:
+        _warn_odirect_l1_misalignment(
+            native_client.disk_block_size(), config.base_path, l1_memory_desc
+        )
+    effective_read_budget = native_client.read_budget_bytes()
     logger.info(
-        "Created FS native L2 adapter: %s (workers=%d, odirect=%s, read_ahead=%s)",
+        "Created FS native L2 adapter: %s (workers=%d, odirect=%s, "
+        "read_ahead=%s, num_read_workers=%d, "
+        "read_max_bytes_in_flight=%d)",
         config.base_path,
         config.num_workers,
         config.use_odirect,
         config.read_ahead_size,
+        config.num_read_workers,
+        effective_read_budget,
     )
+    residency = MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL
+    memory_tags = MemoryTags(MemorySegment.STORAGE, residency)
+
+    def file_path(key: ObjectKey) -> str:
+        return os.path.join(config.base_path, encode_fs_filename(key))
+
     return NativeConnectorL2Adapter(
         native_client,
+        memory_tags,
         max_capacity_gb=config.max_capacity_gb,
         type_name="FSNativeL2Adapter",
         pad_buffers_to_alignment=config.use_odirect,
@@ -185,8 +323,11 @@ def _create_fs_native_l2_adapter(
             "use_odirect": config.use_odirect,
             "num_workers": config.num_workers,
             "read_ahead_size": config.read_ahead_size,
+            "num_read_workers": config.num_read_workers,
+            "read_max_bytes_in_flight": effective_read_budget,
             "pad_buffers_to_alignment": config.use_odirect,
         },
+        file_path=file_path,
     )
 
 

@@ -18,6 +18,18 @@ across fully isolated containers — no shared IPC namespace, no common
 
 ## Mechanism
 
+### PyTorch CUDA storage import
+
+With the NVIDIA CUDA extension and PyTorch's native allocator, the receiver
+opens the memory mapping through `getIpcDevPtr()` in LMCache's extension, with
+the GIL released. The temporary mapping reference stays alive through
+`_new_shared_cuda()` so PyTorch can reuse its allocator cache. PyTorch still
+constructs the storage and owns event synchronization and IPC reference
+counting. The receiver releases its temporary reference on success or failure.
+Builds without the native helper use the existing PyTorch import path.
+
+### Raw CUDA storage import
+
 An IPC mem handle always maps the **whole allocation** it was taken
 from, and opening it returns the allocation's **base** pointer. Torch
 caching-allocator tensors usually sit at an interior pointer, so:

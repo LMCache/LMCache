@@ -89,7 +89,7 @@ pattern = re.compile(
     r"(?P<minor>[0-9]+)\."
     r"(?P<patch>[0-9]+)\.dev"
     r"(?P<date>[0-9]+)\+g(?P<sha>[0-9a-fA-F]+)"
-    r")-cp[0-9]+-cp[0-9]+-[^\"<>\s]+\.whl"
+    r")-cp312-cp312-[^\"<>\s]+\.whl"
 )
 
 candidates = {}

@@ -13,7 +13,7 @@ This document defines the coding quality standards and code review expectations 
 
 - **PRs must be small and focused.** If the number of changed files is large, break it down conceptually into multiple PRs. Each PR should do one thing well.
 - Prefer a series of small, reviewable PRs over one large omnibus PR.
-- If a feature spans multiple modules, split by module boundary or by logical phase (e.g., interface change first, then implementation, then tests).
+- If a feature spans multiple modules, split by module boundary or by logical phase (e.g., interface change first, then implementation together with its tests).
 
 ### 1.2 Documentation Requirements
 
@@ -108,6 +108,12 @@ A full docstring must include:
 ### 4.4 Class Design
 
 - **Minimize the public interface.** Follow the principle of minimal surface area -- only add a new public method or property when there is a concrete need.
+- When a project-owned class intentionally implements a project-owned base
+  interface or `Protocol`, prefer explicit inheritance (e.g.,
+  `class LocalStore(StorageInterface):`) to make that relationship clear. Do not
+  omit inheritance merely because a `Protocol` supports structural typing.
+  Omitting it requires a concrete, explainable benefit, such as adapting an
+  external type that cannot be modified.
 - **Class fields with internal state** must have:
   - A clear, documented meaning
   - A clear invariant (at any point in time, a developer should know what the value should be without running the code)
@@ -119,6 +125,123 @@ A full docstring must include:
 
 - Use `isinstance()` on config objects to determine behavior, not string-based type names.
 - Config classes should follow existing conventions (e.g., `@dataclass`). Controllers and managers should always be created (even with empty/default config), never wrapped in `Optional`.
+
+### 4.6 Open-Source Extensibility and Layer Boundaries
+
+- When several real implementations share a contract, prefer a small typed
+  interface with polymorphic implementations over conditionals spread through
+  callers. Use inheritance only when the subtype relationship and lifecycle are
+  stable; prefer composition for independently varying capabilities.
+- When implementations are maintained independently, prefer registry,
+  entry-point, plugin, or bounded subclass discovery over a central list of
+  vendor names. Discovery must have deterministic ordering, validation,
+  conflict handling, and failure isolation.
+- Draw responsibility boundaries before adding an abstraction. Dependencies
+  should point from concrete adapters toward stable contracts, not from core
+  orchestration toward vendor or engine implementations. Do not introduce a
+  plugin hook, base class, or configuration option without a concrete extension
+  need.
+- Outside `lmcache/integration/<engine>/`, production code must remain
+  inference-engine and model agnostic. Engine-specific cache layouts, request
+  objects, scheduler semantics, and model-family decisions belong in the
+  corresponding integration adapter and must cross into core code through
+  LMCache-owned typed contracts.
+- Middle-layer orchestration and contracts must remain accelerator,
+  storage-backend, and transport agnostic. Hardware operations, storage
+  implementations, and wire/IPC mechanisms belong behind their platform,
+  storage, and transfer interfaces; do not branch on concrete backend names in
+  unrelated orchestration code.
+- On non-critical paths, optimize for readability and maintainability. Prefer
+  explicit typed data structures and direct dispatch over compact but opaque
+  encodings, reflection, metaprogramming, or implicit mutation. Use advanced
+  mechanisms only for a demonstrated requirement, document the invariant, and
+  test failure behavior.
+
+#### Keep LMCache Core L2-agnostic
+
+- Shared Core code, including the storage manager, store and prefetch
+  controllers, and cache policies, must use
+  [`L2AdapterInterface`](../lmcache/v1/distributed/l2_adapters/base.py) and
+  backend-neutral capability contracts. Do not import concrete adapters or
+  their configs, branch on a backend name or concrete type, or inspect
+  adapter-specific fields or private state from these paths. This rule also
+  applies to fixes and fast paths for an existing adapter.
+- Keep backend-specific configuration validation, I/O, layout, and recovery
+  inside the adapter and its helpers. Backend names and concrete types are
+  appropriate at the registration, configuration parsing, and construction
+  boundary, where a backend is selected and instantiated.
+- If Core needs to coordinate optional behavior, reuse a backend-neutral
+  capability or define a narrow contract for the demonstrated need. Specify
+  behavior for adapters that lack the capability. For example, use
+  `supports_global_eviction` when wiring an adapter into global eviction.
+- Before submitting an L2 change, check whether a different adapter with the
+  same interface and capabilities could use the shared path unchanged. Keep
+  backend-specific regression coverage with the adapter and exercise any
+  changed shared behavior through the common contract.
+
+### 4.7 Stable Interfaces and General Workflows
+
+In this section, the **public interface** is every public function (method or
+property without a leading `_`) of every public class (class without a leading
+`_`). A **general workflow** is code that serves every implementation of a
+contract: the storage manager, the store, prefetch and eviction controllers and
+their main loops, and the server's request path.
+
+- **Interface semantics are general and self-contained.** A class or function
+  must make sense without knowing how any other module is implemented. Test: you
+  can write its docstring without naming another module. Do not add a parameter,
+  flag, field, or return value that exists only for one caller's special case,
+  and do not bend an interface to work around a bug in another module; fix the
+  bug where it is.
+- **The public interface is frozen by default.** Do not add a public function
+  to a public class, add a public class, or change the arguments of an existing
+  public function (add, remove, rename, retype, or change a default) unless the
+  PR links an issue or design doc in which a CODEOWNER of the affected path
+  approved that interface. A large new feature gets this approval through its
+  design doc (Section 5.1), which must list the interface changes. A bug fix or
+  a small feature works within the existing interface.
+- **General workflows do not know the concrete type of their inputs.** Do not
+  add an `if` branch for one kind of input: no `isinstance` against a concrete
+  L1 manager, L2 adapter, module, or config subclass, no comparison of type
+  names, and no `getattr` probing for an attribute only some implementations
+  have. Two things are not such branches: selecting and constructing an
+  implementation at the registration or config-parsing boundary (Section 4.5),
+  and dispatching over the workflow's own closed set of commands (for example
+  `AddAdapterOp` / `RemoveAdapterOp`).
+- **Specialized logic belongs in policy classes.** A policy class implements a
+  general contract that the core module calls without knowing which policy it
+  holds, for example
+  [`StorePolicy`](../lmcache/v1/distributed/storage_controllers/store_policy.py),
+  [`PrefetchPolicy`](../lmcache/v1/distributed/storage_controllers/prefetch_policy.py),
+  and the eviction policies. Put behavior for one deployment mode, backend, or
+  input type in a policy implementation, not in the controller.
+- **A data class serves one contract.** Do not build a catch-all context or
+  info object that gathers fields for several unrelated modules and is passed
+  through the code. Pass each module only what it uses, and do not add a field
+  to a shared data class because a single consumer needs it.
+- **When the rules conflict, stop.** If the change seems to need both a new
+  interface and a type branch, or no existing policy contract fits, do not pick
+  the smaller violation. Open an issue (agents: ask the user) and get the
+  interface approved first.
+
+Existing code that breaks these rules is not a precedent; do not copy it.
+
+Bad -- the general workflow asks what kind of L1 manager it holds:
+
+```python
+region_count = (
+    manager.memory_region_count()
+    if isinstance(manager, DevDaxL1Manager)
+    else 1
+)
+```
+
+Good -- the controller calls the policy contract and never learns which policy
+or which adapters it is working with:
+
+```python
+plan = self._policy.select_store_targets(keys, routing_descriptors)
+```
 
 ---
 
@@ -149,6 +272,53 @@ A full docstring must include:
   - **Not access private members** (`_`-prefixed) of the class under test.
   - Not test private helper functions directly. Exercise them through the public API.
 - Test files should mirror the source structure under `tests/`.
+- Use `tests.import_utils.lmcache_path()` for product files,
+  `lmcache_subprocess_env()` for product subprocess environments, and `repo_path()`
+  only for checkout resources. Do not derive product paths from the test location
+  or inject the checkout into import paths.
+- The `check-test-imports` pre-commit hook catches literal checkout package paths,
+  checkout `sys.path`/`PYTHONPATH` injection, and forced checkout `cwd`. It follows
+  simple pathlib and assignment/import aliases, not arbitrary dynamic code.
+  Intentional source-inspection/build tests can exempt an expression or function
+  with `# test-import: allow -- reason` on the same or preceding line.
+
+#### Test-first order
+
+New features, behavior changes, and bug fixes are test-first. Tests are written
+from the agreed behavior before the code that implements it, so they check the
+contract instead of echoing whatever the implementation happens to do.
+
+1. **Design the user-facing surface.** Write the design doc (Section 5.1) and,
+   if the feature has a CLI, define it: commands, flags and defaults, output,
+   exit codes, and error messages.
+2. **Write the end-to-end test before any implementation.** It drives the
+   feature through its outermost public entry point the way a user would (the
+   `lmcache` CLI in a subprocess, a server started and queried over its API, or
+   the inference-engine integration path) and asserts only on what the user
+   observes. Without a CLI, start from the outermost public API that reaches the
+   feature.
+3. **Finalize the interface.** Write the public classes and functions with full
+   type hints and docstrings (Section 3), with bodies that
+   `raise NotImplementedError`. The docstring is the behavior contract.
+4. **Write unit tests against that interface before implementing it.** The
+   rules above apply: test the docstring contract and never private members.
+5. **Confirm the new tests fail for the expected reason**, such as an unknown
+   command, `NotImplementedError`, or a wrong result. They must not fail because
+   the test itself is broken. A new test that passes before the implementation
+   exists is not testing the change.
+6. **Implement until the unit tests and then the end-to-end test pass.**
+
+For a bug fix, the regression test comes first. Reproduce the bug at the
+highest level that shows it, confirm that the test fails on the current code,
+then fix.
+
+Do not edit tests to fit the implementation. If implementing shows that the CLI
+or a docstring is wrong, change the design or docstring first, then update the
+affected tests, and call out the contract change in the PR description.
+
+Exempt from this order: refactors with no behavior change (existing tests must
+keep passing unchanged), and changes that only touch documentation, CI, or
+build config.
 
 ### 5.3 Reuse Existing Code
 
@@ -223,7 +393,7 @@ import os
 import torch
 
 # First Party
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.v1.multiprocess.config import LMCacheMPServerConfig
 
 # Local
 from .utils import helper
@@ -239,9 +409,37 @@ All code must pass `pre-commit run --all-files` (mirrors CI: ruff lint/format,
 isort, mypy, codespell). C++/CUDA files use clang-format (Google style, 80-col).
 Rust code uses `cargo fmt` and `cargo clippy`.
 
+#### Direct torch device check
+
+The `ban-direct-torch-device` hook uses
+[`tools/check_direct_torch_device.py`](../tools/check_direct_torch_device.py).
+It checks executable Python syntax, including annotations and definition fields,
+while ignoring comments and strings. It recognizes direct backend references,
+import/assignment aliases, constant `getattr`, and literal list/tuple contents
+through indexing, unpacking and direct iteration. Function, class, lambda and
+comprehension bindings respect lexical scope.
+
+This is a bounded lint check, not a general Python data-flow analyzer:
+
+- Function bodies are inspected independently, not simulated at call sites.
+  Arguments, return values, escaping closures and call effects are not propagated.
+- Deferred function globals use a conservative union of module-level bindings.
+  An import after a definition is recognized, but exact call timing is not.
+- Mutable container writes and alias identity, dictionary contents, container
+  arithmetic/slices, wrapper iterators and generator consumption are not inferred.
+  Generator expressions are still inspected for direct references.
+- Branches conservatively join bindings. Loops flatten sequence shapes to keep
+  analysis finite; only simple match captures propagate their subject.
+
+These limits can produce both missed indirect references and conservative
+matches (for example, clearing a list after storing torch is not modeled).
+Do not use indirect access to bypass the rule; use platform abstractions instead.
+Keep regression tests for supported syntax and explicit boundary cases rather
+than adding Python execution machinery to cover unusual indirection.
+
 ### 7.4 Logging
 
-- Use the project's `init_logger(__name__)` from `lmcache.logging`, not bare `logging.getLogger()`.
+- Use the project's `init_logger(__name__)` from `lmcache.v1.common.logging`, not bare `logging.getLogger()`.
 - Operational logs (store/retrieve activity, background task progress) should be at `DEBUG` level, not `INFO`.
 - Log levels must be appropriate: do not use `WARNING` for conditions that are expected during normal concurrent operation (e.g., a key not found due to a benign race condition).
 - Use lazy `%`-formatting, not f-strings, in log calls so interpolation only runs when the record is emitted: `logger.info("instance %s", instance_id)`, not `logger.info(f"instance {instance_id}")`.
@@ -302,8 +500,8 @@ Reviews should **not** focus on:
 
 | Severity | Meaning | Examples |
 |----------|---------|----------|
-| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, poor architectural decision, ambiguous return values, `assert` used for runtime validation, **breaking change that leaves unchanged callers broken** |
-| **warning** | Should fix | Docstring could be more detailed, tests that test implementation details, naming could be clearer, code could be more modular, missing `strict=True` on `zip` of parallel lists, **caller assumptions weakened without audit** |
+| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, public interface added or its arguments changed without a linked CODEOWNER-approved issue or design doc (Section 4.7), new branch on a concrete input type in a general workflow (Section 4.7), poor architectural decision, ambiguous return values, `assert` used for runtime validation, **breaking change that leaves unchanged callers broken** |
+| **warning** | Should fix | Docstring could be more detailed, tests that test implementation details, user-facing feature with no end-to-end test (Section 5.2), naming could be clearer, code could be more modular, catch-all data class that carries fields for unrelated modules (Section 4.7), missing `strict=True` on `zip` of parallel lists, **caller assumptions weakened without audit** |
 | **info** | Suggestion only, non-blocking | Optional naming improvement, minor refactor for readability, style preference, **backwards-compatible extension where a cleaner API break might be justified** |
 
 ### 9.3 Reviewer Guidelines
@@ -362,3 +560,12 @@ Hard requirements targeting the common failure modes of AI-generated code.
 - No speculative config options, hooks, or abstractions for problems the
   codebase does not have. New code should read as if the module's original
   author wrote it.
+
+### 10.4 Do Not Reshape Interfaces for the Task at Hand
+
+- Solve the task inside the existing public interface (Section 4.7). Do not add
+  a public function, add an argument, or widen a data class because it is the
+  shortest path to the current fix.
+- Do not add a branch for one input type to a general workflow. Put the
+  specialized behavior in a policy class.
+- If neither is possible, stop and ask the user before writing the code.

@@ -22,6 +22,7 @@ from lmcache.v1.multiprocess.config import (
     HttpCacheEventSinkConfig,
     KafkaCacheEventSinkConfig,
     MPServerConfig,
+    P2PConfig,
     add_coordinator_args,
     add_mp_server_args,
     parse_args_to_coordinator_config,
@@ -151,13 +152,9 @@ def _parse_mp(argv: list[str]) -> MPServerConfig:
     return parse_args_to_mp_server_config(parser.parse_args(argv))
 
 
-def test_transport_defaults_to_zmq():
-    assert _parse_mp([]).transport == "zmq"
-    assert MPServerConfig().transport == "zmq"
-
-
-def test_transport_flag_is_parsed_without_starting_grpc():
-    assert _parse_mp(["--transport", "grpc"]).transport == "grpc"
+def test_transport_defaults_to_grpc():
+    assert _parse_mp([]).transport == "grpc"
+    assert MPServerConfig().transport == "grpc"
 
 
 def test_null_block_id_defaults_to_zero():
@@ -173,6 +170,22 @@ def test_grpc_server_workers_are_parsed():
     assert _parse_mp([]).grpc_server_workers == 32
     assert MPServerConfig().grpc_server_workers == 32
     assert _parse_mp(["--grpc-server-workers", "7"]).grpc_server_workers == 7
+
+
+def test_api_key_files_share_one_option_and_legacy_alias() -> None:
+    """The MP configuration carries one cumulative file list for all entry points."""
+    config = _parse_mp(
+        [
+            "--api-key-file",
+            "current-key",
+            "--http-api-key-file",
+            "next-key",
+            "--grpc-server-mode",
+            "aio",
+        ]
+    )
+    assert config.api_key_files == ["current-key", "next-key"]
+    assert config.grpc_server_mode == "aio"
 
 
 def test_server_module_flags_are_parsed():
@@ -390,8 +403,7 @@ def test_new_flags_win_over_deprecated_aliases():
 def test_deprecated_flags_log_warning():
     # lmcache's ``init_logger`` sets ``propagate = False``, so pytest's
     # ``caplog`` (root-logger based) cannot see the records. Attach a local
-    # handler to the named logger instead (established pattern, see
-    # tests/v1/test_v1_adapter_state_desync.py).
+    # handler to the named logger instead.
     records: list[logging.LogRecord] = []
 
     class _ListHandler(logging.Handler):
@@ -429,3 +441,17 @@ def test_kv_load_policy_default_and_flag():
         _parse_mp(["--kv-load-policy", "my_pkg.policies:Custom"]).kv_load_policy
         == "my_pkg.policies:Custom"
     )
+
+
+def test_gdr_is_refused_without_p2p():
+    """Without an advertise URL there is no transfer channel to read over."""
+    with pytest.raises(ValueError, match="advertise-url"):
+        P2PConfig(load_mode="gdr")
+
+
+def test_gdr_is_refused_with_the_sync_grpc_server():
+    """A pending GDR retrieve would block a sync gRPC worker thread."""
+    gdr = P2PConfig(advertise_url="me:1", load_mode="gdr")
+    with pytest.raises(ValueError, match="sync"):
+        MPServerConfig(grpc_server_mode="sync", p2p_config=gdr)
+    assert MPServerConfig(grpc_server_mode="aio", p2p_config=gdr).p2p_config is gdr

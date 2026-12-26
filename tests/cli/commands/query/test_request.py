@@ -92,7 +92,7 @@ def test_send_request_preserves_reported_completion_count(
         assert metrics["throughput_tokens_per_s"][1] == 0.0
 
 
-@pytest.mark.parametrize("status", [404, 405])
+@pytest.mark.parametrize("status", [404, 405, 501])
 @pytest.mark.parametrize(
     "body",
     ["unsupported", '{"error":{"message":"unsupported","type":"NotFound"}}'],
@@ -209,7 +209,7 @@ def test_stream_read_failure_never_retries_chat(error: Exception) -> None:
     assert response.readline.call_count == 2
 
 
-@pytest.mark.parametrize("status", [404, 405])
+@pytest.mark.parametrize("status", [404, 405, 501])
 @pytest.mark.parametrize("chat_first", [False, True])
 def test_completions_only_never_retries(status: int, chat_first: bool) -> None:
     """--completions takes priority over --chat-first and disables fallback."""
@@ -250,7 +250,7 @@ def test_chat_first_missing_template_retries_completions(json_body: bool) -> Non
     ]
 
 
-@pytest.mark.parametrize("status", [400, 401, 404, 405, 429, 500])
+@pytest.mark.parametrize("status", [400, 401, 404, 405, 429, 500, 501])
 def test_chat_first_other_errors_never_retry(status: int) -> None:
     """Chat-first only falls back when the chat template is missing."""
     with patch(
@@ -285,26 +285,70 @@ def test_empty_completion_missing_chat_template_keeps_hint(
     """The empty-completion/base-model diagnostic remains available."""
     with patch(
         "urllib.request.urlopen",
-        side_effect=[BytesIO(), _http_error(400, '{"error":"missing chat template"}')],
+        side_effect=[BytesIO(), _http_error(400, '{"error":"no chat template"}')],
     ) as urlopen:
-        with pytest.raises(RuntimeError, match="missing chat template"):
+        with pytest.raises(RuntimeError, match="no chat template"):
             _request().send_request("prompt")
     assert "--completions" in capsys.readouterr().err
     assert urlopen.call_count == 2
 
 
-def test_chat_first_sse_missing_template_retries_completions() -> None:
-    """The existing chat-first fallback also accepts streamed API errors."""
+@pytest.mark.parametrize("partial", [False, True])
+def test_chat_first_sse_missing_template_never_retries(partial: bool) -> None:
+    """A streamed template error is not a pre-stream HTTP 400."""
+    output = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n' if partial else ""
+    output += 'data: {"error":{"message":"no chat template"}}\n'
+    with patch(
+        "urllib.request.urlopen", return_value=BytesIO(output.encode())
+    ) as urlopen:
+        with pytest.raises(RuntimeError, match="no chat template"):
+            _request(chat_first=True).send_request("prompt")
+    urlopen.assert_called_once()
+    assert urlopen.call_args.args[0].full_url == _CHAT
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 4}}, 4),
+        ({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        ({"prompt_tokens": 10, "prompt_tokens_details": {}}, None),
+        ({"prompt_tokens": 10}, None),
+    ],
+)
+def test_cached_tokens_come_from_prompt_tokens_details(
+    usage: dict[str, object], expected: int | None
+) -> None:
+    """A reported zero is a count; only an absent field is unknown."""
+    chunks = [
+        {"choices": [{"text": "Hello"}]},
+        {"choices": [], "usage": usage},
+    ]
+    response = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    response += "data: [DONE]\n\n"
+    request = Request(
+        "http://engine.test",
+        "model",
+        max_tokens=128,
+        timeout=5.0,
+        completions_only=True,
+    )
+
+    with patch(
+        "lmcache.cli.commands.query._request.urllib.request.urlopen",
+        return_value=BytesIO(response.encode()),
+    ):
+        _answer, metrics = request.send_request("prompt")
+
+    assert metrics["cached_tokens"] == ("Cached tokens", expected)
+
+
+@pytest.mark.parametrize("status", [401, 429, 500])
+def test_chat_first_template_text_in_non_400_never_retries(status: int) -> None:
     with patch(
         "urllib.request.urlopen",
-        side_effect=[
-            BytesIO(b'data: {"error":{"message":"missing chat template"}}\n'),
-            _response(chat=False),
-        ],
+        side_effect=_http_error(status, '{"error":"no chat template"}'),
     ) as urlopen:
-        answer, _ = _request(chat_first=True).send_request("prompt")
-    assert answer == "answer"
-    assert [call.args[0].full_url for call in urlopen.call_args_list] == [
-        _CHAT,
-        _COMPLETIONS,
-    ]
+        with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+            _request(chat_first=True).send_request("prompt")
+    urlopen.assert_called_once()

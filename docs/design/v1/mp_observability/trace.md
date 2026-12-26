@@ -29,14 +29,14 @@ contracts see [EVENTS.md](EVENTS.md).
 - The on-disk format is forwards-extensible: future trace **levels**
   (`mq`, `gpu`) can land without breaking the file layout or replay CLI.
 - The decorator (`@enable_tracing`) is reusable on any future public API
-  layer; instrumenting MQ handlers later requires no new event types or
+  layer; instrumenting request handlers later requires no new event types or
   format changes.
 
 ### Non-goals (deferred to follow-up PRs)
 
 - **No KV tensor data is captured.** Replay exercises bookkeeping and
   controller logic; payloads at replay time are zeros.
-- **No MQ-, MPCacheServer-, or GPU-copy-level capture.** Those layers
+- **No request-, MPCacheServer-, or GPU-copy-level capture.** Those layers
   carry GPU IPC handles and require a swappable GPU-copy abstraction
   that is out of scope.
 - **No runtime enable/disable.** Capture is configured at server
@@ -49,7 +49,7 @@ contracts see [EVENTS.md](EVENTS.md).
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  StorageManager.<method>      (+ context-manager publishes) │
+│  StorageManager.<method>                                    │
 │      │                                                      │
 │      │  @enable_tracing()                                   │
 │      ▼                                                      │
@@ -74,7 +74,7 @@ Three pieces, each in its own module under
 
 | Module | Responsibility |
 |--------|----------------|
-| `decorator.py` | `@enable_tracing`, the trace gate, `publish_call_event` helper for context managers |
+| `decorator.py` | `@enable_tracing`, the trace gate, `publish_call_event` helper for manual call sites |
 | `codecs.py` | Per-type encode/decode registry shared by recorder and (PR2) replay driver |
 | `format.py` | `Header` + `Record` msgspec structs; length-prefixed framing |
 | `recorder.py` | `TraceRecorder` ABC + `StorageTraceRecorder` `EventSubscriber` |
@@ -145,15 +145,20 @@ do not need to be correlated across records because the public
 `StorageManager` API takes no handle as an input — later calls
 reference keys, not handles.
 
-### Context managers
+### Reads and old context-manager records
 
-`StorageManager.read_prefetched_results` is a `@contextmanager`
-generator. The decorator cannot wrap it (it would publish the call to
-the wrapper, not to `__enter__`). Instead the method calls
-`publish_call_event(...)` manually at enter and exit, gated on
-`is_tracing_enabled()`. The qualnames carry the
-`.read_prefetched_results.__enter__` / `.__exit__` suffixes so replay
-can re-enter the context manager faithfully.
+`StorageManager.unsafe_read` is not traced: it changes no storage
+state, and the read locks it relies on are taken and released by the
+traced `submit_prefetch_task` and `finish_read`.
+
+Traces recorded by older builds also carry
+`StorageManager.read_prefetched_results.__enter__` / `.__exit__`
+records, published manually by a `@contextmanager` that StorageManager
+no longer has. Replay maps them onto the current API: `__enter__`
+reads the keys with `unsafe_read`, and `__exit__` releases the keys it
+read with `finish_read` when the read did not return every key, which
+is what the context manager did on exit. A complete read keeps its
+locks for the trace's own `finish_read` record.
 
 ### Why the decorator publishes raw values
 
@@ -273,7 +278,7 @@ Length-prefixed frames keep the reader simple and let truncated tails
 | `magic` | `bytes` (`LMCT`) | Sanity check; reader rejects non-matching files |
 | `format_version` | `int` (1) | Bumped on incompatible **framing** layout changes (length prefix, struct shape). Reader rejects unknown versions |
 | `level` | `str` (`storage` or `events`) | Trace level discriminator; replay drivers dispatch on it. Future `mq` / `gpu` levels will share this format |
-| `trace_schema_version` | `int` (1) | Bumped on incompatible changes to the captured API surface (e.g. a traced method's args change, a codec wire form changes). Owned by the trace subsystem, not tied to `lmcache.__version__`; reader rejects mismatches |
+| `trace_schema_version` | `int` (2) | Bumped on incompatible changes to the captured API surface (e.g. a traced method's args change, a codec wire form changes). Owned by the trace subsystem, not tied to `lmcache.__version__`; reader rejects mismatches for `storage` traces only; `events` payloads use `cache_event_schema_version` |
 | `t_mono_start` | `float` | `time.monotonic()` at recorder construction; record `t_mono` is relative to this |
 | `t_wall_start` | `float` | `time.time()` at construction, for absolute correlation with external logs |
 | `sm_config_json` | `str` | JSON dump of `StorageManagerConfig` at record time, or empty string if attach was skipped |
@@ -408,14 +413,16 @@ with `inspect.signature` at decoration time.
 `register`, `has`, `dispatch`.  `ReplayContext` carries:
 
 - The live `StorageManager` (owned by the driver).
-- `open_read_contexts: dict[tuple[ObjectKey, ...], deque[CM]]` — a
-  FIFO per key tuple so overlapping `read_prefetched_results`
-  contexts entered and exited via the trace pair up correctly.
+- `open_read_contexts: dict[tuple[ObjectKey, ...], deque[OpenRead]]` —
+  a FIFO per key tuple so overlapping `read_prefetched_results`
+  contexts of an old trace pair up correctly. `OpenRead` keeps the
+  keys `unsafe_read` returned and whether that was every key.
 
 Unmatched `__exit__` records (typically from a truncated tail) log a
-warning and are ignored; the driver's final sweep calls `__exit__`
-on any still-open contexts to keep the StorageManager in a
-consistent state.
+warning and are ignored; the driver's final sweep
+(`release_open_reads`) releases the read keys of any still-open
+context, as the recorded run did when the context was torn down, to
+keep the StorageManager in a consistent state.
 
 ### 9.4 Pacing
 
@@ -491,12 +498,12 @@ would add a third; the file format itself does not change.
 
 ## 10. Extensibility seams
 
-Future MQ / GPU trace levels reuse this design without breaking the
+Future request / GPU trace levels reuse this design without breaking the
 file format:
 
 1. **`level` header field** — the same `Header` carries the
    discriminator; replay dispatches on it.
-2. **Reusable decorator** — apply `@enable_tracing` to MQ handlers or
+2. **Reusable decorator** — apply `@enable_tracing` to request handlers or
    `MPCacheServer` methods. No new event type, no format change. The
    `qualname` string differentiates them.
 3. **Polymorphic recorder** — `TraceRecorder` ABC accepts new
@@ -518,7 +525,8 @@ file format:
 - `test_decorator.py` — gate on/off; zero-overhead semantics when off;
   arg capture; `capture` / `redact` filters; entry-only on exception.
 - `test_codecs.py` — round-trip every registered type, including
-  primitives, tuples, `torch.Size`, `torch.dtype`,
+  primitives, tuples, sets, frozensets (encoded in a stable order, e.g.
+  `reserve_write`'s `allowed_l1_memory_tags`), `torch.Size`, `torch.dtype`,
   `MemoryLayoutDesc`, `ObjectKey`, `PrefetchHandle`. Unknown-type and
   unknown-tag error paths.
 - `test_recorder.py` — header round-trip with and without
@@ -536,8 +544,8 @@ file format:
   warns without crashing.
 - `test_driver.py` — record-then-replay round trips against a real
   `StorageManager` (CPU memory, no GPU): `reserve_write` +
-  `finish_write`, full prefetch cycle including
-  `read_prefetched_results`, `on_record` callback firing, unknown-
+  `finish_write`, full prefetch cycle including an old trace's
+  `read_prefetched_results` records, `on_record` callback firing, unknown-
   qualname skipping, handler-failure counting, and pacing
   (`REALTIME` waits, `ASAP` does not).
 - `tests/cli/commands/test_trace_command.py` — subparser wiring
@@ -587,7 +595,9 @@ Wire form is the point. A replayer posts `args` to a coordinator with no
 conversion, and a recorded file has exactly the compatibility with a newer
 coordinator that a live server would have. `CACHE_EVENT_SCHEMA_VERSION` in
 `level_meta` names the shape; bump it in `mp_coordinator/api.py` when a
-batch field is added, removed or changes meaning.
+batch field is added, removed or changes meaning. Event readers ignore the
+header's storage `trace_schema_version`; storage API changes do not invalidate
+recorded cache-event streams. Shared `format_version` validation still applies.
 
 Heartbeats are not recorded: they carry nothing, and a replayer heartbeats
 on its own schedule. One file is written per server process; a fleet

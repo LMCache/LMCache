@@ -177,7 +177,7 @@ class TestStorageManagerReportStatus:
 
         assert pc["is_healthy"] is True
         assert pc["thread_alive"] is True
-        assert "max_in_flight" in pc
+        assert "inflight_watermark" in pc
         assert "submission_queue_size" in pc
         assert "pending_queue_size" in pc
         assert "in_flight_request_count" in pc
@@ -198,7 +198,7 @@ class TestStorageManagerReportStatus:
     def test_l1_status_reflects_writes(self, storage_manager_no_l2, basic_layout):
         """After writing objects, L1 status should reflect them."""
         keys = [make_object_key(i) for i in range(3)]
-        reserved = storage_manager_no_l2.reserve_write(keys, basic_layout)
+        reserved, owners = storage_manager_no_l2.reserve_write(keys, basic_layout)
         assert len(reserved) == 3
 
         # Reserved objects are staging objects until they are admitted.
@@ -210,7 +210,7 @@ class TestStorageManagerReportStatus:
         assert l1["memory_used_bytes"] >= l1["staging_bytes"]
 
         # Finish writes: admission empties the staging area.
-        storage_manager_no_l2.finish_write(keys)
+        storage_manager_no_l2.finish_write(list(reserved), owners)
         l1 = storage_manager_no_l2.report_status()["l1_manager"]
         assert l1["total_object_count"] == 3
         assert l1["write_locked_count"] == 0

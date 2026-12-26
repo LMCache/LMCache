@@ -19,7 +19,9 @@ Two layers are exercised:
 """
 
 # Standard
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
+import inspect
 
 # Third Party
 import pytest
@@ -27,8 +29,8 @@ import torch
 
 # First Party
 from lmcache import torch_device_type
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager  # noqa: E402
-from lmcache.v1.multiprocess.group_view import EngineGroupInfo  # noqa: E402
+from lmcache.v1.common.group_view import EngineGroupInfo  # noqa: E402
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager  # noqa: E402
 
 # Skip this module before importing CUDA cache context on environments
 # without CuPy support.
@@ -178,6 +180,16 @@ def _assert_disjoint(regions: list[tuple[int, int, str]]) -> None:
             assert e_i <= s_j or e_j <= s_i, f"Overlap between {label_i} and {label_j}"
 
 
+def _shape(fn: Callable[..., Any]) -> str:
+    """Parameter names in order, with ``*`` before the keyword-only ones."""
+    parts: list[str] = []
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind is param.KEYWORD_ONLY and "*" not in parts:
+            parts.append("*")
+        parts.append(param.name)
+    return ", ".join(parts)
+
+
 class _FakeIPCWrapper:
     """Test-only stand-in for ``CudaIPCWrapper``.
 
@@ -200,11 +212,12 @@ def _make_context(
     chunk_size: int = 256,
     num_blocks: int = 4,
     engine_group_infos: Sequence[EngineGroupInfo] = (),
+    context_cls: type[GPUCacheContext] = GPUCacheContext,
 ) -> GPUCacheContext:
     """Build a real ``GPUCacheContext`` via its public constructor."""
     tensors = _make_kv_tensors(specs, num_blocks=num_blocks)
     kv_caches = [_FakeIPCWrapper(t) for t in tensors]
-    return GPUCacheContext(
+    return context_cls(
         kv_caches,  # type: ignore
         lmcache_tokens_per_chunk=chunk_size,
         engine_group_infos=engine_group_infos,
@@ -469,6 +482,26 @@ class TestGPUCacheContextBuffers:
         assert dtype == manager.kernel_groups[0].dtype
 
 
+class TestGPUCacheContextTempBufferHook:
+    def test_staging_buffer_is_built_through_the_hook(self) -> None:
+        """A subclass override of ``_make_temp_buffer`` must take effect."""
+        calls: list[dict] = []
+
+        class _Context(GPUCacheContext):
+            def _make_temp_buffer(self, **kwargs):  # type: ignore[override]
+                calls.append(kwargs)
+                return super()._make_temp_buffer(**kwargs)
+
+        ctx = _make_context(_SINGLE_GROUP, context_cls=_Context)
+
+        assert len(calls) == 1
+        assert calls[0]["kv_layer_groups_manager"] is ctx.kv_layer_groups_manager
+        assert calls[0]["lmcache_tokens_per_chunk"] == 256
+        assert calls[0]["max_batch_size"] == 4
+        assert calls[0]["full_sw_kv"] is False
+        assert ctx.max_batch_size == 4
+
+
 class TestGPUCacheContextPointers:
     def test_get_kernel_group_kv_pointers(self) -> None:
         ctx = _make_context(_MULTI_GROUP)
@@ -555,6 +588,24 @@ class TestGPUCacheContextReportStatus:
             assert group["slots_per_block"] == kernel_group.slots_per_block
             assert group["tokens_per_block"] == kernel_group.tokens_per_block
             assert 0 <= group["object_group_idx"] < manager.num_object_groups
+
+
+def test_dma_streams_are_private_not_from_the_shared_pool():
+    """torch's pool repeats after 32 streams; a DMA's stream is its own."""
+    ctx = _make_context(_SINGLE_GROUP)
+    streams = [ctx.create_dma_stream() for _ in range(40)]
+    pooled = [torch.cuda.Stream(device=ctx.device) for _ in range(40)]
+    handles = {stream.cuda_stream for stream in streams}
+    assert len(handles) == 40
+    assert ctx.stream.cuda_stream not in handles
+    assert handles.isdisjoint(stream.cuda_stream for stream in pooled)
+
+
+def test_temp_buffer_hook_signature_is_stable():
+    assert _shape(GPUCacheContext._make_temp_buffer) == (
+        "self, kv_layer_groups_manager, lmcache_tokens_per_chunk, device, "
+        "max_batch_size, full_sw_kv"
+    )
 
 
 if __name__ == "__main__":

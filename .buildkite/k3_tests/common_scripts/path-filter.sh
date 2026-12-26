@@ -108,34 +108,6 @@ _path_filter_should_skip_for_pipeline() {
                     ;;
             esac
             ;;
-        integration)
-            case "$changed_file" in
-                .buildkite/k3_tests/integration/*|.buildkite/configs/local_cpu.yaml|.buildkite/configs/local_disk.yaml)
-                    return 1
-                    ;;
-                examples/*)
-                    # Example-only changes should not trigger integration tests.
-                    return 0
-                    ;;
-                tests/*|.buildkite/k3_tests/*)
-                    return 0
-                    ;;
-            esac
-            ;;
-        correctness)
-            case "$changed_file" in
-                .buildkite/correctness/*|.buildkite/k3_tests/correctness/*)
-                    return 1
-                    ;;
-                examples/*)
-                    # Example-only changes should not trigger correctness tests.
-                    return 0
-                    ;;
-                tests/*|.buildkite/k3_tests/*)
-                    return 0
-                    ;;
-            esac
-            ;;
         multiprocess)
             case "$changed_file" in
                 benchmarks/long_doc_qa/*|.buildkite/k3_tests/multiprocess/*)
@@ -143,24 +115,6 @@ _path_filter_should_skip_for_pipeline() {
                     ;;
                 examples/*)
                     # Example-only changes should not trigger multiprocess tests.
-                    return 0
-                    ;;
-                tests/*|.buildkite/k3_tests/*)
-                    return 0
-                    ;;
-            esac
-            ;;
-        comprehensive)
-            case "$changed_file" in
-                .buildkite/configs/*|benchmarks/*|.buildkite/k3_tests/comprehensive/*)
-                    return 1
-                    ;;
-                examples/disagg_prefill*/*)
-                    return 1
-                    ;;
-                examples/*)
-                    # Keep other example changes out of the comprehensive pipeline.
-                    # They are treated as safe no-op paths for this suite.
                     return 0
                     ;;
                 tests/*|.buildkite/k3_tests/*)
@@ -196,6 +150,13 @@ _path_filter_should_skip_for_pipeline() {
             fi
             return 1
             ;;
+        ascend)
+            if declare -F "_path_filter_ascend_should_skip" >/dev/null 2>&1; then
+                _path_filter_ascend_should_skip "$changed_file"
+                return $?
+            fi
+            return 1
+            ;;
         musa)
             # Placeholder only: no dedicated MUSA pipeline dir is introduced here.
             # Keep the platform kind explicit for future CI extension.
@@ -226,15 +187,13 @@ _path_filter_should_skip_for_pipeline() {
 _path_filter_pipeline_kind() {
     case "$1" in
         *k3_tests/unit/pipeline.yml) echo unit ;;
-        *k3_tests/integration/pipeline.yml) echo integration ;;
-        *k3_tests/correctness/pipeline.yml) echo correctness ;;
         *k3_tests/multiprocess/pipeline.yml) echo multiprocess ;;
         *k3_tests/blend/pipeline.yml) echo blend ;;
         *k3_tests/xpu/*/pipeline.yml) echo xpu ;;
         *k3_tests/musa/pipeline.yml) echo musa ;;
         *k3_tests/rbln/pipeline.yml) echo rbln ;;
         *k3_tests/amd/pipeline.yml) echo amd ;;
-        *k3_tests/comprehensive/pipeline.yml) echo comprehensive ;;
+        *k3_tests/ascend/pipeline.yml) echo ascend ;;
         *) echo generic ;;
     esac
 }
@@ -244,9 +203,26 @@ _path_filter_load_device_filter() {
     local script_dir repo_root filter_script
 
     case "$pipeline_kind" in
-        xpu|amd|rbln) ;;
+        xpu|amd|rbln|ascend) ;;
         *) return 0 ;;
     esac
+
+    # Prefer an explicit trusted tree for filter.sh. The Ascend bootstrap sets
+    # LMCACHE_CI_TRUSTED_ROOT to a clean clone of dev so source does not execute
+    # a pull request's filter.sh from BUILDKITE_BUILD_CHECKOUT_PATH.
+    if [[ -n "${LMCACHE_CI_TRUSTED_ROOT:-}" ]]; then
+        filter_script="${LMCACHE_CI_TRUSTED_ROOT}/.buildkite/k3_tests/${pipeline_kind}/filter.sh"
+        if [[ ! -f "$filter_script" ]]; then
+            echo "path-filter: trusted tree has no ${pipeline_kind} filter; not loading the job checkout" >&2
+            return 0
+        fi
+        # shellcheck disable=SC1090
+        source "$filter_script"
+        if [[ -n "${FILTER_TRIGGER_CONDITION:-}" ]]; then
+            echo "path-filter: loaded trusted ${pipeline_kind} filter" >&2
+        fi
+        return 0
+    fi
 
     if [[ -n "${BUILDKITE_BUILD_CHECKOUT_PATH:-}" ]]; then
         repo_root="$BUILDKITE_BUILD_CHECKOUT_PATH"
@@ -313,6 +289,13 @@ should_skip_ci() {
     # PR label opt-out: adding "force-ci" on GitHub forces a full run.
     if [[ ",${BUILDKITE_PULL_REQUEST_LABELS:-}," == *",force-ci,"* ]]; then
         echo "path-filter: PR has 'force-ci' label → not skipping" >&2
+        return 1
+    fi
+
+    # The weekly full build must run every suite; a skip would report a
+    # passing full run that tested nothing.
+    if [[ "${CI_WEEKLY_FULL:-0}" == "1" ]]; then
+        echo "path-filter: weekly full build (CI_WEEKLY_FULL=1) → not skipping" >&2
         return 1
     fi
 

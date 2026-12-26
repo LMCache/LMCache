@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for SerdeL2AdapterWrapper failure, shutdown and pass-through paths.
 
-The wrapper runs against a real CPU ``L1Manager`` (its temp buffers come from
+The wrapper runs against a real CPU ``DramL1Manager`` (its temp buffers come from
 L1, so leaks are visible through the public usage counters) and two
 scriptable fakes: an inner L2 adapter and a ``SerdeProcessor``. Each fake can
 make a stage succeed, report failure, raise on submit, or stay pending.
@@ -22,19 +22,25 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.v1.distributed.api import KeyListPage, MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
+    KeyListPage,
+    MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+    ObjectKey,
+)
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
-from lmcache.v1.distributed.l1_manager import L1Manager
+from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import consume_fd, create_event_notifier
 import lmcache.v1.memory_management as memory_management
-
-pytestmark = pytest.mark.no_shared_allocator
 
 ALIGN = 4096
 L1_SLOTS = 8
@@ -54,7 +60,7 @@ def make_key(index: int) -> ObjectKey:
 
 
 def commit_objects(
-    l1: L1Manager, count: int
+    l1: DramL1Manager, count: int
 ) -> tuple[list[ObjectKey], list[MemoryObj]]:
     """Write ``count`` resident KV objects into L1 and return them.
 
@@ -72,7 +78,7 @@ def commit_objects(
     return keys, objs
 
 
-def l1_usage(l1: L1Manager) -> tuple[int, int]:
+def l1_usage(l1: DramL1Manager) -> tuple[int, int]:
     """Return (used bytes, staging bytes): what a leaked temp would inflate."""
     return l1.get_memory_usage()[0], l1.get_staging_memory_usage()
 
@@ -240,6 +246,9 @@ class FakeInnerAdapter(L2AdapterInterface):
     def report_status(self) -> dict[str, object]:
         return {"is_healthy": True, "adapter": "fake-inner"}
 
+    def get_memory_tags(self) -> MemoryTags:
+        return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+
     def close(self) -> None:
         self._store_notifier.close()
         self._lookup_notifier.close()
@@ -338,14 +347,14 @@ class FakeSerde(SerdeProcessor):
 
 
 @pytest.fixture
-def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[L1Manager]:
+def l1(monkeypatch: pytest.MonkeyPatch) -> Iterator[DramL1Manager]:
     monkeypatch.setattr(
         memory_management,
         "_allocate_cpu_memory",
         lambda size, *args, **kwargs: torch.empty(size, dtype=torch.uint8),
     )
     monkeypatch.setattr(memory_management, "_free_cpu_memory", lambda *a, **k: None)
-    manager = L1Manager(
+    manager = DramL1Manager(
         L1ManagerConfig(
             L1MemoryManagerConfig(
                 size_in_bytes=L1_SLOTS * ALIGN, use_lazy=False, shm_name=""
@@ -368,7 +377,7 @@ def serde() -> FakeSerde:
 
 @pytest.fixture
 def wrapper(
-    l1: L1Manager, inner: FakeInnerAdapter, serde: FakeSerde
+    l1: DramL1Manager, inner: FakeInnerAdapter, serde: FakeSerde
 ) -> Iterator[SerdeL2AdapterWrapper]:
     adapter = SerdeL2AdapterWrapper(inner, serde, l1)
     yield adapter
@@ -381,7 +390,7 @@ def wrapper(
 
 
 def test_store_fails_when_l1_has_no_room_for_temp_buffers(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -407,7 +416,7 @@ def test_store_fails_when_l1_has_no_room_for_temp_buffers(
     ],
 )
 def test_store_failure_at_any_stage_fails_task_and_releases_temps(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -433,7 +442,7 @@ def test_store_failure_at_any_stage_fails_task_and_releases_temps(
 
 
 def test_store_success_reports_inner_bytes_and_releases_temps(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -457,7 +466,7 @@ def test_store_success_reports_inner_bytes_and_releases_temps(
 
 
 def test_load_fails_when_temp_buffers_cannot_be_allocated(
-    l1: L1Manager, inner: FakeInnerAdapter, wrapper: SerdeL2AdapterWrapper
+    l1: DramL1Manager, inner: FakeInnerAdapter, wrapper: SerdeL2AdapterWrapper
 ) -> None:
     filler_keys, filler_objs = commit_objects(l1, L1_SLOTS)
     baseline = l1_usage(l1)
@@ -470,7 +479,7 @@ def test_load_fails_when_temp_buffers_cannot_be_allocated(
 
 
 def test_load_deserializes_only_keys_the_inner_adapter_found(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -487,7 +496,7 @@ def test_load_deserializes_only_keys_the_inner_adapter_found(
 
 
 def test_load_skips_deserialize_when_inner_adapter_finds_nothing(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -512,7 +521,7 @@ def test_load_skips_deserialize_when_inner_adapter_finds_nothing(
     ],
 )
 def test_load_failure_at_any_stage_reports_no_hits_and_releases_temps(
-    l1: L1Manager,
+    l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
@@ -544,7 +553,7 @@ def test_load_failure_at_any_stage_reports_no_hits_and_releases_temps(
 
 @pytest.mark.parametrize("pending_stage", ["serialize", "inner_store"])
 def test_close_releases_temps_of_pending_store(
-    l1: L1Manager, inner: FakeInnerAdapter, serde: FakeSerde, pending_stage: str
+    l1: DramL1Manager, inner: FakeInnerAdapter, serde: FakeSerde, pending_stage: str
 ) -> None:
     if pending_stage == "serialize":
         serde.serialize_result = None
@@ -568,7 +577,7 @@ def test_close_releases_temps_of_pending_store(
 
 @pytest.mark.parametrize("pending_stage", ["inner_load", "deserialize"])
 def test_close_releases_temps_of_pending_load(
-    l1: L1Manager, inner: FakeInnerAdapter, serde: FakeSerde, pending_stage: str
+    l1: DramL1Manager, inner: FakeInnerAdapter, serde: FakeSerde, pending_stage: str
 ) -> None:
     if pending_stage == "inner_load":
         inner.load_hits = None
@@ -628,11 +637,70 @@ def test_non_serde_operations_pass_through_to_inner(
     # come from the inner adapter.
     assert wrapper.supports_global_eviction
     assert wrapper.get_usage().total_capacity_bytes == INNER_CAPACITY_BYTES
+    assert wrapper.get_memory_tags() == MemoryTags(
+        MemorySegment.STORAGE, MemoryResidency.REMOTE
+    )
     assert wrapper.report_status() == {
         "is_healthy": True,
         "adapter": "fake-inner",
         "serde_wrapped": True,
     }
+
+
+class Inner2DAdapter(FakeInnerAdapter):
+    """Inner adapter with its own 2D lookup-and-lock pair."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookup_2d_rows = [Bitmap(2), Bitmap(1)]
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        self.passthrough_calls.append(
+            ("submit_lookup_and_lock_2d_task", (key_groups, skip))
+        )
+        return INNER_LOOKUP_TASK_ID
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        self.passthrough_calls.append(
+            ("query_lookup_and_lock_2d_result", (task_id, key_groups))
+        )
+        return self.lookup_2d_rows
+
+
+def test_2d_lookup_reaches_the_inner_adapters_own_2d_pair(
+    l1: DramL1Manager, serde: FakeSerde
+) -> None:
+    inner = Inner2DAdapter()
+    wrapper = SerdeL2AdapterWrapper(inner, serde, l1)
+    key_groups = [
+        GroupedObjectKeys(
+            keys=[make_key(1), make_key(2)], object_group_id=0, layout_desc=KV_LAYOUT
+        ),
+        GroupedObjectKeys(keys=[make_key(3)], object_group_id=1, layout_desc=KV_LAYOUT),
+    ]
+    skip = [Bitmap(2), Bitmap(1)]
+    try:
+        task_id = wrapper.submit_lookup_and_lock_2d_task(key_groups, skip)
+        rows = wrapper.query_lookup_and_lock_2d_result(task_id, key_groups)
+    finally:
+        wrapper.close()
+
+    assert task_id == INNER_LOOKUP_TASK_ID
+    assert rows is inner.lookup_2d_rows
+    # A wrapper that inherited the base default would have gone through the
+    # inner adapter's flat pair instead.
+    assert inner.passthrough_calls == [
+        ("submit_lookup_and_lock_2d_task", (key_groups, skip)),
+        ("query_lookup_and_lock_2d_result", (INNER_LOOKUP_TASK_ID, key_groups)),
+    ]
 
 
 def test_event_fds_are_pairwise_distinct(wrapper: SerdeL2AdapterWrapper) -> None:

@@ -31,18 +31,17 @@ the device-agnostic `DeviceIPCWrapper` base (see
 full hierarchy). Sharing a single base is load-bearing for the wire
 format:
 
-- `KVCache = list[DeviceIPCWrapper]` is the registered msgspec type for
-  `REGISTER_KV_CACHE`. msgspec does **not** support unions of custom
-  ext-encoded types — adding a parallel class with its own ext code
-  would force a wider decoder type and break either round-trip or the
-  existing `DeviceIPCWrapper` consumers.
-- The customized serializer (`_CUSTOMERIZED_SERIALIZERS`) is keyed on
-  `DeviceIPCWrapper` and dispatched by `isinstance`, so every subclass
-  instance encodes through the same path with **ext code 1**.
-- `Serialize` is `pickle.dumps(obj)`, which preserves the concrete
-  subclass identity. On the receiving side `Deserialize` reconstructs
-  the concrete subclass and `to_tensor` dispatches to the correct
-  override.
+- `KVCache = list[DeviceIPCWrapper]` is the shared request type for
+  `REGISTER_KV_CACHE`. Keeping every wrapper under `DeviceIPCWrapper` lets the
+  transport encode any mix of wrappers through one schema without per-type
+  union branching.
+- The codec in `lmcache/v1/transport/grpc/codecs/common.py` calls
+  `DeviceIPCWrapper.Serialize()` and writes the resulting bytes into the
+  protobuf `descriptor_payload` field, so every subclass instance encodes
+  through the same path.
+- `Serialize` emits an explicit, versioned descriptor tag. On the receiving
+  side `Deserialize` selects the concrete subclass from a local allowlist and
+  `to_tensor` dispatches to the correct override.
 
 The receiving server therefore needs no per-type branching: a
 `list[DeviceIPCWrapper]` arriving at
@@ -52,7 +51,7 @@ concrete wrappers, and `to_tensor()` does the right thing.
 ## Sender-side validation
 
 `RawCudaIPCWrapper.__init__` calls `assert_contiguous` (from
-`gpu_connector/utils.py`) instead of permuting. TRT-LLM allocates the
+`common/utils.py`) instead of permuting. TRT-LLM allocates the
 pool contiguously, so the only valid recovery from a non-contiguous
 input is "the sender did something wrong" — surface it loudly rather
 than silently `.contiguous()`-ing and copying GBs of KV cache.
