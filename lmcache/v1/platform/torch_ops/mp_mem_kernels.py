@@ -531,7 +531,28 @@ def _transfer_cross_layer(
     is_d2h: bool,
     skip_prefix_n_blocks: int,
 ) -> None:
-    """Handle cross-layer formats: single tensor [NB, NL, 2, ...]."""
+    """Copy valid blocks between cross-layer pages and KV chunks.
+
+    H2D scatters both planes of all layers in one write per active chunk.
+    D2H gathers the same pages and copies each layer and plane separately.
+
+    Args:
+        paged_tensor: Engine pages with leading axes [block, layer, K/V].
+        object_tensors: Chunks shaped [2, layers, tokens, heads * head_size].
+        block_ids: Ordered engine page indices for the flattened chunks.
+        n_block_ids: Number of indices, including the skipped prefix.
+        blocks_per_object: Number of blocks in a full chunk.
+        block_size: Number of tokens per block.
+        format_spec: Layout specifying whether heads precede tokens.
+        is_d2h: Copy pages into chunks when true, chunks into pages otherwise.
+        skip_prefix_n_blocks: Leading blocks to leave untouched across chunks.
+
+    Returns:
+        None. The destination is updated in place.
+
+    Raises:
+        RuntimeError: If the tensor shapes or dtypes are incompatible.
+    """
     # NHD: [NB, NL, 2, BS, NH, HS]  HND: [NB, NL, 2, NH, BS, HS]
     is_hnd = format_spec.is_hnd
     num_layers = paged_tensor.shape[1]
@@ -545,9 +566,6 @@ def _transfer_cross_layer(
         nh = paged_tensor.shape[4]
         hs = paged_tensor.shape[5]
 
-    # H2D: pre-transfer objects to paged device
-    if not is_d2h and object_tensors:
-        objs_on_device = [obj.to(paged_tensor.device) for obj in object_tensors]
     block_ids_dev = torch.as_tensor(
         block_ids, dtype=torch.long, device=paged_tensor.device
     )
@@ -567,39 +585,34 @@ def _transfer_cross_layer(
         token_end = offset_in_object + n_valid * block_size
         eff_idx = block_ids_dev[idx_start:idx_end]
 
-        if is_d2h:
-            selected = paged_tensor.index_select(0, eff_idx)
+        if not is_d2h:
+            # A block already contains all layers and both K and V. Move the
+            # block axis to the front and scatter each valid chunk together.
+            data = obj.to(paged_tensor.device)[
+                :2, :num_layers, offset_in_object:token_end
+            ]
+            blocks = data.reshape(2, num_layers, n_valid, block_size, nh, hs)
+            order = (2, 1, 0, 4, 3, 5) if is_hnd else (2, 1, 0, 3, 4, 5)
+            paged_tensor.index_copy_(0, eff_idx, blocks.permute(order))
+            del blocks, data
+            continue
 
+        selected = paged_tensor.index_select(0, eff_idx)
         for layer_idx in range(num_layers):
             for kv in range(2):
-                if is_d2h:
-                    slice_t = selected[:, layer_idx, kv]
-                    if is_hnd:
-                        # N=n_valid, BS=block_size:
-                        # [N, NH, BS, HS] -> [N, BS, NH, HS] -> [N*BS, NH*HS]
-                        flat = slice_t.permute(0, 2, 1, 3).reshape(
-                            n_valid * block_size, nh * hs
-                        )
-                    else:
-                        # [N, BS, NH, HS] → [N*BS, NH*HS]
-                        flat = slice_t.reshape(n_valid * block_size, nh * hs)
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                slice_t = selected[:, layer_idx, kv]
+                if is_hnd:
+                    # N=n_valid, BS=block_size:
+                    # [N, NH, BS, HS] -> [N, BS, NH, HS] -> [N*BS, NH*HS]
+                    flat = slice_t.permute(0, 2, 1, 3).reshape(
+                        n_valid * block_size, nh * hs
                     )
                 else:
-                    obj_device = objs_on_device[object_idx]
-                    src = obj_device[kv, layer_idx, offset_in_object:token_end]
-                    if is_hnd:
-                        # N=n_valid, BS=block_size:
-                        # [N*BS, NH*HS] -> [N, BS, NH, HS] -> [N, NH, BS, HS]
-                        src_blocks = src.reshape(n_valid, block_size, nh, hs).permute(
-                            0, 2, 1, 3
-                        )
-                    else:
-                        # N=n_valid, BS=block_size:
-                        # [N*BS, NH*HS] -> [N, BS, NH, HS]
-                        src_blocks = src.reshape(n_valid, block_size, nh, hs)
-                    paged_tensor[:, layer_idx, kv].index_copy_(0, eff_idx, src_blocks)
+                    # [N, BS, NH, HS] → [N*BS, NH*HS]
+                    flat = slice_t.reshape(n_valid * block_size, nh * hs)
+                obj[kv, layer_idx, offset_in_object:token_end].copy_(
+                    flat, non_blocking=True
+                )
 
 
 def _transfer_kv_list(
