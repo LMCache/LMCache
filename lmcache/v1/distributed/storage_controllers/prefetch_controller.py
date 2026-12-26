@@ -1480,19 +1480,29 @@ class PrefetchController(StorageControllerInterface):
                 continue
 
             task_id = request.inflight_lookup_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_2d_result(
-                task_id, request.key_groups
-            )
-            if result is None:
-                continue
+            adapter = self._l2_adapters[adapter_idx]
+            try:
+                result = adapter.query_lookup_and_lock_2d_result(
+                    task_id, request.key_groups
+                )
+                if result is None:
+                    continue
 
-            # Update the l2 locked key states. Every set bit is a lock this
-            # adapter holds, so the result is the adapter's locked map as is.
-            l2_found_bitmap = Bitmap2D(result)
-            request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
-            request.found_cells += l2_found_bitmap
+                # The union checks the request shape before updating found_cells.
+                # Recording a malformed grid first would also break lock cleanup.
+                l2_found_bitmap = Bitmap2D(result)
+                request.found_cells += l2_found_bitmap
+            except Exception:
+                # A failed query gives us no lock bitmap for this adapter.
+                # Still collect the other adapters' one-shot results.
+                logger.exception(
+                    "L2 adapter %d failed lookup query for prefetch request %d",
+                    adapter_idx,
+                    request.request_id,
+                )
+            else:
+                request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
 
-            # Remove the completed lookup task from inflight_lookup_tasks
             del request.inflight_lookup_tasks[adapter_idx]
 
     # =========================================================================
