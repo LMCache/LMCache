@@ -7,7 +7,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
 from unittest.mock import patch
+import os
 import select
+import sys
 
 # Third Party
 import pytest
@@ -322,13 +324,17 @@ def test_empty_hits_leave_eviction_state_empty() -> None:
         assert cache.managers[0].get_staging_memory_usage() == 0
 
 
+@pytest.mark.parametrize("defer_healthy_once", [False, True], ids=["ready", "deferred"])
 @pytest.mark.parametrize("failure", ["raise", "wrong_width"])
 @pytest.mark.parametrize("lock_mode", [PrefetchLockMode.NO_LOCK, PrefetchLockMode.LOCK])
 def test_failed_lookup_query_keeps_healthy_adapter_hits(
     lock_mode: PrefetchLockMode,
     failure: str,
+    defer_healthy_once: bool,
 ) -> None:
-    """A failed or malformed first result must not strand the second lookup."""
+    """A healthy one-shot result survives a failed sibling, even if deferred."""
+    if defer_healthy_once and sys.platform != "linux":
+        pytest.skip("The controlled second completion uses a Linux eventfd")
     groups = make_groups((0,))
     keys = groups[0].keys
     with ExitStack() as stack, cache_context() as cache:
@@ -341,7 +347,9 @@ def test_failed_lookup_query_keeps_healthy_adapter_hits(
         seed_l1(manager, keys[:1])
         seed_l2(good, keys[1:])
         submit = good.submit_lookup_and_lock_2d_task
+        query = good.query_lookup_and_lock_2d_result
         completed: list[bool] = []
+        deferred = False
 
         def submit_and_wait_for_both(rows: list[GroupedObjectKeys]) -> int:
             # Make both results ready before the next poll. The controller
@@ -352,11 +360,27 @@ def test_failed_lookup_query_keeps_healthy_adapter_hits(
                 completed.append(bool(select.select([fd], [], [], 5)[0]))
             return task_id
 
+        def query_after_one_deferred_poll(
+            task_id: int, rows: list[GroupedObjectKeys]
+        ) -> list[Bitmap] | None:
+            nonlocal deferred
+            if defer_healthy_once and not deferred:
+                deferred = True
+                # Rearm the real completion fd without consuming the one-shot result.
+                os.eventfd_write(good.get_lookup_and_lock_event_fd(), 1)
+                return None
+            return query(task_id, rows)
+
         with (
             patch.object(
                 good,
                 "submit_lookup_and_lock_2d_task",
                 side_effect=submit_and_wait_for_both,
+            ),
+            patch.object(
+                good,
+                "query_lookup_and_lock_2d_result",
+                side_effect=query_after_one_deferred_poll,
             ),
             patch.object(
                 bad,
@@ -386,3 +410,4 @@ def test_failed_lookup_query_keeps_healthy_adapter_hits(
         else:
             assert not result.l1_owners
         assert all(manager.is_key_evictable(key) for key in keys)
+        assert deferred == defer_healthy_once
