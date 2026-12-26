@@ -236,7 +236,7 @@ echo "PASS: nothing was written while the engine was idle"
 
 echo ""
 echo "=== Phase 2: pool turnover must drain ==="
-python3 "${LMCACHE_DIR}/benchmarks/long_doc_qa/long_doc_qa.py" \
+lmcache bench engine long-doc-replay \
     --port "${VLLM_PORT}" \
     --model "${MODEL}" \
     --document-length "${DOCUMENT_LENGTH}" \

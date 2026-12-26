@@ -144,6 +144,9 @@ class RequestSender:
         request_id: str,
         messages: list[dict[str, str]],
         max_tokens: int = 128,
+        *,
+        on_finished: OnFinishedCallback | None = None,
+        headers: dict[str, str] | None = None,
     ) -> RequestResult:
         """Send a single streaming request and return the result.
 
@@ -158,6 +161,8 @@ class RequestSender:
             messages: Chat messages, or the first message's content as the
                 prompt in completions mode.
             max_tokens: Maximum number of output tokens requested.
+            on_finished: Optional callback for this request only.
+            headers: Optional per-request HTTP headers.
 
         Returns:
             Token counts, timings, and success status for this request.
@@ -170,7 +175,7 @@ class RequestSender:
         num_output_tokens = 0
 
         try:
-            response = await self._create_stream(messages, max_tokens)
+            response = await self._create_stream(messages, max_tokens, headers)
 
             async for chunk in response:
                 if not first_chunk_time:
@@ -245,6 +250,8 @@ class RequestSender:
         for cb in self._on_finished:
             cb(result, response_text)
 
+        if on_finished is not None:
+            on_finished(result, response_text)
         return result
 
     async def send_warmup_request(
@@ -272,6 +279,7 @@ class RequestSender:
         self,
         messages: list[dict[str, str]],
         max_tokens: int,
+        headers: dict[str, str] | None,
     ) -> collections.abc.AsyncIterator:
         """Dispatch the streaming API call (chat or completions).
 
@@ -290,6 +298,8 @@ class RequestSender:
         if self._ignore_eos:
             body["ignore_eos"] = True
         extra: dict[str, dict[str, object]] = {"extra_body": body} if body else {}
+        if headers is not None:
+            extra["extra_headers"] = dict(headers)
         if self._completions_mode:
             prompt = messages[0]["content"] if messages else ""
             return await self._client.completions.create(
