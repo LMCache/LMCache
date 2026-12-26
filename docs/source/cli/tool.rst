@@ -403,6 +403,13 @@ Options
        missing directory are rejected.
    * - ``--json``
      - Print a machine-readable JSON report. ``--format json`` does the same.
+   * - ``--output PATH``
+     - Write the report to ``PATH``. Must resolve to a location outside the
+       scanned directory (and outside ``--tmp-dir`` when set). Regular report
+       files are written via a temporary file and atomically replaced, so the
+       output directory must allow creating and renaming files. Newly created
+       files default to mode ``0600``; existing writable regular files keep
+       their permission bits.
 
 The command needs the full ``lmcache`` install, because it decodes object keys
 with the shared codec; the lightweight ``lmcache-cli`` wheel does not ship it.
@@ -452,7 +459,11 @@ Exit Codes
    * - ``1``
      - The scan found at least one problem.
    * - ``2``
-     - Usage error: the path is not a directory, or ``--tmp-dir`` is invalid.
+     - Usage error: the path is empty or not a directory, ``--tmp-dir`` is
+       invalid, or ``--output`` resolves inside the scanned directory or
+       configured ``--tmp-dir``.
    * - ``3``
-     - The scan or the report write failed (for example an unreadable
+     - The scan, ``--output`` path resolution (for example a missing or
+       non-directory parent, a dangling intermediate directory symlink, or a
+       symlink loop), or the report write failed (for example an unreadable
        directory or a full disk).
