@@ -2,8 +2,9 @@
 """Tests for the coordinator's Kafka cache-event source."""
 
 # Standard
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
+from types import SimpleNamespace
 import asyncio
 import threading
 import time
@@ -34,6 +35,7 @@ from lmcache.v1.mp_coordinator.ingest.kafka_event_source import (
 from lmcache.v1.mp_coordinator.ingest.stream_position import StreamPosition
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
+import lmcache.v1.mp_coordinator.app as coordinator_app
 import lmcache.v1.mp_coordinator.ingest.kafka_event_source as kafka_event_source
 
 # Local
@@ -722,6 +724,103 @@ def test_app_rearms_replay_cleanup_after_assignment_epoch_changes(
         assert _wait_until(
             lambda: client.get("/quota", params={"tier": "l1"}).json()["total_gb"] == 0
         )
+
+
+def test_app_defers_replay_cleanup_until_the_new_assignment_catches_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1), replace(_batch(1), instance_id="stale-node"))
+    permits = threading.Semaphore(0)
+    assign: Callable[[], None]
+
+    class _PausedRebalancingConsumer(FakeKafkaConsumer):
+        def subscribe(
+            self,
+            topics: list[str],
+            on_assign: Callable[[object, list[FakeTopicPartition]], None] | None = None,
+        ) -> None:
+            nonlocal assign
+            assert on_assign is not None
+            super().subscribe(topics, on_assign)
+
+            def reassign() -> None:
+                on_assign(self, [FakeTopicPartition(_TOPIC)])
+
+            assign = reassign
+
+        def poll(self, timeout: float | None = None) -> FakeKafkaMessage | None:
+            if not permits.acquire(timeout=0.005):
+                return None
+            return super().poll(timeout)
+
+    install_fake_confluent_kafka(
+        monkeypatch,
+        consumer_factory=lambda config: _PausedRebalancingConsumer(broker, config),
+    )
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        coordinator_app, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+
+    health_pass: Callable[[], Awaitable[object]]
+    start_loop = coordinator_app.BackgroundLoops.start
+
+    def capture_health_pass(loops, name, interval, run_pass):
+        nonlocal health_pass
+        assert name == "health"
+        health_pass = run_pass
+        return start_loop(loops, name, interval, run_pass)
+
+    monkeypatch.setattr(coordinator_app.BackgroundLoops, "start", capture_health_pass)
+    config = replace(
+        _app_config(_config()), health_check_interval=3600.0, instance_timeout=30.0
+    )
+
+    def next_offset(client: TestClient) -> int | None:
+        source = client.get("/status").json()["event_source"]
+        return source["reads"]["next_offsets"].get("0")
+
+    def placements(client: TestClient) -> list[str]:
+        return sorted(
+            placement["instance_id"]
+            for key in client.get("/directory/keys").json()["keys"]
+            for placement in key["placements"]
+        )
+
+    with TestClient(create_app(config)) as client:
+        assert client.portal is not None
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 1)
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "stale-node"]
+
+        # The new assignment sees two more records for the same incarnation.
+        # Deliver only one so the old deadline passes during the new replay.
+        _record(broker, _batch(2))
+        _record(broker, _batch(3))
+        assign()
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 2)
+        clock.now = 1030.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "stale-node"]
+
+        permits.release()
+        assert _wait_until(lambda: next_offset(client) == 3)
+        client.portal.call(health_pass)
+        clock.now = 1059.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "node-a", "stale-node"]
+
+        response = client.post(
+            "/instances",
+            json={"instance_id": "node-a", "ip": "127.0.0.1", "http_port": 8080},
+        )
+        assert response.status_code == 200
+        clock.now = 1060.0
+        client.portal.call(health_pass)
+        assert placements(client) == ["node-a", "node-a", "node-a"]
 
 
 def test_replay_check_does_not_drop_an_instance_that_re_registers_mid_pass(

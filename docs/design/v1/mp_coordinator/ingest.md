@@ -78,9 +78,10 @@ a registration grace period. If retention advances past a sampled end before the
 partition is read, or a confirmed partition EOF reaches that end, there is nothing
 left to replay for that boundary. A confirmed EOF also covers compacted offset
 gaps that do not move the low watermark. After ``instance_timeout``, it fences
-replayed instances that still have no registration. If the end offsets are
-unavailable, the replay cleanup waits. Message ingestion and the normal heartbeat
-sweep can continue.
+replayed instances that still have no registration. A new assignment defers
+any pending replay sweep until its own replay and grace period finish. If the
+end offsets are unavailable, the replay cleanup waits. Message ingestion and
+the normal heartbeat sweep can continue.
 
 ## Sources
 

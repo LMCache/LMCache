@@ -213,6 +213,11 @@ def create_app(
         if checkpoint_write.error is not None:
             raise CheckpointWriteError(checkpoint_write.error)
 
+    def _fence_instances(instances: Iterable[str]) -> None:
+        for instance_id in instances:
+            event_gate.drop_instance(instance_id)
+            server_configs.forget(instance_id)
+
     async def _evict_stale_instances() -> None:
         """One pass of the health loop.
 
@@ -233,25 +238,34 @@ def create_app(
             if epoch != replay_checked_epoch and await asyncio.to_thread(
                 event_source.initial_replay_caught_up
             ):
-                replay_checked_epoch = epoch
-                replayed_instances.update(event_gate.stats().streams)
-                replayed_deadline = time.monotonic() + config.instance_timeout
+                # A rebalance can occur while the worker result is in flight.
+                with event_source.assignment_guard() as current_epoch:
+                    if current_epoch == epoch:
+                        replay_checked_epoch = epoch
+                        replayed_instances.update(event_gate.stats().streams)
+                        replayed_deadline = time.monotonic() + config.instance_timeout
         departed = _evict_stale(registry, config.instance_timeout)
         now = time.monotonic()
         if restored_instances and now >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
+        _fence_instances(set(departed))
+
         if (
-            replayed_instances
+            isinstance(event_source, KafkaCacheEventSource)
+            and replayed_instances
             and replayed_deadline is not None
             and now >= replayed_deadline
         ):
-            departed += _unreturned_instances(registry, replayed_instances)
-            replayed_instances.clear()
-            replayed_deadline = None
-        for instance_id in set(departed):
-            event_gate.drop_instance(instance_id)
-            server_configs.forget(instance_id)
+            # The old candidates may already have new L1 placements. A new
+            # assignment must catch up and get its own full grace period.
+            with event_source.assignment_guard() as current_epoch:
+                if current_epoch == replay_checked_epoch:
+                    _fence_instances(
+                        _unreturned_instances(registry, replayed_instances)
+                    )
+                    replayed_instances.clear()
+                    replayed_deadline = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

@@ -26,6 +26,8 @@ See ``docs/design/v1/mp_coordinator/ingest.md``.
 """
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 import asyncio
@@ -156,7 +158,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._replay_bounds: dict[int, tuple[int, int]] = {}
         # Partition EOFs confirmed by the consumer for the current assignment.
         # They close offset gaps left by compaction without a low-watermark move.
-        self._eof_lock = threading.Lock()
+        self._assignment_lock = threading.Lock()
         self._eof_offsets: dict[tuple[str, int], int] = {}
         self._consumer = Consumer(
             {
@@ -236,6 +238,16 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         """
         return self._assignment_epoch
 
+    @contextmanager
+    def assignment_guard(self) -> Iterator[int]:
+        """Keep an assignment stable while the health loop applies replay cleanup.
+
+        The poll thread publishes a new assignment under the same lock before
+        it can ingest from it. Keep broker calls and awaits outside this guard.
+        """
+        with self._assignment_lock:
+            yield self._assignment_epoch
+
     def initial_replay_caught_up(self) -> bool:
         """Check whether the assigned partitions reached a sampled end offset.
 
@@ -245,14 +257,14 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         reaches the sampled end, there is nothing left to replay for that
         partition.
         """
-        assigned = self._assigned
+        with self._assignment_lock:
+            assigned = self._assigned
+            eof_offsets = dict(self._eof_offsets)
         if not assigned:
             return False
         if assigned is not self._replay_assignment:
             self._replay_assignment = assigned
             self._replay_bounds.clear()
-        with self._eof_lock:
-            eof_offsets = dict(self._eof_offsets)
 
         caught_up = True
         for partition in assigned:
@@ -300,7 +312,8 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
                 continue
             if low < end:
                 caught_up = False
-        return caught_up and assigned is self._assigned
+        with self._assignment_lock:
+            return caught_up and assigned is self._assigned
 
     # -- Poll thread -----------------------------------------------------------
 
@@ -326,17 +339,18 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         # Third Party
         from confluent_kafka import OFFSET_BEGINNING
 
-        # A rebalance invalidates EOFs confirmed for the previous assignment.
-        with self._eof_lock:
-            self._eof_offsets.clear()
         for partition in partitions:
             next_offset = self._position.next_offset(
                 partition.topic, partition.partition
             )
             partition.offset = OFFSET_BEGINNING if next_offset is None else next_offset
         consumer.assign(partitions)
-        self._assigned = list(partitions)
-        self._assignment_epoch += 1
+        # Publish the new assignment and invalidate its predecessor's EOFs
+        # together, before the poll thread can deliver any new records.
+        with self._assignment_lock:
+            self._eof_offsets.clear()
+            self._assigned = list(partitions)
+            self._assignment_epoch += 1
         self._stats.partitions_assigned = len(partitions)
         logger.info(
             "Kafka ingest assigned %d partition(s): %s",
@@ -357,7 +371,7 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
                 if code == self._partition_eof_code:
                     eof_offset = message.offset()
                     if eof_offset is not None:
-                        with self._eof_lock:
+                        with self._assignment_lock:
                             self._eof_offsets[
                                 (message.topic(), message.partition())
                             ] = eof_offset
