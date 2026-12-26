@@ -2,10 +2,11 @@
 """Mooncake Transfer Engine implementation of the transfer channel abstraction."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Union
 import os
 import threading
+import time
 
 # Third Party
 import msgspec
@@ -30,7 +31,7 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from mooncake.engine import TransferEngine
+    from mooncake.engine import ScatterTransferTicket, TransferEngine
 
 logger = init_logger(__name__)
 
@@ -91,12 +92,30 @@ def _best_effort_free_batches(engine: "TransferEngine", batch_ids: list[int]) ->
             )
 
 
+def _drain_tickets(tickets: list["ScatterTransferTicket"]) -> None:
+    """Hold abandoned ``tickets`` until the engine stops using their buffers.
+
+    ``drain()`` releases the GIL. Destroying a live ticket waits with it held.
+    """
+
+    def still_pending(ticket: "ScatterTransferTicket") -> bool:
+        ticket.drain(0)
+        return not ticket.drained
+
+    while tickets:
+        # The thread also holds this list in its args. Drop drained references
+        # in place so a hung peer cannot keep completed transfers alive.
+        tickets[:] = [ticket for ticket in tickets if still_pending(ticket)]
+        if tickets:
+            time.sleep(0.1)
+
+
 @dataclass
 class _PendingTransferTask:
-    """In-flight Mooncake batch handle(s) for a single transfer task.
+    """Scatter tickets or batch handles for a single transfer task.
 
-    When the engine supports whole-batch status checks, one batch covers all
-    objects (``pending_batches`` maps ``batch_id -> None``). On legacy engines
+    Each ticket covers one object. Without tickets, a whole-batch check covers
+    all objects (``pending_batches`` maps ``batch_id -> None``). On legacy engines
     where ``transfer_check_status`` inspects only task 0, multi-buffer transfers
     are split into single-buffer batches (``batch_id -> object_index``).
     """
@@ -104,6 +123,7 @@ class _PendingTransferTask:
     object_count: int
     pending_batches: dict[int, int | None]
     succeeded_mask: list[bool]
+    tickets: dict[int, "ScatterTransferTicket"] = field(default_factory=dict)
 
 
 ############################################################
@@ -229,6 +249,8 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
     def query_status(self, task_id: int) -> TransferChannelTransferResult:
         """Query the status of a previously submitted read or write.
 
+        A transfer stays pending until every scatter ticket drains, even on failure.
+
         Args:
             task_id: The ID of the transfer task to query.
 
@@ -244,6 +266,13 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(f"Unknown transfer task id: {task_id}")
+            for idx, ticket in list(task.tickets.items()):
+                status = ticket.drain(0)
+                if ticket.drained:
+                    task.succeeded_mask[idx] = status.value == 0
+                    del task.tickets[idx]
+            if task.tickets:
+                return TransferChannelTransferResult(finished=False)
             if not task.pending_batches:
                 self._tasks.pop(task_id, None)
                 return TransferChannelTransferResult(
@@ -284,12 +313,22 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             )
 
     def close(self) -> None:
-        """
-        Close the transfer channel, releasing any pending tasks and the remote handle.
-        """
+        """Release pending transfers without waiting for in-flight scatter tickets."""
         with self._lock:
             tasks = list(self._tasks.values())
             self._tasks.clear()
+
+        tickets = [ticket for task in tasks for ticket in task.tickets.values()]
+        if tickets:
+            # A hung peer may never finish. Waiting here would also block the
+            # caller, which can hold the adapter lifecycle lock.
+            threading.Thread(
+                target=_drain_tickets,
+                args=(tickets,),
+                name="mooncake-drain",
+                daemon=True,
+            ).start()
+
         batch_ids = [
             batch_id for task in tasks for batch_id in task.pending_batches.keys()
         ]
@@ -312,7 +351,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
     ) -> int:
-        """Submit one batched transfer and return its task id.
+        """Submit a scatter transfer or legacy batches and return one task id.
 
         Args:
             operation: ``"READ"`` (remote to local) or ``"WRITE"`` (local to
@@ -364,7 +403,15 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         )
 
         pending_batches: dict[int, int | None] = {}
-        if _supports_whole_batch_status_check(engine) or object_count == 1:
+        scatter = getattr(
+            engine,
+            "submit_scatter_write" if operation == "WRITE" else "submit_scatter_read",
+            None,
+        )
+        tickets: dict[int, "ScatterTransferTicket"] = {}
+        if scatter is None and (
+            _supports_whole_batch_status_check(engine) or object_count == 1
+        ):
             batch_id = submit(
                 self._remote_session_id,
                 local_ptrs,
@@ -374,11 +421,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             self._validate_batch_id(batch_id, operation)
             pending_batches[batch_id] = None
         else:
-            # Legacy Mooncake TE bindings check only task index 0 in
-            # transfer_check_status(batch_id). Split multi-buffer transfers into
-            # one single-buffer batch per object so completion polling tracks
-            # every buffer non-blockingly.
-            if not self._warned_legacy_split:
+            if scatter is None and not self._warned_legacy_split:
                 self._warned_legacy_split = True
                 logger.warning(
                     "Mooncake TransferEngine lacks batch_transfer_check_status; "
@@ -390,6 +433,20 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                 zip(local_ptrs, remote_ptrs, data_lengths, strict=True)
             ):
                 try:
+                    if scatter is not None:
+                        # Batch status -2 consumes the handle. A ticket can be
+                        # polled through failure, independently for each buffer.
+                        tickets[idx] = scatter(
+                            self._remote_session_id,
+                            [local_ptr],
+                            [length],
+                            [remote_ptr],
+                            [length],
+                            [[0]],
+                            [[0]],
+                            [[length]],
+                        )
+                        continue
                     batch_id = submit(
                         self._remote_session_id,
                         [local_ptr],
@@ -400,7 +457,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                     if batch_id in pending_batches:
                         raise RuntimeError(f"Duplicate batch ID returned: {batch_id}")
                 except Exception:
-                    if not pending_batches:
+                    if not pending_batches and not tickets:
                         raise
                     # Batches already submitted cannot be cancelled and keep
                     # accessing the caller's buffers, so the task must stay in
@@ -408,7 +465,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                     logger.exception(
                         "Submitted %d of %d buffers to peer %s; "
                         "reporting the rest as failed",
-                        len(pending_batches),
+                        idx,
                         object_count,
                         self._remote_session_id,
                     )
@@ -419,6 +476,7 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             object_count=object_count,
             pending_batches=pending_batches,
             succeeded_mask=[False] * object_count,
+            tickets=tickets,
         )
         with self._lock:
             task_id = self._task_counter
