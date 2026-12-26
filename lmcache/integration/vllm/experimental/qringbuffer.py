@@ -784,7 +784,14 @@ class QRingBufferCapture:
         self.q_step_state = None
         self.q_step_disabled = False
 
-        if state is None or event is None:
+        if state is None:
+            return
+
+        if event is None:
+            q_ring = self.q_ring_adapter.q_ring
+            if q_ring is not None:
+                for q_store in state.stores:
+                    q_ring.free(q_store.ring_block_ids)
             return
 
         for q_store in state.stores:

@@ -365,3 +365,27 @@ def test_publish_without_a_ring_is_a_no_op() -> None:
     adapter.q_ring = None
     adapter.publish_state()
     client.report_q_ring_state.assert_not_called()
+
+
+def test_batched_submit_qstore_requests_event_none_frees_ring_blocks() -> None:
+    """When event is None (e.g. unhealthy adapter), completed store ring blocks
+    must be returned to the ring instead of leaking."""
+    adapter, _ = _reporting_adapter()
+    ring = adapter.q_ring
+    assert ring is not None
+
+    capture = QRingBufferCapture(adapter._adapter, adapter)
+    blocks = ring.allocate(2)
+    assert blocks is not None
+    assert ring.num_free_blocks() == 2
+
+    capture.q_step_state = SimpleNamespace(
+        stores=[SimpleNamespace(ring_block_ids=blocks)]
+    )  # type: ignore[assignment]
+    capture.q_step_disabled = True
+
+    capture.batched_submit_qstore_requests(event=None)
+
+    assert capture.q_step_state is None
+    assert capture.q_step_disabled is False
+    assert ring.num_free_blocks() == 4
