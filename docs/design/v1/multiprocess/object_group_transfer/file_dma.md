@@ -8,7 +8,7 @@ views and only reads. Any L2 adapter can bind such views, by giving each the
 ```mermaid
 flowchart TD
   prefetch["Prefetch (LOCK): bind a view<br/>file path + lease, no I/O"]
-  prefetch --> retrieve["Retrieve"] -- "cuFile read" --> gpu["GPU staging"]
+  prefetch --> retrieve["Retrieve"] -- "GDS file read" --> gpu["GPU staging"]
   gpu --> ok{"Every read succeeded?"}
   ok -- "yes" --> kernels["Queue kernels: staging to KV cache"]
   ok -- "no" --> failed["No kernels; the retrieve fails"]
@@ -18,17 +18,28 @@ flowchart TD
 256 MiB or `max_batch_size` slots each), failures and `close` are the same. Only
 what fills the staging differs.
 
+## Backend selection
+
+`--file-dma-backend` selects the GDS backend for borrowed files, independently
+of the L1 slab. The default is `cufile`. Use `auto` for the
+platform default. The CLI gets the names from GDS L1 discovery and rejects
+unknown ones (exit 2).
+
+`build_dma_contexts` passes the choice to `FileDmaContext` only for a storage
+shadow. KV cache registration fails if the backend is unavailable or cannot
+read regular files. FILE_DMA opens each file read-only.
+
 ## Reads
 
 - Files are always opened with `O_DIRECT`, whatever the adapter's `use_odirect`.
 - cuFile moves bytes straight to the GPU if the file system supports GPUDirect
   Storage, else through host memory. It falls back silently unless
   `allow_compat_mode` is false in the file `CUFILE_ENV_PATH_JSON` names.
-- A length is rounded up to 4 KiB, so a read succeeds if it returned at least the
-  payload. One cuFile registration, and so one read, covers at most 16 MiB.
-- Reads block an I/O thread instead of being queued on the CUDA stream with
-  `cuFileReadAsync`. A failed read is then known before its kernels are queued, and
-  a stalled one holds one staging half, not the stream.
+- A length is rounded up to 4 KiB, so a read succeeds if it returned at least the payload. A read stays inside one registered region of at most 16 MiB.
+- FILE_DMA uses the configured GDS backend to read files into GPU
+  staging, keeping I/O separate from scatter kernels.
+- Staging buffers respect the backend's alignment requirements while
+  individual slots and reads remain 4 KiB aligned.
 
 ## Borrowing from fs_native
 
@@ -52,7 +63,6 @@ borrowing on.
   engine-driven worker or the qstore plugin finds no bytes in it, so each hit
   fails and is recomputed; do not configure the shadow for them.
 - `validate_l1_borrowing` opens a file with `O_DIRECT` before the adapter is
-  created, so an unsuitable directory is a startup error. If cuFile is missing,
-  the engine cannot register.
+  created, so an unsuitable directory is a startup error.
 - Binding stats each file on the prefetch controller's thread. A hung remote file
   system would stall every prefetch; remote file systems are untested.

@@ -32,6 +32,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
+from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.engine_context import (
     MPCacheServerContext,
@@ -439,6 +440,7 @@ class LMCacheDrivenTransferModule(
     """
 
     module_name = "lmcache_driven_transfer"
+    _file_dma_backend = MPServerConfig.file_dma_backend
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
@@ -452,6 +454,7 @@ class LMCacheDrivenTransferModule(
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
         module._liveness_targets = build_ctx.liveness_targets
+        module._file_dma_backend = build_ctx.mp_config.file_dma_backend
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
@@ -886,7 +889,11 @@ class LMCacheDrivenTransferModule(
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(cache_context, self._l1_memory_tags)
+            build_dma_contexts(
+                cache_context,
+                self._l1_memory_tags,
+                file_dma_backend=self._file_dma_backend,
+            )
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups

@@ -123,6 +123,7 @@ def test_kernels_run_only_after_every_file_was_read(
     dma = file_dma.FileDmaContext(
         nic_dma.NicDmaEngine(),
         FakeCacheContext(),  # type: ignore[arg-type]
+        backend="cufile",
     )
     with retrieve_dma_contexts():
         dma.run_step(chunk_step(objs, log))

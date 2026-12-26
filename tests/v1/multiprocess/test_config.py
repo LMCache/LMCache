@@ -157,6 +157,15 @@ def test_transport_defaults_to_grpc():
     assert MPServerConfig().transport == "grpc"
 
 
+def test_file_dma_backend_selection() -> None:
+    assert _parse_mp([]).file_dma_backend == "cufile"
+    assert MPServerConfig().file_dma_backend == "cufile"
+    assert _parse_mp(["--file-dma-backend", "auto"]).file_dma_backend == "auto"
+    with pytest.raises(SystemExit) as exc:
+        _parse_mp(["--file-dma-backend", "missing"])
+    assert exc.value.code == 2
+
+
 def test_null_block_id_defaults_to_zero():
     assert _parse_mp([]).null_block_id == 0
     assert MPServerConfig().null_block_id == 0

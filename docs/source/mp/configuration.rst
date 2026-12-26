@@ -147,6 +147,13 @@ Source: ``lmcache/v1/multiprocess/config.py``
        so workers of either device type can connect without manual
        configuration.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
+   * - ``--file-dma-backend``
+     - ``cufile``
+     - GDS backend for LMCache-driven reads from a storage shadow L1.
+       Use ``auto`` for the platform default.
+       Requires a backend that can open existing regular files.
+       Independent of ``--gds-l1-backend``. See
+       :doc:`fs_native </mp/l2_storage/fs_native>`.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
      - Assume engine workers and this server run in containers that share
