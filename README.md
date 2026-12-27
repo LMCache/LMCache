@@ -11,7 +11,7 @@
     <a href="https://blog.lmcache.ai/">Blog</a> |
     <a href="https://docs.lmcache.ai/">Documentation</a> |
     <a href="https://docs.lmcache.ai/community/faq.html">FAQ</a> |
-    <a href="https://app.slack.com/t/lmcacheworkspace/join/Vdbcxh8lJLz">Join Slack</a> |
+    <a href="https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj">Join Slack</a> |
     <a href="https://docs.lmcache.ai/community/meetings.html">Community Meeting</a> |
     <a href="https://github.com/LMCache/LMCache/issues/2923">Roadmap</a>
   </h3>
@@ -22,7 +22,7 @@
   [![GitHub commit activity](https://img.shields.io/github/commit-activity/w/LMCache/LMCache)](https://github.com/LMCache/LMCache/graphs/commit-activity)
   [![GitHub contributors](https://img.shields.io/github/contributors/LMCache/LMCache)](https://github.com/LMCache/LMCache/graphs/contributors)
   [![Good first issues](https://img.shields.io/github/issues/LMCache/LMCache/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/LMCache/LMCache/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
-  [![Slack](https://img.shields.io/badge/Slack-Join%20us-4A154B?logo=slack)](https://app.slack.com/t/lmcacheworkspace/join/Vdbcxh8lJLz)
+  [![Slack](https://img.shields.io/badge/Slack-Join%20us-4A154B?logo=slack)](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj)
   [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-1E88E5)](https://deepwiki.com/LMCache/LMCache/)
 
   ⭐ **If LMCache helps you serve LLMs faster and cheaper, [give us a star](https://github.com/LMCache/LMCache) — it helps more teams discover the project.**
@@ -109,7 +109,7 @@ For more setup options and examples, see:
 - [FAQ](https://docs.lmcache.ai/community/faq.html) (also in [简体中文](https://docs.lmcache.ai/zh_CN/community/faq.html))
 
 ## Contributing
-We welcome and value contributions and collaborations. Join us in improving LMCache. Check out the [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html) or join our [Slack community](https://app.slack.com/t/lmcacheworkspace/join/Vdbcxh8lJLz) to get started.
+We welcome and value contributions and collaborations. Join us in improving LMCache. Check out the [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html) or join our [Slack community](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj) to get started.
 
 ## Adoption and Partnerships
 LMCache has a growing community of developers, researchers, industry adopters, and partners building the next generation of efficient LLM inference systems.

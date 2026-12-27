@@ -235,7 +235,7 @@ automatically requests review from the owners of the paths you touched, but the 
 to get a human looking at your change is to ask for one:
 
 > **After you open your PR, post the link in `#pr-reviews` in the
-> [LMCache Slack workspace](https://app.slack.com/t/lmcacheworkspace/join/Vdbcxh8lJLz)**,
+> [LMCache Slack workspace](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj)**,
 > with a one-line summary of what it does.
 
 This is what puts a human in the loop who knows your PR exists and cares that it lands. If
