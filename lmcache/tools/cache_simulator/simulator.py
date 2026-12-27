@@ -152,7 +152,10 @@ def load_lookup_events(
                             continue
                         try:
                             event = json.loads(line)
-                        except json.JSONDecodeError as exc:
+                        except ValueError as exc:
+                            # json.loads can raise a plain ValueError (not just
+                            # JSONDecodeError), e.g. when an integer exceeds
+                            # Python's int_max_str_digits limit.
                             warnings.warn(
                                 f"{f}:{lineno}: skipping malformed JSON — {exc}",
                                 UserWarning,

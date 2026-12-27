@@ -312,6 +312,28 @@ class TestLoadLookupEvents:
         assert len(events) == 2
         Path(f.name).unlink()
 
+    def test_skips_line_with_oversized_integer(self) -> None:
+        oversized_int = "9" * 5000
+        f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, dir="/tmp")
+        f.write(
+            '{"timestamp": 1.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n'
+        )
+        f.write(
+            f'{{"timestamp": 2.0, "chunk_hashes": [], '
+            f'"seq_len": {oversized_int}, "chunk_size": 256}}\n'
+        )
+        f.write(
+            '{"timestamp": 3.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n'
+        )
+        f.close()
+        try:
+            with pytest.warns(UserWarning, match="skipping malformed JSON"):
+                events = load_lookup_events([Path(f.name)])
+        finally:
+            Path(f.name).unlink()
+        assert len(events) == 2
+        assert [event["timestamp"] for event in events] == [1.0, 3.0]
+
 
 # ---------------------------------------------------------------------------
 # simulate
